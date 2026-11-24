@@ -1,0 +1,88 @@
+import { test, expect, type Page } from '@playwright/test';
+
+// These are browser contract doubles, not claims about a real verification run.
+const base = 'a'.repeat(40), revision = 'b'.repeat(40), oldRevision = 'c'.repeat(40);
+const assurance = { status: 'fail', revision: oldRevision, freshness: 'historical', qualification: 'qualified', eligible: false, accepted: false, claims: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: [], checks: [{ id: 'm', kind: 'model', status: 'pass', detail: 'Model passed' }, { id: 'i', kind: 'implementation', status: 'fail', detail: 'Implementation violates upper bound' }] }] };
+const task = { id: 't1', projectId: 'p1', title: 'Repair clamp', goal: 'Repair the clamp', model: 'codex', effort: 'high', status: 'review', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', baseRevision: base, candidateRevision: revision, assurance };
+const project = { id: 'p1', name: 'Clamp', path: '/tmp/clamp', branch: 'main', baseRevision: base, createdAt: task.createdAt, contract: { status: 'approved', runner: 'docker', claims: [] } };
+const snapshot = { version: 1, projects: [project], tasks: [task], attention: [{ id: 'a1', taskId: 't1', projectId: 'p1', title: 'Permission needed', detail: 'Review command', kind: 'permission', severity: 'high', createdAt: task.createdAt }], readiness: [{ id: 'codex', label: 'Codex', status: 'ready', detail: 'Available' }], models: [{ id: 'codex', name: 'Codex', efforts: ['low', 'high'], defaultEffort: 'high' }], settings: { theme: 'dark', model: 'codex', effort: 'high', concurrency: 1, runner: 'docker' }, mode: 'live', revision: 1 };
+const detail = { task, messages: [{ id: 'm1', role: 'assistant', text: 'Candidate captured', createdAt: task.createdAt }], diff: '--- a/clamp\n+++ b/clamp\n- old\n+ new', requests: [{ id: 'r1', taskId: 't1', title: 'Run tests?', detail: 'Allow command', status: 'pending', kind: 'command' }] };
+async function mock(page: Page, state: unknown = snapshot) {
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
+    if (path.endsWith('/state')) return route.fulfill({ json: state });
+    if (path.endsWith('/tasks/t1')) return route.fulfill({ json: detail });
+    return route.fulfill({ status: 400, json: { error: 'Simulated request failure' } });
+  });
+}
+
+test('empty workspace distinguishes missing prerequisites and disables task creation', async ({ page }) => {
+  await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [], readiness: [{ id: 'codex', label: 'Codex', status: 'missing', detail: 'Install Codex' }] });
+  await page.goto('/');
+  await expect(page.getByText('No tasks yet')).toBeVisible();
+  await expect(page.getByText('Install Codex')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'New task', exact: true }).first()).toBeDisabled();
+  await expect(page.getByText(/Live updates are disconnected/)).toBeVisible();
+});
+
+test('repository and task dialogs validate required input and surface server errors', async ({ page }) => {
+  await mock(page); await page.goto('/');
+  await page.getByRole('button', { name: 'Add repository', exact: true }).first().click();
+  const repo = page.getByRole('dialog');
+  await expect(repo.getByRole('button', { name: 'Add repository' })).toBeDisabled();
+  await repo.getByLabel('Repository path').fill('/tmp/not-a-repo');
+  await repo.getByRole('button', { name: 'Add repository' }).click();
+  await expect(repo.getByText('Simulated request failure')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(repo).toBeHidden();
+  await page.getByRole('button', { name: 'New task', exact: true }).first().click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('button', { name: 'Start task' })).toBeDisabled();
+  await dialog.getByLabel('Title').fill('  ');
+  await dialog.getByLabel('What should the agent do?').fill('Repair it');
+  await expect(dialog.getByRole('button', { name: 'Start task' })).toBeDisabled();
+  await dialog.getByLabel('Title').fill('Repair');
+  await expect(dialog.getByRole('button', { name: 'Start task' })).toBeEnabled();
+  await expect(dialog.getByLabel('Model')).toHaveValue('codex');
+  await expect(dialog.getByLabel('Effort')).toHaveValue('high');
+});
+
+test('pending native request and historical failing assurance stay distinct from execution', async ({ page }) => {
+  await mock(page); await page.goto('/tasks/t1');
+  await expect(page.getByText('Candidate captured')).toBeVisible();
+  await expect(page.getByText('Run tests?')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+  await expect(page.getByText('+ new')).toBeVisible();
+  await page.getByRole('tab', { name: 'Assurance' }).click();
+  await expect(page.getByText('historical')).toBeVisible();
+  await expect(page.getByText('Model passed')).toBeVisible();
+  await expect(page.getByText('Implementation violates upper bound')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Review acceptance' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(page.getByText('Simulated request failure')).toBeVisible();
+  await expect(page.getByText('Run tests?')).toBeVisible();
+});
+
+test('startup errors offer recovery context', async ({ page }) => {
+  await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: { error: 'Session expired' } }));
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Can’t connect to Cockpit' })).toBeVisible();
+  await expect(page.getByText('Session expired')).toBeVisible();
+});
+
+for (const theme of ['light', 'dark'] as const) for (const width of [1280, 1440, 1920]) {
+  test(`workbench ${theme} at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await mock(page, { ...snapshot, settings: { ...snapshot.settings, theme } });
+    await page.goto('/');
+    await expect(page.getByText('Permission needed')).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.screenshot({ path: info.outputPath(`workbench-${theme}-${width}.png`), fullPage: true });
+    await page.keyboard.press('Meta+k');
+    await expect(page.getByRole('dialog', { name: 'Jump to' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toBeHidden();
+  });
+}

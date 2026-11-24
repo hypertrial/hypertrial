@@ -1,0 +1,38 @@
+# Cockpit v0.1 interfaces
+
+The browser uses `/api/v1`. GET `/state` returns `Snapshot`; GET `/events` carries revisioned SSE refresh notifications. GET `/session` returns a CSRF token after bootstrap. POST `/session` consumes a one-use launch token. Every other mutation needs the session and `X-CSRF-Token`, exact allowed Origin and Host.
+
+Event streams close on client disconnect or service shutdown, releasing their subscriptions and heartbeat timers. A closed app rejects subsequent requests with HTTP 503.
+
+POST `/projects` `{path}` registers an explicit local repository. POST `/demo` creates a real disposable clamp project. POST `/tasks` uses `createTaskSchema`. GET `/tasks/:id` returns `TaskDetail`. POST `/tasks/:id/message` uses `messageSchema`; POST `/tasks/:id/interrupt` interrupts; POST `/tasks/:id/verify` verifies the pinned candidate. POST `/tasks/:id/requests/:requestId` uses `requestDecisionSchema`. PATCH `/settings` uses `settingsSchema`.
+
+POST `/projects/:id/baseline` creates a verification-only task for the project's committed baseline. POST `/tasks/:id/recover` requires `{confirmedStopped:true}` after the operator has checked that prior processes stopped; uncertain work is never replayed. POST `/tasks/:id/archive` toggles the archived flag on settled work. POST `/tasks/:id/cleanup` removes an archived task's managed workspace only after the service confirms it is safe to remove. Recovery, archive and cleanup reject active or otherwise ineligible tasks.
+
+POST `/projects/:id/approval/prepare` and POST `/tasks/:id/accept/prepare` return `DecisionReview`. POST `/projects/:id/approval` and POST `/tasks/:id/accept` submit `decisionSchema`; each exact reviewed scope is revalidated by Mentat. POST `/tasks/:id/export` returns `{downloadUrl}` for an authenticated download. GET `/tasks/:id/compare?run=...` requests authoritative Mentat comparison. Errors are `{error:string}` with meaningful HTTP status.
+
+Mentat's `mentat bridge --stdio` uses newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Version 1 methods: `initialize`, `project.inspect`, `specification.get`, `approval.prepare`, `approval.commit`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `acceptance.prepare`, `acceptance.commit`. Scope params use `repo`, `base`, `revision`, `runner` and `state` where applicable; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Readiness uses handshake; project inspection returns `ContractSummary` plus authoritative diagnostics. `runs.get` returns `{assurance,record}`. Review returns `DecisionReview`. Decision commits use `{token}` scoped to the bridge instance and return authoritative records. Fixed operation IDs are idempotent; never replay unknown side effects.
+
+The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
+
+## Bridge v1 concrete method shapes
+
+All repository-scoped methods accept `{repo,base,runner,state?}` with absolute `repo`, full committed `base` and runner `docker|host`; `state` may instead be fixed by global CLI `--state`. Candidate methods additionally require full `revision`. The bridge rejects contradictory scopes.
+
+| Method | Extra parameters | Result |
+| --- | --- | --- |
+| initialize | `{version:1}` | `{version:1,capabilities:string[],instanceId:string}` |
+| project.inspect | none | `ContractSummary` directly |
+| specification.get | none | `{claims:Claim[],files:string[],digest?:string}` |
+| approval.prepare | `{hostConsent?:boolean}` | `DecisionReview` |
+| approval.commit | `{token}` only | `{approved:true,source:string}` |
+| verification.start | `{operationId,revision,hostConsent?:boolean}` | `{operationId}` |
+| verification.cancel | `{operationId}` | operation snapshot |
+| operation.get | `{operationId}` | `{operationId,status,runId?,assurance?,error?}` |
+| runs.list | optional repository scope | `{runs:[{runId,revision,status}]}` |
+| runs.get | `{runId}` | `{assurance:Assurance,record:object}` |
+| evidence.export | `{runId,out}` new server-owned directory | `{path:string,runId:string}` |
+| evidence.compare | `{before,after}` run IDs in same state | authoritative JSON comparison object |
+| acceptance.prepare | `{runId,revision,hostConsent?:boolean}` | `DecisionReview` |
+| acceptance.commit | `{token}` only | `{accepted:true,source:string,assurance:Assurance}` |
+
+Operation status is `running|completed|failed|incomplete|cancel_requested|interrupted|canceled`. A completed verification with an evidenced violation is an operation `completed` with assurance `fail`, not an infrastructure failure. A cancellation not known to have stopped all checks cannot become `canceled`. `operation.updated` notification params are the operation snapshot. Review tokens are generated and consumed in the same live bridge instance and are invalid after a restart. Native human provenance is `cockpit_local_operator`; it is a local authenticated-session assertion, not cryptographic proof of human identity.

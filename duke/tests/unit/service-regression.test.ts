@@ -1,0 +1,323 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { CockpitService } from '../../packages/server/src/service';
+import * as gitModule from '../../packages/server/src/git';
+import { createApp } from '../../packages/server/src/index';
+import type { CodexClient } from '../../packages/server/src/codex';
+import type { MentatBridge } from '../../packages/server/src/bridge';
+
+const dirs: string[] = [], services: { close(): void }[] = [];
+const temp = () => { const p = realpathSync(mkdtempSync(join(tmpdir(), 'cockpit-regression-'))); dirs.push(p); return p; };
+afterEach(() => { for (const service of services.splice(0)) service.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); FakeCodex.instances = []; FakeCodex.fail = false; });
+const readiness = { models: [{ id: 'codex', name: 'Codex', efforts: ['high'], defaultEffort: 'high' }], authenticated: true, sandboxSupported: true, version: 'test', detail: 'ready' };
+class FakeCodex {
+  static instances: FakeCodex[] = []; static fail = false;
+  static async inspect() { return readiness; }
+  constructor(public options: { cwd: string; onCompleted: (result: { status: 'completed' | 'failed'; error?: string }) => void }) { FakeCodex.instances.push(this); }
+  async start() { if (FakeCodex.fail) throw new Error('native launch failed'); return { threadId: 'thread', turnId: 'turn' }; }
+  close() {} async send() {} async interrupt() {} async respond() {}
+}
+class FakeBridge extends EventEmitter {
+  calls: { method: string; params: any }[] = []; staleRunRevision?: string; runner: 'docker' | 'host' = 'docker'; completedOperation?: string;
+  async call(method: string, params: any) {
+    this.calls.push({ method, params });
+    if (method === 'project.inspect') return { status: 'approved', runner: this.runner, claims: [] };
+    if (method === 'verification.start') return { operationId: params.operationId };
+    if (method === 'operation.get') return { operationId: params.operationId, status: this.completedOperation === params.operationId ? 'completed' : 'running' };
+    if (method === 'acceptance.prepare' && this.staleRunRevision && this.staleRunRevision !== params.revision) throw new Error('Evidence revision does not match candidate');
+    if (method === 'acceptance.prepare') return { token: 'review-token-123456', kind: 'acceptance', scope: { repo: params.repo, base: params.base, revision: params.revision, digest: 'digest', runner: 'docker' }, detail: 'review', expiresAt: '2099-01-01T00:00:00Z' };
+    if (method === 'acceptance.commit') return { accepted: true };
+    if (method === 'initialize') return { version: 1 };
+    throw new Error(`Unexpected bridge call ${method}`);
+  }
+  close() {}
+}
+function repo() {
+  const path = temp(); const git = (...args: string[]) => execFileSync('git', ['-C', path, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com'); writeFileSync(join(path, 'file'), 'committed\n'); git('add', 'file'); git('commit', '-qm', 'initial'); return { path, git };
+}
+function service() { const bridge = new FakeBridge(); const s = new CockpitService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, bridge: bridge as unknown as MentatBridge }); services.push(s); return { s, bridge }; }
+
+describe('service regression contracts', () => {
+  it('captures a committed candidate in a separate worktree, preserves dirty source, and automatically requests verification', async () => {
+    const r = repo(); writeFileSync(join(r.path, 'file'), 'local dirty\n'); writeFileSync(join(r.path, 'untracked'), 'keep\n'); const before = r.git('status', '--porcelain'); const originalHead = r.git('rev-parse', 'HEAD');
+    const { s, bridge } = service(); const p = await s.addProject(r.path); const t = await s.createTask({ projectId: p.id, title: 'Repair', goal: 'Fix' });
+    await vi.waitFor(() => expect(s.get<any>('task', t.id)?.status).toBe('running'));
+    const client = FakeCodex.instances[0]; writeFileSync(join(client.options.cwd, 'file'), 'candidate\n'); client.options.onCompleted({ status: 'completed' });
+    await vi.waitFor(() => expect(bridge.calls.some(c => c.method === 'verification.start')).toBe(true), { timeout: 10000 });
+    const current = s.get<any>('task', t.id); expect(current.candidateRevision).toMatch(/^[a-f0-9]{40,64}$/); expect(current.candidateRevision).not.toBe(originalHead);
+    expect(r.git('rev-parse', `refs/cockpit/tasks/${t.id}/${current.candidateRevision}`)).toBe(current.candidateRevision);
+    expect(r.git('show', `${current.candidateRevision}:file`)).toBe('candidate'); expect(r.git('rev-parse', 'HEAD')).toBe(originalHead); expect(r.git('status', '--porcelain')).toBe(before); expect(readFileSync(join(r.path, 'file'), 'utf8')).toBe('local dirty\n'); expect(readFileSync(join(r.path, 'untracked'), 'utf8')).toBe('keep\n');
+    const call = bridge.calls.find(c => c.method === 'verification.start')!; expect(call.params.revision).toBe(current.candidateRevision); expect(call.params.base).toBe(originalHead);
+  });
+  it('does not start native work or write a closed database when shutdown races worktree creation', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path); let release!: () => void, prepared!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { prepared = resolve; });
+    const original = gitModule.createWorktree; let finished!: () => void; const done = new Promise<void>(resolve => { finished = resolve; });
+    const worktree = vi.spyOn(gitModule, 'createWorktree').mockImplementation(async (...args) => { const result = await original(...args); prepared(); await gate; finished(); return result; });
+    const start = vi.spyOn(FakeCodex.prototype, 'start');
+    try {
+      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
+      expect(s.get<any>('task', t.id).status).toBe('starting'); s.close(); services.splice(services.indexOf(s), 1); release(); await done;
+      await new Promise(resolve => setImmediate(resolve)); expect(start).not.toHaveBeenCalled();
+      const resumed = new CockpitService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
+    } finally { release(); worktree.mockRestore(); start.mockRestore(); }
+  });
+  it('ignores native startup and callbacks arriving after service shutdown', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path); let release!: (identity: {threadId: string; turnId: string}) => void, entered!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(() => { entered(); return new Promise(resolve => { release = resolve; }); });
+    try {
+      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' }); await ready; const client = FakeCodex.instances[0];
+      s.close(); services.splice(services.indexOf(s), 1);
+      const callbacks = client.options as any; callbacks.onMessage({ role: 'assistant', text: 'late' }); callbacks.onRequest({ id: 'late', kind: 'command', title: 'late', detail: 'late' }); callbacks.onCompleted({ status: 'completed' });
+      release({ threadId: 'late-thread', turnId: 'late-turn' }); await new Promise(resolve => setImmediate(resolve));
+      const resumed = new CockpitService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted' }); expect(resumed.get<any>('task', t.id).threadId).toBeUndefined();
+      expect(resumed.get<any[]>('messages', t.id)?.some(m => m.text === 'late')).toBe(false);
+    } finally { start.mockRestore(); }
+  });
+  it('retains native thread identity when completion races candidate capture and resumes that thread', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path); const originalCall = bridge.call.bind(bridge);
+    vi.spyOn(bridge, 'call').mockImplementation((method, params) => method === 'project.inspect' ? Promise.resolve({ status: 'unconfigured', runner: 'docker', claims: [] }) : originalCall(method, params));
+    let release!: () => void, entered!: () => void; const ready = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+    const originalCapture = gitModule.captureCandidate; const capture = vi.spyOn(gitModule, 'captureCandidate');
+    capture.mockImplementation(async (...args) => { entered(); await gate; return originalCapture(...args); });
+    const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(async function(this: FakeCodex) { writeFileSync(join(this.options.cwd, 'file'), 'completed candidate\n'); this.options.onCompleted({ status: 'completed' }); return { threadId: 'native-thread', turnId: 'native-turn' }; });
+    try {
+      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
+      await vi.waitFor(() => expect(s.get<any>('task', t.id).threadId).toBe('native-thread')); release();
+      await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('review'), { timeout: 10000 });
+      expect(s.get<any>('task', t.id).candidateRevision).toMatch(/^[a-f0-9]{40,64}$/); expect(s.get<any>('task', t.id).threadId).toBe('native-thread');
+      start.mockImplementation(async () => ({ threadId: 'native-thread', turnId: 'next-turn' })); await s.message(t.id, 'Follow up');
+      await vi.waitFor(() => expect(FakeCodex.instances.length).toBe(2)); expect((FakeCodex.instances[1].options as any).threadId).toBe('native-thread');
+    } finally { release(); capture.mockRestore(); start.mockRestore(); }
+  });
+  it('persists early identity when completion and cleanup precede the start response', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path); const originalCall = bridge.call.bind(bridge);
+    vi.spyOn(bridge, 'call').mockImplementation((method, params) => method === 'project.inspect' ? Promise.resolve({ status: 'unconfigured', runner: 'docker', claims: [] }) : originalCall(method, params));
+    let rejectStart!: (error: Error) => void, closed = false;
+    const close = vi.spyOn(FakeCodex.prototype, 'close').mockImplementation(() => { if (!closed) { closed = true; rejectStart(new Error('Start response canceled by close')); } });
+    const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(function(this: FakeCodex) {
+      const pending = new Promise<{ threadId: string; turnId: string }>((_resolve, reject) => { rejectStart = reject; }); void pending.catch(() => {});
+      (this.options as any).onIdentity({ threadId: 'early-thread' }); writeFileSync(join(this.options.cwd, 'file'), 'early candidate\n'); this.options.onCompleted({ status: 'completed' }); return pending;
+    });
+    try {
+      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' });
+      await vi.waitFor(() => expect(closed).toBe(true), { timeout: 10000 });
+      expect(s.get<any>('task', t.id)).toMatchObject({ status: 'review', threadId: 'early-thread' });
+      expect(s.get<any>('task', t.id).candidateRevision).toMatch(/^[a-f0-9]{40,64}$/);
+      start.mockImplementation(async () => ({ threadId: 'early-thread', turnId: 'next-turn' })); await s.message(t.id, 'Follow up');
+      await vi.waitFor(() => expect(FakeCodex.instances.length).toBe(2)); expect((FakeCodex.instances[1].options as any).threadId).toBe('early-thread');
+    } finally { start.mockRestore(); close.mockRestore(); }
+  });
+  for (const nativeStatus of ['interrupted', 'failed'] as const) it(`preserves a ${nativeStatus} native completion when the pending start response rejects`, async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path);
+    const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(async function(this: FakeCodex) { this.options.onCompleted({ status: nativeStatus as any, error: `Native turn ${nativeStatus}` }); throw new Error('Late start response failed'); });
+    try {
+      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' });
+      await vi.waitFor(() => expect(start).toHaveBeenCalled(), { timeout: 10000 }); await new Promise(resolve => setImmediate(resolve));
+      expect(s.get<any>('task', t.id)).toMatchObject({ status: nativeStatus, error: `Native turn ${nativeStatus}` });
+    } finally { start.mockRestore(); }
+  });
+  it('rejects unavailable model and effort without creating a task; native start failures become failed tasks', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path);
+    await expect(s.createTask({ projectId: p.id, title: 'x', goal: 'x', model: 'missing' })).rejects.toThrow(/model/i);
+    await expect(s.createTask({ projectId: p.id, title: 'x', goal: 'x', model: 'codex', effort: 'low' })).rejects.toThrow(/effort/i);
+    expect(s.all('task')).toHaveLength(0); FakeCodex.fail = true;
+    const t = await s.createTask({ projectId: p.id, title: 'x', goal: 'x' }); await vi.waitFor(() => expect(s.get<any>('task', t.id)?.status).toBe('failed'));
+    expect(s.get<any>('task', t.id).error).toContain('native launch failed');
+  });
+  it('keeps a fifth coding task queued while four verification tasks occupy capacity', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path);
+    for (let i = 0; i < 4; i++) s.put('task', `v${i}`, { id: `v${i}`, projectId: p.id, status: 'verifying', assurance: { status: 'running', freshness: 'current', eligible: false, accepted: false, claims: [] } });
+    const t = await s.createTask({ projectId: p.id, title: 'queued', goal: 'wait' });
+    expect(s.get<any>('task', t.id).status).toBe('queued'); expect(FakeCodex.instances).toHaveLength(0);
+  });
+  it('does not start a fifth baseline verification while four are running', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path);
+    for (let i = 0; i < 5; i++) await s.baseline(p.id);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(4);
+  });
+  it('binds host consent to the complete reviewed revision, idle state, and host runner', async () => {
+    const r = repo(), { s, bridge } = service(); bridge.runner = 'host'; const p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    const task = { id: 'host', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { status: 'pending', revision: rev, freshness: 'current', eligible: false, accepted: false, claims: [] } }; s.put('task', task.id, task);
+    await expect(s.verify(task.id, true)).rejects.toThrow(/review/i);
+    await expect(s.verify(task.id, true, rev.slice(0, 12))).rejects.toThrow(/review/i);
+    await expect(s.verify(task.id, true, 'b'.repeat(40))).rejects.toThrow(/review/i);
+    s.put('task', task.id, { ...task, status: 'running' }); await expect(s.verify(task.id, true, rev)).rejects.toThrow(/idle/i);
+    s.put('task', task.id, task); s.put('project', p.id, { ...p, contract: { ...p.contract, runner: 'docker' } });
+    await expect(s.verify(task.id, true, rev)).rejects.toThrow(/runner/i);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+    s.put('project', p.id, p); await s.verify(task.id, true, rev);
+    expect(bridge.calls.find(c => c.method === 'verification.start')?.params).toMatchObject({ revision: rev, hostConsent: true, runner: 'host' });
+  });
+  it('does not execute if the runner changes during host consent preparation', async () => {
+    const r = repo(), { s, bridge } = service(); bridge.runner = 'host'; const p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    s.put('task', 'host-race', { id: 'host-race', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { status: 'pending', revision: rev, freshness: 'current', eligible: false, accepted: false, claims: [] } });
+    bridge.runner = 'docker'; await s.verify('host-race', true, rev);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+  it('starts a queued verification when a running verification completes', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path);
+    for (let i = 0; i < 5; i++) await s.baseline(p.id);
+    const starts = bridge.calls.filter(c => c.method === 'verification.start'); expect(starts).toHaveLength(4);
+    const queued = s.all<any>('task').find(t => t.status === 'queued'); expect(queued).toBeDefined();
+    bridge.completedOperation = starts[0].params.operationId;
+    await vi.waitFor(() => expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(5), { timeout: 5000 });
+    expect(s.get<any>('task', queued.id).status).toBe('verifying'); expect(FakeCodex.instances).toHaveLength(0);
+  });
+  it('passes candidate and historical run to Mentat and refuses acceptance when its scope check rejects', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    bridge.staleRunRevision = 'a'.repeat(40);
+    s.put('task', 't', { id: 't', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { runId: 'old-run', revision: bridge.staleRunRevision, freshness: 'historical', eligible: false, accepted: false, claims: [] } });
+    await expect(s.prepare('acceptance', 't')).rejects.toThrow(/revision does not match/);
+    expect(bridge.calls.find(c => c.method === 'acceptance.prepare')?.params).toMatchObject({ runId: 'old-run', revision: rev });
+    expect(bridge.calls.some(c => c.method === 'acceptance.commit')).toBe(false);
+  });
+  it('does not commit a reviewed acceptance after the candidate changes', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    const t = { id: 't', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { runId: 'run', revision: rev, freshness: 'current', eligible: true, accepted: false, claims: [] } }; s.put('task', t.id, t);
+    const review = await s.prepare('acceptance', t.id); s.put('task', t.id, { ...t, candidateRevision: 'b'.repeat(40) });
+    await expect(s.decide('acceptance', t.id, review.token)).rejects.toThrow(/candidate changed/i);
+    expect(bridge.calls.some(c => c.method === 'acceptance.commit')).toBe(false);
+  });
+});
+
+describe('recovery, archive and evidence lifecycle', () => {
+  it('restart quarantines in-flight work and requires explicit stopped confirmation without replay', async () => {
+    const r = repo(), { s, bridge } = service(), project = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    s.put('task', 'recover', { id: 'recover', projectId: project.id, title: 'work', status: 'verifying', baseRevision: rev, candidateRevision: rev, assurance: { status: 'running', freshness: 'current', eligible: true, accepted: false, claims: [] } });
+    const dataDir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const replacementBridge = new FakeBridge(); const restored = new CockpitService({ dataDir, mentatBin: '/missing', bridge: replacementBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(restored);
+    expect(restored.get<any>('task', 'recover')).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
+    expect(restored.get('quarantine', 'recover')).toBe(true);
+    expect(() => restored.recover('recover', false)).toThrow(/confirm/i);
+    expect(() => restored.archive('recover')).toThrow(/settled/i);
+    expect(restored.recover('recover', true)).toMatchObject({ status: 'review', assurance: { freshness: 'unknown', eligible: false } });
+    expect(restored.get('quarantine', 'recover')).toBe(false);
+    expect(replacementBridge.calls.filter(c => c.method === 'verification.start' || c.method.endsWith('.commit'))).toHaveLength(0);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+  it('allows cleanup only after archive and refuses dirty, untracked and ignored worktree files', async () => {
+    const r = repo(); writeFileSync(join(r.path, '.gitignore'), 'ignored.txt\n'); r.git('add', '.gitignore'); r.git('commit', '-qm', 'ignore');
+    const { s } = service(), project = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    const path = join(s.dataDir, 'workspaces', 'cleanup'); mkdirSync(join(s.dataDir, 'workspaces'), { recursive: true }); r.git('worktree', 'add', '-b', 'test-cleanup', path, rev);
+    s.put('task', 'cleanup', { id: 'cleanup', projectId: project.id, title: 'work', model: 'codex', status: 'review', worktreePath: path, baseRevision: rev, candidateRevision: rev, assurance: { status: 'pending', freshness: 'current', eligible: false, accepted: false, claims: [] } });
+    await expect(s.cleanup('cleanup')).rejects.toThrow(/archive/i); expect(s.archive('cleanup').archived).toBe(true);
+    for (const name of ['file', 'untracked.txt', 'ignored.txt']) {
+      writeFileSync(join(path, name), 'preserve me\n'); await expect(s.cleanup('cleanup')).rejects.toThrow(/changed, untracked or ignored/i); expect(existsSync(join(path, name))).toBe(true);
+      if (name === 'file') execFileSync('git', ['-C', path, 'checkout', '--', 'file']); else rmSync(join(path, name));
+    }
+    const cleaned = await s.cleanup('cleanup'); expect(cleaned.workspaceRemoved).toBe(true); expect(existsSync(path)).toBe(false);
+    expect(r.git('rev-parse', 'HEAD')).toBe(rev); await expect(s.message('cleanup', 'continue')).rejects.toThrow(/removed/i);
+  });
+  it('marks existing evidence unknown and ineligible on bridge disconnect', async () => {
+    const r = repo(), { s, bridge } = service(), project = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    s.put('task', 'evidence', { id: 'evidence', projectId: project.id, status: 'review', baseRevision: rev, candidateRevision: rev, assurance: { status: 'pass', runId: 'run1', revision: rev, freshness: 'current', eligible: true, accepted: false, claims: [] } });
+    bridge.emit('disconnected'); expect(s.get<any>('task', 'evidence').assurance).toMatchObject({ status: 'pass', runId: 'run1', freshness: 'unknown', eligible: false });
+  });
+});
+
+describe('runtime ownership and canonical data paths', () => {
+  it('rejects a second owner before reconciliation and releases ownership on close', () => {
+    const dataDir = temp(), first = new CockpitService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(first);
+    const task = { id: 'active', status: 'running', assurance: { freshness: 'current', eligible: true, accepted: false, claims: [] } }; first.put('task', task.id, task);
+    const owner = first.get('runtime', 'owner');
+    expect(() => new CockpitService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge })).toThrow(/already using/i);
+    expect(first.get('runtime', 'owner')).toEqual(owner); expect(first.get('task', task.id)).toEqual(task); expect(first.get('quarantine', task.id)).toBeUndefined();
+    first.close(); services.splice(services.indexOf(first), 1);
+    const second = new CockpitService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(second);
+    expect(second.get<any>('task', task.id)).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } }); expect(second.get('quarantine', task.id)).toBe(true);
+  });
+  it('takes over an owner whose process has exited', () => {
+    const dataDir = temp(), first = new CockpitService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(first);
+    const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']); expect(exited.status).toBe(0); expect(exited.pid).toBeGreaterThan(0);
+    first.put('runtime', 'owner', { pid: exited.pid, nonce: 'dead-owner' }); first.close(); services.splice(services.indexOf(first), 1);
+    const second = new CockpitService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(second);
+    expect(second.get<any>('runtime', 'owner')).toMatchObject({ pid: process.pid }); expect(second.get<any>('runtime', 'owner').nonce).not.toBe('dead-owner');
+  });
+  it('canonicalizes an aliased data directory so a settled clean worktree can be removed', async () => {
+    const parent = temp(), actual = join(parent, 'actual'), alias = join(parent, 'alias'); mkdirSync(actual); symlinkSync(actual, alias);
+    const bridge = new FakeBridge(), s = new CockpitService({ dataDir: join(alias, 'data'), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s);
+    expect(s.dataDir).toBe(realpathSync(join(alias, 'data')));
+    const r = repo(), project = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), workspace = join(s.dataDir, 'workspaces', 'aliased'); mkdirSync(join(s.dataDir, 'workspaces'));
+    r.git('worktree', 'add', '-b', 'alias-cleanup', workspace, rev);
+    s.put('task', 'aliased', { id: 'aliased', projectId: project.id, status: 'review', archived: true, worktreePath: workspace, baseRevision: rev, candidateRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
+    expect((await s.cleanup('aliased')).workspaceRemoved).toBe(true); expect(existsSync(workspace)).toBe(false); expect(r.git('rev-parse', 'HEAD')).toBe(rev);
+  });
+});
+
+describe('worktree recovery and bridge shutdown races', () => {
+  it('recovers an existing registered task worktree after interruption before its path was recorded', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    const path = join(s.dataDir, 'workspaces', 'reused'); mkdirSync(join(s.dataDir, 'workspaces')); r.git('worktree', 'add', '-b', 'cockpit/reused', path, rev);
+    writeFileSync(join(path, 'untracked'), 'preserve');
+    s.put('task', 'reused', { id: 'reused', projectId: p.id, title: 'Resume', goal: 'Work', model: 'codex', effort: 'high', status: 'starting', baseRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
+    const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
+    expect(resumed.get<any>('task', 'reused')).toMatchObject({ status: 'interrupted', worktreePath: path }); resumed.recover('reused', true); await resumed.message('reused', 'Continue');
+    await vi.waitFor(() => expect(resumed.get<any>('task', 'reused').status).toBe('running'), { timeout: 10000 });
+    expect(FakeCodex.instances.at(-1)?.options.cwd).toBe(path); expect(readFileSync(join(path, 'untracked'), 'utf8')).toBe('preserve'); expect(r.git('worktree', 'list', '--porcelain').match(new RegExp(`worktree ${path}`, 'g'))).toHaveLength(1);
+  });
+  it('refuses an existing registered worktree on the wrong branch without starting native work', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    const path = join(s.dataDir, 'workspaces', 'wrong'); mkdirSync(join(s.dataDir, 'workspaces')); r.git('worktree', 'add', '-b', 'wrong-branch', path, rev);
+    s.put('task', 'wrong', { id: 'wrong', projectId: p.id, title: 'Resume', goal: 'Work', model: 'codex', effort: 'high', status: 'interrupted', baseRevision: rev, worktreePath: path, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
+    const start = vi.spyOn(FakeCodex.prototype, 'start'); s.recover('wrong', true); await s.message('wrong', 'Continue');
+    await vi.waitFor(() => expect(s.get<any>('task', 'wrong').status).toBe('failed'), { timeout: 10000 });
+    expect(s.get<any>('task', 'wrong').error).toMatch(/identity/i); expect(existsSync(path)).toBe(true); expect(FakeCodex.instances).toHaveLength(1); expect(start).not.toHaveBeenCalled(); start.mockRestore();
+    expect(r.git('worktree', 'list', '--porcelain')).toContain('refs/heads/wrong-branch');
+  });
+  for (const method of ['project.inspect', 'verification.start'] as const) for (const outcome of ['resolve', 'reject'] as const) {
+    it(`safely closes while ${method} is pending and later ${outcome}s`, async () => {
+      const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+      s.put('task', 'pending', { id: 'pending', projectId: p.id, title: 'Verify', model: 'codex', status: 'review', baseRevision: rev, candidateRevision: rev, assurance: { status: 'pending', freshness: 'current', eligible: false, accepted: false, claims: [] } });
+      let settle!: (value: any) => void, entered!: () => void; const ready = new Promise<void>(resolve => { entered = resolve; }); const original = bridge.call.bind(bridge);
+      vi.spyOn(bridge, 'call').mockImplementation((name, params) => name === method ? new Promise((resolve, reject) => { entered(); settle = outcome === 'resolve' ? resolve : reject; }) : original(name, params));
+      const verifying = s.verify('pending'); await ready; const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+      settle(outcome === 'reject' ? new Error('late failure') : method === 'project.inspect' ? { status: 'approved', runner: 'docker', claims: [] } : { operationId: 'late' });
+      await expect(verifying).resolves.toBeDefined();
+      const resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      expect(resumed.get<any>('task', 'pending').status).toBe('interrupted');
+      if (method === 'project.inspect') expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+    });
+  }
+  it('safely ignores a pending operation result after shutdown', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    s.put('task', 'poll', { id: 'poll', projectId: p.id, title: 'Verify', model: 'codex', status: 'review', baseRevision: rev, candidateRevision: rev, assurance: { status: 'pending', freshness: 'current', eligible: false, accepted: false, claims: [] } });
+    let settle!: (value: any) => void, entered!: () => void; const ready = new Promise<void>(resolve => { entered = resolve; }); const original = bridge.call.bind(bridge);
+    vi.spyOn(bridge, 'call').mockImplementation((name, params) => name === 'operation.get' ? new Promise(resolve => { entered(); settle = resolve; }) : original(name, params));
+    await s.verify('poll'); await ready; const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1); settle({ status: 'completed', runId: 'late' }); await new Promise(resolve => setImmediate(resolve));
+    expect(bridge.calls.some(c => c.method === 'runs.get')).toBe(false);
+    const resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed); expect(resumed.get<any>('task', 'poll').status).toBe('interrupted');
+  });
+});
+
+describe('local request boundary', () => {
+  it('requires a full reviewed revision in host verification requests', async () => {
+    const r = repo(), bridge = new FakeBridge(); bridge.runner = 'host';
+    const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', launchToken: '0123456789abcdef' }); services.push(app);
+    const project = await app.service.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
+    app.service.put('task', 'host-api', { id: 'host-api', projectId: project.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { status: 'pending', revision: rev, freshness: 'current', eligible: false, accepted: false, claims: [] } });
+    const headers = { host: '127.0.0.1:4310', origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' };
+    const login = await app.app.request('/api/v1/session', { method: 'POST', headers, body: JSON.stringify({ token: '0123456789abcdef' }) }); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string };
+    const post = (body: unknown) => app.app.request('/api/v1/tasks/host-api/verify', { method: 'POST', headers: { ...headers, cookie, 'x-csrf-token': csrfToken }, body: JSON.stringify(body) });
+    expect((await post({ hostConsent: true })).status).toBe(409); expect((await post({ hostConsent: true, revision: rev.slice(0, 12) })).status).toBe(400); expect((await post({ hostConsent: true, revision: 'b'.repeat(40) })).status).toBe(409);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+    expect((await post({ hostConsent: true, revision: rev })).status).toBe(200); expect(bridge.calls.find(c => c.method === 'verification.start')?.params).toMatchObject({ revision: rev, runner: 'host', hostConsent: true });
+  });
+  it('requires exact origin and CSRF, and consumes launch tokens once', async () => {
+    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', launchToken: '0123456789abcdef' }); services.push(app);
+    const request = (path: string, init: RequestInit = {}) => app.app.request(path, { ...init, headers: { host: '127.0.0.1:4310', ...init.headers } });
+    const bootstrap = () => request('/api/v1/session', { method: 'POST', headers: { origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' }, body: JSON.stringify({ token: '0123456789abcdef' }) });
+    expect((await request('/api/v1/state')).status).toBe(401); const login = await bootstrap(); expect(login.status).toBe(200); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string }; expect((await bootstrap()).status).toBe(401);
+    const mutate = (origin: string | undefined, csrf: string) => request('/api/v1/settings', { method: 'PATCH', headers: { cookie, ...(origin ? { origin } : {}), 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' });
+    expect((await mutate('http://localhost:4310', csrfToken)).status).toBe(403); expect((await mutate(undefined, csrfToken)).status).toBe(403); expect((await mutate('http://127.0.0.1:4310', 'wrong')).status).toBe(403); expect((await mutate('http://127.0.0.1:4310', csrfToken)).status).toBe(200);
+  });
+});

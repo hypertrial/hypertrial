@@ -1,0 +1,335 @@
+import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
+import { MentatBridge } from './bridge.js';
+import { candidateDiff, captureCandidate, createWorktree, inspectRepository, git } from './git.js';
+import { realpath } from 'node:fs/promises';
+import { CodexClient } from './codex.js';
+import { createDemo } from './demo.js';
+
+const now = () => new Date().toISOString();
+const emptyAssurance = (): Assurance => ({ status: 'unconfigured', eligible: false, accepted: false, freshness: 'unknown', claims: [], detail: 'No independently verified candidate.' });
+const emptyContract = (runner: 'docker' | 'host'): ContractSummary => ({ status: 'unconfigured', runner, claims: [], detail: 'No approved verification contract.' });
+export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
+export interface ServiceOptions { dataDir: string; mentatBin: string; dockerContext?: string; codex?: typeof CodexClient; bridge?: MentatBridge }
+
+export class CockpitService {
+  readonly db: Database.Database;
+  readonly bridge: MentatBridge;
+  readonly dataDir: string;
+  private codex: typeof CodexClient;
+  private active = new Map<string, CodexClient>();
+  private requests = new Map<string, ApprovalRequest[]>();
+  private listeners = new Set<(revision: number) => void>();
+  private revision = 0;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
+  private polling = new Map<string, ReturnType<typeof setTimeout>>();
+  private readiness?: Awaited<ReturnType<typeof CodexClient.inspect>>;
+  private inspectedAt = 0;
+  private inspection?: Promise<void>;
+  private closed = false;
+  private readonly owner = randomUUID();
+  private taskLocks = new Set<string>();
+  private evidenceRefreshedAt = 0;
+  private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview }>();
+  constructor(options: ServiceOptions) {
+    mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
+    this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
+    chmodSync(this.dataDir, 0o700);
+    this.db = new Database(join(this.dataDir, 'cockpit.sqlite')); chmodSync(join(this.dataDir, 'cockpit.sqlite'), 0o600);
+    this.db.pragma('journal_mode = WAL'); this.db.pragma('busy_timeout = 5000');
+    this.db.exec('CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))');
+    try {
+      this.db.transaction(() => {
+        const previous = this.get<{ pid: number }>('runtime', 'owner');
+        if (previous) {
+          let alive = true;
+          try { process.kill(previous.pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
+          if (alive) throw new ServiceError(`Cockpit is already using this data directory (process ${previous.pid}). Stop that service before starting another.`, 409);
+        }
+        this.put('runtime', 'owner', { pid: process.pid, nonce: this.owner });
+      }).immediate();
+    } catch (error) { this.db.close(); throw error; }
+    this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'), options.dockerContext);
+    this.bridge.on('disconnected', () => { this.decisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
+    for (const task of this.all<Task>('task')) {
+      if (['queued', 'starting', 'running', 'waiting', 'capturing', 'verifying'].includes(task.status)) {
+        this.put('quarantine', task.id, task.status !== 'queued');
+        if (task.status !== 'queued' && task.model !== 'Mentat' && !task.worktreePath) task.worktreePath = join(this.dataDir, 'workspaces', task.id);
+        task.status = 'interrupted'; task.error = 'The local service restarted. The previous operation was not replayed; inspect its preserved workspace and evidence before continuing.';
+        task.assurance.freshness = 'unknown'; this.saveTask(task);
+      }
+    }
+  }
+  get<T>(kind: string, id: string): T | undefined { const row = this.db.prepare('SELECT value FROM records WHERE kind=? AND id=?').get(kind, id) as { value: string } | undefined; return row ? JSON.parse(row.value) : undefined; }
+  all<T>(kind: string): T[] { return (this.db.prepare('SELECT value FROM records WHERE kind=? ORDER BY rowid').all(kind) as { value: string }[]).map(row => JSON.parse(row.value)); }
+  put(kind: string, id: string, value: unknown) { this.db.prepare('INSERT OR REPLACE INTO records VALUES (?,?,?)').run(kind, id, JSON.stringify(value)); }
+  settings(): Settings { return this.get<Settings>('settings', 'settings') ?? { theme: 'system', model: '', effort: '', concurrency: 4, runner: 'docker' }; }
+  updateSettings(input: Partial<Settings>) { const previous = this.settings(), result = { ...previous, ...input }; this.put('settings', 'settings', result); if (result.runner !== previous.runner) for (const project of this.all<Project>('project')) { project.contract = { ...emptyContract(result.runner), status: 'needs-approval', detail: 'The verification runner changed. Review and adopt its exact scope again.' }; this.put('project', project.id, project); } this.changed(); void this.drain(); return result; }
+  private saveTask(task: Task) { task.updatedAt = now(); this.put('task', task.id, task); this.changed(); }
+  private changed() { if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
+  subscribe(listener: (revision: number) => void) { this.listeners.add(listener); listener(this.revision); return () => this.listeners.delete(listener); }
+  async inspectRuntime() {
+    if (this.inspection) return this.inspection;
+    if (this.readiness && Date.now() - this.inspectedAt < 30000) return;
+    this.inspection = (async () => {
+      try { this.readiness = await this.codex.inspect(); }
+      catch (error) { this.readiness = { models: [], authenticated: false, version: '', sandboxSupported: false, detail: (error as Error).message }; }
+      this.inspectedAt = Date.now(); this.changed();
+    })().finally(() => { this.inspection = undefined; });
+    return this.inspection;
+  }
+  async snapshot(): Promise<Snapshot> {
+    await this.inspectRuntime();
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    let mentatReady = false, mentatDetail = 'Bridge-enabled Mentat is not available.';
+    try { const hello = await this.bridge.call('initialize', { version: 1 }); mentatReady = hello.version === 1; mentatDetail = 'Versioned Mentat bridge connected.'; if (mentatReady) await this.refreshEvidence(); } catch (error) { mentatDetail = (error as Error).message; }
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    const projects = this.all<Project>('project'), tasks = this.all<Task>('task'), attention: AttentionItem[] = [];
+    for (const task of tasks) {
+      const pending = this.requests.get(task.id)?.filter(r => r.status === 'pending') ?? [];
+      if (pending.length) attention.push({ id: `request:${task.id}`, taskId: task.id, projectId: task.projectId, title: pending[0].title, detail: pending[0].detail, kind: 'permission', severity: 'high', createdAt: task.updatedAt });
+      else if (task.status === 'interrupted' || task.status === 'failed') attention.push({ id: `operation:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.error ?? 'Operation needs inspection.', kind: 'interrupted', severity: 'high', createdAt: task.updatedAt });
+      else if (task.assurance.status === 'fail') attention.push({ id: `violation:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.assurance.detail ?? 'Verification recorded an evidenced violation.', kind: 'violation', severity: 'high', createdAt: task.updatedAt });
+      else if (task.assurance.status === 'incomplete') attention.push({ id: `incomplete:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.assurance.detail ?? 'Verification is incomplete.', kind: 'incomplete', severity: 'medium', createdAt: task.updatedAt });
+      else if (task.assurance.eligible && !task.assurance.accepted) attention.push({ id: `review:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: 'Independent checks are complete; inspect their scope before explicit acceptance.', kind: 'review', severity: 'low', createdAt: task.updatedAt });
+    }
+    for (const project of projects) if (project.contract.status !== 'approved') attention.push({ id: `contract:${project.id}`, projectId: project.id, title: `${project.name}: assurance ${project.contract.status === 'needs-approval' ? 'needs adoption' : 'not configured'}`, detail: project.contract.detail ?? 'Connect an approved contract to independently verify candidates.', kind: 'unconfigured', severity: 'low', createdAt: project.createdAt });
+    return { version: 1, projects: this.all<Project>('project'), tasks: this.all<Task>('task'), attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
+      { id: 'codex', label: 'Codex', status: this.readiness?.authenticated ? 'ready' : 'missing', detail: this.readiness?.authenticated ? `Signed in · ${this.readiness.version}` : this.readiness?.detail ?? 'Run codex login in your terminal.' },
+      { id: 'sandbox', label: 'Bounded execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
+      { id: 'mentat', label: 'Mentat bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
+    ] };
+  }
+  private async refreshEvidence() {
+    if (Date.now() - this.evidenceRefreshedAt < 30000) return;
+    this.evidenceRefreshedAt = Date.now();
+    for (const project of this.all<Project>('project')) {
+      try { const contract = await this.bridge.call('project.inspect', this.scope(project)); if (this.closed) return; if (JSON.stringify(contract) !== JSON.stringify(project.contract)) { project.contract = contract; this.put('project', project.id, project); this.changed(); } } catch { if (this.closed) return; /* Existing evidence stays visible; readiness states the disconnected authority. */ }
+    }
+    for (const task of this.all<Task>('task')) if (task.assurance.runId && !this.taskLocks.has(task.id)) {
+      try {
+        const result = await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision });
+        if (this.closed) return;
+        const current = this.task(task.id); if (current.candidateRevision !== task.candidateRevision || this.taskLocks.has(task.id)) continue;
+        const assurance: Assurance = result.assurance;
+        if (['queued','starting','running','waiting','capturing','interrupted'].includes(current.status)) assurance.freshness = 'historical';
+        if (JSON.stringify(assurance) !== JSON.stringify(current.assurance)) { current.assurance = assurance; this.put('task', current.id, current); this.changed(); }
+      } catch { if (this.closed) return; const current = this.task(task.id); current.assurance = { ...current.assurance, freshness: 'unknown', eligible: false }; this.put('task', current.id, current); }
+    }
+  }
+  private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
+  private task(id: string) { const result = this.get<Task>('task', id); if (!result) throw new ServiceError('Task not found.', 404); return result; }
+  private scope(project: Project, task?: Task) { return { repo: project.path, base: task?.baseRevision ?? project.baseRevision, revision: task?.candidateRevision, runner: project.contract.runner ?? this.settings().runner }; }
+  async addProject(path: string) {
+    const info = await inspectRepository(path);
+    const existing = this.all<Project>('project').find(project => project.path === info.path); if (existing) return existing;
+    const project: Project = { id: randomUUID(), ...info, createdAt: now(), contract: emptyContract(this.settings().runner) };
+    try { project.contract = await this.bridge.call('project.inspect', this.scope(project)); }
+    catch (error) { project.contract.detail = `Mentat unavailable: ${(error as Error).message}`; }
+    this.put('project', project.id, project); this.changed(); return project;
+  }
+  async demo() { const path = await createDemo(this.dataDir); const project = await this.addProject(path); project.demo = true; this.put('project', project.id, project); this.changed(); return project; }
+  async baseline(projectId: string) {
+    const project = this.project(projectId);
+    const task: Task = { id: randomUUID(), projectId, title: `Check ${project.name} baseline`, goal: 'Run the approved independent checks against the original committed implementation. This does not launch a coding agent.', model: 'Mentat', effort: 'independent verification', status: 'review', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, candidateRevision: project.baseRevision, assurance: { ...emptyAssurance(), status: 'pending', revision: project.baseRevision, freshness: 'current' } };
+    this.saveTask(task); this.appendMessage(task.id, { role: 'system', text: task.goal });
+    await this.verify(task.id); return this.task(task.id);
+  }
+  async createTask(input: { projectId: string; title: string; goal: string; model?: string; effort?: string }) {
+    const project = this.project(input.projectId); await this.inspectRuntime();
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    if (!this.readiness?.authenticated || !this.readiness.sandboxSupported) throw new ServiceError(this.readiness?.detail ?? 'Codex is not ready for bounded execution.', 503);
+    const modelId = input.model || this.settings().model || this.readiness.models[0]?.id;
+    const model = this.readiness.models.find(item => item.id === modelId); if (!model) throw new ServiceError('Choose a model available to the signed-in Codex runtime.');
+    const effort = input.effort || this.settings().effort || model.defaultEffort;
+    if (!model.efforts.includes(effort)) throw new ServiceError('The selected effort is not supported by this model.');
+    const task: Task = { id: randomUUID(), projectId: project.id, title: input.title, goal: input.goal, model: model.id, effort, status: 'queued', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, assurance: emptyAssurance() };
+    this.put('task', task.id, task); this.appendMessage(task.id, { role: 'user', text: input.goal }); this.changed(); void this.drain(); return task;
+  }
+  private appendMessage(id: string, input: Omit<Message, 'id' | 'createdAt'>) {
+    const messages = this.get<Message[]>('messages', id) ?? [];
+    const text = input.text.length > 1024 * 1024 ? input.text.slice(0, 1024 * 1024) + '\n[Output truncated at 1 MiB]' : input.text;
+    const last = messages.at(-1);
+    if (last && input.role === 'assistant' && last.role === 'assistant' && last.text.length + text.length < 1024 * 1024) last.text += text;
+    else messages.push({ ...input, text, id: randomUUID(), createdAt: now() });
+    let length = messages.reduce((total, message) => total + message.text.length, 0);
+    while (length > 50 * 1024 * 1024 && messages.length > 2) { length -= messages[0].text.length; messages.shift(); }
+    this.put('messages', id, messages); this.changed();
+  }
+  async detail(id: string): Promise<TaskDetail> { const task = this.task(id), project = this.project(task.projectId); return { task, messages: this.get<Message[]>('messages', id) ?? [], requests: this.requests.get(id) ?? [], diff: await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath) }; }
+  private async drain() {
+    if (this.closed) return;
+    for (const task of this.all<Task>('task')) {
+      const occupied = this.all<Task>('task').filter(item => ['starting','running','waiting','capturing','verifying'].includes(item.status) || this.get<boolean>('quarantine', item.id)).length;
+      if (occupied >= this.settings().concurrency) return;
+      if (task.status !== 'queued' || this.active.has(task.id)) continue;
+      // Reserve the task synchronously before any worktree or runtime awaits.
+      task.status = 'starting'; this.saveTask(task);
+      const verification = this.get<{ hostConsent: boolean; revision: string }>('verifyIntent', task.id);
+      if (verification) {
+        task.status = 'review'; this.saveTask(task);
+        void this.verify(task.id, verification.hostConsent, verification.revision).catch(error => { if (this.closed) return; const current = this.task(task.id); current.status = 'review'; current.assurance = { ...emptyAssurance(), status: 'incomplete', detail: error.message }; this.saveTask(current); });
+        continue;
+      }
+      const client = this.makeClient(task); this.active.set(task.id, client);
+      void this.launch(task, client);
+    }
+  }
+  private makeClient(task: Task): CodexClient {
+    return new this.codex({ cwd: task.worktreePath ?? join(this.dataDir, 'workspaces', task.id), threadId: task.threadId, model: task.model, effort: task.effort,
+      onIdentity: identity => { if (this.closed) return; const current = this.task(task.id); current.threadId = identity.threadId; this.saveTask(current); },
+      onMessage: message => { if (!this.closed) this.appendMessage(task.id, message); },
+      onRequest: request => { if (this.closed) return; const current = this.task(task.id); const requests = this.requests.get(task.id) ?? []; requests.push({ ...request, taskId: task.id, status: 'pending' }); this.requests.set(task.id, requests); current.status = 'waiting'; this.saveTask(current); },
+      onCompleted: result => { void this.completed(task.id, result); },
+    });
+  }
+  private async launch(task: Task, client: CodexClient) {
+    try {
+      task.worktreePath ??= join(this.dataDir, 'workspaces', task.id); this.saveTask(task);
+      const worktree = await createWorktree(this.project(task.projectId).path, task.baseRevision, this.dataDir, task.id); if (this.closed) return; task.worktreePath = worktree.path; task.branch = worktree.branch; this.saveTask(task);
+      if (this.closed) return;
+      task.status = 'running'; this.saveTask(task);
+      const prompt = this.get<string>('nextPrompt', task.id) ?? task.goal;
+      const identity = await client.start(prompt); if (this.closed) { client.close(); return; } const current = this.task(task.id); current.threadId = identity.threadId; current.turnId = identity.turnId; this.saveTask(current);
+    } catch (error) { if (this.closed) return; const current = this.task(task.id); if (!['starting','running','waiting'].includes(current.status)) return; current.status = 'failed'; current.error = (error as Error).message; this.saveTask(current); client.close(); this.active.delete(task.id); void this.drain(); }
+  }
+  private async completed(id: string, result: { status: 'completed' | 'interrupted' | 'failed'; error?: string; tokens?: number }) {
+    if (this.closed) return;
+    const client = this.active.get(id); if (!client) return;
+    try {
+      let task = this.task(id); task.tokens = result.tokens;
+      for (const request of this.requests.get(id) ?? []) if (request.status === 'pending') request.status = 'expired';
+      if (result.status !== 'completed') { task.status = result.status === 'interrupted' ? 'interrupted' : 'failed'; task.error = result.error ?? 'The coding turn was interrupted. Changes are preserved.'; this.saveTask(task); return; }
+      task.status = 'capturing'; this.saveTask(task);
+      const candidate = await captureCandidate(this.project(task.projectId).path, task.worktreePath!, task.id);
+      if (this.closed) return;
+      task = this.task(id);
+      if (candidate) { task.candidateRevision = candidate; task.assurance = { ...emptyAssurance(), status: 'pending', freshness: 'current', revision: candidate }; }
+      task.status = 'review'; this.saveTask(task);
+      if (task.candidateRevision) await this.verify(id);
+      else this.appendMessage(id, { role: 'system', text: 'The turn finished without implementation changes. No candidate or assurance result was manufactured.' });
+    } catch (error) { if (this.closed) return; const task = this.task(id); task.status = 'failed'; task.error = (error as Error).message; this.saveTask(task); }
+    finally { client.close(); this.active.delete(id); void this.drain(); }
+  }
+  async message(id: string, text: string) {
+    const task = this.task(id); const active = this.active.get(id);
+    if (task.workspaceRemoved) throw new ServiceError('This workspace was explicitly removed. Start a new task for further coding.', 409);
+    if (task.model === 'Mentat') throw new ServiceError('This is a verification-only task. Start a coding task from its project.', 409);
+    if (this.taskLocks.has(id)) throw new ServiceError('A candidate operation is in progress. Wait for its result.', 409);
+    if (active && ['running', 'waiting'].includes(task.status)) { await active.send(text); this.appendMessage(id, { role: 'user', text }); return { sent: true }; }
+    if (task.status === 'interrupted') throw new ServiceError('Interrupted work requires runtime reconciliation before resuming. The preserved workspace is available for inspection.', 409);
+    if (!['review', 'accepted', 'failed'].includes(task.status)) throw new ServiceError('This task cannot receive a new turn yet.', 409);
+    this.appendMessage(id, { role: 'user', text }); this.put('nextPrompt', id, text); task.status = 'queued'; task.error = undefined; task.assurance = { ...task.assurance, accepted: false, freshness: 'historical' }; this.saveTask(task); void this.drain(); return { queued: true };
+  }
+  recover(id: string, confirmedStopped: boolean) {
+    const task = this.task(id);
+    if (!confirmedStopped || task.status !== 'interrupted' || this.active.has(id) || this.taskLocks.has(id)) throw new ServiceError('Inspect and confirm the previous operation has stopped before recovery.', 409);
+    this.put('quarantine', id, false); task.status = 'review'; task.error = undefined; task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false };
+    this.appendMessage(id, { role: 'system', text: 'The local operator confirmed that prior work stopped. No earlier command, approval or verification was replayed. Inspect the preserved workspace and send fresh direction or explicitly verify the captured candidate.' });
+    this.saveTask(task); void this.drain(); return task;
+  }
+  archive(id: string) {
+    const task = this.task(id);
+    if (!['review','accepted','failed','canceled'].includes(task.status) || this.active.has(id) || this.taskLocks.has(id) || this.get<boolean>('quarantine', id)) throw new ServiceError('Only settled tasks can be archived.', 409);
+    task.archived = !task.archived; this.saveTask(task); return task;
+  }
+  async cleanup(id: string) {
+    const task = this.task(id);
+    if (!task.archived || !task.worktreePath || this.active.has(id) || this.taskLocks.has(id) || this.get<boolean>('quarantine', id)) throw new ServiceError('Archive and settle the task before workspace cleanup.', 409);
+    this.taskLocks.add(id);
+    try {
+      const expected = join(this.dataDir, 'workspaces', id);
+      if (task.worktreePath !== expected || await realpath(expected) !== expected) throw new ServiceError('Workspace identity changed; cleanup refused.', 409);
+      if (await git(expected, 'status', '--porcelain', '--ignored', '--untracked-files=all')) throw new ServiceError('Workspace contains changed, untracked or ignored files. Inspect and preserve them with your Git tools before cleanup.', 409);
+      await git(this.project(task.projectId).path, 'worktree', 'remove', expected);
+      task.workspaceRemoved = true; task.worktreePath = undefined; this.saveTask(task); return task;
+    } finally { this.taskLocks.delete(id); }
+  }
+  async interrupt(id: string) {
+    const task = this.task(id);
+    if (task.status === 'queued') { task.status = 'canceled'; this.saveTask(task); return { requested: true, executed: true }; }
+    if (task.status === 'verifying') { const op = this.get<string>('operation', id); if (op) return this.bridge.call('verification.cancel', { operationId: op }); }
+    const client = this.active.get(id); if (!client) throw new ServiceError('There is no confirmed active operation to interrupt.', 409);
+    await client.interrupt(); if (!this.closed) this.appendMessage(id, { role: 'system', text: 'Interruption requested. Waiting for the runtime to report its outcome.' }); return { requested: true };
+  }
+  async respond(id: string, requestId: string, decision: 'approved' | 'declined', answers?: Record<string, string>) {
+    const client = this.active.get(id), request = this.requests.get(id)?.find(item => item.id === requestId);
+    if (!client || request?.status !== 'pending') throw new ServiceError('This native request has expired.', 409);
+    await client.respond(requestId, decision, answers); if (this.closed) return { decision }; request.status = decision; const task = this.task(id); task.status = 'running'; this.saveTask(task); return { decision };
+  }
+  async verify(id: string, hostConsent = false, reviewedRevision?: string) {
+    const task = this.task(id); if (!task.candidateRevision) throw new ServiceError('No committed candidate is available.', 409);
+    if (!['review','accepted'].includes(task.status) || this.taskLocks.has(id)) throw new ServiceError('Verification requires an idle, captured candidate.', 409);
+    const project = this.project(task.projectId);
+    if (hostConsent && (project.contract.runner !== 'host' || reviewedRevision !== task.candidateRevision)) throw new ServiceError('The reviewed host candidate or runner changed. Review its full revision again.', 409);
+    const occupied = this.all<Task>('task').filter(item => item.id !== id && (['starting','running','waiting','capturing','verifying'].includes(item.status) || this.get<boolean>('quarantine', item.id))).length;
+    if (occupied >= this.settings().concurrency) { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision }); task.status = 'queued'; this.saveTask(task); return task; }
+    this.taskLocks.add(id); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'starting'; this.saveTask(task);
+    let requested = false;
+    try {
+      project.contract = await this.bridge.call('project.inspect', { repo: project.path, base: task.baseRevision, runner: project.contract.runner }); if (this.closed) return task; this.put('project', project.id, project);
+      if (hostConsent && project.contract.runner !== 'host') throw new ServiceError('The reviewed host runner changed during preparation.', 409);
+      if (project.contract.status !== 'approved') { task.status = 'review'; task.assurance = { ...emptyAssurance(), revision: task.candidateRevision, freshness: 'current', detail: project.contract.detail ?? 'Adopt the exact contract baseline before verification.' }; this.saveTask(task); return task; }
+      if (project.contract.runner === 'host' && !hostConsent) { task.status = 'review'; task.assurance = { ...emptyAssurance(), status: 'pending', revision: task.candidateRevision, freshness: 'current', detail: 'Host verification executes code with your local permissions. Explicit consent is required for this candidate.' }; this.saveTask(task); return task; }
+      const operationId = randomUUID(); this.put('operation', id, operationId);
+      const current = this.task(id);
+      if (current.candidateRevision !== task.candidateRevision || (hostConsent && reviewedRevision !== current.candidateRevision)) throw new ServiceError('Candidate changed during verification preparation.', 409);
+      this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id);
+      requested = true;
+      await this.bridge.call('verification.start', { ...this.scope(project, task), operationId, hostConsent });
+      if (this.closed) return task;
+      task.status = 'verifying'; task.assurance = { ...task.assurance, status: 'running', eligible: false, accepted: false }; this.saveTask(task);
+      this.pollOperation(id, operationId); return task;
+    } catch (error) { if (this.closed) return task; task.status = requested ? 'interrupted' : 'review'; if (requested) this.put('quarantine', id, true); task.assurance = { ...emptyAssurance(), status: 'incomplete', revision: task.candidateRevision, freshness: 'unknown', detail: (error as Error).message }; this.saveTask(task); return task; }
+    finally { this.taskLocks.delete(id); void this.drain(); }
+  }
+  private pollOperation(id: string, operationId: string) {
+    const timer = setTimeout(async () => {
+      this.polling.delete(id); if (this.closed) return;
+      try {
+        const operation = await this.bridge.call('operation.get', { operationId });
+        if (this.closed) return;
+        if (operation.status === 'running' || operation.status === 'cancel_requested') { this.pollOperation(id, operationId); return; }
+        const task = this.task(id); if (this.get<string>('operation', id) !== operationId) return;
+        if (operation.runId && operation.status === 'completed') { const result = await this.bridge.call('runs.get', { runId: operation.runId, revision: task.candidateRevision }); if (this.closed) return; task.assurance = result.assurance; }
+        else task.assurance = { ...emptyAssurance(), status: 'incomplete', detail: operation.error ?? `Verification ${operation.status}; no complete result exists.` };
+        const uncertain = operation.status === 'interrupted' || /termination is not established/i.test(operation.error ?? '');
+        task.status = uncertain ? 'interrupted' : 'review'; this.put('quarantine', id, uncertain); this.saveTask(task); void this.drain();
+      } catch (error) { if (this.closed) return; const task = this.task(id); task.status = 'interrupted'; task.error = `Verification outcome is unknown: ${(error as Error).message}`; this.put('quarantine', id, true); task.assurance.freshness = 'unknown'; this.saveTask(task); }
+    }, 700); this.polling.set(id, timer);
+  }
+  async prepare(kind: 'approval' | 'acceptance', id: string) {
+    const task = kind === 'acceptance' ? this.task(id) : undefined;
+    if (task && (!['review','accepted'].includes(task.status) || this.taskLocks.has(id))) throw new ServiceError('Review requires an idle captured candidate.', 409);
+    const project = this.project(task?.projectId ?? id);
+    if (task && (!task.candidateRevision || !task.assurance.runId)) throw new ServiceError('A verified committed candidate is required.', 409);
+    const scope = this.scope(project, task);
+    const review: DecisionReview = await this.bridge.call(`${kind}.prepare`, { ...scope, ...(task ? { runId: task.assurance.runId } : {}), hostConsent: scope.runner === 'host' });
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    if (kind === 'approval' && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError('Mentat must provide complete committed verification inputs before contract adoption. Upgrade the bridge or inspect this scope externally.', 409);
+    this.decisions.set(review.token, { kind, target: id, review }); return review;
+  }
+  async decide(kind: 'approval' | 'acceptance', id: string, token: string) {
+    const pending = this.decisions.get(token); this.decisions.delete(token);
+    if (!pending || pending.kind !== kind || pending.target !== id || Date.parse(pending.review.expiresAt) < Date.now()) throw new ServiceError('This decision expired. Review the current scope again.', 409);
+    const task = kind === 'acceptance' ? this.task(id) : undefined;
+    if (task && task.candidateRevision !== pending.review.scope.revision) throw new ServiceError('The candidate changed. Review its current evidence.', 409);
+    const currentProject = this.project(task?.projectId ?? id);
+    if (currentProject.contract.runner !== pending.review.scope.runner) throw new ServiceError('The runner changed. Review the current scope.', 409);
+    if (task && (!['review','accepted'].includes(task.status) || this.taskLocks.has(id))) throw new ServiceError('The candidate is no longer idle. Review its current evidence.', 409);
+    if (task) this.taskLocks.add(id);
+    try {
+    const result = await this.bridge.call(`${kind}.commit`, { token });
+    if (this.closed) return result;
+    const project = this.project(task?.projectId ?? id); project.contract = await this.bridge.call('project.inspect', { repo: project.path, base: task?.baseRevision ?? project.baseRevision, runner: project.contract.runner }); if (this.closed) return result; this.put('project', project.id, project);
+    if (task) { task.assurance = result.assurance ?? (await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision })).assurance; if (this.closed) return result; task.status = task.assurance.accepted ? 'accepted' : 'review'; this.saveTask(task); }
+    this.changed(); return result;
+    } finally { if (task) this.taskLocks.delete(id); }
+  }
+  async export(id: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence exists for this task.', 409); const exportId = randomUUID(); const parent = join(this.dataDir, 'exports'); mkdirSync(parent, { recursive: true, mode: 0o700 }); const result = await this.bridge.call('evidence.export', { runId: task.assurance.runId, out: join(parent, exportId) }); return { exportId, path: result.path }; }
+  async compare(id: string, before: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence is available.', 409); return this.bridge.call('evidence.compare', { before, after: task.assurance.runId }); }
+  close() { if (this.closed) return; this.closed = true; if (this.refreshTimer) clearTimeout(this.refreshTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
+}

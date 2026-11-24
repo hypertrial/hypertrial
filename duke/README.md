@@ -1,1 +1,102 @@
-# cockpit
+# Hypertrial Cockpit
+
+A local browser workbench for taking an engineering goal through Codex execution, a captured Git candidate, independent Mentat verification, and explicit human acceptance.
+
+Cockpit v0.1 runs on macOS in a desktop browser (1100px or wider). It keeps the original checkout intact, gives each coding task its own worktree, and preserves candidate commits and verification evidence locally.
+
+## Source setup
+
+Prerequisites:
+
+- Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
+- **Codex CLI 0.153.4**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
+- The bridge-enabled Mentat checkout supplied alongside this repository. An older Mentat CLI without `bridge --stdio` cannot provide assurance to Cockpit.
+- A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
+
+Install the two packages:
+
+```sh
+cd '../mentat-bridge'
+uv sync --locked --extra polaris
+cd '../cockpit'
+pnpm install --frozen-lockfile
+pnpm build
+```
+
+Start Cockpit, pointing at the bridge executable:
+
+```sh
+MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm start
+```
+
+Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser exchanges it for a local session and removes the fragment. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
+
+For the guided demo with Docker, prepare its pinned image first. Mentat does not pull images during verification:
+
+```sh
+docker pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
+```
+
+If using `MENTAT_DOCKER_CONTEXT`, pass the same context to `docker --context <name> pull …`.
+
+For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves the browser on port 5173 and proxies the API to port 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
+
+## First workflow
+
+1. Choose **Create demo project**. This creates a real, disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
+2. Review and approve the exact committed contract inputs and runner. Run baseline verification to see the recorded violation.
+3. Create a coding task, choose a native Codex model and effort, and ask it to repair the defect. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
+4. Inspect the conversation, candidate diff, assumptions, claims, qualification and freshness. Use **Review acceptance** to accept an eligible revision explicitly. Export preserves the evidence as a local archive.
+
+Use **Add repository** to work on your own Git repository. A committed `.mentat` contract can be inspected and adopted. A repository without a contract can still run coding tasks; Cockpit clearly shows that independent assurance is unavailable.
+
+Connections pin the committed `HEAD` as their baseline. Commit the starting state you want to delegate before connecting. Existing uncommitted edits stay in the original checkout and are not copied into task worktrees. Follow-up turns continue from that task’s preserved workspace and captured candidates.
+
+## Execution and recovery
+
+- Up to four tasks can execute or verify at once. Excess work queues. Each coding task retains its chosen model and effort for follow-up turns.
+- Codex runs through its official app-server and a checked native permissions profile. Unsupported confinement blocks launch. Requests that would widen the sandbox are displayed but cannot be approved in v0.1.
+- Docker is the default behavior runner. Changing the runner requires contract adoption again. Host execution requires a separate confirmation showing the full candidate SHA; there is no silent fallback.
+- Closing the browser leaves the local service running. Keep its terminal process alive. Stopping or crashing the service marks unfinished work interrupted on restart. Inspect previous processes and the preserved workspace before confirming recovery; Cockpit never replays uncertain actions or approvals.
+- Settled tasks can be archived. You may explicitly remove an archived, clean task worktree. Changed, untracked or ignored files block removal. Captured candidate refs and evidence remain available afterward.
+- A data directory belongs to one running Cockpit process. Stop that process before starting another against the same directory.
+
+The default private state directory is `~/Library/Application Support/Hypertrial Cockpit`. It contains the SQLite task store, task worktrees, Mentat evidence and exports. Back up the directory together with connected repositories if you need to retain the work. Candidate refs live in the connected repository under `refs/cockpit/tasks/`.
+
+## Configuration
+
+| Variable | Purpose |
+| --- | --- |
+| `MENTAT_BIN` | Bridge-enabled Mentat executable; defaults to `mentat` on `PATH`. |
+| `MENTAT_DOCKER_CONTEXT` | Optional Docker context passed explicitly to Mentat; does not change your default context. |
+| `COCKPIT_DATA_DIR` | Private local state directory. |
+| `PORT` | Loopback service port; defaults to `4310`. |
+| `COCKPIT_ORIGIN` | Exact browser origin; normally inferred from `PORT`, or set to `http://127.0.0.1:5173` by the development script. |
+
+## Checks
+
+```sh
+pnpm typecheck
+pnpm test
+pnpm exec playwright install chromium
+pnpm test:e2e
+pnpm build
+```
+
+`sh scripts/verify` runs the complete Cockpit gate. Browser tests use controlled protocol fixtures; they do not spend model credits. Real integration checks are separate:
+
+```sh
+MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm smoke
+# Uses the signed-in Codex account and spends model credits; requires Terra availability.
+MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm smoke:live
+# Check the default Docker runner after preparing the pinned image.
+MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm exec tsx scripts/smoke.mts --docker
+```
+
+The smoke uses a disposable repository. By default it explicitly consents to host verification; `--docker` uses Docker. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat has its own `scripts/verify` gate and a separate protected Linux proof-checker gate, `scripts/verify-worker`.
+
+## v0.1 boundaries
+
+This is a source-installed, single-user local MVP. It supports Codex and existing committed verification contracts. It does not author specifications, discover unrelated native sessions, publish to GitHub, merge changes, or provide remote/mobile access. Evidence, eligibility, freshness and acceptance are separate states; an old acceptance remains historical when verification authority changes.
+
+See [the product contract](docs/v0.1.md) and [the protocol/interface contract](docs/interfaces.md) for the precise behavior and authority boundaries.

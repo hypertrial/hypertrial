@@ -1,0 +1,65 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdir, realpath, stat, readdir, readFile } from 'node:fs/promises';
+import { join, resolve, basename } from 'node:path';
+
+const exec = promisify(execFile);
+const safeEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Hypertrial Cockpit', GIT_AUTHOR_EMAIL: 'cockpit@localhost', GIT_COMMITTER_NAME: 'Hypertrial Cockpit', GIT_COMMITTER_EMAIL: 'cockpit@localhost' });
+export async function git(repo: string, ...args: string[]) {
+  const { stdout } = await exec('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'commit.gpgsign=false', '-c', 'core.pager=cat', '-C', repo, ...args], { env: safeEnv(), encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+  return stdout.trimEnd();
+}
+export async function assertSafeRepository(repo: string) {
+  const config = await git(repo, 'config', '--local', '--no-includes', '--list');
+  if (/^(?:include(?:if)?\.|filter\.|core\.(?:sshcommand)|diff\..*\.command|merge\..*\.driver|extensions\.worktreeconfig)/im.test(config)) throw new Error('Custom Git filters, includes, helpers or worktree configuration require external review and are not supported in v0.1.');
+  const attributes = await git(repo, 'ls-files', '--', '.gitattributes', '**/.gitattributes');
+  for (const path of attributes.split('\n').filter(Boolean)) {
+    const file = resolve(repo, path);
+    if (!(await realpath(file)).startsWith(repo + '/')) throw new Error('Git attribute file escapes repository');
+    if (/\bfilter\s*=/.test(await readFile(file, 'utf8'))) throw new Error('Git clean/smudge filters are not supported for automatic candidate capture.');
+  }
+  if ((await git(repo, 'ls-files', '--stage')).split('\n').some(line => line.startsWith('160000 '))) throw new Error('Submodules are not supported for v0.1 candidate capture.');
+}
+export async function inspectRepository(path: string) {
+  const repo = await realpath(path);
+  if (!(await stat(repo)).isDirectory()) throw new Error('Choose a repository directory.');
+  if (await realpath(await git(repo, 'rev-parse', '--show-toplevel')) !== repo) throw new Error('Choose the repository root.');
+  await assertSafeRepository(repo);
+  return { path: repo, name: basename(repo), branch: await git(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), baseRevision: await git(repo, 'rev-parse', '--verify', 'HEAD^{commit}') };
+}
+export async function createWorktree(repo: string, base: string, dataDir: string, id: string) {
+  if (!/^[a-f0-9]{40,64}$/.test(base)) throw new Error('An immutable base revision is required.');
+  const parent = join(dataDir, 'workspaces'); await mkdir(parent, { recursive: true, mode: 0o700 });
+  const path = join(parent, id); const branch = `cockpit/${id}`;
+  await assertSafeRepository(repo);
+  let exists = false;
+  try { const actual = await realpath(path); if (actual !== path) throw new Error('Task workspace path changed; inspect it before recovery.'); exists = true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  if (exists) {
+    const registered = (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0');
+    const common = await realpath(await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+    if (!registered.includes(`worktree ${path}`) || await realpath(await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== common || await git(path, 'symbolic-ref', '--quiet', '--short', 'HEAD') !== branch) throw new Error('The preserved workspace does not match this task’s registered Git identity. Inspect it with your Git tools before recovery.');
+    await assertSafeRepository(path);
+    try { await git(path, 'merge-base', '--is-ancestor', base, 'HEAD'); }
+    catch { throw new Error('The preserved workspace no longer descends from this task’s base. Inspect it before recovery.'); }
+    return { path, branch };
+  }
+  if (await git(repo, 'branch', '--list', branch)) throw new Error('The task branch exists without its registered workspace. Inspect and repair it with your Git tools before recovery.');
+  await git(repo, 'worktree', 'add', '-b', branch, path, base);
+  return { path, branch };
+}
+export async function captureCandidate(repo: string, worktree: string, taskId: string) {
+  await assertSafeRepository(worktree);
+  const changes = await git(worktree, 'status', '--porcelain', '--untracked-files=all');
+  if (!changes) return undefined;
+  await git(worktree, 'add', '--all', '--', '.');
+  // Checkpoint commits are local to the task branch; hooks and signing never execute here.
+  await git(worktree, 'commit', '--no-verify', '-m', `Cockpit checkpoint ${taskId}`);
+  const revision = await git(worktree, 'rev-parse', 'HEAD^{commit}');
+  await git(repo, 'update-ref', `refs/cockpit/tasks/${taskId}/${revision}`, revision, '0'.repeat(revision.length));
+  return revision;
+}
+export async function candidateDiff(repo: string, base: string, candidate?: string, worktree?: string) {
+  try { return candidate ? await git(repo, 'diff', '--no-ext-diff', '--no-textconv', base, candidate, '--') : worktree ? await git(worktree, 'diff', '--no-ext-diff', '--no-textconv', base, '--') : ''; }
+  catch { return 'Diff is unavailable or exceeds the 4 MiB display limit. Inspect the preserved worktree with your Git tools.'; }
+}

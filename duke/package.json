@@ -1,0 +1,28 @@
+{
+  "name": "hypertrial-cockpit",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.29.3",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "start": "tsx packages/server/src/index.ts",
+    "build": "pnpm --filter @hypertrial/web build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "check": "sh scripts/verify",
+    "smoke": "tsx scripts/smoke.mts",
+    "smoke:live": "tsx scripts/smoke.mts --live-codex"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.1",
+    "@types/node": "^24.10.0",
+    "tsx": "^4.20.6",
+    "typescript": "~5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "type": "module"
+}
