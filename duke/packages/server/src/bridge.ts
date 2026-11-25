@@ -2,16 +2,23 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { validateBridgeResult } from '@hypertrial/contracts';
 
+const requiredCapabilities = [
+  'initialize', 'project.inspect', 'approval.prepare', 'approval.commit',
+  'verification.start', 'verification.cancel', 'operation.get', 'runs.get',
+  'evidence.export', 'evidence.compare', 'acceptance.prepare', 'acceptance.commit',
+];
+
 export class MentatBridge extends EventEmitter {
   private process?: ChildProcessWithoutNullStreams;
   private next = 0;
   private pending = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
-  private ready?: Promise<void>;
+  private ready?: Promise<any>;
   private buffer = '';
   constructor(private bin: string, private state: string, private dockerContext?: string) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (!this.ready) this.ready = this.connect();
-    await this.ready;
+    const hello = await this.ready;
+    if (method === 'initialize') return hello;
     return validateBridgeResult(method, await this.send(method, params));
   }
   private async connect() {
@@ -39,8 +46,14 @@ export class MentatBridge extends EventEmitter {
     child.on('error', error => { if (this.process === child) this.fail(error); });
     child.on('exit', () => { if (this.process === child) this.fail(new Error('Mentat bridge disconnected; pending decisions are invalid')); });
     try {
-      const hello = await this.send('initialize', { version: 1 });
-      if (hello?.version !== 1 || !Array.isArray(hello.capabilities)) throw new Error('Mentat bridge v1 is required. Install the bridge-enabled Mentat checkout.');
+      let hello: { version: number; capabilities: string[]; instanceId: string };
+      const response = await this.send('initialize', { version: 1 });
+      try { hello = validateBridgeResult('initialize', response); }
+      catch { throw new Error('Mentat bridge returned an invalid v1 initialize response. Install the bridge-enabled Mentat build.'); }
+      if (!hello.instanceId.trim()) throw new Error('Mentat bridge returned an invalid instanceId. Install the bridge-enabled Mentat build.');
+      const missing = requiredCapabilities.filter(method => !hello.capabilities.includes(method));
+      if (missing.length) throw new Error(`Mentat bridge is missing required capabilities: ${missing.join(', ')}.`);
+      return hello;
     } catch (error) { this.fail(error as Error); throw error; }
   }
   private send(method: string, params: Record<string, unknown>): Promise<any> {

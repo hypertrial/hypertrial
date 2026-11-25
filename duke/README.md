@@ -10,23 +10,24 @@ Prerequisites:
 
 - Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
 - **Codex CLI 0.153.4**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
-- The bridge-enabled Mentat checkout supplied alongside this repository. An older Mentat CLI without `bridge --stdio` cannot provide assurance to Cockpit.
+- The bridge-enabled Mentat wheel pinned by source revision and SHA-256 for this pairing. The package version alone is insufficient to identify the wheel.
 - A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
 
-Install the two packages:
+From the pinned Mentat checkout, verify the wheel digest against the pairing record and install it with that checkout's locked Python 3.12 dependencies. Use absolute paths for both variables.
 
 ```sh
-cd '../mentat-bridge'
-uv sync --locked --extra polaris
-cd '../cockpit'
-pnpm install --frozen-lockfile
-pnpm build
+shasum -a 256 "$MENTAT_WHEEL"
+UV_PROJECT_ENVIRONMENT="$MENTAT_ENV" uv sync --locked --no-dev --no-install-project --python 3.12
+uv pip install --python "$MENTAT_ENV/bin/python" --no-deps "$MENTAT_WHEEL"
+export MENTAT_BIN="$MENTAT_ENV/bin/mentat"
 ```
 
-Start Cockpit, pointing at the bridge executable:
+From the Cockpit checkout, install and start the application with that executable selected.
 
 ```sh
-MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm start
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start
 ```
 
 Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser exchanges it for a local session and removes the fragment. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
@@ -87,11 +88,11 @@ pnpm build
 `sh scripts/verify` runs the complete Cockpit gate. Browser tests use controlled protocol fixtures; they do not spend model credits. Real integration checks are separate:
 
 ```sh
-MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm smoke
+pnpm smoke
 # Uses the signed-in Codex account and spends model credits; requires Terra availability.
-MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm smoke:live
+pnpm smoke:live
 # Check the default Docker runner after preparing the pinned image.
-MENTAT_BIN="$(cd ../mentat-bridge && pwd)/.venv/bin/mentat" pnpm exec tsx scripts/smoke.mts --docker
+pnpm exec tsx scripts/smoke.mts --docker
 ```
 
 The smoke uses a disposable repository. By default it explicitly consents to host verification; `--docker` uses Docker. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat has its own `scripts/verify` gate and a separate protected Linux proof-checker gate, `scripts/verify-worker`.
