@@ -45,3 +45,34 @@ test('monitors an opted-in session and follows the actual page offsets', async (
   await expect(page.getByText('Unavailable: proof qualification details')).toBeVisible();
   expect(methods.every(method => method === 'GET')).toBe(true);
 });
+
+test('retries a failed reading on the same unexpired snapshot', async ({ page }) => {
+  const readings: string[] = [];
+  let summaries = 0;
+  await page.route('**/api/v1/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.replace('/api/v1', '');
+    if (path === '/events') return route.abort();
+    if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, mentatSessionMonitoring: true } });
+    if (path === '/mentat-session') {
+      summaries++;
+      return route.fulfill({ json: { status: 'available', snapshotId: 'same-snapshot', serverId: 'server', storeId: 'store', sessionId: 'session', observedAt: 1806080400, expiresAt: 2806080430, revision: 'revision', base: 'base', lifecycle: 'paused', controller: 'unavailable', freshness: 'current', counts: { jobs: 1, findings: 0, evidence: 0 } } });
+    }
+    if (path === '/mentat-session/jobs') {
+      readings.push(`${request.method()} ${url.searchParams.get('snapshot')} ${url.searchParams.get('offset')}`);
+      if (readings.length === 1) return route.fulfill({ status: 503, json: { error: 'Temporary readings failure' } });
+      return route.fulfill({ json: { snapshotId: 'same-snapshot', resource: 'jobs', offset: 0, total: 1, nextOffset: null, omissions: 0, items: [{ id: 'recovered-job', status: 'queued', unavailableFields: [] }] } });
+    }
+    return route.fulfill({ status: 400, json: { error: 'Unexpected request' } });
+  });
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Mentat session' }).click();
+  await expect(page.getByRole('alert')).toContainText('Couldn’t load these readings');
+  await page.getByRole('button', { name: 'Retry readings' }).click();
+  await expect(page.getByText('recovered-job')).toBeVisible();
+  await expect(page.getByRole('alert')).toBeHidden();
+  expect(readings).toEqual(['GET same-snapshot 0', 'GET same-snapshot 0']);
+  expect(summaries).toBe(1);
+});

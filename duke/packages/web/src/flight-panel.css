@@ -1,0 +1,474 @@
+.flight-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+
+.flight-board, .flight-inspector {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.flight-workspace.has-inspector .flight-board {
+  display: none;
+}
+
+.flight-board-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 28px clamp(18px, 2.25vw, 36px) 32px;
+  scrollbar-gutter: stable;
+}
+
+.board-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.board-heading h1 {
+  font-size: 1.75rem;
+  letter-spacing: -.025em;
+}
+
+.board-toolbar, .board-filters, .panel-readiness {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.board-toolbar {
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.board-filters {
+  gap: 4px;
+}
+
+.board-filters a, .board-filters button {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 7px 9px;
+  font-size: var(--type-small);
+  font-weight: 600;
+}
+
+.board-filters :is(a, button):hover {
+  color: var(--text);
+  background: var(--soft);
+}
+
+.board-filters :is([aria-current="page"], [aria-pressed="true"], .active) {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--line);
+}
+
+.board-project-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+}
+
+.board-project-filter select, select.board-project-filter {
+  width: auto;
+  max-width: min(100%, 15rem);
+  margin: 0;
+  padding: 6px 9px;
+  font-size: var(--type-small);
+}
+
+.panel-readiness {
+  position: relative;
+  gap: 7px 14px;
+  color: var(--muted);
+  font-size: var(--type-small);
+}
+
+.topbar > .panel-readiness, .readiness-indicator {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.readiness-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.readiness-indicator .readiness-dot {
+  margin: 0;
+}
+
+.readiness-disclosure summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.readiness-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.readiness-disclosure summary:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+}
+
+.readiness-disclosure[open] .readiness-chevron {
+  transform: rotate(90deg);
+}
+
+.readiness-disclosure p {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 8px);
+  left: 0;
+  width: max-content;
+  max-width: min(22rem, 100%);
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+}
+
+.sidebar-bottom {
+  margin-top: auto;
+}
+
+.flight-table {
+  table-layout: fixed;
+  width: 100%;
+  border-spacing: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.flight-table th,
+.flight-table td {
+  padding: 12px clamp(7px, .85vw, 14px);
+  text-align: left;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.flight-table th {
+  background: var(--soft);
+  color: var(--muted);
+  font-size: var(--type-small);
+  font-weight: 600;
+}
+
+.flight-table th:first-child {
+  width: 36%;
+  border-top-left-radius: 8px;
+}
+
+.flight-table th:nth-child(2) {
+  width: 20%;
+}
+
+.flight-table th:nth-child(3) {
+  width: 21%;
+}
+
+.flight-table th:last-child {
+  border-top-right-radius: 8px;
+}
+
+.flight-table td {
+  border-top: 1px solid var(--line);
+  font-size: var(--type-control);
+}
+
+.flight-table tbody tr {
+  position: relative;
+}
+
+.flight-table tbody tr:hover td,
+.flight-table tbody tr:focus-within td,
+.flight-table tbody tr:has(a[aria-current]) td {
+  background: var(--soft);
+}
+
+.flight-table tbody tr:has(a[aria-current]) td:first-child {
+  box-shadow: inset 3px 0 var(--blue);
+}
+
+.flight-table tbody tr:last-child td:first-child {
+  border-bottom-left-radius: 8px;
+}
+
+.flight-table tbody tr:last-child td:last-child {
+  border-bottom-right-radius: 8px;
+}
+
+.board-task-identity {
+  display: block;
+  font-size: var(--type-body);
+  font-weight: 650;
+}
+
+.board-task-identity > a::after {
+  /* Extend the existing link without adding another keyboard stop. */
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.board-task-identity small, .flight-table td small {
+  display: block;
+  color: var(--muted);
+  font-size: var(--type-small);
+  font-weight: 400;
+  margin-top: 3px;
+}
+
+.board-action {
+  color: var(--muted);
+  font-weight: 550;
+}
+
+.board-action.needs-attention, .board-phase.phase-waiting {
+  color: var(--warning);
+}
+
+.board-phase.phase-failed, .board-phase.phase-interrupted {
+  color: var(--danger);
+}
+
+.board-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.project-contract-details {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+}
+
+.project-contract-details summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.project-contract-details:last-of-type {
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.flight-table .status {
+  white-space: normal;
+}
+
+.flight-inspector {
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.flight-inspector .task-header {
+  align-items: flex-start;
+  padding: 16px 22px;
+}
+
+.flight-inspector .title-row {
+  gap: 5px 9px;
+}
+
+.flight-inspector .detail-top {
+  flex: none;
+  height: auto;
+  min-height: 48px;
+  background: var(--surface);
+}
+
+.flight-inspector .tabs {
+  height: auto;
+  min-width: 0;
+  gap: 14px;
+}
+
+.flight-inspector .tabs button {
+  height: auto;
+  padding: 12px 5px;
+}
+
+.flight-inspector .detail-scroll {
+  min-height: 0;
+  scrollbar-gutter: stable;
+}
+
+.flight-inspector .task-page > .error {
+  margin: 10px 20px;
+  flex: none;
+  max-height: min(22dvh, 8rem);
+  overflow: auto;
+}
+
+.flight-inspector .inspector-expand {
+  display: none;
+}
+
+.inspector-controls {
+  padding: 18px 22px 24px;
+}
+
+.inspector-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.inspector-facts > div {
+  min-width: 0;
+  padding: 11px 12px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.inspector-facts dt {
+  font-size: var(--type-small);
+  color: var(--muted);
+}
+
+.inspector-facts dd {
+  margin: 4px 0 0;
+  font-weight: 550;
+}
+
+.inspector-facts dd small {
+  display: block;
+  color: var(--muted);
+  font-size: var(--type-small);
+  font-weight: 400;
+}
+
+.inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.inspector-requests {
+  margin-bottom: 16px;
+}
+
+.inspector-request-title {
+  font-size: var(--type-heading);
+}
+
+.inspector-requests .request {
+  margin: 6px 0;
+  padding: 12px;
+}
+
+.inspector-details {
+  border-top: 1px solid var(--line);
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+
+.inspector-details summary {
+  cursor: pointer;
+  font-size: var(--type-control);
+  font-weight: 600;
+}
+
+.inspector-details dt {
+  color: var(--muted);
+}
+
+.inspector-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.inspector-composer {
+  margin: 0 0 14px;
+}
+
+.inspector-composer label {
+  position: static;
+  clip: auto;
+  margin: 0;
+  padding: 10px 14px 0;
+}
+
+.inspector-composer .composer-footer {
+  margin-top: 8px;
+  justify-content: flex-end;
+}
+
+.inspector-composer textarea {
+  min-height: 4rem;
+}
+
+.flight-inspector .assurance-summary {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.flight-inspector .assurance-summary > div {
+  padding: 12px 14px;
+}
+
+.flight-inspector .detail-scroll > .section-actions {
+  padding: 14px 20px;
+}
+
+.flight-inspector .message {
+  margin-inline: 22px;
+}
+
+.connection-banner .text-button {
+  display: inline-flex;
+}
+
+@media (min-width: 1440px) {
+  .flight-workspace.has-inspector {
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+  }
+
+  .flight-workspace.has-inspector .flight-board {
+    display: flex;
+  }
+
+  .flight-workspace.has-inspector .flight-inspector {
+    border-left: 1px solid var(--line);
+  }
+
+  .flight-workspace.has-inspector.is-expanded {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .flight-workspace.has-inspector.is-expanded .flight-board {
+    display: none;
+  }
+
+  .flight-inspector .inspector-expand {
+    display: inline-flex;
+    flex: none;
+  }
+}

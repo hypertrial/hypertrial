@@ -97,14 +97,15 @@ for (const theme of ['light', 'dark'] as const) {
     await tabTo(page, dialog.getByRole('button', { name: 'Start task' }));
     await page.keyboard.press('Enter');
     await expect(page.getByRole('heading', { name: 'Repair clamp' })).toBeVisible();
-    await expect(page.getByText('Candidate captured')).toBeVisible();
-    await expect(page.getByText('+ new', { exact: true })).toBeVisible();
     const changes = page.getByRole('tab', { name: 'Changes' });
-    await tabTo(page, changes);
+    await tabTo(page, page.getByRole('tab', { name: 'Controls' }));
     await page.keyboard.press('ArrowRight');
-    await expect(page.getByRole('tab', { name: 'Assurance' })).toBeFocused();
+    await expect(changes).toBeFocused();
+    await expect(page.getByText('+ new', { exact: true })).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('tab', { name: 'Evidence' })).toBeFocused();
     await expect(page.getByText('Implementation respects upper bound')).toBeVisible();
-    await expect(page.getByText('current', { exact: true })).toBeVisible();
+    await expect(page.getByRole('tabpanel', { name: 'Evidence' }).getByText('current', { exact: true })).toBeVisible();
     const review = page.getByRole('button', { name: 'Review acceptance' });
     await expect(review).toBeEnabled();
     await tabTo(page, review);
@@ -117,7 +118,7 @@ for (const theme of ['light', 'dark'] as const) {
     await page.keyboard.press('Enter');
     await expect(dialog).toBeHidden();
     await expect(page.getByRole('button', { name: 'Review acceptance' })).toBeDisabled();
-    await expect(page.getByText('accepted', { exact: true })).toBeVisible();
+    await expect(page.locator('.assurance-summary > div').filter({ hasText: 'Accepted' })).toContainText('Yes');
     expect(calls).toEqual([
       { path: '/projects', body: { path: '/tmp/clamp' } },
       { path: '/projects/p1/approval/prepare', body: null },

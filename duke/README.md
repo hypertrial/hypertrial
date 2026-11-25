@@ -44,10 +44,12 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 
 ## First workflow
 
-1. Choose **Create demo project**. This creates a real, disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
-2. Choose **Review contract** to see the claims and where verification runs. Expand **Verification inputs** to inspect the committed files and **Exact scope** to see the full revision and contract digest. Choose **Approve contract**, then run baseline verification to see the recorded violation.
-3. Create a coding task, choose a native Codex model and effort, and ask it to repair the defect. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
-4. Inspect the conversation, candidate diff, assumptions, claims, qualification and freshness. Use **Review acceptance** to accept an eligible revision explicitly. Export preserves the evidence as a local archive.
+1. Choose **Create demo project**. This creates a disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
+2. In the project, choose **Review contract** to see the claims and where verification runs. Expand **Verification inputs** for the committed files and **Exact scope** for the full revision and contract digest. After approval, run baseline verification to see the recorded violation.
+3. Choose **New task**, select a Codex model and effort, and describe the repair. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
+4. Open the task from the board. Use **Controls** for pending requests and task actions, **Changes** for the candidate diff, **Evidence** for verification and acceptance, and **Log** for the conversation. **Review acceptance** opens a scoped review of an eligible revision. **Export** saves its evidence locally.
+
+The board shows execution phase, verification, and the next action for each task. Filter by project or by **Needs attention**, **Active**, or **Settled**. At desktop widths of 1440px and up, the board stays beside the selected task. At narrower supported widths, use **Back to board** to return to the same view. Open a readiness check in the top bar to see its details when it needs attention.
 
 Use **Add repository** to work on your own Git repository. A committed `.mentat` contract can be inspected and adopted. A repository without a contract can still run coding tasks; Cockpit clearly shows that independent assurance is unavailable.
 

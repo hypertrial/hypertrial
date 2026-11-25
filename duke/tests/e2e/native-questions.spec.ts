@@ -23,6 +23,10 @@ test('native multi-question request sends every answer under its own ID', async 
   await page.getByLabel('What is the reason?').fill('  ');
   await expect(send).toBeDisabled();
   await page.getByLabel('What is the reason?').fill('Test safely');
+  await page.getByRole('tab', { name: 'Log' }).click();
+  await page.getByRole('tab', { name: 'Controls' }).click();
+  await expect(page.getByLabel('Which environment?')).toHaveValue('dev');
+  await expect(page.getByLabel('What is the reason?')).toHaveValue('Test safely');
   await expect(send).toBeEnabled(); await send.click();
   await expect.poll(() => payload).toEqual({ decision: 'approved', answers: { q1: 'dev', q2: 'Test safely' } });
 });

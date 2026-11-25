@@ -45,11 +45,13 @@ for (const { theme, scheme } of [
     });
     await page.goto('/tasks/t');
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.getByRole('tab', { name: 'Log' }).click();
     await expect(page.locator('.message-body')).toBeVisible();
-    await page.getByRole('tab', { name: 'Assurance' }).click();
+    const messageContrast = await contrast(page.locator('.message-body'));
+    expect(messageContrast.ratio, `message: ${JSON.stringify(messageContrast)}`).toBeGreaterThanOrEqual(4.5);
+    await page.getByRole('tab', { name: 'Evidence' }).click();
     const checks: [string, Locator][] = [
       ['task heading', page.getByRole('heading', { name: 'Review candidate' })],
-      ['message', page.locator('.message-body')],
       ['verification status', page.locator('.assurance-summary .status-fail')],
       ['freshness', page.locator('.assurance-summary strong').filter({ hasText: 'historical' })],
       ['qualification', page.locator('.assurance-summary strong').filter({ hasText: 'qualified' })],

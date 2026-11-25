@@ -22,9 +22,13 @@ test('empty workspace distinguishes missing prerequisites and disables task crea
   await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [], readiness: [{ id: 'codex', label: 'Codex', status: 'missing', detail: 'Install Codex' }] });
   await page.goto('/');
   await expect(page.getByText('No tasks yet')).toBeVisible();
-  await expect(page.getByText('Install Codex')).toBeVisible();
+  await expect(page.getByText('Codex: missing')).toBeVisible();
+  const readiness = page.getByText('Codex: missing', { exact: true });
+  await readiness.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Install Codex', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'New task', exact: true }).first()).toBeDisabled();
-  await expect(page.getByText(/Live updates are disconnected/)).toBeVisible();
+  await expect(page.getByText(/Live updates paused/)).toBeVisible();
 });
 
 test('repository and task dialogs validate required input and surface server errors', async ({ page }) => {
@@ -51,15 +55,16 @@ test('repository and task dialogs validate required input and surface server err
 
 test('pending native request and historical failing assurance stay distinct from execution', async ({ page }) => {
   await mock(page); await page.goto('/tasks/t1');
-  await expect(page.getByText('Candidate captured')).toBeVisible();
   await expect(page.getByText('Run tests?')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+  await page.getByRole('tab', { name: 'Changes' }).click();
   await expect(page.getByText('+ new')).toBeVisible();
-  await page.getByRole('tab', { name: 'Assurance' }).click();
-  await expect(page.getByText('historical')).toBeVisible();
+  await page.getByRole('tab', { name: 'Evidence' }).click();
+  await expect(page.getByRole('tabpanel', { name: 'Evidence' }).getByText('historical', { exact: true })).toBeVisible();
   await expect(page.getByText('Model passed')).toBeVisible();
   await expect(page.getByText('Implementation violates upper bound')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Review acceptance' })).toBeDisabled();
+  await page.getByRole('tab', { name: 'Controls' }).click();
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
   await expect(page.getByText('Simulated request failure')).toBeVisible();
   await expect(page.getByText('Run tests?')).toBeVisible();
@@ -77,7 +82,7 @@ for (const theme of ['light', 'dark'] as const) for (const width of [1280, 1440,
     await page.setViewportSize({ width, height: 900 });
     await mock(page, { ...snapshot, settings: { ...snapshot.settings, theme } });
     await page.goto('/');
-    await expect(page.getByText('Permission needed')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Repair clamp, Respond to request' })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     await page.screenshot({ path: info.outputPath(`workbench-${theme}-${width}.png`), fullPage: true });
     await page.keyboard.press('Meta+k');
