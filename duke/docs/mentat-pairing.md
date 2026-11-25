@@ -27,6 +27,7 @@ Run `pnpm exec tsx scripts/smoke.mts --live-codex --docker` in Cockpit with `MEN
 
 - Acceptance receipt SHA-256 `c1e41965d35c6e21391c46c016533a87cd9af3ed96c3d8b0437ec7ea9c732832`, recorded by the smoke's explicit decision flow with `cockpit_local_operator` local-session provenance.
 - Exported manifest SHA-256 `669c6cdf987e3f8c38c629a4cf3237c0862be4824c8ea752527e354d5bdb4015`, equal to the repaired run's stored manifest.
+- The retained run bundles, acceptance receipt, and export are in the local `output/mentat-pair/b769734/` evidence directory.
 - The first Docker attempt stopped before the baseline because the context and Colima spelled the same socket differently. The passing retry used the exact endpoint reported by Colima with guest host mounts checked as absent.
 
 ## Gates

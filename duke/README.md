@@ -105,7 +105,18 @@ See [the product contract](docs/v0.1.md) and [the protocol/interface contract](d
 
 ### Optional Mentat session monitoring
 
-To observe a separately started Mentat integration session, set
-`COCKPIT_MENTAT_SESSION_FILE` to its absolute private rendezvous file path before
-starting Cockpit. See [the interface guide](docs/interfaces.md#mentat-session-monitoring)
-for the required file permissions and read-only monitoring behavior.
+To observe a saved session, start its Mentat integration server from the pinned
+environment. Set `REPO` to the absolute repository path and `SESSION_ID` to its
+saved session ID.
+
+```sh
+MENTAT_CONNECTION_DIR=$(mktemp -d /private/tmp/mentat-cockpit-XXXXXXXX)
+printf '%s\n' "$MENTAT_CONNECTION_DIR/session.json"
+"$MENTAT_BIN" integration serve --repo "$REPO" --session "$SESSION_ID" \
+  --connection-file "$MENTAT_CONNECTION_DIR/session.json"
+```
+
+In the Cockpit terminal, set `COCKPIT_MENTAT_SESSION_FILE` to the printed absolute
+path before running `pnpm start`, then open **Mentat session**. See the
+[interface guide](docs/interfaces.md#mentat-session-monitoring) for file permissions
+and snapshot behavior.

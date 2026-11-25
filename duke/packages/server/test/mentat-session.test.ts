@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -122,6 +122,64 @@ describe('Mentat session monitoring API', () => {
       }
       expect(requests).toBe(3);
     } finally { server.close(); await new Promise<void>(resolve => upstream.close(() => resolve())); }
+  });
+
+  it('resets expired snapshots without forwarding and reacquires after a server restart', async () => {
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const root = mkdtempSync(join('/private/tmp', 'cockpit-generation-')); dirs.push(root);
+    const file = join(root, 'connection.json');
+    async function startGeneration(id: string) {
+      const requests: string[] = [];
+      const upstream = createServer((req, res) => {
+        requests.push(req.url!);
+        const common = { api_version: 1, server_id: id, store_id: 'store', session_id: 'session' };
+        const value = req.url === '/v1/snapshot'
+          ? { ...common, snapshot_id: `snapshot-${id}`, observed_at: clock / 1000, expires_at: clock / 1000 + 30, session: { id: 'session', status: 'paused', head: 'revision', base: 'base', controller: { availability: 'unavailable' } }, freshness: { status: 'unknown' }, counts: { jobs: 1, findings: 0, evidence: 0 } }
+          : { ...common, snapshot_id: `snapshot-${id}`, resource: 'jobs', offset: 0, total: 1, next_offset: null, items: [{ id: `job-${id}`, status: 'queued', freshness: 'unknown', unavailable_fields: [] }] };
+        res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value));
+      });
+      upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+      const address = upstream.address(); if (!address || typeof address === 'string') throw new Error('missing address');
+      return { upstream, requests, connection: { api_version: 1, base_url: `http://127.0.0.1:${address.port}`, capability: (id === 'first' ? 'A' : 'B').repeat(43), server_id: id, session_id: 'session' } };
+    }
+    const first = await startGeneration('first');
+    const second = await startGeneration('second');
+    const publish = (connection: object) => {
+      const replacement = join(root, 'replacement');
+      writeFileSync(replacement, JSON.stringify(connection), { mode: 0o600 });
+      renameSync(replacement, file);
+    };
+    publish(first.connection);
+    const { server, req } = setup(file);
+    const close = (upstream: typeof first.upstream) => new Promise<void>(resolve => upstream.close(() => resolve()));
+    try {
+      const cookie = await login(req);
+      const summary = () => req('/api/v1/mentat-session', { headers: { cookie } });
+      const page = (id: string) => req(`/api/v1/mentat-session/jobs?snapshot=${id}&offset=0`, { headers: { cookie } });
+      expect(await (await summary()).json()).toMatchObject({ status: 'available', snapshotId: 'snapshot-first' });
+      expect(await (await page('snapshot-first')).json()).toMatchObject({ items: [{ id: 'job-first' }] });
+      clock += 30001;
+      const countBeforeExpiry = first.requests.length;
+      const expired = await page('snapshot-first');
+      expect(expired.status).toBe(409);
+      expect(await expired.json()).toEqual({ error: 'Mentat snapshot expired or changed. Refresh the session.' });
+      expect(first.requests).toHaveLength(countBeforeExpiry);
+      expect(await (await summary()).json()).toMatchObject({ status: 'available', snapshotId: 'snapshot-first' });
+      await close(first.upstream);
+      publish(second.connection);
+      const replaced = await page('snapshot-first');
+      expect(replaced.status).toBe(409);
+      expect(await replaced.json()).toEqual({ error: 'Mentat snapshot expired or changed. Refresh the session.' });
+      expect(second.requests).toEqual([]);
+      expect(await (await summary()).json()).toMatchObject({ status: 'available', snapshotId: 'snapshot-second', serverId: 'second' });
+      expect(await (await page('snapshot-second')).json()).toMatchObject({ snapshotId: 'snapshot-second', items: [{ id: 'job-second' }] });
+      expect(second.requests).toEqual(['/v1/snapshot', '/v1/snapshots/snapshot-second/jobs?offset=0&limit=25']);
+    } finally {
+      server.close();
+      if (first.upstream.listening) await close(first.upstream);
+      await close(second.upstream);
+    }
   });
 
   const python = '/Volumes/Mac SSD/hypertrial/mentat-cockpit-qualification/dist/mentat-qualification/d7931bfa425163f78f3541dedb9430318799251d/venv/bin/python';
