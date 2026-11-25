@@ -46,4 +46,107 @@ function Request({item, busy, decide}: {item: ApprovalRequest; busy: boolean; de
  <div className="section-actions"><button className="button secondary" disabled={busy} onClick={() => decide('declined')}>Decline</button><button className="button primary" disabled={busy || item.canApprove === false || (item.kind === 'question' && !complete)} onClick={() => decide('approved',item.kind === 'question' ? answers : undefined)}>{item.kind === 'question' ? 'Send answer' : 'Approve'}</button></div></div>;
 }
 
-export function DecisionDialog({ review, error, close, confirm, returnFocus }: {returnFocus?: HTMLElement | null; review: DecisionReview; error?: unknown; close: () => void; confirm: () => void | Promise<void>}) { const [pending,setPending]=useState(false); return <Dialog title={review.kind === 'approval' ? 'Review contract approval' : 'Review candidate acceptance'} close={close} returnFocus={returnFocus}><p className="dialog-copy">{review.detail}</p><dl className="review-scope"><div><dt>Repository</dt><dd>{review.scope.repo}</dd></div><div><dt>Base</dt><dd>{review.scope.base}</dd></div>{review.scope.revision && <div><dt>Revision</dt><dd>{review.scope.revision}</dd></div>}<div><dt>Contract digest</dt><dd>{review.scope.digest}</dd></div><div><dt>Runner</dt><dd>{review.scope.runner}</dd></div><div><dt>Review expires</dt><dd>{date(review.expiresAt)}</dd></div></dl>{review.artifacts?.length ? <section className="review-artifacts"><h3>Exact committed verification inputs</h3>{review.artifacts.map(file => <details key={file.path}><summary><code>{file.path}</code></summary><pre>{file.content}</pre>{file.truncated && <p role="alert">This input is truncated and cannot be approved here.</p>}</details>)}</section> : null}{review.files?.length ? <><h3>Files in scope</h3><ul>{review.files.map(f => <li key={f}><code>{f}</code></li>)}</ul></> : null}<ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={close}>Cancel</button><button className="button primary" disabled={pending || review.artifacts?.some(file => file.truncated)} onClick={async () => { if(pending)return;setPending(true);try{await confirm();}finally{setPending(false);} }}>{pending ? 'Submitting…' : review.kind === 'approval' ? 'Approve contract' : 'Accept candidate'}</button></div></Dialog>; }
+function readExecutionSummary(content: string) {
+  try {
+    const summary = JSON.parse(content);
+    if (typeof summary?.lean_runs_on_host !== 'boolean' || !Array.isArray(summary.claims_and_checks)) return;
+    const claims = (summary.claims_and_checks as { id?: unknown; statement?: unknown; assumptions?: unknown }[])
+      .flatMap(claim => typeof claim?.id === 'string' && typeof claim.statement === 'string'
+        ? [{ id: claim.id, statement: claim.statement, assumptions: Array.isArray(claim.assumptions)
+          ? claim.assumptions.filter((assumption): assumption is string => typeof assumption === 'string') : [] }]
+        : []);
+    return { claims, leanRunsOnHost: summary.lean_runs_on_host as boolean };
+  } catch {
+    return undefined;
+  }
+}
+
+export function DecisionDialog({ review, error, close, confirm, returnFocus }: {
+  returnFocus?: HTMLElement | null; review: DecisionReview; error?: unknown; close: () => void; confirm: () => void | Promise<void>;
+}) {
+  const [pending, setPending] = useState(false);
+  const approval = review.kind === 'approval';
+  const artifacts = review.artifacts ?? [];
+  const incomplete = artifacts.some(file => file.truncated) || (approval && artifacts.length === 0);
+  // Mentat appends the derived summary after the committed files.
+  const lastArtifact = artifacts.at(-1);
+  const execution = approval && lastArtifact?.path === 'Execution summary (derived)' && !lastArtifact.truncated
+    ? readExecutionSummary(lastArtifact.content) : undefined;
+  const inputs = execution ? artifacts.slice(0, -1) : artifacts;
+  const hostRunner = review.scope.runner === 'host';
+  const repository = review.scope.repo.split('/').filter(Boolean).at(-1) ?? review.scope.repo;
+  const scope = <dl className="review-scope">
+    <div><dt>Repository</dt><dd>{review.scope.repo}</dd></div>
+    <div><dt>Base revision</dt><dd>{review.scope.base}</dd></div>
+    {review.scope.revision && <div><dt>Revision</dt><dd>{review.scope.revision}</dd></div>}
+    <div><dt>Contract digest</dt><dd>{review.scope.digest}</dd></div>
+    <div><dt>Runner</dt><dd>{review.scope.runner}</dd></div>
+    <div><dt>Review expires</dt><dd>{date(review.expiresAt)}</dd></div>
+  </dl>;
+  const inputFiles = inputs.map(file => <details key={file.path}>
+    <summary><code>{file.path}</code></summary>
+    <pre>{file.content}</pre>
+    {file.truncated && <p>This input is truncated.</p>}
+  </details>);
+  const filesInScope = review.files?.length ? <>
+    <h3>Files in scope</h3>
+    <ul>{review.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
+  </> : null;
+  const actions = <div className="dialog-actions">
+    <button className="button secondary" onClick={close}>Cancel</button>
+    <button className="button primary" disabled={pending || incomplete} onClick={async () => {
+      if (pending) return;
+      setPending(true);
+      try { await confirm(); } finally { setPending(false); }
+    }}>
+      {pending ? 'Submitting…' : approval ? 'Approve contract' : 'Accept candidate'}
+    </button>
+  </div>;
+  return <Dialog title={approval ? 'Review contract' : 'Review candidate acceptance'} close={close}
+    returnFocus={returnFocus} className={approval ? 'approval-dialog' : undefined}>
+    {approval ? <>
+      <div className="approval-body">
+        <p className="approval-context">Approve these checks for <strong>{repository}</strong>.</p>
+        {execution?.claims.length ? <section className="approval-claims">
+          <h3>What Mentat will check</h3>
+          <ul>{execution.claims.map(claim => <li key={claim.id}>
+            <span>{claim.statement}</span>
+            {claim.assumptions.map((assumption, index) => <p key={index}><strong>Assumption</strong> {assumption}</p>)}
+          </li>)}</ul>
+        </section> : null}
+        <section className="approval-runner">
+          <h3>Where verification runs</h3>
+          {hostRunner
+            ? <p className="approval-warning">Host. Verification may execute code on this machine with your local account’s permissions.</p>
+            : <p>Docker for behavior checks.{execution?.leanRunsOnHost && <> <strong className="approval-warning">Lean proofs run on this machine.</strong></>}</p>}
+        </section>
+        {incomplete && <p role="alert" className="error">Complete verification inputs are required to approve this contract.</p>}
+        {(inputs.length > 0 || execution) && <details className="approval-disclosure review-artifacts">
+          <summary>Verification inputs ({inputs.length} {inputs.length === 1 ? 'file' : 'files'})</summary>
+          {inputFiles}
+          {execution && <details><summary>Execution summary</summary><pre>{lastArtifact?.content}</pre></details>}
+        </details>}
+        <details className="approval-disclosure">
+          <summary>Exact scope</summary>
+          <p className="dialog-copy">{review.detail}</p>
+          {scope}
+          {filesInScope}
+        </details>
+      </div>
+      <div className="approval-footer">
+        <ErrorNotice error={error} tabIndex={0}/>
+        <div className="approval-footer-row">
+          <p>Expires <time dateTime={review.expiresAt}>{date(review.expiresAt)}</time></p>
+          {actions}
+        </div>
+      </div>
+    </> : <>
+      <p className="dialog-copy">{review.detail}</p>
+      {scope}
+      {inputs.length > 0 && <section className="review-artifacts"><h3>Exact committed verification inputs</h3>{inputFiles}</section>}
+      {filesInScope}
+      <ErrorNotice error={error}/>
+      {actions}
+    </>}
+  </Dialog>;
+}

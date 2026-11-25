@@ -45,7 +45,7 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 ## First workflow
 
 1. Choose **Create demo project**. This creates a real, disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
-2. Review and approve the exact committed contract inputs and runner. Run baseline verification to see the recorded violation.
+2. Choose **Review contract** to see the claims and where verification runs. Expand **Verification inputs** to inspect the committed files and **Exact scope** to see the full revision and contract digest. Choose **Approve contract**, then run baseline verification to see the recorded violation.
 3. Create a coding task, choose a native Codex model and effort, and ask it to repair the defect. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
 4. Inspect the conversation, candidate diff, assumptions, claims, qualification and freshness. Use **Review acceptance** to accept an eligible revision explicitly. Export preserves the evidence as a local archive.
 

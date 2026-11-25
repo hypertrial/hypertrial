@@ -19,7 +19,10 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     const body = request.postDataJSON();
     calls.push({ path, body });
     if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }
-    if (path === '/projects/p1/approval/prepare') return route.fulfill({ json: { token: 'contract-review-token', kind: 'approval', scope: { repo: '/tmp/clamp', base, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect the committed contract', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.json', content: 'fixture committed contract' }] } });
+    if (path === '/projects/p1/approval/prepare') return route.fulfill({ json: { token: 'contract-review-token', kind: 'approval', scope: { repo: '/tmp/clamp', base, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect the committed contract', expiresAt: '2099-01-01T00:00:00Z', artifacts: [
+      { path: 'contract.json', content: 'fixture committed contract' },
+      { path: 'Execution summary (derived)', content: JSON.stringify({ lean_runs_on_host: true, claims_and_checks: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: ['Input is an integer.'] }] }) },
+    ] } });
     if (path === '/projects/p1/approval') { currentProject = approvedProject; return route.fulfill({ json: { ok: true } }); }
     if (path === '/tasks') { currentTask = candidate; return route.fulfill({ json: { id: 't1' } }); }
     if (path === '/tasks/t1/accept/prepare') return route.fulfill({ json: { token: 'candidate-review-token', kind: 'acceptance', scope: { repo: '/tmp/clamp', base, revision, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect this exact candidate', expiresAt: '2099-01-01T00:00:00Z', files: ['clamp'] } });
@@ -63,12 +66,21 @@ for (const theme of ['light', 'dark'] as const) {
 
     await tabTo(page, page.getByRole('button', { name: 'Review contract' }));
     await page.keyboard.press('Enter');
-    dialog = page.getByRole('dialog', { name: 'Review contract approval' });
-    await expect(dialog.getByText(base, { exact: true })).toBeVisible();
-    await expect(dialog.getByText('fixture-digest', { exact: true })).toBeVisible();
+    dialog = page.getByRole('dialog', { name: 'Review contract' });
+    await expect(dialog.getByText('Clamp respects bounds', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('Assumption Input is an integer.')).toBeVisible();
+    await expect(dialog.getByText('Lean proofs run on this machine.')).toBeVisible();
+    await expect(dialog.getByText(base, { exact: true })).toBeHidden();
+    await expect(dialog.getByText('fixture-digest', { exact: true })).toBeHidden();
+    await tabTo(page, dialog.getByText('Verification inputs (1 file)', { exact: true }));
+    await page.keyboard.press('Enter');
     await tabTo(page, dialog.locator('summary').filter({ hasText: 'contract.json' }));
     await page.keyboard.press('Enter');
     await expect(dialog.getByText('fixture committed contract')).toBeVisible();
+    await tabTo(page, dialog.getByText('Exact scope', { exact: true }));
+    await page.keyboard.press('Enter');
+    await expect(dialog.getByText(base, { exact: true })).toBeVisible();
+    await expect(dialog.getByText('fixture-digest', { exact: true })).toBeVisible();
     await tabTo(page, dialog.getByRole('button', { name: 'Approve contract' }));
     await page.keyboard.press('Enter');
     await expect(dialog).toBeHidden();
