@@ -43,3 +43,17 @@ Run `pnpm exec tsx scripts/smoke.mts --live-codex --docker` in Cockpit with `MEN
 | Live Docker smoke and export | Passed with the pinned wheel and unshared Docker runner. |
 
 For changes to stdio v1, verifier identity, or acceptance behavior, update the owning contract and fixtures first. Run the affected repository gates, then the deterministic and live pair checks against the intended artifacts. Record a new pair only after those checks pass. Keep earlier evidence and receipts with their original revisions.
+
+## Read-only monitoring follow-on
+
+Cockpit `f5780e0964a30783c4f69be172f768abab083ac2` was independently verified
+with the same installed Mentat wheel. Both `scripts/verify-fast` and
+`scripts/verify` passed. The full gate covered type checks, the production
+build, 68 unit and integration tests with zero skips, and 27 browser tests.
+The installed-wheel tests exercised the stdio clamp and a real saved-session
+loopback adapter. Additional tests covered snapshot eviction, elapsed expiry,
+server replacement, secret redaction, and navigation across a short page.
+
+Enable the read-only view with the [saved-session setup](../README.md#optional-mentat-session-monitoring).
+Pad WORK-33 records the follow-on. The live Docker evidence above remains
+bound to the initial paired Cockpit revision and wheel.
