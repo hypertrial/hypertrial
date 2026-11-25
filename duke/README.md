@@ -13,13 +13,13 @@ Prerequisites:
 - The bridge-enabled Mentat wheel pinned by source revision and SHA-256 for this pairing. The package version alone is insufficient to identify the wheel.
 - A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
 
-From the pinned Mentat checkout, verify the wheel digest against the pairing record and install it with that checkout's locked Python 3.12 dependencies. Use absolute paths for both variables.
+From the pinned Mentat checkout, set `MENTAT_WHEEL` and `MENTAT_ENV` to absolute paths and use the wheel's SHA-256 from the [pairing record](docs/mentat-pairing.md) as `MENTAT_WHEEL_SHA256`.
 
 ```sh
-shasum -a 256 "$MENTAT_WHEEL"
-UV_PROJECT_ENVIRONMENT="$MENTAT_ENV" uv sync --locked --no-dev --no-install-project --python 3.12
-uv pip install --python "$MENTAT_ENV/bin/python" --no-deps "$MENTAT_WHEEL"
-export MENTAT_BIN="$MENTAT_ENV/bin/mentat"
+printf '%s  %s\n' "$MENTAT_WHEEL_SHA256" "$MENTAT_WHEEL" | shasum -a 256 -c &&
+  UV_PROJECT_ENVIRONMENT="$MENTAT_ENV" uv sync --locked --no-dev --no-install-project --python 3.12 &&
+  uv pip install --python "$MENTAT_ENV/bin/python" --no-deps "$MENTAT_WHEEL" &&
+  export MENTAT_BIN="$MENTAT_ENV/bin/mentat"
 ```
 
 From the Cockpit checkout, install and start the application with that executable selected.
