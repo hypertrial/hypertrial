@@ -24,7 +24,7 @@ test('monitors an opted-in session and follows the actual page offsets', async (
     return route.fulfill({ status: 400, json: { error: `Unexpected request: ${path}` } });
   });
   await page.goto('/');
-  await page.getByRole('link', { name: 'Mentat session' }).click();
+  await page.getByRole('link', { name: 'Mentat Session' }).click();
   await expect(page.getByText('Read-only monitoring of the configured session.')).toBeVisible();
   await expect(page.getByLabel('Session summary')).toContainText('session-1');
   await expect(page.getByLabel('Session summary')).toContainText('unavailable');
@@ -41,7 +41,7 @@ test('monitors an opted-in session and follows the actual page offsets', async (
   await page.getByRole('button', { name: 'Findings 0' }).click();
   await expect(page.getByText('No findings in this snapshot.')).toBeVisible();
   await page.getByRole('button', { name: 'Evidence 1' }).click();
-  await expect(page.getByText('Recorded status')).toBeVisible();
+  await expect(page.getByText('Recorded Status')).toBeVisible();
   await expect(page.getByText('Unavailable: proof qualification details')).toBeVisible();
   expect(methods.every(method => method === 'GET')).toBe(true);
 });
@@ -68,9 +68,9 @@ test('retries a failed reading on the same unexpired snapshot', async ({ page })
     return route.fulfill({ status: 400, json: { error: 'Unexpected request' } });
   });
   await page.goto('/');
-  await page.getByRole('link', { name: 'Mentat session' }).click();
+  await page.getByRole('link', { name: 'Mentat Session' }).click();
   await expect(page.getByRole('alert')).toContainText('Couldn’t load these readings');
-  await page.getByRole('button', { name: 'Retry readings' }).click();
+  await page.getByRole('button', { name: 'Retry Readings' }).click();
   await expect(page.getByText('recovered-job')).toBeVisible();
   await expect(page.getByRole('alert')).toBeHidden();
   expect(readings).toEqual(['GET same-snapshot 0', 'GET same-snapshot 0']);

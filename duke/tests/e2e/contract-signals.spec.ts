@@ -1,0 +1,123 @@
+import { expect, test } from '@playwright/test';
+import { base, mock, project, snapshot } from '../fixtures/ui';
+
+// These responses are isolated browser fixtures, not verification results.
+test('project claims expose compact planned checks and their exact conditions on demand', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  const titledClaim = 'Preserve in-range values across every supported representation when a committed input reaches the formatter after being read from a fully initialized local registry';
+  const titledStatement = 'Every input in range remains unchanged.';
+  const untitledStatement = 'Inputs above the upper bound return the upper bound.';
+  const state = { ...snapshot, projects: [{ ...project, contract: {
+    ...project.contract, status: 'needs-approval', digest: 'project-digest', approvedSource: 'reviewer', claims: [
+      { id: 'identity', title: titledClaim, statement: titledStatement, assumptions: ['Input is an integer.'], plannedChecks: ['behavior', 'z3'] },
+      { id: 'upper', statement: untitledStatement, assumptions: [], plannedChecks: ['lean-comparator'] },
+    ],
+  } }] };
+  await mock(page, state);
+  await page.goto('/projects/p1');
+  await expect(page.getByText('Needs approval', { exact: true })).toHaveCount(1);
+  await expect(page.getByText('Docker', { exact: true })).toBeVisible();
+  await expect(page.getByText(base.slice(0, 9), { exact: true })).toBeVisible();
+  await expect(page.getByText(base, { exact: true })).toBeHidden();
+
+  const title = page.locator('summary').getByText(titledClaim, { exact: true });
+  const titledRow = page.locator('details').filter({ has: title });
+  await expect(titledRow).toHaveCount(1);
+  await expect(titledRow.locator('summary')).toContainText(/behavior/i);
+  await expect(titledRow.locator('summary')).toContainText(/z3/i);
+  await expect(titledRow.getByText(/^Expected/)).toBeHidden();
+  await expect(titledRow.getByText('Input is an integer.', { exact: true })).toBeHidden();
+  await expect(page.locator('summary').getByText(untitledStatement, { exact: true })).toBeVisible();
+  await expect(page.locator('summary').filter({ hasText: untitledStatement })).toContainText(/lean.*comparator/i);
+  const isTitleClipped = () => title.evaluate(element => element.scrollHeight > element.clientHeight);
+  expect(await isTitleClipped()).toBe(true);
+
+  await titledRow.locator('summary').focus();
+  await page.keyboard.press('Enter');
+  expect(await isTitleClipped()).toBe(false);
+  await expect(titledRow.getByText(/^Expected/).locator('..')).toContainText(titledStatement);
+  await expect(titledRow.getByText('Input is an integer.', { exact: true })).toBeVisible();
+  const verification = titledRow.getByText(/^Verification/).locator('..');
+  await expect(verification).toContainText(/behavior/i);
+  await expect(verification).toContainText(/z3/i);
+
+  await page.getByText('Exact Scope', { exact: true }).click();
+  await expect(page.getByText('/tmp/clamp', { exact: true })).toBeVisible();
+  await expect(page.getByText(base, { exact: true })).toBeVisible();
+  await expect(page.getByText('project-digest', { exact: true })).toBeVisible();
+  await expect(page.getByText('reviewer', { exact: true })).toBeVisible();
+});
+
+test('approval displays the prepared artifact claims rather than the project snapshot', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 780 });
+  const preparedBase = 'd'.repeat(40);
+  const preparedStatement = 'Restarting with an existing valid empty registry preserves the empty state.';
+  const preparedCondition = 'The registry exists with the required current schema.';
+  const summary = { lean_runs_on_host: false, claims_and_checks: [{
+    id: 'prepared', title: 'Prepared safety claim', statement: preparedStatement,
+    assumptions: [preparedCondition], behavior: [{ id: 'prepared-behavior' }],
+    formal: [{ id: 'prepared-proof', engine: 'lean' }],
+  }] };
+  await mock(page, { ...snapshot, projects: [{ ...project, contract: {
+    ...project.contract, status: 'needs-approval', claims: [{ id: 'stale', title: 'Stale project claim', statement: 'The old statement.', assumptions: [], plannedChecks: ['z3'] }],
+  } }] });
+  await page.route('**/projects/p1/approval/prepare', route => route.fulfill({ json: {
+    token: 'prepared-token', kind: 'approval', scope: { repo: '/tmp/prepared', base: preparedBase, digest: 'prepared-digest', runner: 'docker' },
+    detail: 'Review the prepared scope.', expiresAt: '2099-01-01T00:00:00Z', files: ['src/prepared.ts'],
+    artifacts: [{ path: '.mentat/contract.json', content: 'prepared exact contract' }, { path: 'Execution summary (derived)', content: JSON.stringify(summary) }],
+  } }));
+  await page.goto('/projects/p1');
+  await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review Contract' });
+  await expect(dialog.getByText('Prepared safety claim', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('Stale project claim', { exact: true })).toHaveCount(0);
+  const row = dialog.locator('details').filter({ has: page.locator('summary').getByText('Prepared safety claim', { exact: true }) });
+  await expect(row.locator('summary')).toContainText(/behavior/i);
+  await expect(row.locator('summary')).toContainText(/lean/i);
+  await expect(row.getByText(/^Expected/)).toBeHidden();
+  await row.locator('summary').focus();
+  await page.keyboard.press('Enter');
+  const expected = row.getByText('Expected', { exact: true }).locator('..');
+  const condition = row.getByText(preparedCondition, { exact: true }).locator('..');
+  await expect(expected).toContainText(preparedStatement);
+  await expect(condition).toBeVisible();
+  const verification = row.getByText(/^Verification/).locator('..');
+  await expect(verification).toContainText(/behavior/i);
+  await expect(verification).toContainText(/lean/i);
+  const measure = async () => ({
+    dialog: (await dialog.boundingBox())!,
+    condition: (await condition.boundingBox())!,
+    verification: (await verification.boundingBox())!,
+    expected: (await expected.boundingBox())!,
+  });
+  let layout = await measure();
+  expect(layout.dialog.width).toBeGreaterThanOrEqual(880);
+  expect(layout.condition.width).toBeGreaterThan(layout.verification.width);
+  expect(layout.expected.width).toBeGreaterThan(layout.condition.width);
+  expect(layout.expected.y).toBeCloseTo(layout.condition.y, 0);
+  const expectedLines = await expected.evaluate(element => {
+    const statement = Array.from(element.childNodes).find(node => node.nodeType === Node.TEXT_NODE)!;
+    const range = document.createRange();
+    range.selectNodeContents(statement);
+    return new Set(Array.from(range.getClientRects(), rect => rect.top)).size;
+  });
+  expect(expectedLines).toBeLessThanOrEqual(2);
+  await dialog.getByText('Exact Scope', { exact: true }).click();
+  await expect(dialog.getByText('/tmp/prepared', { exact: true })).toBeVisible();
+  await expect(dialog.getByText(preparedBase, { exact: true })).toBeVisible();
+  await expect(dialog.getByText('prepared-digest', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('src/prepared.ts', { exact: true })).toBeVisible();
+  await dialog.getByText('Verification Inputs (1 file)', { exact: true }).click();
+  await dialog.getByText('.mentat/contract.json', { exact: true }).click();
+  await expect(dialog.getByText('prepared exact contract', { exact: true })).toBeVisible();
+  const approve = dialog.getByRole('button', { name: 'Approve Contract' });
+  await expect(approve).toBeEnabled();
+
+  await page.addStyleTag({ content: 'html { font-size: 125%; }' });
+  await page.setViewportSize({ width: 760, height: 620 });
+  layout = await measure();
+  expect(layout.dialog.width).toBeLessThan(760);
+  expect(layout.expected.x).toBeCloseTo(layout.condition.x, 0);
+  expect(layout.expected.y).toBeGreaterThan(layout.verification.y);
+  await expect(approve).toBeInViewport();
+});

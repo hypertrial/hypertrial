@@ -31,24 +31,24 @@ test('board selects the relevant inspector without mutating work and counts task
   await page.setViewportSize({ width: 1440, height: 900 });
   const mutations = await boardFixture(page);
   await page.goto('/');
-  const board = page.getByRole('region', { name: 'Flight board' });
-  await expect(board.getByRole('columnheader')).toHaveText(['Task', 'Phase', 'Verification', 'Next action']);
-  await expect(board.getByRole('button', { name: 'Needs attention (2)' })).toBeVisible();
+  const board = page.getByRole('region', { name: 'Flight Board' });
+  await expect(board.getByRole('columnheader')).toHaveText(['Task', 'Phase', 'Verification', 'Next Action']);
+  await expect(board.getByRole('button', { name: 'Needs Attention (2)' })).toBeVisible();
   const rows = board.getByRole('row').filter({ has: page.getByRole('link') });
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(0)).toContainText('Pending task');
   await expect(rows.nth(1)).toContainText('Stale evidence');
-  await board.getByRole('link', { name: 'Pending task, Respond to request' }).click();
+  await board.getByRole('link', { name: 'Pending task, Respond to Request' }).click();
   await expect(page).toHaveURL(/\/tasks\/pending\?tab=controls/);
   await expect(board).toBeVisible();
   await expect(page.getByRole('tab', { name: 'Controls' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByText('Run tests?')).toBeVisible();
   await expect(page.getByText('Run lint?')).toBeVisible();
   expect(mutations).toEqual([]);
-  await board.getByRole('link', { name: 'Stale evidence, Verify candidate' }).click();
+  await board.getByRole('link', { name: 'Stale evidence, Verify Candidate' }).click();
   await expect(page.getByRole('tab', { name: 'Evidence' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('tabpanel', { name: 'Evidence' }).getByText('historical', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Review acceptance' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Review Acceptance' })).toBeDisabled();
   expect(mutations).toEqual([]);
 });
 
@@ -57,15 +57,15 @@ test('narrow inspector returns to the filtered board and restores row focus', as
   await boardFixture(page);
   await page.goto('/?view=attention&project=p1');
   await page.addStyleTag({ content: 'html { font-size: 125%; }' });
-  const selected = page.getByRole('link', { name: 'Pending task, Respond to request' });
+  const selected = page.getByRole('link', { name: 'Pending task, Respond to Request' });
   await selected.focus();
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/view=attention.*project=p1.*tab=controls/);
   await expect(page.getByRole('tab', { name: 'Controls' })).toBeVisible();
-  await page.getByRole('link', { name: 'Back to board' }).click();
+  await page.getByRole('link', { name: 'Back to Board' }).click();
   await expect(page).toHaveURL(/\/?\?view=attention&project=p1$/);
   await expect(selected).toBeFocused();
-  await expect(page.getByRole('button', { name: 'Needs attention (2)' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Needs Attention (2)' })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('combobox', { name: /Project/ })).toHaveValue('p1');
   await expect(page.getByRole('link', { name: /Archived task/ })).toHaveCount(0);
   expect(await page.locator('.flight-board').evaluate(e => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1);
@@ -87,15 +87,15 @@ test('a new task returns to the board filters that launched it', async ({ page }
   });
   await page.route('**/api/v1/tasks/new-task', route => route.fulfill({ json: { ...detail, task: state.tasks.at(-1), requests: [] } }));
   await page.goto('/?view=active&project=p2');
-  await page.getByRole('button', { name: 'New task', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Start a new task' });
+  await page.getByRole('button', { name: 'New Task', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Start a New Task' });
   await expect(dialog.getByLabel('Project')).toHaveValue('p2');
   await dialog.getByLabel('Title').fill('Inspect second project');
   await dialog.getByLabel('What should the agent do?').fill('Check the workbench');
-  await dialog.getByRole('button', { name: 'Start task' }).click();
+  await dialog.getByRole('button', { name: 'Start Task' }).click();
   await expect(page.getByRole('heading', { name: 'Inspect second project' })).toBeVisible();
   expect(submittedProject).toBe('p2');
-  await page.getByRole('link', { name: 'Back to board' }).click();
+  await page.getByRole('link', { name: 'Back to Board' }).click();
   await expect(page).toHaveURL(/\/?\?view=active&project=p2$/);
   await expect(page.getByRole('combobox', { name: /Project/ })).toHaveValue('p2');
   await expect(page.getByRole('button', { name: 'Active', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -104,10 +104,10 @@ test('a new task returns to the board filters that launched it', async ({ page }
 test('direction and interrupt remain explicit actions and preserve failed input', async ({ page }) => {
   const mutations = await boardFixture(page);
   await page.goto('/tasks/active?tab=controls');
-  await page.getByRole('button', { name: 'Send direction' }).click();
+  await page.getByRole('button', { name: 'Send Direction' }).click();
   const direction = page.getByLabel('Direction for the task');
   await direction.fill('Keep the existing behavior');
-  await page.getByRole('button', { name: 'Send message' }).click();
+  await page.getByRole('button', { name: 'Send Message' }).click();
   await expect(page.getByText('Simulated request failure')).toBeVisible();
   await expect(direction).toHaveValue('Keep the existing behavior');
   expect(mutations).toEqual(['POST /api/v1/tasks/active/message']);
@@ -116,9 +116,9 @@ test('direction and interrupt remain explicit actions and preserve failed input'
   await expect(page.getByRole('button', { name: 'Interrupt', exact: true })).toBeEnabled();
   expect(mutations).toEqual(['POST /api/v1/tasks/active/message', 'POST /api/v1/tasks/active/interrupt']);
   await page.goto('/tasks/stale?tab=controls');
-  await page.getByRole('button', { name: 'Start follow-up' }).click();
+  await page.getByRole('button', { name: 'Start Follow-Up' }).click();
   await expect(page.getByLabel('Direction for the task')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Send Message' })).toBeDisabled();
 });
 
 // Emulate server events and responses; no native process or verification runs.
@@ -163,25 +163,25 @@ async function liveFixture(page: Page, initialStatus: string) {
 test('cancel queued work and acknowledge an active interrupt until terminal update', async ({ page }) => {
   const fixture = await liveFixture(page, 'queued');
   await page.goto('/tasks/t1');
-  await page.getByRole('button', { name: 'Cancel queued task' }).click();
+  await page.getByRole('button', { name: 'Cancel Queued Task' }).click();
   await expect(page.getByRole('tabpanel', { name: 'Controls' }).getByText('Canceled', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Cancel queued task' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Cancel Queued Task' })).toHaveCount(0);
   expect(fixture.calls).toEqual(['/api/v1/tasks/t1/interrupt']);
 
   await fixture.update({ status: 'running' });
   await page.getByRole('button', { name: 'Interrupt', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Interrupt request sent' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Interrupt Request Sent' })).toBeDisabled();
   expect(fixture.calls).toEqual(['/api/v1/tasks/t1/interrupt', '/api/v1/tasks/t1/interrupt']);
   await fixture.update({ status: 'interrupted' });
-  await expect(page.getByRole('button', { name: 'Recover task' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Interrupt request sent' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Recover Task' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Interrupt Request Sent' })).toHaveCount(0);
 });
 
 test('host verification consent closes when the candidate changes', async ({ page }) => {
   const fixture = await liveFixture(page, 'review');
   await page.goto('/tasks/t1?tab=evidence');
-  await page.getByRole('button', { name: 'Verify candidate' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Run checks on this host?' });
+  await page.getByRole('button', { name: 'Verify Candidate' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Run Checks on This Host?' });
   await expect(dialog.getByText(task.candidateRevision, { exact: true })).toBeVisible();
   await fixture.update({ candidateRevision: 'e'.repeat(40) });
   await expect(dialog).toBeHidden();
@@ -193,9 +193,9 @@ test('clicking the next-action cell navigates through the row without mutation',
   await page.setViewportSize({ width: 1440, height: 900 });
   const mutations = await boardFixture(page);
   await page.goto('/?view=attention');
-  const row = page.getByRole('row').filter({ has: page.getByRole('link', { name: 'Pending task, Respond to request' }) });
+  const row = page.getByRole('row').filter({ has: page.getByRole('link', { name: 'Pending task, Respond to Request' }) });
   await expect(row.getByRole('link')).toHaveCount(1);
-  const cell = row.getByRole('cell', { name: 'Respond to request', exact: true });
+  const cell = row.getByRole('cell', { name: 'Respond to Request', exact: true });
   const box = await cell.boundingBox();
   expect(box).not.toBeNull();
   await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);

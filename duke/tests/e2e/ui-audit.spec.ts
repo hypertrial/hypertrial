@@ -30,9 +30,9 @@ for(const theme of ['light','dark'] as const) test(`UI coverage ${theme}`,async(
  }
  await page.goto('/tasks/t1');
  for(const name of ['Controls','Changes','Evidence','Log']){await page.getByRole('tab',{name,exact:true}).click();await expect(page.getByRole('tab',{name,exact:true})).toHaveAttribute('aria-selected','true');rows.push({route:'/tasks/t1',state:name,theme});}
- await page.goto('/projects/p1');await page.getByRole('button',{name:'New task',exact:true}).last().click();await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
- await page.goto('/');await page.getByRole('button',{name:'Add repository',exact:true}).first().click();if(!baseline)await expect(page.getByLabel('Repository path')).toBeFocused();await page.keyboard.press('Escape');
- await page.keyboard.press('Meta+k');await expect(page.getByRole('dialog',{name:'Jump to'})).toBeVisible();await page.keyboard.press('Escape');
+ await page.goto('/projects/p1');await page.getByRole('button',{name:'New Task',exact:true}).last().click();await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
+ await page.goto('/');await page.getByRole('button',{name:'Add Repository',exact:true}).first().click();if(!baseline)await expect(page.getByLabel('Repository path')).toBeFocused();await page.keyboard.press('Escape');
+ await page.keyboard.press('Meta+k');await expect(page.getByRole('dialog',{name:'Jump To'})).toBeVisible();await page.keyboard.press('Escape');
  expect(pageErrors).toEqual([]);
  mkdirSync('output/ui-fix',{recursive:true});writeFileSync(`output/ui-fix/${baseline?'before':'after'}-coverage-${theme}.json`,JSON.stringify(rows,null,2));
 });
@@ -41,14 +41,14 @@ test('keyboard tabs and expanded inspector preserve access',async({page})=>{
  await page.setViewportSize({width:1440,height:800});await mock(page);await page.goto('/tasks/t1');
  await page.getByRole('tab',{name:'Changes',exact:true}).focus();await page.keyboard.press('ArrowRight');
  await expect(page.getByRole('tab',{name:'Evidence',exact:true})).toBeFocused();await expect(page.getByRole('tabpanel')).toHaveAttribute('aria-labelledby',await page.getByRole('tab',{name:'Evidence',exact:true}).getAttribute('id') as string);
- await page.getByRole('button',{name:'Expand inspector'}).click();await expect(page.getByRole('tabpanel')).toBeVisible();await page.getByRole('button',{name:'Restore board'}).click();await expect(page.getByRole('heading',{name:'Flight board'})).toBeVisible();
+ await page.getByRole('button',{name:'Expand Inspector'}).click();await expect(page.getByRole('tabpanel')).toBeVisible();await page.getByRole('button',{name:'Restore Board'}).click();await expect(page.getByRole('heading',{name:'Flight Board'})).toBeVisible();
 });
 test('settings defaults, pending save and stale success feedback',async({page})=>{
  await mock(page,{...snapshot,settings:{...snapshot.settings,model:'',effort:''}});
  let release!:()=>void;const gate=new Promise<void>(r=>release=r);
  await page.route('**/api/v1/settings',async route=>{await gate;await route.fulfill({json:{}});});
  await page.goto('/settings');await expect(page.getByLabel('Model',{exact:true})).toHaveValue('');await expect(page.getByLabel('Effort',{exact:true})).toHaveValue('');
- await page.getByRole('button',{name:'Save settings'}).click();await expect(page.getByRole('button',{name:'Saving…'})).toBeDisabled();await expect(page.getByLabel('Theme')).toBeDisabled();release();await expect(page.getByRole('status')).toHaveText('Settings saved');await page.getByLabel('Concurrent tasks').fill('2');await expect(page.getByText('Settings saved')).toBeHidden();
+ await page.getByRole('button',{name:'Save Settings'}).click();await expect(page.getByRole('button',{name:'Saving…'})).toBeDisabled();await expect(page.getByLabel('Theme')).toBeDisabled();release();await expect(page.getByRole('status')).toHaveText('Settings saved');await page.getByLabel('Concurrent tasks').fill('2');await expect(page.getByText('Settings saved')).toBeHidden();
 });
 test('unavailable saved model stays visible',async({page})=>{
  await mock(page,{...snapshot,settings:{...snapshot.settings,model:'retired-model',effort:'legacy'}});await page.goto('/settings');await expect(page.getByLabel('Model',{exact:true})).toHaveValue('retired-model');await expect(page.getByLabel('Effort',{exact:true})).toHaveValue('legacy');
@@ -72,7 +72,7 @@ test('all sidebar projects remain reachable with larger text', async ({ page }) 
 test('approval errors stay inside the dialog and focus returns to its opener',async({page})=>{
  await mock(page,{...snapshot,projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,status:'needs-approval'}}]});
  await page.route('**/approval/prepare',r=>r.fulfill({json:{token:'fixture-review',kind:'approval',scope:{repo:'/tmp/clamp',base:'a'.repeat(40),digest:'digest',runner:'docker'},detail:'Review exact inputs',expiresAt:'2099-01-01T00:00:00Z',artifacts:[{path:'contract.json',content:'fixture'}]}}));
- await page.goto('/projects/p1');const opener=page.getByRole('button',{name:'Review contract',exact:true});await opener.click();const dialog=page.getByRole('dialog');await dialog.getByText('Verification inputs (1 file)',{exact:true}).click();await dialog.getByText('contract.json',{exact:true}).click();await expect(dialog.getByText('fixture',{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Approve contract',exact:true}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.screenshot({path:'output/ui-fix/after-approval-error.png'});await page.keyboard.press('Escape');await expect(opener).toBeFocused();
+ await page.goto('/projects/p1');const opener=page.getByRole('button',{name:'Review Contract',exact:true});await opener.click();const dialog=page.getByRole('dialog');await dialog.getByText('Verification Inputs (1 file)',{exact:true}).click();await dialog.getByText('contract.json',{exact:true}).click();await expect(dialog.getByText('fixture',{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Approve Contract',exact:true}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.screenshot({path:'output/ui-fix/after-approval-error.png'});await page.keyboard.press('Escape');await expect(opener).toBeFocused();
 });
 
 test('a delayed contract review stays scoped to the project that opened it', async ({ page }) => {
@@ -91,11 +91,11 @@ test('a delayed contract review stays scoped to the project that opened it', asy
     } });
   });
   await page.goto('/projects/p1');
-  await page.getByRole('button', { name: 'Review contract', exact: true }).click();
+  await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
   await page.getByRole('link', { name: 'Second project', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Second project', exact: true })).toBeVisible();
   release();
-  await expect(page.getByRole('button', { name: 'Review contract', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Review Contract', exact: true })).toBeEnabled();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
@@ -110,11 +110,11 @@ test('a long approval error leaves its details and dismiss action reachable', as
   const message = 'Could not write the approval record at /tmp/' + 'workspace-directory/'.repeat(47);
   await page.route('**/approval', route => route.fulfill({ status: 500, json: { error: message } }));
   await page.goto('/projects/p1');
-  await page.getByRole('button', { name: 'Review contract', exact: true }).click();
+  await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
   await page.setViewportSize({ width: 360, height: 540 });
   await page.addStyleTag({ content: 'html { font-size: 125%; }' });
-  const dialog = page.getByRole('dialog', { name: 'Review contract' });
-  await dialog.getByRole('button', { name: 'Approve contract' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review Contract' });
+  await dialog.getByRole('button', { name: 'Approve Contract' }).click();
   const alert = dialog.getByRole('alert');
   await expect(alert).toHaveText(message);
   const cancel = dialog.getByRole('button', { name: 'Cancel' });
@@ -136,11 +136,11 @@ test('approval keeps the host warning and incomplete-input refusal visible befor
     artifacts: [{ path: 'contract.json', content: 'partial file', truncated: true }],
   } }));
   await page.goto('/projects/p1');
-  await page.getByRole('button', { name: 'Review contract', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Review contract' });
+  await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review Contract' });
   await expect(dialog.getByText(/Host.*local account’s permissions/)).toBeVisible();
   await expect(dialog.getByRole('alert')).toHaveText('Complete verification inputs are required to approve this contract.');
-  await expect(dialog.getByRole('button', { name: 'Approve contract' })).toBeDisabled();
+  await expect(dialog.getByRole('button', { name: 'Approve Contract' })).toBeDisabled();
   await expect(dialog.getByText('contract.json', { exact: true })).toBeHidden();
 });
 
@@ -158,14 +158,14 @@ test('a long input scrolls inside the approval review without moving its actions
     ],
   } }));
   await page.goto('/projects/p1');
-  await page.getByRole('button', { name: 'Review contract', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Review contract' });
+  await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review Contract' });
   await page.setViewportSize({ width: 360, height: 540 });
   await page.addStyleTag({ content: 'html { font-size: 125%; }' });
-  const approve = dialog.getByRole('button', { name: 'Approve contract' });
+  const approve = dialog.getByRole('button', { name: 'Approve Contract' });
   await expect(dialog.locator('.approval-context')).toHaveCSS('font-size', '21.25px');
   await expect(approve).toBeInViewport({ ratio: 1 });
-  await dialog.getByText('Verification inputs (2 files)', { exact: true }).click();
+  await dialog.getByText('Verification Inputs (2 files)', { exact: true }).click();
   await dialog.getByText(file.path, { exact: true }).click();
   await expect(approve).toBeInViewport({ ratio: 1 });
   const expanded = await approve.boundingBox();
@@ -178,22 +178,22 @@ test('a long input scrolls inside the approval review without moving its actions
 });
 test('recovery confirmation resets on every opening',async({page})=>{
  const task={...snapshot.tasks[0],status:'interrupted',worktreePath:'/tmp/preserved'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));
- await page.goto('/tasks/t1');await page.getByRole('button',{name:'Recover task'}).click();await page.getByRole('checkbox').check();await page.keyboard.press('Escape');await page.getByRole('button',{name:'Recover task'}).click();await expect(page.getByRole('checkbox')).not.toBeChecked();await expect(page.getByRole('button',{name:'Confirm inspected recovery'})).toBeDisabled();
+ await page.goto('/tasks/t1');await page.getByRole('button',{name:'Recover Task'}).click();await page.getByRole('checkbox').check();await page.keyboard.press('Escape');await page.getByRole('button',{name:'Recover Task'}).click();await expect(page.getByRole('checkbox')).not.toBeChecked();await expect(page.getByRole('button',{name:'Confirm Inspected Recovery'})).toBeDisabled();
 });
 
 test('host verification and acceptance failures remain readable inside their reviews',async({page})=>{
  const task={...snapshot.tasks[0],assurance:{...snapshot.tasks[0].assurance,status:'pass',freshness:'current',revision:snapshot.tasks[0].candidateRevision,eligible:true,runId:'d'.repeat(32)}};
  await mock(page,{...snapshot,tasks:[task],projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,runner:'host',digest:'digest'}}]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));
  await page.route('**/accept/prepare',r=>r.fulfill({json:{token:'fixture-review',kind:'acceptance',scope:{repo:'/tmp/clamp',base:task.baseRevision,revision:task.candidateRevision,digest:'digest',runner:'host'},expiresAt:'2099-01-01T00:00:00Z'}}));
- await page.goto('/tasks/t1');await page.getByRole('tab',{name:'Evidence',exact:true}).click();await page.getByRole('button',{name:'Verify candidate'}).click();let dialog=page.getByRole('dialog');await expect(dialog.getByText(task.candidateRevision,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Run host verification'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.keyboard.press('Escape');
- await page.getByRole('button',{name:'Review acceptance'}).click();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Accept candidate'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
+ await page.goto('/tasks/t1');await page.getByRole('tab',{name:'Evidence',exact:true}).click();await page.getByRole('button',{name:'Verify Candidate'}).click();let dialog=page.getByRole('dialog');await expect(dialog.getByText(task.candidateRevision,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Run Host Verification'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:'Review Acceptance'}).click();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Accept Candidate'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
 });
 test('workspace cleanup keeps failure feedback and preserved path in the confirmation',async({page})=>{
- const task={...snapshot.tasks[0],archived:true,worktreePath:'/tmp/preserved-worktree'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));await page.goto('/tasks/t1');await page.getByText('Details',{exact:true}).click();await page.getByRole('button',{name:'Clean workspace'}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByText(task.worktreePath,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Remove clean workspace'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
+ const task={...snapshot.tasks[0],archived:true,worktreePath:'/tmp/preserved-worktree'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));await page.goto('/tasks/t1');await page.getByText('Details',{exact:true}).click();await page.getByRole('button',{name:'Clean Workspace'}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByText(task.worktreePath,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Remove Clean Workspace'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
 });
 
  test('workspace loading and retry recover without losing navigation',async({page})=>{
  await mock(page);let fail=true;let release!:()=>void;const gate=new Promise<void>(r=>release=r);
  await page.route('**/api/v1/state',async route=>{await gate;await route.fulfill(fail?{status:503,json:{error:'Workspace temporarily unavailable'}}:{json:snapshot});});
- await page.goto('/');await expect(page.getByRole('heading',{name:'Opening your workspace'})).toBeVisible();release();await page.getByRole('button',{name:'Try again'}).waitFor();fail=false;await page.getByRole('button',{name:'Try again'}).click();await expect(page.getByRole('heading',{name:'Flight board'})).toBeVisible();
+ await page.goto('/');await expect(page.getByRole('heading',{name:'Opening Your Workspace'})).toBeVisible();release();await page.getByRole('button',{name:'Try Again'}).waitFor();fail=false;await page.getByRole('button',{name:'Try Again'}).click();await expect(page.getByRole('heading',{name:'Flight Board'})).toBeVisible();
  });

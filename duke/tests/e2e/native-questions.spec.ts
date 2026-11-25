@@ -16,7 +16,7 @@ test('native multi-question request sends every answer under its own ID', async 
     return route.fulfill({ status: 404, json: { error: 'Unexpected request' } });
   });
   await page.goto('/tasks/t');
-  const send = page.getByRole('button', { name: 'Send answer' });
+  const send = page.getByRole('button', { name: 'Send Answer' });
   await expect(send).toBeDisabled();
   await page.getByLabel('Which environment?').selectOption('dev');
   await expect(send).toBeDisabled();

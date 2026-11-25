@@ -21,34 +21,34 @@ async function mock(page: Page, state: unknown = snapshot) {
 test('empty workspace distinguishes missing prerequisites and disables task creation', async ({ page }) => {
   await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [], readiness: [{ id: 'codex', label: 'Codex', status: 'missing', detail: 'Install Codex' }] });
   await page.goto('/');
-  await expect(page.getByText('No tasks yet')).toBeVisible();
+  await expect(page.getByText('No Tasks Yet')).toBeVisible();
   await expect(page.getByText('Codex: missing')).toBeVisible();
   const readiness = page.getByText('Codex: missing', { exact: true });
   await readiness.focus();
   await page.keyboard.press('Enter');
   await expect(page.getByText('Install Codex', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'New task', exact: true }).first()).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'New Task', exact: true }).first()).toBeDisabled();
   await expect(page.getByText(/Live updates paused/)).toBeVisible();
 });
 
 test('repository and task dialogs validate required input and surface server errors', async ({ page }) => {
   await mock(page); await page.goto('/');
-  await page.getByRole('button', { name: 'Add repository', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Add Repository', exact: true }).first().click();
   const repo = page.getByRole('dialog');
-  await expect(repo.getByRole('button', { name: 'Add repository' })).toBeDisabled();
+  await expect(repo.getByRole('button', { name: 'Add Repository' })).toBeDisabled();
   await repo.getByLabel('Repository path').fill('/tmp/not-a-repo');
-  await repo.getByRole('button', { name: 'Add repository' }).click();
+  await repo.getByRole('button', { name: 'Add Repository' }).click();
   await expect(repo.getByText('Simulated request failure')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(repo).toBeHidden();
-  await page.getByRole('button', { name: 'New task', exact: true }).first().click();
+  await page.getByRole('button', { name: 'New Task', exact: true }).first().click();
   const dialog = page.getByRole('dialog');
-  await expect(dialog.getByRole('button', { name: 'Start task' })).toBeDisabled();
+  await expect(dialog.getByRole('button', { name: 'Start Task' })).toBeDisabled();
   await dialog.getByLabel('Title').fill('  ');
   await dialog.getByLabel('What should the agent do?').fill('Repair it');
-  await expect(dialog.getByRole('button', { name: 'Start task' })).toBeDisabled();
+  await expect(dialog.getByRole('button', { name: 'Start Task' })).toBeDisabled();
   await dialog.getByLabel('Title').fill('Repair');
-  await expect(dialog.getByRole('button', { name: 'Start task' })).toBeEnabled();
+  await expect(dialog.getByRole('button', { name: 'Start Task' })).toBeEnabled();
   await expect(dialog.getByLabel('Model')).toHaveValue('codex');
   await expect(dialog.getByLabel('Effort')).toHaveValue('high');
 });
@@ -63,7 +63,7 @@ test('pending native request and historical failing assurance stay distinct from
   await expect(page.getByRole('tabpanel', { name: 'Evidence' }).getByText('historical', { exact: true })).toBeVisible();
   await expect(page.getByText('Model passed')).toBeVisible();
   await expect(page.getByText('Implementation violates upper bound')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Review acceptance' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Review Acceptance' })).toBeDisabled();
   await page.getByRole('tab', { name: 'Controls' }).click();
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
   await expect(page.getByText('Simulated request failure')).toBeVisible();
@@ -73,7 +73,7 @@ test('pending native request and historical failing assurance stay distinct from
 test('startup errors offer recovery context', async ({ page }) => {
   await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: { error: 'Session expired' } }));
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Can’t connect to Cockpit' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Can’t Connect to Cockpit' })).toBeVisible();
   await expect(page.getByText('Session expired')).toBeVisible();
 });
 
@@ -82,11 +82,11 @@ for (const theme of ['light', 'dark'] as const) for (const width of [1280, 1440,
     await page.setViewportSize({ width, height: 900 });
     await mock(page, { ...snapshot, settings: { ...snapshot.settings, theme } });
     await page.goto('/');
-    await expect(page.getByRole('link', { name: 'Repair clamp, Respond to request' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Repair clamp, Respond to Request' })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     await page.screenshot({ path: info.outputPath(`workbench-${theme}-${width}.png`), fullPage: true });
     await page.keyboard.press('Meta+k');
-    await expect(page.getByRole('dialog', { name: 'Jump to' })).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Jump To' })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog')).toBeHidden();
   });

@@ -5,9 +5,17 @@ import { join, resolve, basename } from 'node:path';
 
 const exec = promisify(execFile);
 const safeEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Hypertrial Cockpit', GIT_AUTHOR_EMAIL: 'cockpit@localhost', GIT_COMMITTER_NAME: 'Hypertrial Cockpit', GIT_COMMITTER_EMAIL: 'cockpit@localhost' });
-export async function git(repo: string, ...args: string[]) {
-  const { stdout } = await exec('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'commit.gpgsign=false', '-c', 'core.pager=cat', '-C', repo, ...args], { env: safeEnv(), encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
+async function runGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
+  const { stdout } = await exec('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'commit.gpgsign=false', '-c', 'core.pager=cat', '-C', repo, ...args], { env, encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
   return stdout.trimEnd();
+}
+export function git(repo: string, ...args: string[]) {
+  return runGit(repo, args, safeEnv());
+}
+export function readLocalGitBlob(repo: string, object: string) {
+  return runGit(repo, ['--no-replace-objects', 'cat-file', 'blob', object], {
+    ...safeEnv(), GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
+  });
 }
 export async function assertSafeRepository(repo: string) {
   const config = await git(repo, 'config', '--local', '--no-includes', '--list');

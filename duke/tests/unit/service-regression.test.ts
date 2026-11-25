@@ -9,6 +9,7 @@ import * as gitModule from '../../packages/server/src/git';
 import { createApp } from '../../packages/server/src/index';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { MentatBridge } from '../../packages/server/src/bridge';
+import type { ContractSummary } from '@hypertrial/contracts';
 
 const dirs: string[] = [], services: { close(): void }[] = [];
 const temp = () => { const p = realpathSync(mkdtempSync(join(tmpdir(), 'cockpit-regression-'))); dirs.push(p); return p; };
@@ -43,6 +44,46 @@ function repo() {
 function service() { const bridge = new FakeBridge(); const s = new CockpitService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, bridge: bridge as unknown as MentatBridge }); services.push(s); return { s, bridge }; }
 
 describe('service regression contracts', () => {
+  it('adds presentation from the pinned contract to the snapshot without changing authoritative claims or scope', async () => {
+    const r = repo();
+    const path = join(r.path, '.mentat', 'contract.json');
+    mkdirSync(join(r.path, '.mentat'));
+    const claim = { id: 'check', statement: 'The committed outcome holds.', assumptions: ['Input is valid.'] };
+    const mismatched = { id: 'different', statement: 'The recorded statement differs.', assumptions: [] };
+    const authority: ContractSummary = { status: 'needs-approval', runner: 'docker', digest: 'mentat-digest', claims: [claim, mismatched] };
+    const committed = {
+      claims: [{ ...claim, title: 'Committed title' }, { ...mismatched, statement: 'Other wording.', title: 'Mismatched title' }],
+      behavior: [{ id: 'observed', claim: claim.id }],
+      formal: [{ id: 'model', claim: claim.id, engine: 'z3' }, { id: 'orphan', claim: 'other', engine: 'lean' }],
+    };
+    writeFileSync(path, JSON.stringify(committed));
+    r.git('add', '.mentat');
+    r.git('commit', '-qm', 'committed contract');
+    const { s, bridge } = service();
+    const call = bridge.call.bind(bridge);
+    bridge.call = (method, params) => method === 'project.inspect' ? Promise.resolve(authority) : call(method, params);
+    const project = await s.addProject(r.path);
+    writeFileSync(path, JSON.stringify({ ...committed, claims: [{ ...claim, title: 'Local edit' }] }));
+    r.git('add', '.mentat');
+    r.git('commit', '-qm', 'later contract');
+    writeFileSync(path, JSON.stringify({ ...committed, claims: [{ ...claim, title: 'Uncommitted edit' }] }));
+
+    const localRead = vi.spyOn(gitModule, 'readLocalGitBlob').mockRejectedValueOnce(new Error('The local object was temporarily unavailable'));
+    try {
+      expect((await s.snapshot()).projects[0].contract).toEqual(authority);
+    } finally {
+      localRead.mockRestore();
+    }
+
+    const [displayed] = (await s.snapshot()).projects;
+    expect(displayed.baseRevision).toBe(project.baseRevision);
+    expect(displayed.contract).toEqual({
+      ...authority,
+      claims: [{ ...claim, title: 'Committed title', plannedChecks: ['behavior', 'z3'] }, mismatched],
+    });
+    expect(s.get<typeof project>('project', project.id)?.contract).toEqual(authority);
+  });
+
   it('captures a committed candidate in a separate worktree, preserves dirty source, and automatically requests verification', async () => {
     const r = repo(); writeFileSync(join(r.path, 'file'), 'local dirty\n'); writeFileSync(join(r.path, 'untracked'), 'keep\n'); const before = r.git('status', '--porcelain'); const originalHead = r.git('rev-parse', 'HEAD');
     const { s, bridge } = service(); const p = await s.addProject(r.path); const t = await s.createTask({ projectId: p.id, title: 'Repair', goal: 'Fix' });

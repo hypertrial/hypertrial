@@ -44,14 +44,14 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 
 ## First workflow
 
-1. Choose **Create demo project**. This creates a disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
-2. In the project, choose **Review contract** to see the claims and where verification runs. Expand **Verification inputs** for the committed files and **Exact scope** for the full revision and contract digest. After approval, run baseline verification to see the recorded violation.
-3. Choose **New task**, select a Codex model and effort, and describe the repair. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
-4. Open the task from the board. Use **Controls** for pending requests and task actions, **Changes** for the candidate diff, **Evidence** for verification and acceptance, and **Log** for the conversation. **Review acceptance** opens a scoped review of an eligible revision. **Export** saves its evidence locally.
+1. Choose **Create Demo Project**. This creates a disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
+2. In the project, scan the contract approval signal and expand a claim to see its conditions, planned checks, and expected behavior. Choose **Review Contract** to review the execution scope. Expand **Verification Inputs** for the committed files and **Exact Scope** for the full revision and contract digest. After approval, run baseline verification to see the recorded violation.
+3. Choose **New Task**, select a Codex model and effort, and describe the repair. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
+4. Open the task from the board. Use **Controls** for pending requests and task actions, **Changes** for the candidate diff, **Evidence** for verification and acceptance, and **Log** for the conversation. **Review Acceptance** opens a scoped review of an eligible revision. **Export** saves its evidence locally.
 
-The board shows execution phase, verification, and the next action for each task. Filter by project or by **Needs attention**, **Active**, or **Settled**. At desktop widths of 1440px and up, the board stays beside the selected task. At narrower supported widths, use **Back to board** to return to the same view. Open a readiness check in the top bar to see its details when it needs attention.
+The board shows execution phase, verification, and the next action for each task. Filter by project or by **Needs Attention**, **Active**, or **Settled**. At desktop widths of 1440px and up, the board stays beside the selected task. At narrower supported widths, use **Back to Board** to return to the same view. Open a readiness check in the top bar to see its details when it needs attention.
 
-Use **Add repository** to work on your own Git repository. A committed `.mentat` contract can be inspected and adopted. A repository without a contract can still run coding tasks; Cockpit clearly shows that independent assurance is unavailable.
+Use **Add Repository** to work on your own Git repository. A committed `.mentat` contract can be inspected and adopted. A repository without a contract can still run coding tasks; Cockpit clearly shows that independent assurance is unavailable.
 
 Connections pin the committed `HEAD` as their baseline. Commit the starting state you want to delegate before connecting. Existing uncommitted edits stay in the original checkout and are not copied into task worktrees. Follow-up turns continue from that task’s preserved workspace and captured candidates.
 
@@ -103,7 +103,7 @@ The smoke uses a disposable repository. By default it explicitly consents to hos
 
 This is a source-installed, single-user local MVP. It supports Codex and existing committed verification contracts. It does not author specifications, discover unrelated native sessions, publish to GitHub, merge changes, or provide remote/mobile access. Evidence, eligibility, freshness and acceptance are separate states; an old acceptance remains historical when verification authority changes.
 
-See [the product contract](docs/v0.1.md) and [the protocol/interface contract](docs/interfaces.md) for the precise behavior and authority boundaries.
+See [the product contract](docs/v0.1.md), [UI copy rules](docs/v0.1.md#ui-copy), and [the protocol/interface contract](docs/interfaces.md) for product behavior, text conventions, and authority boundaries.
 
 ### Optional Mentat session monitoring
 
@@ -119,6 +119,6 @@ printf '%s\n' "$MENTAT_CONNECTION_DIR/session.json"
 ```
 
 In the Cockpit terminal, set `COCKPIT_MENTAT_SESSION_FILE` to the printed absolute
-path before running `pnpm start`, then open **Mentat session**. See the
+path before running `pnpm start`, then open **Mentat Session**. See the
 [interface guide](docs/interfaces.md#mentat-session-monitoring) for file permissions
 and snapshot behavior.

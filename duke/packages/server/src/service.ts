@@ -8,6 +8,7 @@ import { candidateDiff, captureCandidate, createWorktree, inspectRepository, rec
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
 import { createDemo } from './demo.js';
+import { readContractPresentation, withContractPresentation } from './contractPresentation.js';
 
 const now = () => new Date().toISOString();
 const emptyAssurance = (): Assurance => ({ status: 'unconfigured', eligible: false, accepted: false, freshness: 'unknown', claims: [], detail: 'No independently verified candidate.' });
@@ -33,6 +34,7 @@ export class CockpitService {
   private readonly owner = randomUUID();
   private taskLocks = new Set<string>();
   private evidenceRefreshedAt = 0;
+  private contractPresentation = new Map<string, { base: string; path: string; read: ReturnType<typeof readContractPresentation> }>();
   private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview }>();
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
@@ -98,11 +100,26 @@ export class CockpitService {
       else if (task.assurance.eligible && !task.assurance.accepted) attention.push({ id: `review:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: 'Independent checks are complete; inspect their scope before explicit acceptance.', kind: 'review', severity: 'low', createdAt: task.updatedAt });
     }
     for (const project of projects) if (project.contract.status !== 'approved') attention.push({ id: `contract:${project.id}`, projectId: project.id, title: `${project.name}: assurance ${project.contract.status === 'needs-approval' ? 'needs adoption' : 'not configured'}`, detail: project.contract.detail ?? 'Connect an approved contract to independently verify candidates.', kind: 'unconfigured', severity: 'low', createdAt: project.createdAt });
-    return { version: 1, projects: this.all<Project>('project'), tasks: this.all<Task>('task'), attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
+    const state: Snapshot = { version: 1, projects, tasks, attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
       { id: 'codex', label: 'Codex', status: this.readiness?.authenticated ? 'ready' : 'missing', detail: this.readiness?.authenticated ? `Signed in · ${this.readiness.version}` : this.readiness?.detail ?? 'Run codex login in your terminal.' },
       { id: 'sandbox', label: 'Bounded execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
       { id: 'mentat', label: 'Mentat bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
     ] };
+    state.projects = await Promise.all(projects.map(project => this.presentProject(project)));
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    return state;
+  }
+  private async presentProject(project: Project): Promise<Project> {
+    if (!project.contract.digest || !project.contract.claims.length) return project;
+    let cached = this.contractPresentation.get(project.id);
+    if (!cached || cached.base !== project.baseRevision || cached.path !== project.path) {
+      const read = readContractPresentation(project.path, project.baseRevision);
+      cached = { base: project.baseRevision, path: project.path, read };
+      this.contractPresentation.set(project.id, cached);
+    }
+    const presentation = await cached.read;
+    if (!presentation && this.contractPresentation.get(project.id) === cached) this.contractPresentation.delete(project.id);
+    return { ...project, contract: withContractPresentation(project.contract, presentation) };
   }
   private async refreshEvidence() {
     if (Date.now() - this.evidenceRefreshedAt < 30000) return;

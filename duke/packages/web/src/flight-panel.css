@@ -258,21 +258,6 @@
   margin-top: 12px;
 }
 
-.project-contract-details {
-  border-top: 1px solid var(--line);
-  padding: 10px 0;
-}
-
-.project-contract-details summary {
-  cursor: pointer;
-  font-weight: 600;
-}
-
-.project-contract-details:last-of-type {
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--line);
-}
-
 .flight-table .status {
   white-space: normal;
 }
