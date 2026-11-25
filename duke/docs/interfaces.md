@@ -57,5 +57,7 @@ status. `GET /api/v1/mentat-session/{jobs|findings|evidence}?snapshot=ID&offset=
 returns at most 25 projected items from that snapshot. A 409 means the client
 must acquire a fresh snapshot and reset pagination. Unknown or expired snapshots
 and changed server generations require a reset. These projections contain only
-allowlisted fields; unavailable fields and any upstream omissions are indicated.
+allowlisted fields. Evidence shows the status recorded by Mentat, and Cockpit
+labels source-proof qualification details as unavailable in this view.
+Upstream omissions are also shown.
 `GET /api/v1/state` includes `mentatSessionMonitoring: true` only when configured.

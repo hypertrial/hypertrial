@@ -88,7 +88,10 @@ export class MentatSessionMonitor {
    if(!envelope(v,r) || v.server_id!==scope.serverId || v.store_id!==scope.storeId || v.session_id!==scope.sessionId || v.snapshot_id!==snapshot || v.resource!==resource || v.offset!==offset || !count(v.total) || !(v.next_offset===null || (count(v.next_offset) && v.next_offset>offset && v.next_offset<=v.total)) || !Array.isArray(v.items) || v.items.length>25) return null;
    const items=v.items.map((item:unknown)=>{
     if(!object(item) || !str(item.id) || !Array.isArray(item.unavailable_fields) || !item.unavailable_fields.every(str)) throw new Error('invalid item');
-    const result:Record<string,unknown>={id:item.id,unavailableFields:item.unavailable_fields};
+    const unavailableFields = resource === 'evidence' && item.method === 'source-proof'
+      ? [...new Set([...item.unavailable_fields, 'proof qualification details'])]
+      : item.unavailable_fields;
+    const result:Record<string,unknown>={id:item.id,unavailableFields};
     for(const key of ['status','freshness','summary','role','loop','severity','method','reason']) if(item[key]!==undefined){if(typeof item[key]!=='string' || item[key].length>4096)throw new Error('invalid field');if(item[key])result[key]=item[key];}
     return result as MentatSessionPage['items'][number];
    });

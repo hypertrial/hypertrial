@@ -182,6 +182,30 @@ describe('Mentat session monitoring API', () => {
     }
   });
 
+  it('signals that source-proof qualification details are omitted without exposing them', async () => {
+    const root = mkdtempSync(join('/private/tmp', 'cockpit-proof-')); dirs.push(root);
+    const file = join(root, 'connection.json');
+    const upstream = createServer((req, res) => {
+      const common = { api_version: 1, server_id: 'server', store_id: 'store', session_id: 'session' };
+      const value = req.url === '/v1/snapshot'
+        ? { ...common, snapshot_id: 'snapshot', observed_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 30, session: { id: 'session', status: 'paused', head: 'revision', base: 'base', controller: { availability: 'unavailable' } }, freshness: { status: 'current' }, counts: { jobs: 0, findings: 0, evidence: 1 } }
+        : { ...common, snapshot_id: 'snapshot', resource: 'evidence', offset: 0, total: 1, next_offset: null, items: [{ id: 'proof', method: 'source-proof', status: 'proved', freshness: 'current', unavailable_fields: ['summary'], contract: { inputs: { x: 'int' }, requires: 'true', ensures: 'x >= 0' }, source_identity: { path: 'private-source.py', function: 'clamp', revision: 'revision', blob_oid: 'blob', source_sha256: 'hash' }, assumptions: ['private assumption'], precondition: 'sat', violation: 'unsat', frontend_sha256: 'frontend', contract_sha256: 'contract', solver_version: 'solver', solver_binding_sha256: 'binding', solver_library_sha256: 'library', python_version: 'python', python_implementation: 'implementation' }] };
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value));
+    });
+    upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+    const address = upstream.address(); if (!address || typeof address === 'string') throw new Error('missing address');
+    writeFileSync(file, JSON.stringify({ api_version: 1, base_url: `http://127.0.0.1:${address.port}`, capability: 'A'.repeat(43), server_id: 'server', session_id: 'session' }), { mode: 0o600 });
+    const { server, req } = setup(file);
+    try {
+      const cookie = await login(req);
+      expect(await (await req('/api/v1/mentat-session', { headers: { cookie } })).json()).toMatchObject({ status: 'available', snapshotId: 'snapshot' });
+      const response = await req('/api/v1/mentat-session/evidence?snapshot=snapshot&offset=0', { headers: { cookie } });
+      expect(response.status).toBe(200);
+      const page = await response.json() as { items: unknown[] };
+      expect(page.items).toEqual([{ id: 'proof', method: 'source-proof', status: 'proved', freshness: 'current', unavailableFields: expect.arrayContaining(['summary', 'proof qualification details']) }]);
+    } finally { server.close(); await new Promise<void>(resolve => upstream.close(() => resolve())); }
+  });
+
   const python = '/Volumes/Mac SSD/hypertrial/mentat-cockpit-qualification/dist/mentat-qualification/d7931bfa425163f78f3541dedb9430318799251d/venv/bin/python';
   it.skipIf(!existsSync(python))('pages a real saved-session adapter and resets after eviction', async () => {
     const root = mkdtempSync(join('/private/tmp', 'cockpit-real-monitor-')); dirs.push(root);

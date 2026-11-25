@@ -12,7 +12,7 @@ test('monitors an opted-in session and follows the actual page offsets', async (
     if (path === '/events') return route.abort();
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path === '/state') return route.fulfill({ json: { ...structuredClone(snapshot), mentatSessionMonitoring: true } });
-    if (path === '/mentat-session') return route.fulfill({ json: { status: 'available', snapshotId: 'snap', serverId: 'server', storeId: 'store', sessionId: 'session-1', observedAt: 1806080400, expiresAt: 1806080430, revision: 'revision', base: 'base', lifecycle: 'paused', controller: 'unavailable', freshness: 'unknown', counts: { jobs: 3, findings: 0, evidence: 0 } } });
+    if (path === '/mentat-session') return route.fulfill({ json: { status: 'available', snapshotId: 'snap', serverId: 'server', storeId: 'store', sessionId: 'session-1', observedAt: 1806080400, expiresAt: 1806080430, revision: 'revision', base: 'base', lifecycle: 'paused', controller: 'unavailable', freshness: 'unknown', counts: { jobs: 3, findings: 0, evidence: 1 } } });
     if (path === '/mentat-session/jobs') {
       const offset = url.searchParams.get('offset'); pages.push(offset!);
       if (url.searchParams.get('snapshot') !== 'snap') return route.fulfill({ status: 400, json: { error: 'wrong snapshot' } });
@@ -20,6 +20,7 @@ test('monitors an opted-in session and follows the actual page offsets', async (
       if (offset === '2') return route.fulfill({ json: { snapshotId: 'snap', resource: 'jobs', offset: 2, total: 3, nextOffset: null, items: [{ id: 'job-last', unavailableFields: [] }] } });
     }
     if (path === '/mentat-session/findings') return route.fulfill({ json: { snapshotId: 'snap', resource: 'findings', offset: 0, total: 0, nextOffset: null, items: [] } });
+    if (path === '/mentat-session/evidence') return route.fulfill({ json: { snapshotId: 'snap', resource: 'evidence', offset: 0, total: 1, nextOffset: null, items: [{ id: 'proof-1', status: 'proved', method: 'source-proof', unavailableFields: ['proof qualification details'] }] } });
     return route.fulfill({ status: 400, json: { error: `Unexpected request: ${path}` } });
   });
   await page.goto('/');
@@ -39,5 +40,8 @@ test('monitors an opted-in session and follows the actual page offsets', async (
   expect(pages.slice(0, 2)).toEqual(['0', '2']);
   await page.getByRole('button', { name: 'Findings 0' }).click();
   await expect(page.getByText('No findings in this snapshot.')).toBeVisible();
+  await page.getByRole('button', { name: 'Evidence 1' }).click();
+  await expect(page.getByText('Recorded status')).toBeVisible();
+  await expect(page.getByText('Unavailable: proof qualification details')).toBeVisible();
   expect(methods.every(method => method === 'GET')).toBe(true);
 });

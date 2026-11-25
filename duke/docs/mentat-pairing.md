@@ -57,3 +57,22 @@ server replacement, secret redaction, and navigation across a short page.
 Enable the read-only view with the [saved-session setup](../README.md#optional-mentat-session-monitoring).
 Pad WORK-33 records the follow-on. The live Docker evidence above remains
 bound to the initial paired Cockpit revision and wheel.
+
+## Host replay during branch review
+
+On Cockpit `edef6a380e8e1c343d1728ef7a210b86f1b9f293` with the pinned wheel above,
+`pnpm exec tsx scripts/smoke.mts` reproduced the host baseline violation in a
+fresh disposable repository (`2658261774074e4f9908aeaa0f18e214`). The native
+Codex `0.153.4` sandbox and no-inference thread initialization passed. The
+original real Codex repair, `e504cb54f644ae495604c29d818d52edcf8b9b3c`, then
+passed under a fresh host approval using `scripts/smoke.mts --resume-data` and
+an isolated SQLite backup of the qualified smoke session. Both the sandbox
+probe and the replay ran without a new model request.
+
+The host repair run is `b7ca8497eeda485f8334a2e4b95ab8c4` with contract digest
+`114ec5b67cc7849b7315afa5c6d417b77b72d0f9084917819c9308a4b20542d2`. Exported
+manifest SHA-256 is `38db71965da0e0393d082fd24388559b7e8ba33ef199259917e0992b27960f9b`.
+Acceptance receipt SHA-256 is `874468f7d069e3954ed5aa9dcbc6b95907124c543b96770a2102046119f27f72`.
+Retained manifests and logs are in `output/repo-change-review-qualification/`.
+The final branch review also checked that Cockpit labels proof status as recorded
+and identifies qualification details omitted by the read-only view.
