@@ -9,19 +9,21 @@ import { resolve, join, extname, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createProjectSchema, createTaskSchema, decisionSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
+import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
+import type { MentatResource } from '@hypertrial/contracts';
 import { CockpitService, ServiceError, type ServiceOptions } from './service.js';
 const exec = promisify(execFile);
 const secret = () => randomBytes(32).toString('base64url');
 const equal = (a: string, b: string) => { const x=Buffer.from(a), y=Buffer.from(b); return x.length===y.length && timingSafeEqual(x,y); };
-export interface Config extends ServiceOptions { origin:string; host:string; launchToken?:string; webDist?:string }
+export interface Config extends ServiceOptions { origin:string; host:string; launchToken?:string; webDist?:string; mentatSessionFile?:string }
 export function configFromEnv(): Config {
  const port=Number(process.env.PORT || 4310); if(!Number.isInteger(port)||port<1||port>65535) throw new Error('Invalid PORT');
  const origin=process.env.COCKPIT_ORIGIN || `http://127.0.0.1:${port}`, parsed=new URL(origin);
  if(parsed.protocol!=='http:'||parsed.hostname!=='127.0.0.1'||parsed.origin!==origin) throw new Error('COCKPIT_ORIGIN must be an exact loopback HTTP origin.');
- return {dataDir:resolve(process.env.COCKPIT_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Cockpit')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',dockerContext:process.env.MENTAT_DOCKER_CONTEXT};
+ return {dataDir:resolve(process.env.COCKPIT_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Cockpit')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',dockerContext:process.env.MENTAT_DOCKER_CONTEXT,mentatSessionFile:process.env.COCKPIT_MENTAT_SESSION_FILE};
 }
 export function createApp(config: Config) {
- const service=new CockpitService(config), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
+ const service=new CockpitService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
  const sessions=new Map<string,{csrf:string;expires:number}>(), downloads=new Map<string,string>();
  const eventStreams=new Set<()=>void>(); let closed=false;
  app.use('*',async(c,next)=>{
@@ -49,7 +51,9 @@ export function createApp(config: Config) {
  }
  app.post('/api/v1/session',async c=>{const {token}=await body<{token:string}>(c,decisionSchema);if(!launchToken||Date.now()>expires||!equal(token,launchToken))return c.json({error:'Launch link expired or consumed. Restart Cockpit for a new link.'},401);launchToken='';const id=secret(),csrf=secret();sessions.set(id,{csrf,expires:Date.now()+86400000});setCookie(c,'cockpit_session',id,{httpOnly:true,sameSite:'Strict',path:'/',maxAge:86400});return c.json({csrfToken:csrf});});
  app.get('/api/v1/session',c=>{const id=getCookie(c,'cockpit_session'),s=id?sessions.get(id):undefined;return s&&s.expires>Date.now()?c.json({csrfToken:s.csrf}):c.json({error:'Open the local launch link to connect.'},401);});
- app.get('/api/v1/state',async c=>c.json(await service.snapshot()));
+ app.get('/api/v1/state',async c=>c.json({...await service.snapshot(),...(config.mentatSessionFile?{mentatSessionMonitoring:true as const}:{})}));
+ app.get('/api/v1/mentat-session',async c=>c.json(await monitor.snapshot()));
+ app.get('/api/v1/mentat-session/:resource',async c=>{const resource=c.req.param('resource'), snapshot=c.req.query('snapshot'), rawOffset=c.req.query('offset') ?? '0';if(!['jobs','findings','evidence'].includes(resource) || !snapshot || !/^(0|[1-9][0-9]*)$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) return c.json({error:'Invalid Mentat page request.'},400);const page=await monitor.page(resource as MentatResource,snapshot,Number(rawOffset));return page==='unavailable'?c.json({error:'Mentat session monitoring is unavailable.'},503):page?c.json(page):c.json({error:MENTAT_SNAPSHOT_RESET},409);});
  app.get('/api/v1/events',c=>{
   let unsubscribe:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
   let closeStream=()=>{};

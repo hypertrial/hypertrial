@@ -102,3 +102,10 @@ The smoke uses a disposable repository. By default it explicitly consents to hos
 This is a source-installed, single-user local MVP. It supports Codex and existing committed verification contracts. It does not author specifications, discover unrelated native sessions, publish to GitHub, merge changes, or provide remote/mobile access. Evidence, eligibility, freshness and acceptance are separate states; an old acceptance remains historical when verification authority changes.
 
 See [the product contract](docs/v0.1.md) and [the protocol/interface contract](docs/interfaces.md) for the precise behavior and authority boundaries.
+
+### Optional Mentat session monitoring
+
+To observe a separately started Mentat integration session, set
+`COCKPIT_MENTAT_SESSION_FILE` to its absolute private rendezvous file path before
+starting Cockpit. See [the interface guide](docs/interfaces.md#mentat-session-monitoring)
+for the required file permissions and read-only monitoring behavior.

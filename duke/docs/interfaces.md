@@ -40,3 +40,22 @@ All repository-scoped methods accept `{repo,base,runner,state?}` with absolute `
 Operation status is `running|completed|failed|incomplete|cancel_requested|interrupted|canceled`. A completed verification with an evidenced violation is an operation `completed` with assurance `fail`, not an infrastructure failure. A cancellation not known to have stopped all checks cannot become `canceled`. `operation.updated` notification params are the operation snapshot. Review tokens are generated and consumed in the same live bridge instance and are invalid after a restart. Native human provenance is `cockpit_local_operator`; it is a local authenticated-session assertion, not cryptographic proof of human identity.
 
 Cockpit requires a valid v1 initialize response with a nonempty instance ID and the capabilities it calls: `initialize`, `project.inspect`, `approval.prepare`, `approval.commit`, `verification.start`, `verification.cancel`, `operation.get`, `runs.get`, `evidence.export`, `evidence.compare`, `acceptance.prepare`, and `acceptance.commit`. Additional fields and capabilities are allowed. A missing capability makes the bridge unavailable before Cockpit sends other requests.
+
+## Mentat session monitoring
+
+An operator can set `COCKPIT_MENTAT_SESSION_FILE` to the absolute path of a
+private rendezvous file created by a separately launched Mentat integration
+server. Its parent must be a canonical owner-only 0700 directory beneath trusted
+ancestors; the file must be a caller-owned, single-link 0600 regular file. Cockpit
+revalidates it for every request and connects only to the literal IPv4 loopback
+origin recorded there. The capability and local path are never returned to the
+browser. Cockpit does not launch or control that server.
+
+Authenticated, no-store `GET /api/v1/mentat-session` returns an available
+session and an expiring snapshot ID, or a sanitized unavailable/not-configured
+status. `GET /api/v1/mentat-session/{jobs|findings|evidence}?snapshot=ID&offset=0`
+returns at most 25 projected items from that snapshot. A 409 means the client
+must acquire a fresh snapshot and reset pagination. Unknown or expired snapshots
+and changed server generations require a reset. These projections contain only
+allowlisted fields; unavailable fields and any upstream omissions are indicated.
+`GET /api/v1/state` includes `mentatSessionMonitoring: true` only when configured.
