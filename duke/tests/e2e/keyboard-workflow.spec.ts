@@ -1,0 +1,118 @@
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import { base, revision, snapshot, project, task, detail } from '../fixtures/ui';
+
+// Stateful browser contract fixture; this does not represent a real verification run.
+async function fixture(page: Page, theme: 'light' | 'dark') {
+  const approvedProject = { ...structuredClone(project), contract: { ...project.contract, status: 'approved', digest: 'fixture-digest' } };
+  const pendingProject = { ...approvedProject, contract: { ...approvedProject.contract, status: 'needs-approval' } };
+  const candidate = { ...structuredClone(task), assurance: { ...structuredClone(task.assurance), status: 'pass', revision, freshness: 'current', eligible: true, accepted: false, runId: 'd'.repeat(32), claims: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: [], checks: [{ id: 'i', kind: 'implementation', status: 'pass', detail: 'Implementation respects upper bound' }] }] } };
+  let currentProject: typeof pendingProject | undefined;
+  let currentTask: typeof candidate | undefined;
+  const calls: { path: string; body: unknown }[] = [];
+  await page.route('**/api/v1/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.replace('/api/v1', '');
+    if (path === '/events') return route.abort();
+    if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
+    if (path === '/state') return route.fulfill({ json: { ...structuredClone(snapshot), settings: { ...snapshot.settings, theme }, projects: currentProject ? [currentProject] : [], tasks: currentTask ? [currentTask] : [], attention: [] } });
+    if (path === '/tasks/t1' && request.method() === 'GET') return route.fulfill({ json: { ...structuredClone(detail), task: currentTask, requests: [] } });
+    const body = request.postDataJSON();
+    calls.push({ path, body });
+    if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }
+    if (path === '/projects/p1/approval/prepare') return route.fulfill({ json: { token: 'contract-review-token', kind: 'approval', scope: { repo: '/tmp/clamp', base, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect the committed contract', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.json', content: 'fixture committed contract' }] } });
+    if (path === '/projects/p1/approval') { currentProject = approvedProject; return route.fulfill({ json: { ok: true } }); }
+    if (path === '/tasks') { currentTask = candidate; return route.fulfill({ json: { id: 't1' } }); }
+    if (path === '/tasks/t1/accept/prepare') return route.fulfill({ json: { token: 'candidate-review-token', kind: 'acceptance', scope: { repo: '/tmp/clamp', base, revision, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect this exact candidate', expiresAt: '2099-01-01T00:00:00Z', files: ['clamp'] } });
+    if (path === '/tasks/t1/accept') { currentTask = { ...candidate, status: 'accepted', assurance: { ...candidate.assurance, accepted: true } }; return route.fulfill({ json: { ok: true } }); }
+    return route.fulfill({ status: 400, json: { error: `Unexpected fixture request: ${path}` } });
+  });
+  return calls;
+}
+
+async function tabTo(page: Page, target: Locator) {
+  await expect(target).toBeVisible();
+  for (let i = 0; i < 80; i++) {
+    if (await target.evaluate(element => element === document.activeElement)) return;
+    await page.keyboard.press('Tab');
+  }
+  await expect(target).toBeFocused();
+}
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`complete core workflow using the keyboard at 1100px in ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1100, height: 800 });
+    const calls = await fixture(page, theme);
+    await page.goto('/');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await expect(page.getByText('No tasks yet')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'New task', exact: true }).first()).toBeDisabled();
+
+    await page.keyboard.press('Meta+k');
+    const search = page.getByRole('textbox', { name: 'Search projects, tasks, and actions' });
+    await expect(search).toBeFocused();
+    await page.keyboard.insertText('Add repository');
+    await page.keyboard.press('Enter');
+    let dialog = page.getByRole('dialog', { name: 'Add a repository' });
+    const path = dialog.getByLabel('Repository path');
+    await expect(path).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Add repository' })).toBeDisabled();
+    await page.keyboard.insertText('/tmp/clamp');
+    await tabTo(page, dialog.getByRole('button', { name: 'Add repository' }));
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
+
+    await tabTo(page, page.getByRole('button', { name: 'Review contract' }));
+    await page.keyboard.press('Enter');
+    dialog = page.getByRole('dialog', { name: 'Review contract approval' });
+    await expect(dialog.getByText(base, { exact: true })).toBeVisible();
+    await expect(dialog.getByText('fixture-digest', { exact: true })).toBeVisible();
+    await tabTo(page, dialog.locator('summary').filter({ hasText: 'contract.json' }));
+    await page.keyboard.press('Enter');
+    await expect(dialog.getByText('fixture committed contract')).toBeVisible();
+    await tabTo(page, dialog.getByRole('button', { name: 'Approve contract' }));
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    await expect(page.getByText('approved', { exact: true })).toBeVisible();
+
+    await tabTo(page, page.getByRole('button', { name: 'New task', exact: true }).last());
+    await page.keyboard.press('Enter');
+    dialog = page.getByRole('dialog', { name: 'Start a new task' });
+    await expect(dialog.getByLabel('Title')).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Start task' })).toBeDisabled();
+    await page.keyboard.insertText('Repair clamp');
+    await tabTo(page, dialog.getByLabel('What should the agent do?'));
+    await page.keyboard.insertText('Repair the clamp');
+    await tabTo(page, dialog.getByRole('button', { name: 'Start task' }));
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Repair clamp' })).toBeVisible();
+    await expect(page.getByText('Candidate captured')).toBeVisible();
+    await expect(page.getByText('+ new', { exact: true })).toBeVisible();
+    const changes = page.getByRole('tab', { name: 'Changes' });
+    await tabTo(page, changes);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('tab', { name: 'Assurance' })).toBeFocused();
+    await expect(page.getByText('Implementation respects upper bound')).toBeVisible();
+    await expect(page.getByText('current', { exact: true })).toBeVisible();
+    const review = page.getByRole('button', { name: 'Review acceptance' });
+    await expect(review).toBeEnabled();
+    await tabTo(page, review);
+    await page.keyboard.press('Enter');
+    dialog = page.getByRole('dialog', { name: 'Review candidate acceptance' });
+    await expect(dialog.getByText(revision, { exact: true })).toBeVisible();
+    await expect(dialog.getByText('fixture-digest', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('clamp', { exact: true })).toBeVisible();
+    await tabTo(page, dialog.getByRole('button', { name: 'Accept candidate' }));
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Review acceptance' })).toBeDisabled();
+    await expect(page.getByText('accepted', { exact: true })).toBeVisible();
+    expect(calls).toEqual([
+      { path: '/projects', body: { path: '/tmp/clamp' } },
+      { path: '/projects/p1/approval/prepare', body: null },
+      { path: '/projects/p1/approval', body: { token: 'contract-review-token' } },
+      { path: '/tasks', body: { projectId: 'p1', title: 'Repair clamp', goal: 'Repair the clamp', model: 'codex', effort: 'high' } },
+      { path: '/tasks/t1/accept/prepare', body: null },
+      { path: '/tasks/t1/accept', body: { token: 'candidate-review-token' } },
+    ]);
+  });
+}

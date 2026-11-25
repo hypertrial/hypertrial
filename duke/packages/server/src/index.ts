@@ -72,7 +72,7 @@ export function createApp(config: Config) {
  app.get('/api/v1/tasks/:id',async c=>c.json(await service.detail(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/message',async c=>{const input=await body<{text:string}>(c,messageSchema);return c.json(await service.message(c.req.param('id'),input.text));});
  app.post('/api/v1/tasks/:id/interrupt',async c=>c.json(await service.interrupt(c.req.param('id'))));
- app.post('/api/v1/tasks/:id/recover',async c=>{const raw=await c.req.json().catch(()=>({}));return c.json(service.recover(c.req.param('id'),raw.confirmedStopped===true));});
+ app.post('/api/v1/tasks/:id/recover',async c=>{const raw=await c.req.json().catch(()=>({}));return c.json(await service.recover(c.req.param('id'),raw.confirmedStopped===true));});
  app.post('/api/v1/tasks/:id/archive',c=>c.json(service.archive(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/cleanup',async c=>c.json(await service.cleanup(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/verify',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{hostConsent?:boolean;revision?:string}>(c,verificationSchema):{};return c.json(await service.verify(c.req.param('id'),input.hostConsent===true,input.revision));});

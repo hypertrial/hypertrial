@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -197,9 +197,9 @@ describe('recovery, archive and evidence lifecycle', () => {
     const replacementBridge = new FakeBridge(); const restored = new CockpitService({ dataDir, mentatBin: '/missing', bridge: replacementBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(restored);
     expect(restored.get<any>('task', 'recover')).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
     expect(restored.get('quarantine', 'recover')).toBe(true);
-    expect(() => restored.recover('recover', false)).toThrow(/confirm/i);
+    await expect(restored.recover('recover', false)).rejects.toThrow(/confirm/i);
     expect(() => restored.archive('recover')).toThrow(/settled/i);
-    expect(restored.recover('recover', true)).toMatchObject({ status: 'review', assurance: { freshness: 'unknown', eligible: false } });
+    expect(await restored.recover('recover', true)).toMatchObject({ status: 'review', assurance: { freshness: 'unknown', eligible: false } });
     expect(restored.get('quarantine', 'recover')).toBe(false);
     expect(replacementBridge.calls.filter(c => c.method === 'verification.start' || c.method.endsWith('.commit'))).toHaveLength(0);
     expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
@@ -253,6 +253,161 @@ describe('runtime ownership and canonical data paths', () => {
   });
 });
 
+describe('verification intent and capture recovery', () => {
+  for (const disposition of ['restart', 'cancel'] as const) it(`discards queued host verification on ${disposition}`, async () => {
+    const r = repo(), { s, bridge } = service(); bridge.runner = 'host';
+    const p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'); s.updateSettings({ concurrency: 1 });
+    const assurance = { status: 'pass', revision: rev, freshness: 'current', eligible: true, accepted: false, claims: [] };
+    s.put('task', 'occupied', { id: 'occupied', projectId: p.id, status: 'running', assurance });
+    s.put('task', 'queued-host', { id: 'queued-host', projectId: p.id, title: 'Work', goal: 'Work', model: 'codex', effort: 'high', status: 'review', baseRevision: rev, candidateRevision: rev, assurance });
+    await s.verify('queued-host', true, rev);
+    expect(s.get<any>('task', 'queued-host').status).toBe('queued');
+    expect(s.get('verifyIntent', 'queued-host')).toEqual({ hostConsent: true, revision: rev });
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+    if (disposition === 'cancel') {
+      await s.interrupt('queued-host');
+      expect(s.get<any>('task', 'queued-host').status).toBe('canceled');
+      expect(s.get('verifyIntent', 'queued-host')).toBeUndefined();
+      return;
+    }
+    // Finish the unrelated occupant without draining the queue before the simulated restart.
+    s.put('task', 'occupied', { ...s.get<any>('task', 'occupied'), status: 'review' });
+    const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const nextBridge = new FakeBridge(); nextBridge.runner = 'host';
+    const resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: nextBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
+    expect(resumed.get<any>('task', 'queued-host').status).toBe('interrupted');
+    await resumed.recover('queued-host', true);
+    expect(resumed.get('verifyIntent', 'queued-host')).toBeUndefined();
+    await resumed.message('queued-host', 'Fresh coding direction');
+    await vi.waitFor(() => expect(resumed.get<any>('task', 'queued-host').status).toBe('running'), { timeout: 10000 });
+    expect(FakeCodex.instances).toHaveLength(1);
+    expect(nextBridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+
+  it('persists the pre-capture HEAD before starting checkpoint capture', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path);
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+    const capture = vi.spyOn(gitModule, 'captureCandidate').mockImplementation(async () => { entered(); await gate; return undefined; });
+    try {
+      const t = await s.createTask({ projectId: p.id, title: 'Work', goal: 'Work' });
+      await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('running'), { timeout: 10000 });
+      const workspace = FakeCodex.instances[0].options.cwd;
+      const head = execFileSync('git', ['-C', workspace, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      FakeCodex.instances[0].options.onCompleted({ status: 'completed' }); await ready;
+      expect(s.get<any>('task', t.id).status).toBe('capturing');
+      expect(s.get('captureIntent', t.id)).toEqual({ head });
+    } finally { release(); await vi.waitFor(() => expect(capture).toHaveResolved()); capture.mockRestore(); }
+  });
+
+  for (const kind of ['legacy pinned checkpoint', 'legacy unpinned checkpoint', 'unproven head'] as const) it(`handles ${kind} conservatively during recovery`, async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), id = 'legacy';
+    const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
+    writeFileSync(join(workspace, 'file'), 'new contents\n');
+    let head: string;
+    if (kind !== 'unproven head') { head = (await gitModule.captureCandidate(r.path, workspace, id))!; if (kind === 'legacy unpinned checkpoint') r.git('update-ref', '-d', `refs/cockpit/tasks/${id}/${head}`); }
+    else { r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'Unrelated user commit'); head = r.git('-C', workspace, 'rev-parse', 'HEAD'); s.put('captureIntent', id, { head: rev }); }
+    s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
+    const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const bridge = new FakeBridge(), resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
+    if (kind === 'legacy pinned checkpoint') {
+      const recovered = await resumed.recover(id, true);
+      expect(recovered).toMatchObject({ status: 'review', candidateRevision: head, assurance: { eligible: false, accepted: false } });
+      expect(recovered.assurance.runId).toBeUndefined();
+    } else {
+      await expect(resumed.recover(id, true)).rejects.toThrow(/inspect/i);
+      const current = resumed.get<any>('task', id);
+      expect(current).toMatchObject({ status: 'interrupted', candidateRevision: rev });
+      expect(resumed.get('quarantine', id)).toBe(true);
+      expect(r.git('-C', workspace, 'rev-parse', 'HEAD')).toBe(head);
+      expect(spawnSync('git', ['-C', r.path, 'show-ref', '--verify', '--quiet', `refs/cockpit/tasks/${id}/${head}`]).status).not.toBe(0);
+    }
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+
+  it('refuses capture recovery if the registered workspace is on the wrong branch', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), id = 'identity';
+    const workspace = join(s.dataDir, 'workspaces', id); mkdirSync(join(s.dataDir, 'workspaces'));
+    r.git('worktree', 'add', '-b', 'wrong-branch', workspace, rev);
+    writeFileSync(join(workspace, 'file'), 'checkpoint contents\n');
+    const head = (await gitModule.captureCandidate(r.path, workspace, id))!;
+    s.put('captureIntent', id, { head: rev });
+    s.put('task', id, { id, projectId: p.id, model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
+    const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const bridge = new FakeBridge(), resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
+    await expect(resumed.recover(id, true)).rejects.toThrow(/inspect|identity/i);
+    expect(resumed.get<any>('task', id)).toMatchObject({ status: 'interrupted', candidateRevision: rev });
+    expect(resumed.get('quarantine', id)).toBe(true); expect(r.git('-C', workspace, 'rev-parse', 'HEAD')).toBe(head);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+
+  it('keeps recovery quarantined when shutdown races asynchronous checkpoint inspection', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), id = 'race-recover';
+    s.put('task', id, { id, projectId: p.id, model: 'codex', status: 'interrupted', baseRevision: rev, candidateRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
+    s.put('quarantine', id, true); s.put('captureIntent', id, { head: rev });
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+    const inspect = vi.spyOn(gitModule, 'recoverCheckpoint').mockImplementation(async () => { entered(); await gate; return rev; });
+    try {
+      const recovering = s.recover(id, true); await ready;
+      await expect(s.recover(id, true)).rejects.toThrow(/confirm/i);
+      const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1); release();
+      await expect(recovering).rejects.toThrow(/stopping/i);
+      const resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      expect(resumed.get<any>('task', id)).toMatchObject({ status: 'interrupted', candidateRevision: rev });
+      expect(resumed.get('quarantine', id)).toBe(true); expect(resumed.get('captureIntent', id)).toEqual({ head: rev });
+    } finally { release(); inspect.mockRestore(); }
+  });
+
+  it('preserves capture intent while a workspace is missing and recovers its checkpoint after restoration', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), id = 'missing-capture';
+    const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
+    writeFileSync(join(workspace, 'file'), 'checkpoint contents\n');
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id))!;
+    const ref = `refs/cockpit/tasks/${id}/${checkpoint}`; r.git('update-ref', '-d', ref);
+    s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
+    s.put('captureIntent', id, { head: rev });
+    const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const bridge = new FakeBridge(), resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
+    const aside = `${workspace}-temporarily-missing`; renameSync(workspace, aside);
+    try {
+      await expect(resumed.recover(id, true)).rejects.toThrow(/missing.*restore.*inspect/i);
+      expect(resumed.get<any>('task', id)).toMatchObject({ status: 'interrupted', candidateRevision: rev });
+      expect(resumed.get('captureIntent', id)).toEqual({ head: rev }); expect(resumed.get('quarantine', id)).toBe(true);
+      expect(spawnSync('git', ['-C', r.path, 'show-ref', '--verify', '--quiet', ref]).status).not.toBe(0);
+    } finally { renameSync(aside, workspace); }
+    const recovered = await resumed.recover(id, true);
+    expect(recovered).toMatchObject({ status: 'review', candidateRevision: checkpoint, assurance: { eligible: false, accepted: false } });
+    expect(recovered.assurance.runId).toBeUndefined(); expect(r.git('rev-parse', ref)).toBe(checkpoint);
+    expect(resumed.get('captureIntent', id)).toBeUndefined(); expect(resumed.get('quarantine', id)).toBe(false);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+
+  for (const pinState of ['before pin', 'after pin'] as const) it(`recovers a committed checkpoint after a crash ${pinState} without touching dirty files or replaying checks`, async () => {
+    const r = repo(); writeFileSync(join(r.path, 'file'), 'original dirty\n');
+    const originalStatus = r.git('status', '--porcelain'), rev = r.git('rev-parse', 'HEAD');
+    const { s } = service(), p = await s.addProject(r.path), id = 'capture';
+    const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
+    writeFileSync(join(workspace, 'file'), 'checkpoint contents\n');
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id))!;
+    if (pinState === 'before pin') r.git('update-ref', '-d', `refs/cockpit/tasks/${id}/${checkpoint}`);
+    writeFileSync(join(workspace, 'partial'), 'unfinished work\n');
+    s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', effort: 'high', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
+    s.put('captureIntent', id, { head: rev });
+    const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
+    const bridge = new FakeBridge(), resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
+    const recovered = await resumed.recover(id, true);
+    expect(recovered).toMatchObject({ status: 'review', candidateRevision: checkpoint, assurance: { eligible: false, accepted: false } });
+    expect(recovered.assurance.runId).toBeUndefined(); expect(recovered.assurance.revision).not.toBe(rev);
+    expect(r.git('rev-parse', `refs/cockpit/tasks/${id}/${checkpoint}`)).toBe(checkpoint);
+    expect(r.git('-C', workspace, 'rev-parse', 'HEAD')).toBe(checkpoint);
+    expect(readFileSync(join(workspace, 'partial'), 'utf8')).toBe('unfinished work\n');
+    expect(r.git('rev-parse', 'HEAD')).toBe(rev); expect(r.git('status', '--porcelain')).toBe(originalStatus);
+    expect(readFileSync(join(r.path, 'file'), 'utf8')).toBe('original dirty\n');
+    expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
+  });
+});
+
 describe('worktree recovery and bridge shutdown races', () => {
   it('recovers an existing registered task worktree after interruption before its path was recorded', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
@@ -261,7 +416,7 @@ describe('worktree recovery and bridge shutdown races', () => {
     s.put('task', 'reused', { id: 'reused', projectId: p.id, title: 'Resume', goal: 'Work', model: 'codex', effort: 'high', status: 'starting', baseRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
     const resumed = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
-    expect(resumed.get<any>('task', 'reused')).toMatchObject({ status: 'interrupted', worktreePath: path }); resumed.recover('reused', true); await resumed.message('reused', 'Continue');
+    expect(resumed.get<any>('task', 'reused')).toMatchObject({ status: 'interrupted', worktreePath: path }); await resumed.recover('reused', true); await resumed.message('reused', 'Continue');
     await vi.waitFor(() => expect(resumed.get<any>('task', 'reused').status).toBe('running'), { timeout: 10000 });
     expect(FakeCodex.instances.at(-1)?.options.cwd).toBe(path); expect(readFileSync(join(path, 'untracked'), 'utf8')).toBe('preserve'); expect(r.git('worktree', 'list', '--porcelain').match(new RegExp(`worktree ${path}`, 'g'))).toHaveLength(1);
   });
@@ -269,9 +424,11 @@ describe('worktree recovery and bridge shutdown races', () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
     const path = join(s.dataDir, 'workspaces', 'wrong'); mkdirSync(join(s.dataDir, 'workspaces')); r.git('worktree', 'add', '-b', 'wrong-branch', path, rev);
     s.put('task', 'wrong', { id: 'wrong', projectId: p.id, title: 'Resume', goal: 'Work', model: 'codex', effort: 'high', status: 'interrupted', baseRevision: rev, worktreePath: path, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
-    const start = vi.spyOn(FakeCodex.prototype, 'start'); s.recover('wrong', true); await s.message('wrong', 'Continue');
-    await vi.waitFor(() => expect(s.get<any>('task', 'wrong').status).toBe('failed'), { timeout: 10000 });
-    expect(s.get<any>('task', 'wrong').error).toMatch(/identity/i); expect(existsSync(path)).toBe(true); expect(FakeCodex.instances).toHaveLength(1); expect(start).not.toHaveBeenCalled(); start.mockRestore();
+    const start = vi.spyOn(FakeCodex.prototype, 'start');
+    try {
+      await expect(s.recover('wrong', true)).rejects.toThrow(/identity/i);
+      expect(s.get<any>('task', 'wrong').status).toBe('interrupted'); expect(existsSync(path)).toBe(true); expect(FakeCodex.instances).toHaveLength(0); expect(start).not.toHaveBeenCalled();
+    } finally { start.mockRestore(); }
     expect(r.git('worktree', 'list', '--porcelain')).toContain('refs/heads/wrong-branch');
   });
   for (const method of ['project.inspect', 'verification.start'] as const) for (const outcome of ['resolve', 'reject'] as const) {

@@ -4,7 +4,7 @@ import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
 import { MentatBridge } from './bridge.js';
-import { candidateDiff, captureCandidate, createWorktree, inspectRepository, git } from './git.js';
+import { candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
 import { createDemo } from './demo.js';
@@ -54,6 +54,7 @@ export class CockpitService {
     } catch (error) { this.db.close(); throw error; }
     this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'), options.dockerContext);
     this.bridge.on('disconnected', () => { this.decisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
+    this.db.prepare('DELETE FROM records WHERE kind=?').run('verifyIntent');
     for (const task of this.all<Task>('task')) {
       if (['queued', 'starting', 'running', 'waiting', 'capturing', 'verifying'].includes(task.status)) {
         this.put('quarantine', task.id, task.status !== 'queued');
@@ -204,14 +205,17 @@ export class CockpitService {
       for (const request of this.requests.get(id) ?? []) if (request.status === 'pending') request.status = 'expired';
       if (result.status !== 'completed') { task.status = result.status === 'interrupted' ? 'interrupted' : 'failed'; task.error = result.error ?? 'The coding turn was interrupted. Changes are preserved.'; this.saveTask(task); return; }
       task.status = 'capturing'; this.saveTask(task);
+      const head = await git(task.worktreePath!, 'rev-parse', 'HEAD^{commit}');
+      if (this.closed) return;
+      this.put('captureIntent', id, { head });
       const candidate = await captureCandidate(this.project(task.projectId).path, task.worktreePath!, task.id);
       if (this.closed) return;
       task = this.task(id);
       if (candidate) { task.candidateRevision = candidate; task.assurance = { ...emptyAssurance(), status: 'pending', freshness: 'current', revision: candidate }; }
-      task.status = 'review'; this.saveTask(task);
+      task.status = 'review'; this.db.transaction(() => { this.saveTask(task); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('captureIntent', id); })();
       if (task.candidateRevision) await this.verify(id);
       else this.appendMessage(id, { role: 'system', text: 'The turn finished without implementation changes. No candidate or assurance result was manufactured.' });
-    } catch (error) { if (this.closed) return; const task = this.task(id); task.status = 'failed'; task.error = (error as Error).message; this.saveTask(task); }
+    } catch (error) { if (this.closed) return; const task = this.task(id); const unfinishedCapture = !!this.get('captureIntent', id); task.status = unfinishedCapture ? 'interrupted' : 'failed'; if (unfinishedCapture) this.put('quarantine', id, true); task.error = (error as Error).message; this.saveTask(task); }
     finally { client.close(); this.active.delete(id); void this.drain(); }
   }
   async message(id: string, text: string) {
@@ -222,14 +226,27 @@ export class CockpitService {
     if (active && ['running', 'waiting'].includes(task.status)) { await active.send(text); this.appendMessage(id, { role: 'user', text }); return { sent: true }; }
     if (task.status === 'interrupted') throw new ServiceError('Interrupted work requires runtime reconciliation before resuming. The preserved workspace is available for inspection.', 409);
     if (!['review', 'accepted', 'failed'].includes(task.status)) throw new ServiceError('This task cannot receive a new turn yet.', 409);
+    if (this.get('captureIntent', id)) throw new ServiceError('An unfinished checkpoint requires inspected recovery before another coding turn.', 409);
+    this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id);
     this.appendMessage(id, { role: 'user', text }); this.put('nextPrompt', id, text); task.status = 'queued'; task.error = undefined; task.assurance = { ...task.assurance, accepted: false, freshness: 'historical' }; this.saveTask(task); void this.drain(); return { queued: true };
   }
-  recover(id: string, confirmedStopped: boolean) {
+  async recover(id: string, confirmedStopped: boolean) {
     const task = this.task(id);
     if (!confirmedStopped || task.status !== 'interrupted' || this.active.has(id) || this.taskLocks.has(id)) throw new ServiceError('Inspect and confirm the previous operation has stopped before recovery.', 409);
-    this.put('quarantine', id, false); task.status = 'review'; task.error = undefined; task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false };
-    this.appendMessage(id, { role: 'system', text: 'The local operator confirmed that prior work stopped. No earlier command, approval or verification was replayed. Inspect the preserved workspace and send fresh direction or explicitly verify the captured candidate.' });
-    this.saveTask(task); void this.drain(); return task;
+    this.taskLocks.add(id);
+    try {
+      const candidate = task.model === 'Mentat' ? undefined : await recoverCheckpoint(this.project(task.projectId).path, task.baseRevision, this.dataDir, id, task.candidateRevision, this.get<{head:string}>('captureIntent', id));
+      if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+      if (candidate && candidate !== task.candidateRevision) { task.candidateRevision = candidate; task.assurance = { ...emptyAssurance(), status: 'pending', revision: candidate }; }
+      task.status = 'review'; task.error = undefined; task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false };
+      this.db.transaction(() => {
+        this.db.prepare('DELETE FROM records WHERE kind IN (?,?) AND id=?').run('verifyIntent', 'captureIntent', id);
+        this.put('quarantine', id, false); this.saveTask(task);
+        this.appendMessage(id, { role: 'system', text: 'The local operator confirmed that prior work stopped. Proven committed checkpoints were reconciled without committing workspace changes. No earlier command, approval or verification was replayed. Inspect the preserved workspace and send fresh direction or explicitly verify the captured candidate.' });
+      })();
+      void this.drain(); return task;
+    } catch (error) { if (this.closed) throw new ServiceError('The local service is stopping.', 503); if (error instanceof ServiceError) throw error; throw new ServiceError((error as Error).message, 409); }
+    finally { this.taskLocks.delete(id); }
   }
   archive(id: string) {
     const task = this.task(id);
@@ -250,7 +267,7 @@ export class CockpitService {
   }
   async interrupt(id: string) {
     const task = this.task(id);
-    if (task.status === 'queued') { task.status = 'canceled'; this.saveTask(task); return { requested: true, executed: true }; }
+    if (task.status === 'queued') { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'canceled'; this.saveTask(task); return { requested: true, executed: true }; }
     if (task.status === 'verifying') { const op = this.get<string>('operation', id); if (op) return this.bridge.call('verification.cancel', { operationId: op }); }
     const client = this.active.get(id); if (!client) throw new ServiceError('There is no confirmed active operation to interrupt.', 409);
     await client.interrupt(); if (!this.closed) this.appendMessage(id, { role: 'system', text: 'Interruption requested. Waiting for the runtime to report its outcome.' }); return { requested: true };

@@ -27,6 +27,15 @@ export async function inspectRepository(path: string) {
   await assertSafeRepository(repo);
   return { path: repo, name: basename(repo), branch: await git(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), baseRevision: await git(repo, 'rev-parse', '--verify', 'HEAD^{commit}') };
 }
+async function validateWorktree(repo: string, base: string, path: string, id: string) {
+  if (await realpath(path) !== path) throw new Error('Task workspace path changed; inspect it before recovery.');
+  const registered = (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0');
+  const common = await realpath(await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  if (!registered.includes(`worktree ${path}`) || await realpath(await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== common || await git(path, 'symbolic-ref', '--quiet', '--short', 'HEAD') !== `cockpit/${id}`) throw new Error('The preserved workspace does not match this task’s registered Git identity. Inspect it with your Git tools before recovery.');
+  await assertSafeRepository(path);
+  try { await git(path, 'merge-base', '--is-ancestor', base, 'HEAD'); }
+  catch { throw new Error('The preserved workspace no longer descends from this task’s base. Inspect it before recovery.'); }
+}
 export async function createWorktree(repo: string, base: string, dataDir: string, id: string) {
   if (!/^[a-f0-9]{40,64}$/.test(base)) throw new Error('An immutable base revision is required.');
   const parent = join(dataDir, 'workspaces'); await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -36,17 +45,38 @@ export async function createWorktree(repo: string, base: string, dataDir: string
   try { const actual = await realpath(path); if (actual !== path) throw new Error('Task workspace path changed; inspect it before recovery.'); exists = true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   if (exists) {
-    const registered = (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0');
-    const common = await realpath(await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-    if (!registered.includes(`worktree ${path}`) || await realpath(await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== common || await git(path, 'symbolic-ref', '--quiet', '--short', 'HEAD') !== branch) throw new Error('The preserved workspace does not match this task’s registered Git identity. Inspect it with your Git tools before recovery.');
-    await assertSafeRepository(path);
-    try { await git(path, 'merge-base', '--is-ancestor', base, 'HEAD'); }
-    catch { throw new Error('The preserved workspace no longer descends from this task’s base. Inspect it before recovery.'); }
+    await validateWorktree(repo, base, path, id);
     return { path, branch };
   }
   if (await git(repo, 'branch', '--list', branch)) throw new Error('The task branch exists without its registered workspace. Inspect and repair it with your Git tools before recovery.');
   await git(repo, 'worktree', 'add', '-b', branch, path, base);
   return { path, branch };
+}
+async function readRef(repo: string, ref: string): Promise<string | undefined> {
+  try { return await git(repo, 'rev-parse', '--verify', '--quiet', ref); }
+  catch (error) { if ((error as {code?:number}).code === 1) return undefined; throw error; }
+}
+async function pinCandidate(repo: string, taskId: string, revision: string) {
+  const ref = `refs/cockpit/tasks/${taskId}/${revision}`, existing = await readRef(repo, ref);
+  if (existing === revision) return;
+  if (existing) throw new Error('Checkpoint reference identity changed; inspect it before recovery.');
+  try { await git(repo, 'update-ref', ref, revision, '0'.repeat(revision.length)); }
+  catch (error) { if (await readRef(repo, ref) !== revision) throw error; }
+}
+export async function recoverCheckpoint(repo: string, base: string, dataDir: string, taskId: string, previousRevision?: string, intent?: {head:string}) {
+  const path = join(dataDir, 'workspaces', taskId);
+  try { await realpath(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { if (intent) throw new Error('Checkpoint workspace is missing. Restore and inspect it before recovery.'); return undefined; } throw error; }
+  await assertSafeRepository(repo);
+  await validateWorktree(repo, base, path, taskId);
+  const revision = await git(path, 'rev-parse', 'HEAD^{commit}');
+  if (revision === (previousRevision ?? base) || revision === intent?.head) return undefined;
+  const metadata = (await git(path, 'show', '-s', '--format=%s%n%an%n%ae%n%cn%n%ce%n%P', revision)).split('\n');
+  const expected = [`Cockpit checkpoint ${taskId}`, 'Hypertrial Cockpit', 'cockpit@localhost', 'Hypertrial Cockpit', 'cockpit@localhost'];
+  const owned = expected.every((value, index) => metadata[index] === value);
+  const proven = intent ? /^[a-f0-9]{40,64}$/.test(intent.head) && metadata[5] === intent.head : await readRef(repo, `refs/cockpit/tasks/${taskId}/${revision}`) === revision;
+  if (!owned || !proven) throw new Error('Workspace HEAD is not a proven Cockpit checkpoint. Inspect and preserve it with your Git tools before recovery.');
+  await pinCandidate(repo, taskId, revision);
+  return revision;
 }
 export async function captureCandidate(repo: string, worktree: string, taskId: string) {
   await assertSafeRepository(worktree);
@@ -56,7 +86,7 @@ export async function captureCandidate(repo: string, worktree: string, taskId: s
   // Checkpoint commits are local to the task branch; hooks and signing never execute here.
   await git(worktree, 'commit', '--no-verify', '-m', `Cockpit checkpoint ${taskId}`);
   const revision = await git(worktree, 'rev-parse', 'HEAD^{commit}');
-  await git(repo, 'update-ref', `refs/cockpit/tasks/${taskId}/${revision}`, revision, '0'.repeat(revision.length));
+  await pinCandidate(repo, taskId, revision);
   return revision;
 }
 export async function candidateDiff(repo: string, base: string, candidate?: string, worktree?: string) {
