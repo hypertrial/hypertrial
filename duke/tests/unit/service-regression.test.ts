@@ -597,3 +597,37 @@ describe('local request boundary', () => {
     expect((await mutate('http://localhost:4310', csrfToken)).status).toBe(403); expect((await mutate(undefined, csrfToken)).status).toBe(403); expect((await mutate('http://127.0.0.1:4310', 'wrong')).status).toBe(403); expect((await mutate('http://127.0.0.1:4310', csrfToken)).status).toBe(200);
   });
 });
+
+describe('scoped task evidence', () => {
+  it('pins observed runs and refuses foreign, replaced and unsupported records', async () => {
+    const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
+    writeFileSync(join(r.path, 'file'), 'changed evidence revision\n'); r.git('add', 'file'); r.git('commit', '-qm', 'candidate'); const candidate = r.git('rev-parse', 'HEAD');
+    const before = 'a'.repeat(32), after = 'b'.repeat(32), digest = 'c'.repeat(64), oldBase = 'd'.repeat(40);
+    const history = {runId:before,revision,base:oldBase,contractDigest:digest,status:'pass',observedAt:'2026-01-01',accepted:false};
+    s.put('taskRun', 'task:' + before, history);
+    s.put('task', 'task', {id:'task',projectId:project.id,baseRevision:revision,candidateRevision:candidate,assurance:{runId:after,revision:candidate,base:revision,contractDigest:digest,status:'pass',freshness:'current',eligible:true,accepted:false,claims:[]}});
+    let supported = true, replaced = false;
+    const calls: {method:string;params:any}[] = [];
+    vi.spyOn(bridge, 'call').mockImplementation(async (method, params) => {
+      calls.push({method,params});
+      if (method === 'initialize') return {capabilities:supported ? ['evidence.inspect','evidence.compareScoped'] : []};
+      if (method === 'runs.get') return {record:{kind:'project-verification',repo:r.path,run_id:params.runId,revision:params.revision,base:params.runId === before ? oldBase : revision,contract_digest:replaced ? 'wrong' : digest,runner:'host'}};
+      if (method === 'evidence.inspect') return {run:{runId:params.runId,base:params.base,revision:params.revision,runner:params.runner,contractDigest:params.contractDigest}};
+      if (method === 'evidence.compareScoped') return {before:params.before,after:params.after};
+      if (method === 'evidence.compare') return {before:{run_id:params.before,status:'fail',bundle:'/private'},after:{run_id:params.after,status:'pass'},claims:[{id:'claim',checks:[{id:'check',kind:'formal',before:{status:'fail',detail:'secret command'},after:{status:'pass'}}]}]};
+      throw Error('unexpected');
+    });
+    await expect(s.inspectEvidence('task', before)).resolves.toMatchObject({run:{runId:before,base:oldBase}});
+    await expect(s.compareEvidence('task', before, after)).resolves.toBeDefined();
+    const legacy = await s.compare('task', after, after); expect(legacy).toMatchObject({before:{runId:after,status:'fail'},after:{runId:after,status:'pass'},claims:[{id:'claim',checks:[{before:'fail',after:'pass'}]}]}); expect(JSON.stringify(legacy)).not.toMatch(/private|secret command/);
+    await expect(s.evidenceDiff('task', before, after)).resolves.toMatchObject({before:{revision},after:{revision:candidate},diff:expect.stringContaining('+changed evidence revision')});
+    writeFileSync(join(r.path, 'file'), 'replacement bytes\n'); r.git('add', 'file'); r.git('commit', '-qm', 'replacement'); const replacement = r.git('rev-parse', 'HEAD'); r.git('replace', candidate, replacement);
+    const exactDiff = await s.evidenceDiff('task', before, after); expect(exactDiff.diff).toContain('+changed evidence revision'); expect(exactDiff.diff).not.toContain('replacement bytes');
+    await expect(s.evidenceDiff('task', 'e'.repeat(32), after)).rejects.toThrow(/recorded task run/);
+    expect(calls.find(call=>call.method === 'evidence.compareScoped')?.params).toMatchObject({repo:r.path,acrossContracts:true,before:{runId:before,base:oldBase,runner:'host'},after:{runId:after,base:revision,runner:'host'}});
+    await expect(s.inspectEvidence('task', 'e'.repeat(32))).rejects.toThrow(/recorded task run/);
+    replaced = true; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/recorded scope/);
+    await expect(s.evidenceDiff('task', before, after)).rejects.toThrow(/recorded scope/);
+    supported = false; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/unavailable/);
+  });
+});

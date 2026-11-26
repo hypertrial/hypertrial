@@ -548,11 +548,62 @@ export class CockpitService {
     if (!artifactNames.length) omissions.push('Artifact names unavailable.'); if (!toolVersions.length) omissions.push('Tool versions unavailable.');
     return {...result, status:'available', assurance:safeAssurance, record:{status:record.status, artifactNames, toolVersions, omissions, ...(bounded(record.runner) ? {runner:record.runner} : {}), ...(record.recorded_at ? {recordedAt:record.recorded_at} : {}), ...(record.behavior_skipped !== undefined ? {behaviorSkipped:record.behavior_skipped} : {})}};
   }
+  private async evidenceReference(id: string, runId: string) {
+    const task = this.task(id), project = this.project(task.projectId);
+    const history = this.scopedRecords<TaskRunHistory>('taskRun', id).find(run => run.runId === runId);
+    const current = task.assurance.runId === runId && task.assurance.revision ? {
+      runId, revision: task.assurance.revision, base: task.assurance.base ?? task.baseRevision,
+      contractDigest: task.assurance.contractDigest,
+    } : undefined;
+    const observed = current ?? history;
+    if (!observed || !observed.contractDigest) throw new ServiceError('Select a recorded task run with complete scope.', 409);
+    const value = await this.bridge.call('runs.get', {runId, revision:observed.revision});
+    const record = value?.record;
+    if (!record || record.kind !== 'project-verification' || record.repo !== project.path || record.run_id !== runId || record.revision !== observed.revision || record.base !== observed.base || record.contract_digest !== observed.contractDigest || !['host','docker'].includes(record.runner)) throw new ServiceError('The selected evidence no longer matches its recorded scope.', 409);
+    const latest = this.task(id);
+    if (current && (latest.assurance.runId !== runId || latest.assurance.revision !== observed.revision || latest.assurance.contractDigest !== observed.contractDigest)) throw new ServiceError('The task evidence changed. Refresh the task.', 409);
+    return {repo:project.path, ref:{runId, base:observed.base, revision:observed.revision, runner:record.runner as string, contractDigest:observed.contractDigest}};
+  }
+  async inspectEvidence(id: string, runId: string) {
+    const hello = await this.bridge.call('initialize');
+    if (!hello.capabilities?.includes('evidence.inspect')) throw new ServiceError('Detailed evidence is unavailable with this Mentat version.', 409);
+    const {repo, ref} = await this.evidenceReference(id, runId);
+    const result = await this.bridge.call('evidence.inspect', {repo, ...ref});
+    const again = await this.evidenceReference(id, runId);
+    if (JSON.stringify(again.ref) !== JSON.stringify(ref) || Object.entries(ref).some(([key,value]) => result.run?.[key] !== value)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
+    return result;
+  }
+  async compareEvidence(id: string, before: string, after: string) {
+    const hello = await this.bridge.call('initialize');
+    if (!hello.capabilities?.includes('evidence.compareScoped')) throw new ServiceError('Scoped comparison is unavailable with this Mentat version.', 409);
+    const a = await this.evidenceReference(id, before), b = await this.evidenceReference(id, after);
+    if (a.repo !== b.repo || a.ref.runner !== b.ref.runner) throw new ServiceError('Runs use different repositories or runners.', 409);
+    const acrossContracts = a.ref.base !== b.ref.base || a.ref.contractDigest !== b.ref.contractDigest;
+    const result = await this.bridge.call('evidence.compareScoped', {repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
+    const currentA = await this.evidenceReference(id, before), currentB = await this.evidenceReference(id, after);
+    if (JSON.stringify(currentA.ref) !== JSON.stringify(a.ref) || JSON.stringify(currentB.ref) !== JSON.stringify(b.ref) || Object.entries(a.ref).some(([key,value]) => result.before?.[key] !== value) || Object.entries(b.ref).some(([key,value]) => result.after?.[key] !== value)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
+    return result;
+  }
+  async evidenceDiff(id: string, before: string, after: string) {
+    const comparison = await this.compareEvidence(id, before, after);
+    const a = await this.evidenceReference(id, before), b = await this.evidenceReference(id, after);
+    if (a.repo !== b.repo || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(a.ref.revision) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(b.ref.revision) || Object.entries(a.ref).some(([key,value]) => comparison.before?.[key] !== value) || Object.entries(b.ref).some(([key,value]) => comparison.after?.[key] !== value)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
+    const diff = await candidateDiff(a.repo, a.ref.revision, b.ref.revision);
+    const currentA = await this.evidenceReference(id, before), currentB = await this.evidenceReference(id, after);
+    if (JSON.stringify(currentA.ref) !== JSON.stringify(a.ref) || JSON.stringify(currentB.ref) !== JSON.stringify(b.ref)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
+    return {before:a.ref, after:b.ref, diff};
+  }
   async export(id: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence exists for this task.', 409); const exportId = randomUUID(); const parent = join(this.dataDir, 'exports'); mkdirSync(parent, { recursive: true, mode: 0o700 }); const result = await this.bridge.call('evidence.export', { runId: task.assurance.runId, out: join(parent, exportId) }); return { exportId, path: result.path }; }
   async compare(id: string, before: string, expectedAfter?: string) {
     const after = this.task(id).assurance.runId;
     if (!after || (expectedAfter && after !== expectedAfter)) throw new ServiceError('The comparison run changed. Select the current evidence again.', 409);
-    return this.bridge.call('evidence.compare', { before, after });
+    const first = await this.evidenceReference(id, before), second = await this.evidenceReference(id, after);
+    if (first.repo !== second.repo || first.ref.base !== second.ref.base || first.ref.runner !== second.ref.runner || first.ref.contractDigest !== second.ref.contractDigest) throw new ServiceError('Legacy comparison requires matching recorded scope.', 409);
+    const result = await this.bridge.call('evidence.compare', { before, after });
+    const currentFirst = await this.evidenceReference(id, before), currentSecond = await this.evidenceReference(id, after);
+    if (this.task(id).assurance.runId !== after || JSON.stringify(currentFirst.ref) !== JSON.stringify(first.ref) || JSON.stringify(currentSecond.ref) !== JSON.stringify(second.ref) || result.before?.run_id !== before || result.after?.run_id !== after) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
+    const side = (value: any) => ({runId:typeof value?.run_id === 'string' ? value.run_id : '', status:typeof value?.status === 'string' ? value.status : 'unavailable'});
+    return {before:side(result.before),after:side(result.after),claims:Array.isArray(result.claims) ? result.claims.map((claim: any) => ({id:claim.id, checks:Array.isArray(claim.checks) ? claim.checks.map((check: any) => ({id:check.id,kind:check.kind,before:check.before?.status ?? 'unavailable',after:check.after?.status ?? 'unavailable'})) : []})) : []};
   }
   close() { if (this.closed) return; this.closed = true; if (this.refreshTimer) clearTimeout(this.refreshTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
 }

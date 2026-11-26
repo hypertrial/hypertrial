@@ -137,10 +137,10 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
     <details className="console-disclosure"><summary>Execution Log</summary><TaskView key={task.id + ':log'} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/></details>
    </> : <Empty title={taskParam ? 'Task Not Found' : 'No Work Yet'}>{taskParam ? 'Select a task in this project.' : 'Start a task to delegate work from the current base.'}</Empty>)}
    {view === 'assurance' && (task ? <>
-    <RunEvidence key={task.id + ':' + task.assurance.runId} task={task} fixture={fixture?.evidence} current={!stale}/>
+    {(!params.get('run') || params.get('run') === task.assurance.runId) && <RunEvidence key={task.id + ':' + task.assurance.runId} task={task} fixture={fixture?.evidence} current={!stale}/>}
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="evidence" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
    </> : <Empty title="No Candidate Yet">Assurance appears after work is captured and verified.</Empty>)}
-   {view === 'requirements' && <ProjectRequirements key={project.baseRevision} project={project} fixture={fixture?.requirements}/>}
+   {view === 'requirements' && <ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/>}
    {view === 'changes' && (task ? <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="changes" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/> : <Empty title="No Comparison Target">Select a captured task to compare it to its base.</Empty>)}
    {view === 'attention' && (attention.length ? <ul className="console-list">{attention.map(item => <li key={item.id}>
     <Link to={attentionHref(item)}><strong>{item.title}</strong><ArrowRight size={16} aria-hidden="true"/></Link>
@@ -229,7 +229,7 @@ function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
    {task.assurance.accepted && !data?.runHistory?.some(run => run.runId === task.assurance.runId) && <li><strong>Acceptance Recorded</strong><p><code>{task.assurance.revision ?? 'Revision unavailable'}</code></p>{task.assurance.acceptanceSource && <small>{task.assurance.acceptanceSource}</small>}</li>}
    {data?.runHistory?.map(run => <li key={run.runId}>
     <strong>{run.accepted ? 'Acceptance Recorded' : `Verification · ${assuranceLabel[run.status]}`}</strong>
-    <p>Run <code>{run.runId}</code></p><p>Candidate <code>{run.revision}</code></p>
+    <p>Run <code>{run.runId}</code> · <Link to={`/tasks/${encodeURIComponent(task.id)}?tab=evidence&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
     <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptanceSource && ` · ${run.acceptanceSource}`}</small>
    </li>)}
    {data?.controlReceipts?.map(item => <li key={item.requestId}>

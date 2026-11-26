@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Project, ProjectRequirements as Requirements, Task, TaskEvidence } from '@hypertrial/contracts';
 import { request } from './api';
+import { Link } from 'react-router-dom';
 import { date, ErrorNotice } from './ui';
 
 const requirementOrigins: Record<string, string> = {
@@ -13,7 +14,7 @@ const requirementOrigins: Record<string, string> = {
  uncertain: 'Unresolved',
 };
 
-export function ProjectRequirements({project, fixture}: {project: Project; fixture?: Requirements}) {
+export function ProjectRequirements({project, fixture, task}: {project: Project; fixture?: Requirements; task?: Task}) {
  const query = useQuery({
   queryKey: ['requirements', project.id, project.baseRevision],
   queryFn: ({signal}) => request<Requirements>(
@@ -31,9 +32,9 @@ export function ProjectRequirements({project, fixture}: {project: Project; fixtu
  return <>
   <p className="console-basis"><strong>{covered} of {result.requirements.length}</strong> recorded requirements linked to an active claim. Links describe scope.</p>
   <ul className="console-list">
-   {result.requirements.map(item => <li key={item.id}>
+   {result.requirements.map((item, index) => <li key={item.id}>
     <div className="console-requirement-meta"><span>{Object.hasOwn(requirementOrigins, item.origin) ? requirementOrigins[item.origin] : item.origin}</span><span>{item.area}</span></div>
-    <strong>{item.statement}</strong>
+    <strong>Requirement {index + 1} · {item.statement}</strong>
     <p>{item.claims.some(claim => claim.active) ? 'Linked to Active Claim' : 'No Active Claim Link'}</p>
     <details className="console-disclosure"><summary>Provenance</summary>
      <dl className="review-scope">
@@ -42,7 +43,7 @@ export function ProjectRequirements({project, fixture}: {project: Project; fixtu
       <div><dt>Recorded State</dt><dd>{item.status}</dd></div>
      </dl>
      {item.citations.length > 0 && <ul>{item.citations.map(citation => <li key={JSON.stringify(citation)}><code>{citation.path}</code> at <code>{citation.revision}</code> · {citation.source}</li>)}</ul>}
-     {item.claims.length > 0 && <ul>{item.claims.map(claim => <li key={claim.id}><code>{claim.id}</code> · {claim.active ? 'Active' : 'Historical'} · {claim.statement}{claim.gap && <p>{claim.gap}</p>}</li>)}</ul>}
+     {item.claims.length > 0 && <ul>{item.claims.map(claim => <li key={claim.id}><code>{claim.id}</code> · {claim.active ? 'Active' : 'Historical'} · {claim.statement}{claim.active && task?.assurance.runId && task.assurance.contractDigest && task.assurance.base === project.baseRevision && task.assurance.contractDigest === project.contract.digest && <p><Link to={`/tasks/${encodeURIComponent(task.id)}?tab=evidence&run=${encodeURIComponent(task.assurance.runId)}#claim-${encodeURIComponent(claim.id)}`}>Inspect Recorded Claim</Link></p>}{claim.gap && <p>{claim.gap}</p>}</li>)}</ul>}
     </details>
    </li>)}
   </ul>

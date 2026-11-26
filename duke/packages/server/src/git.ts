@@ -112,6 +112,7 @@ export async function captureCandidate(repo: string, worktree: string, taskId: s
   return revision;
 }
 export async function candidateDiff(repo: string, base: string, candidate?: string, worktree?: string) {
-  try { return candidate ? await git(repo, 'diff', '--no-ext-diff', '--no-textconv', base, candidate, '--') : worktree ? await git(worktree, 'diff', '--no-ext-diff', '--no-textconv', base, '--') : ''; }
+  const localDiff = (root: string, ...args: string[]) => runGit(root, ['--no-replace-objects', 'diff', '--no-ext-diff', '--no-textconv', ...args, '--'], {...safeEnv(), GIT_NO_LAZY_FETCH:'1', GIT_ALLOW_PROTOCOL:''});
+  try { return candidate ? await localDiff(repo, base, candidate) : worktree ? await localDiff(worktree, base) : ''; }
   catch { return 'Diff is unavailable or exceeds the 4 MiB display limit. Inspect the preserved worktree with your Git tools.'; }
 }

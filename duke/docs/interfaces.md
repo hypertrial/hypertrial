@@ -69,3 +69,11 @@ allowlisted fields. Evidence shows the status recorded by Mentat, and Cockpit
 labels source-proof qualification details as unavailable in this view.
 Upstream omissions are also shown.
 `GET /api/v1/state` includes `mentatSessionMonitoring: true` only when configured.
+
+### Recorded evidence inspection
+
+`GET /api/v1/tasks/:id/evidence/inspect?run=<runId>` inspects a task's current or observed historical run when the bridge advertises `evidence.inspect`. The server resolves and pins its repository, base, revision, runner, run ID and contract digest against the saved record. The projection is historical and does not establish present eligibility.
+
+`GET /api/v1/tasks/:id/evidence/compare?before=<runId>&after=<runId>` compares two observed task runs when `evidence.compareScoped` is advertised. Both exact references must still match; different bases or contract digests select cross-contract history, while different runners are rejected. Older bridge pairs retain their existing endpoints; the optional projections report unavailable. These projections omit artifact contents, local paths, commands and logs.
+
+`GET /api/v1/tasks/:id/evidence/diff?before=<runId>&after=<runId>` validates both scoped run references before returning a bounded Git diff between their recorded revisions. It is available only with scoped comparison support.
