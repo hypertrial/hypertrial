@@ -4,6 +4,8 @@ A local browser workbench for taking an engineering goal through Codex execution
 
 Cockpit v0.1 runs locally on macOS. Use a desktop browser for the full workspace. The project control panel also adapts to narrow browser windows. It keeps the original checkout intact, gives each coding task its own worktree, and preserves candidate commits and verification evidence locally.
 
+For a private source prerelease, use the [release packet and evaluation runbook](docs/private-release.md).
+
 ## Source setup
 
 Prerequisites:

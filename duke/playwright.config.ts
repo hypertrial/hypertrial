@@ -8,5 +8,5 @@ export default defineConfig({
   testDir: './tests',
   testMatch: '**/*.spec.ts',
   use: { baseURL: origin, browserName: 'chromium' },
-  webServer: { command: `./node_modules/.bin/vite packages/web --config packages/web/vite.config.ts --port ${port} --strictPort`, url: origin, reuseExistingServer: false, timeout: 60_000 },
+  webServer: { command: `./packages/web/node_modules/.bin/vite packages/web --config packages/web/vite.config.ts --host 127.0.0.1 --port ${port} --strictPort`, url: origin, reuseExistingServer: false, timeout: 60_000 },
 });
