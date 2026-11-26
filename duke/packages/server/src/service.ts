@@ -511,18 +511,23 @@ export class CockpitService {
   }
   async commitReviewDecision(id: string, token: string) {
     const pending = this.reviewDecisions.get(token); this.reviewDecisions.delete(token);
-    if (!pending || pending.taskId !== id || Date.parse(pending.review.expiresAt) <= Date.now() || !this.sameReviewTarget(id, pending.review) || this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true).some(item => item.runId === pending.review.evaluation.runId && item.outcome === 'unknown')) throw new ServiceError('The review expired or changed.', 409);
-    const hello = await this.bridge.call('initialize');
-    if (hello.instanceId !== pending.instanceId || !this.sameReviewTarget(id, pending.review)) throw new ServiceError('The producer or evaluation changed.', 409);
+    if (!pending || pending.taskId !== id) throw new ServiceError('The review expired or changed.', 409);
     const review = pending.review;
+    const unavailable = () => Date.parse(review.expiresAt) <= Date.now() || !this.sameReviewTarget(id, review) ||
+      this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true).some(item => item.runId === review.evaluation.runId && item.outcome === 'unknown');
+    if (unavailable()) throw new ServiceError('The review expired or changed.', 409);
+    const hello = await this.bridge.call('initialize');
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    if (hello.instanceId !== pending.instanceId || unavailable()) throw new ServiceError('The producer or evaluation changed.', 409);
     const attempt: ReviewDecisionAttempt = { requestId: review.requestId, runId: review.evaluation.runId, revision: review.evaluation.revision, action: review.action, reason: review.reason, outcome: 'unknown', evaluation: review.evaluation };
+    let receipt: ReviewReceipt;
     this.taskLocks.add(id);
     try {
       this.put('reviewDecision', id + ':' + attempt.requestId, attempt); this.changed();
       const result = validateBridgeResult('reviewDecision.commit', await this.bridge.call('reviewDecision.commit', { token }));
-      this.taskLocks.delete(id);
-      return await this.recordReviewReceipt(id, attempt, result.receipt, review.evaluation);
+      receipt = result.receipt;
     } finally { this.taskLocks.delete(id); }
+    return this.recordReviewReceipt(id, attempt, receipt, review.evaluation);
   }
   private async recordReviewReceipt(id: string, attempt: ReviewDecisionAttempt, receipt: ReviewReceipt, evaluation?: unknown) {
     if (receipt.requestId !== attempt.requestId || receipt.evaluation.runId !== attempt.runId || receipt.evaluation.revision !== attempt.revision || receipt.action !== attempt.action || receipt.reason !== attempt.reason || !isDeepStrictEqual(receipt.evaluation, evaluation ?? attempt.evaluation)) throw new ServiceError('Mentat returned a mismatched receipt.', 409);

@@ -74,6 +74,8 @@ test('comparison pins both runs and shows mode and actual check verdicts', async
   await expect(page.getByText('new-check · behavior · Unavailable → pass')).toBeVisible();
   await page.getByLabel('Inspect a Recorded Run').selectOption('historical');
   await expect(page.getByText('Cross-Contract History', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('Compare Recorded Runs')).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Compare', exact: true })).toBeDisabled();
 });
 
 test('a Requirements claim link opens and focuses the later claim after evidence loads', async ({ page }) => {

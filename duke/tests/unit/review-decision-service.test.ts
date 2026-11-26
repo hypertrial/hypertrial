@@ -70,3 +70,54 @@ it('does not apply assurance from a mismatched producer record', async () => {
  expect(s.get<any>('task','task').assurance.reviewDecision.status).toBe('pending');
  expect(s.get<any>('reviewDecision','task:'+bridge.requestId).outcome).toBe('confirmed');
 });
+
+it('leaves an overlapping acceptance locked when a review receipt finishes refreshing', async () => {
+ const {s,bridge}=setup(); const original=bridge.call.bind(bridge);
+ const refreshing=Promise.withResolvers<void>(), refreshed=Promise.withResolvers<void>();
+ const accepting=Promise.withResolvers<void>(), accepted=Promise.withResolvers<void>();
+ bridge.call=async (method, params) => {
+  if (method === 'runs.get') { refreshing.resolve(); await refreshed.promise; }
+  if (method === 'acceptance.prepare') return {token:'acceptance-token', kind:'acceptance', scope:{repo:scope.repo, base, revision, digest, runner:'docker'}, expiresAt:'2099-01-01T00:00:00Z'};
+  if (method === 'acceptance.commit') { accepting.resolve(); await accepted.promise; throw new Error('Acceptance refused'); }
+  return original(method, params);
+ };
+ const acceptance=await s.prepare('acceptance','task');
+ const review=await s.prepareReviewDecision('task','defer','later');
+ const decision=s.commitReviewDecision('task',review.token);
+ await refreshing.promise;
+ const outcome=expect(s.decide('acceptance','task',acceptance.token)).rejects.toThrow('Acceptance refused');
+ try {
+  await accepting.promise;
+  refreshed.resolve();
+  await decision;
+  await expect(s.prepare('acceptance','task')).rejects.toThrow('idle captured candidate');
+ } finally {
+  refreshed.resolve();
+  accepted.resolve();
+  await outcome;
+ }
+});
+
+it('does not dispatch if a previous review becomes uncertain during initialization', async () => {
+ const {s,bridge}=setup(); const original=bridge.call.bind(bridge);
+ const waiting=Promise.withResolvers<void>(), ready=Promise.withResolvers<void>();
+ let pauseNext=false;
+ bridge.lost=true;
+ bridge.call=async (method, params) => {
+  if (method === 'initialize' && pauseNext) { pauseNext=false; waiting.resolve(); await ready.promise; }
+  const result=await original(method, params);
+  return method === 'reviewDecision.prepare' ? {...result, token:`review-${result.requestId}`} : result;
+ };
+ const first=await s.prepareReviewDecision('task','defer','later');
+ const second=await s.prepareReviewDecision('task','defer','later');
+ pauseNext=true;
+ const queued=s.commitReviewDecision('task',second.token).catch(error => error);
+ await waiting.promise;
+ try {
+  await expect(s.commitReviewDecision('task',first.token)).rejects.toThrow('reply lost');
+ } finally {
+  ready.resolve();
+ }
+ expect(await queued).toMatchObject({status:409});
+ expect(bridge.calls.filter(method => method === 'reviewDecision.commit')).toHaveLength(1);
+});
