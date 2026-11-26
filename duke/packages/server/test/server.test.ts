@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
 import { CodexClient } from '../src/codex';
+import { CockpitService } from '../src/service';
+import { EventEmitter } from 'node:events';
 
 const directories:string[]=[];
 function temp(){const path=mkdtempSync(join(tmpdir(),'cockpit-test-'));directories.push(path);return path;}
@@ -80,6 +82,60 @@ describe('local API',()=>{
       expect(service.get('task','queued')).toMatchObject({status:'queued'});
       expect(await service.interrupt('queued',{expectedIdentity:newer.identity,requestId:'second'})).toMatchObject({outcome:'confirmed'});
     } finally {server.close();}
+  });
+
+  it.each(['review', 'accepted'] as const)('restores a %s candidate after canceling queued host verification', async status => {
+    const {server}=setup();
+    try {
+      const service=server.service, revision='a'.repeat(40);
+      service.put('project','p',{id:'p',path:temp(),contract:{runner:'host'}});
+      service.put('settings','settings',{concurrency:1});
+      service.put('task','occupied',{id:'occupied',status:'running'});
+      service.put('task','t',{id:'t',projectId:'p',status,baseRevision:revision,candidateRevision:revision});
+      await service.verify('t',true,revision);
+      const target=(await service.detail('t')).controlTarget!;
+      expect(service.get('verifyIntent','t')).toMatchObject({hostConsent:true,revision});
+      expect(await service.interrupt('t',{requestId:'cancel',expectedIdentity:target.identity})).toMatchObject({outcome:'confirmed'});
+      expect(service.get('verifyIntent','t')).toBeUndefined();
+      expect(service.get('task','t')).toMatchObject({status,candidateRevision:revision});
+      await expect(service.verify('t')).resolves.toMatchObject({status:'queued',candidateRevision:revision});
+      expect(service.get('verifyIntent','t')).toMatchObject({hostConsent:false,revision});
+    } finally {server.close();}
+  });
+
+  it('rejects an initial coding queue identity after a completed turn and queued follow-up', async()=>{
+    const repo=temp(), dataDir=temp();
+    const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'}).toString().trim();
+    git('init'); git('config','user.name','Test'); git('config','user.email','test@example.com');
+    writeFileSync(join(repo,'file'),'fixture'); git('add','file'); git('commit','-m','initial'); const revision=git('rev-parse','HEAD');
+    const clients: any[]=[];
+    class FixtureCodex {
+      static async inspect(){return {models:[{id:'fixture',efforts:['medium'],defaultEffort:'medium'}],authenticated:true,sandboxSupported:true,detail:'fixture'};}
+      constructor(public options:any){clients.push(this);}
+      async start(){return {threadId:'thread',turnId:'turn'};}
+      close(){}
+    }
+    class FixtureBridge extends EventEmitter {async call(){return {status:'unconfigured',runner:'docker',claims:[]};} close(){}}
+    const service=new CockpitService({dataDir,mentatBin:'/missing/mentat',codex:FixtureCodex as any,bridge:new FixtureBridge() as any});
+    try {
+      service.put('project','p',{id:'p',name:'fixture',path:repo,branch:git('branch','--show-current'),baseRevision:revision,contract:{status:'approved',runner:'docker',claims:[]}});
+      service.put('settings','settings',{model:'fixture',effort:'medium',concurrency:1,runner:'docker'});
+      service.put('task','occupied',{id:'occupied',status:'running'});
+      const task=await service.createTask({projectId:'p',title:'Fixture',goal:'First turn'});
+      const old=(await service.detail(task.id)).controlTarget!;
+      service.put('task','occupied',{id:'occupied',status:'review'});
+      await (service as any).drain();
+      await vi.waitFor(()=>expect(service.get<any>('task',task.id)?.turnId).toBe('turn'));
+      clients[0].options.onCompleted({status:'completed'});
+      await vi.waitFor(()=>expect(service.get<any>('task',task.id)?.status).toBe('review'));
+      service.put('task','occupied',{id:'occupied',status:'running'});
+      await service.message(task.id,'Follow up');
+      const current=(await service.detail(task.id)).controlTarget!;
+      expect(current.identity).not.toBe(old.identity);
+      await expect(service.interrupt(task.id,{requestId:'stale',expectedIdentity:old.identity,expectedStatus:old.status})).rejects.toThrow('operation changed');
+      expect(service.get('task',task.id)).toMatchObject({status:'queued'});
+      await expect(service.interrupt(task.id,{requestId:'current',expectedIdentity:current.identity})).resolves.toMatchObject({outcome:'confirmed'});
+    } finally {service.close();}
   });
 
   it('preserves an unknown cancellation outcome and does not replay it',async()=>{

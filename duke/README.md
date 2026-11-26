@@ -30,7 +30,7 @@ pnpm build
 pnpm start
 ```
 
-Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser exchanges it for a local session and removes the fragment. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
+Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser removes the fragment before exchanging it for a local session. If the connection fails, use **Try Again** in the same tab. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
 
 For the guided demo with Docker, prepare its pinned image first. Mentat does not pull images during verification:
 
@@ -40,7 +40,7 @@ docker pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990
 
 If using `MENTAT_DOCKER_CONTEXT`, pass the same context to `docker --context <name> pull …`.
 
-For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves the browser on port 5173 and proxies the API to port 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
+For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves the browser on port 5173 and proxies the API to the backend port from `PORT`, which defaults to 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
 
 ## First workflow
 
@@ -63,7 +63,7 @@ Connections start at committed `HEAD` and automatically follow fast-forward comm
 - Codex runs through its official app-server and a checked native permissions profile. Unsupported confinement blocks launch. Requests that would widen the sandbox are displayed but cannot be approved in v0.1.
 - Docker is the default behavior runner. Changing the runner requires contract adoption again. Host execution requires a separate confirmation showing the full candidate SHA; there is no silent fallback.
 - Closing the browser leaves the local service running. Keep its terminal process alive. Stopping or crashing the service marks unfinished work interrupted on restart. Inspect previous processes and the preserved workspace before confirming recovery; Cockpit never replays uncertain actions or approvals.
-- Restart and cancellation discard queued verification requests, including host consent. Recovery can restore a proven committed Cockpit checkpoint without committing partial workspace edits or rerunning checks. An unproven workspace HEAD requires manual Git inspection; older captures interrupted before their durable ref was created may need this inspection too.
+- Restart and cancellation discard queued verification requests, including host consent. Canceling a queued check returns the task to its prior review or accepted state with its captured candidate. Recovery can restore a proven committed Cockpit checkpoint without committing partial workspace edits or rerunning checks. An unproven workspace HEAD requires manual Git inspection; older captures interrupted before their durable ref was created may need this inspection too.
 - Settled tasks can be archived. You may explicitly remove an archived, clean task worktree. Changed, untracked or ignored files block removal. Captured candidate refs and evidence remain available afterward.
 - A data directory belongs to one running Cockpit process. Stop that process before starting another against the same directory.
 
