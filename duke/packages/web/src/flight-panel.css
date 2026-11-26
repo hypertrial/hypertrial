@@ -457,3 +457,88 @@
     flex: none;
   }
 }
+
+.board-cell-label {
+  display: none;
+}
+
+.flight-board-scroll {
+  container: flight-board / inline-size;
+}
+
+@container flight-board (width < 31rem) {
+  .flight-table, .flight-table tbody {
+    display: block;
+  }
+
+  /* Keep the desktop column relationships available to assistive technology. */
+  .flight-table thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .flight-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 12px;
+    gap: 10px 14px;
+  }
+
+  .flight-table tbody tr + tr {
+    border-block-start: 1px solid var(--line);
+  }
+
+  .flight-table tbody tr:is(:hover, :focus-within, :has(a[aria-current])) {
+    background: var(--soft);
+  }
+
+  .flight-table tbody td {
+    padding: 0;
+    border: 0;
+  }
+
+  .flight-table tbody tr:has(a[aria-current]) {
+    box-shadow: inset 3px 0 var(--blue);
+  }
+
+  .flight-table tbody tr:has(a[aria-current]) td:first-child {
+    box-shadow: none;
+  }
+
+  .flight-table td:first-child, .flight-table td:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .board-cell-label {
+    display: block;
+    color: var(--muted);
+    font-size: var(--type-small);
+    font-weight: 500;
+  }
+
+  .board-task-identity > a {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+
+  .flight-table .board-task-identity > small {
+    display: flex;
+    gap: .3em;
+    white-space: nowrap;
+  }
+
+  .board-project-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .board-archived {
+    flex: none;
+  }
+}

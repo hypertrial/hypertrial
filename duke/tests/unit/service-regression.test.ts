@@ -381,11 +381,11 @@ describe('verification intent and capture recovery', () => {
     s.put('task', 'queued-host', { id: 'queued-host', projectId: p.id, title: 'Work', goal: 'Work', model: 'codex', effort: 'high', status: 'review', baseRevision: rev, candidateRevision: rev, assurance });
     await s.verify('queued-host', true, rev);
     expect(s.get<any>('task', 'queued-host').status).toBe('queued');
-    expect(s.get('verifyIntent', 'queued-host')).toEqual({ hostConsent: true, revision: rev, queueId: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+    expect(s.get('verifyIntent', 'queued-host')).toEqual({ hostConsent: true, revision: rev, queueId: expect.stringMatching(/^[a-f0-9-]{36}$/), priorStatus: 'review' });
     expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
     if (disposition === 'cancel') {
       await s.interrupt('queued-host');
-      expect(s.get<any>('task', 'queued-host').status).toBe('canceled');
+      expect(s.get('task', 'queued-host')).toMatchObject({ status: 'review', candidateRevision: rev, assurance });
       expect(s.get('verifyIntent', 'queued-host')).toBeUndefined();
       return;
     }

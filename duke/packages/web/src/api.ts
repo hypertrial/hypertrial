@@ -1,15 +1,37 @@
 import type { Snapshot, TaskDetail, DecisionReview } from '@hypertrial/contracts';
 let csrf = '';
+let pendingToken: string | null = null;
+let attemptedBootstrap = false;
 export async function bootstrap() {
-  const params = new URLSearchParams(location.hash.slice(1));
-  const token = params.get('token');
-  if (token) { history.replaceState(null, '', location.pathname + location.search); await request('/session', { method: 'POST', body: JSON.stringify({ token }) }); }
+  const token = new URLSearchParams(location.hash.slice(1)).get('token');
+  if (token) {
+    pendingToken = token;
+    history.replaceState(null, '', location.pathname + location.search);
+    attemptedBootstrap = false;
+  }
+  const retry = attemptedBootstrap;
+  attemptedBootstrap = true;
+  if (retry) {
+    try {
+      const session = await request<{ csrfToken: string }>('/session');
+      csrf = session.csrfToken;
+      pendingToken = null;
+      return;
+    } catch (error) {
+      if (!(error instanceof RequestError) || error.status !== 401 || !pendingToken) throw error;
+    }
+  }
+  if (pendingToken) await request('/session', { method: 'POST', body: JSON.stringify({ token: pendingToken }) });
   const session = await request<{ csrfToken: string }>('/session');
   csrf = session.csrfToken;
+  pendingToken = null;
+}
+export class RequestError extends Error {
+  constructor(message: string, public status: number) { super(message); }
 }
 export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch('/api/v1' + path, { credentials: 'same-origin', ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...options.headers } });
-  if (!response.ok) { let message = `Request failed (${response.status})`; try { message = (await response.json()).error || message; } catch { /* retain status */ } throw new Error(message); }
+  if (!response.ok) { let message = `Request failed (${response.status})`; try { message = (await response.json()).error || message; } catch { /* retain status */ } throw new RequestError(message, response.status); }
   if (response.status === 204) return undefined as T;
   return response.json();
 }
