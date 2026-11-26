@@ -59,6 +59,7 @@ export class CockpitService {
       }).immediate();
     } catch (error) { this.db.close(); throw error; }
     this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'), options.dockerContext);
+    this.bridge.on('connected', () => this.changed());
     this.bridge.on('disconnected', () => { this.decisions.clear(); this.reviewDecisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
     this.db.prepare('DELETE FROM records WHERE kind=?').run('verifyIntent');
     for (const task of this.all<Task>('task')) {
@@ -257,6 +258,7 @@ export class CockpitService {
       task, messages: this.get<Message[]>('messages', id) ?? [], requests: this.requests.get(id) ?? [],
       diff: await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath),
       controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id), reviewDecisionAttempts: this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true),
+      ...(this.bridge.supports?.('evidence.inspect', 'evidence.compareScoped') ? {scopedEvidence:true as const} : {}),
     };
   }
   private controlTarget(task: Task): ControlTarget {
