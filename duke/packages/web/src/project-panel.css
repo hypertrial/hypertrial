@@ -36,7 +36,7 @@
   overflow: auto;
   background: var(--console-bg, var(--bg));
   font-size: var(--type-body);
-  scroll-padding-block-start: 10rem;
+  scroll-padding-block-start: 16rem;
 }
 .console-header, .console-content, .console-sticky {
   padding-inline: clamp(12px, 3.2vw, 44px);
@@ -69,6 +69,14 @@
   border-block: 1px solid var(--console-line, var(--line));
 }
 .console-identity { margin: 0; }
+.console-review-scope { padding-block: 8px; }
+.console-review-scope > strong { display: block; font-size: var(--type-small); margin-bottom: 4px; }
+.console-review-scope .console-identity { gap: 4px 20px; }
+.console-review-scope dd { font-size: var(--type-small); }
+.console-exact-task-scope summary { cursor: pointer; font-size: var(--type-small); color: var(--console-accent, var(--blue)); }
+.console-exact-task-scope dl { max-height: 25vh; overflow: auto; margin: 4px 0; overflow-wrap: anywhere; }
+.console-exact-task-scope dt { color: var(--muted); font-size: var(--type-small); }
+.console-exact-task-scope dd { margin: 0 0 4px; }
 .console-identity div, .console-signals div { min-width: 0; }
 .console-identity dt, .console-signals div > span {
   font-size: var(--type-small);
@@ -204,6 +212,10 @@
   .skip-link { left: 8px; }
   .settings-section, .form-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .mentat-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-height: 700px) {
+  .console-sticky { position: static; }
+  .project-console { scroll-padding-block-start: 0; }
 }
 @media (max-width: 450px) {
   .mentat-summary { grid-template-columns: minmax(0, 1fr); }

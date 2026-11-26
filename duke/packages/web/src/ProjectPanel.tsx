@@ -85,10 +85,20 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
    : task && canReviewAcceptance(task) ? { title: 'Review Acceptance', href: taskHref('assurance') }
    : task && canVerifyCandidate(task, project) && evidenceFreshness(task) !== 'current' ? { title: 'Verify Candidate', href: taskHref('assurance') }
    : undefined;
+ const reviewScope = !!task && (view === 'assurance' || view === 'changes');
  const viewTitle = views.find(([key]) => key === view)![1];
  const selectedBase = view === 'contract' || view === 'requirements' ? project.baseRevision : task?.baseRevision ?? project.baseRevision;
  const selectedDigest = view === 'contract' || view === 'requirements' || !task
   ? project.contract.digest : task.assurance.contractDigest ?? (selectedBase === project.baseRevision ? project.contract.digest : undefined);
+ const requestedRun = view === 'assurance' ? params.get('run') : null;
+ const scopeFacts = task ? [
+  { label: 'Project / Repository', value: project.path ? `${project.name} · ${project.path}` : `${project.name} · Repository unavailable`, compact: project.name, code: false },
+  { label: 'Task', value: task.id, compact: short(task.id), code: true },
+  { label: 'Base', value: task.baseRevision || 'Not Reported', compact: task.baseRevision ? short(task.baseRevision) : 'Not Reported', code: true },
+  { label: 'Candidate', value: task.candidateRevision || 'Not Captured', compact: task.candidateRevision ? short(task.candidateRevision) : 'Not Captured', code: true },
+  { label: 'Task Evaluation', value: task.assurance.runId || 'Not Run', compact: task.assurance.runId ? short(task.assurance.runId) : 'Not Run', code: true },
+  ...(requestedRun && requestedRun !== task.assurance.runId ? [{ label: 'Requested Evaluation', value: requestedRun, compact: short(requestedRun), code: true }] : []),
+ ] : [];
 
  return <div className="project-console" ref={scroller} onScroll={event => savedScroll.current.set(scrollKey, event.currentTarget.scrollTop)}>
   <header className="console-header">
@@ -98,14 +108,24 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
    </div>
    <h1>{project.name}</h1>
    <dl className="console-identity">
-    <div><dt>Base</dt><dd><code title={selectedBase}>{short(selectedBase)}</code></dd></div>
-    <div><dt>Candidate</dt><dd><code title={task?.candidateRevision}>{task?.candidateRevision ? short(task.candidateRevision) : 'Not Captured'}</code></dd></div>
+    {!reviewScope && <><div><dt>Base</dt><dd><code title={selectedBase}>{short(selectedBase)}</code></dd></div>
+    <div><dt>Candidate</dt><dd><code title={task?.candidateRevision}>{task?.candidateRevision ? short(task.candidateRevision) : 'Not Captured'}</code></dd></div></>}
     <div><dt>Contract</dt><dd>{selectedDigest ? <code title={selectedDigest}>{short(selectedDigest)}</code> : 'Not Reported'}</dd></div>
     <div><dt>Source</dt><dd>{data.mode === 'fixture' ? 'Synthetic Preview' : 'Local Workspace'}</dd></div>
     <div><dt>Observed</dt><dd>{data.observation ? <time dateTime={data.observation.observedAt}>{date(data.observation.observedAt)}</time> : 'Not Reported'}</dd></div>
    </dl>
   </header>
   <div className="console-sticky">
+   {reviewScope && task && <div className="console-review-scope" aria-label="Current task scope">
+    <strong>Current Task Scope{stale ? ' · Last Observed' : ''}</strong>
+    <dl className="console-identity">
+     {scopeFacts.map(fact => <div key={fact.label}><dt>{fact.label}</dt><dd title={fact.value}>{fact.code ? <code>{fact.compact}</code> : fact.compact}</dd></div>)}
+    </dl>
+    <details className="console-exact-task-scope">
+     <summary>Exact Task Scope</summary>
+     <dl>{scopeFacts.map(fact => <div key={fact.label}><dt>{fact.label}</dt><dd>{fact.code ? <code>{fact.value}</code> : fact.value}</dd></div>)}</dl>
+    </details>
+   </div>}
    <div className="console-action">
     <div className="console-signals">
      <div><span>Execution</span><strong>{phase}</strong>{stale && task && <small>Last Known · {executionReadout(task)}</small>}</div>

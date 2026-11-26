@@ -143,3 +143,37 @@ test('restores live observation after the first reconnect snapshot fails', async
  await expect(banner).toHaveCount(0);
  await expect(page.getByText('Live Updates Unavailable',{exact:true})).toHaveCount(0);
 });
+
+test('keeps current task scope available during long reviews and readable at 320px', async ({ page }) => {
+ const runId = 'd'.repeat(32);
+ const active = { ...task, assurance: { ...task.assurance, runId } };
+ await mock(page, { ...snapshot, tasks: [active] });
+ await page.setViewportSize({ width: 1280, height: 900 });
+ await page.goto('/projects/p1?view=assurance&task=t1&run=older-run');
+ const scope = page.getByLabel('Current task scope');
+ await expect(scope.getByText('Current Task Scope', { exact: true })).toBeVisible();
+ await expect(scope.getByTitle(`${project.name} · ${project.path}`)).toHaveText(project.name);
+ await expect(scope.getByTitle(base)).toHaveText(base.slice(0, 9));
+ await expect(scope.getByTitle(task.candidateRevision)).toHaveText(task.candidateRevision.slice(0, 9));
+ await expect(scope.getByTitle(runId)).toHaveText(runId.slice(0, 9));
+ await expect(scope.getByTitle('older-run')).toHaveText('older-run');
+ const disclosure = scope.locator('details');
+ await disclosure.locator('summary').focus();
+ await page.keyboard.press('Enter');
+ for (const value of [project.path, base, task.candidateRevision, runId, 'older-run']) {
+  await expect(disclosure.getByText(value, { exact: value !== project.path })).toBeVisible();
+ }
+ await page.keyboard.press('Enter');
+ await page.locator('.console-content').evaluate(element => { const filler = document.createElement('div'); filler.style.height = '2000px'; element.append(filler); });
+ await page.locator('.project-console').evaluate(element => { element.scrollTop = 1000; });
+ expect(await scope.evaluate(element => element.getBoundingClientRect().top)).toBeGreaterThanOrEqual(0);
+ expect(await scope.evaluate(element => element.getBoundingClientRect().top)).toBeLessThan(200);
+ await page.getByRole('link', { name: 'Changes', exact: true }).click();
+ await expect(scope.getByTitle(runId)).toBeVisible();
+ await page.setViewportSize({ width: 320, height: 800 });
+ await expect(scope.getByTitle(runId)).toBeVisible();
+ await disclosure.locator('summary').focus();
+ await page.keyboard.press('Enter');
+ await expect(disclosure.getByText(runId, { exact: true })).toBeVisible();
+ expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});
