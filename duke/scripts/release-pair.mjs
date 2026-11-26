@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const wheelSha256 = '3b57ab265bcf08f7956dae7237611ff511ed29577220eecf7b3a6f7044df749b';
+const wheelSha256 = 'a378542a2eb55b7666a3f1ff52854f27bec837e97382ce86d0c0cbdaa5f5c3fb';
 try {
   const [commit, wheel] = process.argv.slice(2);
   if (process.argv.length !== 4 || !/^[0-9a-f]{40}$/.test(commit ?? '') || !wheel) throw new Error('Usage: node scripts/release-pair.mjs <full HEAD commit> <Mentat wheel>');
@@ -21,7 +21,7 @@ try {
     status: 'private-prerelease',
     cockpit: { commit, tree: git('rev-parse', `${commit}^{tree}`), pnpmLockSha256: sha256(readFileSync(resolve(root, 'pnpm-lock.yaml'))) },
     predecessor: { cockpitCommit: 'b76973438f3afe73e61fe037280c0a3c99f8b683' },
-    mentat: { sourceCommit: 'd7931bfa425163f78f3541dedb9430318799251d', sourceTree: 'c52ed07e93b4814651029490cb52ba9cfbc89701', uvLockSha256: '579cdb6bc6f0b63c05c8ada50124e0e198ee03c05f861bba14eeacd74d518595', wheel: 'hypertrial_mentat-0.1.2-py3-none-any.whl', wheelSha256 },
+    mentat: { sourceCommit: 'c3c4324b4604f74d9876ac6ec9925ea75ab776c6', sourceTree: '605dfe75094b7de1630b36b85b6853466230a1ff', uvLockSha256: '579cdb6bc6f0b63c05c8ada50124e0e198ee03c05f861bba14eeacd74d518595', wheel: 'hypertrial_mentat-0.1.2-py3-none-any.whl', wheelSha256 },
     runtime: { node: '26.10.0', pnpm: '10.29.3', python: '3.12.14', codex: '0.153.4' },
     images: { alpine: 'alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412', titanic: '127.0.0.1:5500/titanic-verify@sha256:5e26c7620039317b434f84e90a9e51e399510cdef204e773796b5df6bfc19b1d' },
   };

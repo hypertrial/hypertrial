@@ -12,6 +12,8 @@ node scripts/release-pair.mjs <full-cockpit-head-commit> "$MENTAT_WHEEL" > /priv
 
 The generator requires the full current HEAD, a clean checkout, and the pinned wheel checksum. It records the commit, tree, lockfile hash, runtime and image pins, without embedding the wheel path or secrets. A failure produces no manifest on stdout; remove any empty redirected file. Independently review the manifest and publish the source tag, manifest and wheel only through approved private prerelease assets. A manifest is identification, not a signature or proof of qualification. Do not include local state, logs, launch tokens, credentials, approvals, or evidence bundles in release assets.
 
+For RC2, confirm the manifest's Mentat commit is on public `main` and the wheel was built from that exact clean revision. The RC1 wheel has the same package version. Use the manifest checksum to identify the candidate wheel.
+
 ## Install and isolate
 
 1. Obtain the source tag, manifest, and wheel from the approved private prerelease. Verify the tag against the trusted release channel and check `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` against the manifest. Check the checkout is clean and verify `shasum -a 256 pnpm-lock.yaml` against `cockpit.pnpmLockSha256`.
@@ -39,6 +41,7 @@ Private prerelease publication does not require an operator study. Before cutove
 5. Disconnect and reconnect the bridge; confirm current applicability and acceptance are withheld during outage and recover honestly.
 6. Inspect project, base, candidate, contract and run identity before decisions; reject stale or changed scope.
 7. Navigate history and distinguish historical evidence and acceptance from current authority.
+8. Inspect and compare exact recorded evidence. Defer and resume a disposable evaluation, reject a separate one, and recover the original receipt after an interrupted response. Verify that the older wheel still supports baseline verification and historical evidence while the newer controls are unavailable.
 
 Manually check VoiceOver and keyboard use on the candidate: navigation and focus order, control names, roles and states, status announcements, dialog entry and return, and completing approval and acceptance without a mouse. Inspect at 1440 × 900, 1280 × 800 and 320 CSS px, at actual 200% desktop browser zoom, and with reduced motion enabled. Record results, failures, untested areas and their implications; automated tests do not establish screen-reader usability. Record relevant automated and real pair checks too. Missing prerequisites and inconclusive checks remain unverified. The owner decides whether the evidence supports cutover and retains control of every actual workspace approval.
 

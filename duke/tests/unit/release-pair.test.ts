@@ -22,6 +22,8 @@ test('release packet rejects wrong wheel and dirty checkout without output', () 
     const wrong = run(commit);
     assert.notEqual(wrong.status, 0); assert.equal(wrong.stdout, ''); assert.match(wrong.stderr, /SHA-256 mismatch/);
     assert.notEqual(run(commit.slice(0, 7)).status, 0);
+    const wrongCommit = run('0'.repeat(40));
+    assert.notEqual(wrongCommit.status, 0); assert.equal(wrongCommit.stdout, ''); assert.match(wrongCommit.stderr, /full current HEAD/);
     writeFileSync(join(dir, 'untracked'), 'dirty');
     const dirty = run(commit);
     assert.notEqual(dirty.status, 0); assert.equal(dirty.stdout, ''); assert.match(dirty.stderr, /must be clean/);
