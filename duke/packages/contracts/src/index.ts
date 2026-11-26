@@ -16,6 +16,8 @@ export interface ControlTarget { identity: string; status: TaskStatus; threadId?
 export interface ControlReceipt { requestId: string; taskId: string; actor: 'local-operator'; source: 'cockpit'; requestedAt: string; target: ControlTarget; outcome: 'requested' | 'confirmed' | 'unknown'; detail: string }
 export interface TaskRunHistory { runId: string; revision: string; base: string; contractDigest?: string; status: AssuranceStatus; observedAt: string; accepted: boolean; acceptanceSource?: string; reviewDecision?: { status: 'pending' | 'defer' | 'reject'; receipt?: ReviewReceipt } }
 export interface ReviewDecisionAttempt { requestId: string; runId: string; revision: string; action: 'reject' | 'defer' | 'resume'; reason: string; outcome: 'unknown' | 'confirmed'; evaluation: ReviewReceipt['evaluation']; receipt?: ReviewReceipt }
+export interface TaskLogPage { messages: Message[]; nextBefore: string | null }
+export interface TaskChanges { diff: string; revision?: string }
 export interface TaskDetail { task: Task; messages: Message[]; diff: string; requests: ApprovalRequest[]; controlTarget?: ControlTarget; controlReceipts?: ControlReceipt[]; runHistory?: TaskRunHistory[]; reviewDecisionAttempts?: ReviewDecisionAttempt[]; scopedEvidence?: true }
 export interface ReadinessCheck { id: string; label: string; status: 'ready' | 'missing' | 'error' | 'unknown'; detail: string }
 export interface Model { id: string; name: string; efforts: string[]; defaultEffort: string }

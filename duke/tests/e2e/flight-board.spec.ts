@@ -85,7 +85,7 @@ test('a new task returns to the board filters that launched it', async ({ page }
     state.tasks.push(created);
     return route.fulfill({ json: created });
   });
-  await page.route('**/api/v1/tasks/new-task', route => route.fulfill({ json: { ...detail, task: state.tasks.at(-1), requests: [] } }));
+  await page.route('**/api/v1/tasks/new-task?*', route => route.fulfill({ json: { ...detail, task: state.tasks.at(-1), requests: [] } }));
   await page.goto('/?view=active&project=p2');
   await page.getByRole('button', { name: 'New Task', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Start a New Task' });
@@ -227,8 +227,9 @@ test('switching from a scrolled log returns controls to the top and keeps tab ke
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, tasks: [waiting] } });
+    if (path.endsWith('/tasks/t1/log')) return route.fulfill({ json: { messages: Array.from({ length: 30 }, (_, i) => ({ ...detail.messages[0], id: `m${i}`, text: `Log entry ${i}` })), nextBefore: null } });
     if (path.endsWith('/tasks/t1')) return route.fulfill({ json: { ...detail, task: waiting,
-      messages: Array.from({ length: 30 }, (_, i) => ({ ...detail.messages[0], id: `m${i}`, text: `Log entry ${i}` })),
+      messages: [],
       requests: Array.from({ length: 8 }, (_, i) => ({ ...detail.requests[0], id: `r${i}`, title: `Pending request ${i}` })) } });
     return route.fulfill({ status: 400, json: { error: 'Unexpected request' } });
   });

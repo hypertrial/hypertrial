@@ -40,6 +40,7 @@ for (const { theme, scheme } of [
       if (path.endsWith('/events')) return route.abort();
       if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
       if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
+      if (path.endsWith('/tasks/t/log')) return route.fulfill({ json: { messages:detail.messages, nextBefore:null } });
       if (path.endsWith('/tasks/t')) return route.fulfill({ json: detail });
       return route.fulfill({ status: 404, json: { error: 'Unexpected request' } });
     });

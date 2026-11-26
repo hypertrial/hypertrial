@@ -141,6 +141,8 @@ describe('service regression contracts', () => {
 
     const newBase = commitContract('Updated Claim');
     writeFileSync(contractPath, JSON.stringify({ claims: [{ ...claim, title: 'Uncommitted Claim' }] }));
+    await s.snapshot();
+    await vi.waitFor(() => expect(s.get<any>('project', project.id)?.baseRevision).toBe(newBase));
     const [displayed] = (await s.snapshot()).projects;
     expect(displayed).toMatchObject({
       id: project.id, baseRevision: newBase,
@@ -151,8 +153,11 @@ describe('service regression contracts', () => {
 
     const oldTask = { ...task, status: 'review' };
     s.put('task', task.id, oldTask);
+    const previousStarts = bridge.calls.filter(({method}) => method === 'verification.start').length;
     await s.verify(task.id);
-    expect(bridge.calls.filter(({method}) => method === 'verification.start').at(-1)?.params.base).toBe(originalBase);
+    const starts = bridge.calls.filter(({method}) => method === 'verification.start');
+    expect(starts).toHaveLength(previousStarts + 1);
+    expect(starts.at(-1)?.params.base).toBe(originalBase);
     expect(s.get('project', project.id)).toMatchObject({ baseRevision: newBase, contract: { digest: newBase } });
     const newTask = await s.createTask({ projectId: project.id, title: 'New task', goal: 'Check updated scope' });
     expect(newTask.baseRevision).toBe(newBase);
@@ -251,7 +256,7 @@ describe('service regression contracts', () => {
       release({ threadId: 'late-thread', turnId: 'late-turn' }); await new Promise(resolve => setImmediate(resolve));
       const resumed = new CockpitService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted' }); expect(resumed.get<any>('task', t.id).threadId).toBeUndefined();
-      expect(resumed.get<any[]>('messages', t.id)?.some(m => m.text === 'late')).toBe(false);
+      expect((await resumed.detail(t.id)).messages.some(m => m.text === 'late')).toBe(false);
     } finally { start.mockRestore(); }
   });
   it('retains native thread identity when completion races candidate capture and resumes that thread', async () => {
@@ -711,5 +716,124 @@ describe('scoped task evidence', () => {
     replaced = true; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/recorded scope/);
     await expect(s.evidenceDiff('task', before, after)).rejects.toThrow(/recorded scope/);
     supported = false; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/unavailable/);
+  });
+});
+
+describe('bounded service views and background evidence', () => {
+  it('serves task log views and refuses a diff after its candidate changes', async () => {
+    const r = repo(), {s} = service(), p = await s.addProject(r.path);
+    const task = await s.createTask({projectId:p.id, title:'Log', goal:'A visible request'});
+    expect((await s.detail(task.id, 'summary')).messages).toEqual([]);
+    expect((await s.detail(task.id, 'history')).messages).toEqual([]);
+    expect((await s.detail(task.id)).messages.map(m => m.text)).toContain('A visible request');
+    expect(s.logPage(task.id).messages.map(m => m.text)).toContain('A visible request');
+    const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<string>();
+    const diff = vi.spyOn(gitModule, 'candidateDiff').mockImplementation(async () => { waiting.resolve(); return release.promise; });
+    try {
+      const pending = s.changes(task.id); await waiting.promise;
+      const current = s.get<any>('task', task.id); current.candidateRevision = 'f'.repeat(40); s.put('task', task.id, current);
+      release.resolve('stale'); await expect(pending).rejects.toThrow(/candidate changed/i);
+    } finally { release.resolve(''); diff.mockRestore(); }
+  });
+  it('prioritizes the exact foreground task and defers archived and historical peers', async () => {
+    const r = repo(), {s, bridge} = service(), p = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
+    const digest = 'd'.repeat(64), calls: string[] = [];
+    const makeTask = (id: string, extra: Record<string, unknown> = {}) => ({id, projectId:p.id, status:'review', baseRevision:revision, candidateRevision:revision,
+      assurance:{status:'pass',runId:id,revision,base:revision,contractDigest:digest,freshness:'current',eligible:true,accepted:false,claims:[]}, ...extra});
+    for (const id of ['first', 'target', ...Array.from({length:12}, (_, i) => `peer-${i}`)]) s.put('task',id,makeTask(id));
+    s.put('task','archived',makeTask('archived',{archived:true}));
+    const historical = makeTask('historical'); historical.assurance.freshness = 'historical'; s.put('task','historical',historical);
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const original = bridge.call.bind(bridge);
+    vi.spyOn(bridge,'call').mockImplementation(async (method, params) => {
+      if (method === 'runs.get') {
+        calls.push(params.runId);
+        if (calls.length === 1) { entered.resolve(); await release.promise; }
+        return {assurance:{status:'pass',runId:params.runId,revision,base:revision,contractDigest:digest,freshness:'current',eligible:true,accepted:false,claims:[]}};
+      }
+      return original(method,params);
+    });
+    await s.snapshot({projectId:p.id,taskId:'first'}); await entered.promise;
+    expect(calls).toEqual(['first']);
+    await s.snapshot({projectId:p.id,taskId:'target'});
+    release.resolve();
+    await vi.waitFor(() => expect(calls).toHaveLength(14));
+    expect(calls[1]).toBe('target');
+    expect(calls).not.toContain('archived'); expect(calls).not.toContain('historical');
+    await s.snapshot({projectId:p.id,taskId:'historical'});
+    await vi.waitFor(() => expect(calls).toContain('historical'));
+    expect(calls).not.toContain('archived');
+  });
+  it('coalesces refreshes and ignores an old run after its candidate changes', async () => {
+    const r = repo(), {s, bridge} = service(), p = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
+    const digest = 'd'.repeat(64), runId = 'a'.repeat(32);
+    const assurance = {status:'pass', runId, revision, base:revision, contractDigest:digest, freshness:'current', eligible:true, accepted:false, claims:[]};
+    s.put('task','evidence',{id:'evidence',projectId:p.id,status:'review',baseRevision:revision,candidateRevision:revision,assurance});
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const original = bridge.call.bind(bridge); let runCalls = 0;
+    vi.spyOn(bridge,'call').mockImplementation(async (method, params) => {
+      if (method === 'runs.get') { runCalls++; entered.resolve(); await release.promise; return {assurance}; }
+      return original(method,params);
+    });
+    const snapshot = await s.snapshot({taskId:'evidence'}); await entered.promise;
+    expect(snapshot.tasks.find(t => t.id === 'evidence')?.assurance).toMatchObject({freshness:'unknown',eligible:false});
+    await s.snapshot({taskId:'evidence'});
+    const changed = s.get<any>('task','evidence'); changed.candidateRevision = 'f'.repeat(40); s.put('task','evidence',changed);
+    release.resolve();
+    await vi.waitFor(() => expect(bridge.calls.filter(c => c.method === 'project.inspect').length).toBeGreaterThan(1));
+    expect(runCalls).toBe(1);
+    expect(s.get<any>('task','evidence')).toMatchObject({candidateRevision:'f'.repeat(40),assurance:{freshness:'unknown',eligible:false}});
+  });
+});
+
+describe('verification operation evidence reuse', () => {
+  for (const refresh of ['before poll', 'inline handshake', 'fallback read']) {
+    it(`settles the old verification scope after runner changes during ${refresh}`, async () => {
+      const r = repo(), {s, bridge} = service(), revision = r.git('rev-parse', 'HEAD');
+      const digest = 'd'.repeat(64), runId = 'a'.repeat(32);
+      const assurance = {status:'pass',runId,revision,base:revision,contractDigest:digest,freshness:'current',eligible:true,accepted:false,claims:[]};
+      let dispatched = false;
+      vi.spyOn(bridge, 'call').mockImplementation(async (method, params) => {
+        if (method === 'initialize') {
+          if (dispatched && refresh === 'inline handshake') s.updateSettings({runner:'host'});
+          return {version:1,instanceId:'producer'};
+        }
+        if (method === 'project.inspect') return {status:'approved',runner:'docker',digest,claims:[]};
+        if (method === 'verification.start') { dispatched = true; return {operationId:params.operationId}; }
+        if (method === 'operation.get') return {operationId:params.operationId,status:'completed',runId,...(refresh === 'fallback read' ? {} : {assurance})};
+        if (method === 'runs.get') {
+          if (refresh === 'fallback read') s.updateSettings({runner:'host'});
+          return {assurance,record:{kind:'project-verification',run_id:runId,repo:r.path,base:revision,revision,runner:'docker',contract_digest:digest}};
+        }
+        throw new Error(method);
+      });
+      const project = await s.addProject(r.path);
+      s.put('task','verify',{id:'verify',projectId:project.id,status:'review',baseRevision:revision,candidateRevision:revision,assurance:{status:'pending',freshness:'unknown',eligible:false,accepted:false,claims:[]}});
+      await s.verify('verify');
+      if (refresh === 'before poll') s.updateSettings({runner:'host'});
+      await vi.waitFor(() => expect(s.get('task','verify')).toMatchObject({status:'review',assurance:{runId,status:'pass',freshness:'historical',eligible:false}}), {timeout:1800});
+      expect(s.get('quarantine','verify')).toBe(false);
+    });
+  }
+
+  for (const matches of [true, false]) it(matches ? 'uses matching operation assurance' : 'fetches evidence when operation assurance scope differs', async () => {
+    const r = repo(), {s, bridge} = service(), revision = r.git('rev-parse', 'HEAD');
+    const digest = 'd'.repeat(64), runId = 'a'.repeat(32), calls: string[] = [];
+    const result = {status:'pass',runId,revision,base:revision,contractDigest:digest,freshness:'current',eligible:true,accepted:false,claims:[]};
+    vi.spyOn(bridge,'call').mockImplementation(async (method, params) => {
+      calls.push(method);
+      if (method === 'initialize') return {version:1,instanceId:'producer'};
+      if (method === 'project.inspect') return {status:'approved',runner:'docker',digest,claims:[]};
+      if (method === 'verification.start') return {operationId:params.operationId};
+      if (method === 'operation.get') return {operationId:params.operationId,status:'completed',runId,assurance:{...result,base:matches ? revision : 'f'.repeat(40)}};
+      if (method === 'runs.get') return {assurance:result};
+      throw new Error(method);
+    });
+    const p = await s.addProject(r.path);
+    s.put('task','verify',{id:'verify',projectId:p.id,status:'review',baseRevision:revision,candidateRevision:revision,assurance:{status:'pending',freshness:'unknown',eligible:false,accepted:false,claims:[]}});
+    await s.verify('verify');
+    const advanced = s.get<any>('project', p.id); advanced.baseRevision = 'e'.repeat(40); advanced.contract.digest = 'f'.repeat(64); s.put('project', p.id, advanced);
+    await vi.waitFor(() => expect(s.get<any>('task','verify')).toMatchObject({status:'review',assurance:{runId,revision}}), {timeout:5000});
+    expect(calls.filter(method => method === 'runs.get')).toHaveLength(matches ? 0 : 1);
   });
 });

@@ -34,9 +34,9 @@ test('compact inspector keeps tabs and log content reachable with long names', a
   await page.setViewportSize({ width: 390, height: 700 });
   const longTask = { ...task, title: longTitle };
   await mock(page, { ...snapshot, projects: [{ ...project, name: longName }], tasks: [longTask] });
-  await page.route('**/api/v1/tasks/t1', route => route.fulfill({ json: {
-    ...detail, task: longTask,
-    messages: Array.from({ length: 30 }, (_, i) => ({ ...detail.messages[0], id: `m${i}`, text: `Log entry ${i}` })),
+  await page.route('**/api/v1/tasks/t1?*', route => route.fulfill({ json: { ...detail, task: longTask, messages: [] } }));
+  await page.route('**/api/v1/tasks/t1/log', route => route.fulfill({ json: {
+    messages: Array.from({ length: 30 }, (_, i) => ({ ...detail.messages[0], id: `m${i}`, text: `Log entry ${i}` })), nextBefore: null,
   } }));
   await page.goto('/tasks/t1?tab=controls');
   const controls = page.getByRole('tab', { name: 'Controls' });

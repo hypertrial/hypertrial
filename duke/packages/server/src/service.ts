@@ -13,6 +13,7 @@ import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
 import { createDemo } from './demo.js';
 import { readContractPresentation, withContractPresentation } from './contractPresentation.js';
+import { TaskLog } from './task-log.js';
 
 const now = () => new Date().toISOString();
 const emptyAssurance = (): Assurance => ({ status: 'unconfigured', eligible: false, accepted: false, freshness: 'unknown', claims: [], detail: 'No independently verified candidate.' });
@@ -35,6 +36,17 @@ function unscopedDoctorGuidance(detail: unknown): string {
   }
   return `Mentat could not confirm Docker readiness for this contract. ${readinessHelp}`;
 }
+type OperationScope = { operationId:string; repo:string; base:string; revision:string; runner:string; digest?:string; producer?:string };
+type Evaluation = ReviewReceipt['evaluation'];
+const taskMatchesEvaluation = (task: Task, project: Project, evaluation: Evaluation) => task.assurance.runId === evaluation.runId && task.candidateRevision === evaluation.revision && task.baseRevision === evaluation.scope.base && task.assurance.contractDigest === evaluation.scope.contract_digest && project.path === evaluation.scope.repo && project.contract.runner === evaluation.scope.runner;
+const receiptMatchesAttempt = (receipt: ReviewReceipt, attempt: ReviewDecisionAttempt, evaluation?: unknown) => receipt.requestId === attempt.requestId && receipt.evaluation.runId === attempt.runId && receipt.evaluation.revision === attempt.revision && receipt.action === attempt.action && receipt.reason === attempt.reason && isDeepStrictEqual(receipt.evaluation, evaluation ?? attempt.evaluation);
+type EvaluationEvidence = {record?: {kind?:string; run_id?:string; revision?:string; repo?:string; base?:string; runner?:string; contract_digest?:string; approval?:unknown}; assurance?:Assurance};
+const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Evaluation) => {
+  const record = result.record, assurance = result.assurance, scope = evaluation.scope;
+  return record?.kind === 'project-verification' && record.run_id === evaluation.runId && record.revision === evaluation.revision && record.repo === scope.repo && record.base === scope.base && record.runner === scope.runner && record.contract_digest === scope.contract_digest && isDeepStrictEqual(record.approval, evaluation.approval) && assurance?.runId === evaluation.runId && assurance.revision === evaluation.revision && assurance.base === scope.base && assurance.contractDigest === scope.contract_digest;
+};
+type VerificationIntent = { hostConsent: boolean; revision: string; queueId?: string; priorStatus?: Task['status'] };
+const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running','waiting','capturing','verifying'].includes(task.status) || quarantined;
 const execReadiness = promisify(execFile);
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; dockerContext?: string; codex?: typeof CodexClient; bridge?: MentatBridge }
@@ -43,6 +55,7 @@ export class CockpitService {
   readonly db: Database.Database;
   readonly bridge: MentatBridge;
   readonly dataDir: string;
+  private taskLog!: TaskLog;
   private codex: typeof CodexClient;
   private mentatBin: string;
   private dockerContext?: string;
@@ -59,7 +72,10 @@ export class CockpitService {
   private closed = false;
   private readonly owner = randomUUID();
   private taskLocks = new Set<string>();
-  private evidenceRefreshedAt = 0;
+  private evidenceRefreshedAt = new Map<string, number>();
+  private evidenceQueue: {kind:'task' | 'project'; id:string; historical?:boolean}[] = [];
+  private evidencePending = new Set<string>();
+  private evidenceWorker?: Promise<void>;
   private contractPresentation = new Map<string, { base: string; path: string; read: ReturnType<typeof readContractPresentation> }>();
   private reviewDecisions = new Map<string, { taskId: string; instanceId: string; review: any }>();
   private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview; runId?: string }>();
@@ -79,6 +95,7 @@ export class CockpitService {
           try { process.kill(previous.pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
           if (alive) throw new ServiceError(`Cockpit is already using this data directory (process ${previous.pid}). Stop that service before starting another.`, 409);
         }
+        this.taskLog = new TaskLog(this.db);
         this.put('runtime', 'owner', { pid: process.pid, nonce: this.owner });
       }).immediate();
     } catch (error) { this.db.close(); throw error; }
@@ -142,11 +159,16 @@ export class CockpitService {
     })().finally(() => { this.inspection = undefined; });
     return this.inspection;
   }
-  async snapshot(): Promise<Snapshot> {
+  async snapshot(priority: {projectId?: string; taskId?: string} = {}): Promise<Snapshot> {
     await this.inspectRuntime();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     let mentatReady = false, mentatDetail = 'Bridge-enabled Mentat is not available.';
-    try { const hello = await this.bridge.call('initialize', { version: 1 }); mentatReady = hello.version === 1; mentatDetail = 'Versioned Mentat bridge connected.'; if (mentatReady) await this.refreshEvidence(); } catch (error) { mentatDetail = (error as Error).message; }
+    try { const hello = await this.bridge.call('initialize', { version: 1 }); mentatReady = hello.version === 1; mentatDetail = 'Versioned Mentat bridge connected.'; if (mentatReady) this.scheduleEvidence(priority); } catch (error) {
+      mentatDetail = (error as Error).message;
+      if (!this.closed) for (const task of this.all<Task>('task')) if (task.assurance.runId && (task.assurance.freshness === 'current' || task.assurance.eligible)) {
+        task.assurance = {...task.assurance, freshness:task.assurance.freshness === 'historical' ? 'historical' : 'unknown', eligible:false}; this.put('task', task.id, task); this.changed();
+      }
+    }
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const projects = this.all<Project>('project'), tasks = this.all<Task>('task'), attention: AttentionItem[] = [];
     for (const task of tasks) {
@@ -190,22 +212,75 @@ export class CockpitService {
     if (!presentation && this.contractPresentation.get(project.id) === cached) this.contractPresentation.delete(project.id);
     return { ...project, contract: withContractPresentation(project.contract, presentation) };
   }
-  private async refreshEvidence() {
-    if (Date.now() - this.evidenceRefreshedAt < 30000) return;
-    this.evidenceRefreshedAt = Date.now();
-    for (const project of this.all<Project>('project')) {
-      await this.refreshProject(project);
-      if (this.closed) return;
+  private scheduleEvidence(priority: {projectId?: string; taskId?: string}) {
+    const projects = this.all<Project>('project'), tasks = this.all<Task>('task');
+    const entries: {kind:'task' | 'project'; id:string; priority:number; historical?:boolean}[] = [];
+    for (const project of projects) entries.push({kind:'project', id:project.id, priority:project.id === priority.projectId ? 1 : 2});
+    for (const task of tasks) {
+      if (!task.assurance.runId || this.taskLocks.has(task.id)) continue;
+      const selected = task.id === priority.taskId;
+      const inProject = !!priority.projectId && task.projectId === priority.projectId;
+      if ((task.archived || task.assurance.freshness === 'historical') && !selected) {
+        if (task.assurance.eligible || (task.archived && task.assurance.freshness === 'current')) {
+          task.assurance = {...task.assurance, eligible:false, freshness:task.assurance.freshness === 'historical' ? 'historical' : 'unknown'};
+          this.put('task', task.id, task); this.changed();
+        }
+        continue;
+      }
+      entries.push({kind:'task', id:task.id, priority:selected ? 0 : inProject ? 1 : 2, historical:task.assurance.freshness === 'historical'});
     }
-    for (const task of this.all<Task>('task')) if (task.assurance.runId && !this.taskLocks.has(task.id)) {
+    entries.sort((a,b) => a.priority - b.priority);
+    for (const entry of entries) {
+      const key = entry.kind + ':' + entry.id;
+      if (this.evidencePending.has(key)) continue;
+      if (Date.now() - (this.evidenceRefreshedAt.get(key) ?? 0) < 30000) continue;
+      this.evidencePending.add(key);
+      if (entry.kind === 'task') {
+        const task = this.task(entry.id);
+        if (task.assurance.freshness === 'current' || task.assurance.eligible) {
+          task.assurance = {...task.assurance, freshness:'unknown', eligible:false};
+          this.put('task', task.id, task); this.changed();
+        }
+      }
+      this.evidenceQueue.push(entry);
+    }
+    if (priority.taskId || priority.projectId) {
+      const foregroundTasks = new Set(tasks.filter(task => task.projectId === priority.projectId && !task.archived && task.assurance.freshness !== 'historical').map(task => task.id));
+      const rank = (item: {kind:'task' | 'project'; id:string}) => item.kind === 'task' && item.id === priority.taskId ? 0 : priority.projectId && (item.kind === 'project' ? item.id === priority.projectId : foregroundTasks.has(item.id)) ? 1 : 2;
+      this.evidenceQueue.sort((a,b) => rank(a) - rank(b));
+    }
+    if (!this.evidenceWorker && this.evidenceQueue.length) {
+      this.evidenceWorker = this.runEvidenceQueue().finally(() => { this.evidenceWorker = undefined; });
+    }
+  }
+  private async runEvidenceQueue() {
+    while (!this.closed && this.evidenceQueue.length) {
+      const entry = this.evidenceQueue.shift()!, key = entry.kind + ':' + entry.id;
       try {
-        const result = await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision });
-        if (this.closed) return;
-        const current = this.task(task.id); if (current.candidateRevision !== task.candidateRevision || current.assurance.runId !== task.assurance.runId || this.taskLocks.has(task.id)) continue;
-        const assurance: Assurance = result.assurance;
-        if (['queued','starting','running','waiting','capturing','interrupted'].includes(current.status)) assurance.freshness = 'historical';
-        if (JSON.stringify(assurance) !== JSON.stringify(current.assurance)) { current.assurance = assurance; this.put('task', current.id, current); this.changed(); }
-      } catch { if (this.closed) return; const current = this.task(task.id); current.assurance = { ...current.assurance, freshness: 'unknown', eligible: false }; this.put('task', current.id, current); }
+        if (entry.kind === 'project') await this.refreshProject(this.project(entry.id));
+        else await this.refreshTaskEvidence(entry.id, !!entry.historical);
+      } catch { /* A later snapshot retries unavailable evidence. */ }
+      this.evidencePending.delete(key);
+      this.evidenceRefreshedAt.set(key, Date.now());
+      if (!this.closed && this.evidenceQueue.length) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+  }
+  private async refreshTaskEvidence(id: string, historical: boolean) {
+    const task = this.task(id), project = this.project(task.projectId);
+    if (!task.assurance.runId || this.taskLocks.has(id)) return;
+    const matches = (current: Task) => current.projectId === task.projectId && current.baseRevision === task.baseRevision && current.candidateRevision === task.candidateRevision && current.assurance.runId === task.assurance.runId && current.assurance.contractDigest === task.assurance.contractDigest && current.status === task.status && isDeepStrictEqual(current.assurance, task.assurance) && !this.taskLocks.has(id) && this.project(current.projectId).path === project.path && this.project(current.projectId).baseRevision === project.baseRevision && this.project(current.projectId).contract.runner === project.contract.runner && this.project(current.projectId).contract.digest === project.contract.digest;
+    try {
+      const result = await this.bridge.call('runs.get', {runId:task.assurance.runId, revision:task.candidateRevision});
+      if (this.closed) return;
+      const current = this.task(id); if (!matches(current)) return;
+      let assurance: Assurance = result.assurance;
+      if (!assurance || assurance.runId !== task.assurance.runId || assurance.revision !== task.candidateRevision || assurance.base !== task.baseRevision || (task.assurance.contractDigest && assurance.contractDigest !== task.assurance.contractDigest) || (result.record && (result.record.kind !== 'project-verification' || result.record.run_id !== task.assurance.runId || result.record.revision !== task.candidateRevision || result.record.base !== task.baseRevision || result.record.repo !== project.path || result.record.runner !== project.contract.runner || (task.assurance.contractDigest && result.record.contract_digest !== task.assurance.contractDigest)))) throw new Error('Evidence scope changed.');
+      if (['queued','starting','running','waiting','capturing','interrupted'].includes(current.status) || historical) assurance = {...assurance, freshness:'historical', eligible:false};
+      current.assurance = assurance; this.put('task', id, current); this.changed();
+    } catch {
+      if (this.closed) return;
+      const current = this.task(id); if (!matches(current)) return;
+      current.assurance = {...current.assurance, freshness:historical ? 'historical' : 'unknown', eligible:false}; this.put('task', id, current); this.changed();
     }
   }
   private async refreshProject(project: Project, required = false) {
@@ -312,22 +387,29 @@ export class CockpitService {
     this.db.transaction(() => { this.put('codingQueue', task.id, randomUUID()); this.put('task', task.id, task); this.appendMessage(task.id, { role: 'user', text: input.goal }); })(); this.changed(); void this.drain(); return task;
   }
   private appendMessage(id: string, input: Omit<Message, 'id' | 'createdAt'>) {
-    const messages = this.get<Message[]>('messages', id) ?? [];
-    const text = input.text.length > 1024 * 1024 ? input.text.slice(0, 1024 * 1024) + '\n[Output truncated at 1 MiB]' : input.text;
-    const last = messages.at(-1);
-    if (last && input.role === 'assistant' && last.role === 'assistant' && last.text.length + text.length < 1024 * 1024) last.text += text;
-    else messages.push({ ...input, text, id: randomUUID(), createdAt: now() });
-    let length = messages.reduce((total, message) => total + message.text.length, 0);
-    while (length > 50 * 1024 * 1024 && messages.length > 2) { length -= messages[0].text.length; messages.shift(); }
-    this.put('messages', id, messages); this.changed();
+    this.taskLog.append(id, input); this.changed();
   }
-  async detail(id: string): Promise<TaskDetail> {
+  logPage(id: string, before?: string, limit?: number) {
+    this.task(id);
+    return this.taskLog.page(id, before, limit);
+  }
+  async changes(id: string, revision?: string) {
     const task = this.task(id), project = this.project(task.projectId);
+    if (revision !== undefined && revision !== task.candidateRevision) throw new ServiceError('The candidate changed. Refresh the task.', 409);
+    const diff = await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath);
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    const current = this.task(id), currentProject = this.project(current.projectId);
+    if (current.projectId !== task.projectId || current.baseRevision !== task.baseRevision || current.candidateRevision !== task.candidateRevision || current.worktreePath !== task.worktreePath || currentProject.path !== project.path) throw new ServiceError('The candidate changed. Refresh the task.', 409);
+    return { diff, ...(task.candidateRevision ? {revision: task.candidateRevision} : {}) };
+  }
+  async detail(id: string, view: 'full' | 'summary' | 'history' = 'full'): Promise<TaskDetail> {
+    const task = this.task(id);
     const controlTarget = this.controlTarget(task);
     const controlReceipts = this.scopedRecords<{receipt: ControlReceipt}>('controlReceipt', id).map(record => record.receipt);
+    const diff = view === 'full' ? (await this.changes(id, task.candidateRevision)).diff : '';
     return {
-      task, messages: this.get<Message[]>('messages', id) ?? [], requests: this.requests.get(id) ?? [],
-      diff: await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath),
+      task, messages: view === 'full' ? this.taskLog.all(id) : view === 'history' ? this.taskLog.system(id) : [], requests: this.requests.get(id) ?? [],
+      diff,
       controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id), reviewDecisionAttempts: this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true),
       ...(this.bridge.supports?.('evidence.inspect', 'evidence.compareScoped') ? {scopedEvidence:true as const} : {}),
     };
@@ -341,19 +423,23 @@ export class CockpitService {
   }
   private async drain() {
     if (this.closed) return;
-    for (const task of this.all<Task>('task')) {
-      const occupied = this.all<Task>('task').filter(item => ['starting','running','waiting','capturing','verifying'].includes(item.status) || this.get<boolean>('quarantine', item.id)).length;
-      if (occupied >= this.settings().concurrency) return;
+    const tasks = this.all<Task>('task');
+    const quarantine = new Set((this.db.prepare("SELECT id FROM records WHERE kind='quarantine' AND value='true'").all() as {id:string}[]).map(row => row.id));
+    let occupied = tasks.filter(task => occupiesSlot(task, quarantine.has(task.id))).length;
+    const concurrency = this.settings().concurrency;
+    for (const task of tasks) {
+      if (occupied >= concurrency) return;
       if (task.status !== 'queued' || this.active.has(task.id)) continue;
       // Reserve the task synchronously before any worktree or runtime awaits.
-      const verification = this.get<{ hostConsent: boolean; revision: string }>('verifyIntent', task.id);
+      const verification = this.get<VerificationIntent>('verifyIntent', task.id);
       this.db.transaction(() => {
         this.db.prepare('DELETE FROM records WHERE kind IN (?,?) AND id=?').run('verifyIntent', 'codingQueue', task.id);
         task.status = 'starting'; this.saveTask(task);
       })();
+      if (!quarantine.has(task.id)) occupied++;
       if (verification) {
         task.status = 'review'; this.saveTask(task);
-        void this.verify(task.id, verification.hostConsent, verification.revision).catch(error => { if (this.closed) return; const current = this.task(task.id); current.status = 'review'; current.assurance = { ...emptyAssurance(), status: 'incomplete', detail: error.message }; this.saveTask(current); });
+        void this.verify(task.id, verification.hostConsent, verification.revision, true).catch(error => { if (this.closed) return; const current = this.task(task.id); current.status = 'review'; current.assurance = { ...emptyAssurance(), status: 'incomplete', detail: error.message }; this.saveTask(current); });
         continue;
       }
       const client = this.makeClient(task); this.active.set(task.id, client);
@@ -473,13 +559,13 @@ export class CockpitService {
     if (!client || request?.status !== 'pending') throw new ServiceError('This native request has expired.', 409);
     await client.respond(requestId, decision, answers); if (this.closed) return { decision }; request.status = decision; const task = this.task(id); task.status = 'running'; this.saveTask(task); return { decision };
   }
-  async verify(id: string, hostConsent = false, reviewedRevision?: string) {
+  async verify(id: string, hostConsent = false, reviewedRevision?: string, reserved = false) {
     const task = this.task(id); if (!task.candidateRevision) throw new ServiceError('No committed candidate is available.', 409);
     if (!['review','accepted'].includes(task.status) || this.taskLocks.has(id)) throw new ServiceError('Verification requires an idle, captured candidate.', 409);
     const project = this.project(task.projectId);
     if (hostConsent && (project.contract.runner !== 'host' || reviewedRevision !== task.candidateRevision)) throw new ServiceError('The reviewed host candidate or runner changed. Review its full revision again.', 409);
-    const occupied = this.all<Task>('task').filter(item => item.id !== id && (['starting','running','waiting','capturing','verifying'].includes(item.status) || this.get<boolean>('quarantine', item.id))).length;
-    if (occupied >= this.settings().concurrency) { this.db.transaction(() => { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision, queueId: randomUUID(), priorStatus: task.status }); task.status = 'queued'; this.saveTask(task); })(); return task; }
+    const occupied = reserved ? 0 : this.all<Task>('task').filter(item => item.id !== id && occupiesSlot(item, !!this.get<boolean>('quarantine', item.id))).length;
+    if (!reserved && occupied >= this.settings().concurrency) { this.db.transaction(() => { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision, queueId: randomUUID(), priorStatus: task.status }); task.status = 'queued'; this.saveTask(task); })(); return task; }
     this.taskLocks.add(id); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'starting'; this.saveTask(task);
     let requested = false;
     try {
@@ -492,9 +578,14 @@ export class CockpitService {
       if (hostConsent && project.contract.runner !== 'host') throw new ServiceError('The reviewed host runner changed during preparation.', 409);
       if (project.contract.status !== 'approved') { task.status = 'review'; task.assurance = { ...emptyAssurance(), revision: task.candidateRevision, freshness: 'current', detail: project.contract.detail ?? 'Adopt the exact contract baseline before verification.' }; this.saveTask(task); return task; }
       if (project.contract.runner === 'host' && !hostConsent) { task.status = 'review'; task.assurance = { ...emptyAssurance(), status: 'pending', revision: task.candidateRevision, freshness: 'current', detail: 'Host verification executes code with your local permissions. Explicit consent is required for this candidate.' }; this.saveTask(task); return task; }
+      const hello = await this.bridge.call('initialize', {version: 1});
+      if (this.closed) return task;
       const operationId = randomUUID(); this.put('operation', id, operationId);
+      const dispatched: OperationScope = {operationId, repo:project.path, base:task.baseRevision, revision:task.candidateRevision!, runner:project.contract.runner, digest:project.contract.digest, producer:hello.instanceId};
+      this.put('operationScope', id, dispatched);
       const current = this.task(id);
-      if (current.candidateRevision !== task.candidateRevision || (hostConsent && reviewedRevision !== current.candidateRevision)) throw new ServiceError('Candidate changed during verification preparation.', 409);
+      const currentProject = this.project(task.projectId);
+      if (current.candidateRevision !== task.candidateRevision || current.baseRevision !== task.baseRevision || currentProject.path !== project.path || currentProject.contract.runner !== project.contract.runner || (currentProject.baseRevision === task.baseRevision && currentProject.contract.digest !== project.contract.digest) || (hostConsent && reviewedRevision !== current.candidateRevision)) throw new ServiceError('Candidate changed during verification preparation.', 409);
       this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id);
       requested = true;
       await this.bridge.call('verification.start', { ...this.scope(project, task), operationId, hostConsent });
@@ -510,13 +601,39 @@ export class CockpitService {
       try {
         const operation = await this.bridge.call('operation.get', { operationId });
         if (this.closed) return;
+        if (operation.operationId !== operationId) throw new Error('Verification operation identity changed.');
         if (operation.status === 'running' || operation.status === 'cancel_requested') { this.pollOperation(id, operationId); return; }
-        const task = this.task(id); if (this.get<string>('operation', id) !== operationId) return;
-        if (operation.runId && operation.status === 'completed') { const result = await this.bridge.call('runs.get', { runId: operation.runId, revision: task.candidateRevision }); if (this.closed) return; task.assurance = result.assurance; }
-        else task.assurance = { ...emptyAssurance(), status: 'incomplete', detail: operation.error ?? `Verification ${operation.status}; no complete result exists.` };
+        const task = this.task(id); if (task.status !== 'verifying' || this.get<string>('operation', id) !== operationId) return;
+        const dispatched = this.get<OperationScope>('operationScope', id), originalProject = this.project(task.projectId);
+        if (dispatched && (dispatched.operationId !== operationId || dispatched.repo !== originalProject.path || dispatched.base !== task.baseRevision || dispatched.revision !== task.candidateRevision)) throw new Error('Verification operation scope changed.');
+        const sameOperation = () => {
+          const current = this.task(id);
+          return current.status === 'verifying' && this.get<string>('operation', id) === operationId && current.candidateRevision === task.candidateRevision && current.baseRevision === task.baseRevision && current.projectId === task.projectId && this.project(current.projectId).path === originalProject.path;
+        };
+        if (operation.runId && operation.status === 'completed') {
+          let assurance: Assurance | undefined;
+          if (dispatched?.producer && dispatched.digest && operation.assurance && dispatched.operationId === operationId && dispatched.revision === task.candidateRevision && dispatched.base === task.baseRevision) {
+            const hello = await this.bridge.call('initialize', {version:1});
+            if (this.closed) return;
+            if (!sameOperation()) return;
+            if (hello.instanceId === dispatched.producer && operation.assurance.runId === operation.runId && operation.assurance.revision === dispatched.revision && operation.assurance.base === dispatched.base && operation.assurance.contractDigest === dispatched.digest) assurance = operation.assurance;
+          }
+          if (!assurance) {
+            const result = await this.bridge.call('runs.get', {runId:operation.runId, revision:task.candidateRevision});
+            if (this.closed) return;
+            if (!sameOperation()) return;
+            assurance = result.assurance;
+            if (!assurance || assurance.runId !== operation.runId || assurance.revision !== task.candidateRevision || (assurance.base !== undefined && assurance.base !== task.baseRevision) || (dispatched?.digest && assurance.contractDigest !== dispatched.digest)) throw new Error('Verification evidence scope changed.');
+          }
+          const project = this.project(task.projectId);
+          const runner = dispatched?.runner ?? originalProject.contract.runner;
+          const digest = dispatched ? dispatched.digest : originalProject.contract.digest;
+          const scopeChanged = project.contract.runner !== runner || (project.baseRevision === task.baseRevision && project.contract.digest !== digest);
+          task.assurance = scopeChanged ? {...assurance, freshness:'historical', eligible:false} : assurance;
+        } else task.assurance = { ...emptyAssurance(), status: 'incomplete', detail: operation.error ?? `Verification ${operation.status}; no complete result exists.` };
         const uncertain = operation.status === 'interrupted' || /termination is not established/i.test(operation.error ?? '');
         task.status = uncertain ? 'interrupted' : 'review'; this.put('quarantine', id, uncertain); this.saveTask(task); void this.drain();
-      } catch (error) { if (this.closed) return; const task = this.task(id); task.status = 'interrupted'; task.error = `Verification outcome is unknown: ${(error as Error).message}`; this.put('quarantine', id, true); task.assurance.freshness = 'unknown'; this.saveTask(task); }
+      } catch (error) { if (this.closed) return; const task = this.task(id); if (task.status !== 'verifying' || this.get<string>('operation', id) !== operationId) return; task.status = 'interrupted'; task.error = `Verification outcome is unknown: ${(error as Error).message}`; this.put('quarantine', id, true); task.assurance.freshness = 'unknown'; this.saveTask(task); }
     }, 700); this.polling.set(id, timer);
   }
   async prepare(kind: 'approval' | 'acceptance', id: string) {
@@ -565,8 +682,8 @@ export class CockpitService {
     return { task, project };
   }
   private sameReviewTarget(id: string, review: any) {
-    const { task, project } = this.reviewTarget(id), scope = review.evaluation.scope;
-    return task.assurance.runId === review.evaluation.runId && task.candidateRevision === review.evaluation.revision && task.baseRevision === scope.base && task.assurance.contractDigest === scope.contract_digest && project.path === scope.repo && project.contract.runner === scope.runner;
+    const { task, project } = this.reviewTarget(id);
+    return taskMatchesEvaluation(task, project, review.evaluation);
   }
   async prepareReviewDecision(id: string, action: 'reject' | 'defer' | 'resume', reason = '') {
     const { task, project } = this.reviewTarget(id);
@@ -602,16 +719,16 @@ export class CockpitService {
     return this.recordReviewReceipt(id, attempt, receipt, review.evaluation);
   }
   private async recordReviewReceipt(id: string, attempt: ReviewDecisionAttempt, receipt: ReviewReceipt, evaluation?: unknown) {
-    if (receipt.requestId !== attempt.requestId || receipt.evaluation.runId !== attempt.runId || receipt.evaluation.revision !== attempt.revision || receipt.action !== attempt.action || receipt.reason !== attempt.reason || !isDeepStrictEqual(receipt.evaluation, evaluation ?? attempt.evaluation)) throw new ServiceError('Mentat returned a mismatched receipt.', 409);
+    if (!receiptMatchesAttempt(receipt, attempt, evaluation)) throw new ServiceError('Mentat returned a mismatched receipt.', 409);
     if (this.closed) return { receipt };
     this.put('reviewDecision', id + ':' + attempt.requestId, { ...attempt, outcome: 'confirmed', receipt }); this.changed();
     const task = this.task(id);
-    if (task.status === 'review' && task.assurance.freshness === 'current' && task.assurance.runId === attempt.runId && task.candidateRevision === attempt.revision && task.baseRevision === attempt.evaluation.scope.base && task.assurance.contractDigest === attempt.evaluation.scope.contract_digest && this.project(task.projectId).path === attempt.evaluation.scope.repo && this.project(task.projectId).contract.runner === attempt.evaluation.scope.runner && !this.taskLocks.has(id)) {
+    if (task.status === 'review' && task.assurance.freshness === 'current' && taskMatchesEvaluation(task, this.project(task.projectId), attempt.evaluation) && !this.taskLocks.has(id)) {
       try {
         const result = await this.bridge.call('runs.get', { runId: attempt.runId, revision: attempt.revision });
         if (this.closed) return { receipt };
         const current = this.task(id);
-        if (result.record?.kind === 'project-verification' && result.record.run_id === attempt.runId && result.record.revision === attempt.revision && result.record.repo === attempt.evaluation.scope.repo && result.record.base === attempt.evaluation.scope.base && result.record.runner === attempt.evaluation.scope.runner && result.record.contract_digest === attempt.evaluation.scope.contract_digest && isDeepStrictEqual(result.record.approval, attempt.evaluation.approval) && result.assurance.runId === attempt.runId && result.assurance.revision === attempt.revision && result.assurance.base === attempt.evaluation.scope.base && result.assurance.contractDigest === attempt.evaluation.scope.contract_digest && current.status === 'review' && current.assurance.freshness === 'current' && current.assurance.runId === attempt.runId && current.candidateRevision === attempt.revision && current.baseRevision === attempt.evaluation.scope.base && current.assurance.contractDigest === attempt.evaluation.scope.contract_digest && this.project(current.projectId).path === attempt.evaluation.scope.repo && this.project(current.projectId).contract.runner === attempt.evaluation.scope.runner && !this.taskLocks.has(id)) { current.assurance = result.assurance; this.saveTask(current); }
+        if (matchesEvaluationEvidence(result, attempt.evaluation) && current.status === 'review' && current.assurance.freshness === 'current' && taskMatchesEvaluation(current, this.project(current.projectId), attempt.evaluation) && !this.taskLocks.has(id)) { current.assurance = result.assurance; this.saveTask(current); }
       } catch { /* Receipt remains authoritative even when refresh is unavailable. */ }
     }
     return { receipt };

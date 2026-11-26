@@ -6,11 +6,17 @@ Project contract claims in `Snapshot` may include `title`, `expectedOutcome`, `p
 
 Snapshots optionally carry `observation` with a service generation and observed time. The web client refreshes the authoritative snapshot after each SSE connection and retains last-known data when observations are disconnected. Events are invalidations without a replay promise.
 
+GET `/state` accepts optional `projectId` and `taskId` hints for prioritizing assurance refresh. The response uses the latest local observation while a bounded background refresh checks the bridge. A selected task takes precedence over its project peers. Refresh for archived or historical tasks requires the explicit task hint. Decision requests still validate the exact evidence scope.
+
 Event streams close on client disconnect or service shutdown, releasing their subscriptions and heartbeat timers. A closed app rejects subsequent requests with HTTP 503.
 
 POST `/projects` `{path}` registers an explicit local repository. POST `/demo` creates a real disposable clamp project. POST `/tasks` uses `createTaskSchema`. GET `/tasks/:id` returns `TaskDetail`. POST `/tasks/:id/message` uses `messageSchema`; POST `/tasks/:id/interrupt` accepts the reviewed execution identity from `TaskDetail.controlTarget` and a client request ID. Queue incarnations, runtime generations, turns, and verification operations have distinct identities. An identical request ID and intent return the previously recorded receipt. A second request for the same execution, even from a different browser tab, is refused with a pointer to the recorded receipt. Requested and unknown outcomes do not confirm interruption. Older clients may omit the optional fields; POST `/tasks/:id/verify` verifies the pinned candidate. POST `/tasks/:id/requests/:requestId` uses `requestDecisionSchema`. PATCH `/settings` uses `settingsSchema`. The browser omits reverted edits and sends the effort together with a model change.
 
 GET `/projects/:id/readiness` requires an authenticated session and returns `{status,base,digest?,runner,detail}` for the displayed project scope. Cockpit asks the installed Mentat `doctor --json` about the registered repository, committed base, and configured Docker context. `ready` requires a successful, matching report. Specific Docker setup errors can provide recovery guidance while the result stays `unknown`. The check creates no tasks and grants no approval.
+
+GET `/tasks/:id?view=summary` loads controls and evidence references. The `history` view also includes system messages. GET `/tasks/:id/log` returns a bounded page as `{messages,nextBefore}` and accepts an optional `before` cursor and `limit`. GET `/tasks/:id/changes` computes the diff on demand and accepts the candidate `revision` to keep it matched to the current selection.
+
+When the runner or contract approval scope changes during verification, a completed result still settles the operation. If the result matches the original dispatch, Cockpit records it as historical and ineligible under the new scope.
 
 POST `/projects/:id/baseline` requests a verification-only task for the project's committed baseline. The browser sends `{base,digest,runner}`. A stale or unapproved scope returns HTTP 409 before a task is saved, and a retry for an in-flight matching scope returns the existing task. The service checks the scope again before dispatching verification, including after time in the queue. A request without a body retains the existing baseline behavior.
 

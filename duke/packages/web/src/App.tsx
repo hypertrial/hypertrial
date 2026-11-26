@@ -23,15 +23,19 @@ export default function App() {
  const { search } = location;
  const streamSince = useRef<number | undefined>(undefined);
  const projectRoute = useMatch('/projects/:id');
+ const taskRoute = useMatch('/tasks/:id');
+ const priority = {projectId:projectRoute?.params.id,taskId:taskRoute?.params.id ?? (projectRoute ? new URLSearchParams(search).get('task') ?? undefined : undefined)};
+ const priorityRef = useRef(priority); priorityRef.current = priority;
  const connect = useCallback(() => {
    setSessionError(undefined);
    void bootstrap().then(() => setSession(true)).catch(setSessionError);
  }, []);
  useEffect(connect, [connect]);
+ useEffect(() => { if (session) void client.invalidateQueries({queryKey:['state']}); }, [client, session, priority.projectId, priority.taskId]);
  const state = useQuery({
    queryKey: ['state'], enabled: session, refetchInterval: connected ? 15000 : 10000,
    queryFn: async ({ signal }) => {
-    const snapshot = await getState(signal);
+    const snapshot = await getState(signal,priorityRef.current);
     const previous = client.getQueryData<Snapshot>(['state']);
     if (snapshot.observation && previous?.observation?.generation === snapshot.observation.generation && snapshot.revision < previous.revision) return previous;
     return snapshot;
@@ -43,7 +47,7 @@ export default function App() {
   let opening = 0;
   let synchronizing = false;
   let pendingNotification = false;
-  const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session' && query.queryKey[0] !== 'project-readiness'}, {cancelRefetch: false});
+  const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session' && query.queryKey[0] !== 'project-readiness' && !(query.queryKey[0] === 'task-changes' && query.queryKey[2])}, {cancelRefetch: false});
   events.onopen = async () => {
    const attempt = ++opening;
    synchronizing = true;
@@ -83,7 +87,7 @@ export default function App() {
   return () => document.removeEventListener('pointerdown', dismiss);
  }, [navigationOpen]);
  useEffect(() => { const theme = state.data?.settings.theme || 'system'; document.documentElement.dataset.theme = theme; }, [state.data?.settings.theme]);
- const act = async <T,>(path: string, body?: unknown): Promise<T | undefined> => { setBusy(true); setError(undefined); try { const result = await post<T>(path, body); await client.invalidateQueries({predicate: query => query.queryKey[0] !== 'project-readiness'}); return result; } catch(e) { setError(e); return undefined; } finally { setBusy(false); } };
+ const act = async <T,>(path: string, body?: unknown): Promise<T | undefined> => { setBusy(true); setError(undefined); try { const result = await post<T>(path, body); await client.invalidateQueries({predicate: query => query.queryKey[0] !== 'project-readiness' && !(query.queryKey[0] === 'task-changes' && query.queryKey[2])}); return result; } catch(e) { setError(e); return undefined; } finally { setBusy(false); } };
  if (sessionError) return <div className="startup"><div className="brand-mark">✳</div><h1>Can’t Connect to Cockpit</h1><p>Open Cockpit from its local launch link and make sure the server is running.</p><ErrorNotice error={sessionError}/><button className="button secondary" onClick={connect}>Try Again</button></div>;
  if (!state.data) return <div className="startup"><div className="brand-mark">✳</div><h1>Opening Your Workspace</h1>{state.error ? <><p>Couldn’t load workspace state.</p><ErrorNotice error={state.error}/><button className="button secondary" onClick={() => state.refetch()}>Try Again</button></> : <p>Connecting to the local Cockpit server…</p>}</div>;
  const data = state.data;

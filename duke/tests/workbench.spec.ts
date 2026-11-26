@@ -13,6 +13,8 @@ async function mock(page: Page, state: unknown = snapshot) {
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/state')) return route.fulfill({ json: state });
+    if (path.endsWith('/tasks/t1/log')) return route.fulfill({ json: {messages:detail.messages,nextBefore:null} });
+    if (path.endsWith('/tasks/t1/changes')) return route.fulfill({ json: {diff:detail.diff,revision} });
     if (path.endsWith('/tasks/t1')) return route.fulfill({ json: detail });
     return route.fulfill({ status: 400, json: { error: 'Simulated request failure' } });
   });

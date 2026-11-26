@@ -60,6 +60,8 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 3. Choose **New Task**, select a Codex model and effort, and describe the repair. **Operations** shows the task, native requests, and direction controls. The execution log is a disclosure. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
 4. Open **Changes** for the exact base-to-candidate diff and **Assurance** for independent results, provenance and acceptance. **Review Acceptance** opens an explicit review of the eligible revision. **Export** saves its evidence locally.
 
+In **Execution Log**, **Load Older Messages** holds the current view in place while you page back. **Resume Live Log** returns to the latest output.
+
 The project header keeps the base, candidate, contract and observation context in sight. **Requirements** shows recorded provenance, linked claims and gaps. **Attention** links to the scope that needs inspection. **History** keeps the runs and decisions observed for the selected task. Returning to Cockpit opens your last project in **Operations**. **Overview** still opens the workspace board, and old project and task links still work.
 
 In development, open **/design-preview** for the 16 synthetic states and **Design System**. The preview uses the project panel components and does not connect to the local service.

@@ -227,23 +227,23 @@ test('a long input scrolls inside the approval review without moving its actions
   expect(await body.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
 });
 test('recovery confirmation resets on every opening',async({page})=>{
- const task={...snapshot.tasks[0],status:'interrupted',worktreePath:'/tmp/preserved'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));
+ const task={...snapshot.tasks[0],status:'interrupted',worktreePath:'/tmp/preserved'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1?*',r=>r.fulfill({json:{...detail,task}}));
  await page.goto('/tasks/t1');await page.getByRole('button',{name:'Recover Task'}).click();await page.getByRole('checkbox').check();await page.keyboard.press('Escape');await page.getByRole('button',{name:'Recover Task'}).click();await expect(page.getByRole('checkbox')).not.toBeChecked();await expect(page.getByRole('button',{name:'Confirm Inspected Recovery'})).toBeDisabled();
 });
 
 test('host verification and acceptance failures remain readable inside their reviews',async({page})=>{
  const task={...snapshot.tasks[0],assurance:{...snapshot.tasks[0].assurance,status:'pass',freshness:'current',revision:snapshot.tasks[0].candidateRevision,eligible:true,runId:'d'.repeat(32)}};
- await mock(page,{...snapshot,tasks:[task],projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,runner:'host',digest:'digest'}}]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));
+ await mock(page,{...snapshot,tasks:[task],projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,runner:'host',digest:'digest'}}]});await page.route('**/api/v1/tasks/t1?*',r=>r.fulfill({json:{...detail,task}}));
  await page.route('**/accept/prepare',r=>r.fulfill({json:{token:'fixture-review',kind:'acceptance',scope:{repo:'/tmp/clamp',base:task.baseRevision,revision:task.candidateRevision,digest:'digest',runner:'host'},expiresAt:'2099-01-01T00:00:00Z'}}));
  await page.goto('/tasks/t1');await page.getByRole('tab',{name:'Evidence',exact:true}).click();await page.getByRole('button',{name:'Verify Candidate'}).click();let dialog=page.getByRole('dialog');await expect(dialog.getByText(task.candidateRevision,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Run Host Verification'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.keyboard.press('Escape');
  await page.getByRole('button',{name:'Review Acceptance'}).click();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Accept Candidate'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
 });
 test('workspace cleanup keeps failure feedback and preserved path in the confirmation',async({page})=>{
- const task={...snapshot.tasks[0],archived:true,worktreePath:'/tmp/preserved-worktree'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1',r=>r.fulfill({json:{...detail,task}}));await page.goto('/tasks/t1');await page.getByText('Details',{exact:true}).click();await page.getByRole('button',{name:'Clean Workspace'}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByText(task.worktreePath,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Remove Clean Workspace'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
+ const task={...snapshot.tasks[0],archived:true,worktreePath:'/tmp/preserved-worktree'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1?*',r=>r.fulfill({json:{...detail,task}}));await page.goto('/tasks/t1');await page.getByText('Details',{exact:true}).click();await page.getByRole('button',{name:'Clean Workspace'}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByText(task.worktreePath,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Remove Clean Workspace'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
 });
 
  test('workspace loading and retry recover without losing navigation',async({page})=>{
  await mock(page);let fail=true;let release!:()=>void;const gate=new Promise<void>(r=>release=r);
- await page.route('**/api/v1/state',async route=>{await gate;await route.fulfill(fail?{status:503,json:{error:'Workspace temporarily unavailable'}}:{json:snapshot});});
+ await page.route('**/api/v1/state*',async route=>{await gate;await route.fulfill(fail?{status:503,json:{error:'Workspace temporarily unavailable'}}:{json:snapshot});});
  await page.goto('/');await expect(page.getByRole('heading',{name:'Opening Your Workspace'})).toBeVisible();release();await page.getByRole('button',{name:'Try Again'}).waitFor();fail=false;await page.getByRole('button',{name:'Try Again'}).click();await expect(page.getByRole('heading',{name:'Flight Board'})).toBeVisible();
  });

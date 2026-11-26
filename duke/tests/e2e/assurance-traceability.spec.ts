@@ -21,7 +21,7 @@ const compared = {
 
 async function setup(page: import('@playwright/test').Page) {
   await mock(page, { ...snapshot, tasks: [currentTask] });
-  await page.route('**/api/v1/tasks/t1', route => route.fulfill({ json: { ...detail, task: currentTask, runHistory: runs, scopedEvidence: true } }));
+  await page.route('**/api/v1/tasks/t1?*', route => route.fulfill({ json: { ...detail, task: currentTask, runHistory: runs, scopedEvidence: true } }));
   await page.route('**/api/v1/tasks/t1/evidence/inspect?*', route => {
     const run = new URL(route.request().url()).searchParams.get('run');
     return route.fulfill({ json: run === 'historical' ? historical : current });
@@ -82,7 +82,7 @@ test('a Requirements claim link opens and focuses the later claim after evidence
   await page.setViewportSize({ width: 1100, height: 600 });
   const linkedTask = { ...currentTask, assurance: { ...currentTask.assurance, base, contractDigest: 'current-contract' } };
   await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, digest: 'current-contract' } }], tasks: [linkedTask] });
-  await page.route('**/api/v1/tasks/t1', route => route.fulfill({ json: { ...detail, task: linkedTask, runHistory: runs, scopedEvidence: true } }));
+  await page.route('**/api/v1/tasks/t1?*', route => route.fulfill({ json: { ...detail, task: linkedTask, runHistory: runs, scopedEvidence: true } }));
   await page.route('**/api/v1/projects/p1/requirements?*', route => route.fulfill({ json: {
     projectId: 'p1', base, status: 'available', unmatchedClaims: [], requirements: [{
       id: 'requirement', statement: 'The late claim is traceable.', origin: 'recorded', area: 'safety', status: 'active', specPath: 'spec.md', citations: [],
@@ -121,7 +121,7 @@ test('a Requirements claim link opens and focuses the later claim after evidence
 
 test('unavailable scoped evidence is not requested and historical links stay distinct', async ({ page }) => {
   await mock(page, { ...snapshot, tasks: [currentTask] });
-  await page.route('**/api/v1/tasks/t1', route => route.fulfill({json:{...detail, task:currentTask, runHistory:runs}}));
+  await page.route('**/api/v1/tasks/t1?*', route => route.fulfill({json:{...detail, task:currentTask, runHistory:runs}}));
   let inspections = 0;
   page.on('request', request => { if (request.url().includes('/evidence/inspect?')) inspections++; });
   await page.goto('/tasks/t1?tab=evidence');

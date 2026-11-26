@@ -154,7 +154,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
    {view === 'operations' && (task ? <>
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="controls" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
-    <details className="console-disclosure"><summary>Execution Log</summary><TaskView key={task.id + ':log'} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/></details>
+    <LogDisclosure key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/>
    </> : <Empty title={taskParam ? 'Task Not Found' : 'No Work Yet'}>{taskParam ? 'Select a task in this project.' : 'Start a task to delegate work from the current base.'}</Empty>)}
    {view === 'assurance' && (task ? <>
     {(!params.get('run') || params.get('run') === task.assurance.runId) && <RunEvidence key={task.id + ':' + task.assurance.runId} task={task} fixture={fixture?.evidence} current={!stale}/>}
@@ -289,7 +289,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
 }
 
 function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
- const detail = useQuery({queryKey: ['task', task.id], queryFn: () => getTask(task.id), retry: false, enabled: !fixture});
+ const detail = useQuery({queryKey: ['task', task.id, 'history'], queryFn: () => getTask(task.id, 'history'), retry: false, enabled: !fixture});
  const data = fixture ?? detail.data;
  if (!fixture && detail.isPending) return <p role="status">Loading History…</p>;
  return <>
@@ -321,4 +321,9 @@ function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
    {data?.messages.filter(item => item.role === 'system').slice().reverse().map(item => <li key={item.id}><strong>{item.text}</strong><p><time dateTime={item.createdAt}>{date(item.createdAt)}</time></p></li>)}
   </ul>
  </>;
+}
+
+function LogDisclosure(props: React.ComponentProps<typeof TaskView>) {
+ const [open,setOpen] = useState(false);
+ return <details className="console-disclosure" onToggle={event => setOpen(event.currentTarget.open)}><summary>Execution Log</summary>{open && <TaskView {...props}/>}</details>;
 }

@@ -51,7 +51,7 @@ export function createApp(config: Config) {
  }
  app.post('/api/v1/session',async c=>{const {token}=await body<{token:string}>(c,decisionSchema);if(!launchToken||Date.now()>expires||!equal(token,launchToken))return c.json({error:'Launch link expired or consumed. Restart Cockpit for a new link.'},401);launchToken='';const id=secret(),csrf=secret();sessions.set(id,{csrf,expires:Date.now()+86400000});setCookie(c,'cockpit_session',id,{httpOnly:true,sameSite:'Strict',path:'/',maxAge:86400});return c.json({csrfToken:csrf});});
  app.get('/api/v1/session',c=>{const id=getCookie(c,'cockpit_session'),s=id?sessions.get(id):undefined;return s&&s.expires>Date.now()?c.json({csrfToken:s.csrf}):c.json({error:'Open the local launch link to connect.'},401);});
- app.get('/api/v1/state',async c=>c.json({...await service.snapshot(),...(config.mentatSessionFile?{mentatSessionMonitoring:true as const}:{})}));
+ app.get('/api/v1/state',async c=>c.json({...await service.snapshot({projectId:c.req.query('projectId'),taskId:c.req.query('taskId')}),...(config.mentatSessionFile?{mentatSessionMonitoring:true as const}:{})}));
  app.get('/api/v1/mentat-session',async c=>c.json(await monitor.snapshot()));
  app.get('/api/v1/mentat-session/:resource',async c=>{const resource=c.req.param('resource'), snapshot=c.req.query('snapshot'), rawOffset=c.req.query('offset') ?? '0';if(!['jobs','findings','evidence'].includes(resource) || !snapshot || !/^(0|[1-9][0-9]*)$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) return c.json({error:'Invalid Mentat page request.'},400);const page=await monitor.page(resource as MentatResource,snapshot,Number(rawOffset));return page==='unavailable'?c.json({error:'Mentat session monitoring is unavailable.'},503):page?c.json(page):c.json({error:MENTAT_SNAPSHOT_RESET},409);});
  app.get('/api/v1/events',c=>{
@@ -85,7 +85,9 @@ export function createApp(config: Config) {
  app.post('/api/v1/tasks',async c=>c.json(await service.createTask(await body(c,createTaskSchema)),201));
  app.get('/api/v1/projects/:id/requirements',async c=>c.json(await service.requirements(c.req.param('id'),c.req.query('base'))));
  app.get('/api/v1/tasks/:id/evidence',async c=>c.json(await service.evidence(c.req.param('id'))));
- app.get('/api/v1/tasks/:id',async c=>c.json(await service.detail(c.req.param('id'))));
+ app.get('/api/v1/tasks/:id/log',async c=>{const raw=c.req.query('limit');if(raw !== undefined && (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new ServiceError('Provide a valid page limit.');return c.json(await service.logPage(c.req.param('id'),c.req.query('before'),raw === undefined ? undefined : Number(raw)));});
+ app.get('/api/v1/tasks/:id/changes',async c=>c.json(await service.changes(c.req.param('id'),c.req.query('revision'))));
+ app.get('/api/v1/tasks/:id',async c=>{const view=c.req.query('view');if(view !== undefined && view !== 'summary' && view !== 'history') throw new ServiceError('Provide a valid task view.');return c.json(await service.detail(c.req.param('id'),view));});
  app.post('/api/v1/tasks/:id/message',async c=>{const input=await body<{text:string}>(c,messageSchema);return c.json(await service.message(c.req.param('id'),input.text));});
  app.post('/api/v1/tasks/:id/interrupt',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<Parameters<typeof service.interrupt>[1]>(c,interruptSchema):{};return c.json(await service.interrupt(c.req.param('id'),input));});
  app.post('/api/v1/tasks/:id/recover',async c=>{const raw=await c.req.json().catch(()=>({}));return c.json(await service.recover(c.req.param('id'),raw.confirmedStopped===true));});

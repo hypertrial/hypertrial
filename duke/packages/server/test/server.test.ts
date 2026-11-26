@@ -81,6 +81,7 @@ setInterval(() => {}, 1000);
       vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const bridge=vi.spyOn(service.bridge,'call').mockImplementation(async method=>{
         if(method==='project.inspect') return project.contract;
+        if(method==='initialize') return {version:1,instanceId:'fixture'};
         if(method==='verification.start') return {};
         throw new Error(`Unexpected ${method}`);
       });

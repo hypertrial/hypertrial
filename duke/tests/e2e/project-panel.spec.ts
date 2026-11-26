@@ -196,13 +196,13 @@ test('restores live observation after the first reconnect snapshot fails', async
   Object.defineProperty(window, 'EventSource', { value: FixtureEvents });
  });
  await mock(page, { ...snapshot, observation:{generation:'service-generation',observedAt:task.updatedAt} });
- await page.route('**/api/v1/state', route => failSnapshot
+ await page.route('**/api/v1/state*', route => failSnapshot
   ? route.fulfill({status:503,json:{error:'Snapshot unavailable'}})
   : route.fallback());
  await page.goto('/projects/p1?view=contract');
  await expect(page.getByText('Live Updates Unavailable',{exact:true})).toBeVisible();
  failSnapshot = true;
- const unavailable = page.waitForResponse(response => response.url().endsWith('/api/v1/state') && response.status() === 503);
+ const unavailable = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/v1/state') && response.status() === 503);
  await page.evaluate(() => window.dispatchEvent(new Event('cockpit-test-open')));
  await unavailable;
  const banner = page.getByText('Workspace data may be stale.');
