@@ -8,7 +8,7 @@ Snapshots optionally carry `observation` with a service generation and observed 
 
 Event streams close on client disconnect or service shutdown, releasing their subscriptions and heartbeat timers. A closed app rejects subsequent requests with HTTP 503.
 
-POST `/projects` `{path}` registers an explicit local repository. POST `/demo` creates a real disposable clamp project. POST `/tasks` uses `createTaskSchema`. GET `/tasks/:id` returns `TaskDetail`. POST `/tasks/:id/message` uses `messageSchema`; POST `/tasks/:id/interrupt` accepts the reviewed execution identity from `TaskDetail.controlTarget` and a client request ID. Queue incarnations, runtime generations, turns, and verification operations have distinct identities. An identical request ID and intent return the previously recorded receipt. A second request for the same execution, even from a different browser tab, is refused with a pointer to the recorded receipt. Requested and unknown outcomes do not confirm interruption. Older clients may omit the optional fields; POST `/tasks/:id/verify` verifies the pinned candidate. POST `/tasks/:id/requests/:requestId` uses `requestDecisionSchema`. PATCH `/settings` uses `settingsSchema`.
+POST `/projects` `{path}` registers an explicit local repository. POST `/demo` creates a real disposable clamp project. POST `/tasks` uses `createTaskSchema`. GET `/tasks/:id` returns `TaskDetail`. POST `/tasks/:id/message` uses `messageSchema`; POST `/tasks/:id/interrupt` accepts the reviewed execution identity from `TaskDetail.controlTarget` and a client request ID. Queue incarnations, runtime generations, turns, and verification operations have distinct identities. An identical request ID and intent return the previously recorded receipt. A second request for the same execution, even from a different browser tab, is refused with a pointer to the recorded receipt. Requested and unknown outcomes do not confirm interruption. Older clients may omit the optional fields; POST `/tasks/:id/verify` verifies the pinned candidate. POST `/tasks/:id/requests/:requestId` uses `requestDecisionSchema`. PATCH `/settings` uses `settingsSchema`. The browser omits reverted edits and sends the effort together with a model change.
 
 POST `/projects/:id/baseline` creates a verification-only task for the project's committed baseline. POST `/tasks/:id/recover` requires `{confirmedStopped:true}` after the operator has checked that prior processes stopped; uncertain work is never replayed. POST `/tasks/:id/archive` toggles the archived flag on settled work. POST `/tasks/:id/cleanup` removes an archived task's managed workspace only after the service confirms it is safe to remove. Recovery, archive and cleanup reject active or otherwise ineligible tasks.
 
@@ -63,8 +63,10 @@ Authenticated, no-store `GET /api/v1/mentat-session` returns an available
 session and an expiring snapshot ID, or a sanitized unavailable/not-configured
 status. `GET /api/v1/mentat-session/{jobs|findings|evidence}?snapshot=ID&offset=0`
 returns at most 25 projected items from that snapshot. A 409 means the client
-must acquire a fresh snapshot and reset pagination. Unknown or expired snapshots
-and changed server generations require a reset. These projections contain only
+must acquire a fresh snapshot and reset pagination. Cockpit keeps the snapshot ID
+used on the first page when requesting later pages. Returning to the first page
+uses the latest snapshot. Unknown or expired snapshots and changed server
+generations require a reset. These projections contain only
 allowlisted fields. Evidence shows the status recorded by Mentat, and Cockpit
 labels source-proof qualification details as unavailable in this view.
 Upstream omissions are also shown.

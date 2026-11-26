@@ -57,15 +57,17 @@ export class CockpitService {
     this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'), options.dockerContext);
     this.bridge.on('connected', () => this.changed());
     this.bridge.on('disconnected', () => { this.decisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
-    this.db.prepare('DELETE FROM records WHERE kind=?').run('verifyIntent');
-    for (const task of this.all<Task>('task')) {
-      if (['queued', 'starting', 'running', 'waiting', 'capturing', 'verifying'].includes(task.status)) {
-        this.put('quarantine', task.id, task.status !== 'queued');
-        if (task.status !== 'queued' && task.model !== 'Mentat' && !task.worktreePath) task.worktreePath = join(this.dataDir, 'workspaces', task.id);
-        task.status = 'interrupted'; task.error = 'The local service restarted. The previous operation was not replayed; inspect its preserved workspace and evidence before continuing.';
-        task.assurance.freshness = 'unknown'; this.saveTask(task);
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM records WHERE kind IN (?,?)').run('verifyIntent', 'codingQueue');
+      for (const task of this.all<Task>('task')) {
+        if (['queued', 'starting', 'running', 'waiting', 'capturing', 'verifying'].includes(task.status)) {
+          this.put('quarantine', task.id, task.status !== 'queued');
+          if (task.status !== 'queued' && task.model !== 'Mentat' && !task.worktreePath) task.worktreePath = join(this.dataDir, 'workspaces', task.id);
+          task.status = 'interrupted'; task.error = 'The local service restarted. The previous operation was not replayed; inspect its preserved workspace and evidence before continuing.';
+          task.assurance.freshness = 'unknown'; this.saveTask(task);
+        }
       }
-    }
+    })();
   }
   get<T>(kind: string, id: string): T | undefined { const row = this.db.prepare('SELECT value FROM records WHERE kind=? AND id=?').get(kind, id) as { value: string } | undefined; return row ? JSON.parse(row.value) : undefined; }
   all<T>(kind: string): T[] { return (this.db.prepare('SELECT value FROM records WHERE kind=? ORDER BY rowid').all(kind) as { value: string }[]).map(row => JSON.parse(row.value)); }
@@ -234,7 +236,7 @@ export class CockpitService {
     const effort = input.effort || this.settings().effort || model.defaultEffort;
     if (!model.efforts.includes(effort)) throw new ServiceError('The selected effort is not supported by this model.');
     const task: Task = { id: randomUUID(), projectId: project.id, title: input.title, goal: input.goal, model: model.id, effort, status: 'queued', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, assurance: emptyAssurance() };
-    this.put('task', task.id, task); this.appendMessage(task.id, { role: 'user', text: input.goal }); this.changed(); void this.drain(); return task;
+    this.db.transaction(() => { this.put('codingQueue', task.id, randomUUID()); this.put('task', task.id, task); this.appendMessage(task.id, { role: 'user', text: input.goal }); })(); this.changed(); void this.drain(); return task;
   }
   private appendMessage(id: string, input: Omit<Message, 'id' | 'createdAt'>) {
     const messages = this.get<Message[]>('messages', id) ?? [];
@@ -259,7 +261,7 @@ export class CockpitService {
   }
   private controlTarget(task: Task): ControlTarget {
     const operationId = task.status === 'verifying' ? this.get<string>('operation', task.id) : undefined;
-    const queueId = task.status === 'queued' ? this.get<{queueId?: string}>('verifyIntent', task.id)?.queueId : undefined;
+    const queueId = task.status === 'queued' ? this.get<{queueId?: string}>('verifyIntent', task.id)?.queueId ?? this.get<string>('codingQueue', task.id) : undefined;
     const execution = task.status === 'queued' ? ['queue',queueId] : task.status === 'verifying' ? ['verification',operationId] : ['turn',task.threadId,task.turnId];
     const identity = JSON.stringify([this.owner, task.id, ...execution]);
     return {identity, status:task.status, ...(task.threadId ? {threadId:task.threadId} : {}), ...(task.turnId ? {turnId:task.turnId} : {}), ...(operationId ? {operationId} : {})};
@@ -271,8 +273,11 @@ export class CockpitService {
       if (occupied >= this.settings().concurrency) return;
       if (task.status !== 'queued' || this.active.has(task.id)) continue;
       // Reserve the task synchronously before any worktree or runtime awaits.
-      task.status = 'starting'; this.saveTask(task);
       const verification = this.get<{ hostConsent: boolean; revision: string }>('verifyIntent', task.id);
+      this.db.transaction(() => {
+        this.db.prepare('DELETE FROM records WHERE kind IN (?,?) AND id=?').run('verifyIntent', 'codingQueue', task.id);
+        task.status = 'starting'; this.saveTask(task);
+      })();
       if (verification) {
         task.status = 'review'; this.saveTask(task);
         void this.verify(task.id, verification.hostConsent, verification.revision).catch(error => { if (this.closed) return; const current = this.task(task.id); current.status = 'review'; current.assurance = { ...emptyAssurance(), status: 'incomplete', detail: error.message }; this.saveTask(current); });
@@ -330,8 +335,10 @@ export class CockpitService {
     if (task.status === 'interrupted') throw new ServiceError('Interrupted work requires runtime reconciliation before resuming. The preserved workspace is available for inspection.', 409);
     if (!['review', 'accepted', 'failed'].includes(task.status)) throw new ServiceError('This task cannot receive a new turn yet.', 409);
     if (this.get('captureIntent', id)) throw new ServiceError('An unfinished checkpoint requires inspected recovery before another coding turn.', 409);
-    this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id);
-    this.appendMessage(id, { role: 'user', text }); this.put('nextPrompt', id, text); task.status = 'queued'; task.error = undefined; task.assurance = { ...task.assurance, accepted: false, freshness: 'historical' }; this.saveTask(task); void this.drain(); return { queued: true };
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id);
+      this.appendMessage(id, { role: 'user', text }); this.put('nextPrompt', id, text); this.put('codingQueue', id, randomUUID()); task.status = 'queued'; task.error = undefined; task.assurance = { ...task.assurance, accepted: false, freshness: 'historical' }; this.saveTask(task);
+    })(); void this.drain(); return { queued: true };
   }
   async recover(id: string, confirmedStopped: boolean) {
     const task = this.task(id);
@@ -382,7 +389,7 @@ export class CockpitService {
     const receipt:ControlReceipt={requestId,taskId:id,actor:'local-operator',source:'cockpit',requestedAt:now(),target,outcome:'unknown',detail:'Request recorded; outcome is not yet established.'};
     this.put('controlReceipt',key,{intent,receipt}); this.changed();
     try {
-      if (task.status === 'queued') { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent',id); task.status='canceled'; this.saveTask(task); receipt.outcome='confirmed'; receipt.detail='Queued work was canceled before execution.'; }
+      if (task.status === 'queued') { this.db.transaction(() => { const verification = this.get<{priorStatus?: Task['status']}>('verifyIntent',id); this.db.prepare('DELETE FROM records WHERE kind IN (?,?) AND id=?').run('verifyIntent','codingQueue',id); task.status = verification ? (verification.priorStatus === 'accepted' ? 'accepted' : 'review') : 'canceled'; this.saveTask(task); })(); receipt.outcome='confirmed'; receipt.detail='Queued work was canceled before execution.'; }
       else if (task.status === 'verifying' && target.operationId) { const result=await this.bridge.call('verification.cancel',{operationId:target.operationId}); if (result.operationId !== target.operationId) throw new Error('Cancellation response identity mismatch.'); receipt.outcome=result.status === 'canceled' ? 'confirmed' : result.status === 'cancel_requested' ? 'requested' : 'unknown'; receipt.detail=result.status === 'canceled' ? 'Mentat confirmed cancellation.' : `Mentat reports ${result.status}; inspect the operation for its outcome.`; }
       else { await client!.interrupt(); receipt.outcome='requested'; receipt.detail='Interruption requested; runtime completion is not established.'; if (!this.closed) this.appendMessage(id,{role:'system',text:'Interruption requested. Waiting for the runtime to report its outcome.'}); }
     } catch { receipt.outcome='unknown'; receipt.detail='The interruption outcome is unknown; do not replay it automatically.'; }
@@ -399,7 +406,7 @@ export class CockpitService {
     const project = this.project(task.projectId);
     if (hostConsent && (project.contract.runner !== 'host' || reviewedRevision !== task.candidateRevision)) throw new ServiceError('The reviewed host candidate or runner changed. Review its full revision again.', 409);
     const occupied = this.all<Task>('task').filter(item => item.id !== id && (['starting','running','waiting','capturing','verifying'].includes(item.status) || this.get<boolean>('quarantine', item.id))).length;
-    if (occupied >= this.settings().concurrency) { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision, queueId: randomUUID() }); task.status = 'queued'; this.saveTask(task); return task; }
+    if (occupied >= this.settings().concurrency) { this.db.transaction(() => { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision, queueId: randomUUID(), priorStatus: task.status }); task.status = 'queued'; this.saveTask(task); })(); return task; }
     this.taskLocks.add(id); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'starting'; this.saveTask(task);
     let requested = false;
     try {

@@ -166,7 +166,6 @@
   .app-shell .main { min-height: 0; }
   .app-shell .sidebar {
     width: 100%;
-    max-height: 6rem;
     padding: 4px 10px;
     display: flex;
     align-items: center;
@@ -181,7 +180,17 @@
   .app-shell .sidebar .search-trigger kbd, .app-shell .sidebar .side-label, .app-shell .sidebar-bottom { display: none; }
   .app-shell .sidebar .main-nav { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; }
   .app-shell .sidebar .main-nav a, .app-shell .sidebar .project-link { padding: 4px 6px; }
-  .app-shell .sidebar .side-section { margin: 0; padding: 0; border: 0; }
+  .app-shell .sidebar .side-section {
+    display: flex;
+    flex: 0 0 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 2px;
+    border: 0;
+    overflow-x: auto;
+  }
+  .app-shell .sidebar .project-link { flex: none; max-width: min(20rem, 90%); }
+  .app-shell .sidebar .project-icon { flex: none; }
   .app-shell .topbar { gap: 2px 8px; padding-block: 4px; min-height: 0; }
   .app-shell .topbar .panel-readiness { gap: 2px 8px; flex-wrap: wrap; }
   .console-nav a { min-height: 35px; }
@@ -192,13 +201,26 @@
   .console-signals strong { font-size: var(--type-small); }
   .console-sticky { position: static; }
   .project-console { scroll-padding-block-start: 0; }
+  .skip-link { left: 8px; }
+  .settings-section, .form-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .mentat-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 450px) {
+  .mentat-summary { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 720px), (max-height: 600px) {
+  .flight-inspector { overflow: auto; }
+  .flight-inspector .task-page { min-height: auto; }
+  .flight-inspector .task-header { flex: none; }
+  .flight-inspector .task-header h1, .flight-inspector .task-header .subtle { overflow-wrap: anywhere; }
+  .flight-inspector .tabs { flex-wrap: wrap; gap: 0 10px; }
+  .flight-inspector .detail-scroll { flex: none; overflow: visible; }
+}
+@container contract-signals (width < 41rem) {
   .contract-matrix { grid-template-columns: minmax(0, 1fr); }
   .contract-matrix > div + div { border-inline-start: 0; border-block-start: 1px solid var(--console-line, var(--line)); }
-  .skip-link { left: 8px; }
 }
 @container approval-content (width < 41rem) {
-  .contract-matrix { grid-template-columns: minmax(0, 1fr); }
-  .contract-matrix > div + div { border-inline-start: 0; border-block-start: 1px solid var(--console-line, var(--line)); }
   .approval-disclosure .review-scope div { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
