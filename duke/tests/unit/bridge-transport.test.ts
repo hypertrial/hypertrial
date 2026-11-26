@@ -20,6 +20,17 @@ describe('Mentat bridge transport', () => {
     const bridge = fixture({ ...validHello, capabilities: [...capabilities, 'future.method'] }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
     await expect(bridge.call('project.inspect')).resolves.toMatchObject({ status: 'approved', runner: 'host' });
   });
+  it('exposes optional capabilities only after a valid handshake and clears them on disconnect', async () => {
+    const newer = fixture({...validHello, capabilities:[...capabilities, 'evidence.inspect', 'evidence.compareScoped']}, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
+    expect(newer.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
+    await newer.call('initialize');
+    expect(newer.supports('evidence.inspect', 'evidence.compareScoped')).toBe(true);
+    newer.close();
+    expect(newer.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
+    const older = fixture(validHello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
+    await older.call('initialize');
+    expect(older.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
+  });
   it('refuses a bridge missing a required capability before sending operational requests', async () => {
     const bridge = fixture({ ...validHello, capabilities: capabilities.filter(c => c !== 'runs.get') }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
     await expect(bridge.call('project.inspect')).rejects.toThrow(/capabilit|runs\.get/i);

@@ -14,7 +14,9 @@ export class MentatBridge extends EventEmitter {
   private pending = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   private ready?: Promise<any>;
   private buffer = '';
+  private capabilities?: Set<string>;
   constructor(private bin: string, private state: string, private dockerContext?: string) { super(); }
+  supports(...methods: string[]) { return !!this.capabilities && methods.every(method => this.capabilities!.has(method)); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (!this.ready) this.ready = this.connect();
     const hello = await this.ready;
@@ -53,6 +55,9 @@ export class MentatBridge extends EventEmitter {
       if (!hello.instanceId.trim()) throw new Error('Mentat bridge returned an invalid instanceId. Install the bridge-enabled Mentat build.');
       const missing = requiredCapabilities.filter(method => !hello.capabilities.includes(method));
       if (missing.length) throw new Error(`Mentat bridge is missing required capabilities: ${missing.join(', ')}.`);
+      if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization.');
+      this.capabilities = new Set(hello.capabilities);
+      this.emit('connected');
       return hello;
     } catch (error) { this.fail(error as Error); throw error; }
   }
@@ -66,7 +71,7 @@ export class MentatBridge extends EventEmitter {
     });
   }
   private fail(error: Error) {
-    const child = this.process; this.process = undefined; this.ready = undefined;
+    const child = this.process; this.process = undefined; this.ready = undefined; this.capabilities = undefined;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
     this.emit('disconnected', error.message);

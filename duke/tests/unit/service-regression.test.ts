@@ -599,6 +599,16 @@ describe('local request boundary', () => {
 });
 
 describe('scoped task evidence', () => {
+  it('reports scoped evidence only from a currently negotiated bridge', async () => {
+    const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
+    s.put('task', 'task', {id:'task',projectId:project.id,baseRevision:revision,candidateRevision:revision,assurance:{status:'pending',freshness:'unknown',eligible:false,accepted:false,claims:[]}});
+    expect((await s.detail('task')).scopedEvidence).toBeUndefined();
+    Object.assign(bridge, {supports: (...methods:string[]) => methods.join(',') === 'evidence.inspect,evidence.compareScoped'});
+    expect((await s.detail('task')).scopedEvidence).toBe(true);
+    Object.assign(bridge, {supports: () => false});
+    expect((await s.detail('task')).scopedEvidence).toBeUndefined();
+  });
+
   it('pins observed runs and refuses foreign, replaced and unsupported records', async () => {
     const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
     writeFileSync(join(r.path, 'file'), 'changed evidence revision\n'); r.git('add', 'file'); r.git('commit', '-qm', 'candidate'); const candidate = r.git('rev-parse', 'HEAD');
