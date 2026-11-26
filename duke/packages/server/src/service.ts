@@ -445,7 +445,10 @@ export class CockpitService {
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     if (kind === 'approval' && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError('Mentat must provide complete committed verification inputs before contract adoption. Upgrade the bridge or inspect this scope externally.', 409);
     if (task) { const current = this.task(id); if (current.assurance.runId !== task.assurance.runId || current.candidateRevision !== task.candidateRevision || this.taskLocks.has(id) || !['review','accepted'].includes(current.status)) throw new ServiceError('The run changed. Review its current evidence.', 409); }
-    this.decisions.set(review.token, { kind, target: id, review, runId: task?.assurance.runId }); return review;
+    this.decisions.set(review.token, { kind, target: id, review, runId: task?.assurance.runId });
+    if (kind !== 'approval') return review;
+    const presentation = await readContractPresentation(project.path, review.scope.base);
+    return presentation ? { ...review, presentation: [...presentation].map(([claimId, value]) => ({ id: claimId, ...value })) } : review;
   }
   async decide(kind: 'approval' | 'acceptance', id: string, token: string) {
     const pending = this.decisions.get(token); this.decisions.delete(token);

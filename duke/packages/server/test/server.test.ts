@@ -31,7 +31,7 @@ describe('local API',()=>{
     const repo=temp(); const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'}).toString().trim();
     git('init'); git('config','user.name','Test'); git('config','user.email','test@example.com'); mkdirSync(join(repo,'.mentat'));
     const fas={schema_version:1,requirements:[{id:'r',area:'functional',statement:'Committed',origin:'observed',spec_path:'spec.md',citations:[{path:'README.md',revision:'a'.repeat(40),source:'overview'}],status:'unattempted'}],claims:[{id:'fas-claim',statement:'Claim',requirement_ids:['r']}]};
-    const mapping={schema_version:1,path:'.mentat/contract.json',claims:[{id:'active',statement:'Active',requirement_ids:['r'],gap:'Partial overlap only.'}]};
+    const mapping={schema_version:1,path:'.mentat/contract.json',claims:[{id:'active',statement:'Active',requirement_ids:['r'],gap:'Partial overlap only.',expected_outcome:{malformed:true},assumptions:'invalid'}]};
     writeFileSync(join(repo,'.mentat/project-contract-links.json'),JSON.stringify(mapping));
     writeFileSync(join(repo,'.mentat/fas.json'),JSON.stringify(fas)); git('add','.'); git('commit','-m','initial'); const base=git('rev-parse','HEAD');
     const {server,req}=setup(); try { const {cookie}=await login(req); server.service.put('project','p',{id:'p',path:repo,baseRevision:base,contract:{runner:'host',claims:[{id:'active',statement:'Active',assumptions:[]}]}});

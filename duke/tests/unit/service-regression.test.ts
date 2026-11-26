@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { CockpitService } from '../../packages/server/src/service';
 import * as gitModule from '../../packages/server/src/git';
+import { readContractPresentation } from '../../packages/server/src/contractPresentation';
 import { createApp } from '../../packages/server/src/index';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { MentatBridge } from '../../packages/server/src/bridge';
@@ -57,6 +58,8 @@ describe('service regression contracts', () => {
       formal: [{ id: 'model', claim: claim.id, engine: 'z3' }, { id: 'orphan', claim: 'other', engine: 'lean' }],
     };
     writeFileSync(path, JSON.stringify(committed));
+    const mappingPath = join(r.path, '.mentat', 'project-contract-links.json');
+    writeFileSync(mappingPath, JSON.stringify({ schema_version: 1, path: '.mentat/contract.json', claims: [{ ...claim, requirement_ids: [], expected_outcome: 'Authored outcome.' }, { ...mismatched, assumptions: ['stale'], expected_outcome: 'Stale outcome.', requirement_ids: [] }] }));
     r.git('add', '.mentat');
     r.git('commit', '-qm', 'committed contract');
     const { s, bridge } = service();
@@ -64,6 +67,7 @@ describe('service regression contracts', () => {
     bridge.call = (method, params) => method === 'project.inspect' ? Promise.resolve(authority) : call(method, params);
     const project = await s.addProject(r.path);
     writeFileSync(path, JSON.stringify({ ...committed, claims: [{ ...claim, title: 'Uncommitted edit' }] }));
+    writeFileSync(mappingPath, 'uncommitted');
 
     const localRead = vi.spyOn(gitModule, 'readLocalGitBlob').mockRejectedValueOnce(new Error('The local object was temporarily unavailable'));
     try {
@@ -76,9 +80,29 @@ describe('service regression contracts', () => {
     expect(displayed.baseRevision).toBe(project.baseRevision);
     expect(displayed.contract).toEqual({
       ...authority,
-      claims: [{ ...claim, title: 'Committed title', plannedChecks: ['behavior', 'z3'] }, mismatched],
+      claims: [{ ...claim, title: 'Committed title', expectedOutcome: 'Authored outcome.', plannedChecks: ['behavior', 'z3'], plannedSignals: [{id:'observed',kind:'behavior'}, {id:'model',kind:'z3'}] }, mismatched],
     });
     expect(s.get<typeof project>('project', project.id)?.contract).toEqual(authority);
+  });
+
+  it('ignores stale and malformed outcome metadata without losing planned checks', async () => {
+    const r = repo(); mkdirSync(join(r.path, '.mentat'));
+    const claim = { id: 'c', statement: 'Exact statement.', assumptions: ['First', 'Second'] };
+    writeFileSync(join(r.path, '.mentat/contract.json'), JSON.stringify({ claims: [claim], behavior: [{ id: 'check', claim: 'c' }] }));
+    const mapping = join(r.path, '.mentat/project-contract-links.json');
+    for (const item of [
+      { ...claim, assumptions: ['Second', 'First'], expected_outcome: 'Stale' },
+      { ...claim, expected_outcome: 'Invalid\ntext' },
+      { ...claim, expected_outcome: 'x'.repeat(161) },
+      { ...claim, expected_outcome: 'Invalid mapping', requirement_ids: 'bad' },
+      [{ ...claim, requirement_ids: [], expected_outcome: 'First' }, { ...claim, requirement_ids: [], expected_outcome: 'Second' }],
+    ]) {
+      writeFileSync(mapping, JSON.stringify({ schema_version: 1, path: '.mentat/contract.json', claims: Array.isArray(item) ? item : [{ requirement_ids: [], ...item }] }));
+      r.git('add', '.mentat'); r.git('commit', '-qm', 'metadata');
+      const presentation = await readContractPresentation(r.path, r.git('rev-parse', 'HEAD'));
+      expect(presentation?.get('c')).toMatchObject({ statement: claim.statement, plannedSignals: [{ id: 'check', kind: 'behavior' }] });
+      expect(presentation?.get('c')?.expectedOutcome).toBeUndefined();
+    }
   });
 
   it('loads a newer committed contract automatically and keeps old tasks and decisions scoped', async () => {
@@ -88,6 +112,7 @@ describe('service regression contracts', () => {
     const claim = { id: 'claim', statement: 'The registered behavior holds.', assumptions: [] };
     function commitContract(title: string) {
       writeFileSync(contractPath, JSON.stringify({ claims: [{ ...claim, title }] }));
+      writeFileSync(join(r.path, '.mentat/project-contract-links.json'), JSON.stringify({ schema_version: 1, path: '.mentat/contract.json', claims: [{ ...claim, requirement_ids: [], expected_outcome: `Outcome for ${title}` }] }));
       r.git('add', '.mentat');
       r.git('commit', '-qm', title);
       return r.git('rev-parse', 'HEAD');
@@ -111,6 +136,8 @@ describe('service regression contracts', () => {
     const project = await s.addProject(r.path);
     const task = await s.baseline(project.id);
     const pending = await s.prepare('approval', project.id);
+    expect(pending.presentation).toMatchObject([{ ...claim, expectedOutcome: 'Outcome for Original Claim' }]);
+    expect(pending.artifacts).toEqual([{ path: 'contract.json', content: '{}' }]);
 
     const newBase = commitContract('Updated Claim');
     writeFileSync(contractPath, JSON.stringify({ claims: [{ ...claim, title: 'Uncommitted Claim' }] }));

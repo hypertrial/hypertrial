@@ -132,7 +132,7 @@ function readExecutionSummary(content: string) {
     const claims: ContractClaim[] = (summary.claims_and_checks as unknown[]).flatMap(value => {
       if (!value || typeof value !== 'object') return [];
       const claim = value as Record<string, unknown>;
-      if (typeof claim.id !== 'string' || typeof claim.statement !== 'string') return [];
+      if (typeof claim.id !== 'string' || typeof claim.statement !== 'string' || !Array.isArray(claim.assumptions) || !claim.assumptions.every(assumption => typeof assumption === 'string')) return [];
       const plannedChecks = new Set<ContractCheckKind>();
       if (Array.isArray(claim.behavior) && claim.behavior.some(check => typeof check?.id === 'string')) plannedChecks.add('behavior');
       if (Array.isArray(claim.formal)) for (const check of claim.formal) {
@@ -140,8 +140,9 @@ function readExecutionSummary(content: string) {
       }
       return [{ id: claim.id, statement: claim.statement, title: typeof claim.title === 'string' ? claim.title : undefined,
         assumptions: Array.isArray(claim.assumptions) ? claim.assumptions.filter((assumption): assumption is string => typeof assumption === 'string') : [],
-        plannedChecks: [...plannedChecks] }];
+        plannedChecks: [...plannedChecks], plannedSignals: [...(Array.isArray(claim.behavior) ? claim.behavior.flatMap(check => typeof check?.id === 'string' ? [{ id: check.id, kind: 'behavior' as const }] : []) : []), ...(Array.isArray(claim.formal) ? claim.formal.flatMap(check => typeof check?.id === 'string' && (check.engine === 'z3' || check.engine === 'lean' || check.engine === 'lean-comparator') ? [{ id: check.id, kind: check.engine as ContractCheckKind }] : []) : [])] }];
     });
+    if (claims.length !== summary.claims_and_checks.length) return;
     return { claims, leanRunsOnHost: summary.lean_runs_on_host as boolean };
   } catch {
     return undefined;
@@ -159,6 +160,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   const lastArtifact = artifacts.at(-1);
   const execution = approval && lastArtifact?.path === 'Execution summary (derived)' && !lastArtifact.truncated
     ? readExecutionSummary(lastArtifact.content) : undefined;
+  if (execution && review.presentation) execution.claims = execution.claims.map(claim => {
+    const input = review.presentation?.find(item => item.id === claim.id && item.statement === claim.statement && item.assumptions.length === claim.assumptions.length && item.assumptions.every((value, i) => value === claim.assumptions[i]));
+    return input ? { ...claim, ...(input.expectedOutcome ? { expectedOutcome: input.expectedOutcome } : {}) } : claim;
+  });
   const inputs = execution ? artifacts.slice(0, -1) : artifacts;
   const hostRunner = review.scope.runner === 'host';
   const repository = review.scope.repo.split('/').filter(Boolean).at(-1) ?? review.scope.repo;

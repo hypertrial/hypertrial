@@ -13,16 +13,21 @@ export default function ContractClaims({ claims, links }: {
  const group = useId();
  if (!claims.length) return <p className="contract-empty">No claims available.</p>;
  return <div className="contract-signals">
-  <div className="contract-signal-labels" aria-hidden="true"><span>Claim</span><span>Planned Checks</span><span /></div>
+  <div className="contract-signal-labels" aria-hidden="true"><span>Claim</span><span>Expected Outcome</span><span>Planned Checks</span><span /></div>
   {claims.map((claim, index) => {
    const number = index + 1;
-   const title = claim.title?.trim() || claim.statement;
+   const title = claim.title?.trim();
+   const outcome = claim.expectedOutcome || claim.statement;
    const planned = claim.plannedChecks?.filter(kind => Object.hasOwn(checkLabels, kind)).map(kind => checkLabels[kind]) ?? [];
-   const checks = planned.join(' · ');
+   const signals = claim.plannedSignals?.map(check => `${checkLabels[check.kind]}: ${check.id}`) ?? [];
+   const represented = new Set(claim.plannedSignals?.map(check => check.kind));
+   const badges = [...(claim.plannedSignals ?? []).map(signal => ({ kind: signal.kind, id: signal.id })), ...(claim.plannedChecks?.filter(kind => !represented.has(kind) && Object.hasOwn(checkLabels, kind)).map(kind => ({ kind, id: undefined })) ?? [])];
+   const checks = [...signals, ...(claim.plannedChecks?.filter(kind => !represented.has(kind) && Object.hasOwn(checkLabels, kind)).map(kind => checkLabels[kind]) ?? [])].join(' · ') || planned.join(' · ');
    return <details className="contract-signal" name={group} key={claim.id}>
     <summary className="contract-signal-row">
-     <span className="contract-claim"><span className="contract-number">Claim {number}</span><span className="contract-claim-title">{title}</span></span>
-     <span className="contract-checks"><span className="contract-sr-only">Planned Checks: </span>{checks || 'Not Reported'}</span>
+     <span className="contract-claim"><span className="contract-number">Claim {number}</span>{title && title !== outcome && <span className="contract-claim-title">{title}</span>}</span>
+     <span className="contract-outcome"><span className="contract-inline-label">Expected Outcome: </span><span className="contract-outcome-text">{outcome}</span></span>
+     <span className="contract-checks"><span className="contract-inline-label">Planned Checks: </span>{badges.slice(0, 4).map((signal, i) => <span className="contract-check-badge" key={`${signal.kind}-${signal.id}-${i}`} title={signal.id} aria-label={signal.id ? `${checkLabels[signal.kind]}: ${signal.id}` : undefined}>{checkLabels[signal.kind]}</span>)}{badges.length > 4 && <span className="contract-check-badge" aria-label={`${badges.length - 4} more planned checks; expand for details`}>+{badges.length - 4}</span>}{!checks && 'Not Reported'}</span>
      <span className="contract-chevron" aria-hidden="true">›</span>
     </summary>
     <div className="contract-signal-detail">
