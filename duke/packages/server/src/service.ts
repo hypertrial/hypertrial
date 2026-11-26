@@ -4,7 +4,7 @@ import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
 import { MentatBridge } from './bridge.js';
-import { candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git } from './git.js';
+import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
 import { createDemo } from './demo.js';
@@ -102,8 +102,8 @@ export class CockpitService {
     for (const project of projects) if (project.contract.status !== 'approved') attention.push({ id: `contract:${project.id}`, projectId: project.id, title: `${project.name}: assurance ${project.contract.status === 'needs-approval' ? 'needs adoption' : 'not configured'}`, detail: project.contract.detail ?? 'Connect an approved contract to independently verify candidates.', kind: 'unconfigured', severity: 'low', createdAt: project.createdAt });
     const state: Snapshot = { version: 1, projects, tasks, attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
       { id: 'codex', label: 'Codex', status: this.readiness?.authenticated ? 'ready' : 'missing', detail: this.readiness?.authenticated ? `Signed in · ${this.readiness.version}` : this.readiness?.detail ?? 'Run codex login in your terminal.' },
-      { id: 'sandbox', label: 'Bounded execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
-      { id: 'mentat', label: 'Mentat bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
+      { id: 'sandbox', label: 'Bounded Execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
+      { id: 'mentat', label: 'Mentat Bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
     ] };
     state.projects = await Promise.all(projects.map(project => this.presentProject(project)));
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
@@ -125,7 +125,8 @@ export class CockpitService {
     if (Date.now() - this.evidenceRefreshedAt < 30000) return;
     this.evidenceRefreshedAt = Date.now();
     for (const project of this.all<Project>('project')) {
-      try { const contract = await this.bridge.call('project.inspect', this.scope(project)); if (this.closed) return; if (JSON.stringify(contract) !== JSON.stringify(project.contract)) { project.contract = contract; this.put('project', project.id, project); this.changed(); } } catch { if (this.closed) return; /* Existing evidence stays visible; readiness states the disconnected authority. */ }
+      await this.refreshProject(project);
+      if (this.closed) return;
     }
     for (const task of this.all<Task>('task')) if (task.assurance.runId && !this.taskLocks.has(task.id)) {
       try {
@@ -137,6 +138,31 @@ export class CockpitService {
         if (JSON.stringify(assurance) !== JSON.stringify(current.assurance)) { current.assurance = assurance; this.put('task', current.id, current); this.changed(); }
       } catch { if (this.closed) return; const current = this.task(task.id); current.assurance = { ...current.assurance, freshness: 'unknown', eligible: false }; this.put('task', current.id, current); }
     }
+  }
+  private async refreshProject(project: Project, required = false) {
+    try {
+      const base = await advancedBranchBase(project.path, project.branch, project.baseRevision);
+      if (this.closed) return project;
+      const contract = await this.bridge.call('project.inspect', { ...this.scope(project), base });
+      if (this.closed) return project;
+      const current = this.project(project.id);
+      if (current.baseRevision !== project.baseRevision ||
+          JSON.stringify(current.contract) !== JSON.stringify(project.contract)) return current;
+      if (base === current.baseRevision && JSON.stringify(contract) === JSON.stringify(current.contract)) return current;
+      const refreshed = { ...current, baseRevision: base, contract };
+      this.put('project', current.id, refreshed);
+      this.changed();
+      return refreshed;
+    } catch (error) {
+      if (required && !this.closed) throw error;
+      return this.closed ? project : this.project(project.id);
+    }
+  }
+  private saveScopedContract(projectId: string, base: string, contract: ContractSummary) {
+    const current = this.project(projectId);
+    if (current.baseRevision !== base || current.contract.runner !== contract.runner) return;
+    this.put('project', current.id, { ...current, contract });
+    this.changed();
   }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   private task(id: string) { const result = this.get<Task>('task', id); if (!result) throw new ServiceError('Task not found.', 404); return result; }
@@ -151,15 +177,19 @@ export class CockpitService {
   }
   async demo() { const path = await createDemo(this.dataDir); const project = await this.addProject(path); project.demo = true; this.put('project', project.id, project); this.changed(); return project; }
   async baseline(projectId: string) {
-    const project = this.project(projectId);
+    const project = await this.refreshProject(this.project(projectId));
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const task: Task = { id: randomUUID(), projectId, title: `Check ${project.name} baseline`, goal: 'Run the approved independent checks against the original committed implementation. This does not launch a coding agent.', model: 'Mentat', effort: 'independent verification', status: 'review', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, candidateRevision: project.baseRevision, assurance: { ...emptyAssurance(), status: 'pending', revision: project.baseRevision, freshness: 'current' } };
     this.saveTask(task); this.appendMessage(task.id, { role: 'system', text: task.goal });
     await this.verify(task.id); return this.task(task.id);
   }
   async createTask(input: { projectId: string; title: string; goal: string; model?: string; effort?: string }) {
-    const project = this.project(input.projectId); await this.inspectRuntime();
+    await this.inspectRuntime();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    const registered = this.project(input.projectId);
     if (!this.readiness?.authenticated || !this.readiness.sandboxSupported) throw new ServiceError(this.readiness?.detail ?? 'Codex is not ready for bounded execution.', 503);
+    const project = await this.refreshProject(registered);
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const modelId = input.model || this.settings().model || this.readiness.models[0]?.id;
     const model = this.readiness.models.find(item => item.id === modelId); if (!model) throw new ServiceError('Choose a model available to the signed-in Codex runtime.');
     const effort = input.effort || this.settings().effort || model.defaultEffort;
@@ -304,7 +334,9 @@ export class CockpitService {
     this.taskLocks.add(id); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'starting'; this.saveTask(task);
     let requested = false;
     try {
-      project.contract = await this.bridge.call('project.inspect', { repo: project.path, base: task.baseRevision, runner: project.contract.runner }); if (this.closed) return task; this.put('project', project.id, project);
+      project.contract = await this.bridge.call('project.inspect', { ...this.scope(project), base: task.baseRevision });
+      if (this.closed) return task;
+      this.saveScopedContract(project.id, task.baseRevision, project.contract);
       if (hostConsent && project.contract.runner !== 'host') throw new ServiceError('The reviewed host runner changed during preparation.', 409);
       if (project.contract.status !== 'approved') { task.status = 'review'; task.assurance = { ...emptyAssurance(), revision: task.candidateRevision, freshness: 'current', detail: project.contract.detail ?? 'Adopt the exact contract baseline before verification.' }; this.saveTask(task); return task; }
       if (project.contract.runner === 'host' && !hostConsent) { task.status = 'review'; task.assurance = { ...emptyAssurance(), status: 'pending', revision: task.candidateRevision, freshness: 'current', detail: 'Host verification executes code with your local permissions. Explicit consent is required for this candidate.' }; this.saveTask(task); return task; }
@@ -338,7 +370,8 @@ export class CockpitService {
   async prepare(kind: 'approval' | 'acceptance', id: string) {
     const task = kind === 'acceptance' ? this.task(id) : undefined;
     if (task && (!['review','accepted'].includes(task.status) || this.taskLocks.has(id))) throw new ServiceError('Review requires an idle captured candidate.', 409);
-    const project = this.project(task?.projectId ?? id);
+    const project = task ? this.project(task.projectId) : await this.refreshProject(this.project(id), true);
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     if (task && (!task.candidateRevision || !task.assurance.runId)) throw new ServiceError('A verified committed candidate is required.', 409);
     const scope = this.scope(project, task);
     const review: DecisionReview = await this.bridge.call(`${kind}.prepare`, { ...scope, ...(task ? { runId: task.assurance.runId } : {}), hostConsent: scope.runner === 'host' });
@@ -351,14 +384,20 @@ export class CockpitService {
     if (!pending || pending.kind !== kind || pending.target !== id || Date.parse(pending.review.expiresAt) < Date.now()) throw new ServiceError('This decision expired. Review the current scope again.', 409);
     const task = kind === 'acceptance' ? this.task(id) : undefined;
     if (task && task.candidateRevision !== pending.review.scope.revision) throw new ServiceError('The candidate changed. Review its current evidence.', 409);
-    const currentProject = this.project(task?.projectId ?? id);
+    const currentProject = task ? this.project(task.projectId) : await this.refreshProject(this.project(id), true);
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    if (!task && (currentProject.baseRevision !== pending.review.scope.base || currentProject.contract.digest !== pending.review.scope.digest)) throw new ServiceError('The contract scope changed. Review the current scope again.', 409);
     if (currentProject.contract.runner !== pending.review.scope.runner) throw new ServiceError('The runner changed. Review the current scope.', 409);
     if (task && (!['review','accepted'].includes(task.status) || this.taskLocks.has(id))) throw new ServiceError('The candidate is no longer idle. Review its current evidence.', 409);
     if (task) this.taskLocks.add(id);
     try {
     const result = await this.bridge.call(`${kind}.commit`, { token });
     if (this.closed) return result;
-    const project = this.project(task?.projectId ?? id); project.contract = await this.bridge.call('project.inspect', { repo: project.path, base: task?.baseRevision ?? project.baseRevision, runner: project.contract.runner }); if (this.closed) return result; this.put('project', project.id, project);
+    if (!task) {
+      const contract = await this.bridge.call('project.inspect', this.scope(currentProject));
+      if (this.closed) return result;
+      this.saveScopedContract(currentProject.id, currentProject.baseRevision, contract);
+    }
     if (task) { task.assurance = result.assurance ?? (await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision })).assurance; if (this.closed) return result; task.status = task.assurance.accepted ? 'accepted' : 'review'; this.saveTask(task); }
     this.changed(); return result;
     } finally { if (task) this.taskLocks.delete(id); }

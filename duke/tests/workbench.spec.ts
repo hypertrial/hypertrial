@@ -22,13 +22,26 @@ test('empty workspace distinguishes missing prerequisites and disables task crea
   await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [], readiness: [{ id: 'codex', label: 'Codex', status: 'missing', detail: 'Install Codex' }] });
   await page.goto('/');
   await expect(page.getByText('No Tasks Yet')).toBeVisible();
-  await expect(page.getByText('Codex: missing')).toBeVisible();
-  const readiness = page.getByText('Codex: missing', { exact: true });
+  await expect(page.getByText('Codex: Missing')).toBeVisible();
+  const readiness = page.getByText('Codex: Missing', { exact: true });
   await readiness.focus();
   await page.keyboard.press('Enter');
   await expect(page.getByText('Install Codex', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'New Task', exact: true }).first()).toBeDisabled();
-  await expect(page.getByText(/Live updates paused/)).toBeVisible();
+  await expect(page.getByText('Live Updates Paused', { exact: true })).toBeVisible();
+});
+
+test('workspace readiness labels and states use Chicago title case', async ({ page }) => {
+  await mock(page, { ...snapshot, readiness: [
+    ...snapshot.readiness,
+    { id: 'sandbox', label: 'Bounded Execution', status: 'error', detail: 'Execution check failed.' },
+    { id: 'mentat', label: 'Mentat Bridge', status: 'unknown', detail: 'Bridge status is unknown.' },
+  ] });
+  await page.goto('/');
+  const readiness = page.getByLabel('Workspace Readiness');
+  await expect(readiness.getByText('Codex: Ready', { exact: true })).toBeVisible();
+  await expect(readiness.getByText('Bounded Execution: Error', { exact: true })).toBeVisible();
+  await expect(readiness.getByText('Mentat Bridge: Unknown', { exact: true })).toBeVisible();
 });
 
 test('repository and task dialogs validate required input and surface server errors', async ({ page }) => {

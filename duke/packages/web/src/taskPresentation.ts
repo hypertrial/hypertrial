@@ -1,4 +1,4 @@
-import type { Task } from '@hypertrial/contracts';
+import type { Project, Task } from '@hypertrial/contracts';
 
 const phases: Record<Task['status'], string> = {
   queued: 'Queued',
@@ -37,4 +37,9 @@ export function canReviewAcceptance(task: Task) {
     && evidenceFreshness(task) === 'current'
     && evidence.eligible
     && !evidence.accepted;
+}
+
+export function canVerifyCandidate(task: Task, project?: Project) {
+  return !!project && (project.baseRevision !== task.baseRevision || project.contract.status === 'approved')
+    && !!task.candidateRevision && ['review', 'accepted'].includes(task.status);
 }

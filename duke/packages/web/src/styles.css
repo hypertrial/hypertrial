@@ -103,6 +103,9 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .contract-signal-row:hover,.contract-signal[open]>.contract-signal-row{background:var(--soft)}
 .contract-signal-row:focus-visible,.project-contract-details>summary:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 .contract-signal:not([open]) .contract-claim-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.contract-claim{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;min-width:0}
+.contract-number{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.contract-conditions p+p{margin-top:8px}
 .contract-checks{font-weight:400;color:var(--muted)}
 .contract-chevron{justify-self:end;color:var(--muted);font-size:21px;line-height:1}
 .contract-signal[open] .contract-chevron{transform:rotate(90deg)}
@@ -113,7 +116,6 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .contract-check-flow:not(.incomplete)>div+div::before{content:"";position:absolute;top:8px;left:-17px;width:6px;height:6px;border-top:1px solid var(--muted);border-right:1px solid var(--muted);transform:rotate(45deg)}
 .approval-body .contract-check-flow:not(.incomplete){grid-template-columns:minmax(0,1fr) clamp(7.5rem,16%,9rem) minmax(0,1.45fr)}
 .approval-body .contract-check-flow>div{text-wrap:pretty}
-.contract-signal-detail ul{margin:0;padding-left:18px}
 .contract-detail-label{display:block;margin-bottom:3px;color:var(--muted);font-size:var(--type-small)}
 .contract-statement,.contract-formal pre{white-space:pre-wrap}
 .contract-formal{margin-top:12px}
@@ -123,6 +125,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .project-contract-details>summary{padding:12px 8px;cursor:pointer;color:var(--muted);font-weight:600}
 .project-page .content-section>.notice{margin:12px 0}
 @media(max-width:600px){.contract-signal-labels,.contract-signal-row{grid-template-columns:minmax(0,1.2fr) minmax(0,.8fr) 10px;gap:8px}.contract-check-flow,.contract-check-flow.incomplete{grid-template-columns:minmax(0,1fr)}.contract-check-flow:not(.incomplete)>div+div::before{display:none}}
+@media(max-width:600px){.contract-claim{grid-template-columns:minmax(0,1fr);gap:2px}}
 @container approval-content (width < 43rem){
   .approval-body .contract-check-flow:not(.incomplete){grid-template-columns:minmax(0,1fr)}
   .approval-body .contract-check-flow:not(.incomplete)>div+div::before{display:none}

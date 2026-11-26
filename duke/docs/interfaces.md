@@ -2,7 +2,7 @@
 
 The browser uses `/api/v1`. GET `/state` returns `Snapshot`; GET `/events` carries revisioned SSE refresh notifications. GET `/session` returns a CSRF token after bootstrap. POST `/session` consumes a one-use launch token. Every other mutation needs the session and `X-CSRF-Token`, exact allowed Origin and Host.
 
-Project contract claims in `Snapshot` may include a `title` and `plannedChecks` for display. These fields describe matching claims and check definitions committed at the pinned project base. Mentat provides the contract and remains the authority for approval, verification results, and acceptance.
+Project contract claims in `Snapshot` may include a `title` and `plannedChecks` for display. These fields describe matching claims and check definitions committed at the current project base. Cockpit advances the project base along the registered local branch on fast-forwards. Task bases remain fixed. Mentat provides the contract and remains the authority for approval, verification results, and acceptance.
 
 Event streams close on client disconnect or service shutdown, releasing their subscriptions and heartbeat timers. A closed app rejects subsequent requests with HTTP 503.
 

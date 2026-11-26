@@ -7,7 +7,7 @@ import { expect, test } from 'vitest';
 const uiRoot = fileURLToPath(new URL('../../packages/web/src/', import.meta.url));
 const headings = /^(?:h[1-6]|caption|dt|legend|summary|th)$/;
 const actions = /^(?:a|button|Link|NavLink)$/;
-const displayHeadings = /(?:^|\s)(?:contract-detail-label|contract-signal-labels|field-label|side-label)(?=\s|$)/;
+const displayHeadings = /(?:^|\s)(?:contract-detail-label|contract-signal-labels|field-label|readiness-indicator|side-label)(?=\s|$)/;
 const dynamic = '\ufffc';
 const lowercase = new Set('a an and as at but for from nor of or per the to via with'.split(' '));
 // These can also be adverbs or particles, so their internal uppercase form needs editorial judgment.

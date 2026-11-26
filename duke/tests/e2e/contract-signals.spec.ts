@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { base, mock, project, snapshot } from '../fixtures/ui';
+import { base, mock, project, snapshot, task } from '../fixtures/ui';
 
 // These responses are isolated browser fixtures, not verification results.
 test('project claims expose compact planned checks and their exact conditions on demand', async ({ page }) => {
@@ -9,8 +9,9 @@ test('project claims expose compact planned checks and their exact conditions on
   const untitledStatement = 'Inputs above the upper bound return the upper bound.';
   const state = { ...snapshot, projects: [{ ...project, contract: {
     ...project.contract, status: 'needs-approval', digest: 'project-digest', approvedSource: 'reviewer', claims: [
-      { id: 'identity', title: titledClaim, statement: titledStatement, assumptions: ['Input is an integer.'], plannedChecks: ['behavior', 'z3'] },
-      { id: 'upper', statement: untitledStatement, assumptions: [], plannedChecks: ['lean-comparator'] },
+      { id: 'identity', title: titledClaim, statement: titledStatement, assumptions: ['Input is an integer.', 'Input is in range.'], plannedChecks: ['behavior', 'z3'] },
+      { id: 'upper', statement: untitledStatement, assumptions: ['Input exceeds the upper bound.'], plannedChecks: ['lean-comparator'] },
+      { id: 'unconditional', statement: 'Bounds are ordered.', assumptions: [] },
     ],
   } }] };
   await mock(page, state);
@@ -23,6 +24,7 @@ test('project claims expose compact planned checks and their exact conditions on
   const title = page.locator('summary').getByText(titledClaim, { exact: true });
   const titledRow = page.locator('details').filter({ has: title });
   await expect(titledRow).toHaveCount(1);
+  await expect(titledRow.getByText('Claim 1', { exact: true })).toBeVisible();
   await expect(titledRow.locator('summary')).toContainText(/behavior/i);
   await expect(titledRow.locator('summary')).toContainText(/z3/i);
   await expect(titledRow.getByText(/^Expected/)).toBeHidden();
@@ -37,9 +39,17 @@ test('project claims expose compact planned checks and their exact conditions on
   expect(await isTitleClipped()).toBe(false);
   await expect(titledRow.getByText(/^Expected/).locator('..')).toContainText(titledStatement);
   await expect(titledRow.getByText('Input is an integer.', { exact: true })).toBeVisible();
+  await expect(titledRow.getByText('Condition 1.1', { exact: true }).locator('..')).toContainText('Input is an integer.');
+  await expect(titledRow.getByText('Condition 1.2', { exact: true }).locator('..')).toContainText('Input is in range.');
   const verification = titledRow.getByText(/^Verification/).locator('..');
   await expect(verification).toContainText(/behavior/i);
   await expect(verification).toContainText(/z3/i);
+
+  await page.getByText('Claim 2', { exact: true }).click();
+  await expect(page.getByText('Condition 2.1', { exact: true })).toBeVisible();
+  await expect(page.getByText('Condition 1.2', { exact: true })).toBeHidden();
+  await page.getByText('Claim 3', { exact: true }).click();
+  await expect(page.getByText('Condition 3.1', { exact: true })).toHaveCount(0);
 
   await page.getByText('Exact Scope', { exact: true }).click();
   await expect(page.getByText('/tmp/clamp', { exact: true })).toBeVisible();
@@ -72,13 +82,15 @@ test('approval displays the prepared artifact claims rather than the project sna
   await expect(dialog.getByText('Prepared safety claim', { exact: true })).toBeVisible();
   await expect(dialog.getByText('Stale project claim', { exact: true })).toHaveCount(0);
   const row = dialog.locator('details').filter({ has: page.locator('summary').getByText('Prepared safety claim', { exact: true }) });
+  await expect(row.getByText('Claim 1', { exact: true })).toBeVisible();
   await expect(row.locator('summary')).toContainText(/behavior/i);
   await expect(row.locator('summary')).toContainText(/lean/i);
   await expect(row.getByText(/^Expected/)).toBeHidden();
   await row.locator('summary').focus();
   await page.keyboard.press('Enter');
   const expected = row.getByText('Expected', { exact: true }).locator('..');
-  const condition = row.getByText(preparedCondition, { exact: true }).locator('..');
+  await expect(row.getByText('Condition 1.1', { exact: true }).locator('..')).toContainText(preparedCondition);
+  const condition = row.locator('.contract-conditions');
   await expect(expected).toContainText(preparedStatement);
   await expect(condition).toBeVisible();
   const verification = row.getByText(/^Verification/).locator('..');
@@ -120,4 +132,16 @@ test('approval displays the prepared artifact claims rather than the project sna
   expect(layout.expected.x).toBeCloseTo(layout.condition.x, 0);
   expect(layout.expected.y).toBeGreaterThan(layout.verification.y);
   await expect(approve).toBeInViewport();
+});
+
+test('task evidence numbers the claims and conditions recorded for that run', async ({ page }) => {
+  const first = { ...task.assurance.claims[0], assumptions: ['First input is present.', 'Second input is present.'] };
+  const second = { ...first, id: 'c2', statement: 'The result is recorded.', assumptions: ['The registry is open.'] };
+  await mock(page, { ...snapshot, tasks: [{ ...task, assurance: { ...task.assurance, claims: [first, second] } }] });
+  await page.goto('/tasks/t1?tab=evidence');
+  const evidence = page.getByRole('tabpanel', { name: 'Evidence' });
+  await expect(evidence.getByText('Claim 1', { exact: true }).locator('..')).toContainText(first.statement);
+  await expect(evidence.getByText('Condition 1.2', { exact: true }).locator('..')).toContainText(first.assumptions[1]);
+  await expect(evidence.getByText('Claim 2', { exact: true }).locator('..')).toContainText(second.statement);
+  await expect(evidence.getByText('Condition 2.1', { exact: true }).locator('..')).toContainText(second.assumptions[0]);
 });

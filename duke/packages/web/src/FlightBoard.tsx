@@ -2,7 +2,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import type { RefObject } from 'react';
 import type { AttentionItem, Project, Snapshot, Task } from '@hypertrial/contracts';
 import { ErrorNotice, Status } from './ui';
-import { canReviewAcceptance, evidenceFreshness, taskPhase } from './taskPresentation';
+import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
 
 const views = [
   { id: 'all', label: 'All' },
@@ -26,8 +26,8 @@ function nextAction(task: Task, project: Project | undefined, items: AttentionIt
   }
   if (project && canReviewAcceptance(task)) return { label: 'Review Acceptance', tab: 'evidence', priority: 3 };
   if (!task.candidateRevision || !['review', 'accepted'].includes(task.status)) return;
-  if (project?.contract.status === 'needs-approval') return { label: 'Review Contract', tab: 'controls', priority: 4 };
-  if (project?.contract.status === 'approved' && (task.assurance.status !== 'pass' || evidenceFreshness(task) !== 'current')) {
+  if (project?.baseRevision === task.baseRevision && project.contract.status === 'needs-approval') return { label: 'Review Contract', tab: 'controls', priority: 4 };
+  if (canVerifyCandidate(task, project) && (task.assurance.status !== 'pass' || evidenceFreshness(task) !== 'current')) {
     return { label: 'Verify Candidate', tab: 'evidence', priority: 4 };
   }
 }

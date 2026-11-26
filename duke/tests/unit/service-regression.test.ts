@@ -63,9 +63,6 @@ describe('service regression contracts', () => {
     const call = bridge.call.bind(bridge);
     bridge.call = (method, params) => method === 'project.inspect' ? Promise.resolve(authority) : call(method, params);
     const project = await s.addProject(r.path);
-    writeFileSync(path, JSON.stringify({ ...committed, claims: [{ ...claim, title: 'Local edit' }] }));
-    r.git('add', '.mentat');
-    r.git('commit', '-qm', 'later contract');
     writeFileSync(path, JSON.stringify({ ...committed, claims: [{ ...claim, title: 'Uncommitted edit' }] }));
 
     const localRead = vi.spyOn(gitModule, 'readLocalGitBlob').mockRejectedValueOnce(new Error('The local object was temporarily unavailable'));
@@ -82,6 +79,60 @@ describe('service regression contracts', () => {
       claims: [{ ...claim, title: 'Committed title', plannedChecks: ['behavior', 'z3'] }, mismatched],
     });
     expect(s.get<typeof project>('project', project.id)?.contract).toEqual(authority);
+  });
+
+  it('loads a newer committed contract automatically and keeps old tasks and decisions scoped', async () => {
+    const r = repo();
+    const contractPath = join(r.path, '.mentat', 'contract.json');
+    mkdirSync(join(r.path, '.mentat'));
+    const claim = { id: 'claim', statement: 'The registered behavior holds.', assumptions: [] };
+    function commitContract(title: string) {
+      writeFileSync(contractPath, JSON.stringify({ claims: [{ ...claim, title }] }));
+      r.git('add', '.mentat');
+      r.git('commit', '-qm', title);
+      return r.git('rev-parse', 'HEAD');
+    }
+    const originalBase = commitContract('Original Claim');
+    r.git('tag', r.git('branch', '--show-current'));
+    const { s, bridge } = service();
+    const call = bridge.call.bind(bridge);
+    bridge.call = async (method, params) => {
+      if (method === 'project.inspect') return {
+        status: params.base === originalBase ? 'approved' : 'needs-approval',
+        runner: 'docker', digest: params.base, claims: [claim],
+      };
+      if (method === 'approval.prepare') return {
+        token: 'scope-token-for-test', kind: 'approval',
+        scope: { ...params, digest: params.base },
+        expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.json', content: '{}' }],
+      };
+      return call(method, params);
+    };
+    const project = await s.addProject(r.path);
+    const task = await s.baseline(project.id);
+    const pending = await s.prepare('approval', project.id);
+
+    const newBase = commitContract('Updated Claim');
+    writeFileSync(contractPath, JSON.stringify({ claims: [{ ...claim, title: 'Uncommitted Claim' }] }));
+    const [displayed] = (await s.snapshot()).projects;
+    expect(displayed).toMatchObject({
+      id: project.id, baseRevision: newBase,
+      contract: { status: 'needs-approval', digest: newBase, claims: [{ title: 'Updated Claim' }] },
+    });
+    expect(s.get('task', task.id)).toMatchObject({ baseRevision: originalBase });
+    await expect(s.decide('approval', project.id, pending.token)).rejects.toThrow(/scope changed/);
+
+    const oldTask = { ...task, status: 'review' };
+    s.put('task', task.id, oldTask);
+    await s.verify(task.id);
+    expect(bridge.calls.filter(({method}) => method === 'verification.start').at(-1)?.params.base).toBe(originalBase);
+    expect(s.get('project', project.id)).toMatchObject({ baseRevision: newBase, contract: { digest: newBase } });
+    const newTask = await s.createTask({ projectId: project.id, title: 'New task', goal: 'Check updated scope' });
+    expect(newTask.baseRevision).toBe(newBase);
+    await vi.waitFor(() => expect(s.get('task', newTask.id)).toMatchObject({ status: 'running' }));
+    r.git('reset', '--hard', originalBase);
+    commitContract('Rewritten Branch');
+    expect((await s.prepare('approval', project.id)).scope.base).toBe(newBase);
   });
 
   it('captures a committed candidate in a separate worktree, preserves dirty source, and automatically requests verification', async () => {

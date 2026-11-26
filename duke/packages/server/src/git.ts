@@ -33,7 +33,21 @@ export async function inspectRepository(path: string) {
   if (!(await stat(repo)).isDirectory()) throw new Error('Choose a repository directory.');
   if (await realpath(await git(repo, 'rev-parse', '--show-toplevel')) !== repo) throw new Error('Choose the repository root.');
   await assertSafeRepository(repo);
-  return { path: repo, name: basename(repo), branch: await git(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), baseRevision: await git(repo, 'rev-parse', '--verify', 'HEAD^{commit}') };
+  const ref = await git(repo, 'rev-parse', '--symbolic-full-name', 'HEAD');
+  return { path: repo, name: basename(repo), branch: ref.replace(/^refs\/heads\//, ''), baseRevision: await git(repo, 'rev-parse', '--verify', `${ref}^{commit}`) };
+}
+export async function advancedBranchBase(repo: string, branch: string, base: string) {
+  if (branch === 'HEAD') return base;
+  const env = { ...safeEnv(), GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' };
+  const local = (...args: string[]) => runGit(repo, ['--no-replace-objects', ...args], env);
+  try {
+    if (await realpath(repo) !== repo || await realpath(await local('rev-parse', '--show-toplevel')) !== repo) return base;
+    const tip = await local('rev-parse', '--verify', `refs/heads/${branch}^{commit}`);
+    if (tip !== base) await local('merge-base', '--is-ancestor', base, tip);
+    return tip;
+  } catch {
+    return base;
+  }
 }
 async function validateWorktree(repo: string, base: string, path: string, id: string) {
   if (await realpath(path) !== path) throw new Error('Task workspace path changed; inspect it before recovery.');

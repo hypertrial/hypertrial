@@ -189,6 +189,21 @@ test('host verification consent closes when the candidate changes', async ({ pag
   expect(fixture.calls).toEqual([]);
 });
 
+test('an older task can still verify while the new project base needs approval', async ({ page }) => {
+  await mock(page, {
+    ...snapshot,
+    projects: snapshot.projects.map(project => ({
+      ...project,
+      baseRevision: 'e'.repeat(40),
+      contract: { ...project.contract, status: 'needs-approval' },
+    })),
+  });
+  await page.goto('/tasks/t1');
+  const controls = page.getByRole('tabpanel', { name: 'Controls' });
+  await expect(controls.getByRole('button', { name: 'Verify Candidate' })).toBeEnabled();
+  await expect(controls.getByRole('link', { name: 'Review Contract' })).toHaveCount(0);
+});
+
 test('clicking the next-action cell navigates through the row without mutation', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const mutations = await boardFixture(page);

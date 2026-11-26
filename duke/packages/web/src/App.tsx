@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Outlet, Route, Routes, useLocation, useMatch, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { Activity, ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
-import type { DecisionReview, Project, Settings, Snapshot } from '@hypertrial/contracts';
+import type { DecisionReview, Project, ReadinessCheck, Settings, Snapshot } from '@hypertrial/contracts';
 import { bootstrap, getState, patch, post } from './api';
 import TaskView, { DecisionDialog } from './TaskView';
 import MentatSession from './MentatSession';
@@ -11,12 +11,15 @@ import ContractClaims from './ContractClaims';
 import { Dialog, Empty, ErrorNotice, short } from './ui';
 
 type Modal = 'repo' | 'task' | 'command' | null;
+const readinessStatuses: Record<ReadinessCheck['status'], string> = {
+ ready: 'Ready', missing: 'Missing', error: 'Error', unknown: 'Unknown',
+};
 export default function App() {
  const client = useQueryClient(); const navigate = useNavigate(); const [session, setSession] = useState(false); const [sessionError, setSessionError] = useState<unknown>(); const [connected, setConnected] = useState(false); const [modal, setModal] = useState<Modal>(null); const [error, setError] = useState<unknown>(); const [busy, setBusy] = useState(false);
  const { search } = useLocation();
  const projectRoute = useMatch('/projects/:id');
  useEffect(() => { bootstrap().then(() => setSession(true)).catch(setSessionError); }, []);
- const state = useQuery({queryKey:['state'], queryFn:getState, enabled:session, refetchInterval: connected ? false : 10000});
+ const state = useQuery({queryKey:['state'], queryFn:getState, enabled:session, refetchInterval: connected ? 15000 : 10000});
  useEffect(() => { if (!session) return; const events = new EventSource('/api/v1/events'); events.onopen = () => setConnected(true); events.onmessage = () => { client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session'}); }; events.onerror = () => setConnected(false); return () => events.close(); }, [session, client]);
  useEffect(() => { const handler = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setModal('command'); } }; window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler); }, []);
  useEffect(() => { const theme = state.data?.settings.theme || 'system'; document.documentElement.dataset.theme = theme; }, [state.data?.settings.theme]);
@@ -47,15 +50,15 @@ export default function App() {
   <a className="skip-link" href="#main-content">Skip to Workspace</a>
   <main className="main" id="main-content" tabIndex={-1}>
    <div className="topbar">
-    <div className="panel-readiness" aria-label="Workspace readiness">
-     <span className="readiness-indicator"><span className={'readiness-dot ' + (connected ? 'ready' : 'unknown')}/>{connected ? 'Live updates' : 'Live updates paused'}</span>
+    <div className="panel-readiness" aria-label="Workspace Readiness">
+     <span className="readiness-indicator"><span className={'readiness-dot ' + (connected ? 'ready' : 'unknown')}/>{connected ? 'Live Updates' : 'Live Updates Paused'}</span>
      {data.readiness.map(check => check.status === 'ready'
       ? <span className="readiness-indicator" key={check.id} title={check.detail}>
-       <span className={'readiness-dot ' + check.status}/>{check.label}: {check.status}
+       <span className={'readiness-dot ' + check.status}/>{check.label}: {readinessStatuses[check.status]}
       </span>
       : <details className="readiness-disclosure" key={check.id} name="workspace-readiness">
        <summary className="readiness-indicator">
-        <span className={'readiness-dot ' + check.status}/>{check.label}: {check.status}
+        <span className={'readiness-dot ' + check.status}/>{check.label}: {readinessStatuses[check.status]}
         <ChevronRight className="readiness-chevron" size={13} aria-hidden="true"/>
        </summary>
        <p>{check.detail}</p>
