@@ -8,7 +8,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createProjectSchema, createTaskSchema, interruptSchema, decisionSchema, reviewDecisionInputSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
+import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, reviewDecisionInputSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { CockpitService, ServiceError, type ServiceOptions } from './service.js';
@@ -20,7 +20,7 @@ export function configFromEnv(): Config {
  const port=Number(process.env.PORT || 4310); if(!Number.isInteger(port)||port<1||port>65535) throw new Error('Invalid PORT');
  const origin=process.env.COCKPIT_ORIGIN || `http://127.0.0.1:${port}`, parsed=new URL(origin);
  if(parsed.protocol!=='http:'||parsed.hostname!=='127.0.0.1'||parsed.origin!==origin) throw new Error('COCKPIT_ORIGIN must be an exact loopback HTTP origin.');
- return {dataDir:resolve(process.env.COCKPIT_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Cockpit')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',dockerContext:process.env.MENTAT_DOCKER_CONTEXT,mentatSessionFile:process.env.COCKPIT_MENTAT_SESSION_FILE};
+ return {dataDir:resolve(process.env.COCKPIT_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Cockpit')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',dockerContext:process.env.MENTAT_DOCKER_CONTEXT,mentatSessionFile:process.env.COCKPIT_MENTAT_SESSION_FILE,webDist:process.env.COCKPIT_WEB_DIST};
 }
 export function createApp(config: Config) {
  const service=new CockpitService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
@@ -71,7 +71,17 @@ export function createApp(config: Config) {
  });
  app.post('/api/v1/projects',async c=>{const input=await body<{path:string}>(c,createProjectSchema);return c.json(await service.addProject(input.path),201);});
  app.post('/api/v1/demo',async c=>c.json(await service.demo(),201));
- app.post('/api/v1/projects/:id/baseline',async c=>c.json(await service.baseline(c.req.param('id')),201));
+ app.get('/api/v1/projects/:id/readiness',async c=>c.json(await service.projectReadiness(c.req.param('id'))));
+ app.post('/api/v1/projects/:id/baseline',async c=>{
+  const id=c.req.param('id'), raw=await c.req.text();
+  if(Buffer.byteLength(raw)>65536)throw new ServiceError('Request exceeds 64 KiB.',413);
+  if(!raw)return c.json(await service.baseline(id),201);
+  let value:unknown;
+  try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
+  const parsed=baselineScopeSchema.safeParse(value);
+  if(!parsed.success)throw new ServiceError('Provide a valid baseline scope.');
+  return c.json(await service.baseline(id,parsed.data),201);
+ });
  app.post('/api/v1/tasks',async c=>c.json(await service.createTask(await body(c,createTaskSchema)),201));
  app.get('/api/v1/projects/:id/requirements',async c=>c.json(await service.requirements(c.req.param('id'),c.req.query('base'))));
  app.get('/api/v1/tasks/:id/evidence',async c=>c.json(await service.evidence(c.req.param('id'))));
@@ -107,6 +117,21 @@ export function createApp(config: Config) {
  return {app,service,launchToken,close:()=>{if(closed)return;closed=true;for(const closeStream of eventStreams)closeStream();service.close();}};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- const config=configFromEnv(),instance=createApp(config);const server=serve({fetch:instance.app.fetch,hostname:'127.0.0.1',port:Number(process.env.PORT || 4310)},()=>console.log(`Cockpit launch: ${config.origin}/#token=${instance.launchToken}`));
- const stop=()=>{instance.close();server.close();};process.once('SIGINT',stop);process.once('SIGTERM',stop);
+ void (async()=>{
+  const config=configFromEnv(),instance=createApp(config); let server: ReturnType<typeof serve> | undefined, stopped=false;
+  const stop=()=>{if(stopped)return;stopped=true;instance.close();server?.close();};process.on('SIGINT',stop);process.on('SIGTERM',stop);
+  try {
+   const repo=process.env.COCKPIT_OPEN_REPO;
+   if(repo && !repo.startsWith('/')) throw new Error('COCKPIT_OPEN_REPO must be an absolute path.');
+   const project=repo?await instance.service.addProject(repo):undefined;
+   if(stopped) return;
+   const url=`${config.origin}${project?`/projects/${encodeURIComponent(project.id)}?view=contract`: '/'}#token=${instance.launchToken}`;
+   server=serve({fetch:instance.app.fetch,hostname:'127.0.0.1',port:Number(process.env.PORT || 4310)},()=>{
+    if(stopped) return;
+    if(!project) { console.log(`Cockpit launch: ${url}`); return; }
+    void exec('/usr/bin/open',[url],{timeout:10000}).catch(()=>console.log(`Cockpit launch: ${url}`));
+   });
+   server.on('error',error=>{stop();console.error(`Cockpit startup failed: ${error.message}`);process.exitCode=1;});
+  } catch(error) { stop();console.error(`Cockpit startup failed: ${(error as Error).message}`);process.exitCode=1; }
+ })();
 }

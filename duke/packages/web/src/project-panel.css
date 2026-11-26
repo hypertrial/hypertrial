@@ -58,6 +58,30 @@
 }
 .console-topline, .console-view-header { justify-content: space-between; }
 .console-contract-actions { margin-bottom: 12px; }
+.console-baseline {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: clamp(12px, 2vw, 20px);
+  border: 1px solid var(--console-line, var(--line));
+  border-radius: 8px;
+  background: var(--surface);
+}
+.console-baseline-heading h3 { font-size: var(--type-heading); margin: 0; }
+.console-baseline-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.console-baseline-title span { color: var(--muted); font-size: var(--type-small); }
+.console-baseline-approval { display: none; }
+.console-baseline-heading p, .console-baseline-readiness p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.console-baseline-heading p { color: var(--muted); }
+.console-baseline-readiness {
+  border-inline-start: 3px solid var(--console-line, var(--line));
+  padding-inline-start: 10px;
+}
+.console-baseline-readiness:has([data-status="ready"]) { border-inline-start-color: var(--success); }
+.console-baseline-readiness:has([data-status="blocked"]) { border-inline-start-color: var(--warning); }
+.console-baseline .console-contract-actions { margin: 0; gap: 8px; }
+.console-baseline .button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.console-baseline .button { max-inline-size: 100%; white-space: normal; }
 .console-action, .console-signals, .console-identity {
   display: flex;
   flex-wrap: wrap;
@@ -176,36 +200,48 @@
   .app-shell { flex-direction: column; height: 100dvh; }
   .app-shell .main { min-height: 0; }
   .app-shell .sidebar {
+    position: relative;
     width: 100%;
-    padding: 4px 10px;
-    display: flex;
-    align-items: center;
+    padding: 6px 10px;
     flex-direction: row;
-    flex-wrap: wrap;
-    gap: 0 8px;
+    align-items: center;
+    gap: 8px;
+    overflow: visible;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
-  .app-shell .sidebar .brand { display: none; }
-  .app-shell .sidebar .search-trigger { margin: 0; }
-  .app-shell .sidebar .search-trigger kbd, .app-shell .sidebar .side-label, .app-shell .sidebar-bottom { display: none; }
-  .app-shell .sidebar .main-nav { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; }
-  .app-shell .sidebar .main-nav a, .app-shell .sidebar .project-link { padding: 4px 6px; }
-  .app-shell .sidebar .side-section {
-    display: flex;
-    flex: 0 0 100%;
-    min-width: 0;
-    margin: 0;
-    padding: 2px;
-    border: 0;
-    overflow-x: auto;
+  .app-shell .sidebar .brand { padding: 0; flex: 1; min-width: 0; }
+  .app-shell .sidebar .brand-wordmark, .app-shell .sidebar .brand-product small { display: none; }
+  .app-shell .sidebar .search-trigger { width: auto; min-height: 2.375rem; margin: 0; color: var(--text); }
+  .app-shell .sidebar .search-trigger span { font-size: 0; }
+  .app-shell .sidebar .search-trigger span::after { content: 'Search'; font-size: var(--type-control); }
+  .app-shell .sidebar .search-trigger kbd, .app-shell .sidebar-bottom { display: none; }
+  .app-shell .navigation-trigger { display: inline-flex; }
+  .app-shell .sidebar-navigation {
+    position: absolute;
+    z-index: 20;
+    top: 100%;
+    right: 8px;
+    width: min(18rem, calc(100vw - 16px));
+    max-height: min(60dvh, 28rem);
+    overflow: auto;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--sidebar);
+    box-shadow: var(--shadow);
   }
-  .app-shell .sidebar .project-link { flex: none; max-width: min(20rem, 90%); }
-  .app-shell .sidebar .project-icon { flex: none; }
+  .app-shell .sidebar-navigation[data-open="false"] { display: none; }
+  .app-shell .sidebar .main-nav { margin: 0 0 8px; }
+  .app-shell .sidebar .side-section { margin: 0; padding-top: 8px; }
   .app-shell .topbar { gap: 2px 8px; padding-block: 4px; min-height: 0; }
   .app-shell .topbar .panel-readiness { gap: 2px 8px; flex-wrap: wrap; }
   .console-nav a { min-height: 35px; }
   .console-nav svg { display: none; }
+  .project-console:has(.console-baseline) :is(.console-candidate, .console-provenance, .console-action) { display: none; }
+  .project-console:has(.console-baseline) .console-nav { gap: 0 2px; }
+  .project-console:has(.console-baseline) .console-nav a { padding-inline: 5px; }
+  .console-baseline-approval { display: block; color: var(--muted); font-size: var(--type-small); }
   .console-action { padding-block: 6px; }
   .console-signals { gap: 4px 10px; }
   .console-signals div > span { font-size: var(--type-caption); }

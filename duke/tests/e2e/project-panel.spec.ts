@@ -1,6 +1,75 @@
 import { expect, test } from '@playwright/test';
 import { base, mock, project, snapshot, task } from '../fixtures/ui';
 
+test('checks the exact Docker scope before approving and running a baseline', async ({ page }) => {
+ await page.setViewportSize({ width: 320, height: 640 });
+ const digest = 'contract-digest';
+ let approved = false, checks = 0, baselineBody: unknown;
+ let baselineCreated = false;
+ let releaseSecondCheck!: () => void;
+ const secondCheck = new Promise<void>(resolve => { releaseSecondCheck = resolve; });
+ const baseline = { ...task, id: 'baseline', model: 'Mentat', title: 'Check baseline', baseRevision: base, candidateRevision: base,
+  assurance: { ...task.assurance, status: 'fail', revision: base, freshness: 'current', contractDigest: digest } };
+ await page.route('**/api/v1/**', async route => {
+  const path = new URL(route.request().url()).pathname;
+  if (path.endsWith('/events')) return route.abort();
+  if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
+  if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, projects: [{ ...project, contract: { ...project.contract, digest, status: approved ? 'approved' : 'needs-approval' } }], tasks: baselineCreated ? [task, baseline] : [task] } });
+  if (path.endsWith('/readiness')) {
+   checks++;
+   if (checks === 2) await secondCheck;
+   return route.fulfill({ json: { status: checks === 1 ? 'blocked' : 'ready', base: checks === 2 ? 'stale-base' : base, digest, runner: 'docker', detail: checks === 1 ? 'Mentat image is missing; install it locally.' : 'Mentat is available.' } });
+  }
+  if (path.endsWith('/approval/prepare')) return route.fulfill({ json: { token: 'token', kind: 'approval', scope: { repo: project.path, base, digest, runner: 'docker' }, detail: 'Review scope', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.yaml', content: 'contract', truncated: false }] } });
+  if (path.endsWith('/approval')) { approved = true; return route.fulfill({ json: { ok: true } }); }
+  if (path.endsWith('/projects/p1/baseline')) { baselineBody = route.request().postDataJSON(); baselineCreated = true; return route.fulfill({ json: baseline }); }
+  if (path.endsWith('/tasks/baseline')) return route.fulfill({ json: { task: baseline, requests: [], messages: [], diff: '' } });
+  return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
+ });
+ await page.goto('/projects/p1?view=contract&task=t1');
+ const run = page.getByRole('button', { name: 'Verify Baseline', exact: true });
+ const retry = page.getByRole('button', { name: 'Check Again' });
+ await expect(page.getByText('Mentat Readiness: Blocked', { exact: true })).toBeInViewport();
+ await expect(page.getByText('Mentat image is missing; install it locally.')).toBeVisible();
+ await expect(run).toBeDisabled();
+ await retry.click();
+ await expect(page.getByText('Mentat Readiness: Checking')).toBeVisible();
+ await expect(retry).toBeFocused();
+ await expect(retry).toBeDisabled();
+ releaseSecondCheck();
+ await expect(page.getByText('Readiness did not match the current contract scope. Check again.')).toBeVisible();
+ await expect(run).toBeDisabled();
+ await expect(retry).toBeFocused();
+ await retry.click();
+ await expect(page.getByText('Mentat Readiness: Ready')).toBeVisible();
+ await expect(run).toBeDisabled();
+ await page.getByRole('button', { name: 'Review Contract' }).click();
+ await page.getByRole('dialog', { name: 'Review Contract' }).getByRole('button', { name: 'Approve Contract' }).click();
+ await expect(run).toBeEnabled();
+ expect(checks).toBe(3);
+ await run.click();
+ expect(baselineBody).toEqual({ base, digest, runner: 'docker' });
+ await expect(page).toHaveURL(/view=assurance&task=baseline/);
+ await expect(page.locator('.console-signals').getByText('Violation', { exact: true })).toBeVisible();
+ await expect(page.locator('.assurance-summary').getByText('current', { exact: true })).toBeVisible();
+});
+
+test('keeps a missing digest blocked', async ({ page }) => {
+ await mock(page);
+ await page.goto('/projects/p1?view=contract&task=t1');
+ await expect(page.getByText('The contract digest is unavailable. Inspect the contract again.')).toBeVisible();
+ await expect(page.getByRole('button', { name: 'Verify Baseline', exact: true })).toBeDisabled();
+});
+
+test('links to an in-flight baseline for the displayed scope', async ({ page }) => {
+ const digest = 'contract-digest';
+ const baseline = { ...task, id: 'baseline', model: 'Mentat', status: 'verifying' as const, baseRevision: base, candidateRevision: base, baselineScope: { base, digest, runner: 'docker' as const } };
+ await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, digest } }], tasks: [task, baseline] });
+ await page.goto('/projects/p1?view=contract&task=t1');
+ await expect(page.getByRole('link', { name: 'View Baseline Verification' })).toHaveAttribute('href', /view=assurance&task=baseline/);
+ await expect(page.getByRole('button', { name: 'Verify Baseline', exact: true })).toHaveCount(0);
+});
+
 test('resumes the last project, while Back to Board remains on the board', async ({ page }) => {
   await mock(page);
   await page.goto('/projects/p1?view=contract');

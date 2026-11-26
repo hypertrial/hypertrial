@@ -14,6 +14,7 @@ test('compact navigation keeps every project and workspace link reachable', asyn
   await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   const sidebar = page.locator('.sidebar');
+  await sidebar.getByRole('button', { name: 'Navigation', exact: true }).click();
   for (const name of ['Overview', 'Settings']) {
     const link = sidebar.getByRole('link', { name, exact: true });
     await link.scrollIntoViewIfNeeded();

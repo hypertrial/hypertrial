@@ -1,11 +1,12 @@
 import Database from 'better-sqlite3';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail, ProjectRequirements, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { validateBridgeResult } from '@hypertrial/contracts';
-import type { ReviewDecisionAttempt, ReviewReceipt } from '@hypertrial/contracts';
+import type { BaselineScope, ReviewDecisionAttempt, ReviewReceipt } from '@hypertrial/contracts';
 import { MentatBridge } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
@@ -16,6 +17,25 @@ import { readContractPresentation, withContractPresentation } from './contractPr
 const now = () => new Date().toISOString();
 const emptyAssurance = (): Assurance => ({ status: 'unconfigured', eligible: false, accepted: false, freshness: 'unknown', claims: [], detail: 'No independently verified candidate.' });
 const emptyContract = (runner: 'docker' | 'host'): ContractSummary => ({ status: 'unconfigured', runner, claims: [], detail: 'No approved verification contract.' });
+const matchesBaseline = (contract: ContractSummary, base: string, scope: BaselineScope) =>
+  contract.status === 'approved' && base === scope.base && contract.digest === scope.digest && contract.runner === scope.runner;
+const readinessHelp = 'Check the dedicated Docker context and the pinned verifier image, then select Check Again.';
+function unscopedDoctorGuidance(detail: unknown): string {
+  if (typeof detail === 'string') {
+    if (detail.startsWith('Pinned Docker image is unavailable.')) {
+      return 'Make the pinned verifier image available in the selected Docker context, then select Check Again.';
+    }
+    if (['Mentat requires a named, dedicated Colima profile', 'Mentat requires a dedicated local Unix-socket Docker context',
+      'Docker context does not match the selected Colima profile'].includes(detail) || detail.startsWith("Command '['colima', 'status',")) {
+      return 'Start the dedicated Colima profile and check that Cockpit uses its Docker context, then select Check Again.';
+    }
+    if (detail === 'The dedicated Colima VM must have host mounts disabled') {
+      return 'Use a dedicated Colima profile with host mounts disabled, then select Check Again.';
+    }
+  }
+  return `Mentat could not confirm Docker readiness for this contract. ${readinessHelp}`;
+}
+const execReadiness = promisify(execFile);
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; dockerContext?: string; codex?: typeof CodexClient; bridge?: MentatBridge }
 
@@ -24,6 +44,9 @@ export class CockpitService {
   readonly bridge: MentatBridge;
   readonly dataDir: string;
   private codex: typeof CodexClient;
+  private mentatBin: string;
+  private dockerContext?: string;
+  private readonly readinessProcesses = new Set<ChildProcess>();
   private active = new Map<string, CodexClient>();
   private requests = new Map<string, ApprovalRequest[]>();
   private listeners = new Set<(revision: number) => void>();
@@ -43,6 +66,7 @@ export class CockpitService {
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
     this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
+    this.mentatBin = options.mentatBin; this.dockerContext = options.dockerContext;
     chmodSync(this.dataDir, 0o700);
     this.db = new Database(join(this.dataDir, 'cockpit.sqlite')); chmodSync(join(this.dataDir, 'cockpit.sqlite'), 0o600);
     this.db.pragma('journal_mode = WAL'); this.db.pragma('busy_timeout = 5000');
@@ -221,10 +245,55 @@ export class CockpitService {
     this.put('project', project.id, project); this.changed(); return project;
   }
   async demo() { const path = await createDemo(this.dataDir); const project = await this.addProject(path); project.demo = true; this.put('project', project.id, project); this.changed(); return project; }
-  async baseline(projectId: string) {
-    const project = await this.refreshProject(this.project(projectId));
+  async projectReadiness(projectId: string): Promise<ProjectReadiness> {
+    let project = this.project(projectId);
+    const result = (status: ProjectReadiness['status'], detail: string): ProjectReadiness => ({ status, base: project.baseRevision, digest: project.contract.digest, runner: project.contract.runner, detail });
+    try { project = await this.refreshProject(project, true); } catch { return result('unknown', 'Unable to refresh the project scope.'); }
+    if (this.closed) return result('unknown', 'The local service is stopping.');
+    if (project.contract.runner !== 'docker' || !project.contract.digest || !['approved', 'needs-approval'].includes(project.contract.status)) return result('unknown', 'Readiness requires a committed Docker verification contract.');
+    const scope = { repo: project.path, base: project.baseRevision, runner: project.contract.runner, contract_digest: project.contract.digest };
+    let stdout: string, exit = 0;
+    const check = execReadiness(this.mentatBin, ['--state', join(this.dataDir, 'assurance'), ...(this.dockerContext ? ['--docker-context', this.dockerContext] : []), 'doctor', '--repo', project.path, '--base', project.baseRevision, '--runner', 'docker', '--json'], {
+      // Mentat cleans up probe process groups as Python unwinds on SIGINT.
+      killSignal: 'SIGINT', timeout: 75000, maxBuffer: 1024 * 1024,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8' },
+    });
+    this.readinessProcesses.add(check.child);
+    try {
+      ({ stdout } = await check);
+    } catch (error) {
+      const failure = error as Error & { code?: number; stdout?: string; killed?: boolean };
+      if (failure.code !== 2 || failure.killed || typeof failure.stdout !== 'string') return result('unknown', `Mentat readiness check failed or timed out. ${readinessHelp}`);
+      stdout = failure.stdout; exit = 2;
+    } finally {
+      this.readinessProcesses.delete(check.child);
+    }
+    try {
+      const value = JSON.parse(stdout);
+      if (exit === 2 && value?.schema_version === 2 && value.status === 'incomplete' && Object.keys(scope).every(key => !(key in value))) {
+        return result('unknown', unscopedDoctorGuidance(value.detail));
+      }
+      if (!value || typeof value !== 'object' || Array.isArray(value) || value.schema_version !== 2 || !['pass', 'incomplete'].includes(value.status) || Object.entries(scope).some(([key, item]) => value[key] !== item) || !value.runtime || typeof value.runtime !== 'object' || Array.isArray(value.runtime) || !value.tools || typeof value.tools !== 'object' || Array.isArray(value.tools)) return result('unknown', 'Mentat returned an invalid or stale readiness result.');
+      const refreshed = await this.refreshProject(this.project(projectId), true);
+      if (refreshed.path !== scope.repo || refreshed.baseRevision !== scope.base || refreshed.contract.runner !== scope.runner || refreshed.contract.digest !== scope.contract_digest || !['approved', 'needs-approval'].includes(refreshed.contract.status)) { project = refreshed; return result('unknown', 'Project scope changed during the readiness check.'); }
+      if (value.status === 'pass' && exit === 0) {
+        if (Object.values(value.tools).some(tool => tool && typeof tool === 'object' && 'error' in tool)) return result('blocked', 'Mentat could not check a required tool. Check the paired Mentat installation, then select Check Again.');
+        return result('ready', 'Docker verification is ready.');
+      }
+      if (value.status === 'incomplete' && exit === 2 && typeof value.detail === 'string' && value.detail.trim()) return result('blocked', value.detail.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 500));
+    } catch { /* Invalid output or a failed scope refresh cannot establish readiness. */ }
+    return result('unknown', 'Mentat returned an invalid or stale readiness result.');
+  }
+  async baseline(projectId: string, guard?: BaselineScope) {
+    const project = await this.refreshProject(this.project(projectId), !!guard);
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    const task: Task = { id: randomUUID(), projectId, title: `Check ${project.name} baseline`, goal: 'Run the approved independent checks against the original committed implementation. This does not launch a coding agent.', model: 'Mentat', effort: 'independent verification', status: 'review', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, candidateRevision: project.baseRevision, assurance: { ...emptyAssurance(), status: 'pending', revision: project.baseRevision, freshness: 'current' } };
+    if (guard) {
+      if (!matchesBaseline(project.contract, project.baseRevision, guard)) throw new ServiceError('Project scope changed. Review the contract and readiness again.', 409);
+      const inFlight = this.all<Task>('task').find(task => task.projectId === projectId && isDeepStrictEqual(task.baselineScope, guard)
+        && (['queued', 'starting', 'verifying'].includes(task.status) || this.get<boolean>('quarantine', task.id)));
+      if (inFlight) return inFlight;
+    }
+    const task: Task = { id: randomUUID(), projectId, title: `Check ${project.name} baseline`, goal: 'Run the approved independent checks against the original committed implementation. This does not launch a coding agent.', model: 'Mentat', effort: 'independent verification', status: 'review', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, candidateRevision: project.baseRevision, ...(guard ? { baselineScope: guard } : {}), assurance: { ...emptyAssurance(), status: 'pending', revision: project.baseRevision, freshness: 'current' } };
     this.saveTask(task); this.appendMessage(task.id, { role: 'system', text: task.goal });
     await this.verify(task.id); return this.task(task.id);
   }
@@ -416,6 +485,9 @@ export class CockpitService {
     try {
       project.contract = await this.bridge.call('project.inspect', { ...this.scope(project), base: task.baseRevision });
       if (this.closed) return task;
+      if (task.baselineScope && (!matchesBaseline(project.contract, task.baseRevision, task.baselineScope) || this.project(project.id).contract.runner !== task.baselineScope.runner)) {
+        throw new ServiceError('Baseline scope changed. Review the current contract before starting a new baseline.', 409);
+      }
       this.saveScopedContract(project.id, task.baseRevision, project.contract);
       if (hostConsent && project.contract.runner !== 'host') throw new ServiceError('The reviewed host runner changed during preparation.', 409);
       if (project.contract.status !== 'approved') { task.status = 'review'; task.assurance = { ...emptyAssurance(), revision: task.candidateRevision, freshness: 'current', detail: project.contract.detail ?? 'Adopt the exact contract baseline before verification.' }; this.saveTask(task); return task; }
@@ -683,5 +755,5 @@ export class CockpitService {
     const side = (value: any) => ({runId:typeof value?.run_id === 'string' ? value.run_id : '', status:typeof value?.status === 'string' ? value.status : 'unavailable'});
     return {before:side(result.before),after:side(result.after),claims:Array.isArray(result.claims) ? result.claims.map((claim: any) => ({id:claim.id, checks:Array.isArray(claim.checks) ? claim.checks.map((check: any) => ({id:check.id,kind:check.kind,before:check.before?.status ?? 'unavailable',after:check.after?.status ?? 'unavailable'})) : []})) : []};
   }
-  close() { if (this.closed) return; this.closed = true; if (this.refreshTimer) clearTimeout(this.refreshTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
+  close() { if (this.closed) return; this.closed = true; for (const child of this.readinessProcesses) if (!child.killed) child.kill('SIGINT'); if (this.refreshTimer) clearTimeout(this.refreshTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
 }

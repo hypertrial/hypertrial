@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, GitCompare, History, ListChecks } from 'lucide-react';
 import type { DecisionReview, Project, ProjectRequirements as RequirementData, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
-import { getTask } from './api';
+import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
@@ -109,10 +109,10 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
    <h1>{project.name}</h1>
    <dl className="console-identity">
     {!reviewScope && <><div><dt>Base</dt><dd><code title={selectedBase}>{short(selectedBase)}</code></dd></div>
-    <div><dt>Candidate</dt><dd><code title={task?.candidateRevision}>{task?.candidateRevision ? short(task.candidateRevision) : 'Not Captured'}</code></dd></div></>}
+    <div className="console-candidate"><dt>Candidate</dt><dd><code title={task?.candidateRevision}>{task?.candidateRevision ? short(task.candidateRevision) : 'Not Captured'}</code></dd></div></>}
     <div><dt>Contract</dt><dd>{selectedDigest ? <code title={selectedDigest}>{short(selectedDigest)}</code> : 'Not Reported'}</dd></div>
-    <div><dt>Source</dt><dd>{data.mode === 'fixture' ? 'Synthetic Preview' : 'Local Workspace'}</dd></div>
-    <div><dt>Observed</dt><dd>{data.observation ? <time dateTime={data.observation.observedAt}>{date(data.observation.observedAt)}</time> : 'Not Reported'}</dd></div>
+    <div className="console-provenance"><dt>Source</dt><dd>{data.mode === 'fixture' ? 'Synthetic Preview' : 'Local Workspace'}</dd></div>
+    <div className="console-provenance"><dt>Observed</dt><dd>{data.observation ? <time dateTime={data.observation.observedAt}>{date(data.observation.observedAt)}</time> : 'Not Reported'}</dd></div>
    </dl>
   </header>
   <div className="console-sticky">
@@ -134,7 +134,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
      {view !== 'contract' && <div><span>Decision</span><strong>{task?.assurance.accepted ? (evidenceAge === 'current' ? 'Accepted' : 'Accepted Historically') : stale ? 'Eligibility Unknown' : task && canReviewAcceptance(task) ? 'Eligible' : 'Pending'}</strong></div>}
     </div>
     {stale ? <span className="console-offline" role="status">Live Updates Unavailable</span>
-     : next && next.href !== taskHref(view) ? <Link className="button primary console-next" to={next.href}>{next.title}<ArrowRight size={16} aria-hidden="true"/></Link>
+     : view !== 'contract' && next && next.href !== taskHref(view) ? <Link className="button primary console-next" to={next.href}>{next.title}<ArrowRight size={16} aria-hidden="true"/></Link>
      : !fixture && !task && view !== 'contract' ? <button className="button primary console-next" onClick={newTask}>New Task</button> : null}
    </div>
    <nav className="console-nav" aria-label="Project Views">
@@ -151,7 +151,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
     </label>}
    </div>
    <ErrorNotice error={error}/>
-   {view === 'contract' && <ProjectContract project={project} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
+   {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
    {view === 'operations' && (task ? <>
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="controls" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
     <details className="console-disclosure"><summary>Execution Log</summary><TaskView key={task.id + ':log'} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/></details>
@@ -180,8 +180,9 @@ function TaskPicker({ projectId, tasks, view, taskId, fixture }: { projectId: st
  </select>;
 }
 
-function ProjectContract({project, selectedTask, busy, error, act, readOnly, fixture}: {
+function ProjectContract({project, tasks, selectedTask, busy, error, act, readOnly, fixture}: {
  project: Project;
+ tasks: Task[];
  selectedTask?: string;
  busy: boolean;
  error: unknown;
@@ -194,25 +195,74 @@ function ProjectContract({project, selectedTask, busy, error, act, readOnly, fix
  const navigate = useNavigate();
  const contract = project.contract;
  const scope = '/projects/' + encodeURIComponent(project.id);
+ const dockerScope = !fixture && contract.runner === 'docker' && ['approved', 'needs-approval'].includes(contract.status);
+ const readiness = useQuery({
+  queryKey: ['project-readiness', project.id, project.baseRevision, contract.digest, contract.runner],
+  queryFn: () => request<unknown>(scope + '/readiness'),
+  enabled: dockerScope && !!contract.digest && !readOnly,
+  retry: false,
+  staleTime: Infinity,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+ });
+ const result = readiness.data;
+ const valid = !!result && typeof result === 'object' && 'status' in result && ['ready', 'blocked', 'unknown'].includes(String(result.status))
+  && 'base' in result && result.base === project.baseRevision && 'digest' in result && result.digest === contract.digest
+  && 'runner' in result && result.runner === contract.runner && 'detail' in result && typeof result.detail === 'string';
+ const current = valid ? result as {status: 'ready' | 'blocked' | 'unknown'; detail: string} : undefined;
+ const ready = dockerScope && !readOnly && !readiness.isFetching && !readiness.isError && current?.status === 'ready';
+ const readinessStatus = readOnly || readiness.isError ? 'unknown' : readiness.isFetching ? 'checking' : current?.status ?? 'unknown';
+ const readinessDetail = readOnly ? 'Live readiness is unavailable while offline.'
+  : !contract.digest ? 'The contract digest is unavailable. Inspect the contract again.'
+  : readiness.isError ? 'Readiness is unavailable. Check again when Mentat is available.'
+  : readiness.isFetching ? 'Checking the current contract scope…'
+  : current?.detail ?? 'Readiness did not match the current contract scope. Check again.';
+ const inFlight = tasks.find(item => item.baselineScope?.base === project.baseRevision && item.baselineScope?.digest === contract.digest
+  && item.baselineScope?.runner === contract.runner && ['queued', 'starting', 'verifying'].includes(item.status));
  const liveScope = useRef({project, readOnly}); liveScope.current = {project, readOnly};
  const reviewCurrent = () => {
   const {project: live, readOnly: offline} = liveScope.current;
   return review && !offline && live.path === review.scope.repo && live.baseRevision === review.scope.base
     && live.contract.digest === review.scope.digest && live.contract.runner === review.scope.runner;
  };
- return <>
-  <div className="console-contract-actions">
-   <span>{contract.runner === 'docker' ? 'Docker' : 'Host'}</span>
-   {contract.status === 'needs-approval' && <button className="button primary" disabled={busy || readOnly} onClick={async event => {
+ const reviewAction = contract.status === 'needs-approval' && <button className="button primary" disabled={busy || readOnly} onClick={async event => {
     opener.current = event.currentTarget;
     const result = await act<DecisionReview>(scope + '/approval/prepare');
     if (result) setReview(result);
-   }}>Review Contract</button>}
-   {(project.demo || !selectedTask && contract.status === 'approved') && <button className="button secondary" disabled={busy || readOnly || contract.status !== 'approved'} onClick={async () => {
-    const result = await act<{id: string}>(scope + '/baseline');
+   }}>Review Contract</button>;
+ const baselineAction = inFlight && dockerScope ? <Link className="button primary" to={projectHref(project.id, 'assurance', inFlight.id)}>View Baseline Verification</Link>
+  : (dockerScope || project.demo || !selectedTask && contract.status === 'approved') && <button
+   className={'button ' + (dockerScope && contract.status === 'approved' ? 'primary' : 'secondary')}
+   disabled={busy || readOnly || contract.status !== 'approved' || (dockerScope && !ready)} onClick={async () => {
+    const result = await act<{id: string}>(scope + '/baseline', dockerScope ? {base: project.baseRevision, digest: contract.digest, runner: contract.runner} : undefined);
     if (result) navigate(projectHref(project.id, 'assurance', result.id));
-   }}>Verify Baseline Without a Coding Agent</button>}
-  </div>
+   }}>Verify Baseline</button>;
+ return <>
+  {dockerScope ? <section className="console-baseline" aria-labelledby="baseline-title">
+   <div className="console-baseline-heading">
+    <div className="console-baseline-title">
+     <h3 id="baseline-title">Baseline Verification</h3>
+     <span>Docker</span>
+    </div>
+    <span className="console-baseline-approval">{contract.status === 'approved' ? 'Contract Approved' : 'Approval Required'}</span>
+    <p>Run Mentat checks on the committed base without starting a coding task.</p>
+   </div>
+   <div className="console-baseline-readiness" role="status">
+    <strong data-status={readinessStatus}>Mentat Readiness: {{ unknown: 'Unknown', checking: 'Checking', blocked: 'Blocked', ready: 'Ready' }[readinessStatus]}</strong>
+    <p>{readinessDetail}</p>
+   </div>
+   <div className="console-contract-actions">
+    {reviewAction}
+    {baselineAction}
+    <button className="button secondary" disabled={readOnly || !contract.digest} aria-disabled={readiness.isFetching || undefined} onClick={() => {
+     if (!readiness.isFetching) void readiness.refetch();
+    }}>Check Again</button>
+   </div>
+  </section> : <div className="console-contract-actions">
+   <span>{contract.runner === 'docker' ? 'Docker' : 'Host'}</span>
+   {reviewAction}
+   {baselineAction}
+  </div>}
   {contract.detail ? <p className="notice">{contract.detail}</p> : contract.status === 'unconfigured' && <p className="notice">Add a committed contract to verify candidates.</p>}
   <ContractClaims claims={contract.claims} links={{
    evidence: projectHref(project.id, 'assurance', selectedTask, fixture),

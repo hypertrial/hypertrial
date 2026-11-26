@@ -6,6 +6,17 @@ Cockpit v0.1 runs locally on macOS. Use a desktop browser for the full workspace
 
 For a private source prerelease, use the [release packet and evaluation runbook](docs/private-release.md).
 
+## Private RC2 launcher
+
+For an isolated private RC2 checkout and its verified release assets, the launcher installs the pinned pair and opens a selected Git checkout with a committed HEAD. It requires the exact Node, pnpm, Python and Codex versions in the manifest, plus Git and uv. Install the pinned Python version before setup.
+
+```sh
+node scripts/cockpit-local.mjs setup --manifest /absolute/path/release-pair.json --wheel /absolute/path/mentat.whl --mentat-source /absolute/path/mentat --repo /absolute/path/project
+node scripts/cockpit-local.mjs up
+```
+
+Use the manifest's exact wheel filename. `setup` accepts `--profile /absolute/private/path`, `--docker-context NAME` (default `colima-mentat`), and `--port PORT` (default `4310`). Pass the same `--profile` to `up`. The default profile is `~/Library/Application Support/Hypertrial Cockpit RC2`, with separate state for each release manifest. `up` opens the registered project's Contract in your browser. If the browser command fails, open the single-use link printed in the terminal. Keep the terminal running and press Ctrl+C to stop Cockpit. Follow the runbook to prepare Docker and record the first baseline verdict. [Private release runbook](docs/private-release.md)
+
 ## Source setup
 
 Prerequisites:
@@ -47,7 +58,7 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 ## First workflow
 
 1. Choose **Create Demo Project**. This creates a disposable Git repository with a small clamp defect and a verification contract. Creating it makes no model request.
-2. Open **Contract**. Expand a claim to inspect **Given**, **Expect**, and **Checks**. Choose **Review Contract** for the exact committed inputs, runner and approval scope. In the demo, choose **Verify Baseline Without a Coding Agent** to see the recorded violation.
+2. Open **Contract**. Expand a claim to inspect **Given**, **Expect**, and **Checks**. Choose **Review Contract** for the exact committed inputs, runner and approval scope. In the demo, choose **Verify Baseline** to see the recorded violation.
 3. Choose **New Task**, select a Codex model and effort, and describe the repair. **Operations** shows the task, native requests, and direction controls. The execution log is a disclosure. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
 4. Open **Changes** for the exact base-to-candidate diff and **Assurance** for independent results, provenance and acceptance. **Review Acceptance** opens an explicit review of the eligible revision. **Export** saves its evidence locally.
 

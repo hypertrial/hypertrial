@@ -16,6 +16,9 @@ const readinessStatuses: Record<ReadinessCheck['status'], string> = {
 };
 export default function App() {
  const client = useQueryClient(); const navigate = useNavigate(); const [session, setSession] = useState(false); const [sessionError, setSessionError] = useState<unknown>(); const [connected, setConnected] = useState(false); const [modal, setModal] = useState<Modal>(null); const [error, setError] = useState<unknown>(); const [busy, setBusy] = useState(false);
+ const [navigationOpen, setNavigationOpen] = useState(false);
+ const sidebarRef = useRef<HTMLElement>(null);
+ const navigationTriggerRef = useRef<HTMLButtonElement>(null);
  const location = useLocation();
  const { search } = location;
  const streamSince = useRef<number | undefined>(undefined);
@@ -40,7 +43,7 @@ export default function App() {
   let opening = 0;
   let synchronizing = false;
   let pendingNotification = false;
-  const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session'}, {cancelRefetch: false});
+  const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session' && query.queryKey[0] !== 'project-readiness'}, {cancelRefetch: false});
   events.onopen = async () => {
    const attempt = ++opening;
    synchronizing = true;
@@ -68,8 +71,19 @@ export default function App() {
   if (streamSince.current !== undefined && state.dataUpdatedAt >= streamSince.current && !state.error) setConnected(true);
  }, [state.dataUpdatedAt, state.error]);
  useEffect(() => { const handler = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setModal('command'); } }; window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler); }, []);
+ useEffect(() => {
+  if (!navigationOpen) return;
+  const dismiss = (event: PointerEvent) => {
+   if (!sidebarRef.current?.contains(event.target as Node)) {
+    if (document.getElementById('workspace-navigation')?.contains(document.activeElement)) navigationTriggerRef.current?.focus();
+    setNavigationOpen(false);
+   }
+  };
+  document.addEventListener('pointerdown', dismiss);
+  return () => document.removeEventListener('pointerdown', dismiss);
+ }, [navigationOpen]);
  useEffect(() => { const theme = state.data?.settings.theme || 'system'; document.documentElement.dataset.theme = theme; }, [state.data?.settings.theme]);
- const act = async <T,>(path: string, body?: unknown): Promise<T | undefined> => { setBusy(true); setError(undefined); try { const result = await post<T>(path, body); await client.invalidateQueries(); return result; } catch(e) { setError(e); return undefined; } finally { setBusy(false); } };
+ const act = async <T,>(path: string, body?: unknown): Promise<T | undefined> => { setBusy(true); setError(undefined); try { const result = await post<T>(path, body); await client.invalidateQueries({predicate: query => query.queryKey[0] !== 'project-readiness'}); return result; } catch(e) { setError(e); return undefined; } finally { setBusy(false); } };
  if (sessionError) return <div className="startup"><div className="brand-mark">✳</div><h1>Can’t Connect to Cockpit</h1><p>Open Cockpit from its local launch link and make sure the server is running.</p><ErrorNotice error={sessionError}/><button className="button secondary" onClick={connect}>Try Again</button></div>;
  if (!state.data) return <div className="startup"><div className="brand-mark">✳</div><h1>Opening Your Workspace</h1>{state.error ? <><p>Couldn’t load workspace state.</p><ErrorNotice error={state.error}/><button className="button secondary" onClick={() => state.refetch()}>Try Again</button></> : <p>Connecting to the local Cockpit server…</p>}</div>;
  const data = state.data;
@@ -77,12 +91,15 @@ export default function App() {
    ? data.projects.find(p => p.id === readLastProject()) : undefined;
  if (resuming) return <Navigate replace to={projectHref(resuming.id, 'operations')}/>;
  return <div className="app-shell">
-  <aside className="sidebar">
+  <a className="skip-link" href="#main-content">Skip to Workspace</a>
+  <aside className="sidebar" ref={sidebarRef} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false); }} onKeyDown={event => { if (event.key === 'Escape' && navigationOpen) { event.preventDefault(); setNavigationOpen(false); navigationTriggerRef.current?.focus(); } }}>
    <div className="brand">
     <div className="brand-wordmark"><span aria-hidden="true">{'{'}</span> Hypertrial<span aria-hidden="true">{'}'}</span></div>
     <span className="brand-product">Cockpit <small>v0.1</small></span>
    </div>
    <button className="search-trigger" onClick={() => setModal('command')}><Search size={16}/><span>Search or Jump…</span><kbd>⌘ K</kbd></button>
+   <button ref={navigationTriggerRef} className="navigation-trigger button secondary" type="button" aria-expanded={navigationOpen} aria-controls="workspace-navigation" onClick={() => setNavigationOpen(open => !open)}>Navigation</button>
+   <div id="workspace-navigation" className="sidebar-navigation" data-open={navigationOpen} onClick={event => { if ((event.target as HTMLElement).closest('a') && window.matchMedia('(max-width: 720px)').matches) { setNavigationOpen(false); navigationTriggerRef.current?.focus(); } }}>
    <nav className="main-nav" aria-label="Workspace">
     <NavLink to="/" state={{board:true}} end><Home size={17}/> Overview</NavLink>
     <NavLink to="/settings"><SettingsIcon size={17}/> Settings</NavLink>
@@ -94,20 +111,20 @@ export default function App() {
      <span className="project-icon"><FolderGit2 size={15}/></span><span>{p.name}</span><ChevronRight size={14}/>
     </NavLink>)}
    </div>
+   </div>
    <div className="sidebar-bottom">Local workspace</div>
   </aside>
-  <a className="skip-link" href="#main-content">Skip to Workspace</a>
   <main className="main" id="main-content" tabIndex={-1}>
    <div className="topbar">
     <div className="panel-readiness" aria-label="Workspace Readiness">
-     <span className="readiness-indicator"><span className={'readiness-dot ' + (connected ? 'ready' : 'unknown')}/>{connected ? 'Live Updates' : 'Live Updates Paused'}</span>
+     <span className="readiness-indicator"><span className="readiness-dot" data-status={connected ? 'ready' : 'unknown'}/>{connected ? 'Live Updates' : 'Live Updates Paused'}</span>
      {data.readiness.map(check => check.status === 'ready'
       ? <span className="readiness-indicator" key={check.id} title={check.detail}>
-       <span className={'readiness-dot ' + check.status}/>{check.label}: {readinessStatuses[check.status]}
+       <span className="readiness-dot" data-status={check.status}/>{check.label}: {readinessStatuses[check.status]}
       </span>
       : <details className="readiness-disclosure" key={check.id} name="workspace-readiness">
        <summary className="readiness-indicator">
-        <span className={'readiness-dot ' + check.status}/>{check.label}: {readinessStatuses[check.status]}
+        <span className="readiness-dot" data-status={check.status}/>{check.label}: {readinessStatuses[check.status]}
         <ChevronRight className="readiness-chevron" size={13} aria-hidden="true"/>
        </summary>
        <p>{check.detail}</p>

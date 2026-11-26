@@ -43,6 +43,55 @@ test('keyboard tabs and expanded inspector preserve access',async({page})=>{
  await expect(page.getByRole('tab',{name:'Evidence',exact:true})).toBeFocused();await expect(page.getByRole('tabpanel')).toHaveAttribute('aria-labelledby',await page.getByRole('tab',{name:'Evidence',exact:true}).getAttribute('id') as string);
  await page.getByRole('button',{name:'Expand Inspector'}).click();await expect(page.getByRole('tabpanel')).toBeVisible();await page.getByRole('button',{name:'Restore Board'}).click();await expect(page.getByRole('heading',{name:'Flight Board'})).toBeVisible();
 });
+
+test('narrow navigation and readiness errors remain accessible', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await mock(page, { ...snapshot, mentatSessionMonitoring: true, readiness: [
+    { id: 'codex', label: 'Codex', status: 'error', detail: 'Codex connection failed' },
+  ] });
+  await page.goto('/?view=all');
+  const sidebar = page.locator('.sidebar');
+  const toggle = sidebar.getByRole('button', { name: 'Navigation', exact: true });
+  const settings = sidebar.getByRole('link', { name: 'Settings', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(settings).toBeHidden();
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  for (const name of ['Settings', 'Mentat Session', 'Clamp']) {
+    const link = sidebar.getByRole('link', { name, exact: true });
+    await link.scrollIntoViewIfNeeded();
+    await expect(link).toBeInViewport({ ratio: 1 });
+  }
+  await settings.focus();
+  await page.keyboard.press('Escape');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+  await expect(settings).toBeHidden();
+  await toggle.click();
+  await page.locator('main').click({ position: { x: 4, y: 120 } });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(settings).toBeHidden();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  const readiness = page.locator('.readiness-disclosure').filter({ hasText: 'Codex' });
+  const dot = readiness.locator('.readiness-dot');
+  const box = await dot.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.width).toBeLessThanOrEqual(10);
+  expect(box!.height).toBeLessThanOrEqual(10);
+  await readiness.locator('summary').click();
+  await expect(readiness.getByText('Codex connection failed')).toBeVisible();
+
+  await page.setViewportSize({ width: 720, height: 800 });
+  await expect(toggle).toBeVisible();
+  await expect(settings).toBeHidden();
+  await page.setViewportSize({ width: 721, height: 800 });
+  await expect(toggle).toBeHidden();
+  await expect(settings).toBeVisible();
+  await expect(sidebar.getByRole('link', { name: 'Mentat Session', exact: true })).toBeVisible();
+  await expect(sidebar.getByRole('link', { name: 'Clamp', exact: true })).toBeVisible();
+});
 test('settings defaults, pending save and stale success feedback',async({page})=>{
  await mock(page,{...snapshot,settings:{...snapshot.settings,model:'',effort:''}});
  let release!:()=>void;const gate=new Promise<void>(r=>release=r);

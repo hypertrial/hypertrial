@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -16,6 +16,81 @@ async function login(req:ReturnType<typeof setup>['req']){const response=await r
 describe('local API',()=>{
   it('requires a one-use bootstrap, exact host and CSRF on mutations',async()=>{const {server,req}=setup();try{expect((await req('/api/v1/state')).status).toBe(401);const {cookie,csrf}=await login(req);expect((await req('/api/v1/session',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({token:'test-launch-token'})})).status).toBe(401);expect((await req('/api/v1/state',{headers:{host:'localhost:4310',cookie}})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','content-type':'application/json'},body:'{}'})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'},body:'{"concurrency":3}'})).status).toBe(200);}finally{server.close();}});
   it('registers a real repository and refuses task execution without a verified sandbox',async()=>{const repo=temp();const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'});git('init');git('config','user.name','Test');git('config','user.email','test@example.com');writeFileSync(join(repo,'file'),'fixture');git('add','file');git('commit','-m','initial');const {server,req}=setup();try{const {cookie,csrf}=await login(req);const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};const response=await req('/api/v1/projects',{method:'POST',headers,body:JSON.stringify({path:repo})});expect(response.status).toBe(201);const project=await response.json() as {id:string};const task=await req('/api/v1/tasks',{method:'POST',headers,body:JSON.stringify({projectId:project.id,title:'Example',goal:'Do work'})});expect(task.status).toBe(503);expect((await task.json() as {error:string}).error).toBeTruthy();expect(server.service.all('task')).toEqual([]);expect(git('status','--porcelain').toString()).toBe('');}finally{server.close();}});
+  it('authenticates readiness and rejects invalid or stale baseline scopes without saving a task',async()=>{
+    const {server,req}=setup(); try {
+      const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',runner:'docker',digest,claims:[]}};
+      server.service.put('project','p',project);
+      vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project);
+      expect((await req('/api/v1/projects/p/readiness')).status).toBe(401);
+      const {cookie,csrf}=await login(req);
+      expect(await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json()).toMatchObject({status:'unknown',base,digest});
+      const baseline=(body:string)=>req('/api/v1/projects/p/baseline',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf},body});
+      expect((await baseline(' \n ')).status).toBe(400);
+      const response=await baseline(JSON.stringify({base,digest:'c'.repeat(64),runner:'docker'}));
+      expect(response.status).toBe(409);expect(server.service.all('task')).toEqual([]);
+    } finally {server.close();}
+  });
+  it('accepts only scoped doctor results and handles failed or malformed output',async()=>{
+    const dir=temp(), bin=join(dir,'mentat'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
+    const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',runner:'docker',digest,claims:[]}};
+    const service=new CockpitService({dataDir:temp(),mentatBin:bin});
+    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
+    try {
+      service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
+      const report={schema_version:2,status:'pass',repo,base,runner:'docker',contract_digest:digest,runtime:{},tools:{}};
+      output(report);expect(await service.projectReadiness('p')).toMatchObject({status:'ready'});
+      output({...report,tools:{z3:{error:'missing'}}});expect(await service.projectReadiness('p')).toMatchObject({status:'blocked'});
+      output({...report,contract_digest:'c'.repeat(64)});expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
+      output({...report,status:'incomplete',detail:'Install Docker\nthen retry'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'blocked',detail:'Install Docker then retry'});
+      output({schema_version:2,status:'incomplete',detail:'Docker unavailable'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown', detail:expect.stringContaining('pinned verifier image')});
+      output({schema_version:2,status:'incomplete',detail:'Mentat requires a dedicated local Unix-socket Docker context'},2);
+      expect(await service.projectReadiness('p')).toMatchObject({status:'unknown',detail:expect.stringContaining('Start the dedicated Colima profile')});
+      output({schema_version:2,status:'incomplete',detail:'Pinned Docker image is unavailable. Run docker --context colima-mentat pull example.invalid/private-image'},2);
+      const imageResult=await service.projectReadiness('p');
+      expect(imageResult).toMatchObject({status:'unknown',detail:expect.stringContaining('Make the pinned verifier image available')});
+      expect(imageResult.detail).not.toContain('example.invalid');
+      writeFileSync(bin,'#!/bin/sh\nprintf broken\n');chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
+    } finally {service.close();}
+  });
+  it('lets the active Mentat doctor clean up when Cockpit stops',async()=>{
+    const dir=temp(), bin=join(dir,'mentat'), marker=join(dir,'signal');
+    const project={id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'needs-approval',runner:'docker',digest:'b'.repeat(64),claims:[]}};
+    writeFileSync(bin,`#!/usr/bin/env node
+const { writeFileSync } = require('node:fs');
+const marker = ${JSON.stringify(marker)};
+process.on('SIGINT', () => { writeFileSync(marker, 'interrupted'); process.exit(130); });
+writeFileSync(marker, 'started');
+setInterval(() => {}, 1000);
+`,{mode:0o700});
+    const service=new CockpitService({dataDir:temp(),mentatBin:bin});
+    try {
+      service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
+      const readiness=service.projectReadiness('p');
+      await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('started'));
+      service.close();
+      await expect(readiness).resolves.toMatchObject({status:'unknown'});
+      await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('interrupted'));
+    } finally {service.close();}
+  });
+  it('returns the same in-flight baseline for simultaneous requests for the same scope',async()=>{
+    const {server}=setup();
+    const service=server.service, base='a'.repeat(40), digest='b'.repeat(64), runner='docker' as const;
+    const project={id:'p',name:'Fixture',path:temp(),baseRevision:base,contract:{status:'approved',runner,digest,claims:[]}};
+    try {
+      service.put('project','p',project);
+      vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
+      const bridge=vi.spyOn(service.bridge,'call').mockImplementation(async method=>{
+        if(method==='project.inspect') return project.contract;
+        if(method==='verification.start') return {};
+        throw new Error(`Unexpected ${method}`);
+      });
+      const scope={base,digest,runner};
+      const [first, second]=await Promise.all([service.baseline('p',scope),service.baseline('p',scope)]);
+      expect(first.id).toBe(second.id);
+      expect(bridge.mock.calls.filter(([method])=>method==='verification.start')).toHaveLength(1);
+      expect(service.all('task')).toMatchObject([{id:first.id,baselineScope:scope,status:'verifying'}]);
+    } finally {server.close();}
+  });
   it('ends event streams and releases their subscriptions when the app closes',async()=>{
     const {server,req}=setup();const {cookie}=await login(req);
     const response=await req('/api/v1/events',{headers:{cookie}});const reader=response.body!.getReader();
