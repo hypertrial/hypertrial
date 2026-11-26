@@ -176,4 +176,10 @@ test('keeps current task scope available during long reviews and readable at 320
  await page.keyboard.press('Enter');
  await expect(disclosure.getByText(runId, { exact: true })).toBeVisible();
  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+ await page.setViewportSize({ width: 1280, height: 680 });
+ const sticky = page.locator('.console-sticky');
+ await expect(sticky).toHaveCSS('position', 'static');
+ await page.getByRole('link', { name: 'Operations', exact: true }).click();
+ await expect(sticky).toHaveCSS('position', 'sticky');
 });

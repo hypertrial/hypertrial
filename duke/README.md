@@ -12,10 +12,10 @@ Prerequisites:
 
 - Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
 - **Codex CLI 0.153.4**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
-- The bridge-enabled Mentat wheel pinned by source revision and SHA-256 for this pairing. The package version alone is insufficient to identify the wheel.
+- The Mentat wheel pinned by source revision and SHA-256 in the RC2 release manifest. Cockpit requires scoped evidence and durable review decisions at startup.
 - A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
 
-From the pinned Mentat checkout, set `MENTAT_WHEEL` and `MENTAT_ENV` to absolute paths and use the wheel's SHA-256 from the [pairing record](docs/mentat-pairing.md) as `MENTAT_WHEEL_SHA256`.
+From the Mentat source checkout identified in the [RC2 release packet](docs/private-release.md), set `MENTAT_WHEEL` and `MENTAT_ENV` to absolute paths. Set `MENTAT_WHEEL_SHA256` to `mentat.wheelSha256` from `release-pair.json`.
 
 ```sh
 printf '%s  %s\n' "$MENTAT_WHEEL_SHA256" "$MENTAT_WHEEL" | shasum -a 256 -c &&
