@@ -119,7 +119,7 @@ test('a Requirements claim link opens and focuses the later claim after evidence
 });
 
 
-test('an older pair does not request rich evidence and keeps historical links distinct', async ({ page }) => {
+test('unavailable scoped evidence is not requested and historical links stay distinct', async ({ page }) => {
   await mock(page, { ...snapshot, tasks: [currentTask] });
   await page.route('**/api/v1/tasks/t1', route => route.fulfill({json:{...detail, task:currentTask, runHistory:runs}}));
   let inspections = 0;

@@ -5,7 +5,8 @@ import { validateBridgeResult } from '@hypertrial/contracts';
 const requiredCapabilities = [
   'initialize', 'project.inspect', 'approval.prepare', 'approval.commit',
   'verification.start', 'verification.cancel', 'operation.get', 'runs.get',
-  'evidence.export', 'evidence.compare', 'acceptance.prepare', 'acceptance.commit',
+  'evidence.export', 'evidence.compare', 'evidence.inspect', 'evidence.compareScoped',
+  'acceptance.prepare', 'acceptance.commit', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get',
 ];
 
 export class MentatBridge extends EventEmitter {
@@ -22,7 +23,6 @@ export class MentatBridge extends EventEmitter {
     if (!this.ready) this.ready = this.connect();
     const hello = await this.ready;
     if (method === 'initialize') return hello;
-    if (method.startsWith('reviewDecision.') && !['reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'].every(capability => hello.capabilities.includes(capability))) throw new Error('Mentat does not support review decisions.');
     return validateBridgeResult(method, await this.send(method, params));
   }
   private async connect() {

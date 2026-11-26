@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MentatBridge } from '../../packages/server/src/bridge';
 
 const dirs: string[] = [], bridges: MentatBridge[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const bridge of bridges.splice(0)) bridge.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-const capabilities = ['initialize', 'specification.get', 'runs.list', 'project.inspect', 'approval.prepare', 'approval.commit', 'verification.start', 'verification.cancel', 'operation.get', 'runs.get', 'acceptance.prepare', 'acceptance.commit', 'evidence.export', 'evidence.compare'];
+const capabilities = ['initialize', 'specification.get', 'runs.list', 'project.inspect', 'approval.prepare', 'approval.commit', 'verification.start', 'verification.cancel', 'operation.get', 'runs.get', 'acceptance.prepare', 'acceptance.commit', 'evidence.export', 'evidence.compare', 'evidence.inspect', 'evidence.compareScoped', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'];
 function fixture(hello: unknown, response: string) {
   const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-')); dirs.push(dir);
   const bin = join(dir, 'bridge');
@@ -20,20 +20,27 @@ describe('Mentat bridge transport', () => {
     const bridge = fixture({ ...validHello, capabilities: [...capabilities, 'future.method'] }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
     await expect(bridge.call('project.inspect')).resolves.toMatchObject({ status: 'approved', runner: 'host' });
   });
-  it('exposes optional capabilities only after a valid handshake and clears them on disconnect', async () => {
-    const newer = fixture({...validHello, capabilities:[...capabilities, 'evidence.inspect', 'evidence.compareScoped']}, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
-    expect(newer.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
-    await newer.call('initialize');
-    expect(newer.supports('evidence.inspect', 'evidence.compareScoped')).toBe(true);
-    newer.close();
-    expect(newer.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
-    const older = fixture(validHello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
-    await older.call('initialize');
-    expect(older.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
+  it('exposes capabilities only after a valid handshake and clears them on disconnect', async () => {
+    const bridge = fixture(validHello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
+    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
+    await bridge.call('initialize');
+    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(true);
+    bridge.close();
+    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
+    await bridge.call('initialize');
+    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(true);
   });
-  it('refuses a bridge missing a required capability before sending operational requests', async () => {
-    const bridge = fixture({ ...validHello, capabilities: capabilities.filter(c => c !== 'runs.get') }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
-    await expect(bridge.call('project.inspect')).rejects.toThrow(/capabilit|runs\.get/i);
+  it('rejects a pre-RC2 wheel before sending operational requests', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-marker-')); dirs.push(dir);
+    const marker = join(dir, 'operational');
+    const rc2 = ['evidence.inspect', 'evidence.compareScoped', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'];
+    const bridge = fixture({ ...validHello, capabilities: capabilities.filter(c => !rc2.includes(c)) }, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called')`);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/missing required capabilities.*evidence\.inspect/);
+    expect(existsSync(marker)).toBe(false);
+  });
+  it.each(['runs.get', 'evidence.inspect', 'evidence.compareScoped', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'])('rejects a bridge missing %s', async missing => {
+    const bridge = fixture({ ...validHello, capabilities: capabilities.filter(c => c !== missing) }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(`missing required capabilities: ${missing}`);
   });
   it.each([
     { version: 2, instanceId: 'fixture', capabilities },
