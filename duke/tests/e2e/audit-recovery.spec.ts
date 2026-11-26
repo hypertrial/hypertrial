@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { snapshot } from '../fixtures/ui';
+import { detail, mock, snapshot } from '../fixtures/ui';
 
 for (const revertRunner of [false, true]) test(`a stale settings tab preserves the host runner when its runner was ${revertRunner ? 'reverted' : 'untouched'}`, async ({ context }) => {
   const stale = await context.newPage();
@@ -97,7 +97,7 @@ test('a refreshed summary keeps later pages pinned to their original snapshot', 
     if (path === '/events') return route.abort();
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'fixture' } });
     if (path === '/state') return route.fulfill({ json: { ...snapshot, mentatSessionMonitoring: true } });
-    if (path === '/mentat-session') return route.fulfill({ json: { status: 'available', snapshotId: current, serverId: 'server', storeId: 'store', sessionId: 'session', observedAt: 1806080400, expiresAt: 2806080430, revision: 'revision', base: 'base', lifecycle: 'running', controller: 'available', freshness: 'current', counts: { jobs: rows[current].length, findings: 0, evidence: 0 } } });
+    if (path === '/mentat-session') return route.fulfill({ json: { status: 'available', snapshotId: current, serverId: 'server', storeId: 'store', sessionId: 'session', observedAt: 1806080400, expiresAt: 2806080430, revision: `${current}-revision`, base: 'base', lifecycle: 'running', controller: 'available', freshness: 'current', counts: { jobs: rows[current].length, findings: 0, evidence: 0 } } });
     if (path === '/mentat-session/jobs') {
       const id = url.searchParams.get('snapshot') as 'before' | 'after';
       const offset = Number(url.searchParams.get('offset'));
@@ -114,12 +114,15 @@ test('a refreshed summary keeps later pages pinned to their original snapshot', 
   await expect(page.getByText('job c', { exact: true })).toBeVisible();
   current = 'after';
   await page.clock.runFor(5500);
-  await expect(page.getByRole('button', { name: 'Jobs 7' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Jobs 6' })).toBeVisible();
+  await expect(page.getByLabel('Session summary')).toContainText('before-revision');
   await expect(page.getByText('job c', { exact: true })).toBeVisible();
   expect(requested).toContain('before:2');
   expect(requested).not.toContain('after:2');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await expect(page.getByText('job new', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('Session summary')).toContainText('after-revision');
+  await expect(page.getByRole('button', { name: 'Jobs 7' })).toBeVisible();
   expect(requested).toContain('before:4');
   expect(requested).toContain('after:0');
   expect(requested).not.toContain('after:4');
@@ -195,3 +198,60 @@ for (const cookieEstablished of [false, true]) {
     if (!cookieEstablished) expect(posts[1]).toEqual(posts[0]);
   });
 }
+
+for (const succeeds of [true, false]) test(`a pending message ${succeeds ? 'success' : 'failure'} preserves newer direction`, async ({ page }) => {
+  let release!: () => void, received!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { received = resolve; });
+  const sent: unknown[] = [];
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'fixture' } });
+    if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
+    if (path.endsWith('/tasks/t1/message')) { sent.push(route.request().postDataJSON()); received(); await gate; return route.fulfill(succeeds ? { json: { sent: true } } : { status: 503, json: { error: 'Send failed' } }); }
+    if (path.endsWith('/tasks/t1')) return route.fulfill({ json: detail });
+    return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
+  });
+  try {
+    await page.goto('/tasks/t1');
+    await page.getByRole('button', { name: 'Start Follow-Up' }).click();
+    const input = page.getByLabel('Direction for the task');
+    await input.fill('First direction');
+    await page.getByRole('button', { name: 'Send Message' }).click();
+    await started; await input.fill('Newer direction');
+    const response = page.waitForResponse('**/tasks/t1/message'); release(); await response;
+    await expect(page.getByRole('button', { name: 'Send Message' })).toBeEnabled();
+    await expect(input).toHaveValue('Newer direction');
+    if (!succeeds) await expect(page.getByText('Send failed')).toBeVisible();
+    expect(sent).toEqual([{ text: 'First direction' }]);
+  } finally { release(); }
+});
+
+test('command palette Overview opens the board after visiting a project', async ({ page }) => {
+  await mock(page); await page.goto('/projects/p1');
+  await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
+  await page.keyboard.press('Meta+k');
+  await page.getByRole('dialog', { name: 'Jump To' }).getByRole('button', { name: 'Overview' }).click();
+  await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
+  await expect(page).toHaveURL(/\/$/);
+});
+
+test('returning to the first page adopts the latest session and activity', async ({ page }) => {
+  await page.clock.install(); let current = 'old'; let summaries = 0;
+  await page.route('**/api/v1/**', async route => {
+    const url = new URL(route.request().url()), path = url.pathname.replace('/api/v1', '');
+    if (path === '/events') return route.abort();
+    if (path === '/session') return route.fulfill({ json: { csrfToken: 'fixture' } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, mentatSessionMonitoring: true } });
+    if (path === '/mentat-session') { summaries++; return route.fulfill({ json: { status: 'available', snapshotId: current, serverId: 'server', storeId: 'store', sessionId: 'session', observedAt: 1806080400, expiresAt: 2806080430, revision: `${current}-revision`, base: 'base', lifecycle: 'running', controller: 'available', freshness: 'current', counts: { jobs: current === 'old' ? 3 : 4, findings: 0, evidence: 0 } } }); }
+    if (path === '/mentat-session/jobs') { const id = url.searchParams.get('snapshot'), offset = Number(url.searchParams.get('offset')); return route.fulfill({ json: { snapshotId: id, resource: 'jobs', offset, total: id === 'old' ? 3 : 4, nextOffset: offset === 0 ? 2 : null, items: [{ id: `${id}-job-${offset}`, unavailableFields: [] }] } }); }
+    return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
+  });
+  await page.goto('/mentat-session'); await expect(page.getByText('old-job-0')).toBeVisible();
+  await page.getByRole('button', { name: 'Next', exact: true }).click(); await expect(page.getByText('old-job-2')).toBeVisible();
+  current = 'new'; await page.clock.runFor(5500); await expect.poll(() => summaries).toBeGreaterThan(1);
+  await expect(page.getByLabel('Session summary')).toContainText('old-revision'); await expect(page.getByRole('button', { name: 'Jobs 3' })).toBeVisible();
+  await page.getByRole('button', { name: 'Previous' }).click();
+  await expect(page.getByText('new-job-0')).toBeVisible(); await expect(page.getByLabel('Session summary')).toContainText('new-revision'); await expect(page.getByRole('button', { name: 'Jobs 4' })).toBeVisible();
+});

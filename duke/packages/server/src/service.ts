@@ -389,7 +389,7 @@ export class CockpitService {
       const head = await git(task.worktreePath!, 'rev-parse', 'HEAD^{commit}');
       if (this.closed) return;
       this.put('captureIntent', id, { head });
-      const candidate = await captureCandidate(this.project(task.projectId).path, task.worktreePath!, task.id);
+      const candidate = await captureCandidate(this.project(task.projectId).path, task.worktreePath!, task.id, task.candidateRevision ?? task.baseRevision, head);
       if (this.closed) return;
       task = this.task(id);
       if (candidate) { task.candidateRevision = candidate; task.assurance = { ...emptyAssurance(), status: 'pending', freshness: 'current', revision: candidate }; }

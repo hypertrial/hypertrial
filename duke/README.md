@@ -45,13 +45,11 @@ pnpm start
 
 Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser removes the fragment before exchanging it for a local session. If the connection fails, use **Try Again** in the same tab. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
 
-For the guided demo with Docker, prepare its pinned image first. Mentat does not pull images during verification:
+Before the guided demo, prepare its pinned image in Mentat’s Docker context. On macOS, Mentat defaults to the dedicated `colima-mentat` context. If you use another dedicated context, export `MENTAT_DOCKER_CONTEXT` before running this command and starting Cockpit.
 
 ```sh
-docker pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
+docker --context "${MENTAT_DOCKER_CONTEXT:-colima-mentat}" pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
 ```
-
-If using `MENTAT_DOCKER_CONTEXT`, pass the same context to `docker --context <name> pull …`.
 
 For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves the browser on port 5173 and proxies the API to the backend port from `PORT`, which defaults to 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
 

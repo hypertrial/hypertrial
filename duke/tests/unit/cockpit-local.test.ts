@@ -7,6 +7,28 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 
 const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
+
+test('the documented demo pull uses the context selected by Mentat', () => {
+  const readme = readFileSync(resolve('README.md'), 'utf8');
+  const example = /^```sh\n(docker[^\n]* pull (alpine@sha256:[0-9a-f]{64}))\n```$/m.exec(readme);
+  assert.ok(example, 'README must include the pinned demo image pull');
+  const [, command, image] = example;
+  const bin = mkdtempSync(join(tmpdir(), 'cockpit-demo-docker-'));
+  try {
+    writeFileSync(join(bin, 'docker'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
+    for (const configuredContext of [undefined, 'colima-demo']) {
+      const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+      if (configuredContext === undefined) delete env.MENTAT_DOCKER_CONTEXT;
+      else env.MENTAT_DOCKER_CONTEXT = configuredContext;
+      const result = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', env });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trim().split('\n'), ['--context', configuredContext ?? 'colima-mentat', 'pull', image]);
+    }
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
 test('setup commits only successful installs and up rejects changed source', () => {
   const root = mkdtempSync(join(tmpdir(), 'cockpit-local-'));
   const cockpit = join(root, 'cockpit'), mentat = join(root, 'mentat'), repo = join(root, 'repo'), bin = join(root, 'bin'), profile = join(root, 'profile');

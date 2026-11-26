@@ -16,7 +16,9 @@ POST `/projects/:id/baseline` requests a verification-only task for the project'
 
 POST `/tasks/:id/recover` requires `{confirmedStopped:true}` after the operator has checked that prior processes stopped. Uncertain work is never replayed. POST `/tasks/:id/archive` toggles the archived flag on settled work. POST `/tasks/:id/cleanup` removes an archived task's managed workspace only after the service confirms it is safe to remove. Recovery, archive and cleanup reject active or otherwise ineligible tasks.
 
-Recovery reconciles only an existing canonical, registered task worktree. A new checkpoint must match its persisted pre-capture parent and Cockpit commit identity, or have an existing exact task/SHA protection ref for a legacy capture. Reconciliation pins the committed SHA idempotently and drops prior assurance when the candidate changes. It never commits dirty files, creates a missing worktree, or replays verification. An unproven changed HEAD returns HTTP 409 and remains interrupted; shutdown during recovery returns HTTP 503. A missing workspace with unfinished capture intent remains quarantined until the workspace is restored. Queued verification intent and its host consent are discarded on restart, cancellation and fresh coding direction. Internal capture intent survives restart until reconciliation succeeds.
+Capture checks the shared Git configuration and the registered task worktree’s attributes. A clean task HEAD that advances beyond the previous candidate or base receives a Cockpit checkpoint with the same tree.
+
+Recovery reconciles only an existing canonical, registered task worktree. A new checkpoint must match its persisted pre-capture parent and Cockpit commit identity, or have an existing exact task/SHA protection ref for a legacy capture. Reconciliation pins the committed SHA idempotently and drops prior assurance when the candidate changes. It never commits dirty files, creates a missing worktree, or replays verification. An unproven changed HEAD returns HTTP 409 and preserves the workspace, intent and interrupted state. This includes an advanced pre-capture HEAD that never became a checkpoint. Shutdown during recovery returns HTTP 503. A missing workspace with unfinished capture intent remains quarantined until the workspace is restored. Queued verification intent and its host consent are discarded on restart, cancellation and fresh coding direction. Internal capture intent survives restart until reconciliation succeeds.
 
 POST `/projects/:id/approval/prepare` and POST `/tasks/:id/accept/prepare` return `DecisionReview`. POST `/projects/:id/approval` and POST `/tasks/:id/accept` submit `decisionSchema`; each exact reviewed scope is revalidated by Mentat. POST `/tasks/:id/export` returns `{downloadUrl}` for an authenticated download. GET `/tasks/:id/compare?run=...&against=...` requests an authoritative Mentat comparison. The optional `against` pins the current endpoint and a mismatch returns 409.
 
@@ -69,9 +71,9 @@ Authenticated, no-store `GET /api/v1/mentat-session` returns an available
 session and an expiring snapshot ID, or a sanitized unavailable/not-configured
 status. `GET /api/v1/mentat-session/{jobs|findings|evidence}?snapshot=ID&offset=0`
 returns at most 25 projected items from that snapshot. A 409 means the client
-must acquire a fresh snapshot and reset pagination. Cockpit keeps the snapshot ID
-used on the first page when requesting later pages. Returning to the first page
-uses the latest snapshot. Unknown or expired snapshots and changed server
+must acquire a fresh snapshot and reset pagination. Cockpit keeps the first
+page’s snapshot ID, summary, and counts when displaying later pages. Returning
+to the first page uses the latest snapshot. Unknown or expired snapshots and changed server
 generations require a reset. These projections contain only
 allowlisted fields. Evidence shows the status recorded by Mentat, and Cockpit
 labels source-proof qualification details as unavailable in this view.

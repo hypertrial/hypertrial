@@ -173,6 +173,59 @@ describe('service regression contracts', () => {
     expect(r.git('show', `${current.candidateRevision}:file`)).toBe('candidate'); expect(r.git('rev-parse', 'HEAD')).toBe(originalHead); expect(r.git('status', '--porcelain')).toBe(before); expect(readFileSync(join(r.path, 'file'), 'utf8')).toBe('local dirty\n'); expect(readFileSync(join(r.path, 'untracked'), 'utf8')).toBe('keep\n');
     const call = bridge.calls.find(c => c.method === 'verification.start')!; expect(call.params.revision).toBe(current.candidateRevision); expect(call.params.base).toBe(originalHead);
   });
+  it('captures and verifies committed first and follow-up turns without touching the source checkout', async () => {
+    const r = repo(); writeFileSync(join(r.path, 'file'), 'source dirty\n'); writeFileSync(join(r.path, 'untracked'), 'preserve\n');
+    const base = r.git('rev-parse', 'HEAD'), status = r.git('status', '--porcelain');
+    const { s, bridge } = service(), p = await s.addProject(r.path);
+    const t = await s.createTask({ projectId: p.id, title: 'Committed work', goal: 'Implement' });
+    await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('running'));
+    const first = FakeCodex.instances[0], workspace = first.options.cwd;
+    const commit = (contents: string) => { writeFileSync(join(workspace, 'file'), contents); r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'Codex commit'); return r.git('-C', workspace, 'rev-parse', 'HEAD'); };
+    const firstHead = commit('first committed\n'); first.options.onCompleted({ status: 'completed' });
+    await vi.waitFor(() => expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(1), { timeout: 10000 });
+    const firstCandidate = s.get<any>('task', t.id).candidateRevision;
+    expect(firstCandidate).not.toBe(firstHead); expect(r.git('rev-parse', `${firstCandidate}^`)).toBe(firstHead);
+    expect(r.git('rev-parse', `refs/cockpit/tasks/${t.id}/${firstCandidate}`)).toBe(firstCandidate);
+    expect(bridge.calls.filter(c => c.method === 'verification.start')[0].params).toMatchObject({ base, revision: firstCandidate });
+    s.put('task', t.id, { ...s.get<any>('task', t.id), status: 'review' });
+    await s.message(t.id, 'Follow up');
+    await vi.waitFor(() => expect(FakeCodex.instances).toHaveLength(2));
+    await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('running'));
+    const secondHead = commit('follow-up committed\n'); FakeCodex.instances[1].options.onCompleted({ status: 'completed' });
+    await vi.waitFor(() => expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(2), { timeout: 10000 });
+    const candidate = s.get<any>('task', t.id).candidateRevision;
+    expect(candidate).not.toBe(secondHead); expect(r.git('rev-parse', `${candidate}^`)).toBe(secondHead);
+    expect(r.git('merge-base', '--is-ancestor', firstCandidate, candidate)).toBe('');
+    expect(r.git('show', `${candidate}:file`)).toBe('follow-up committed');
+    expect(bridge.calls.filter(c => c.method === 'verification.start')[1].params).toMatchObject({ base, revision: candidate });
+    expect(r.git('rev-parse', 'HEAD')).toBe(base); expect(r.git('status', '--porcelain')).toBe(status);
+    expect(readFileSync(join(r.path, 'file'), 'utf8')).toBe('source dirty\n'); expect(readFileSync(join(r.path, 'untracked'), 'utf8')).toBe('preserve\n');
+  });
+  it('validates worktree attributes independently of unstaged source checkout edits', async () => {
+    const r = repo(), { s } = service(), id = 'independent-attributes';
+    const attributes = join(r.path, '.gitattributes');
+    writeFileSync(attributes, 'file text\n'); r.git('add', '.gitattributes'); r.git('commit', '-qm', 'Track attributes');
+    const base = r.git('rev-parse', 'HEAD');
+    const workspace = (await gitModule.createWorktree(r.path, base, s.dataDir, id)).path;
+    rmSync(attributes);
+    writeFileSync(join(workspace, 'file'), 'candidate\n');
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id, base, base))!;
+    expect(r.git('show', `${checkpoint}:file`)).toBe('candidate');
+    expect(await gitModule.recoverCheckpoint(r.path, base, s.dataDir, id, undefined, { head: base })).toBe(checkpoint);
+    expect(r.git('status', '--porcelain')).toBe('D .gitattributes');
+  });
+  it('does not manufacture a no-op checkpoint and rejects rewritten task history', async () => {
+    const r = repo(), { s } = service(), base = r.git('rev-parse', 'HEAD'), id = 'capture-boundary';
+    const workspace = (await gitModule.createWorktree(r.path, base, s.dataDir, id)).path;
+    expect(await gitModule.captureCandidate(r.path, workspace, id, base, base)).toBeUndefined();
+    writeFileSync(join(workspace, 'file'), 'candidate\n');
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id, base, base))!;
+    r.git('-C', workspace, 'reset', '--hard', base);
+    writeFileSync(join(workspace, 'file'), 'rewritten\n'); r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'rewritten');
+    const rewritten = r.git('-C', workspace, 'rev-parse', 'HEAD');
+    await expect(gitModule.captureCandidate(r.path, workspace, id, checkpoint, rewritten)).rejects.toThrow();
+    expect(r.git('-C', workspace, 'rev-parse', 'HEAD')).toBe(rewritten);
+  });
   it('does not start native work or write a closed database when shutdown races worktree creation', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path); let release!: () => void, prepared!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { prepared = resolve; });
@@ -424,7 +477,7 @@ describe('verification intent and capture recovery', () => {
     const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
     writeFileSync(join(workspace, 'file'), 'new contents\n');
     let head: string;
-    if (kind !== 'unproven head') { head = (await gitModule.captureCandidate(r.path, workspace, id))!; if (kind === 'legacy unpinned checkpoint') r.git('update-ref', '-d', `refs/cockpit/tasks/${id}/${head}`); }
+    if (kind !== 'unproven head') { head = (await gitModule.captureCandidate(r.path, workspace, id, rev, rev))!; if (kind === 'legacy unpinned checkpoint') r.git('update-ref', '-d', `refs/cockpit/tasks/${id}/${head}`); }
     else { r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'Unrelated user commit'); head = r.git('-C', workspace, 'rev-parse', 'HEAD'); s.put('captureIntent', id, { head: rev }); }
     s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
@@ -444,12 +497,31 @@ describe('verification intent and capture recovery', () => {
     expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
   });
 
+  it('keeps an advanced pre-capture HEAD interrupted when no checkpoint was committed', async () => {
+    const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path);
+    const base = r.git('rev-parse', 'HEAD'), id = 'uncheckpointed';
+    const workspace = (await gitModule.createWorktree(r.path, base, s.dataDir, id)).path;
+    writeFileSync(join(workspace, 'file'), 'first candidate\n');
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id, base, base))!;
+    writeFileSync(join(workspace, 'file'), 'committed follow-up\n');
+    r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'Follow-up work');
+    const head = r.git('-C', workspace, 'rev-parse', 'HEAD');
+    s.put('task', id, { id, projectId: p.id, model: 'codex', status: 'interrupted', baseRevision: base, worktreePath: workspace, candidateRevision: checkpoint, assurance: { status: 'pass', revision: checkpoint, freshness: 'historical', eligible: false, accepted: false, claims: [] } });
+    s.put('quarantine', id, true); s.put('captureIntent', id, { head });
+    await expect(s.recover(id, true)).rejects.toMatchObject({ status: 409 });
+    expect(s.get('task', id)).toMatchObject({ status: 'interrupted', candidateRevision: checkpoint });
+    expect(s.get('captureIntent', id)).toEqual({ head });
+    expect(s.get('quarantine', id)).toBe(true);
+    expect(r.git('-C', workspace, 'rev-parse', 'HEAD')).toBe(head);
+    expect(bridge.calls.some(call => call.method === 'verification.start')).toBe(false);
+  });
+
   it('refuses capture recovery if the registered workspace is on the wrong branch', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), id = 'identity';
-    const workspace = join(s.dataDir, 'workspaces', id); mkdirSync(join(s.dataDir, 'workspaces'));
-    r.git('worktree', 'add', '-b', 'wrong-branch', workspace, rev);
+    const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
     writeFileSync(join(workspace, 'file'), 'checkpoint contents\n');
-    const head = (await gitModule.captureCandidate(r.path, workspace, id))!;
+    const head = (await gitModule.captureCandidate(r.path, workspace, id, rev, rev))!;
+    r.git('-C', workspace, 'checkout', '-qb', 'wrong-branch');
     s.put('captureIntent', id, { head: rev });
     s.put('task', id, { id, projectId: p.id, model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
@@ -482,7 +554,7 @@ describe('verification intent and capture recovery', () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), id = 'missing-capture';
     const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
     writeFileSync(join(workspace, 'file'), 'checkpoint contents\n');
-    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id))!;
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id, rev, rev))!;
     const ref = `refs/cockpit/tasks/${id}/${checkpoint}`; r.git('update-ref', '-d', ref);
     s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
     s.put('captureIntent', id, { head: rev });
@@ -508,7 +580,7 @@ describe('verification intent and capture recovery', () => {
     const { s } = service(), p = await s.addProject(r.path), id = 'capture';
     const workspace = (await gitModule.createWorktree(r.path, rev, s.dataDir, id)).path;
     writeFileSync(join(workspace, 'file'), 'checkpoint contents\n');
-    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id))!;
+    const checkpoint = (await gitModule.captureCandidate(r.path, workspace, id, rev, rev))!;
     if (pinState === 'before pin') r.git('update-ref', '-d', `refs/cockpit/tasks/${id}/${checkpoint}`);
     writeFileSync(join(workspace, 'partial'), 'unfinished work\n');
     s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', effort: 'high', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });

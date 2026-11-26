@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -179,7 +179,7 @@ setInterval(() => {}, 1000);
   });
 
   it('rejects an initial coding queue identity after a completed turn and queued follow-up', async()=>{
-    const repo=temp(), dataDir=temp();
+    const repo=realpathSync(temp()), dataDir=temp();
     const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'}).toString().trim();
     git('init'); git('config','user.name','Test'); git('config','user.email','test@example.com');
     writeFileSync(join(repo,'file'),'fixture'); git('add','file'); git('commit','-m','initial'); const revision=git('rev-parse','HEAD');
