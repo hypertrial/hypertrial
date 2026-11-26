@@ -8,7 +8,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createProjectSchema, createTaskSchema, interruptSchema, decisionSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
+import { createProjectSchema, createTaskSchema, interruptSchema, decisionSchema, reviewDecisionInputSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { CockpitService, ServiceError, type ServiceOptions } from './service.js';
@@ -86,6 +86,9 @@ export function createApp(config: Config) {
  app.patch('/api/v1/settings',async c=>c.json(service.updateSettings(await body(c,settingsSchema))));
  app.post('/api/v1/projects/:id/approval/prepare',async c=>c.json(await service.prepare('approval',c.req.param('id'))));
  app.post('/api/v1/projects/:id/approval',async c=>{const input=await body<{token:string}>(c,decisionSchema);return c.json(await service.decide('approval',c.req.param('id'),input.token));});
+ app.post('/api/v1/tasks/:id/review-decision/prepare',async c=>{const input=await body<{action:'reject'|'defer'|'resume';reason?:string}>(c,reviewDecisionInputSchema);return c.json(await service.prepareReviewDecision(c.req.param('id'),input.action,input.reason));});
+ app.post('/api/v1/tasks/:id/review-decision',async c=>{const input=await body<{token:string}>(c,decisionSchema);return c.json(await service.commitReviewDecision(c.req.param('id'),input.token));});
+ app.post('/api/v1/tasks/:id/review-decision/:requestId/reconcile',async c=>c.json(await service.reconcileReviewDecision(c.req.param('id'),c.req.param('requestId'))));
  app.post('/api/v1/tasks/:id/accept/prepare',async c=>c.json(await service.prepare('acceptance',c.req.param('id'))));
  app.post('/api/v1/tasks/:id/accept',async c=>{const input=await body<{token:string}>(c,decisionSchema);return c.json(await service.decide('acceptance',c.req.param('id'),input.token));});
  app.post('/api/v1/tasks/:id/export',async c=>{const result=await service.export(c.req.param('id'));const file=join(config.dataDir,'exports',result.exportId+'.tar');await exec('/usr/bin/tar',['-cf',file,'-C',result.path,'.'],{timeout:30000});downloads.set(result.exportId,file);return c.json({downloadUrl:`/api/v1/downloads/${result.exportId}`});});

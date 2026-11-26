@@ -232,6 +232,15 @@ function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
     <p>Run <code>{run.runId}</code> · <Link to={`/tasks/${encodeURIComponent(task.id)}?tab=evidence&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
     <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptanceSource && ` · ${run.acceptanceSource}`}</small>
    </li>)}
+   {data?.reviewDecisionAttempts?.map(item => <li key={`decision:${item.requestId}`}>
+    <strong>{item.outcome === 'unknown' ? 'Decision Unconfirmed' : item.action === 'reject' ? 'Review Rejected' : item.action === 'defer' ? 'Review Deferred' : 'Review Resumed'}</strong>
+    <p>Run <code>{item.runId}</code> · Candidate <code>{item.revision}</code></p>
+    {item.receipt && <details className="console-disclosure">
+     <summary>Decision Receipt</summary>
+     {item.reason && <p>{item.reason}</p>}
+     <p>{item.receipt.actor} · <time dateTime={item.receipt.committedAt}>{date(item.receipt.committedAt)}</time></p>
+    </details>}
+   </li>)}
    {data?.controlReceipts?.map(item => <li key={item.requestId}>
     <strong>Interrupt {item.outcome === 'confirmed' ? 'Confirmed' : item.outcome === 'unknown' ? 'Unconfirmed' : 'Requested'}</strong>
     <p>{item.detail}</p>

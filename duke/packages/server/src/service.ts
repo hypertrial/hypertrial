@@ -1,8 +1,11 @@
 import Database from 'better-sqlite3';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail, ProjectRequirements, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
+import { validateBridgeResult } from '@hypertrial/contracts';
+import type { ReviewDecisionAttempt, ReviewReceipt } from '@hypertrial/contracts';
 import { MentatBridge } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
@@ -35,6 +38,7 @@ export class CockpitService {
   private taskLocks = new Set<string>();
   private evidenceRefreshedAt = 0;
   private contractPresentation = new Map<string, { base: string; path: string; read: ReturnType<typeof readContractPresentation> }>();
+  private reviewDecisions = new Map<string, { taskId: string; instanceId: string; review: any }>();
   private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview; runId?: string }>();
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
@@ -55,7 +59,7 @@ export class CockpitService {
       }).immediate();
     } catch (error) { this.db.close(); throw error; }
     this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'), options.dockerContext);
-    this.bridge.on('disconnected', () => { this.decisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
+    this.bridge.on('disconnected', () => { this.decisions.clear(); this.reviewDecisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
     this.db.prepare('DELETE FROM records WHERE kind=?').run('verifyIntent');
     for (const task of this.all<Task>('task')) {
       if (['queued', 'starting', 'running', 'waiting', 'capturing', 'verifying'].includes(task.status)) {
@@ -93,9 +97,9 @@ export class CockpitService {
     };
     this.put('taskRun', key, record);
   }
-  private scopedRecords<T>(kind: string, id: string): T[] {
+  private scopedRecords<T>(kind: string, id: string, all = false): T[] {
     const prefix = id.split('').map(char => ['\\','%','_'].includes(char) ? '\\' + char : char).join('');
-    const rows = this.db.prepare("SELECT value FROM records WHERE kind=? AND id LIKE ? ESCAPE '\\' ORDER BY rowid DESC LIMIT 100")
+    const rows = this.db.prepare("SELECT value FROM records WHERE kind=? AND id LIKE ? ESCAPE '\\' ORDER BY rowid DESC" + (all ? "" : " LIMIT 100"))
       .all(kind, prefix + ':%') as {value: string}[];
     return rows.map(row => JSON.parse(row.value) as T);
   }
@@ -252,7 +256,7 @@ export class CockpitService {
     return {
       task, messages: this.get<Message[]>('messages', id) ?? [], requests: this.requests.get(id) ?? [],
       diff: await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath),
-      controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id),
+      controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id), reviewDecisionAttempts: this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true),
     };
   }
   private controlTarget(task: Task): ControlTarget {
@@ -473,6 +477,66 @@ export class CockpitService {
     if (task) { task.assurance = result.assurance ?? (await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision })).assurance; if (this.closed) return result; task.status = task.assurance.accepted ? 'accepted' : 'review'; this.saveTask(task); }
     this.changed(); return result;
     } finally { if (task) this.taskLocks.delete(id); }
+  }
+  private reviewTarget(id: string) {
+    const task = this.task(id), project = this.project(task.projectId);
+    if (task.status !== 'review' || this.taskLocks.has(id) || !task.candidateRevision || !task.assurance.runId || task.assurance.accepted || task.assurance.freshness !== 'current' || task.assurance.revision !== task.candidateRevision || !task.assurance.contractDigest || !task.assurance.reviewDecision) throw new ServiceError('The current idle evaluation is unavailable.', 409);
+    return { task, project };
+  }
+  private sameReviewTarget(id: string, review: any) {
+    const { task, project } = this.reviewTarget(id), scope = review.evaluation.scope;
+    return task.assurance.runId === review.evaluation.runId && task.candidateRevision === review.evaluation.revision && task.baseRevision === scope.base && task.assurance.contractDigest === scope.contract_digest && project.path === scope.repo && project.contract.runner === scope.runner;
+  }
+  async prepareReviewDecision(id: string, action: 'reject' | 'defer' | 'resume', reason = '') {
+    const { task, project } = this.reviewTarget(id);
+    const status = task.assurance.reviewDecision!.status;
+    if ((action === 'resume' ? status !== 'defer' : status !== 'pending') || this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true).some(item => item.runId === task.assurance.runId && item.outcome === 'unknown')) throw new ServiceError('The review decision is unavailable or its previous outcome is unknown.', 409);
+    const hello = await this.bridge.call('initialize');
+    const requestId = randomUUID();
+    const result = validateBridgeResult('reviewDecision.prepare', await this.bridge.call('reviewDecision.prepare', { ...this.scope(project, task), runId: task.assurance.runId, action, reason, requestId, hostConsent: project.contract.runner === 'host' }));
+    if (!('token' in result) || result.requestId !== requestId || result.action !== action || result.reason !== reason || !this.sameReviewTarget(id, result)) throw new ServiceError('Mentat returned a different evaluation.', 409);
+    const currentHello = await this.bridge.call('initialize');
+    if (currentHello.instanceId !== hello.instanceId || !this.sameReviewTarget(id, result)) throw new ServiceError('The producer or evaluation changed.', 409);
+    this.reviewDecisions.set(result.token, { taskId: id, instanceId: hello.instanceId, review: result });
+    return result;
+  }
+  async commitReviewDecision(id: string, token: string) {
+    const pending = this.reviewDecisions.get(token); this.reviewDecisions.delete(token);
+    if (!pending || pending.taskId !== id || Date.parse(pending.review.expiresAt) <= Date.now() || !this.sameReviewTarget(id, pending.review) || this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true).some(item => item.runId === pending.review.evaluation.runId && item.outcome === 'unknown')) throw new ServiceError('The review expired or changed.', 409);
+    const hello = await this.bridge.call('initialize');
+    if (hello.instanceId !== pending.instanceId || !this.sameReviewTarget(id, pending.review)) throw new ServiceError('The producer or evaluation changed.', 409);
+    const review = pending.review;
+    const attempt: ReviewDecisionAttempt = { requestId: review.requestId, runId: review.evaluation.runId, revision: review.evaluation.revision, action: review.action, reason: review.reason, outcome: 'unknown', evaluation: review.evaluation };
+    this.taskLocks.add(id);
+    try {
+      this.put('reviewDecision', id + ':' + attempt.requestId, attempt); this.changed();
+      const result = validateBridgeResult('reviewDecision.commit', await this.bridge.call('reviewDecision.commit', { token }));
+      this.taskLocks.delete(id);
+      return await this.recordReviewReceipt(id, attempt, result.receipt, review.evaluation);
+    } finally { this.taskLocks.delete(id); }
+  }
+  private async recordReviewReceipt(id: string, attempt: ReviewDecisionAttempt, receipt: ReviewReceipt, evaluation?: unknown) {
+    if (receipt.requestId !== attempt.requestId || receipt.evaluation.runId !== attempt.runId || receipt.evaluation.revision !== attempt.revision || receipt.action !== attempt.action || receipt.reason !== attempt.reason || !isDeepStrictEqual(receipt.evaluation, evaluation ?? attempt.evaluation)) throw new ServiceError('Mentat returned a mismatched receipt.', 409);
+    if (this.closed) return { receipt };
+    this.put('reviewDecision', id + ':' + attempt.requestId, { ...attempt, outcome: 'confirmed', receipt }); this.changed();
+    const task = this.task(id);
+    if (task.status === 'review' && task.assurance.freshness === 'current' && task.assurance.runId === attempt.runId && task.candidateRevision === attempt.revision && task.baseRevision === attempt.evaluation.scope.base && task.assurance.contractDigest === attempt.evaluation.scope.contract_digest && this.project(task.projectId).path === attempt.evaluation.scope.repo && this.project(task.projectId).contract.runner === attempt.evaluation.scope.runner && !this.taskLocks.has(id)) {
+      try {
+        const result = await this.bridge.call('runs.get', { runId: attempt.runId, revision: attempt.revision });
+        if (this.closed) return { receipt };
+        const current = this.task(id);
+        if (result.record?.kind === 'project-verification' && result.record.run_id === attempt.runId && result.record.revision === attempt.revision && result.record.repo === attempt.evaluation.scope.repo && result.record.base === attempt.evaluation.scope.base && result.record.runner === attempt.evaluation.scope.runner && result.record.contract_digest === attempt.evaluation.scope.contract_digest && isDeepStrictEqual(result.record.approval, attempt.evaluation.approval) && result.assurance.runId === attempt.runId && result.assurance.revision === attempt.revision && result.assurance.base === attempt.evaluation.scope.base && result.assurance.contractDigest === attempt.evaluation.scope.contract_digest && current.status === 'review' && current.assurance.freshness === 'current' && current.assurance.runId === attempt.runId && current.candidateRevision === attempt.revision && current.baseRevision === attempt.evaluation.scope.base && current.assurance.contractDigest === attempt.evaluation.scope.contract_digest && this.project(current.projectId).path === attempt.evaluation.scope.repo && this.project(current.projectId).contract.runner === attempt.evaluation.scope.runner && !this.taskLocks.has(id)) { current.assurance = result.assurance; this.saveTask(current); }
+      } catch { /* Receipt remains authoritative even when refresh is unavailable. */ }
+    }
+    return { receipt };
+  }
+  async reconcileReviewDecision(id: string, requestId: string) {
+    this.task(id);
+    const attempt = this.get<ReviewDecisionAttempt>('reviewDecision', id + ':' + requestId);
+    if (!attempt) throw new ServiceError('Review decision request not found.', 404);
+    if (attempt.receipt) return { receipt: attempt.receipt };
+    const result = validateBridgeResult('reviewDecision.get', await this.bridge.call('reviewDecision.get', { requestId: attempt.requestId, runId: attempt.runId }));
+    return this.recordReviewReceipt(id, attempt, result.receipt);
   }
   async requirements(id: string, requestedBase?: string): Promise<ProjectRequirements> {
     const project = this.project(id), base = project.baseRevision;
