@@ -109,28 +109,36 @@ export default function FlightBoard({
           </select>
         </label>
       </div>
-      {visible.length ? <table className="flight-table" aria-label="Tasks">
-        <thead><tr>
-          <th scope="col">Task</th><th scope="col">Phase</th>
-          <th scope="col">Verification</th><th scope="col">Next Action</th>
+      {visible.length ? <table className="flight-table" role="table" aria-label="Tasks">
+        <thead role="rowgroup"><tr role="row">
+          <th scope="col" role="columnheader">Task</th><th scope="col" role="columnheader">Phase</th>
+          <th scope="col" role="columnheader">Verification</th><th scope="col" role="columnheader">Next Action</th>
         </tr></thead>
-        <tbody>{visible.map(({ task, project, action }) => {
+        <tbody role="rowgroup">{visible.map(({ task, project, action }) => {
           const query = new URLSearchParams(location.search);
           query.set('tab', action?.tab ?? 'controls');
           const freshness = evidenceFreshness(task);
           const verdict = task.assurance.status;
-          return <tr key={task.id}>
-            <td><div className="board-task-identity">
+          return <tr role="row" key={task.id}>
+            <td role="cell"><div className="board-task-identity">
               <Link aria-current={task.id === selectedId ? 'page' : undefined} onClick={onSelect} data-task-id={task.id}
                 to={'/tasks/' + encodeURIComponent(task.id) + '?' + query.toString()}
                 aria-label={action ? `${task.title}, ${action.label}` : undefined}>{task.title}</Link>
-              <small>{project?.name ?? 'Project unavailable'}{task.archived ? ' · Archived' : ''}</small>
+              <small>
+                <span className="board-project-name">{project?.name ?? 'Project unavailable'}</span>
+                {task.archived && <span className="board-archived"> · Archived</span>}
+              </small>
             </div></td>
-            <td className={'board-phase phase-' + task.status}>{taskPhase(task)}</td>
-            <td>{verdict === 'pass' && freshness !== 'current' ? <span>Pass</span> : <Status value={verdict}/>}
+            <td role="cell" className={'board-phase phase-' + task.status}>
+              <span className="board-cell-label" aria-hidden="true">Phase</span>{taskPhase(task)}
+            </td>
+            <td role="cell"><span className="board-cell-label" aria-hidden="true">Verification</span>
+              {verdict === 'pass' && freshness !== 'current' ? <span>Pass</span> : <Status value={verdict}/>}
               {['pass', 'fail', 'incomplete'].includes(verdict) && <small>{freshness}</small>}
             </td>
-            <td className={'board-action' + (action ? ' needs-attention' : '')}>{action?.label ?? '–'}</td>
+            <td role="cell" className={'board-action' + (action ? ' needs-attention' : '')}>
+              <span className="board-cell-label" aria-hidden="true">Next Action</span>{action?.label ?? '–'}
+            </td>
           </tr>;
         })}</tbody>
       </table> : <div className="quiet-state">
