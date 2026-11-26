@@ -92,7 +92,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .contract-readout-status>span{width:8px;height:8px;border-radius:50%;background:currentColor}
 .contract-readout-status.approved>span{background:var(--blue)}
 .project-page>.content-section{padding-top:12px}
-.contract-signals{margin:16px 0 0;font-size:var(--type-body)}
+.contract-signals{container:contract-signals / inline-size;margin:16px 0 0;font-size:var(--type-body)}
 .approval-claims .contract-signals{margin-top:10px}
 .contract-signal-labels,.contract-signal-row{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) 12px;gap:8px 14px;align-items:center;padding-inline:8px}
 .contract-signal-labels{color:var(--muted);font-size:var(--type-small);margin-bottom:5px}
@@ -110,12 +110,6 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .contract-chevron{justify-self:end;color:var(--muted);font-size:21px;line-height:1}
 .contract-signal[open] .contract-chevron{transform:rotate(90deg)}
 .contract-signal-detail{padding:12px 8px 16px;overflow-wrap:anywhere;font-size:var(--type-control);line-height:1.5}
-.contract-check-flow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 26px}
-.contract-check-flow.incomplete{grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}
-.contract-check-flow>div{position:relative}
-.contract-check-flow:not(.incomplete)>div+div::before{content:"";position:absolute;top:8px;left:-17px;width:6px;height:6px;border-top:1px solid var(--muted);border-right:1px solid var(--muted);transform:rotate(45deg)}
-.approval-body .contract-check-flow:not(.incomplete){grid-template-columns:minmax(0,1fr) clamp(7.5rem,16%,9rem) minmax(0,1.45fr)}
-.approval-body .contract-check-flow>div{text-wrap:pretty}
 .contract-detail-label{display:block;margin-bottom:3px;color:var(--muted);font-size:var(--type-small)}
 .contract-statement,.contract-formal pre{white-space:pre-wrap}
 .contract-formal{margin-top:12px}
@@ -124,11 +118,13 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .project-contract-details{margin:10px 0 12px;border-block:1px solid var(--line)}
 .project-contract-details>summary{padding:12px 8px;cursor:pointer;color:var(--muted);font-weight:600}
 .project-page .content-section>.notice{margin:12px 0}
-@media(max-width:600px){.contract-signal-labels,.contract-signal-row{grid-template-columns:minmax(0,1.2fr) minmax(0,.8fr) 10px;gap:8px}.contract-check-flow,.contract-check-flow.incomplete{grid-template-columns:minmax(0,1fr)}.contract-check-flow:not(.incomplete)>div+div::before{display:none}}
-@media(max-width:600px){.contract-claim{grid-template-columns:minmax(0,1fr);gap:2px}}
-@container approval-content (width < 43rem){
-  .approval-body .contract-check-flow:not(.incomplete){grid-template-columns:minmax(0,1fr)}
-  .approval-body .contract-check-flow:not(.incomplete)>div+div::before{display:none}
+@container contract-signals (width < 37.5rem) {
+  .contract-signal-labels{display:none}
+  .contract-signal-row{grid-template-columns:minmax(0,1fr) 10px;gap:8px}
+  .contract-checks>.contract-sr-only{position:static;width:auto;height:auto;margin:0;overflow:visible;clip:auto;white-space:normal;font-weight:600}
+  .contract-signal-row>.contract-checks{grid-column:1}
+  .contract-signal-row>.contract-chevron{grid-column:2;grid-row:1}
+  .contract-claim{grid-template-columns:minmax(0,1fr);gap:2px}
 }
 @container approval-content (width < 31rem){
   .approval-disclosure .review-scope div{grid-template-columns:minmax(0,1fr);gap:4px}
