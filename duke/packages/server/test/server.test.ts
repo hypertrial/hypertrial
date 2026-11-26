@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -25,6 +25,99 @@ describe('local API',()=>{
       expect((await req('/api/v1/events',{headers:{cookie}})).status).toBe(503);
       server.close();
     } finally { await reader.cancel();server.close(); }
+  });
+
+  it('reads requirements only from the registered commit and reports unmatched claims', async()=>{
+    const repo=temp(); const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'}).toString().trim();
+    git('init'); git('config','user.name','Test'); git('config','user.email','test@example.com'); mkdirSync(join(repo,'.mentat'));
+    const fas={schema_version:1,requirements:[{id:'r',area:'functional',statement:'Committed',origin:'observed',spec_path:'spec.md',citations:[{path:'README.md',revision:'a'.repeat(40),source:'overview'}],status:'unattempted'}],claims:[{id:'fas-claim',statement:'Claim',requirement_ids:['r']}]};
+    const mapping={schema_version:1,path:'.mentat/contract.json',claims:[{id:'active',statement:'Active',requirement_ids:['r'],gap:'Partial overlap only.'}]};
+    writeFileSync(join(repo,'.mentat/project-contract-links.json'),JSON.stringify(mapping));
+    writeFileSync(join(repo,'.mentat/fas.json'),JSON.stringify(fas)); git('add','.'); git('commit','-m','initial'); const base=git('rev-parse','HEAD');
+    const {server,req}=setup(); try { const {cookie}=await login(req); server.service.put('project','p',{id:'p',path:repo,baseRevision:base,contract:{runner:'host',claims:[{id:'active',statement:'Active',assumptions:[]}]}});
+      writeFileSync(join(repo,'.mentat/fas.json'),'uncommitted');
+      writeFileSync(join(repo,'.mentat/project-contract-links.json'),'uncommitted');
+      const response=await req(`/api/v1/projects/p/requirements?base=${base}`,{headers:{cookie}}); expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({status:'available',base,requirements:[{statement:'Committed',claims:[{id:'fas-claim',active:false},{id:'active',active:true,gap:'Partial overlap only.'}]}],unmatchedClaims:[{id:'fas-claim'}]});
+      expect((await req(`/api/v1/projects/p/requirements?base=${'b'.repeat(40)}`,{headers:{cookie}})).status).toBe(409);
+    } finally {server.close();}
+  });
+  it('rejects a stale acceptance token when the run changes on the same candidate',async()=>{
+    const {server}=setup(); try { const service=server.service; const revision='a'.repeat(40); const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId:'run1',revision};
+      service.put('project','p',{id:'p',path:'/repo',baseRevision:revision,contract:{runner:'host',digest:'digest',claims:[]}});
+      service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance});
+      const call=vi.spyOn(service.bridge,'call').mockResolvedValue({token:'token-123456789012345',kind:'acceptance',scope:{repo:'/repo',base:revision,revision,digest:'digest',runner:'host'},detail:'review',expiresAt:'2999-01-01T00:00:00Z'});
+      const review=await service.prepare('acceptance','t'); const task=service.get<any>('task','t'); task.assurance.runId='run2'; service.put('task','t',task);
+      await expect(service.decide('acceptance','t',review.token)).rejects.toThrow('run changed'); expect(call).toHaveBeenCalledTimes(1);
+    } finally {server.close();}
+  });
+
+  it('records interrupts once and refuses stale or conflicting intent',async()=>{
+    const {server}=setup(); try { const service=server.service; service.put('task','t',{id:'t',projectId:'p',status:'queued',baseRevision:'a'.repeat(40)});
+      const input={requestId:'request-1',expectedStatus:'queued' as const}; const receipt=await service.interrupt('t',input);
+      expect(receipt).toMatchObject({outcome:'confirmed',target:{status:'queued'}}); expect(await service.interrupt('t',input)).toEqual(receipt);
+      await expect(service.interrupt('t',{requestId:'request-1',expectedStatus:'running'})).rejects.toThrow('different interrupt intent');
+      await expect(service.interrupt('t',{requestId:'request-2',expectedStatus:'queued'})).rejects.toThrow('operation changed');
+    } finally {server.close();}
+  });
+  it('refuses delayed cancellation from an earlier queue entry on the same task', async()=>{
+    const {server}=setup();
+    try {
+      const service=server.service, revision='a'.repeat(40);
+      service.put('project','p',{id:'p',path:temp(),contract:{runner:'host'}});
+      service.put('settings','settings',{concurrency:1});
+      service.put('task','occupied',{id:'occupied',status:'running'});
+      const task={id:'queued',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision};
+      service.put('task','queued',task);
+      await service.verify('queued');
+      const target=(await service.detail('queued')).controlTarget!;
+      await service.interrupt('queued',{expectedIdentity:target.identity,requestId:'first'});
+      service.put('task','queued',task);
+      await service.verify('queued');
+      const newer=(await service.detail('queued')).controlTarget!;
+      expect(newer.identity).not.toBe(target.identity);
+      await expect(service.interrupt('queued',{expectedIdentity:target.identity,requestId:'delayed'})).rejects.toThrow('operation changed');
+      expect(service.get('task','queued')).toMatchObject({status:'queued'});
+      expect(await service.interrupt('queued',{expectedIdentity:newer.identity,requestId:'second'})).toMatchObject({outcome:'confirmed'});
+    } finally {server.close();}
+  });
+
+  it('preserves an unknown cancellation outcome and does not replay it',async()=>{
+    const {server}=setup(); try { const service=server.service; service.put('task','t',{id:'t',projectId:'p',status:'verifying'}); service.put('operation','t','op-1');
+      const call=vi.spyOn(service.bridge,'call').mockRejectedValue(new Error('connection lost'));
+      const input={requestId:'request-1',expectedStatus:'verifying' as const,expectedOperationId:'op-1'};
+      expect(await service.interrupt('t',input)).toMatchObject({outcome:'unknown',target:{operationId:'op-1'}});
+      expect(await service.interrupt('t',input)).toMatchObject({outcome:'unknown'});
+      await expect(service.interrupt('t',{...input,requestId:'another-browser'})).rejects.toThrow('already recorded for this operation');
+      expect(call).toHaveBeenCalledTimes(1);
+    } finally {server.close();}
+  });
+
+  it('keeps the accepted historical run when a later verification replaces the current result', async()=>{
+    const {server}=setup();
+    try {
+      const service=server.service, revision='a'.repeat(40), repo=temp();
+      const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId:'original-run',revision};
+      service.put('project','p',{id:'p',path:repo,baseRevision:revision,contract:{runner:'host',digest:'digest',claims:[]}});
+      service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance});
+      const review={token:'token-123456789012345',kind:'acceptance',scope:{repo,base:revision,revision,digest:'digest',runner:'host'},detail:'review',expiresAt:'2999-01-01T00:00:00Z'};
+      vi.spyOn(service.bridge,'call').mockResolvedValueOnce(review).mockResolvedValueOnce({accepted:true,assurance:{...assurance,accepted:true,acceptanceSource:'cockpit_local_operator'}});
+      await service.prepare('acceptance','t');
+      await service.decide('acceptance','t',review.token);
+      service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance:{...assurance,runId:'later-run',status:'fail'}});
+      expect((await service.detail('t')).runHistory).toMatchObject([{runId:'original-run',revision,accepted:true,acceptanceSource:'cockpit_local_operator'}]);
+    } finally {server.close();}
+  });
+
+  it('binds projected evidence to the exact run, candidate and project',async()=>{
+    const {server}=setup(); try { const service=server.service; const revision='a'.repeat(40), base='b'.repeat(40); const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId:'run',revision};
+      service.put('project','p',{id:'p',path:'/repo'}); service.put('task','t',{id:'t',projectId:'p',baseRevision:base,candidateRevision:revision,assurance});
+      const record={kind:'project-verification',run_id:'run',revision,base,repo:'/repo',status:'pass',runner:'host',artifacts:{'report.md':'digest'},tools:{z3:{version:'1',executable:'/private'}},secret:'private'};
+      const call=vi.spyOn(service.bridge,'call').mockResolvedValue({assurance,record});
+      const value=await service.evidence('t'); expect(value).toMatchObject({status:'available',record:{runner:'host',artifactNames:['report.md'],toolVersions:[{name:'z3',version:'1'}]}}); expect(JSON.stringify(value)).not.toContain('/private');
+      call.mockResolvedValue({assurance,record:{...record,run_id:'other'}}); expect(await service.evidence('t')).toMatchObject({status:'invalid'});
+      call.mockRejectedValue(new Error('unavailable')); expect(await service.evidence('t')).toMatchObject({status:'unavailable'});
+    } finally {server.close();}
   });
 
 });

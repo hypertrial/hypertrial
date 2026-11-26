@@ -2,7 +2,7 @@
 
 A local browser workbench for taking an engineering goal through Codex execution, a captured Git candidate, independent Mentat verification, and explicit human acceptance.
 
-Cockpit v0.1 runs on macOS in a desktop browser (1100px or wider). It keeps the original checkout intact, gives each coding task its own worktree, and preserves candidate commits and verification evidence locally.
+Cockpit v0.1 runs locally on macOS. Use a desktop browser for the full workspace. The project control panel also adapts to narrow browser windows. It keeps the original checkout intact, gives each coding task its own worktree, and preserves candidate commits and verification evidence locally.
 
 ## Source setup
 
@@ -44,12 +44,14 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 
 ## First workflow
 
-1. Choose **Create Demo Project**. This creates a disposable Git repository with a small clamp defect and an existing verification contract. Creating it makes no model request.
-2. In the project, scan the contract approval signal and expand a numbered claim to see its conditions, planned checks, and expected behavior. Condition numbers include the claim number, such as **Condition 2.1**. Choose **Review Contract** to review the execution scope. Expand **Verification Inputs** for the committed files and **Exact Scope** for the full revision and contract digest. After approval, run baseline verification to see the recorded violation.
-3. Choose **New Task**, select a Codex model and effort, and describe the repair. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
-4. Open the task from the board. Use **Controls** for pending requests and task actions, **Changes** for the candidate diff, **Evidence** for verification and acceptance, and **Log** for the conversation. **Review Acceptance** opens a scoped review of an eligible revision. **Export** saves its evidence locally.
+1. Choose **Create Demo Project**. This creates a disposable Git repository with a small clamp defect and a verification contract. Creating it makes no model request.
+2. Open **Contract**. Expand a claim to inspect **Given**, **Expect**, and **Checks**. Choose **Review Contract** for the exact committed inputs, runner and approval scope. In the demo, choose **Verify Baseline Without a Coding Agent** to see the recorded violation.
+3. Choose **New Task**, select a Codex model and effort, and describe the repair. **Operations** shows the task, native requests, and direction controls. The execution log is a disclosure. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
+4. Open **Changes** for the exact base-to-candidate diff and **Assurance** for independent results, provenance and acceptance. **Review Acceptance** opens an explicit review of the eligible revision. **Export** saves its evidence locally.
 
-The board shows execution phase, verification, and the next action for each task. Filter by project or by **Needs Attention**, **Active**, or **Settled**. At desktop widths of 1440px and up, the board stays beside the selected task. At narrower supported widths, use **Back to Board** to return to the same view. Open a readiness check in the top bar to see its details when it needs attention.
+The project header keeps the base, candidate, contract and observation context in sight. **Requirements** shows recorded provenance, linked claims and gaps. **Attention** links to the scope that needs inspection. **History** keeps the runs and decisions observed for the selected task. Returning to Cockpit opens your last project in **Operations**. **Overview** still opens the workspace board, and old project and task links still work.
+
+In development, open **/design-preview** for the 16 synthetic states and **Design System**. The preview uses the project panel components and does not connect to the local service.
 
 Use **Add Repository** to work on your own Git repository. A committed `.mentat` contract can be inspected and adopted. A repository without a contract can still run coding tasks; Cockpit clearly shows that independent assurance is unavailable.
 
@@ -87,7 +89,7 @@ pnpm test:e2e
 pnpm build
 ```
 
-`sh scripts/verify` runs the complete Cockpit gate. Browser tests use controlled protocol fixtures; they do not spend model credits. Real integration checks are separate:
+`sh scripts/verify` runs the complete Cockpit gate. Browser tests use controlled protocol fixtures. Set `COCKPIT_TEST_PORT` to a free port when the development server is already running. Browser tests do not spend model credits. Real integration checks are separate:
 
 ```sh
 pnpm smoke

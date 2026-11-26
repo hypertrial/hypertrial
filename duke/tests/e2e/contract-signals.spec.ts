@@ -25,23 +25,23 @@ test('project claims expose compact planned checks and their exact conditions on
   const titledRow = page.locator('details').filter({ has: title });
   await expect(titledRow).toHaveCount(1);
   await expect(titledRow.getByText('Claim 1', { exact: true })).toBeVisible();
-  await expect(titledRow.locator('summary')).toContainText(/behavior/i);
-  await expect(titledRow.locator('summary')).toContainText(/z3/i);
-  await expect(titledRow.getByText(/^Expected/)).toBeHidden();
+  await expect(titledRow.locator(':scope > summary')).toContainText(/behavior/i);
+  await expect(titledRow.locator(':scope > summary')).toContainText(/z3/i);
+  await expect(titledRow.getByText(/^Expect/)).toBeHidden();
   await expect(titledRow.getByText('Input is an integer.', { exact: true })).toBeHidden();
   await expect(page.locator('summary').getByText(untitledStatement, { exact: true })).toBeVisible();
   await expect(page.locator('summary').filter({ hasText: untitledStatement })).toContainText(/lean.*comparator/i);
   const isTitleClipped = () => title.evaluate(element => element.scrollHeight > element.clientHeight);
   expect(await isTitleClipped()).toBe(true);
 
-  await titledRow.locator('summary').focus();
+  await titledRow.locator(':scope > summary').focus();
   await page.keyboard.press('Enter');
   expect(await isTitleClipped()).toBe(false);
-  await expect(titledRow.getByText(/^Expected/).locator('..')).toContainText(titledStatement);
-  await expect(titledRow.getByText('Input is an integer.', { exact: true })).toBeVisible();
+  await expect(titledRow.getByText(/^Expect/).locator('..')).toContainText(titledStatement);
+  await expect(titledRow.getByText('Condition 1.1', { exact: true }).locator('..')).toBeVisible();
   await expect(titledRow.getByText('Condition 1.1', { exact: true }).locator('..')).toContainText('Input is an integer.');
   await expect(titledRow.getByText('Condition 1.2', { exact: true }).locator('..')).toContainText('Input is in range.');
-  const verification = titledRow.getByText(/^Verification/).locator('..');
+  const verification = titledRow.getByText(/^Checks/).locator('..');
   await expect(verification).toContainText(/behavior/i);
   await expect(verification).toContainText(/z3/i);
 
@@ -68,8 +68,8 @@ test('approval displays the prepared artifact claims rather than the project sna
     assumptions: [preparedCondition], behavior: [{ id: 'prepared-behavior' }],
     formal: [{ id: 'prepared-proof', engine: 'lean' }],
   }] };
-  await mock(page, { ...snapshot, projects: [{ ...project, contract: {
-    ...project.contract, status: 'needs-approval', claims: [{ id: 'stale', title: 'Stale project claim', statement: 'The old statement.', assumptions: [], plannedChecks: ['z3'] }],
+  await mock(page, { ...snapshot, projects: [{ ...project, path: '/tmp/prepared', baseRevision: preparedBase, contract: {
+    ...project.contract, status: 'needs-approval', digest: 'prepared-digest', claims: [{ id: 'stale', title: 'Stale project claim', statement: 'The old statement.', assumptions: [], plannedChecks: ['z3'] }],
   } }] });
   await page.route('**/projects/p1/approval/prepare', route => route.fulfill({ json: {
     token: 'prepared-token', kind: 'approval', scope: { repo: '/tmp/prepared', base: preparedBase, digest: 'prepared-digest', runner: 'docker' },
@@ -83,17 +83,17 @@ test('approval displays the prepared artifact claims rather than the project sna
   await expect(dialog.getByText('Stale project claim', { exact: true })).toHaveCount(0);
   const row = dialog.locator('details').filter({ has: page.locator('summary').getByText('Prepared safety claim', { exact: true }) });
   await expect(row.getByText('Claim 1', { exact: true })).toBeVisible();
-  await expect(row.locator('summary')).toContainText(/behavior/i);
-  await expect(row.locator('summary')).toContainText(/lean/i);
-  await expect(row.getByText(/^Expected/)).toBeHidden();
-  await row.locator('summary').focus();
+  await expect(row.locator(':scope > summary')).toContainText(/behavior/i);
+  await expect(row.locator(':scope > summary')).toContainText(/lean/i);
+  await expect(row.getByText(/^Expect/)).toBeHidden();
+  await row.locator(':scope > summary').focus();
   await page.keyboard.press('Enter');
-  const expected = row.getByText('Expected', { exact: true }).locator('..');
+  const expected = row.getByText('Expect', { exact: true }).locator('..');
   await expect(row.getByText('Condition 1.1', { exact: true }).locator('..')).toContainText(preparedCondition);
   const condition = row.locator('.contract-conditions');
   await expect(expected).toContainText(preparedStatement);
   await expect(condition).toBeVisible();
-  const verification = row.getByText(/^Verification/).locator('..');
+  const verification = row.getByText(/^Checks/).locator('..');
   await expect(verification).toContainText(/behavior/i);
   await expect(verification).toContainText(/lean/i);
   const measure = async () => ({
@@ -108,7 +108,7 @@ test('approval displays the prepared artifact claims rather than the project sna
   expect(layout.expected.width).toBeGreaterThan(layout.condition.width);
   expect(layout.expected.y).toBeCloseTo(layout.condition.y, 0);
   const expectedLines = await expected.evaluate(element => {
-    const statement = Array.from(element.childNodes).find(node => node.nodeType === Node.TEXT_NODE)!;
+    const statement = element.querySelector('dd')!.firstChild!;
     const range = document.createRange();
     range.selectNodeContents(statement);
     return new Set(Array.from(range.getClientRects(), rect => rect.top)).size;
@@ -130,7 +130,8 @@ test('approval displays the prepared artifact claims rather than the project sna
   layout = await measure();
   expect(layout.dialog.width).toBeLessThan(760);
   expect(layout.expected.x).toBeCloseTo(layout.condition.x, 0);
-  expect(layout.expected.y).toBeGreaterThan(layout.verification.y);
+  expect(layout.expected.y).toBeGreaterThan(layout.condition.y);
+  expect(layout.verification.y).toBeGreaterThan(layout.expected.y);
   await expect(approve).toBeInViewport();
 });
 

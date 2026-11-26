@@ -1,8 +1,12 @@
 import { defineConfig } from '@playwright/test';
 
+const port = Number(process.env.COCKPIT_TEST_PORT ?? 5173);
+if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('COCKPIT_TEST_PORT must be a TCP port between 1024 and 65535.');
+const origin = `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: './tests',
   testMatch: '**/*.spec.ts',
-  use: { baseURL: 'http://127.0.0.1:5173', browserName: 'chromium' },
-  webServer: { command: './node_modules/.bin/vite packages/web --config packages/web/vite.config.ts', url: 'http://127.0.0.1:5173', reuseExistingServer: false, timeout: 60_000 },
+  use: { baseURL: origin, browserName: 'chromium' },
+  webServer: { command: `./node_modules/.bin/vite packages/web --config packages/web/vite.config.ts --port ${port} --strictPort`, url: origin, reuseExistingServer: false, timeout: 60_000 },
 });

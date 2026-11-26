@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { snapshot, detail, mock } from '../fixtures/ui';
 const baseline=process.env.UI_AUDIT_PHASE==='before';
 const readingText: Record<string, { selector: string; minimum: number }> = {
-  '/': { selector: '.board-task-identity > a', minimum: 16 },
+  '/?view=all': { selector: '.board-task-identity > a', minimum: 16 },
   '/tasks/t1': { selector: '.message-body', minimum: 16 },
   '/settings': { selector: '.settings-section p', minimum: 16 },
   '/unknown': { selector: '.empty p', minimum: 15 },
@@ -14,9 +14,9 @@ for(const theme of ['light','dark'] as const) test(`UI coverage ${theme}`,async(
  const rows=[];
  for(const width of [1100,1440,1920]){
   await page.setViewportSize({width,height:800});
-  for(const route of ['/','/projects/p1','/tasks/t1','/settings','/unknown','/tasks/missing','/projects/missing']){
+  for(const route of ['/?view=all','/projects/p1','/tasks/t1','/settings','/unknown','/tasks/missing','/projects/missing']){
    await page.goto(route);await expect(page.locator('.main')).toBeVisible();
-   const overflow=await page.locator('.page,.task-page').evaluateAll(els=>els.map(e=>({surface:e.className,overflow:e.scrollWidth-e.clientWidth})));
+   const overflow=await page.locator('.page,.task-page,.project-console').evaluateAll(els=>els.map(e=>({surface:e.className,overflow:e.scrollWidth-e.clientWidth})));
    rows.push({route,width,theme,overflow});
    if (route === '/tasks/t1') await page.getByRole('tab', { name: 'Log' }).click();
    const sample = readingText[route];
@@ -24,14 +24,14 @@ for(const theme of ['light','dark'] as const) test(`UI coverage ${theme}`,async(
      const fontSize = await page.locator(sample.selector).first().evaluate(element => parseFloat(getComputedStyle(element).fontSize));
      expect(fontSize, `${route} reading text at ${width}px`).toBeGreaterThanOrEqual(sample.minimum);
    }
-   if(width===1100 && ['/','/projects/p1','/tasks/t1','/settings'].includes(route))await page.screenshot({path:`output/ui-fix/${baseline?'before':'after'}-${theme}-${route.split('/')[1]||'overview'}.png`});
+   if(width===1100 && ['/?view=all','/projects/p1','/tasks/t1','/settings'].includes(route))await page.screenshot({path:`output/ui-fix/${baseline?'before':'after'}-${theme}-${route.split('/')[1]?.split('?')[0]||'overview'}.png`});
    if(!baseline)for(const row of overflow)expect(row.overflow,`${route} ${row.surface}`).toBeLessThanOrEqual(1);
   }
  }
  await page.goto('/tasks/t1');
  for(const name of ['Controls','Changes','Evidence','Log']){await page.getByRole('tab',{name,exact:true}).click();await expect(page.getByRole('tab',{name,exact:true})).toHaveAttribute('aria-selected','true');rows.push({route:'/tasks/t1',state:name,theme});}
  await page.goto('/projects/p1');await page.getByRole('button',{name:'New Task',exact:true}).last().click();await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
- await page.goto('/');await page.getByRole('button',{name:'Add Repository',exact:true}).first().click();if(!baseline)await expect(page.getByLabel('Repository path')).toBeFocused();await page.keyboard.press('Escape');
+ await page.goto('/?view=all');await page.getByRole('button',{name:'Add Repository',exact:true}).first().click();if(!baseline)await expect(page.getByLabel('Repository path')).toBeFocused();await page.keyboard.press('Escape');
  await page.keyboard.press('Meta+k');await expect(page.getByRole('dialog',{name:'Jump To'})).toBeVisible();await page.keyboard.press('Escape');
  expect(pageErrors).toEqual([]);
  mkdirSync('output/ui-fix',{recursive:true});writeFileSync(`output/ui-fix/${baseline?'before':'after'}-coverage-${theme}.json`,JSON.stringify(rows,null,2));
@@ -70,13 +70,13 @@ test('all sidebar projects remain reachable with larger text', async ({ page }) 
 });
 
 test('approval errors stay inside the dialog and focus returns to its opener',async({page})=>{
- await mock(page,{...snapshot,projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,status:'needs-approval'}}]});
+ await mock(page,{...snapshot,projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,status:'needs-approval',digest:'digest'}}]});
  await page.route('**/approval/prepare',r=>r.fulfill({json:{token:'fixture-review',kind:'approval',scope:{repo:'/tmp/clamp',base:'a'.repeat(40),digest:'digest',runner:'docker'},detail:'Review exact inputs',expiresAt:'2099-01-01T00:00:00Z',artifacts:[{path:'contract.json',content:'fixture'}]}}));
  await page.goto('/projects/p1');const opener=page.getByRole('button',{name:'Review Contract',exact:true});await opener.click();const dialog=page.getByRole('dialog');await dialog.getByText('Verification Inputs (1 file)',{exact:true}).click();await dialog.getByText('contract.json',{exact:true}).click();await expect(dialog.getByText('fixture',{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Approve Contract',exact:true}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.screenshot({path:'output/ui-fix/after-approval-error.png'});await page.keyboard.press('Escape');await expect(opener).toBeFocused();
 });
 
 test('a delayed contract review stays scoped to the project that opened it', async ({ page }) => {
-  const first = { ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval' } };
+  const first = { ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest' } };
   const second = { ...first, id: 'p2', name: 'Second project', path: '/tmp/second' };
   await mock(page, { ...snapshot, projects: [first, second] });
   let release!: () => void;
@@ -95,12 +95,13 @@ test('a delayed contract review stays scoped to the project that opened it', asy
   await page.getByRole('link', { name: 'Second project', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Second project', exact: true })).toBeVisible();
   release();
+  await page.getByRole('navigation', {name:'Project Views'}).getByRole('link', {name:'Contract', exact:true}).click();
   await expect(page.getByRole('button', { name: 'Review Contract', exact: true })).toBeEnabled();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
 test('a long approval error leaves its details and dismiss action reachable', async ({ page }) => {
-  await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval' } }] });
+  await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest' } }] });
   await page.route('**/approval/prepare', route => route.fulfill({ json: {
     token: 'fixture-review', kind: 'approval',
     scope: { repo: '/tmp/clamp', base: 'a'.repeat(40), digest: 'digest', runner: 'docker' },
@@ -128,7 +129,7 @@ test('a long approval error leaves its details and dismiss action reachable', as
 });
 
 test('approval keeps the host warning and incomplete-input refusal visible before opening files', async ({ page }) => {
-  await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', runner: 'host' } }] });
+  await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest', runner: 'host' } }] });
   await page.route('**/approval/prepare', route => route.fulfill({ json: {
     token: 'fixture-review', kind: 'approval',
     scope: { repo: '/tmp/clamp', base: 'a'.repeat(40), digest: 'digest', runner: 'host' },
@@ -146,7 +147,7 @@ test('approval keeps the host warning and incomplete-input refusal visible befor
 
 test('a long input scrolls inside the approval review without moving its actions', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 620 });
-  await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval' } }] });
+  await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest' } }] });
   const file = { path: '.mentat/' + 'long-file-name'.repeat(10) + '.py', content: 'verify()\n'.repeat(200) };
   await page.route('**/approval/prepare', route => route.fulfill({ json: {
     token: 'fixture-review', kind: 'approval',

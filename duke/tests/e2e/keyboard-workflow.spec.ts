@@ -16,6 +16,7 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path === '/state') return route.fulfill({ json: { ...structuredClone(snapshot), settings: { ...snapshot.settings, theme }, projects: currentProject ? [currentProject] : [], tasks: currentTask ? [currentTask] : [], attention: [] } });
     if (path === '/tasks/t1' && request.method() === 'GET') return route.fulfill({ json: { ...structuredClone(detail), task: currentTask, requests: [] } });
+    if (path === '/tasks/t1/evidence' && request.method() === 'GET') return route.fulfill({ json: { taskId: 't1', runId: candidate.assurance.runId, revision, status: 'unavailable' } });
     const body = request.postDataJSON();
     calls.push({ path, body });
     if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }
@@ -64,13 +65,15 @@ for (const theme of ['light', 'dark'] as const) {
     await page.keyboard.press('Enter');
     await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
 
+    await tabTo(page, page.getByRole('link', { name: 'Contract', exact: true }));
+    await page.keyboard.press('Enter');
     await tabTo(page, page.getByRole('button', { name: 'Review Contract' }));
     await page.keyboard.press('Enter');
     dialog = page.getByRole('dialog', { name: 'Review Contract' });
     const claim = dialog.locator('summary').filter({ hasText: 'Clamp respects bounds' });
     await tabTo(page, claim);
     await page.keyboard.press('Enter');
-    await expect(dialog.getByText('Input is an integer.', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('Condition 1.1', { exact: true }).locator('..')).toBeVisible();
     await expect(dialog.getByText('Lean proofs run on this machine.')).toBeVisible();
     await expect(dialog.getByText(base, { exact: true })).toBeHidden();
     await expect(dialog.getByText('fixture-digest', { exact: true })).toBeHidden();
@@ -98,16 +101,14 @@ for (const theme of ['light', 'dark'] as const) {
     await page.keyboard.insertText('Repair the clamp');
     await tabTo(page, dialog.getByRole('button', { name: 'Start Task' }));
     await page.keyboard.press('Enter');
-    await expect(page.getByRole('heading', { name: 'Repair clamp' })).toBeVisible();
-    const changes = page.getByRole('tab', { name: 'Changes' });
-    await tabTo(page, page.getByRole('tab', { name: 'Controls' }));
-    await page.keyboard.press('ArrowRight');
-    await expect(changes).toBeFocused();
+    await expect(page.locator('.console-task-picker select')).toHaveValue('t1');
+    await tabTo(page, page.getByRole('link', { name: 'Changes', exact: true }));
+    await page.keyboard.press('Enter');
     await expect(page.getByText('+ new', { exact: true })).toBeVisible();
-    await page.keyboard.press('ArrowRight');
-    await expect(page.getByRole('tab', { name: 'Evidence' })).toBeFocused();
+    await tabTo(page, page.getByRole('link', { name: 'Assurance', exact: true }));
+    await page.keyboard.press('Enter');
     await expect(page.getByText('Implementation respects upper bound')).toBeVisible();
-    await expect(page.getByRole('tabpanel', { name: 'Evidence' }).getByText('current', { exact: true })).toBeVisible();
+    await expect(page.locator('.assurance-summary').getByText('current', { exact: true })).toBeVisible();
     const review = page.getByRole('button', { name: 'Review Acceptance' });
     await expect(review).toBeEnabled();
     await tabTo(page, review);

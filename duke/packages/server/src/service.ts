@@ -2,9 +2,9 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail, ProjectRequirements, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { MentatBridge } from './bridge.js';
-import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git } from './git.js';
+import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
 import { createDemo } from './demo.js';
@@ -35,7 +35,7 @@ export class CockpitService {
   private taskLocks = new Set<string>();
   private evidenceRefreshedAt = 0;
   private contractPresentation = new Map<string, { base: string; path: string; read: ReturnType<typeof readContractPresentation> }>();
-  private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview }>();
+  private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview; runId?: string }>();
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
     this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
@@ -71,7 +71,34 @@ export class CockpitService {
   put(kind: string, id: string, value: unknown) { this.db.prepare('INSERT OR REPLACE INTO records VALUES (?,?,?)').run(kind, id, JSON.stringify(value)); }
   settings(): Settings { return this.get<Settings>('settings', 'settings') ?? { theme: 'system', model: '', effort: '', concurrency: 4, runner: 'docker' }; }
   updateSettings(input: Partial<Settings>) { const previous = this.settings(), result = { ...previous, ...input }; this.put('settings', 'settings', result); if (result.runner !== previous.runner) for (const project of this.all<Project>('project')) { project.contract = { ...emptyContract(result.runner), status: 'needs-approval', detail: 'The verification runner changed. Review and adopt its exact scope again.' }; this.put('project', project.id, project); } this.changed(); void this.drain(); return result; }
-  private saveTask(task: Task) { task.updatedAt = now(); this.put('task', task.id, task); this.changed(); }
+  private saveTask(task: Task) {
+    task.updatedAt = now();
+    this.db.transaction(() => {
+      this.rememberRun(this.get<Task>('task', task.id));
+      this.rememberRun(task);
+      this.put('task', task.id, task);
+    })();
+    this.changed();
+  }
+  private rememberRun(task: Task | undefined) {
+    const result = task?.assurance;
+    if (!task || !result?.runId || !result.revision || !['pass','fail','incomplete'].includes(result.status)) return;
+    const key = task.id + ':' + result.runId;
+    const previous = this.get<TaskRunHistory>('taskRun', key);
+    if (previous && (previous.accepted || !result.accepted)) return;
+    const record: TaskRunHistory = {
+      runId: result.runId, revision: result.revision, base: result.base ?? task.baseRevision,
+      contractDigest: result.contractDigest, status: result.status, observedAt: task.updatedAt,
+      accepted: result.accepted, acceptanceSource: result.acceptanceSource,
+    };
+    this.put('taskRun', key, record);
+  }
+  private scopedRecords<T>(kind: string, id: string): T[] {
+    const prefix = id.split('').map(char => ['\\','%','_'].includes(char) ? '\\' + char : char).join('');
+    const rows = this.db.prepare("SELECT value FROM records WHERE kind=? AND id LIKE ? ESCAPE '\\' ORDER BY rowid DESC LIMIT 100")
+      .all(kind, prefix + ':%') as {value: string}[];
+    return rows.map(row => JSON.parse(row.value) as T);
+  }
   private changed() { if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
   subscribe(listener: (revision: number) => void) { this.listeners.add(listener); listener(this.revision); return () => this.listeners.delete(listener); }
   async inspectRuntime() {
@@ -92,15 +119,26 @@ export class CockpitService {
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const projects = this.all<Project>('project'), tasks = this.all<Task>('task'), attention: AttentionItem[] = [];
     for (const task of tasks) {
-      const pending = this.requests.get(task.id)?.filter(r => r.status === 'pending') ?? [];
-      if (pending.length) attention.push({ id: `request:${task.id}`, taskId: task.id, projectId: task.projectId, title: pending[0].title, detail: pending[0].detail, kind: 'permission', severity: 'high', createdAt: task.updatedAt });
-      else if (task.status === 'interrupted' || task.status === 'failed') attention.push({ id: `operation:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.error ?? 'Operation needs inspection.', kind: 'interrupted', severity: 'high', createdAt: task.updatedAt });
-      else if (task.assurance.status === 'fail') attention.push({ id: `violation:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.assurance.detail ?? 'Verification recorded an evidenced violation.', kind: 'violation', severity: 'high', createdAt: task.updatedAt });
-      else if (task.assurance.status === 'incomplete') attention.push({ id: `incomplete:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.assurance.detail ?? 'Verification is incomplete.', kind: 'incomplete', severity: 'medium', createdAt: task.updatedAt });
-      else if (task.assurance.eligible && !task.assurance.accepted) attention.push({ id: `review:${task.id}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: 'Independent checks are complete; inspect their scope before explicit acceptance.', kind: 'review', severity: 'low', createdAt: task.updatedAt });
+      for (const request of this.requests.get(task.id) ?? []) if (request.status === 'pending') {
+        attention.push({ id: `request:${task.id}:${request.id}`, taskId: task.id, projectId: task.projectId, title: request.title, detail: request.detail, kind: 'permission', severity: 'high', createdAt: task.updatedAt });
+      }
+      const scope = task.assurance.runId ?? task.candidateRevision ?? 'unverified';
+      const checks = task.assurance.claims.flatMap(claim => claim.checks ?? []);
+      if (task.status === 'interrupted' || task.status === 'failed') {
+        attention.push({ id: `operation:${task.id}:${task.turnId ?? scope}`, taskId: task.id, projectId: task.projectId, title: task.title, detail: task.error ?? 'Operation needs inspection.', kind: 'interrupted', severity: 'high', createdAt: task.updatedAt });
+      }
+      if (task.assurance.status === 'fail' || checks.some(check => check.status === 'violation')) {
+        attention.push({ id: `violation:${task.id}:${scope}`, taskId: task.id, projectId: task.projectId, title: 'Verification Violation', detail: 'At least one recorded check reports a violation. Inspect its exact scope in Assurance.', kind: 'violation', severity: 'high', createdAt: task.updatedAt });
+      }
+      if (task.assurance.status === 'incomplete' || checks.some(check => check.status === 'incomplete')) {
+        attention.push({ id: `incomplete:${task.id}:${scope}`, taskId: task.id, projectId: task.projectId, title: 'Verification Incomplete', detail: 'At least one required result is unresolved. Inspect the individual checks in Assurance.', kind: 'incomplete', severity: 'medium', createdAt: task.updatedAt });
+      }
+      if (task.assurance.eligible && !task.assurance.accepted) {
+        attention.push({ id: `review:${task.id}:${scope}`, taskId: task.id, projectId: task.projectId, title: 'Ready for Acceptance Review', detail: 'Independent checks are complete. Inspect their scope before explicit acceptance.', kind: 'review', severity: 'low', createdAt: task.updatedAt });
+      }
     }
     for (const project of projects) if (project.contract.status !== 'approved') attention.push({ id: `contract:${project.id}`, projectId: project.id, title: `${project.name}: assurance ${project.contract.status === 'needs-approval' ? 'needs adoption' : 'not configured'}`, detail: project.contract.detail ?? 'Connect an approved contract to independently verify candidates.', kind: 'unconfigured', severity: 'low', createdAt: project.createdAt });
-    const state: Snapshot = { version: 1, projects, tasks, attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
+    const state: Snapshot = { observation: { generation: this.owner, observedAt: now() }, version: 1, projects, tasks, attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
       { id: 'codex', label: 'Codex', status: this.readiness?.authenticated ? 'ready' : 'missing', detail: this.readiness?.authenticated ? `Signed in · ${this.readiness.version}` : this.readiness?.detail ?? 'Run codex login in your terminal.' },
       { id: 'sandbox', label: 'Bounded Execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
       { id: 'mentat', label: 'Mentat Bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
@@ -132,7 +170,7 @@ export class CockpitService {
       try {
         const result = await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision });
         if (this.closed) return;
-        const current = this.task(task.id); if (current.candidateRevision !== task.candidateRevision || this.taskLocks.has(task.id)) continue;
+        const current = this.task(task.id); if (current.candidateRevision !== task.candidateRevision || current.assurance.runId !== task.assurance.runId || this.taskLocks.has(task.id)) continue;
         const assurance: Assurance = result.assurance;
         if (['queued','starting','running','waiting','capturing','interrupted'].includes(current.status)) assurance.freshness = 'historical';
         if (JSON.stringify(assurance) !== JSON.stringify(current.assurance)) { current.assurance = assurance; this.put('task', current.id, current); this.changed(); }
@@ -207,7 +245,23 @@ export class CockpitService {
     while (length > 50 * 1024 * 1024 && messages.length > 2) { length -= messages[0].text.length; messages.shift(); }
     this.put('messages', id, messages); this.changed();
   }
-  async detail(id: string): Promise<TaskDetail> { const task = this.task(id), project = this.project(task.projectId); return { task, messages: this.get<Message[]>('messages', id) ?? [], requests: this.requests.get(id) ?? [], diff: await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath) }; }
+  async detail(id: string): Promise<TaskDetail> {
+    const task = this.task(id), project = this.project(task.projectId);
+    const controlTarget = this.controlTarget(task);
+    const controlReceipts = this.scopedRecords<{receipt: ControlReceipt}>('controlReceipt', id).map(record => record.receipt);
+    return {
+      task, messages: this.get<Message[]>('messages', id) ?? [], requests: this.requests.get(id) ?? [],
+      diff: await candidateDiff(project.path, task.baseRevision, task.candidateRevision, task.worktreePath),
+      controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id),
+    };
+  }
+  private controlTarget(task: Task): ControlTarget {
+    const operationId = task.status === 'verifying' ? this.get<string>('operation', task.id) : undefined;
+    const queueId = task.status === 'queued' ? this.get<{queueId?: string}>('verifyIntent', task.id)?.queueId : undefined;
+    const execution = task.status === 'queued' ? ['queue',queueId] : task.status === 'verifying' ? ['verification',operationId] : ['turn',task.threadId,task.turnId];
+    const identity = JSON.stringify([this.owner, task.id, ...execution]);
+    return {identity, status:task.status, ...(task.threadId ? {threadId:task.threadId} : {}), ...(task.turnId ? {turnId:task.turnId} : {}), ...(operationId ? {operationId} : {})};
+  }
   private async drain() {
     if (this.closed) return;
     for (const task of this.all<Task>('task')) {
@@ -312,12 +366,25 @@ export class CockpitService {
       task.workspaceRemoved = true; task.worktreePath = undefined; this.saveTask(task); return task;
     } finally { this.taskLocks.delete(id); }
   }
-  async interrupt(id: string) {
-    const task = this.task(id);
-    if (task.status === 'queued') { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'canceled'; this.saveTask(task); return { requested: true, executed: true }; }
-    if (task.status === 'verifying') { const op = this.get<string>('operation', id); if (op) return this.bridge.call('verification.cancel', { operationId: op }); }
-    const client = this.active.get(id); if (!client) throw new ServiceError('There is no confirmed active operation to interrupt.', 409);
-    await client.interrupt(); if (!this.closed) this.appendMessage(id, { role: 'system', text: 'Interruption requested. Waiting for the runtime to report its outcome.' }); return { requested: true };
+  async interrupt(id: string, input: {requestId?:string; expectedIdentity?:string; expectedStatus?:Task['status']; expectedThreadId?:string; expectedTurnId?:string; expectedOperationId?:string} = {}): Promise<ControlReceipt> {
+    const requestId=input.requestId ?? randomUUID(), key=`${id}:${requestId}`, intent={expectedIdentity:input.expectedIdentity,expectedStatus:input.expectedStatus,expectedThreadId:input.expectedThreadId,expectedTurnId:input.expectedTurnId,expectedOperationId:input.expectedOperationId};
+    const previous=this.get<{intent:typeof intent;receipt:ControlReceipt}>('controlReceipt',key);
+    if (previous) { if (JSON.stringify(previous.intent)!==JSON.stringify(intent)) throw new ServiceError('This request ID belongs to a different interrupt intent.',409); return previous.receipt; }
+    const task=this.task(id), target=this.controlTarget(task);
+    if ((intent.expectedIdentity !== undefined && intent.expectedIdentity !== target.identity) || (intent.expectedStatus !== undefined && intent.expectedStatus !== target.status) || (intent.expectedThreadId !== undefined && intent.expectedThreadId !== target.threadId) || (intent.expectedTurnId !== undefined && intent.expectedTurnId !== target.turnId) || (intent.expectedOperationId !== undefined && intent.expectedOperationId !== target.operationId)) throw new ServiceError('The operation changed. Refresh before interrupting.',409);
+    const client=this.active.get(id);
+    if (task.status === 'verifying' ? !target.operationId : task.status !== 'queued' && !client) throw new ServiceError('There is no confirmed active operation to interrupt.',409);
+    if (this.scopedRecords<{receipt: ControlReceipt}>('controlReceipt', id).some(record => record.receipt.target.identity === target.identity)) {
+      throw new ServiceError('An interruption request is already recorded for this operation. Inspect its receipt before taking further action.', 409);
+    }
+    const receipt:ControlReceipt={requestId,taskId:id,actor:'local-operator',source:'cockpit',requestedAt:now(),target,outcome:'unknown',detail:'Request recorded; outcome is not yet established.'};
+    this.put('controlReceipt',key,{intent,receipt}); this.changed();
+    try {
+      if (task.status === 'queued') { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent',id); task.status='canceled'; this.saveTask(task); receipt.outcome='confirmed'; receipt.detail='Queued work was canceled before execution.'; }
+      else if (task.status === 'verifying' && target.operationId) { const result=await this.bridge.call('verification.cancel',{operationId:target.operationId}); if (result.operationId !== target.operationId) throw new Error('Cancellation response identity mismatch.'); receipt.outcome=result.status === 'canceled' ? 'confirmed' : result.status === 'cancel_requested' ? 'requested' : 'unknown'; receipt.detail=result.status === 'canceled' ? 'Mentat confirmed cancellation.' : `Mentat reports ${result.status}; inspect the operation for its outcome.`; }
+      else { await client!.interrupt(); receipt.outcome='requested'; receipt.detail='Interruption requested; runtime completion is not established.'; if (!this.closed) this.appendMessage(id,{role:'system',text:'Interruption requested. Waiting for the runtime to report its outcome.'}); }
+    } catch { receipt.outcome='unknown'; receipt.detail='The interruption outcome is unknown; do not replay it automatically.'; }
+    if (!this.closed) { this.put('controlReceipt',key,{intent,receipt}); this.changed(); } return receipt;
   }
   async respond(id: string, requestId: string, decision: 'approved' | 'declined', answers?: Record<string, string>) {
     const client = this.active.get(id), request = this.requests.get(id)?.find(item => item.id === requestId);
@@ -330,7 +397,7 @@ export class CockpitService {
     const project = this.project(task.projectId);
     if (hostConsent && (project.contract.runner !== 'host' || reviewedRevision !== task.candidateRevision)) throw new ServiceError('The reviewed host candidate or runner changed. Review its full revision again.', 409);
     const occupied = this.all<Task>('task').filter(item => item.id !== id && (['starting','running','waiting','capturing','verifying'].includes(item.status) || this.get<boolean>('quarantine', item.id))).length;
-    if (occupied >= this.settings().concurrency) { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision }); task.status = 'queued'; this.saveTask(task); return task; }
+    if (occupied >= this.settings().concurrency) { this.put('verifyIntent', id, { hostConsent, revision: task.candidateRevision, queueId: randomUUID() }); task.status = 'queued'; this.saveTask(task); return task; }
     this.taskLocks.add(id); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'starting'; this.saveTask(task);
     let requested = false;
     try {
@@ -377,12 +444,14 @@ export class CockpitService {
     const review: DecisionReview = await this.bridge.call(`${kind}.prepare`, { ...scope, ...(task ? { runId: task.assurance.runId } : {}), hostConsent: scope.runner === 'host' });
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     if (kind === 'approval' && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError('Mentat must provide complete committed verification inputs before contract adoption. Upgrade the bridge or inspect this scope externally.', 409);
-    this.decisions.set(review.token, { kind, target: id, review }); return review;
+    if (task) { const current = this.task(id); if (current.assurance.runId !== task.assurance.runId || current.candidateRevision !== task.candidateRevision || this.taskLocks.has(id) || !['review','accepted'].includes(current.status)) throw new ServiceError('The run changed. Review its current evidence.', 409); }
+    this.decisions.set(review.token, { kind, target: id, review, runId: task?.assurance.runId }); return review;
   }
   async decide(kind: 'approval' | 'acceptance', id: string, token: string) {
     const pending = this.decisions.get(token); this.decisions.delete(token);
     if (!pending || pending.kind !== kind || pending.target !== id || Date.parse(pending.review.expiresAt) < Date.now()) throw new ServiceError('This decision expired. Review the current scope again.', 409);
     const task = kind === 'acceptance' ? this.task(id) : undefined;
+    if (task && task.assurance.runId !== pending.runId) throw new ServiceError('The run changed. Review its current evidence.', 409);
     if (task && task.candidateRevision !== pending.review.scope.revision) throw new ServiceError('The candidate changed. Review its current evidence.', 409);
     const currentProject = task ? this.project(task.projectId) : await this.refreshProject(this.project(id), true);
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
@@ -402,7 +471,85 @@ export class CockpitService {
     this.changed(); return result;
     } finally { if (task) this.taskLocks.delete(id); }
   }
+  async requirements(id: string, requestedBase?: string): Promise<ProjectRequirements> {
+    const project = this.project(id), base = project.baseRevision;
+    if (requestedBase !== undefined && requestedBase !== base) throw new ServiceError('The project base changed. Refresh the project.', 409);
+    const result: ProjectRequirements = { projectId: id, base, status: 'unavailable', requirements: [], unmatchedClaims: [] };
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) return result;
+    const fasPath = '.mentat/fas.json', mappingPath = '.mentat/project-contract-links.json';
+    let raw: string, rawMapping: string | undefined;
+    try {
+      const entries = (await git(project.path, 'ls-tree', base, '--', fasPath, mappingPath)).split('\n');
+      const entryFor = (path: string) => entries.find(entry => entry.endsWith('\t' + path));
+      const fasEntry = entryFor(fasPath), mappingEntry = entryFor(mappingPath);
+      if (!fasEntry) return { ...result, status: 'missing' };
+      if ([fasEntry, mappingEntry].some(entry => entry && !/^100(?:644|755) blob [a-f0-9]+\t/.test(entry))) return { ...result, status: 'invalid' };
+      [raw, rawMapping] = await Promise.all([
+        readLocalGitBlob(project.path, `${base}:${fasPath}`),
+        mappingEntry ? readLocalGitBlob(project.path, `${base}:${mappingPath}`) : undefined,
+      ]);
+    } catch { return result; }
+    try {
+      const parse = (source: string) => {
+        if (Buffer.byteLength(source) > 256 * 1024) throw Error();
+        return JSON.parse(source);
+      };
+      const data = parse(raw), mapping = rawMapping === undefined ? undefined : parse(rawMapping);
+      const str = (v: unknown, max = 4096): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v);
+      if (data?.schema_version !== 1 || !Array.isArray(data.requirements) || data.requirements.length > 500 || !Array.isArray(data.claims) || data.claims.length > 500) throw Error();
+      if (mapping !== undefined && (mapping?.schema_version !== 1 || mapping.path !== '.mentat/contract.json' || !Array.isArray(mapping.claims) || mapping.claims.length > 500)) throw Error();
+      const ids = new Set<string>();
+      for (const r of data.requirements) {
+        if (!r || ![r.id,r.area,r.statement,r.origin,r.spec_path,r.status].every(v => str(v)) || ids.has(r.id) || !Array.isArray(r.citations) || r.citations.length > 100 || !r.citations.every((c: any) => c && str(c.path) && str(c.revision, 64) && str(c.source))) throw Error();
+        ids.add(r.id); result.requirements.push({ id:r.id, area:r.area, statement:r.statement, origin:r.origin, specPath:r.spec_path, citations:r.citations.map((c: any) => ({path:c.path, revision:c.revision, source:c.source})), status:r.status, claims:[] });
+      }
+      const claimIds = new Set<string>(); let linkCount = 0;
+      const mappings = mapping?.claims ?? [];
+      const mappedIds = new Set<string>(mappings.map((claim: {id?: string} | null) => claim?.id));
+      const allClaims = [...data.claims.filter((claim: {id?: string} | null) => !claim?.id || !mappedIds.has(claim.id)), ...mappings];
+      for (const c of allClaims) {
+        if (!c || !str(c.id) || !str(c.statement) || claimIds.has(c.id) || (c.gap !== undefined && !str(c.gap)) || !Array.isArray(c.requirement_ids) || c.requirement_ids.length > 500 || !c.requirement_ids.every((v: unknown) => str(v))) throw Error();
+        claimIds.add(c.id); linkCount += c.requirement_ids.length; if (linkCount > 5000) throw Error();
+        const active = project.contract.claims.some(claim => claim.id === c.id && claim.statement === c.statement);
+        if (!active) result.unmatchedClaims.push({id:c.id, statement:c.statement, reason:'No exact active contract claim matches this ID and statement.'});
+        for (const requirementId of c.requirement_ids) {
+          const requirement = result.requirements.find(r => r.id === requirementId);
+          if (requirement) requirement.claims.push({id:c.id, statement:c.statement, active, ...(c.gap ? {gap:c.gap} : {})});
+          else result.unmatchedClaims.push({id:c.id, statement:c.statement, reason:`Unknown requirement ID: ${requirementId}`});
+        }
+      }
+      for (const claim of project.contract.claims) if (!claimIds.has(claim.id)) result.unmatchedClaims.push({id:claim.id, statement:claim.statement, reason:'Active contract claim has no requirements mapping.'});
+      result.status = 'available';
+      const current = this.project(id); if (current.baseRevision !== base || JSON.stringify(current.contract) !== JSON.stringify(project.contract)) throw new ServiceError('The project scope changed. Refresh the project.', 409);
+      return result;
+    } catch (error) { if (error instanceof ServiceError) throw error; return { ...result, status:'invalid', requirements:[], unmatchedClaims:[] }; }
+  }
+  async evidence(id: string): Promise<TaskEvidence> {
+    const task = this.task(id), runId = task.assurance.runId, revision = task.candidateRevision;
+    const result: TaskEvidence = {taskId:id, ...(runId ? {runId} : {}), ...(revision ? {revision} : {}), status:'unavailable'};
+    if (!runId || !revision) return result;
+    let value: any;
+    try { value = await this.bridge.call('runs.get', {runId, revision}); } catch { return result; }
+    const current = this.task(id);
+    if (current.assurance.runId !== runId || current.candidateRevision !== revision) throw new ServiceError('The task evidence changed. Refresh the task.', 409);
+    const record = value?.record, assurance = value?.assurance, project = this.project(task.projectId);
+    if (task.assurance.contractDigest && (record?.contract_digest !== task.assurance.contractDigest || assurance?.contractDigest !== task.assurance.contractDigest)) {
+      return {...result, status:'invalid'};
+    }
+    if (!record || record.kind !== 'project-verification' || record.run_id !== runId || record.revision !== revision || record.base !== task.baseRevision || record.repo !== project.path || assurance?.runId !== runId || assurance?.revision !== revision || typeof record.status !== 'string' || record.status.length > 100 || (record.recorded_at !== undefined && (typeof record.recorded_at !== 'string' || record.recorded_at.length > 100)) || (record.behavior_skipped !== undefined && typeof record.behavior_skipped !== 'boolean')) return {...result, status:'invalid'};
+    const safeAssurance: Assurance = { status:assurance.status, eligible:assurance.eligible, accepted:assurance.accepted, freshness:assurance.freshness, claims:assurance.claims.map((c: any) => ({id:c.id, statement:c.statement, assumptions:c.assumptions, ...(c.checks ? {checks:c.checks.map((check: any) => ({id:check.id,kind:check.kind,status:check.status,detail:check.detail}))} : {})})), runId:assurance.runId, revision:assurance.revision, ...(assurance.base ? {base:assurance.base} : {}), ...(assurance.contractDigest ? {contractDigest:assurance.contractDigest} : {}), ...(assurance.qualification ? {qualification:assurance.qualification} : {}), ...(assurance.detail ? {detail:assurance.detail} : {}), ...(assurance.method ? {method:assurance.method} : {}), ...(assurance.omissions ? {omissions:assurance.omissions} : {}), ...(assurance.acceptanceSource ? {acceptanceSource:assurance.acceptanceSource} : {}) };
+    const bounded = (v:unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v);
+    const artifactNames = record.artifacts && typeof record.artifacts === 'object' && !Array.isArray(record.artifacts) ? Object.keys(record.artifacts).filter(bounded).slice(0,100) : [];
+    const toolVersions: {name:string;version:string}[] = record.tools && typeof record.tools === 'object' && !Array.isArray(record.tools) ? Object.entries(record.tools).slice(0,100).flatMap(([name, item]) => bounded(name) && item && typeof item === 'object' && bounded((item as any).version) ? [{name,version:(item as any).version}] : []) : [];
+    const omissions = ['Formal-check execution location is not recorded separately.'];
+    if (!artifactNames.length) omissions.push('Artifact names unavailable.'); if (!toolVersions.length) omissions.push('Tool versions unavailable.');
+    return {...result, status:'available', assurance:safeAssurance, record:{status:record.status, artifactNames, toolVersions, omissions, ...(bounded(record.runner) ? {runner:record.runner} : {}), ...(record.recorded_at ? {recordedAt:record.recorded_at} : {}), ...(record.behavior_skipped !== undefined ? {behaviorSkipped:record.behavior_skipped} : {})}};
+  }
   async export(id: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence exists for this task.', 409); const exportId = randomUUID(); const parent = join(this.dataDir, 'exports'); mkdirSync(parent, { recursive: true, mode: 0o700 }); const result = await this.bridge.call('evidence.export', { runId: task.assurance.runId, out: join(parent, exportId) }); return { exportId, path: result.path }; }
-  async compare(id: string, before: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence is available.', 409); return this.bridge.call('evidence.compare', { before, after: task.assurance.runId }); }
+  async compare(id: string, before: string, expectedAfter?: string) {
+    const after = this.task(id).assurance.runId;
+    if (!after || (expectedAfter && after !== expectedAfter)) throw new ServiceError('The comparison run changed. Select the current evidence again.', 409);
+    return this.bridge.call('evidence.compare', { before, after });
+  }
   close() { if (this.closed) return; this.closed = true; if (this.refreshTimer) clearTimeout(this.refreshTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
 }

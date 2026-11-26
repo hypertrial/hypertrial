@@ -8,7 +8,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createProjectSchema, createTaskSchema, decisionSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
+import { createProjectSchema, createTaskSchema, interruptSchema, decisionSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { CockpitService, ServiceError, type ServiceOptions } from './service.js';
@@ -73,9 +73,11 @@ export function createApp(config: Config) {
  app.post('/api/v1/demo',async c=>c.json(await service.demo(),201));
  app.post('/api/v1/projects/:id/baseline',async c=>c.json(await service.baseline(c.req.param('id')),201));
  app.post('/api/v1/tasks',async c=>c.json(await service.createTask(await body(c,createTaskSchema)),201));
+ app.get('/api/v1/projects/:id/requirements',async c=>c.json(await service.requirements(c.req.param('id'),c.req.query('base'))));
+ app.get('/api/v1/tasks/:id/evidence',async c=>c.json(await service.evidence(c.req.param('id'))));
  app.get('/api/v1/tasks/:id',async c=>c.json(await service.detail(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/message',async c=>{const input=await body<{text:string}>(c,messageSchema);return c.json(await service.message(c.req.param('id'),input.text));});
- app.post('/api/v1/tasks/:id/interrupt',async c=>c.json(await service.interrupt(c.req.param('id'))));
+ app.post('/api/v1/tasks/:id/interrupt',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<Parameters<typeof service.interrupt>[1]>(c,interruptSchema):{};return c.json(await service.interrupt(c.req.param('id'),input));});
  app.post('/api/v1/tasks/:id/recover',async c=>{const raw=await c.req.json().catch(()=>({}));return c.json(await service.recover(c.req.param('id'),raw.confirmedStopped===true));});
  app.post('/api/v1/tasks/:id/archive',c=>c.json(service.archive(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/cleanup',async c=>c.json(await service.cleanup(c.req.param('id'))));
@@ -88,7 +90,7 @@ export function createApp(config: Config) {
  app.post('/api/v1/tasks/:id/accept',async c=>{const input=await body<{token:string}>(c,decisionSchema);return c.json(await service.decide('acceptance',c.req.param('id'),input.token));});
  app.post('/api/v1/tasks/:id/export',async c=>{const result=await service.export(c.req.param('id'));const file=join(config.dataDir,'exports',result.exportId+'.tar');await exec('/usr/bin/tar',['-cf',file,'-C',result.path,'.'],{timeout:30000});downloads.set(result.exportId,file);return c.json({downloadUrl:`/api/v1/downloads/${result.exportId}`});});
  app.get('/api/v1/downloads/:id',async c=>{const file=downloads.get(c.req.param('id'));if(!file)return c.json({error:'Export not found. Prepare it again.'},404);return new Response(await readFile(file),{headers:{'Content-Type':'application/x-tar','Content-Disposition':`attachment; filename="hypertrial-evidence-${c.req.param('id')}.tar"`,'X-Content-Type-Options':'nosniff'}});});
- app.get('/api/v1/tasks/:id/compare',async c=>{const before=c.req.query('run');if(!before||!/^[a-f0-9]{32}$/.test(before))throw new ServiceError('Provide a saved run ID.');return c.json(await service.compare(c.req.param('id'),before));});
+ app.get('/api/v1/tasks/:id/compare',async c=>{const before=c.req.query('run'), after=c.req.query('against');if(!before||!/^[a-f0-9]{32}$/.test(before)||(after!==undefined&&!/^[a-f0-9]{32}$/.test(after)))throw new ServiceError('Provide saved run IDs.');return c.json(await service.compare(c.req.param('id'),before,after));});
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=config.webDist ?? fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{
