@@ -33,7 +33,7 @@ export interface TaskEvidence { taskId: string; runId?: string; revision?: strin
 export interface EvidenceRunRef { runId: string; base: string; revision: string; runner: string; contractDigest: string }
 export interface EvidenceProjection { run: EvidenceRunRef & { manifestDigest: string; status: string; qualificationStatus?: string }; claims: { id: string; statement: string; assumptions: string[]; locations?: {commit:string;blob:string;path:string;start_line:number;end_line:number}[]; assurance?: {implementation_checks?:{check_id:string;case_ids?:string[]}[];witness_checks?:{check_id:string;case_ids?:string[]}[];bounds?:{id:string;statement:string;kind:string;assumption?:string;checks?:{check_id:string;case_ids?:string[]}[]}[];exclusions?:{scenario:string;reason:string;effect:string;affected_claims:string[]}[];deviations?:{citation:{commit:string;blob:string;path:string;start_line:number;end_line:number};rationale:string;effect:string}[]}; checks: {id:string;method:string;status:string;engine?:string;artifacts:Record<string,{name:string;sha256:string}>;artifactOmissions:string[];logOmissions:string[];outcome?:string;qualified?:boolean;requiredCases?:string[];caseResults?:Record<string,string>}[] }[]; environment: {runner:string;tools:Record<string,string>;platform?:string;image?:string;image_id?:string}; omissions:string[] }
 export interface ScopedComparison { mode: string; status: string; before: EvidenceProjection['run']; after: EvidenceProjection['run']; scopeDifferences:string[]; environmentChanged:boolean; inputChanges?:Record<string,string>; claims: {id:string;definition?:string;checks?:{id:string;kind?:string;before?:{status:string};after?:{status:string}}[];before?:{checks:{id:string;kind:string;status:string}[]}|null;after?:{checks:{id:string;kind:string;status:string}[]}|null}[]; omissions:string[] }
-export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number; mentatSessionMonitoring?:true }
+export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number; mentatSessionMonitoring?:true; localSpecGraph?:true }
 export interface DecisionReview { token: string; kind: 'approval' | 'acceptance' | 'reviewDecision'; runId?: string; action?: 'reject' | 'defer' | 'resume'; reason?: string; scope: { repo: string; base: string; revision?: string; digest: string; runner: string }; detail: string; expiresAt: string; files?: string[]; artifacts?: { path: string; content: string; truncated?: boolean }[]; presentation?: (ContractClaim & { id: string })[] }
 export const baselineScopeSchema = z.object({ base: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/), digest: z.string().regex(/^[a-f0-9]{64}$/), runner: z.enum(['docker','host']) }).strict();
 export type BaselineScope = z.infer<typeof baselineScopeSchema>;
@@ -86,3 +86,18 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
   return value;
 }
+
+export interface SpecGraphSnapshot {
+  projectId:string; base:string; enabled:boolean;
+  status:'disabled'|'queued'|'running'|'partial'|'blocked'|'ready'|'historical';
+  detail?:string; sessionId?:string; snapshotId?:string; canClarify?:true;
+  requirements:{id:string;area:string;statement:string;provenance?:string}[];
+  claims:{id:string;statement:string;requirementIds:string[]}[];
+  surfaces:{path:string;status:string;reason?:string}[];
+  findings:{id:string;status:string;summary:string}[];
+  history:{base:string;sessionId?:string;snapshotId?:string}[];
+}
+const specGraphBase = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const specGraphId = z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/);
+export const specGraphEnableSchema = z.object({base:specGraphBase, repairPaths:z.array(z.string().min(1).max(1024)).max(100).optional(), contractDigest:z.string().regex(/^[a-f0-9]{64}$/).optional()}).strict();
+export const specGraphFeedbackSchema = z.object({base:specGraphBase, sessionId:specGraphId, snapshotId:specGraphId, requirementId:specGraphId, requestId:specGraphId, message:z.string().trim().min(1).max(8000).refine(v=>!v.includes('\0'))}).strict();

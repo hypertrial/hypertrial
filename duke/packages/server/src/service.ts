@@ -308,6 +308,7 @@ export class CockpitService {
     this.put('project', current.id, { ...current, contract });
     this.changed();
   }
+  async trialProject(id: string, required = true) { return this.refreshProject(this.project(id), required); }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   private task(id: string) { const result = this.get<Task>('task', id); if (!result) throw new ServiceError('Task not found.', 404); return result; }
   private scope(project: Project, task?: Task) { return { repo: project.path, base: task?.baseRevision ?? project.baseRevision, revision: task?.candidateRevision, runner: project.contract.runner ?? this.settings().runner }; }

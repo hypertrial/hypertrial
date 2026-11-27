@@ -50,7 +50,7 @@ test('setup commits only successful installs and up rejects changed source', () 
     script('python', 'echo "Python 3.12.14"');
     script('codex', 'echo "codex-cli 0.153.4"');
     mkdirSync(join(cockpit, 'packages/server/src'), { recursive: true });
-    writeFileSync(join(cockpit, 'packages/server/src/index.ts'), 'console.log([process.env.COCKPIT_OPEN_REPO, process.env.COCKPIT_ORIGIN, process.env.MENTAT_DOCKER_CONTEXT].join("|"));');
+    writeFileSync(join(cockpit, 'packages/server/src/index.ts'), 'console.log([process.env.COCKPIT_OPEN_REPO, process.env.COCKPIT_ORIGIN, process.env.MENTAT_DOCKER_CONTEXT, process.env.COCKPIT_LOCAL_TRIAL].join("|"));');
     script('pnpm', 'if [ "$1" = --version ]; then echo 10.29.3; elif [ "$1" = build ]; then mkdir -p "$3" node_modules/.bin node_modules/tsx; echo built > "$3/index.html"; [ -z "$FAIL_BUILD" ] || exit 1; touch node_modules/.bin/tsx node_modules/tsx/index.js; fi');
     script('uv', 'if [ "$1" = python ]; then echo "$FAKE_PYTHON"; elif [ "$1" = sync ]; then mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"; cp "$FAKE_PYTHON" "$UV_PROJECT_ENVIRONMENT/bin/python"; touch "$UV_PROJECT_ENVIRONMENT/bin/mentat"; fi');
     // Build artifacts are ignored, just as they are in a real checkout.
@@ -61,7 +61,7 @@ test('setup commits only successful installs and up rejects changed source', () 
     const setup = ['setup', '--manifest', manifest, '--wheel', wheel, '--mentat-source', mentat, '--repo', repo, '--profile', profile];
     const first = run(setup); assert.equal(first.status, 0, first.stderr);
     const saved = readFileSync(join(profile, 'profile.json'), 'utf8');
-    const up = run(['up', '--profile', profile]); assert.equal(up.status, 0, up.stderr); assert.match(up.stdout, /127\.0\.0\.1:4310\|colima-mentat/);
+    const up = run(['up', '--profile', profile], {COCKPIT_LOCAL_TRIAL:'1'}); assert.equal(up.status, 0, up.stderr); assert.match(up.stdout, /127\.0\.0\.1:4310\|colima-mentat\|0\b/);
     chmodSync(profile, 0o755);
     const unsafe = run(['up', '--profile', profile]); assert.notEqual(unsafe.status, 0); assert.match(unsafe.stderr, /Unsafe private directory/);
     chmodSync(profile, 0o700);
@@ -83,6 +83,20 @@ test('setup commits only successful installs and up rejects changed source', () 
     writeFileSync(manifest, JSON.stringify(m));
     const second = run(setup); assert.equal(second.status, 0, second.stderr);
     assert.notEqual(JSON.parse(readFileSync(join(profile, 'profile.json'), 'utf8')).state, JSON.parse(saved).state);
+    m.status = 'local-titanic-trial';
+    m.runtime.codex = '0.159.0';
+    m.images = {titanic:'127.0.0.1:5500/titanic-verify@sha256:5e26c7620039317b434f84e90a9e51e399510cdef204e773796b5df6bfc19b1d'};
+    writeFileSync(manifest, JSON.stringify(m));
+    script('codex', 'echo "codex-cli 0.159.0"');
+    assert.match(run(setup).stderr, /explicit profile and a separate port/);
+    const trialProfile = join(root, 'trial-profile');
+    const trialSetup = run([...setup.slice(0,-1), trialProfile, '--port', '4359']);
+    assert.equal(trialSetup.status, 0, trialSetup.stderr);
+    const trialUp = run(['up', '--profile', trialProfile]);
+    assert.equal(trialUp.status, 0, trialUp.stderr);
+    assert.match(trialUp.stdout, /127\.0\.0\.1:4359\|colima-mentat\|1\b/);
+    git(repo, 'remote', 'add', 'origin', 'https://example.invalid/no-remote');
+    assert.match(run(['up', '--profile', trialProfile]).stderr, /clean repository with no Git remotes/);
     writeFileSync(join(mentat, 'uv.lock'), 'changed');
     const changed = run(['up', '--profile', profile]); assert.notEqual(changed.status, 0); assert.match(changed.stderr, /identity or cleanliness mismatch/);
   } finally { rmSync(root, { recursive: true, force: true }); }

@@ -7,6 +7,7 @@ import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
+import SpecGraph from './SpecGraph';
 import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
 import { date, Empty, ErrorNotice, short } from './ui';
 
@@ -160,7 +161,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
     {(!params.get('run') || params.get('run') === task.assurance.runId) && <RunEvidence key={task.id + ':' + task.assurance.runId} task={task} fixture={fixture?.evidence} current={!stale}/>}
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="evidence" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
    </> : <Empty title="No Candidate Yet">Assurance appears after work is captured and verified.</Empty>)}
-   {view === 'requirements' && <ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/>}
+   {view === 'requirements' && <><section aria-labelledby="recorded-requirements-title"><h3 id="recorded-requirements-title">Recorded Requirements</h3><ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/></section>{data.localSpecGraph && !fixture && <SpecGraph key={project.id + ':' + project.baseRevision} project={project} readOnly={readOnly}/>}</>}
    {view === 'changes' && (task ? <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="changes" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/> : <Empty title="No Comparison Target">Select a captured task to compare it to its base.</Empty>)}
    {view === 'attention' && (attention.length ? <ul className="console-list">{attention.map(item => <li key={item.id}>
     <Link to={attentionHref(item)}><strong>{item.title}</strong><ArrowRight size={16} aria-hidden="true"/></Link>

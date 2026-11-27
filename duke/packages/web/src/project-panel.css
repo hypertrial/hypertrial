@@ -277,3 +277,16 @@
 @media (prefers-reduced-motion: reduce) {
   .project-console *, .approval-dialog * { scroll-behavior: auto; transition: none; animation: none; }
 }
+
+.spec-graph { margin-top: 2rem; }
+.spec-graph-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-top: 1rem; }
+.spec-graph-controls label, .spec-graph-feedback label { display: grid; gap: .35rem; }
+.spec-graph-controls input, .spec-graph-feedback textarea { max-width: 100%; }
+.spec-graph-map { overflow-x: auto; margin: 1rem 0; }
+.spec-map-row { display: grid; grid-template-columns: minmax(12rem, 1fr) auto minmax(12rem, 1fr); align-items: center; gap: .75rem; padding: .5rem 0; }
+.spec-map-row button { text-align: left; white-space: normal; }
+.spec-map-row p { margin: .25rem 0; }
+.spec-graph-feedback { margin-top: 1rem; }
+.spec-graph-feedback textarea { min-height: 6rem; width: 100%; }
+.spec-graph-feedback button { margin-top: .5rem; }
+@media (max-width: 600px) { .spec-map-row { grid-template-columns: 1fr; } .spec-map-row > span { transform: rotate(90deg); justify-self: center; } }

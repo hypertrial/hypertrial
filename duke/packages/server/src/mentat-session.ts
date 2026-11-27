@@ -40,15 +40,16 @@ async function rendezvous(file:string):Promise<Rendezvous> {
   return v as Rendezvous;
  } finally {await handle.close();}
 }
-function get(r:Rendezvous,path:string):Promise<{status:number;value:unknown}> {
+function get(r:Rendezvous,path:string,body?:unknown):Promise<{status:number;value:unknown}> {
+ const encoded=body === undefined ? undefined : JSON.stringify(body);
  return new Promise((resolvePromise,reject)=>{
-  const req=request({hostname:'127.0.0.1',port:Number(new URL(r.base_url).port),path,method:'GET',headers:{Authorization:`Bearer ${r.capability}`,Connection:'close'},agent:false},res=>{
+  const req=request({hostname:'127.0.0.1',port:Number(new URL(r.base_url).port),path,method:body === undefined ? 'GET' : 'POST',headers:{Authorization:`Bearer ${r.capability}`,Connection:'close',...(body === undefined ? {} : {'Content-Type':'application/json','Content-Length':Buffer.byteLength(encoded!)})},agent:false},res=>{
    const chunks:Buffer[]=[]; let size=0;
    res.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>262144) req.destroy(new Error('response too large'));else chunks.push(chunk);});
    res.on('error',reject);res.on('end',()=>{try{resolvePromise({status:res.statusCode || 0,value:JSON.parse(Buffer.concat(chunks).toString('utf8'))});}catch{reject(new Error('invalid response'));}});
   });
   const timer=setTimeout(()=>req.destroy(new Error('timeout')),10000);
-  req.on('error',reject);req.on('close',()=>clearTimeout(timer));req.end();
+  req.on('error',reject);req.on('close',()=>clearTimeout(timer));req.end(encoded);
  });
 }
 function envelope(v:unknown,r:Rendezvous):v is Record<string,any> {
@@ -78,6 +79,26 @@ export class MentatSessionMonitor {
    return {status:'available',snapshotId:v.snapshot_id,...scope,observedAt:v.observed_at,revision:v.session.head ?? null,base:v.session.base ?? null,lifecycle:v.session.status,controller:v.session.controller.availability,freshness:v.freshness.status,counts:{jobs:v.counts.jobs,findings:v.counts.findings,evidence:v.counts.evidence}};
   }catch{return unavailable;}
  }
+ async graphPage(resource:'requirements'|'claims'|'findings'|'inventory',snapshot:string,offset:number):Promise<{items:Record<string,any>[];nextOffset:number|null}|null> {
+  try {
+   const {r,generation}=await this.connection(), scope=this.snapshots.get(snapshot);
+   if(!scope || scope.expiresAt<=Date.now()/1000)return null;
+   const response=await get(r,`/v1/snapshots/${encodeURIComponent(snapshot)}/${resource}?offset=${offset}&limit=25`),v=response.value;
+   if(response.status!==200 || !envelope(v,r) || v.server_id!==scope.serverId || v.store_id!==scope.storeId || v.session_id!==scope.sessionId || v.snapshot_id!==snapshot || v.resource!==resource || v.offset!==offset || !count(v.total) || !(v.next_offset===null || (count(v.next_offset) && v.next_offset>offset && v.next_offset<=v.total)) || !Array.isArray(v.items) || v.items.length>25 || v.items.some((i:unknown)=>!object(i)) || !(v.omissions===undefined || (Array.isArray(v.omissions) && v.omissions.length===0) || v.omissions===0) || (v.next_offset===null ? offset+v.items.length!==v.total : v.next_offset!==offset+v.items.length))return null;
+   if((await this.connection()).generation!==generation || this.snapshots.get(snapshot)!==scope)return null;
+   return {items:v.items,nextOffset:v.next_offset};
+  }catch{return null;}
+ }
+ async feedback(snapshot:string,sessionId:string,requestId:string,message:string):Promise<'queued'|'requested'|null> {
+  try {
+   const {r,generation}=await this.connection(), scope=this.snapshots.get(snapshot);
+   if(!scope || scope.sessionId!==sessionId || scope.expiresAt<=Date.now()/1000)return null;
+   const response=await get(r,'/v1/controls',{request_id:requestId,action:'feedback',payload:{message}}),v=response.value;
+   if(response.status===202 && envelope(v,r) && v.store_id===scope.storeId && v.session_id===sessionId && object(v.receipt) && v.receipt.request_id===requestId && v.receipt.action==='feedback' && v.receipt.session_id===sessionId && ['queued','requested'].includes(v.receipt.status) && (await this.connection()).generation===generation) return v.receipt.status;
+   return null;
+  }catch{return null;}
+ }
+
  async page(resource:MentatResource,snapshot:string,offset:number):Promise<MentatSessionPage|null|'unavailable'> {
   try {
    const {r,generation}=await this.connection(); const scope=this.snapshots.get(snapshot);
