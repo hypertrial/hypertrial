@@ -10,12 +10,12 @@ import type { Model } from '@hypertrial/contracts';
 
 const exec = promisify(execFile);
 const MAX_OUTPUT = 12_000;
-type Options = { cwd:string; threadId?:string; model:string; effort:string; localTrial?:boolean; readableRoots?:string[]; onIdentity?:(identity:{threadId:string})=>void; onMessage:(message:{role:'assistant'|'tool'|'system';text:string;toolName?:string})=>void; onRequest:(r:{id:string;kind:'command'|'file'|'question';title:string;detail:string;options?:{id:string;label:string}[];canApprove?:boolean;questions?:{id:string;question:string;options?:{id:string;label:string}[]}[]})=>void; onCompleted:(result:{status:'completed'|'interrupted'|'failed';error?:string;tokens?:number})=>void };
+type Options = { cwd:string; threadId?:string; model:string; effort:string; readableRoots?:string[]; onIdentity?:(identity:{threadId:string})=>void; onMessage:(message:{role:'assistant'|'tool'|'system';text:string;toolName?:string})=>void; onRequest:(r:{id:string;kind:'command'|'file'|'question';title:string;detail:string;options?:{id:string;label:string}[];canApprove?:boolean;questions?:{id:string;question:string;options?:{id:string;label:string}[]}[]})=>void; onCompleted:(result:{status:'completed'|'interrupted'|'failed';error?:string;tokens?:number})=>void };
 type Pending = {resolve:(value:any)=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>};
 const input=(text:string)=>[{type:'text',text,text_elements:[]}];
 type CodexInspection = {models:Model[];authenticated:boolean;version:string;sandboxSupported:boolean;detail:string};
 type Runtime={executable:string;paths:string[]};
-async function findRuntime():Promise<Runtime> {
+export async function findRuntime():Promise<Runtime> {
   for(const dir of (process.env.PATH || '').split(delimiter)){
     if(!isAbsolute(dir))continue;const executable=join(dir,'codex');
     let resolved:string;
@@ -101,14 +101,10 @@ async function isolatedRpc(args:string[],cwd:string|undefined,receive:(msg:any)=
 export class CodexClient {
   private rpc?:Rpc; private threadId?:string; private turnId?:string; private active=false; private completed=false; private closed=false; private requests=new Map<string,{wireId:string|number;kind:'command'|'file'|'question';questions?:string[]}>(); private tokens?:number; private outputBytes=0; private outputTruncated=false;
   constructor(private options:Options) {}
-  private static inspections = new Map<boolean, {expires:number; value:Promise<CodexInspection>}>();
-  static inspect(localTrial = false): Promise<CodexInspection> {
-    let cached = this.inspections.get(localTrial);
-    if (!cached || cached.expires <= Date.now()) {
-      cached = {expires: Date.now() + 30_000, value: this.inspectUncached(localTrial ? '0.159.0' : '0.153.4')};
-      this.inspections.set(localTrial, cached);
-    }
-    return cached.value;
+  private static inspection?: {expires:number; value:Promise<CodexInspection>};
+  static inspect(): Promise<CodexInspection> {
+    if (!this.inspection || this.inspection.expires <= Date.now()) this.inspection = {expires: Date.now() + 30_000, value: this.inspectUncached('0.159.0')};
+    return this.inspection.value;
   }
   private static async inspectUncached(expectedVersion: string): Promise<CodexInspection> {
     let version='unknown';let rpc:Rpc|undefined;
@@ -137,7 +133,7 @@ export class CodexClient {
   };
   private output(role:'assistant'|'tool',text:string,toolName?:string){const remaining=200_000-this.outputBytes;if(remaining<=0){if(!this.outputTruncated){this.outputTruncated=true;this.options.onMessage({role:'system',text:'Streamed output reached the 200,000 character display limit for this turn. Lifecycle and verification results remain available.'});}return;}const bounded=text.slice(0,Math.min(MAX_OUTPUT,remaining));this.outputBytes+=bounded.length;this.options.onMessage({role,text:bounded,...(toolName?{toolName}:{})});}
   async start(prompt:string):Promise<{threadId:string;turnId?:string}>{
-    if(this.closed)throw new Error('Codex session is closed');if(this.rpc)throw new Error('Codex session already started');const inspection=await CodexClient.inspect(this.options.localTrial);if(this.closed)throw new Error('Codex session is closed');if(!inspection.sandboxSupported)throw new Error(inspection.detail);if(!inspection.authenticated)throw new Error('Codex is not authenticated');
+    if(this.closed)throw new Error('Codex session is closed');if(this.rpc)throw new Error('Codex session already started');const inspection=await CodexClient.inspect();if(this.closed)throw new Error('Codex session is closed');if(!inspection.sandboxSupported)throw new Error(inspection.detail);if(!inspection.authenticated)throw new Error('Codex is not authenticated');
     const cwd=await realpath(this.options.cwd);const roots=await Promise.all((this.options.readableRoots || []).map(path=>realpath(path)));if(roots.some(path=>{const rel=relative(path,cwd);return rel==='' || (!rel.startsWith('..'+ '/') && rel!=='..' && !isAbsolute(rel));}))throw new Error('Readable roots cannot contain the workspace');
     const runtime=await findRuntime();
     this.rpc=await isolatedRpc(profile(cwd,roots,runtime),cwd,this.receive,error=>{this.requests.clear();if(this.active){this.active=false;this.options.onCompleted({status:'interrupted',error:error.message});}},runtime.executable);

@@ -1,5 +1,7 @@
 # Internal Mentat and Cockpit pairing
 
+> Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. Codex 0.159.0 is now the single pin for every profile (see the [README](../README.md#source-setup)). The records below are unchanged.
+
 **Qualified for internal use** on 2026-11-25. Cockpit work and decisions are tracked in Pad WORK-32.
 
 | Build input | Pinned value |

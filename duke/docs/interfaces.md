@@ -93,3 +93,13 @@ Upstream omissions are also shown.
 `GET /api/v1/tasks/:id/evidence/compare?before=<runId>&after=<runId>` compares observed task runs when the bridge is connected. The comparison control requires two distinct observed runs. Both exact references must still match; different bases or contract digests select cross-contract history, while different runners are rejected. The projections report unavailable when the bridge is disconnected. These projections omit artifact contents, local paths, commands and logs.
 
 `GET /api/v1/tasks/:id/evidence/diff?before=<runId>&after=<runId>` validates both scoped run references before returning a bounded Git diff between their recorded revisions. It is available only with scoped comparison support.
+
+## Local trial Spec Graph
+
+These routes exist only when the server starts with `COCKPIT_LOCAL_TRIAL=1`, which `scripts/cockpit-local.mjs` sets for trial profiles. Otherwise they are not registered. All are under `/api/v1/projects/:id/` and follow the normal session and `X-CSRF-Token` rules.
+
+- `GET spec-graph?base=<sha>` returns the graph for a committed base.
+- `POST spec-graph/enable` takes `{base, repairPaths?, contractDigest?}` and starts analysis of that base.
+- `POST spec-graph/feedback` takes `{base, sessionId, snapshotId, requirementId, requestId, message}` and queues a clarification for a draft requirement.
+
+See [the local Titanic trial](titanic-local-trial.md) for the operator workflow.

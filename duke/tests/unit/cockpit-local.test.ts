@@ -45,10 +45,10 @@ test('setup commits only successful installs and up rejects changed source', () 
     }
     const wheel = join(root, 'test-1.0-py3-none-any.whl'); writeFileSync(wheel, 'wheel');
     const manifest = join(root, 'manifest.json');
-    writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, status: 'private-prerelease', cockpit: { commit: git(cockpit, 'rev-parse', 'HEAD'), tree: git(cockpit, 'rev-parse', 'HEAD^{tree}'), pnpmLockSha256: sha('cockpit lock') }, mentat: { sourceCommit: git(mentat, 'rev-parse', 'HEAD'), sourceTree: git(mentat, 'rev-parse', 'HEAD^{tree}'), uvLockSha256: sha('mentat lock'), wheel: 'test-1.0-py3-none-any.whl', wheelSha256: sha('wheel') }, runtime: { node: process.versions.node, pnpm: '10.29.3', python: '3.12.14', codex: '0.153.4' } }));
+    writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, status: 'private-prerelease', cockpit: { commit: git(cockpit, 'rev-parse', 'HEAD'), tree: git(cockpit, 'rev-parse', 'HEAD^{tree}'), pnpmLockSha256: sha('cockpit lock') }, mentat: { sourceCommit: git(mentat, 'rev-parse', 'HEAD'), sourceTree: git(mentat, 'rev-parse', 'HEAD^{tree}'), uvLockSha256: sha('mentat lock'), wheel: 'test-1.0-py3-none-any.whl', wheelSha256: sha('wheel') }, runtime: { node: process.versions.node, pnpm: '10.29.3', python: '3.12.14', codex: '0.159.0' } }));
     const script = (name: string, body: string) => { const p = join(bin, name); writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o755); };
     script('python', 'echo "Python 3.12.14"');
-    script('codex', 'echo "codex-cli 0.153.4"');
+    script('codex', 'echo "codex-cli 0.159.0"');
     mkdirSync(join(cockpit, 'packages/server/src'), { recursive: true });
     writeFileSync(join(cockpit, 'packages/server/src/index.ts'), 'console.log([process.env.COCKPIT_OPEN_REPO, process.env.COCKPIT_ORIGIN, process.env.MENTAT_DOCKER_CONTEXT, process.env.COCKPIT_LOCAL_TRIAL].join("|"));');
     script('pnpm', 'if [ "$1" = --version ]; then echo 10.29.3; elif [ "$1" = build ]; then mkdir -p "$3" node_modules/.bin node_modules/tsx; echo built > "$3/index.html"; [ -z "$FAIL_BUILD" ] || exit 1; touch node_modules/.bin/tsx node_modules/tsx/index.js; fi');
@@ -61,7 +61,7 @@ test('setup commits only successful installs and up rejects changed source', () 
     const setup = ['setup', '--manifest', manifest, '--wheel', wheel, '--mentat-source', mentat, '--repo', repo, '--profile', profile];
     const first = run(setup); assert.equal(first.status, 0, first.stderr);
     const saved = readFileSync(join(profile, 'profile.json'), 'utf8');
-    const up = run(['up', '--profile', profile], {COCKPIT_LOCAL_TRIAL:'1'}); assert.equal(up.status, 0, up.stderr); assert.match(up.stdout, /127\.0\.0\.1:4310\|colima-mentat\|0\b/);
+    const up = run(['up', '--profile', profile]); assert.equal(up.status, 0, up.stderr); assert.match(up.stdout, /127\.0\.0\.1:4310\|colima-mentat\|0\b/);
     chmodSync(profile, 0o755);
     const unsafe = run(['up', '--profile', profile]); assert.notEqual(unsafe.status, 0); assert.match(unsafe.stderr, /Unsafe private directory/);
     chmodSync(profile, 0o700);
@@ -83,6 +83,17 @@ test('setup commits only successful installs and up rejects changed source', () 
     writeFileSync(manifest, JSON.stringify(m));
     const second = run(setup); assert.equal(second.status, 0, second.stderr);
     assert.notEqual(JSON.parse(readFileSync(join(profile, 'profile.json'), 'utf8')).state, JSON.parse(saved).state);
+    m.runtime.codex = '0.153.4'; writeFileSync(manifest, JSON.stringify(m));
+    assert.match(run(setup).stderr, /Codex must be 0\.159\.0 for every profile/);
+    // A profile built before the pin change must be rebuilt: up rejects its 0.153.4 manifest too.
+    const profileFile = join(profile, 'profile.json'), current = readFileSync(profileFile, 'utf8');
+    const stale = JSON.parse(current), staleManifest = JSON.parse(Buffer.from(stale.manifestBytes, 'base64').toString('utf8'));
+    staleManifest.runtime.codex = '0.153.4'; const staleBytes = Buffer.from(JSON.stringify(staleManifest));
+    stale.manifestBytes = staleBytes.toString('base64'); stale.manifestSha256 = sha(staleBytes);
+    writeFileSync(profileFile, JSON.stringify(stale));
+    assert.match(run(['up', '--profile', profile]).stderr, /Codex must be 0\.159\.0 for every profile/);
+    writeFileSync(profileFile, current);
+    m.runtime.codex = '0.159.0';
     m.status = 'local-titanic-trial';
     m.runtime.codex = '0.159.0';
     m.images = {titanic:'127.0.0.1:5500/titanic-verify@sha256:5e26c7620039317b434f84e90a9e51e399510cdef204e773796b5df6bfc19b1d'};

@@ -49,7 +49,7 @@ type VerificationIntent = { hostConsent: boolean; revision: string; queueId?: st
 const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running','waiting','capturing','verifying'].includes(task.status) || quarantined;
 const execReadiness = promisify(execFile);
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
-export interface ServiceOptions { dataDir: string; mentatBin: string; dockerContext?: string; localTrial?: boolean; codex?: typeof CodexClient; bridge?: MentatBridge }
+export interface ServiceOptions { dataDir: string; mentatBin: string; dockerContext?: string; codex?: typeof CodexClient; bridge?: MentatBridge }
 
 export class CockpitService {
   readonly db: Database.Database;
@@ -59,7 +59,6 @@ export class CockpitService {
   private codex: typeof CodexClient;
   private mentatBin: string;
   private dockerContext?: string;
-  private readonly localTrial: boolean;
   private readonly readinessProcesses = new Set<ChildProcess>();
   private active = new Map<string, CodexClient>();
   private requests = new Map<string, ApprovalRequest[]>();
@@ -83,7 +82,7 @@ export class CockpitService {
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
     this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
-    this.mentatBin = options.mentatBin; this.dockerContext = options.dockerContext; this.localTrial = options.localTrial === true;
+    this.mentatBin = options.mentatBin; this.dockerContext = options.dockerContext;
     chmodSync(this.dataDir, 0o700);
     this.db = new Database(join(this.dataDir, 'cockpit.sqlite')); chmodSync(join(this.dataDir, 'cockpit.sqlite'), 0o600);
     this.db.pragma('journal_mode = WAL'); this.db.pragma('busy_timeout = 5000');
@@ -154,7 +153,7 @@ export class CockpitService {
     if (this.inspection) return this.inspection;
     if (this.readiness && Date.now() - this.inspectedAt < 30000) return;
     this.inspection = (async () => {
-      try { this.readiness = await this.codex.inspect(this.localTrial); }
+      try { this.readiness = await this.codex.inspect(); }
       catch (error) { this.readiness = { models: [], authenticated: false, version: '', sandboxSupported: false, detail: (error as Error).message }; }
       this.inspectedAt = Date.now(); this.changed();
     })().finally(() => { this.inspection = undefined; });
@@ -449,7 +448,7 @@ export class CockpitService {
     }
   }
   private makeClient(task: Task): CodexClient {
-    return new this.codex({ cwd: task.worktreePath ?? join(this.dataDir, 'workspaces', task.id), threadId: task.threadId, model: task.model, effort: task.effort, localTrial: this.localTrial,
+    return new this.codex({ cwd: task.worktreePath ?? join(this.dataDir, 'workspaces', task.id), threadId: task.threadId, model: task.model, effort: task.effort,
       onIdentity: identity => { if (this.closed) return; const current = this.task(task.id); current.threadId = identity.threadId; this.saveTask(current); },
       onMessage: message => { if (!this.closed) this.appendMessage(task.id, message); },
       onRequest: request => { if (this.closed) return; const current = this.task(task.id); const requests = this.requests.get(task.id) ?? []; requests.push({ ...request, taskId: task.id, status: 'pending' }); this.requests.set(task.id, requests); current.status = 'waiting'; this.saveTask(current); },

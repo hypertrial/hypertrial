@@ -1,6 +1,6 @@
 # Local Titanic trial
 
-Use a clean, committed Cockpit checkout, a clean Mentat checkout and a wheel built from that Mentat commit. Use Node 26.10.0, pnpm 10.29.3, Python 3.12.14 for Mentat, and Codex 0.159.0 on `PATH`. Both the trial launcher and native task readiness check this version. Native task launch also requires the sandbox probe to pass. Keep the trial profile, wheel and state outside the application checkouts.
+Use a clean, committed Cockpit checkout, a clean Mentat checkout and a wheel built from that Mentat commit. Use Node 26.10.0, pnpm 10.29.3, Python 3.12.14 for Mentat, and Codex 0.159.0 on `PATH`. The launcher and native task readiness check this version for every profile. Native task launch also requires the sandbox probe to pass. Keep the trial profile, wheel and state outside the application checkouts.
 
 ```sh
 node scripts/release-pair.mjs --local-titanic-trial "$COCKPIT_COMMIT" "$MENTAT_WHEEL" "$MENTAT_SOURCE" "$WHEEL_SHA256" > "$PAIR_MANIFEST"

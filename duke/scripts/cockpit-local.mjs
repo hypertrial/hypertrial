@@ -32,7 +32,8 @@ function source(path, commit, tree, lock, lockHash) {
 function validateManifest(m) {
   const sha = (s, n) => typeof s === 'string' && new RegExp(`^[0-9a-f]{${n}}$`).test(s);
   if (m?.schemaVersion !== 1 || !['private-prerelease', trialProfile].includes(m.status) || !sha(m.cockpit?.commit, 40) || !sha(m.cockpit?.tree, 40) || !sha(m.cockpit?.pnpmLockSha256, 64) || !sha(m.mentat?.sourceCommit, 40) || !sha(m.mentat?.sourceTree, 40) || !sha(m.mentat?.uvLockSha256, 64) || !sha(m.mentat?.wheelSha256, 64) || typeof m.mentat?.wheel !== 'string' || basename(m.mentat.wheel) !== m.mentat.wheel || !m.mentat.wheel.endsWith('.whl') || !['node', 'pnpm', 'python', 'codex'].every(k => /^\d+\.\d+\.\d+$/.test(m.runtime?.[k]))) fail('Invalid release manifest');
-  if (m.status === trialProfile && (m.runtime.codex !== '0.159.0' || m.images?.titanic !== titanicImage)) fail('Local trial requires the pinned Codex and Titanic image');
+  if (m.runtime.codex !== '0.159.0') fail('Codex must be 0.159.0 for every profile');
+  if (m.status === trialProfile && m.images?.titanic !== titanicImage) fail('Local trial requires the pinned Titanic image');
 }
 function identities(m, mentat) {
   source(cockpit, m.cockpit.commit, m.cockpit.tree, 'pnpm-lock.yaml', m.cockpit.pnpmLockSha256);

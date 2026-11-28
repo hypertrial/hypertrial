@@ -17,12 +17,18 @@ node scripts/cockpit-local.mjs up
 
 Use the manifest's exact wheel filename. `setup` accepts `--profile /absolute/private/path`, `--docker-context NAME` (default `colima-mentat`), and `--port PORT` (default `4310`). Pass the same `--profile` to `up`. The default profile is `~/Library/Application Support/Hypertrial Cockpit RC2`, with separate state for each release manifest. `up` opens the registered project's Contract in your browser. If the browser command fails, open the single-use link printed in the terminal. Keep the terminal running and press Ctrl+C to stop Cockpit. Follow the runbook to prepare Docker and record the first baseline verdict. [Private release runbook](docs/private-release.md)
 
+## Open an installed profile
+
+On macOS, run `pnpm cockpit` from this checkout. This opens the existing service or launches the selected installation in Terminal. The command looks for `../.live/current/Open Cockpit.command` by default. Set `COCKPIT_INSTALL_DIR` to the absolute installation directory to use another copy with the same layout.
+
+The installation's `Open Cockpit.command` starts its bundled Cockpit from the `cockpit/` subdirectory and serves it at `http://127.0.0.1:<port>`. The port is `COCKPIT_PORT`, default `4310`. Set `COCKPIT_PORT` only for an installation built to listen on that port; the launcher does not read `profile.json`. The launcher checks that port's listeners before opening the browser. Profiles created by `cockpit-local.mjs` have no `Open Cockpit.command`, so start those with `node scripts/cockpit-local.mjs up --profile <path>` instead. Keep its Terminal window open during use. If the browser session expires, finish any active work, stop Cockpit in that Terminal, and launch it again for a fresh sign-in link.
+
 ## Source setup
 
 Prerequisites:
 
 - Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
-- **Codex CLI 0.153.4**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
+- **Codex CLI 0.159.0**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
 - The Mentat wheel pinned by source revision and SHA-256 in the RC2 release manifest. Cockpit requires scoped evidence and durable review decisions at startup.
 - A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
 
