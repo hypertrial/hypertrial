@@ -12,6 +12,14 @@ from test_autonomy import repo as repo_fixture
 from test_autonomy_spec_surface import seeded as seeded
 
 
+@pytest.fixture(autouse=True)
+def codex_chatgpt_login(monkeypatch):
+    # The Codex preflight reads the local login; these tests stub the CLI and must not depend on it.
+    from mentat import autonomy_runtime
+
+    monkeypatch.setattr(autonomy_runtime, "_codex_login_mode", lambda env: "chatgpt")
+
+
 @pytest.mark.parametrize('always_malformed', [False, True])
 def test_malformed_source_review_retries_before_recording_success(seeded, tmp_path, monkeypatch, always_malformed):
     from test_autonomy import GitHub, Worker

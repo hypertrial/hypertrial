@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Make the OpenAI Responses API the default agent backend for autonomous jobs (`--agent-backend responses`,
+  `MENTAT_AGENT_BACKEND`), using `OPENAI_API_KEY` or a private key file (`MENTAT_OPENAI_ENV_FILE`, default
+  `~/.config/mentat/openai.env`). Codex remains optional with `--agent-backend codex`, limited to a ChatGPT
+  sign-in; its process no longer receives `OPENAI_API_KEY` or `CODEX_API_KEY`. See `docs/autonomy.md`.
+
 - Breaking development interface: Mentat is a headless assurance engine. All
   presentation moves to the independent AI Cockpit; this repository provides
   the versioned, bounded local JSON integration described in `docs/integration-v1.md`.

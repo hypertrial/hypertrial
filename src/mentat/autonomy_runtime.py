@@ -46,7 +46,7 @@ def _execution_sources() -> tuple[bytes, ...]:
         *(Path(__file__).with_name(name) for name in (
             "autonomy_state.py", "autonomy_policy.py", "autonomy_cli.py", "autonomy_projection.py",
             "autonomy_integration.py", "autonomy.py", "autonomy_final_review.py",
-            "autonomy_source_corrections.py", "autonomy_review_inputs.py",
+            "autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_responses.py",
         )),
     )
     return tuple(path.read_bytes() for path in paths)
@@ -77,7 +77,7 @@ def execution_identity() -> str:
                               *(baseline.joinpath("baseline-" + name).read_bytes()
                                 for name in ("pyproject.toml", "uv.lock"))])
 
-_OUTPUT_LIMIT = 1_000_000
+OUTPUT_LIMIT = 1_000_000
 _MODEL = "gpt-6.1-terra"
 _EMBEDDED_CHECKER_INSTALLER = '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'
 _ARRAYS = ("requirements", "claims", "findings", "verification_requests", "defects", "changes")
@@ -89,7 +89,7 @@ _ITEM_FIELDS: dict[str, dict[str, dict[str, Any]]] = {
     "defects": {"id": {"type": "string"}, "requirement_id": {"type": "string"}, "evidence_id": {"type": "string"}, "summary": {"type": "string"}},
     "changes": {"path": {"type": "string"}, "operation": {"type": "string", "enum": ["write", "delete", "patch_fas"]}, "content": {"type": "string"}},
 }
-_SCHEMA: dict[str, Any] = {
+AGENT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["schema_version", "decision", "summary", *_ARRAYS],
@@ -103,7 +103,7 @@ _SCHEMA: dict[str, Any] = {
 
 
 def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 30, env: dict[str, str] | None = None) -> str:
-    code, out, err = process.run(argv, output_limit=_OUTPUT_LIMIT, timeout=timeout, cwd=cwd, env=env)
+    code, out, err = process.run(argv, output_limit=OUTPUT_LIMIT, timeout=timeout, cwd=cwd, env=env)
     if code:
         raise RuntimeError(f"{argv[0]} failed ({code}): {err.decode('utf-8', 'replace')[:2000]}")
     return out.decode("utf-8", "strict")
@@ -166,16 +166,27 @@ def gh(repo: Path, *args: str) -> str:
     return _gh(repo, *args)
 
 
-def diagnostics(repo: Path) -> dict:
-    result: dict[str, Any] = {"codex": {"available": bool(shutil.which("codex")), "model": _MODEL, "reasoning_effort": "high"},
+def diagnostics(repo: Path, backend: str = "responses") -> dict:
+    """Report the selected agent backend and its prerequisites; no network calls."""
+    result: dict[str, Any] = {"backend": backend,
                               "gh": {"available": bool(shutil.which("gh"))},
                               "limactl": {"available": bool(shutil.which("limactl"))}}
-    if result["codex"]["available"]:
-        try:
-            result["codex"]["version"] = _run(["codex", "--version"], timeout=10).strip()
-            result["codex"]["model_verified"] = False
-        except (OSError, RuntimeError, TimeoutError) as exc:
-            result["codex"]["error"] = str(exc)
+    if backend == "responses":
+        from .autonomy_responses import key_status
+
+        result["responses"] = {"model": _MODEL, "reasoning_effort": "high", "api_key": key_status()}
+    else:
+        result["codex"] = {"available": bool(shutil.which("codex")), "model": _MODEL, "reasoning_effort": "high"}
+        if result["codex"]["available"]:
+            try:
+                result["codex"]["version"] = _run(["codex", "--version"], timeout=10, env=_codex_env()).strip()
+                result["codex"]["model_verified"] = False
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                result["codex"]["error"] = str(exc)
+            try:
+                result["codex"]["login"] = _codex_login_mode(_codex_env())
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                result["codex"]["login_error"] = str(exc)
     if result["gh"]["available"]:
         try:
             _gh(repo, "auth", "status")
@@ -190,7 +201,7 @@ def diagnostics(repo: Path) -> dict:
 
 
 def _validate_result(value: Any) -> dict:
-    if not isinstance(value, dict) or set(value) != set(_SCHEMA["required"]):
+    if not isinstance(value, dict) or set(value) != set(AGENT_SCHEMA["required"]):
         raise ValueError("invalid structured agent response fields")
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise ValueError("invalid agent schema version")
@@ -463,11 +474,11 @@ class _Cancellable:
                 except ProcessLookupError:
                     pass
 
-    def _execute(self, argv: list[str], *, cwd: Path | None = None, timeout: int, stdin: Any = None) -> str:
+    def _execute(self, argv: list[str], *, cwd: Path | None = None, timeout: int, stdin: Any = None, env: dict[str, str] | None = None) -> str:
         with self._lock:
             if self._cancelled:
                 raise RuntimeError("operation cancelled")
-            child = subprocess.Popen(argv, cwd=cwd, stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             self._children.add(child)
         output: dict[Any, bytearray] = {child.stdout: bytearray(), child.stderr: bytearray()}
         deadline = time.monotonic() + timeout
@@ -486,7 +497,7 @@ class _Cancellable:
                         else:
                             data = output[key.fileobj]
                             data.extend(chunk)
-                            if len(data) > _OUTPUT_LIMIT:
+                            if len(data) > OUTPUT_LIMIT:
                                 raise RuntimeError("execution output exceeded limit")
             code = child.wait(timeout=max(0.01, deadline - time.monotonic()))
             if code:
@@ -518,7 +529,7 @@ class _Cancellable:
 def _retain_rejected_result(output_dir: Path, answer: str) -> None:
     """Privately retain bounded reviewer output rejected for proposing changes."""
     data = answer.encode("utf-8")
-    if len(data) > _OUTPUT_LIMIT:
+    if len(data) > OUTPUT_LIMIT:
         raise ValueError("agent response exceeds size limit")
     name = f"codex-rejected-result-{hashlib.sha256(data).hexdigest()}.json"
     directory = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -554,38 +565,78 @@ def _retain_rejected_result(output_dir: Path, answer: str) -> None:
         os.close(directory)
 
 
+def validate_job(job: dict, timeout_seconds: int) -> dict:
+    """Return the agent payload after checking the prompt, purpose and timeout bounds."""
+    payload = job.get("payload")
+    if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str) or not payload["prompt"].strip() or payload.get("purpose") not in {"generator", "discriminator"}:
+        raise ValueError("job requires prompt and generator or discriminator purpose")
+    if type(timeout_seconds) is not int or timeout_seconds <= 0 or timeout_seconds > 7200:
+        raise ValueError("invalid timeout")
+    return payload
+
+
+def prepare_output_dir(output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise ValueError("agent output directory must be a real directory")
+    os.chmod(output_dir, 0o700)
+
+
+def accept_answer(payload: dict, answer: str, output_dir: Path) -> dict:
+    """Validate a structured agent answer; reviewers and deferred proposals may not change files."""
+    result = _validate_result(json.loads(answer))
+    if result["changes"] and (payload["purpose"] != "generator" or result["decision"] == "defer"):
+        if payload["purpose"] == "discriminator":
+            _retain_rejected_result(output_dir, answer)
+        raise ValueError("reviewer or deferred response cannot modify files")
+    return result
+
+
+# The Codex child must use only its own ChatGPT login, never an inherited API key.
+_CODEX_SECRET_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY")
+
+
+def _codex_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if key not in _CODEX_SECRET_ENV}
+
+
+def _codex_login_mode(env: dict[str, str]) -> str:
+    """Return chatgpt, api key or none from `codex login status`, which is local only."""
+    code, out, err = process.run(["codex", "login", "status"], output_limit=65536, timeout=10, env=env)
+    if code:
+        return "none"
+    text = (out + err).decode("utf-8", "replace").lower()
+    if "chatgpt" in text and "not logged in" not in text:
+        return "chatgpt"
+    if "api key" in text:
+        return "api key"
+    return "none"
+
+
 class CodexAgent(_Cancellable):
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
-        payload = job.get("payload")
-        if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str) or not payload["prompt"].strip() or payload.get("purpose") not in {"generator", "discriminator"}:
-            raise ValueError("job requires prompt and generator or discriminator purpose")
-        if type(timeout_seconds) is not int or timeout_seconds <= 0 or timeout_seconds > 7200:
-            raise ValueError("invalid timeout")
-        output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if output_dir.is_symlink() or not output_dir.is_dir():
-            raise ValueError("agent output directory must be a real directory")
-        os.chmod(output_dir, 0o700)
+        payload = validate_job(job, timeout_seconds)
+        prepare_output_dir(output_dir)
         with tempfile.TemporaryDirectory(prefix="agent-", dir=output_dir) as directory:
             schema_path = Path(directory) / "schema.json"
             answer_path = Path(directory) / "answer.json"
-            schema_path.write_text(json.dumps(_SCHEMA), encoding="utf-8")
+            schema_path.write_text(json.dumps(AGENT_SCHEMA), encoding="utf-8")
             # Model-proposed edits are data; the controller applies them after validation.
             sandbox = "read-only"
             argv = ["codex", "--ask-for-approval", "never", "exec", "--ignore-user-config", *[flag for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host") for flag in ("--disable", feature)], "-c", "mcp_servers={}", "-c", 'web_search="disabled"', "--model", _MODEL, "-c", 'model_reasoning_effort="high"', "--sandbox", sandbox, "--json", "--output-schema", str(schema_path), "--output-last-message", str(answer_path), payload["prompt"]]
+            env = _codex_env()
             try:
-                help_text = _run(["codex", "exec", "--help"], timeout=10)
-                features_text = _run(["codex", "features", "list"], timeout=10)
+                if _codex_login_mode(env) != "chatgpt":
+                    raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
+                help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
+                features_text = _run(["codex", "features", "list"], timeout=10, env=env)
                 if "--ignore-user-config" not in help_text or "--disable" not in help_text or any(not re.search(r"^" + feature + r"\s", features_text, re.M) for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")):
                     raise RuntimeError("Codex execution isolation controls unavailable")
-                output = self._execute(argv, cwd=repo, timeout=timeout_seconds)
-                if answer_path.stat().st_size > _OUTPUT_LIMIT:
+                output = self._execute(argv, cwd=repo, timeout=timeout_seconds, env=env)
+                if answer_path.stat().st_size > OUTPUT_LIMIT:
                     raise ValueError("agent response exceeds size limit")
                 answer = answer_path.read_text(encoding="utf-8")
-                result = _validate_result(json.loads(answer))
-                if result["changes"] and (payload["purpose"] != "generator" or result["decision"] == "defer"):
-                    if payload["purpose"] == "discriminator":
-                        _retain_rejected_result(output_dir, answer)
-                    raise ValueError("reviewer or deferred response cannot modify files")
+                result = accept_answer(payload, answer, output_dir)
                 events = [json.loads(line) for line in output.splitlines() if line.strip()]
                 if not all(isinstance(event, dict) for event in events):
                     raise ValueError("invalid agent event")
@@ -599,9 +650,9 @@ class CodexAgent(_Cancellable):
                         os.fchmod(stream.fileno(), 0o600)
                         stream.write(data)
                 event_summary = [{key: event[key] for key in ("type", "thread_id", "usage") if key in event} for event in events if event.get("type") in {"thread.started", "turn.started", "turn.completed", "turn.failed", "error"}]
-                return {"status": "succeeded", "result": result, "events": event_summary, "session_id": session_id, "model": _MODEL}
+                return {"status": "succeeded", "result": result, "events": event_summary, "session_id": session_id, "model": _MODEL, "backend": "codex"}
             except (OSError, RuntimeError, TimeoutError, ValueError, TypeError) as exc:
-                return {"status": "failed", "error": str(exc), "events": [], "session_id": None, "model": _MODEL}
+                return {"status": "failed", "error": str(exc), "events": [], "session_id": None, "model": _MODEL, "backend": "codex"}
 
 
 # Both guest services require a completion record from their trusted wrapper.
@@ -938,7 +989,7 @@ class LocalWorker(_Cancellable):
                 with tempfile.TemporaryFile() as source:
                     source.write(installer_bytes)
                     source.seek(0)
-                    code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=_OUTPUT_LIMIT, timeout=1200)
+                    code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=OUTPUT_LIMIT, timeout=1200)
                 if code:
                     return {"status": "incomplete", "reason": "proof checker installation failed: " + err.decode("utf-8", "replace")[-2000:]}
             # Ubuntu can restrict user namespaces through AppArmor. Install the same
@@ -960,7 +1011,7 @@ fi
             with tempfile.TemporaryFile() as source:
                 source.write(profile_script.encode())
                 source.seek(0)
-                code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=_OUTPUT_LIMIT, timeout=180)
+                code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=OUTPUT_LIMIT, timeout=180)
             if code:
                 return {"status": "incomplete", "reason": "bubblewrap setup failed: " + err.decode("utf-8", "replace")[-2000:]}
             try:
@@ -991,7 +1042,7 @@ fi
                 with tempfile.TemporaryFile() as source:
                     source.write(profile_bytes)
                     source.seek(0)
-                    code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=_OUTPUT_LIMIT, timeout=1200)
+                    code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=OUTPUT_LIMIT, timeout=1200)
                 if code:
                     return {"status": "incomplete", "reason": "trusted worker profile setup failed: " + err.decode("utf-8", "replace")[-2000:]}
             _run(["limactl", "shell", self.name, "sudo", "touch", "/etc/mentat-autonomy-provisioned"], timeout=20)

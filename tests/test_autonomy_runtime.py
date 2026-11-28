@@ -5,6 +5,17 @@ import pytest
 
 from mentat import autonomy_runtime as runtime
 
+# Captured before the autouse fixture below replaces the function with a stub.
+REAL_CODEX_LOGIN_MODE = runtime._codex_login_mode
+
+
+@pytest.fixture(autouse=True)
+def codex_chatgpt_login(monkeypatch):
+    # The Codex preflight reads the local login; these tests stub the CLI and must not depend on it.
+    from mentat import autonomy_runtime
+
+    monkeypatch.setattr(autonomy_runtime, "_codex_login_mode", lambda env: "chatgpt")
+
 
 def test_agent_uses_pinned_readonly_and_validates_output(tmp_path: Path, monkeypatch) -> None:
     calls = []
@@ -260,7 +271,7 @@ def test_structured_agent_records_require_provider_fields() -> None:
     value = {"schema_version": 1, "decision": "accept", "summary": "ok", "requirements": [], "claims": [], "findings": [], "verification_requests": [{"argv": ["pytest"], "claim_ids": ["c"], "method": "test"}], "defects": [], "changes": []}
     assert runtime._validate_result(value) == value
     for key in runtime._ARRAYS:
-        item = runtime._SCHEMA["properties"][key]["items"]
+        item = runtime.AGENT_SCHEMA["properties"][key]["items"]
         assert item["required"] == list(item["properties"]) and item["additionalProperties"] is False
     value["verification_requests"] = [{"argv": ["pytest"]}]
     with pytest.raises(ValueError, match="fields"):
@@ -799,3 +810,46 @@ def test_oversized_rejected_reviewer_output_is_not_labeled_complete(tmp_path, mo
     assert result['status'] == 'failed'
     assert not result.get('result') and not result.get('session_id')
     assert not list(output.glob('codex-rejected-result-*.json'))
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "mode"), [
+    (b"Logged in using ChatGPT", b"", "chatgpt"),
+    (b"", b"Logged in using ChatGPT", "chatgpt"),
+    (b"Logged in using an API key - sk-...***", b"", "api key"),
+    (b"Not logged in", b"", "none"),
+])
+def test_codex_login_mode_classifies_status_output(monkeypatch, stdout, stderr, mode) -> None:
+    monkeypatch.setattr(runtime.process, "run", lambda argv, **kwargs: (0, stdout, stderr))
+    assert REAL_CODEX_LOGIN_MODE({}) == mode
+
+
+def test_codex_exec_env_never_carries_api_key_variables(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-1234567890")
+    monkeypatch.setenv("CODEX_API_KEY", "codex-env-1234567890")
+    features = ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{f} stable true" for f in features))
+    seen = {}
+    def fake_execute(self, argv, **kwargs):
+        seen.update(kwargs["env"])
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps({
+            "schema_version": 1, "decision": "accept", "summary": "Reviewed", "requirements": [],
+            "claims": [], "findings": [], "verification_requests": [], "defects": [], "changes": []
+        }))
+        return ""
+    monkeypatch.setattr(runtime.CodexAgent, "_execute", fake_execute)
+    result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    assert result["status"] == "succeeded", result
+    assert "PATH" in seen and "OPENAI_API_KEY" not in seen and "CODEX_API_KEY" not in seen
+
+
+def test_codex_diagnostics_children_never_carry_api_key_variables(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-1234567890")
+    monkeypatch.setenv("CODEX_API_KEY", "codex-env-1234567890")
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: "/usr/bin/" + name if name == "codex" else None)
+    envs = []
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: envs.append(kwargs.get("env")) or "codex-cli 0.159.0")
+    monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: envs.append(env) or "chatgpt")
+    result = runtime.diagnostics(tmp_path, "codex")
+    assert result["codex"]["version"] == "codex-cli 0.159.0"
+    assert len(envs) == 2
+    assert all(env is not None and "PATH" in env and "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env for env in envs)

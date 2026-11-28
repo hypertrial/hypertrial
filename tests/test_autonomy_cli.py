@@ -7,6 +7,8 @@ import pytest
 from typer.testing import CliRunner
 
 from mentat import autonomy_cli
+from mentat.autonomy_responses import ResponsesAgent
+from mentat.autonomy_runtime import CodexAgent
 from mentat.cli import app
 
 runner = CliRunner()
@@ -122,8 +124,58 @@ def test_run_resume_are_headless_and_old_ui_flags_are_rejected(repo, monkeypatch
 
 
 def test_worker_doctor_reports_mocked_diagnostics(repo, monkeypatch):
-    monkeypatch.setattr(autonomy_cli, "diagnostics", lambda path: {"status": "ready"})
+    monkeypatch.setattr(autonomy_cli, "diagnostics", lambda path, backend: {"status": "ready", "backend": backend})
     monkeypatch.setattr(autonomy_cli, "LocalWorker", lambda: type("Worker", (), {"diagnostics": lambda self: {"status": "missing"}})())
     result = invoke(repo, "worker", "doctor", "--repo", str(repo))
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["worker"]["status"] == "missing"
+
+
+def test_agent_backend_defaults_to_responses_and_rejects_unknown(monkeypatch):
+    monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
+    assert autonomy_cli._backend(None) == "responses"
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "codex")
+    assert autonomy_cli._backend(None) == "codex" and autonomy_cli._backend("responses") == "responses"
+    with pytest.raises(ValueError, match="unknown agent backend"):
+        autonomy_cli._backend("gpt")
+
+
+@pytest.mark.parametrize(("args", "env", "expected"), [
+    ((), None, ResponsesAgent),
+    ((), "codex", CodexAgent),
+    (("--agent-backend", "responses"), "codex", ResponsesAgent),
+    (("--agent-backend", "codex"), None, CodexAgent),
+])
+def test_run_passes_selected_agent_backend_to_coordinator(repo, monkeypatch, args, env, expected):
+    monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
+    if env:
+        monkeypatch.setenv("MENTAT_AGENT_BACKEND", env)
+    agents = []
+
+    class FakeCoordinator:
+        def __init__(self, path, store, agent, worker, github):
+            agents.append(agent)
+            self.store = store
+            self.session_id = None
+
+        def run(self, *, resume):
+            self.session_id = self.store.new_session(str(repo), "base", "head", {}, 1, 1000)
+            return self.store.snapshot(self.session_id)
+
+    monkeypatch.setattr(autonomy_cli, "Coordinator", FakeCoordinator)
+    result = invoke(repo, "run", "--repo", str(repo), *args)
+    assert result.exit_code == 0, result.output
+    assert type(agents[0]) is expected
+
+
+def test_unknown_agent_backend_is_incomplete_json(repo, monkeypatch):
+    monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
+    result = invoke(repo, "run", "--repo", str(repo), "--agent-backend", "gpt")
+    assert result.exit_code == 2, result.output
+    output = json.loads(result.stdout)
+    assert output["status"] == "incomplete" and "unknown agent backend" in output["detail"]
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "gpt")
+    result = invoke(repo, "run", "--repo", str(repo))
+    assert result.exit_code == 2 and json.loads(result.stdout)["status"] == "incomplete"
+    result = invoke(repo, "worker", "doctor", "--repo", str(repo), "--agent-backend", "gpt")
+    assert result.exit_code == 2 and json.loads(result.stdout)["status"] == "incomplete"
