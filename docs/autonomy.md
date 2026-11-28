@@ -14,6 +14,48 @@ Review and commit `.mentat/workspace.json`. It selects GPT-6.1 Terra at high eff
 
 The application does not import Mentat. OpenSpec CAS documents, `.mentat/fas.json`, and isolated verification artifacts are versioned beside application source. Local controller state and raw logs live outside the repository. Use global `--state /absolute/private/directory` to choose a writable location.
 
+## Agent backends
+
+Autonomous agent jobs use the OpenAI Responses API by default
+(`--agent-backend responses`, or `MENTAT_AGENT_BACKEND=responses`). Each request
+uses the pinned model `gpt-6.1-terra` with `high` reasoning effort, `store: false`,
+and a strict JSON schema for the answer. No tools are offered: the prompt contains
+all source, and Mentat validates the returned structure and applies any changes itself.
+Responses are checked against the requested model; a different model fails the job.
+Transient `429` and `503` responses and connection resets are retried within the job
+timeout. Billing and quota errors (any code or type containing `quota`, or a
+spend/usage limit) and other `4xx` responses are not retried.
+
+The API key is read from, in order:
+
+1. `OPENAI_API_KEY` in the environment.
+2. The file named by `MENTAT_OPENAI_ENV_FILE`, or `~/.config/mentat/openai.env` by default.
+   It must contain a line `OPENAI_API_KEY=...` (optionally quoted). The file must be a
+   regular file owned by you with no group or other permissions (`chmod 600`); otherwise
+   it is refused.
+
+When no key is found, the job fails and names both sources. Mentat never falls back to
+Codex or another credential. Keys are never printed or written to artifacts, and
+`worker doctor` reports only whether a key is present and its source.
+
+The Codex backend (`--agent-backend codex`, or `MENTAT_AGENT_BACKEND=codex`) is optional
+and uses only the ChatGPT sign-in of the Codex CLI (`codex login`). Mentat removes
+`OPENAI_API_KEY` and `CODEX_API_KEY` from the Codex process and refuses to run unless
+`codex login status` reports a ChatGPT login. The Codex-only controls (sandbox, the
+`features list` probe and `command_execution` rejection) do not apply to the Responses
+backend, because it sends no tools.
+
+An unknown backend value is an error. The backend used is recorded in each agent result
+as `backend`, and `worker doctor` reports the selected backend.
+
+The backend is chosen per process invocation (the flag or `MENTAT_AGENT_BACKEND`), not pinned
+per session. Each job records the backend that ran it in its agent result. Resuming a session
+with a different backend is therefore allowed and visible in the per-job records.
+
+The Responses request sets no `max_output_tokens`, so output is limited only by the model's
+own limit and the job deadline. The deadline is enforced per socket operation for reads: a
+response that trickles slowly can run past the nominal `timeout_seconds`.
+
 ## Inspect prerequisites
 
 ```sh
@@ -21,9 +63,8 @@ uv run --locked mentat worker doctor --repo /absolute/path/to/application
 uv run --locked mentat worker provision
 ```
 
-The pinned GPT-6.1 Terra model requires Codex CLI 0.159.0 or later.
-`worker doctor` reports the installed CLI version. A live model call is needed
-to confirm access through the current sign-in.
+The Codex backend (`--agent-backend codex`) requires Codex CLI 0.159.0 or later.
+`worker doctor` reports the selected backend and its prerequisites without making network calls.
 See the [Codex model instructions](https://learn.chatgpt.com/docs/models#choose-a-model-2).
 
 Install Lima on the controller before provisioning. The managed Ubuntu ARM64 VM has no host directory mounts or port forwarding. The pinned image digest is published in [Canonical's checksums](https://cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS). Generated verification and application execution belongs inside its bounded guest sandbox. The Lean checker retains its separately pinned toolchain and axiom policies.

@@ -42,6 +42,7 @@ VERIFIER_MODULES = (
     "autonomy_cli",
     "autonomy_policy",
     "autonomy_private_merge",
+    "autonomy_responses",
     "autonomy_runtime",
     "autonomy_state",
     "autonomy_integration",

@@ -182,7 +182,7 @@ def test_protected_checker_requires_normal_service_completion(monkeypatch, capsy
 
 
 def test_verification_request_schema_requires_nonempty_command():
-    argv = autonomy_runtime._SCHEMA["properties"]["verification_requests"]["items"]["properties"]["argv"]
+    argv = autonomy_runtime.AGENT_SCHEMA["properties"]["verification_requests"]["items"]["properties"]["argv"]
     assert argv["minItems"] == 1
     assert argv["items"]["minLength"] == 1
 

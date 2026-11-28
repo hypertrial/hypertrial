@@ -10,6 +10,14 @@ from mentat.autonomy import AREAS, Coordinator, default_config, validate_specifi
 from mentat.autonomy_state import Store
 
 
+@pytest.fixture(autouse=True)
+def codex_chatgpt_login(monkeypatch):
+    # The Codex preflight reads the local login; these tests stub the CLI and must not depend on it.
+    from mentat import autonomy_runtime
+
+    monkeypatch.setattr(autonomy_runtime, "_codex_login_mode", lambda env: "chatgpt")
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 

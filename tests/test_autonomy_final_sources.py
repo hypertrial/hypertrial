@@ -9,6 +9,14 @@ from test_autonomy import Agent, GitHub, _review_capacity_repo, git, run
 from test_autonomy import repo as repo_fixture
 
 
+@pytest.fixture(autouse=True)
+def codex_chatgpt_login(monkeypatch):
+    # The Codex preflight reads the local login; these tests stub the CLI and must not depend on it.
+    from mentat import autonomy_runtime
+
+    monkeypatch.setattr(autonomy_runtime, "_codex_login_mode", lambda env: "chatgpt")
+
+
 def test_current_source_batches_precede_aggregate_and_publication(tmp_path, monkeypatch):
     repo = repo_fixture.__wrapped__(tmp_path)
     requirements, paths = _review_capacity_repo(repo)
