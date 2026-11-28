@@ -28,7 +28,7 @@ test('loads logs and revision-bound changes only when opened', async ({page}) =>
  expect(calls.filter(path=>path.includes('/tasks/t1/log')).length).toBe(2);
  latest = [...latest, {...latest[0], id:'m2', text:'Live update'}];
  await page.getByRole('button',{name:'Resume Live Log'}).click();
- await expect(page.getByText('Live update')).toBeVisible();
+ await expect(page.getByText('Live update', {exact:true})).toBeVisible();
  await expect(olderMessage).toHaveCount(0);
  await page.getByRole('link',{name:'Changes',exact:true}).click();
  await expect(page.getByText('+ new',{exact:false})).toBeVisible();

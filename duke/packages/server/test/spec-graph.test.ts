@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CockpitService } from '../src/service';
 import { SpecGraphService } from '../src/spec-graph';
+import { MentatSessionMonitor } from '../src/mentat-session';
 
 const dirs:string[]=[];
 const temp=()=>{const dir=mkdtempSync(join(tmpdir(),'graph-test-'));dirs.push(dir);return dir;};
@@ -62,4 +63,19 @@ it('starts a new base once a producer confirms closure after a Cockpit restart',
   await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe(`${base}\n${nextBase}\n`));
   expect(await second.graph.get('p',base)).toMatchObject({status:'historical'});
  }finally{second.graph.close();second.service.close();}
+});
+
+
+it('disables clarification when the replacement snapshot cannot be read',async()=>{
+ const {service,project,graph}=fixture('/missing/mentat');
+ service.put('specGraphEnabled','p',true);
+ service.put('specGraphRun',`p:${base}`,{projectId:'p',repo:project.path,base,requestId:'request',repairPaths:[],state:'running',graph:{projectId:'p',base,enabled:true,status:'running',sessionId:'session',snapshotId:'old',canClarify:true,requirements:[{id:'r',area:'Scope',statement:'Old draft'}],claims:[],findings:[],surfaces:[],history:[]}});
+ vi.spyOn(MentatSessionMonitor.prototype,'snapshot').mockResolvedValue({status:'available',base,sessionId:'session',snapshotId:'replacement'} as any);
+ vi.spyOn(MentatSessionMonitor.prototype,'graphPage').mockResolvedValue(null);
+ const send=vi.spyOn(MentatSessionMonitor.prototype,'feedback');
+ try {
+  expect(await graph.get('p',base)).not.toHaveProperty('canClarify');
+  await expect(graph.feedback('p',{base,sessionId:'session',snapshotId:'old',requirementId:'r',requestId:'request',message:'clarify'})).rejects.toMatchObject({status:409});
+  expect(send).not.toHaveBeenCalled();
+ }finally{graph.close();service.close();}
 });

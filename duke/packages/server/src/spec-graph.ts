@@ -93,9 +93,9 @@ export class SpecGraphService {
   child.once('error',ended);child.once('exit',ended);return run;
  }
  private async observe(run:Run):Promise<void> {
+  delete run.graph.canClarify;
   const monitor=this.monitor(run),snap=await monitor.snapshot();
   if(snap.status!=='available' || !snap.sessionId || snap.base!==run.base){
-   delete run.graph.canClarify;
    if(run.state!=='stopped' && !this.children.has(this.key(run.projectId,run.base))){run.graph.status='blocked';run.graph.detail='Trial session is unavailable or its scope does not match.';}
    return;
   }

@@ -3,20 +3,32 @@ import { promisify } from 'node:util';
 import { access, mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, relative } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import type { Model } from '@hypertrial/contracts';
 
 const exec = promisify(execFile);
 const MAX_OUTPUT = 12_000;
-type Options = { cwd:string; threadId?:string; model:string; effort:string; readableRoots?:string[]; onIdentity?:(identity:{threadId:string})=>void; onMessage:(message:{role:'assistant'|'tool'|'system';text:string;toolName?:string})=>void; onRequest:(r:{id:string;kind:'command'|'file'|'question';title:string;detail:string;options?:{id:string;label:string}[];canApprove?:boolean;questions?:{id:string;question:string;options?:{id:string;label:string}[]}[]})=>void; onCompleted:(result:{status:'completed'|'interrupted'|'failed';error?:string;tokens?:number})=>void };
+type Options = { cwd:string; threadId?:string; model:string; effort:string; localTrial?:boolean; readableRoots?:string[]; onIdentity?:(identity:{threadId:string})=>void; onMessage:(message:{role:'assistant'|'tool'|'system';text:string;toolName?:string})=>void; onRequest:(r:{id:string;kind:'command'|'file'|'question';title:string;detail:string;options?:{id:string;label:string}[];canApprove?:boolean;questions?:{id:string;question:string;options?:{id:string;label:string}[]}[]})=>void; onCompleted:(result:{status:'completed'|'interrupted'|'failed';error?:string;tokens?:number})=>void };
 type Pending = {resolve:(value:any)=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>};
 const input=(text:string)=>[{type:'text',text,text_elements:[]}];
+type CodexInspection = {models:Model[];authenticated:boolean;version:string;sandboxSupported:boolean;detail:string};
 type Runtime={executable:string;paths:string[]};
 async function findRuntime():Promise<Runtime> {
   for(const dir of (process.env.PATH || '').split(delimiter)){
     if(!isAbsolute(dir))continue;const executable=join(dir,'codex');
-    try{await access(executable,constants.X_OK);const resolved=await realpath(executable);return {executable:resolved,paths:[resolved]};}catch{}
+    let resolved:string;
+    try { await access(executable,constants.X_OK); resolved=await realpath(executable); }
+    catch { continue; }
+    if (process.platform==='darwin' && resolved.endsWith('/node_modules/@openai/codex/bin/codex.js')) {
+      const architecture=process.arch==='arm64'?'aarch64':'x86_64';
+      const require=createRequire(resolved);
+      const platformPackage=require.resolve(`@openai/codex-darwin-${process.arch}/package.json`);
+      resolved=await realpath(join(dirname(platformPackage),'vendor',`${architecture}-apple-darwin`,'bin','codex'));
+      await access(resolved,constants.X_OK);
+    }
+    return {executable:resolved,paths:[resolved]};
   }
   throw new Error('Codex executable not found on PATH');
 }
@@ -89,16 +101,20 @@ async function isolatedRpc(args:string[],cwd:string|undefined,receive:(msg:any)=
 export class CodexClient {
   private rpc?:Rpc; private threadId?:string; private turnId?:string; private active=false; private completed=false; private closed=false; private requests=new Map<string,{wireId:string|number;kind:'command'|'file'|'question';questions?:string[]}>(); private tokens?:number; private outputBytes=0; private outputTruncated=false;
   constructor(private options:Options) {}
-  private static inspection?:{expires:number;value:Promise<{models:Model[];authenticated:boolean;version:string;sandboxSupported:boolean;detail:string}>};
-  static inspect():Promise<{models:Model[];authenticated:boolean;version:string;sandboxSupported:boolean;detail:string}> {
-    if(!this.inspection || this.inspection.expires<=Date.now())this.inspection={expires:Date.now()+30_000,value:this.inspectUncached()};
-    return this.inspection.value;
+  private static inspections = new Map<boolean, {expires:number; value:Promise<CodexInspection>}>();
+  static inspect(localTrial = false): Promise<CodexInspection> {
+    let cached = this.inspections.get(localTrial);
+    if (!cached || cached.expires <= Date.now()) {
+      cached = {expires: Date.now() + 30_000, value: this.inspectUncached(localTrial ? '0.159.0' : '0.153.4')};
+      this.inspections.set(localTrial, cached);
+    }
+    return cached.value;
   }
-  private static async inspectUncached():Promise<{models:Model[];authenticated:boolean;version:string;sandboxSupported:boolean;detail:string}> {
+  private static async inspectUncached(expectedVersion: string): Promise<CodexInspection> {
     let version='unknown';let rpc:Rpc|undefined;
     try {
       const runtime=await findRuntime();version=(await exec(runtime.executable,['--version'],{timeout:10000})).stdout.trim();
-      if(version!=='codex-cli 0.153.4') return {models:[],authenticated:false,version,sandboxSupported:false,detail:'Unsupported Codex version; expected 0.153.4.'};
+      if(version!==`codex-cli ${expectedVersion}`) return {models:[],authenticated:false,version,sandboxSupported:false,detail:`Unsupported Codex version; expected ${expectedVersion}.`};
       const probe=await sandboxProbe(runtime);rpc=await isolatedRpc([],undefined,()=>{},()=>{},runtime.executable);const account=await rpc.call('account/read',{refreshToken:false});let cursor:string|null=null;const models:Model[]=[];
       do {const page=await rpc.call('model/list',{limit:100,cursor,includeHidden:false});for(const m of page.data || []) if(!m.hidden) models.push({id:m.model,name:m.displayName,efforts:(m.supportedReasoningEfforts || []).map((e:any)=>e.reasoningEffort),defaultEffort:m.defaultReasoningEffort});cursor=page.nextCursor || null;} while(cursor && models.length<1000);
       return {models,authenticated:!!account.account || account.requiresOpenaiAuth===false,version,sandboxSupported:probe.ok,detail:probe.detail};
@@ -121,7 +137,7 @@ export class CodexClient {
   };
   private output(role:'assistant'|'tool',text:string,toolName?:string){const remaining=200_000-this.outputBytes;if(remaining<=0){if(!this.outputTruncated){this.outputTruncated=true;this.options.onMessage({role:'system',text:'Streamed output reached the 200,000 character display limit for this turn. Lifecycle and verification results remain available.'});}return;}const bounded=text.slice(0,Math.min(MAX_OUTPUT,remaining));this.outputBytes+=bounded.length;this.options.onMessage({role,text:bounded,...(toolName?{toolName}:{})});}
   async start(prompt:string):Promise<{threadId:string;turnId?:string}>{
-    if(this.closed)throw new Error('Codex session is closed');if(this.rpc)throw new Error('Codex session already started');const inspection=await CodexClient.inspect();if(this.closed)throw new Error('Codex session is closed');if(!inspection.sandboxSupported)throw new Error(inspection.detail);if(!inspection.authenticated)throw new Error('Codex is not authenticated');
+    if(this.closed)throw new Error('Codex session is closed');if(this.rpc)throw new Error('Codex session already started');const inspection=await CodexClient.inspect(this.options.localTrial);if(this.closed)throw new Error('Codex session is closed');if(!inspection.sandboxSupported)throw new Error(inspection.detail);if(!inspection.authenticated)throw new Error('Codex is not authenticated');
     const cwd=await realpath(this.options.cwd);const roots=await Promise.all((this.options.readableRoots || []).map(path=>realpath(path)));if(roots.some(path=>{const rel=relative(path,cwd);return rel==='' || (!rel.startsWith('..'+ '/') && rel!=='..' && !isAbsolute(rel));}))throw new Error('Readable roots cannot contain the workspace');
     const runtime=await findRuntime();
     this.rpc=await isolatedRpc(profile(cwd,roots,runtime),cwd,this.receive,error=>{this.requests.clear();if(this.active){this.active=false;this.options.onCompleted({status:'interrupted',error:error.message});}},runtime.executable);

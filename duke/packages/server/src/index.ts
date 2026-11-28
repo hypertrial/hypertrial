@@ -16,7 +16,7 @@ import { CockpitService, ServiceError, type ServiceOptions } from './service.js'
 const exec = promisify(execFile);
 const secret = () => randomBytes(32).toString('base64url');
 const equal = (a: string, b: string) => { const x=Buffer.from(a), y=Buffer.from(b); return x.length===y.length && timingSafeEqual(x,y); };
-export interface Config extends ServiceOptions { origin:string; host:string; launchToken?:string; webDist?:string; mentatSessionFile?:string; localTrial?:boolean }
+export interface Config extends ServiceOptions { origin:string; host:string; launchToken?:string; webDist?:string; mentatSessionFile?:string }
 export function configFromEnv(): Config {
  const port=Number(process.env.PORT || 4310); if(!Number.isInteger(port)||port<1||port>65535) throw new Error('Invalid PORT');
  const origin=process.env.COCKPIT_ORIGIN || `http://127.0.0.1:${port}`, parsed=new URL(origin);
