@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix the specification intent guard to compare origin downgrades against established intent, the `observed`
+  or `intended` requirements of reviewed checkpoints, instead of the unaccepted draft. Reviewers can now correct
+  a generator's own `observed` labels without blocking the session. See `docs/decisions/intent-guard-accepted-baseline.md`.
+
 - Make the OpenAI Responses API the default agent backend for autonomous jobs (`--agent-backend responses`,
   `MENTAT_AGENT_BACKEND`), using `OPENAI_API_KEY` or a private key file (`MENTAT_OPENAI_ENV_FILE`, default
   `~/.config/mentat/openai.env`). Codex remains optional with `--agent-backend codex`, limited to a ChatGPT

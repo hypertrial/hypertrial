@@ -1463,3 +1463,49 @@ fixed revisions. The native checker distinguished the Go behavior and the fixed
 run passed its negative control. Coverage is the eight reviewed split, partial
 progress and planner-residual cases. Logical deletes, concurrent writers, crash
 recovery and permanent physical data loss remain outside the claim.
+
+## 2026-11-28 — intent guard compares against established intent
+
+Candidate: `c3f1fb0c09b5f7aafc69dfc5334f349d12a74cabff` with uncommitted changes to
+`src/mentat/autonomy.py`, `src/mentat/autonomy_spec_scope.py`,
+`tests/test_autonomy_spec_scope.py`, `tests/test_autonomy_final_sources.py`,
+`CHANGELOG.md`, `docs/implementation-evidence.md` and
+`docs/decisions/intent-guard-accepted-baseline.md`. The SHA-256 of
+`git diff c3f1fb0 -- src tests` is
+`9f032cdba08e6086826316489800b92af8049ab7d5dc9968439f25e36fe78633`.
+
+Established intent is the union of `observed` and `intended` requirement origins across all
+`fas_reviewed` checkpoints. Before the first checkpoint the guard uses the job's
+`accepted_spec_base`, then the start head. A checkpoint without `.mentat/fas.json` is an error.
+Verification jobs pass `accepted=prior`, which is defence in depth: they cannot change
+`.mentat/fas.json` requirements, and the controller only appends surface rows. The decision,
+its derivation difference and its known gaps are in
+`docs/decisions/intent-guard-accepted-baseline.md`.
+
+| Command | Outcome |
+| --- | --- |
+| `uv run --locked --no-sync ruff check .` | All checks passed |
+| `uv run --locked --no-sync pytest -q tests/test_autonomy_spec_scope.py tests/test_autonomy_final_sources.py -k "established or sibling or older_checkpoint or unaccepted_draft or without_fas or accepted or lineage or without_accepted or within_required or large_current"` | 40 passed |
+| `sh scripts/verify` | ruff passed; `mentat claims check` passed (`.mentat/claims.md` up to date); pytest 2494 passed, 53 skipped (Lean, proof-checker and environment-gated tests), exit 0 in 1195.14 s |
+| `sh scripts/verify-worker` on this host (Darwin arm64) | Refused: "The required checker gate needs Linux", exit 2. The Linux gate is unavailable on this host and is not recorded as passed. |
+
+The `sh scripts/verify` run started before the final CHANGELOG wording edit. That edit changed
+prose only, and no code changed after the run started.
+
+Session replay, from the recorded results of `317d4c08334a4ac5ab2fee78f4fd586a` (revision
+`351326a`, draft `128a083`). The real generator FAS and spec were replayed with `e3010007`
+changed from `observed` to `uncertain`, with a lineage record against the draft:
+
+An independent verifier later rebuilt all three recorded revision attempts in full. Each relabels
+`e3010007`, and attempts 1 and 2 also relabel `e3010008` to `uncertain` and edit other records.
+The unfixed code raised the downgrade error for every attempt, and the fixed code passed every attempt
+with the controller's empty accepted baseline.
+
+| Code | Accepted FAS passed | Result |
+| --- | --- | --- |
+| `c3f1fb0` (unfixed) | none (draft only) | raised `established intent cannot be downgraded` |
+| candidate | none | passed; origin `uncertain` |
+| candidate | draft passed as accepted | raised `established intent cannot be downgraded` |
+
+`autonomy.py` is 239,849 bytes (controller limit 240,000 bytes). The limit is asserted by
+`test_controller_module_stays_within_required_source_limit`.
