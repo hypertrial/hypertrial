@@ -28,6 +28,8 @@ and empty `changes`. The job succeeds on its first attempt and is not retried. A
 deferral records an `inconclusive` finding; claims stay unresolved and nothing is published from it.
 The retained artifact shows why. Reviewer answers that propose changes are retained and rejected.
 Malformed answers remain failed runs without artifacts.
+With `--agent-backend codex`, the private `codex-events.jsonl` keeps the raw Codex event stream, which can
+also contain the original answer text; `codex-result.json` holds only the stripped result.
 Responses are checked against the requested model; a different model fails the job.
 Transient `429` and `503` responses and connection resets are retried within the job
 timeout. Billing and quota errors (any code or type containing `quota`, or a
