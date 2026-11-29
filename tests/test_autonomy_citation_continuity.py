@@ -608,3 +608,44 @@ def test_budget_drops_largest_cited_entry_first(history):
     assert squeezed[0]['cited_content'] == 'a' * 1000
     assert 'cited_records' not in squeezed[1]
     assert squeezed[1]['status'] == 'unverified' and squeezed[1]['reason'] == 'context budget exhausted'
+
+
+def _fas_nested_inside_requirement(depth_below_requirement):
+    """A cited FAS whose only requirement holds that many lists, each nested in the previous one."""
+    nest = '[' * depth_below_requirement + ']' * depth_below_requirement
+    return ('{"schema_version": 1, "requirements": [{"id": "x", "statement": "s", "deep": ' + nest
+            + '}], "claims": [], "surfaces": []}')
+
+
+# Stack depth shifts the failing window (about 9960-9970 under pytest, 9994 in a bare interpreter).
+@pytest.mark.parametrize('depth_below', range(9950, 10000, 3))
+def test_cited_fas_nested_beyond_recursion_depth_is_unverified_without_raising(history, tmp_path, depth_below):
+    from pathlib import Path
+
+    from mentat.autonomy_spec_scope import attach_cited_content
+
+    repo, fas, old, _ = history
+    (repo / '.mentat/fas.json').write_text(_fas_nested_inside_requirement(depth_below))
+    cited = commit(repo, f'deeply nested predecessor FAS {depth_below}')
+    rows = [{'path': '.mentat/fas.json', 'cited_revision': cited, 'status': 'changed', 'ancestor': True}]
+    attach_cited_content(Path(repo), rows, {'kind': 'review_spec'}, 490_000)
+    assert rows[0]['status'] == 'unverified' and rows[0]['reason'] == 'cited content unavailable'
+    assert 'cited_records' not in rows[0]
+
+
+def test_cited_fas_nesting_bound_is_enforced_exactly(history, tmp_path):
+    from pathlib import Path
+
+    from mentat.autonomy_spec_scope import CITED_RECORD_DEPTH, attach_cited_content
+
+    repo, fas, old, _ = history
+    # The requirement dict sits at depth 3 (records, requirements list, requirement); each extra list adds one.
+    inner = CITED_RECORD_DEPTH - 3
+    for depth_below, accepted in ((inner, True), (inner + 1, False)):
+        (repo / '.mentat/fas.json').write_text(_fas_nested_inside_requirement(depth_below))
+        cited = commit(repo, f'FAS nested {depth_below}')
+        rows = [{'path': '.mentat/fas.json', 'cited_revision': cited, 'status': 'changed', 'ancestor': True}]
+        attach_cited_content(Path(repo), rows, {'kind': 'review_spec'}, 490_000)
+        assert ('cited_records' in rows[0]) is accepted, depth_below
+        if not accepted:
+            assert rows[0]['status'] == 'unverified' and rows[0]['reason'] == 'cited content unavailable'
