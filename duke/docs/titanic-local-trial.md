@@ -28,3 +28,7 @@ To analyze Titanic without its curated evidence, build the base from a Titanic c
 ## Codex configuration
 
 Cockpit's Codex app-server inherits the launcher's environment. Pass a clean, per-profile Codex home with `CODEX_HOME="$TRIAL_CODEX_HOME" node scripts/cockpit-local.mjs up --profile "$TRIAL_PROFILE"`. That home holds a `config.toml` with no agents, hooks or MCP servers, plus the operator's own Codex sign-in. This keeps a global `~/.codex/config.toml`, such as its subagent roles or hooks, out of trial runs. Mentat receives a fixed four-variable environment, and its agent jobs use the Responses API, so Mentat does not read `CODEX_HOME`. Record the Codex home path, not its contents.
+
+The clean `config.toml` must set `sandbox_mode = "workspace-write"` (or `default_permissions`). Codex 0.159.0 refuses Cockpit's `permissions.*` profiles otherwise, and Bounded Execution fails with "Codex app-server exited".
+
+`cockpit-local.mjs up` opens the launch link in the default browser, because it sets `COCKPIT_OPEN_REPO` for every profile. Sessions are per host, not per port. Two profiles on `127.0.0.1` share one `cockpit_session` cookie, so signing into one signs out the other.

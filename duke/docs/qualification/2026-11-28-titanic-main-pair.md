@@ -4,6 +4,8 @@
 
 **Status: Pending**
 
+Superseded for the main pair (Cockpit `8ecbb6f`, Mentat `f981c6f`) by [2026-11-29-titanic-main-pair-8ecbb6f-f981c6f.md](2026-11-29-titanic-main-pair-8ecbb6f-f981c6f.md). This record is kept as the historical record.
+
 Prepared: 2026-11-29 (UTC). Owner: hypertrial owner. Independent reviewer: Unassigned (section 11). Pad ticket: none was created for this packet. The recommended pair in `docs/private-release.md` (Cockpit `b76973438f3afe73e61fe037280c0a3c99f8b683`, Mentat `d7931bfa425163f78f3541dedb9430318799251d`) is unchanged by this packet.
 
 Paths are relative to their checkout: Titanic `trial/…` and `app.py` are in the Titanic checkout, `reports/…` is in the hypertrial workspace, and `investigator/…` is in the trial directory `<trial>`.
