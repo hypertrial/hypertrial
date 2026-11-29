@@ -892,7 +892,8 @@ class Store:
                 decisions = [json.loads(row[0]) for row in db.execute("SELECT data FROM records WHERE session_id=? AND kind='decision' AND json_extract(data,'$.review_cohort')=?", (session_id, cohort))]
                 if any(d.get("decision") == "revise" for d in decisions):
                     pair = self._source_scl_pair(db, session_id, cycle, cohort)
-                    maximum = json.loads(self._session(db, session_id)["policy"]).get("max_attempts", 3)
+                    session_policy = json.loads(self._session(db, session_id)["policy"])
+                    maximum = session_policy.get("review_rounds", session_policy.get("max_attempts", 3))
                     if (pair is None or payload["scl_review_feedback"] != pair
                             or not any(r["result"].get("decision") == "revise" for r in pair)
                             or any(r["result"].get("decision") not in {"accept", "revise"} for r in pair)

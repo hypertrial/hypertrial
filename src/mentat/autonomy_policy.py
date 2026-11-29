@@ -243,6 +243,9 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
     for key, maximum in (("session_seconds", 3600), ("max_attempts", 3)):
         if type(policy.get(key)) is not int or not 1 <= policy[key] <= maximum:
             raise ValueError("invalid trial resource limits")
+    # Optional: policies pinned before review_rounds existed keep max_attempts review rounds.
+    if "review_rounds" in policy and (type(policy["review_rounds"]) is not int or not 1 <= policy["review_rounds"] <= 5):
+        raise ValueError("invalid trial resource limits")
     config = local_trial_config(repo, head)
     if any(config[key] != policy.get(f"mandatory_{key}")
            for key in ("local_checks", "worker_checks", "source_checks")):
@@ -250,6 +253,8 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
     config["auto_merge"] = False
     for key in ("session_seconds", "max_attempts"):
         config[key] = min(config[key], policy[key])
+    if "review_rounds" in policy:
+        config["review_rounds"] = policy["review_rounds"]
     return config
 
 
@@ -281,6 +286,7 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict) -> dict:
         "model": "gpt-6.1-terra", "reasoning_effort": "high", "auto_merge": False,
         "session_seconds": min(3600, config["session_seconds"]),
         "concurrency": config["concurrency"], "max_attempts": min(3, config["max_attempts"]),
+        "review_rounds": 5,
         "trust": "trusted local trial caller", "worker_profile": packaged_profile_identity(),
         "local_trial": trial,
     }
@@ -299,6 +305,10 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict) -> dict:
                 pass
         finally:
             os.unlink(temporary)
-    if load_policy_path(store.path) != policy:
+    existing = load_policy_path(store.path)
+    if "review_rounds" not in existing:
+        # Legacy pins keep three review rounds; the file is never rewritten to add the key.
+        policy.pop("review_rounds")
+    if existing != policy:
         raise ValueError("existing local trial policy differs from request")
-    return policy
+    return existing

@@ -138,6 +138,11 @@ block trial startup. Repairs require explicit `--repair-path`
 arguments. With `--integration-file`, typed feedback may resume an eligible
 session within its original deadline. Queueing a clarification is distinct from
 reviewing and retaining an updated requirement.
+A local trial may run up to five review rounds (`review_rounds` in its pinned policy) for
+specification and verification review cohorts, including verification repair retries, the
+source-correction pass limit and the capacity-split retry. Ordinary sessions and job failure
+retries keep `max_attempts` (3). Trial policies pinned before this option keep three rounds.
+Every reviewer must still accept. See [local trial review rounds](decisions/local-trial-review-rounds.md).
 
 SCL maintains all six CAS areas and records observed, intended, inferred, and uncertain requirements. IVL separately records formal obligations, models, implementation connections, executable checks, and unsupported scope. IIL handles evidenced violations of established requirements. Each generator is independently reviewed; consequential checker, CI, acceptance, and guarantee changes require two independent reviews. Application rewrites solely to ease verification are excluded.
 

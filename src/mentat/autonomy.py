@@ -574,6 +574,9 @@ class Coordinator:
         assert self.session_id
         self.store.append_event(self.session_id, kind, payload)
 
+    def _review_rounds(self) -> int:
+        return self.config.get("review_rounds") or self.config["max_attempts"]
+
     def _drain_transitions(self) -> None:
         assert self.session_id
         for job in sorted(self.store.pending_transitions(self.session_id), key=autonomy_spec_scope.ordinary_review):
@@ -692,7 +695,7 @@ class Coordinator:
                     self.store.finalize_source_correction(self.session_id, cycle_id, head, feedback,
                         cycle["root_item"], digest(inputs), payload,
                         actionable=all(value in {"accept", "revise"} for value in outcomes),
-                        max_attempts=self.config["max_attempts"])
+                        max_attempts=self._review_rounds())
                 else:
                     self.store.block_source_cycle(self.session_id, cycle_id, head, "review deferred")
             except SourceRemotePending as exc:
@@ -2493,7 +2496,7 @@ class Coordinator:
             reserved += len(', "correction_scope": ') + len(json.dumps(scope, ensure_ascii=True))
         if diff is not None:
             reserved += len(json.dumps(diff, ensure_ascii=True))
-        # Keep room for field names and omission metadata; the final bound is checked below.
+        # Keep room for field names and omission metadata.
         if used > 360_000 or used + reserved > 490_000:
             raise ReviewContextCapacity(
                 "required FAS, lineage index and proposal diff exceed context capacity"
@@ -3235,7 +3238,7 @@ class Coordinator:
                     retry = (
                         generator in {"generate_verification", "investigate_defect"}
                         and type(round_number) is int
-                        and round_number + 1 < self.config["max_attempts"]
+                        and round_number + 1 < self._review_rounds()
                     )
                     self.store.put_record(
                         self.session_id,
@@ -3687,7 +3690,7 @@ class Coordinator:
                 return
             if any(r["result"].get("decision") != "accept" for r in pair):
                 if (any(r["result"].get("decision") not in {"accept", "revise"} for r in pair)
-                        or proposal.get("round", 0) + 1 >= self.config["max_attempts"]):
+                        or proposal.get("round", 0) + 1 >= self._review_rounds()):
                     self.store.block_source_cycle(self.session_id, cycle_id, self.store.source_cycle_head(self.session_id, cycle_id), "SCL review unresolved")
                     return
                 payload = autonomy_source_corrections.scl_revision_payload(job, pair, inventory(self.repo, proposal["head"]))
@@ -3697,7 +3700,7 @@ class Coordinator:
                 return
         if result["decision"] != "accept":
             self.store.put_record(self.session_id, "finding", {
-                "id": record_id("review-finding"), "status": "revision-requested" if result["decision"] == "revise" and proposal.get("round", 0) + 1 < self.config["max_attempts"] else "inconclusive",
+                "id": record_id("review-finding"), "status": "revision-requested" if result["decision"] == "revise" and proposal.get("round", 0) + 1 < self._review_rounds() else "inconclusive",
                 "loop": job["loop"], "summary": result["summary"], "findings": result.get("findings", []),
             })
         pair = ordinary_review_pair(self, kind, cohort, proposal)
@@ -3706,7 +3709,7 @@ class Coordinator:
         outcomes = [entry["outcome"]["result"] for entry in pair]
         if any(entry["decision"] != "accept" for entry in outcomes):
             next_round = proposal.get("round", 0) + 1
-            retry = all(entry["decision"] in {"accept", "revise"} for entry in outcomes) and any(entry["decision"] == "revise" for entry in outcomes) and next_round < self.config["max_attempts"]
+            retry = all(entry["decision"] in {"accept", "revise"} for entry in outcomes) and any(entry["decision"] == "revise" for entry in outcomes) and next_round < self._review_rounds()
             if retry:
                 revised = next(entry for entry in pair if entry["outcome"]["result"]["decision"] == "revise")
                 original_kind = proposal.get("generation_kind")
@@ -4048,7 +4051,7 @@ class Coordinator:
                 )
             except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
                 valid_base = False
-        retry = next_round < self.config["max_attempts"] and valid_base
+        retry = next_round < self._review_rounds() and valid_base
         snapshot = self.store.snapshot(self.session_id)
         session = snapshot["session"]
         recovery_review_base = job["payload"].get("correction_scope", {}).get("binding", {}).get("review_base", accepted_base)
