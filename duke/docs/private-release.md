@@ -1,17 +1,21 @@
 # Private source prerelease
 
-This packet identifies the current `main` pair as the release candidate for private evaluation; it is not a promotion or a qualification result. The Mentat values come from Mentat PR #88 and are the `MENTAT_*` constants in `scripts/release-pair.mjs`. Record the Cockpit commit when the packet is generated.
+This packet identifies the current `main` pair as the release candidate for private evaluation; it is not a promotion or a qualification result. The Mentat values come from Mentat PR #91 (merged as `f981c6f`; build record in the operator's reports, reproduced byte for byte with `uv build --no-sources --offline`) and are the `MENTAT_*` constants in `scripts/release-pair.mjs`. Record the Cockpit commit when the packet is generated.
 
 | Release candidate input | Value |
 | --- | --- |
 | Cockpit | This PR's merge commit, as recorded in the generated manifest |
-| Mentat source commit | `b2d0df162b423eff2736aefc67f5def9508347ff` (tree `17da43943bcb9bcf6cb23014786c41d04d923dcf`) |
+| Mentat source commit | `f981c6f335cd8a3b52891871ce775c381c9c1458` (tree `87161596c3b7c8da2435520356dac4a7477a7acc`) |
 | Mentat `uv.lock` SHA-256 | `327bf76a700e5ca5d09bdd3f008ba5a99c86fff129ad7c8f0be82513233c5fd2` |
 | Mentat wheel | `hypertrial_mentat-0.1.3.dev0-py3-none-any.whl` |
-| Mentat wheel SHA-256 | `8e2c2fa13afba317ce21ab194312554b25198a83fa37fd56166f688adeb3f069` |
+| Mentat wheel SHA-256 | `fceba2cc83be958f6903858e33d57fb08d58daffbf017219f4471580d316adee` |
 | Codex CLI | 0.159.0 |
 
 Until the owner completes the checks below and explicitly approves cutover, continue recommending the **Qualified (internal)** pair in [mentat-pairing.md](mentat-pairing.md): Cockpit `b76973438f3afe73e61fe037280c0a3c99f8b683` with Mentat `d7931bfa425163f78f3541dedb9430318799251d`. That record is historical. Preserve it and its evidence.
+
+## Superseded: b2d0df1 pair (2026-11-28)
+
+Mentat `b2d0df162b423eff2736aefc67f5def9508347ff` (tree `17da43943bcb9bcf6cb23014786c41d04d923dcf`, wheel SHA-256 `8e2c2fa13afba317ce21ab194312554b25198a83fa37fd56166f688adeb3f069`) was paired with Cockpit `14f1f8530834601a5564e84145299a818e1eb035` for the Titanic dry run and Track B on 2026-11-28. It is superseded because its Codex-only agent backend is rejected for API-key auth in the owner's organization, so Spec Graph analysis cannot run on it, and because Mentat #91 lets reviewed spec drafts reach acceptance. The record of that pair is `docs/qualification/2026-11-28-titanic-main-pair.md`.
 
 ## Superseded: RC2 pair (2026-11-28)
 

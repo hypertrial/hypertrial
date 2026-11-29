@@ -9,12 +9,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const gitAt = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const git = (...args) => gitAt(root, ...args);
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
-// Normal-mode Mentat pin: the merged Mentat main commit (Mentat PR #88) and its built wheel. Replace these values together when the pair changes. --local-titanic-trial takes its Mentat identity from the arguments instead.
-const MENTAT_COMMIT = 'b2d0df162b423eff2736aefc67f5def9508347ff';
-const MENTAT_TREE = '17da43943bcb9bcf6cb23014786c41d04d923dcf';
+// Normal-mode Mentat pin: the merged Mentat main commit (Mentat PR #91) and its built wheel. Replace these values together when the pair changes. --local-titanic-trial takes its Mentat identity from the arguments instead.
+const MENTAT_COMMIT = 'f981c6f335cd8a3b52891871ce775c381c9c1458';
+const MENTAT_TREE = '87161596c3b7c8da2435520356dac4a7477a7acc';
 const MENTAT_UV_LOCK_SHA256 = '327bf76a700e5ca5d09bdd3f008ba5a99c86fff129ad7c8f0be82513233c5fd2';
 const MENTAT_WHEEL = 'hypertrial_mentat-0.1.3.dev0-py3-none-any.whl';
-const MENTAT_WHEEL_SHA256 = '8e2c2fa13afba317ce21ab194312554b25198a83fa37fd56166f688adeb3f069';
+const MENTAT_WHEEL_SHA256 = 'fceba2cc83be958f6903858e33d57fb08d58daffbf017219f4471580d316adee';
 try {
   const args = process.argv.slice(2);
   const trial = args[0] === '--local-titanic-trial';
