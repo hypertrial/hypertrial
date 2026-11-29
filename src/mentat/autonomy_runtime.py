@@ -583,12 +583,15 @@ def prepare_output_dir(output_dir: Path) -> None:
 
 
 def accept_answer(payload: dict, answer: str, output_dir: Path) -> dict:
-    """Validate a structured agent answer; reviewers and deferred proposals may not change files."""
+    """Validate a structured agent answer; reviewers may not change files and a deferral's proposed changes are discarded."""
     result = _validate_result(json.loads(answer))
-    if result["changes"] and (payload["purpose"] != "generator" or result["decision"] == "defer"):
-        if payload["purpose"] == "discriminator":
-            _retain_rejected_result(output_dir, answer)
-        raise ValueError("reviewer or deferred response cannot modify files")
+    if result["changes"] and payload["purpose"] != "generator":
+        _retain_rejected_result(output_dir, answer)
+        raise ValueError("reviewer response cannot modify files")
+    if result["changes"] and result["decision"] == "defer":
+        # Retained for audit; the deferral keeps its reason, summary and findings without the edits.
+        _retain_rejected_result(output_dir, answer)
+        return {**result, "changes": []}
     return result
 
 

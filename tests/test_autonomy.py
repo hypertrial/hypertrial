@@ -1583,6 +1583,43 @@ def test_verification_prompt_distinguishes_managed_and_additional_checks(repo, t
     assert "Do not request those same checks again" in review_prompt
 
 
+def test_generator_deferral_with_changes_is_recorded_without_exhausting_verification(repo, tmp_path, monkeypatch):
+    from mentat import autonomy_runtime
+
+    features = ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use",
+                "multi_agent", "code_mode", "code_mode_host")
+    real_run = autonomy_runtime._run
+
+    def codex_probe(argv, **kwargs):
+        if argv[0] != "codex":
+            return real_run(argv, **kwargs)
+        return "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{feature} stable true" for feature in features)
+
+    monkeypatch.setattr(autonomy_runtime, "_run", codex_probe)
+    answer = {"schema_version": 1, "decision": "defer", "summary": "Verification needs the source.",
+              "requirements": [], "claims": [], "findings": [], "verification_requests": [], "defects": [],
+              "changes": [{"path": "verification/check.txt", "operation": "write", "content": "check\n"}]}
+
+    def fake_execute(self, argv, **kwargs):
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(answer))
+        return '{"type":"thread.started","thread_id":"generator"}\n'
+
+    monkeypatch.setattr(autonomy_runtime.CodexAgent, "_execute", fake_execute)
+
+    class CodexVerificationAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] != "generate_verification":
+                return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            return autonomy_runtime.CodexAgent().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, github = run(repo, tmp_path, agent=CodexVerificationAgent())
+    generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    assert generations and all(j["status"] != "failed" for j in generations), snapshot
+    assert generations[0]["outcome"]["result"] == {**answer, "changes": []}
+    assert not (repo / "verification/check.txt").exists()
+    assert not github.published
+
+
 def test_duplicate_requested_gate_runs_once(repo, tmp_path):
     class DuplicateAgent(Agent):
         def run(self, repo, job, output, *, timeout_seconds):

@@ -812,6 +812,75 @@ def test_oversized_rejected_reviewer_output_is_not_labeled_complete(tmp_path, mo
     assert not list(output.glob('codex-rejected-result-*.json'))
 
 
+DEFERRAL = {'schema_version': 1, 'decision': 'defer', 'summary': 'Needs the verification source.',
+            'requirements': [], 'claims': [],
+            'findings': [{'id': 'gap', 'summary': 'missing source', 'requirement_ids': [], 'severity': 'high'}],
+            'verification_requests': [], 'defects': [],
+            'changes': [{'path': 'verification/check.txt', 'operation': 'write', 'content': 'check\n'}]}
+
+
+@pytest.mark.parametrize(('purpose', 'decision', 'changes', 'accepted'), [
+    ('generator', 'defer', True, True),
+    ('generator', 'defer', False, True),
+    ('generator', 'accept', True, True),
+    ('discriminator', 'revise', True, False),
+    ('discriminator', 'defer', True, False),
+])
+def test_accept_answer_retains_rejected_proposals_and_discards_deferred_changes(tmp_path, purpose, decision, changes, accepted):
+    import hashlib
+
+    answer = {**DEFERRAL, 'decision': decision, 'changes': DEFERRAL['changes'] if changes else []}
+    raw = json.dumps(answer)
+    output = tmp_path / 'out'
+    runtime.prepare_output_dir(output)
+    artifact = output / f'codex-rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
+    payload = {'purpose': purpose, 'prompt': 'x'}
+    if not accepted:
+        with pytest.raises(ValueError, match='cannot modify files'):
+            runtime.accept_answer(payload, raw, output)
+        assert artifact.read_text() == raw
+        return
+    result = runtime.accept_answer(payload, raw, output)
+    expected = {**answer, 'changes': []} if decision == 'defer' else answer
+    assert result == expected
+    assert artifact.exists() is (changes and decision == 'defer')
+    if artifact.exists():
+        assert artifact.read_text() == raw
+
+
+def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path, monkeypatch):
+    import hashlib
+    import os
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    source = repo / 'source.py'
+    source.write_text('value = 1\n')
+    output = tmp_path / 'agent-output'
+    raw = json.dumps(DEFERRAL)
+    artifact = output / f'codex-rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
+    features = ('shell_tool', 'unified_exec', 'apps', 'browser_use', 'computer_use',
+                'multi_agent', 'code_mode', 'code_mode_host')
+    monkeypatch.setattr(runtime, '_run', lambda argv, **kwargs:
+                        '--ignore-user-config --disable' if '--help' in argv else
+                        '\n'.join(f'{feature} stable true' for feature in features))
+
+    def fake_execute(self, argv, **kwargs):
+        Path(argv[argv.index('--output-last-message') + 1]).write_text(raw)
+        return '{"type":"thread.started","thread_id":"generator"}\n'
+
+    monkeypatch.setattr(runtime.CodexAgent, '_execute', fake_execute)
+    job = {'payload': {'purpose': 'generator', 'prompt': 'Generate verification'}}
+    result = runtime.CodexAgent().run(repo, job, output, timeout_seconds=5)
+    assert result['status'] == 'succeeded', result
+    assert result['session_id'] == 'generator'
+    assert result['result'] == {**DEFERRAL, 'changes': []}
+    assert source.read_text() == 'value = 1\n'
+    assert artifact.read_text() == raw
+    assert artifact.stat().st_mode & 0o777 == 0o600
+    assert os.stat(output).st_mode & 0o777 == 0o700
+
+
 @pytest.mark.parametrize(("stdout", "stderr", "mode"), [
     (b"Logged in using ChatGPT", b"", "chatgpt"),
     (b"", b"Logged in using ChatGPT", "chatgpt"),
