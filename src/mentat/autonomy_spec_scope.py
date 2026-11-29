@@ -14,6 +14,8 @@ AREAS = ("product", "functional", "nonfunctional", "architecture", "data-api", "
 FAS_PATH = ".mentat/fas.json"
 MAX_ARTIFACT = 1_000_000
 CITED_CONTENT_LIMIT = 240_000
+CITED_KEYS = frozenset({"cited_content", "cited_records"})
+CITED_RECORD_DEPTH = 64
 
 
 GENERATION_INSTRUCTIONS = f"Cite the immutable task input revision and actual observed file blobs or content for observations. For requirement and claim observations and revision evidence, use a citation object {{path: actual repository path, revision: full immutable task input commit SHA, source: precise observed scope}}. For a mapped surface, write observations in the string field note; to cite a revision, use the exact phrase task input revision followed by the full SHA. When changing a surface note, replace a disputed assertion with a current-source observation grounded in the included file and cite exactly one task input revision, the actual input revision for that observation. Do not add a retrospective claim about an earlier proposal, observation, or review unless the actual historical evidence is supplied to later reviewers. Preserve the surface path, supported requirement links, unrelated records and unchanged citations. Preserve existing citations and provenance unless the record actually changes; never invent an observed revision or claim to have inspected external material. Continuity descriptors compare endpoints and do not establish semantic correspondence or review acceptance. A resulting proposal commit is created after generation, so never require a document to cite its own resulting commit hash. Work incrementally on the INCLUDED files in this batch. Preserve all existing records and IDs; map only facts supported by included files and keep omitted surfaces unexamined or gap. Leave newly created CAS/FAS paths unexamined or gap until observed in committed context; the controller adds missing new-path inventory rows. Do not defer the whole batch solely because files are omitted: the controller queues remaining batches. Write OpenSpec CAS documents under openspec/specs/*/spec.md and {FAS_PATH}. For small edits to an existing committed FAS, prefer operation patch_fas when the bounded patch fits; do not defer solely because a complete FAS response would not fit. A new FAS requires a full write; genuine capacity limits, unsafe changes, or missing evidence remain explicit gaps. Use patch_fas only at exactly {FAS_PATH}, with content a JSON string containing {{schema_version: 1, expected_sha256: fas_sha256, edits: [{{collection: requirements/claims/surfaces, key: UUID or exact surface path, expected_digest: null for insertion or patch_record_digest_index digest for update, record: complete replacement object}}]}}. Include only changed records, at most 128 edits; no deletions. The complete resulting FAS and all changes together must fit 300000 bytes. Use prior_revision_index for requirement and claim revision lineage (its digest differs from patch_record_digest_index). FAS JSON exact keys schema_version=1, requirements, claims, surfaces. Every requirement has persistent UUID id, area in {AREAS}, nonempty statement, origin observed/intended/inferred/uncertain, citations, spec_path containing the UUID in an HTML comment. Preserve existing IDs and lineage. For every changed existing requirement or claim, add revision {{version: previous version plus one (initial version 1), previous_digest: SHA-256 canonical digest of previous JSON record, reason: nonempty explanation, evidence: nonempty citations}}; do not remove prior IDs or weaken established intent. Every claim has UUID id, requirement_ids, statement, assumptions, status (unattempted/unsupported/inconclusive only; the controller derives proof status), formal_meaning. Every surface has path, status mapped/gap/unsupported/unexamined and requirement_ids. Account for all six areas, including unknown requirements explicitly. Do not change application code. Flag actual established defects separately; uncertainty is not a defect."
@@ -53,8 +55,40 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _nesting_depth(value: Any) -> int:
+    """Deepest container nesting, computed iteratively so hostile input cannot exhaust the stack."""
+    deepest, pending = 0, [(value, 1)]
+    while pending:
+        node, depth = pending.pop()
+        if isinstance(node, dict):
+            children = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        deepest = max(deepest, depth)
+        pending.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def cited_records(raw: bytes) -> dict:
+    """Predecessor requirements and claims only; surfaces and indexes do not bear on provenance."""
+    if len(raw) > MAX_ARTIFACT:
+        raise ValueError("oversized cited FAS")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("cited FAS is not an object")
+    records = {key: value.get(key) for key in ("requirements", "claims")}
+    if not all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows) for rows in records.values()):
+        raise ValueError("cited FAS lacks requirement or claim records")
+    # Later json.dumps over the continuity list recurses; FAS records are shallow, so bound them here.
+    if _nesting_depth(records) > CITED_RECORD_DEPTH:
+        raise ValueError("cited FAS nests too deeply")
+    return records
+
+
 def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room: int) -> None:
-    """Attach cited OpenSpec text to changed review_spec entries; never raise for size.
+    """Attach cited text or FAS records to changed review_spec entries; never raise for size.
 
     room is the context budget left before continuity metadata is charged. Entries
     that are over the cap, unreadable, or dropped for budget become unverified.
@@ -63,24 +97,37 @@ def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room
         return
     for item in continuity:
         path = item["path"]
-        if item["status"] != "changed" or item.get("ancestor") is not True or not path.startswith("openspec/specs/"):
+        if (item["status"] != "changed" or item.get("ancestor") is not True
+                or not (path == FAS_PATH or path.startswith("openspec/specs/"))):
             continue
         safe_relative_path(path)
         try:
             raw = gitio.read_file(repo, item["cited_revision"], path)
-            if len(raw) > CITED_CONTENT_LIMIT:
+            if path == FAS_PATH:
+                if len(raw) > MAX_ARTIFACT:
+                    item.update(status="unverified", reason=f"cited content exceeds {MAX_ARTIFACT}-byte limit")
+                    continue
+                key, value = "cited_records", cited_records(raw)
+                size = len(json.dumps(value, ensure_ascii=True))
+            else:
+                key, value = "cited_content", raw.decode("utf-8")
+                size = len(raw)
+            if size > CITED_CONTENT_LIMIT:
                 item.update(status="unverified", reason=f"cited content exceeds {CITED_CONTENT_LIMIT}-byte limit")
             else:
-                item["cited_content"] = raw.decode("utf-8")
-        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+                item[key] = value
+        except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
             item.update(status="unverified", reason="cited content unavailable")
-    while len(json.dumps(continuity, ensure_ascii=True)) + 64 > room:
-        held = [item for item in continuity if "cited_content" in item]
-        if not held:
-            return
-        largest = max(held, key=lambda item: len(json.dumps(item["cited_content"], ensure_ascii=True)))
-        largest.pop("cited_content")
-        largest.update(status="unverified", reason="context budget exhausted")
+    total = len(json.dumps(continuity, ensure_ascii=True))
+    held = sorted(((len(json.dumps(item, ensure_ascii=True)), item) for item in continuity
+                   if CITED_KEYS & item.keys()), key=lambda pair: pair[0], reverse=True)
+    for size, item in held:
+        if total + 64 <= room:
+            break
+        for key in CITED_KEYS:
+            item.pop(key, None)
+        item.update(status="unverified", reason="context budget exhausted")
+        total += len(json.dumps(item, ensure_ascii=True)) - size
 
 
 def _bounded_json(path: Path) -> dict:
