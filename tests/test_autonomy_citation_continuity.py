@@ -356,3 +356,41 @@ def test_surface_note_with_two_real_ancestor_revisions_remains_unverified(histor
     assert item['status'] == 'unverified'
     assert item['cited_revision'] is None
     assert item['ancestor'] is None
+
+
+def _cite_spec_then_correct(repo, fas, old, text_at_cite, text_at_head):
+    spec = repo / 'openspec/specs/app/spec.md'
+    spec.parent.mkdir(parents=True)
+    spec.write_text(text_at_cite)
+    cited = commit(repo, 'spec at intermediate draft')
+    fas['requirements'].append({'id': str(uuid.uuid4()), 'statement': 'Observed', 'citations': [
+        {'path': 'openspec/specs/app/spec.md', 'revision': cited}]})
+    write_fas(repo, fas)
+    intermediate = commit(repo, 'first unreviewed draft')
+    spec.write_text(text_at_head)
+    head = commit(repo, 'correction')
+    return cited, intermediate, head
+
+
+def test_changed_cited_spec_carries_its_text_at_cited_revision(history, tmp_path):
+    repo, fas, old, _ = history
+    cited, intermediate, head = _cite_spec_then_correct(
+        repo, fas, old, 'intermediate requirement\n', 'corrected requirement\n')
+    data = context(repo, tmp_path, head, review_payload(old, intermediate))
+    assert data['files']['openspec/specs/app/spec.md'] == 'corrected requirement\n'
+    item = next(row for row in data['cited_source_continuity'] if row['path'] == 'openspec/specs/app/spec.md')
+    assert item['cited_revision'] == cited
+    assert item['status'] == 'changed' and item['ancestor'] is True
+    assert item['cited_content'] == 'intermediate requirement\n'
+
+
+def test_cited_spec_over_byte_cap_is_unverified_without_failing(history, tmp_path):
+    repo, fas, old, _ = history
+    cited, intermediate, head = _cite_spec_then_correct(
+        repo, fas, old, 'x' * 240_001, 'corrected requirement\n')
+    data = context(repo, tmp_path, head, review_payload(old, intermediate))
+    item = next(row for row in data['cited_source_continuity'] if row['path'] == 'openspec/specs/app/spec.md')
+    assert item['cited_revision'] == cited
+    assert item['status'] == 'unverified'
+    assert 'cited_content' not in item
+    assert item['reason'] == 'cited content exceeds 240000-byte limit'
