@@ -356,3 +356,118 @@ def test_surface_note_with_two_real_ancestor_revisions_remains_unverified(histor
     assert item['status'] == 'unverified'
     assert item['cited_revision'] is None
     assert item['ancestor'] is None
+
+
+def _cite_spec_then_correct(repo, fas, old, text_at_cite, text_at_head):
+    spec = repo / 'openspec/specs/app/spec.md'
+    spec.parent.mkdir(parents=True)
+    spec.write_bytes(text_at_cite if isinstance(text_at_cite, bytes) else text_at_cite.encode())
+    cited = commit(repo, 'spec at intermediate draft')
+    fas['requirements'].append({'id': str(uuid.uuid4()), 'statement': 'Observed', 'citations': [
+        {'path': 'openspec/specs/app/spec.md', 'revision': cited}]})
+    write_fas(repo, fas)
+    intermediate = commit(repo, 'first unreviewed draft')
+    spec.write_text(text_at_head)
+    head = commit(repo, 'correction')
+    return cited, intermediate, head
+
+
+def test_changed_cited_spec_carries_its_text_at_cited_revision(history, tmp_path):
+    repo, fas, old, _ = history
+    cited, intermediate, head = _cite_spec_then_correct(
+        repo, fas, old, 'intermediate requirement\n', 'corrected requirement\n')
+    data = context(repo, tmp_path, head, review_payload(old, intermediate))
+    assert data['files']['openspec/specs/app/spec.md'] == 'corrected requirement\n'
+    item = next(row for row in data['cited_source_continuity'] if row['path'] == 'openspec/specs/app/spec.md')
+    assert item['cited_revision'] == cited
+    assert item['status'] == 'changed' and item['ancestor'] is True
+    assert item['cited_content'] == 'intermediate requirement\n'
+
+
+def test_cited_spec_over_byte_cap_is_unverified_without_failing(history, tmp_path):
+    repo, fas, old, _ = history
+    cited, intermediate, head = _cite_spec_then_correct(
+        repo, fas, old, 'x' * 240_001, 'corrected requirement\n')
+    data = context(repo, tmp_path, head, review_payload(old, intermediate))
+    item = next(row for row in data['cited_source_continuity'] if row['path'] == 'openspec/specs/app/spec.md')
+    assert item['cited_revision'] == cited
+    assert item['status'] == 'unverified'
+    assert 'cited_content' not in item
+    assert item['reason'] == 'cited content exceeds 240000-byte limit'
+
+
+def _cited_row(data, path):
+    return next(row for row in data['cited_source_continuity'] if row['path'] == path)
+
+
+def test_cited_spec_at_exact_byte_cap_is_attached(history, tmp_path):
+    repo, fas, old, _ = history
+    _, intermediate, head = _cite_spec_then_correct(repo, fas, old, 'y' * 240_000, 'corrected requirement\n')
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)),
+                      'openspec/specs/app/spec.md')
+    assert item['status'] == 'changed'
+    assert item['cited_content'] == 'y' * 240_000
+
+
+def test_cited_spec_that_is_not_utf8_is_unverified_without_failing(history, tmp_path):
+    repo, fas, old, _ = history
+    _, intermediate, head = _cite_spec_then_correct(repo, fas, old, b'\xff\xfe binary', 'corrected requirement\n')
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)),
+                      'openspec/specs/app/spec.md')
+    assert item['status'] == 'unverified'
+    assert item['reason'] == 'cited content unavailable'
+    assert 'cited_content' not in item
+
+
+def test_cited_content_is_limited_to_review_spec_jobs(history, tmp_path):
+    from pathlib import Path
+
+    from mentat.autonomy_spec_scope import attach_cited_content
+
+    repo, fas, old, _ = history
+    _, intermediate, head = _cite_spec_then_correct(repo, fas, old, 'intermediate requirement\n', 'corrected\n')
+    generated = context(repo, tmp_path, head, {'kind': 'generate_spec', 'targetfiles': [], 'review_base': old})
+    item = _cited_row(generated, 'openspec/specs/app/spec.md')
+    assert item['status'] == 'changed' and 'cited_content' not in item
+    for kind in ('review_final_source', 'review_final'):
+        rows = [{'path': 'openspec/specs/app/spec.md', 'cited_revision': intermediate, 'status': 'changed',
+                 'ancestor': True}]
+        attach_cited_content(Path(repo), rows, {'kind': kind}, 490_000)
+        assert 'cited_content' not in rows[0]
+
+
+def test_cited_fas_is_never_attached_as_cited_content(history, tmp_path):
+    repo, fas, old, _ = history
+    fas['requirements'].append({'id': str(uuid.uuid4()), 'statement': 'Observed', 'citations': [
+        {'path': '.mentat/fas.json', 'revision': old}]})
+    write_fas(repo, fas)
+    intermediate = commit(repo, 'draft citing the FAS')
+    fas['requirements'][0]['statement'] = 'Observed and corrected'
+    write_fas(repo, fas)
+    head = commit(repo, 'correction')
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)), '.mentat/fas.json')
+    assert item['status'] == 'changed' and item['ancestor'] is True
+    assert 'cited_content' not in item
+
+
+def test_cited_content_over_context_budget_is_dropped_not_raised(history, tmp_path):
+    repo, fas, old, _ = history
+    paths = [f'openspec/specs/app{index}/spec.md' for index in range(3)]
+    for path in paths:
+        (repo / path).parent.mkdir(parents=True)
+        (repo / path).write_text('x' * 240_000)
+    cited = commit(repo, 'large cited specs')
+    fas['requirements'].append({'id': str(uuid.uuid4()), 'statement': 'Observed', 'citations': [
+        {'path': path, 'revision': cited} for path in paths]})
+    write_fas(repo, fas)
+    intermediate = commit(repo, 'intermediate draft')
+    for path in paths:
+        (repo / path).write_text('corrected\n')
+    head = commit(repo, 'correction')
+    data = context(repo, tmp_path, head, review_payload(old, intermediate))
+    rows = [_cited_row(data, path) for path in paths]
+    dropped = [row for row in rows if row['status'] == 'unverified']
+    assert dropped and all(row['reason'] == 'context budget exhausted' and 'cited_content' not in row
+                           for row in dropped)
+    assert all(row.get('cited_content') == 'x' * 240_000 for row in rows if row['status'] == 'changed')
+    assert len(json.dumps(data['cited_source_continuity'])) < 490_000

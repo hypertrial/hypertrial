@@ -2496,8 +2496,7 @@ class Coordinator:
             raise ReviewContextCapacity(
                 "required FAS, lineage index and proposal diff exceed context capacity"
             )
-        # Configuration and OpenSpec documents are required context too; reserve
-        # them before admitting any optional application source.
+        # Configuration and OpenSpec documents are required; reserve them before optional source.
         mandatory = [
             path for path in paths if path == CONFIG_PATH or path.startswith("openspec/specs/")
         ]
@@ -2561,8 +2560,7 @@ class Coordinator:
                 refresh = self._spec_correspondence_refresh(proposal)
             if refresh is not None:
                 reserved += len(json.dumps(refresh, ensure_ascii=True))
-        # Review and correction contexts must inspect source underlying the
-        # unreviewed mappings and claims relative to the cumulative review base.
+        # Review and correction contexts must inspect source behind unreviewed mappings and claims.
         required_source: set[str] = set()
         cited_references: set[tuple[str, str | None, str | None]] = set()
 
@@ -2911,6 +2909,7 @@ class Coordinator:
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     item["reason"] = f"source continuity unavailable: {type(exc).__name__}"
             cited_continuity.append(item)
+        autonomy_spec_scope.attach_cited_content(self.repo, cited_continuity, job["payload"], 490_000 - used - reserved)
         continuity_by_path: dict[str, list[dict]] = {}
         for item in cited_continuity:
             continuity_by_path.setdefault(item["path"], []).append(item)
@@ -2995,9 +2994,7 @@ class Coordinator:
         encoded = json.dumps(context, ensure_ascii=True)
         encoded_size = len(encoded)
         included_targets = len(requested_targets & set(included))
-        # Late metadata (especially the complete omission list) is not known
-        # when optional files are admitted. Keep all mandatory evidence and
-        # evict only optional contents in deterministic reverse priority order.
+        # Late metadata is unknown when optional files are admitted; evict only optional contents.
         for path in reversed(optional_files):
             if encoded_size <= 500_000:
                 break
@@ -3107,7 +3104,7 @@ class Coordinator:
         if kind == "review_spec":
             return (
                 common
-                + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required."
+                + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required."
             )
         if kind == "generate_verification":
             return (
