@@ -471,3 +471,140 @@ def test_cited_content_over_context_budget_is_dropped_not_raised(history, tmp_pa
                            for row in dropped)
     assert all(row.get('cited_content') == 'x' * 240_000 for row in rows if row['status'] == 'changed')
     assert len(json.dumps(data['cited_source_continuity'])) < 490_000
+
+
+def _cite_fas_record_then_correct(repo, fas, text_at_cite=None):
+    rid = str(uuid.uuid4())
+    fas.update(requirements=[{'id': rid, 'statement': 'predecessor statement', 'citations': []}],
+               surfaces=[{'path': 'src.py', 'status': 'unexamined', 'requirement_ids': []}])
+    (repo / '.mentat/fas.json').write_text(text_at_cite if text_at_cite is not None else json.dumps(fas))
+    cited = commit(repo, 'predecessor FAS')
+    fas['requirements'][0]['citations'] = [{'path': '.mentat/fas.json', 'revision': cited}]
+    write_fas(repo, fas)
+    intermediate = commit(repo, 'first unreviewed draft')
+    fas['requirements'][0]['statement'] = 'corrected statement'
+    write_fas(repo, fas)
+    head = commit(repo, 'correction')
+    return rid, cited, intermediate, head
+
+
+def test_changed_cited_fas_carries_predecessor_records_for_review(history, tmp_path):
+    repo, fas, old, _ = history
+    rid, cited, intermediate, head = _cite_fas_record_then_correct(repo, fas)
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)), '.mentat/fas.json')
+    assert item['cited_revision'] == cited and item['status'] == 'changed' and item['ancestor'] is True
+    assert item['cited_records'] == {'requirements': [
+        {'id': rid, 'statement': 'predecessor statement', 'citations': []}], 'claims': []}
+    assert 'surfaces' not in item['cited_records'] and 'cited_content' not in item
+
+
+def test_cited_fas_is_not_attached_outside_review_spec(history, tmp_path):
+    from pathlib import Path
+
+    from mentat.autonomy_spec_scope import attach_cited_content
+
+    repo, fas, old, _ = history
+    _, _, intermediate, head = _cite_fas_record_then_correct(repo, fas)
+    generated = context(repo, tmp_path, head, {'kind': 'generate_spec', 'targetfiles': [], 'review_base': old})
+    assert 'cited_records' not in _cited_row(generated, '.mentat/fas.json')
+    rows = [{'path': '.mentat/fas.json', 'cited_revision': intermediate, 'status': 'changed', 'ancestor': True}]
+    attach_cited_content(Path(repo), rows, {'kind': 'review_final'}, 490_000)
+    assert 'cited_records' not in rows[0]
+
+
+def test_cited_fas_with_invalid_json_is_unverified_without_failing(history, tmp_path):
+    repo, fas, old, _ = history
+    _, _, intermediate, head = _cite_fas_record_then_correct(repo, fas, '{not json')
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)), '.mentat/fas.json')
+    assert item['status'] == 'unverified' and item['reason'] == 'cited content unavailable'
+    assert 'cited_records' not in item
+
+
+def test_cited_fas_over_artifact_bound_is_unverified_without_parse(history, tmp_path):
+    from mentat.autonomy_spec_scope import cited_records
+
+    repo, fas, old, _ = history
+    big = json.dumps({'schema_version': 1, 'requirements': [{'id': 'x', 'statement': 'r' * 1_000_000}],
+                      'claims': [], 'surfaces': []})
+    _, _, intermediate, head = _cite_fas_record_then_correct(repo, fas, big)
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)), '.mentat/fas.json')
+    assert item['status'] == 'unverified' and item['reason'].startswith('source continuity unavailable')
+    assert 'cited_records' not in item
+    # The raw bound is checked before json.loads: this is not valid JSON, yet the error is the size bound.
+    with pytest.raises(ValueError, match='oversized'):
+        cited_records(b' ' * 1_000_001)
+
+
+def test_cited_fas_records_over_byte_cap_are_unverified(history, tmp_path):
+    repo, fas, old, _ = history
+    text = json.dumps({'schema_version': 1, 'requirements': [{'id': 'x', 'statement': 'r' * 240_000}],
+                       'claims': [], 'surfaces': []})
+    _, _, intermediate, head = _cite_fas_record_then_correct(repo, fas, text)
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)), '.mentat/fas.json')
+    assert item['status'] == 'unverified'
+    assert item['reason'] == 'cited content exceeds 240000-byte limit'
+    assert 'cited_records' not in item
+
+
+@pytest.mark.parametrize('body', [
+    {'requirements': ['x'], 'claims': []},
+    {'requirements': [], 'claims': [1]},
+    {'requirements': 'nope', 'claims': []},
+    {'requirements': []},
+    ['not', 'an', 'object'],
+])
+def test_cited_fas_with_non_record_shape_is_unverified(history, tmp_path, body):
+    repo, fas, old, _ = history
+    _, _, intermediate, head = _cite_fas_record_then_correct(repo, fas, json.dumps(body))
+    item = _cited_row(context(repo, tmp_path, head, review_payload(old, intermediate)), '.mentat/fas.json')
+    assert item['status'] == 'unverified' and item['reason'] == 'cited content unavailable'
+    assert 'cited_records' not in item
+
+
+def test_cited_records_over_context_budget_are_dropped_not_raised(history):
+    from pathlib import Path
+
+    from mentat.autonomy_spec_scope import attach_cited_content
+
+    repo, fas, old, _ = history
+    fas['requirements'] = [{'id': str(uuid.uuid4()), 'statement': 'r' * 200_000, 'citations': []}]
+    write_fas(repo, fas)
+    cited = commit(repo, 'large predecessor FAS')
+
+    def row():
+        return {'path': '.mentat/fas.json', 'cited_revision': cited, 'status': 'changed', 'ancestor': True}
+
+    attached = [row()]
+    attach_cited_content(Path(repo), attached, {'kind': 'review_spec'}, 490_000)
+    assert 'cited_records' in attached[0]
+    dropped = [row()]
+    attach_cited_content(Path(repo), dropped, {'kind': 'review_spec'}, 100_000)
+    assert 'cited_records' not in dropped[0]
+    assert dropped[0]['status'] == 'unverified' and dropped[0]['reason'] == 'context budget exhausted'
+
+
+def test_budget_drops_largest_cited_entry_first(history):
+    from pathlib import Path
+
+    from mentat.autonomy_spec_scope import attach_cited_content
+
+    repo, fas, old, _ = history
+    spec = repo / 'openspec/specs/app/spec.md'
+    spec.parent.mkdir(parents=True)
+    spec.write_text('a' * 1000)
+    fas['requirements'] = [{'id': str(uuid.uuid4()), 'statement': 'r' * 5000, 'citations': []}]
+    write_fas(repo, fas)
+    cited = commit(repo, 'cited spec and FAS')
+
+    def rows():
+        return [{'path': 'openspec/specs/app/spec.md', 'cited_revision': cited, 'status': 'changed', 'ancestor': True},
+                {'path': '.mentat/fas.json', 'cited_revision': cited, 'status': 'changed', 'ancestor': True}]
+
+    full = rows()
+    attach_cited_content(Path(repo), full, {'kind': 'review_spec'}, 490_000)
+    total = len(json.dumps(full, ensure_ascii=True))
+    squeezed = rows()
+    attach_cited_content(Path(repo), squeezed, {'kind': 'review_spec'}, total - 1)
+    assert squeezed[0]['cited_content'] == 'a' * 1000
+    assert 'cited_records' not in squeezed[1]
+    assert squeezed[1]['status'] == 'unverified' and squeezed[1]['reason'] == 'context budget exhausted'

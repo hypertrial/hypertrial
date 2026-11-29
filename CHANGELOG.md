@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Give specification reviewers the predecessor FAS records of a changed cited FAS: a `cited_records` entry holds
+  the cited revision's `requirements` and `claims` (not surfaces or indexes), subject to the same 240,000-byte cap
+  and context budget as cited specification text.
+
 - Fix the specification intent guard to compare origin downgrades against established intent, the `observed`
   or `intended` requirements of reviewed checkpoints, instead of the unaccepted draft. Reviewers can now correct
   a generator's own `observed` labels without blocking the session. See `docs/decisions/intent-guard-accepted-baseline.md`.
