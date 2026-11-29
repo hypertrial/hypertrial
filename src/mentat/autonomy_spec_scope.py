@@ -60,9 +60,14 @@ def _bounded_json(path: Path) -> dict:
 
 
 def validate_specification(
-    repo: Path, *, tracked: list[str] | None = None, prior: dict | None = None
+    repo: Path, *, tracked: list[str] | None = None, prior: dict | None = None,
+    accepted: dict | None = None,
 ) -> dict:
-    """Validate identifiers and complete area accounting, not English truth."""
+    """Validate identifiers and complete area accounting, not English truth.
+
+    prior is the parent draft and governs lineage; accepted is the accepted FAS and
+    alone governs origin downgrades (None means no established intent exists yet).
+    """
     fas = _bounded_json(repo / FAS_PATH)
     if (
         set(fas) != {"schema_version", "requirements", "claims", "surfaces"}
@@ -203,12 +208,16 @@ def validate_specification(
                     raise ValueError(
                         "revised records require versioned lineage, rationale and evidence"
                     )
-                if (
-                    key == "requirements"
-                    and old.get("origin") in {"observed", "intended"}
-                    and new.get("origin") not in {"observed", "intended"}
-                ):
-                    raise ValueError("established intent cannot be downgraded")
+    if accepted is not None:
+        current = {item["id"]: item for item in fas["requirements"]}
+        for old in accepted["requirements"]:
+            new = current.get(old["id"])
+            if (
+                new is not None
+                and old.get("origin") in {"observed", "intended"}
+                and new.get("origin") not in {"observed", "intended"}
+            ):
+                raise ValueError("established intent cannot be downgraded")
     return fas
 
 
@@ -504,3 +513,29 @@ def validate_live_frontier(controller: Any, scope: dict, head: str) -> None:
         accepted = event.get("payload", {}).get("head")
         if not isinstance(accepted, str) or not accepted or git(controller.repo, "merge-base", accepted, head) != accepted:
             raise ValueError("initial correction does not retain a newer accepted specification")
+
+
+def accepted_fas(controller: Any, payload: dict, inventory: Any) -> dict:
+    """Established origins: observed or intended in any reviewed checkpoint.
+
+    Before the first checkpoint the job's accepted base, then the start head, is the only baseline.
+    The result lists only established requirements, so an empty list means none are protected.
+    """
+    from . import gitio
+
+    snapshot = controller.store.snapshot(controller.session_id)
+    heads = [event["payload"].get("head") for event in snapshot["events"] if event["kind"] == "fas_reviewed"]
+    if any(not isinstance(head, str) or not head for head in heads):
+        raise ValueError("invalid specification review checkpoint")
+    revisions = list(dict.fromkeys(heads)) or [payload.get("accepted_spec_base") or snapshot["session"]["head"]]
+    established: dict[str, str] = {}
+    for revision in revisions:
+        if FAS_PATH not in [entry["path"] for entry in inventory(controller.repo, revision)]:
+            if heads:
+                raise ValueError("accepted specification checkpoint has no FAS")
+            return {"requirements": []}
+        fas = json.loads(gitio.read_file(controller.repo, revision, FAS_PATH))
+        for record in fas["requirements"]:
+            if record.get("origin") in {"observed", "intended"}:
+                established[record["id"]] = record["origin"]
+    return {"requirements": [{"id": rid, "origin": origin} for rid, origin in established.items()]}

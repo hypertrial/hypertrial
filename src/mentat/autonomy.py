@@ -221,8 +221,7 @@ def inventory(repo: Path, revision: str) -> list[dict]:
     return result
 
 
-def validate_specification(repo: Path, *, tracked: list[str] | None = None, prior: dict | None = None) -> dict:
-    return autonomy_spec_scope.validate_specification(repo, tracked=tracked, prior=prior)
+validate_specification = autonomy_spec_scope.validate_specification
 
 
 def project_snapshot(snapshot: dict, *, identity: dict | None = None) -> dict:
@@ -1650,7 +1649,8 @@ class Coordinator:
                 if FAS_PATH in tracked
                 else None
             )
-            fas = validate_specification(worktree, tracked=tracked, prior=prior)
+            accepted = autonomy_spec_scope.accepted_fas(self, job["payload"], inventory)
+            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted)
             # New specification files are also tracked surfaces. Add only missing
             # newly created paths as explicit gaps; an omitted parent path is an
             # invalid inventory and was rejected above.
@@ -1673,7 +1673,7 @@ class Coordinator:
                     "--no-ext-diff",
                     "--no-textconv",
                 )
-            fas = validate_specification(worktree, tracked=sorted(candidate_paths), prior=prior)
+            fas = validate_specification(worktree, tracked=sorted(candidate_paths), prior=prior, accepted=accepted)
             if correction_scope:
                 if prior is None and parent != correction_scope["binding"]["accepted"]:
                     raise ValueError("correction input has no FAS")
@@ -1753,7 +1753,7 @@ class Coordinator:
             if FAS_PATH not in tracked:
                 raise ValueError("verification proposal requires an existing FAS inventory")
             prior = json.loads(gitio.read_file(self.repo, parent, FAS_PATH))
-            fas = validate_specification(worktree, tracked=tracked, prior=prior)
+            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=prior)
             candidate_paths = set(_git_paths(worktree, "ls-files", "--cached", "-z"))
             surface_paths = {surface["path"] for surface in fas["surfaces"]}
             added = sorted((set(staged) & candidate_paths) - set(tracked) - surface_paths)
@@ -1773,7 +1773,7 @@ class Coordinator:
                     "--no-ext-diff",
                     "--no-textconv",
                 )
-            validate_specification(worktree, tracked=sorted(candidate_paths), prior=prior)
+            validate_specification(worktree, tracked=sorted(candidate_paths), prior=prior, accepted=prior)
         if self.stop.is_set() or self.clock() >= deadline:
             raise ValueError("session ended")
         if staged:

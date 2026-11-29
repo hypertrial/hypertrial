@@ -904,3 +904,224 @@ def test_newer_genuinely_reviewed_checkpoint_fences_inflight_correction_acceptan
     controller = state['coordinator']
     controller.store = Store(tmp_path / 'state/state.db')
     assert authenticate(controller, correction, inventory, _git_paths) == correction['payload']['correction_scope']
+
+
+SPEC_PATH = 'openspec/specs/application/spec.md'
+REQUIREMENT_IDS = [f'00000000-0000-4000-8000-00000000000{index}' for index in range(1, 7)]
+TARGET = 1
+
+
+def _fas(target_origin='observed', target_revision=None, target_statement='functional statement'):
+    from mentat.autonomy_spec_scope import AREAS
+
+    requirements = []
+    for index, area in enumerate(AREAS):
+        record = {'id': REQUIREMENT_IDS[index], 'area': area, 'statement': f'{area} statement',
+                  'origin': 'intended', 'citations': [], 'spec_path': SPEC_PATH}
+        if index == TARGET:
+            record.update(origin=target_origin, statement=target_statement)
+            if target_revision is not None:
+                record['revision'] = target_revision
+        requirements.append(record)
+    return {'schema_version': 1, 'requirements': requirements, 'claims': [], 'surfaces': []}
+
+
+def _write_fas(root, fas):
+    (root / '.mentat').mkdir(parents=True, exist_ok=True)
+    (root / '.mentat/fas.json').write_text(json.dumps(fas))
+    (root / SPEC_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (root / SPEC_PATH).write_text('\n'.join(f'<!-- {rid} -->' for rid in REQUIREMENT_IDS))
+    return root
+
+
+def _lineage(prior, reason='Correct the observation to the cited source'):
+    record = prior['requirements'][TARGET]
+    return {'version': record.get('revision', {}).get('version', 1) + 1,
+            'previous_digest': hashlib.sha256(json.dumps(
+                record, sort_keys=True, allow_nan=False).encode()).hexdigest(),
+            'reason': reason, 'evidence': [{'path': 'app.py', 'revision': 'a' * 40, 'source': 'handler'}]}
+
+
+def test_draft_observation_downgrade_is_not_established_without_accepted_fas(tmp_path):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    draft = _fas('observed')
+    revised = _write_fas(tmp_path / 'revised', _fas('uncertain', _lineage(draft)))
+    fas = validate_specification(revised, prior=draft)
+    assert fas['requirements'][TARGET]['origin'] == 'uncertain'
+
+
+@pytest.mark.parametrize('draft_origin', ['observed', 'uncertain'])
+@pytest.mark.parametrize('revised_origin, downgrade', [('uncertain', True), ('intended', False)])
+def test_accepted_observation_downgrade_is_rejected_against_accepted_baseline(
+        tmp_path, draft_origin, revised_origin, downgrade):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    accepted = _fas('observed')
+    draft = _fas(draft_origin, _lineage(accepted) if draft_origin != 'observed' else None)
+    revised = _write_fas(tmp_path / 'revised', _fas(revised_origin, _lineage(draft)))
+    if downgrade:
+        with pytest.raises(ValueError, match='established intent cannot be downgraded'):
+            validate_specification(revised, prior=draft, accepted=accepted)
+    else:
+        assert validate_specification(revised, prior=draft, accepted=accepted)['requirements'][TARGET]['origin'] == 'intended'
+
+
+@pytest.mark.parametrize('revision', [
+    None,
+    {'version': 3, 'previous_digest': 'x', 'reason': 'Correct', 'evidence': ['app.py']},
+    {'version': 2, 'previous_digest': '0' * 64, 'reason': 'Correct', 'evidence': ['app.py']},
+])
+@pytest.mark.parametrize('accepted', [None, 'same'])
+def test_draft_lineage_errors_are_still_rejected(tmp_path, revision, accepted):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    draft = _fas('observed')
+    accepted_fas = _fas('observed') if accepted == 'same' else None
+    revised = _write_fas(tmp_path / 'revised', _fas('observed', revision, 'functional clarified'))
+    with pytest.raises(ValueError, match='lineage'):
+        validate_specification(revised, prior=draft, accepted=accepted_fas)
+
+
+@pytest.mark.parametrize('accepted_target', ['uncertain', None])
+def test_draft_observation_relabelled_uncertain_passes_when_accepted_lacks_intent(tmp_path, accepted_target):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    draft = _fas('observed')
+    accepted = _fas('uncertain') if accepted_target == 'uncertain' else _fas('observed')
+    if accepted_target is None:
+        accepted['requirements'].pop(TARGET)
+    revised = _write_fas(tmp_path / 'revised', _fas('uncertain', _lineage(draft)))
+    fas = validate_specification(revised, prior=draft, accepted=accepted)
+    assert fas['requirements'][TARGET]['origin'] == 'uncertain'
+
+
+
+def _without_target(fas):
+    fas['requirements'].pop(TARGET)
+    return fas
+
+
+def _checkpoint(root, message, fas=None, *, parent=None):
+    if parent is not None:
+        git(root, 'checkout', '-q', parent)
+    (root / 'README.md').write_text(message + '\n')
+    if fas is not None:
+        _write_fas(root, fas)
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', message)
+    return git(root, 'rev-parse', 'HEAD')
+
+
+class _Controller:
+    """Minimal controller surface used by accepted_fas: store snapshot, session id and repo."""
+
+    def __init__(self, repo, events, start_head):
+        self.repo, self.session_id, self.store = repo, 'session', self
+        self._events, self._start_head = events, start_head
+
+    def snapshot(self, session_id):
+        return {'events': self._events, 'session': {'head': self._start_head}}
+
+
+def _established(controller, payload):
+    from mentat.autonomy import inventory
+    from mentat.autonomy_spec_scope import accepted_fas
+
+    return accepted_fas(controller, payload, inventory)
+
+
+def _init_repo(tmp_path):
+    root = tmp_path / 'repo'
+    root.mkdir()
+    git(root, 'init', '-q')
+    git(root, 'config', 'user.name', 'Test')
+    git(root, 'config', 'user.email', 'test@example.com')
+    return root
+
+
+def _target_origin(established):
+    return {record['id']: record['origin'] for record in established['requirements']}.get(REQUIREMENT_IDS[TARGET])
+
+
+def _checkpoint_event(head):
+    return {'kind': 'fas_reviewed', 'payload': {'head': head}}
+
+
+def test_established_origins_come_from_reviewed_checkpoints_before_guarding_later_jobs(tmp_path):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    root = _init_repo(tmp_path)
+    base = _checkpoint(root, 'base')
+    head = _checkpoint(root, 'accepted H1', _fas('observed'))
+    controller = _Controller(root, [_checkpoint_event(head)], base)
+    assert _target_origin(_established(controller, {'accepted_spec_base': base})) == 'observed'
+    assert _established(_Controller(root, [], base), {'accepted_spec_base': base}) == {'requirements': []}
+    assert _target_origin(_established(_Controller(root, [], head), {})) == 'observed'
+    # A later generate_spec job whose parent (base) has no FAS must still not downgrade H1's observed requirement.
+    revised = _write_fas(tmp_path / 'revised', _fas('uncertain'))
+    with pytest.raises(ValueError, match='established intent cannot be downgraded'):
+        validate_specification(revised, accepted=_established(controller, {'accepted_spec_base': base}))
+
+
+def test_sibling_checkpoint_without_requirement_does_not_release_established_intent(tmp_path):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    root = _init_repo(tmp_path)
+    base = _checkpoint(root, 'base')
+    h1 = _checkpoint(root, 'accepted H1', _fas('observed'))
+    c2 = _checkpoint(root, 'accepted sibling C2 without R', _without_target(_fas('observed')), parent=base)
+    controller = _Controller(root, [_checkpoint_event(h1), _checkpoint_event(c2)], base)
+    accepted = _established(controller, {'accepted_spec_base': base})
+    assert _target_origin(accepted) == 'observed'
+    # The job's parent is H1 lineage: relabelling R to uncertain must still raise.
+    prior = _fas('observed')
+    revised = _write_fas(tmp_path / 'revised', _fas('uncertain', _lineage(prior)))
+    with pytest.raises(ValueError, match='established intent cannot be downgraded'):
+        validate_specification(revised, prior=prior, accepted=accepted)
+
+
+@pytest.mark.parametrize('revised_origin, downgrade', [('uncertain', True), ('intended', False)])
+def test_intent_observed_only_in_older_checkpoint_is_still_protected(tmp_path, revised_origin, downgrade):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    root = _init_repo(tmp_path)
+    base = _checkpoint(root, 'base')
+    h1 = _checkpoint(root, 'accepted H1', _fas('observed'))
+    c2 = _checkpoint(root, 'accepted C2 relabelled', _fas('uncertain'), parent=h1)
+    controller = _Controller(root, [_checkpoint_event(h1), _checkpoint_event(c2)], base)
+    accepted = _established(controller, {'accepted_spec_base': base})
+    prior = _fas('uncertain')
+    revised = _write_fas(tmp_path / 'revised', _fas(revised_origin, _lineage(prior)))
+    if downgrade:
+        with pytest.raises(ValueError, match='established intent cannot be downgraded'):
+            validate_specification(revised, prior=prior, accepted=accepted)
+    else:
+        assert validate_specification(revised, prior=prior, accepted=accepted)['requirements'][TARGET]['origin'] == 'intended'
+
+
+@pytest.mark.parametrize('checkpoint_fas', ['uncertain', None])
+def test_label_first_set_in_unaccepted_draft_is_correctable_to_uncertain(tmp_path, checkpoint_fas):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    root = _init_repo(tmp_path)
+    base = _checkpoint(root, 'base')
+    if checkpoint_fas is None:
+        h1 = _checkpoint(root, 'accepted H1', _without_target(_fas('observed')))
+    else:
+        h1 = _checkpoint(root, 'accepted H1', _fas(checkpoint_fas))
+    controller = _Controller(root, [_checkpoint_event(h1)], base)
+    accepted = _established(controller, {'accepted_spec_base': base})
+    assert _target_origin(accepted) is None
+    draft = _fas('observed')
+    revised = _write_fas(tmp_path / 'revised', _fas('uncertain', _lineage(draft)))
+    fas = validate_specification(revised, prior=draft, accepted=accepted)
+    assert fas['requirements'][TARGET]['origin'] == 'uncertain'
+
+
+def test_reviewed_checkpoint_without_fas_is_a_hard_error(tmp_path):
+    root = _init_repo(tmp_path)
+    base = _checkpoint(root, 'base')
+    controller = _Controller(root, [_checkpoint_event(base)], base)
+    with pytest.raises(ValueError, match='has no FAS'):
+        _established(controller, {'accepted_spec_base': base})

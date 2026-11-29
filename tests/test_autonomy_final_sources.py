@@ -318,15 +318,21 @@ def test_final_source_findings_remain_complete():
     assert result['findings'] == findings
 
 
-def test_large_current_source_with_v6_sized_fas_and_cas_fits_batch(tmp_path):
+def test_controller_module_stays_within_required_source_limit():
+    # The controller refuses required source files above 240000 bytes, so autonomy.py itself must stay under it.
     import mentat.autonomy as autonomy
+
+    assert len(Path(autonomy.__file__).read_bytes()) <= 240_000
+
+
+def test_large_current_source_with_v6_sized_fas_and_cas_fits_batch(tmp_path):
     from mentat.autonomy import Coordinator
     from mentat.autonomy_final_review import batch, build_plan
     from mentat.autonomy_state import Store
 
     repo = repo_fixture.__wrapped__(tmp_path)
     source = repo / 'large_source.py'
-    source.write_bytes(Path(autonomy.__file__).read_bytes())
+    source.write_text('#' + 'x' * 220_000 + '\n')  # fixed size; independent of autonomy.py growth
     assert 200_000 < source.stat().st_size <= 240_000
     spec = repo / 'openspec/specs/application/spec.md'
     spec.parent.mkdir(parents=True)
