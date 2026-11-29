@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import socket
@@ -236,7 +237,9 @@ def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(fake_http
     result = run_job(tmp_path)
     assert result["status"] == "succeeded", result
     assert result["result"] == {**deferral, "changes": []}
-    artifacts = list((tmp_path / "out").glob("codex-rejected-result-*.json"))
+    assert result["discarded_changes"] == ["src/app.py"]
+    assert result["rejected_result_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+    artifacts = list((tmp_path / "out").glob("rejected-result-*.json"))
     assert [artifact.read_text() for artifact in artifacts] == [raw]
 
 

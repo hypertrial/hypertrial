@@ -188,7 +188,7 @@ class ResponsesAgent:
             response, request_id = self._send(key, payload["prompt"], deadline)
             model = _checked_model(response)
             effort, store = _echoed_settings(response)
-            result = accept_answer(payload, _output_text(response), output_dir)
+            result, audit = accept_answer(payload, _output_text(response), output_dir)
             session_id = response.get("id")
             if not isinstance(session_id, str) or not session_id:
                 raise ValueError("response identity is required")
@@ -200,7 +200,7 @@ class ResponsesAgent:
             _write_private(output_dir, {"responses-events.jsonl": json.dumps(event, sort_keys=True) + "\n",
                                         "responses-result.json": json.dumps(result, sort_keys=True)})
             return {"status": "succeeded", "result": result, "events": [event], "session_id": session_id,
-                    "model": model, "backend": "responses"}
+                    "model": model, "backend": "responses", **audit}
         except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException) as exc:
             error = "operation cancelled" if self._cancelled.is_set() else _redact(str(exc), key)
             return {"status": "failed", "error": error, "events": [], "session_id": None, "model": MODEL, "backend": "responses"}

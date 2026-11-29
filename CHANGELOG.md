@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Stop failing generator jobs that defer while proposing file changes. The deferral is now recorded with its
-  summary and findings and the proposed changes are discarded, with the original answer retained privately for
-  audit. Reviewer changes are still rejected and retained. See `docs/autonomy.md`.
+- Stop failing generator jobs that defer while proposing file changes. The job now succeeds on its first attempt
+  instead of failing three attempts and exhausting. The deferral is recorded with its summary and findings, the
+  proposed changes are discarded and listed on the job outcome, and the original answer is retained privately as
+  `rejected-result-<sha256>.json`. A verification deferral records an `inconclusive` finding and claims stay
+  unresolved. Reviewer changes are still rejected and retained. See `docs/autonomy.md`.
 
 - Give specification reviewers the predecessor FAS records of a changed cited FAS: a `cited_records` entry holds
   the cited revision's `requirements` and `claims` (not surfaces or indexes), subject to the same 240,000-byte cap

@@ -21,10 +21,13 @@ Autonomous agent jobs use the OpenAI Responses API by default
 uses the pinned model `gpt-6.1-terra` with `high` reasoning effort, `store: false`,
 and a strict JSON schema for the answer. No tools are offered: the prompt contains
 all source, and Mentat validates the returned structure and applies any changes itself.
-A generator answer with `decision: "defer"` and proposed `changes` is not applied: Mentat
-privately retains the original answer as `codex-rejected-result-<sha256>.json` and continues
-with the deferral, its summary and findings, and empty `changes`. Reviewer answers that propose
-changes are retained and rejected. Malformed answers remain failed runs without artifacts.
+A generator answer with `decision: "defer"` and proposed `changes` is not applied. Mentat
+privately retains the original answer as `rejected-result-<sha256>.json`, records the discarded
+paths and that digest on the job outcome, and continues with the deferral, its summary and findings,
+and empty `changes`. The job succeeds on its first attempt and is not retried. A `generate_verification`
+deferral records an `inconclusive` finding; claims stay unresolved and nothing is published from it.
+The retained artifact shows why. Reviewer answers that propose changes are retained and rejected.
+Malformed answers remain failed runs without artifacts.
 Responses are checked against the requested model; a different model fails the job.
 Transient `429` and `503` responses and connection resets are retried within the job
 timeout. Billing and quota errors (any code or type containing `quota`, or a

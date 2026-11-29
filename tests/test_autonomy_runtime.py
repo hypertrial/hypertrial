@@ -740,8 +740,12 @@ def test_guest_cache_marker_excluded_from_real_build_artifacts(tmp_path, monkeyp
     _exercise_guest_cache_layout(tmp_path, monkeypatch, '3.12', inspect)
 
 
+@pytest.mark.parametrize(('purpose', 'decision', 'status'), [
+    ('discriminator', 'revise', 'failed'),
+    ('generator', 'defer', 'succeeded'),
+])
 @pytest.mark.parametrize('preexisting_symlink', [False, True])
-def test_rejected_reviewer_changes_are_privately_audited_without_execution(tmp_path, monkeypatch, preexisting_symlink):
+def test_rejected_changes_are_privately_audited_without_execution(tmp_path, monkeypatch, purpose, decision, status, preexisting_symlink):
     import hashlib
     import os
 
@@ -750,11 +754,11 @@ def test_rejected_reviewer_changes_are_privately_audited_without_execution(tmp_p
     source = repo / 'source.py'
     source.write_text('value = 1\n')
     output = tmp_path / 'agent-output'
-    answer = {'schema_version': 1, 'decision': 'revise', 'summary': 'Review found a problem.',
+    answer = {'schema_version': 1, 'decision': decision, 'summary': 'Review found a problem.',
               'requirements': [], 'claims': [], 'findings': [], 'verification_requests': [], 'defects': [],
               'changes': [{'path': 'source.py', 'operation': 'write', 'content': 'value = 99\n'}]}
     raw = json.dumps(answer, ensure_ascii=False).encode()
-    artifact = output / f'codex-rejected-result-{hashlib.sha256(raw).hexdigest()}.json'
+    artifact = output / f'rejected-result-{hashlib.sha256(raw).hexdigest()}.json'
     outside = tmp_path / 'outside'
     outside.write_text('untouched')
     if preexisting_symlink:
@@ -773,20 +777,27 @@ def test_rejected_reviewer_changes_are_privately_audited_without_execution(tmp_p
         return '{"type":"thread.started","thread_id":"reviewer"}\n'
 
     monkeypatch.setattr(runtime.CodexAgent, '_execute', fake_execute)
-    job = {'payload': {'purpose': 'discriminator', 'prompt': 'Review source'}}
+    job = {'payload': {'purpose': purpose, 'prompt': 'Review source'}}
     result = runtime.CodexAgent().run(repo, job, output, timeout_seconds=5)
-    assert result['status'] == 'failed'
-    assert not result.get('result') and not result.get('session_id')
     assert source.read_text() == 'value = 1\n'
     if preexisting_symlink:
+        assert result['status'] == 'failed'
+        assert not result.get('result') and not result.get('session_id')
         assert artifact.is_symlink() and outside.read_text() == 'untouched'
         return
-    assert 'reviewer' in result['error']
+    assert result['status'] == status
+    if status == 'failed':
+        assert 'reviewer' in result['error']
+        assert not result.get('result') and not result.get('session_id')
+    else:
+        assert result['result'] == {**answer, 'changes': []}
+        assert result['discarded_changes'] == ['source.py']
+        assert result['rejected_result_sha256'] == hashlib.sha256(raw).hexdigest()
     assert artifact.read_bytes() == raw
     assert artifact.stat().st_mode & 0o777 == 0o600
     assert os.stat(output).st_mode & 0o777 == 0o700
     # Replaying identical rejected bytes must not replace or weaken the audit artifact.
-    assert runtime.CodexAgent().run(repo, job, output, timeout_seconds=5)['status'] == 'failed'
+    assert runtime.CodexAgent().run(repo, job, output, timeout_seconds=5)['status'] == status
     assert artifact.read_bytes() == raw and artifact.stat().st_mode & 0o777 == 0o600
 
 
@@ -809,7 +820,7 @@ def test_oversized_rejected_reviewer_output_is_not_labeled_complete(tmp_path, mo
         'purpose': 'discriminator', 'prompt': 'Review source'}}, output, timeout_seconds=5)
     assert result['status'] == 'failed'
     assert not result.get('result') and not result.get('session_id')
-    assert not list(output.glob('codex-rejected-result-*.json'))
+    assert not list(output.glob('rejected-result-*.json'))
 
 
 DEFERRAL = {'schema_version': 1, 'decision': 'defer', 'summary': 'Needs the verification source.',
@@ -833,22 +844,25 @@ def test_accept_answer_retains_rejected_proposals_and_discards_deferred_changes(
     raw = json.dumps(answer)
     output = tmp_path / 'out'
     runtime.prepare_output_dir(output)
-    artifact = output / f'codex-rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
+    artifact = output / f'rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
     payload = {'purpose': purpose, 'prompt': 'x'}
     if not accepted:
         with pytest.raises(ValueError, match='cannot modify files'):
             runtime.accept_answer(payload, raw, output)
         assert artifact.read_text() == raw
         return
-    result = runtime.accept_answer(payload, raw, output)
-    expected = {**answer, 'changes': []} if decision == 'defer' else answer
-    assert result == expected
-    assert artifact.exists() is (changes and decision == 'defer')
+    result, audit = runtime.accept_answer(payload, raw, output)
+    deferred = changes and decision == 'defer'
+    assert result == ({**answer, 'changes': []} if decision == 'defer' else answer)
+    assert audit == ({'discarded_changes': ['verification/check.txt'],
+                      'rejected_result_sha256': hashlib.sha256(raw.encode()).hexdigest()} if deferred else {})
+    assert artifact.exists() is bool(deferred)
     if artifact.exists():
         assert artifact.read_text() == raw
 
 
-def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path, monkeypatch):
+@pytest.mark.parametrize('kind', ['generate_spec', 'investigate_defect', 'generate_verification'])
+def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path, monkeypatch, kind):
     import hashlib
     import os
 
@@ -858,7 +872,7 @@ def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path,
     source.write_text('value = 1\n')
     output = tmp_path / 'agent-output'
     raw = json.dumps(DEFERRAL)
-    artifact = output / f'codex-rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
+    artifact = output / f'rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
     features = ('shell_tool', 'unified_exec', 'apps', 'browser_use', 'computer_use',
                 'multi_agent', 'code_mode', 'code_mode_host')
     monkeypatch.setattr(runtime, '_run', lambda argv, **kwargs:
@@ -870,11 +884,14 @@ def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path,
         return '{"type":"thread.started","thread_id":"generator"}\n'
 
     monkeypatch.setattr(runtime.CodexAgent, '_execute', fake_execute)
-    job = {'payload': {'purpose': 'generator', 'prompt': 'Generate verification'}}
+    job = {'payload': {'purpose': 'generator', 'kind': kind, 'prompt': 'Generate'}}
     result = runtime.CodexAgent().run(repo, job, output, timeout_seconds=5)
     assert result['status'] == 'succeeded', result
     assert result['session_id'] == 'generator'
     assert result['result'] == {**DEFERRAL, 'changes': []}
+    assert result['discarded_changes'] == ['verification/check.txt']
+    assert result['rejected_result_sha256'] == hashlib.sha256(raw.encode()).hexdigest()
+    assert json.loads((output / 'codex-result.json').read_text()) == {**DEFERRAL, 'changes': []}
     assert source.read_text() == 'value = 1\n'
     assert artifact.read_text() == raw
     assert artifact.stat().st_mode & 0o777 == 0o600
