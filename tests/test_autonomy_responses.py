@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import socket
@@ -226,6 +227,20 @@ def test_discriminator_response_with_changes_is_rejected(fake_http, tmp_path):
     result = run_job(tmp_path, purpose="discriminator")
     assert result["status"] == "failed" and "cannot modify files" in result["error"]
     assert not list((tmp_path / "out").glob("responses-*"))
+
+
+def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(fake_http, tmp_path):
+    change = {"path": "src/app.py", "operation": "write", "content": "x = 1\n"}
+    deferral = {**RESULT, "decision": "defer", "summary": "needs source", "changes": [change]}
+    raw = json.dumps(deferral)
+    fake_http["script"].append(FakeResponse(200, completed(text=raw)))
+    result = run_job(tmp_path)
+    assert result["status"] == "succeeded", result
+    assert result["result"] == {**deferral, "changes": []}
+    assert result["discarded_changes"] == ["src/app.py"]
+    assert result["rejected_result_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+    artifacts = list((tmp_path / "out").glob("rejected-result-*.json"))
+    assert [artifact.read_text() for artifact in artifacts] == [raw]
 
 
 @pytest.mark.parametrize("field", ["code", "type"])

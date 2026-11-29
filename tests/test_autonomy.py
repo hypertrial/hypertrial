@@ -1583,6 +1583,40 @@ def test_verification_prompt_distinguishes_managed_and_additional_checks(repo, t
     assert "Do not request those same checks again" in review_prompt
 
 
+def test_generator_deferral_with_changes_is_recorded_without_exhausting_verification(repo, tmp_path, monkeypatch):
+    from mentat import autonomy_runtime
+
+    answer = {"schema_version": 1, "decision": "defer", "summary": "Verification needs the source.",
+              "requirements": [], "claims": [], "findings": [], "verification_requests": [], "defects": [],
+              "changes": [{"path": "verification/check.txt", "operation": "write", "content": "check\n"}]}
+    _stub_codex_answer(monkeypatch, answer)
+
+    class CodexVerificationAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] != "generate_verification":
+                return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            return autonomy_runtime.CodexAgent().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, github = run(repo, tmp_path, agent=CodexVerificationAgent())
+    generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    assert len(generations) == 1, snapshot
+    job = generations[0]
+    assert job["status"] == "succeeded" and job["attempt"] == 1, job
+    outcome = job["outcome"]
+    assert outcome["result"] == {**answer, "changes": []}
+    assert outcome["discarded_changes"] == ["verification/check.txt"]
+    assert outcome["rejected_result_sha256"] == hashlib.sha256(json.dumps(answer).encode()).hexdigest()
+    worktree = Path(outcome["worktree"])
+    assert worktree.is_dir() and git(worktree, "rev-parse", "HEAD") == outcome["head"]
+    assert git(worktree, "status", "--porcelain") == ""
+    assert not (worktree / "verification/check.txt").exists()
+    findings = [f for f in snapshot["findings"] if f["status"] == "inconclusive"]
+    assert findings and findings[-1]["summary"] == answer["summary"], snapshot["findings"]
+    assert all(c.get("status", "unattempted") in {"unattempted", "unsupported", "inconclusive"}
+               for c in snapshot["claims"])
+    assert not github.published and not github.merged
+
+
 def test_duplicate_requested_gate_runs_once(repo, tmp_path):
     class DuplicateAgent(Agent):
         def run(self, repo, job, output, *, timeout_seconds):
@@ -1890,8 +1924,30 @@ def test_targeted_chunk_without_remaining_capacity_fails_explicitly(repo, tmp_pa
         )
 
 
+def _stub_codex_answer(monkeypatch, answer):
+    # Routes one generator answer through the real CodexAgent validation with the codex CLI stubbed.
+    from mentat import autonomy_runtime
+
+    features = ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use",
+                "multi_agent", "code_mode", "code_mode_host")
+    real_run = autonomy_runtime._run
+
+    def codex_probe(argv, **kwargs):
+        if argv[0] != "codex":
+            return real_run(argv, **kwargs)
+        return "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{feature} stable true" for feature in features)
+
+    def fake_execute(self, argv, **kwargs):
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(answer))
+        return '{"type":"thread.started","thread_id":"generator"}\n'
+
+    monkeypatch.setattr(autonomy_runtime, "_run", codex_probe)
+    monkeypatch.setattr(autonomy_runtime.CodexAgent, "_execute", fake_execute)
+
+
+@pytest.mark.parametrize("proposed", ["plain", "discarded_changes"])
 @pytest.mark.parametrize("revise", [False, True])
-def test_deferred_partial_spec_continues_and_revisits_uncommitted_batch(repo, tmp_path, revise):
+def test_deferred_partial_spec_continues_and_revisits_uncommitted_batch(repo, tmp_path, monkeypatch, revise, proposed):
     folder = repo / "src"
     folder.mkdir()
     for index in range(30):
@@ -1907,6 +1963,15 @@ def test_deferred_partial_spec_continues_and_revisits_uncommitted_batch(repo, tm
         def run(self, repo, job, output, *, timeout_seconds):
             payload = job["payload"]
             if payload["kind"] == "generate_spec" and not payload.get("targetfiles"):
+                if proposed == "discarded_changes":
+                    # The first batch defers while also proposing an edit, which must be discarded.
+                    from mentat import autonomy_runtime
+
+                    answer = {"schema_version": 1, "decision": "defer", "summary": "omitted files need batches",
+                              "requirements": [], "claims": [], "findings": [], "verification_requests": [],
+                              "defects": [], "changes": [{"path": "src/file0.py", "operation": "write", "content": "# changed\n"}]}
+                    _stub_codex_answer(monkeypatch, answer)
+                    return autonomy_runtime.CodexAgent().run(repo, job, output, timeout_seconds=timeout_seconds)
                 return {
                     "status": "succeeded",
                     "session_id": job["id"],
@@ -1975,6 +2040,13 @@ def test_deferred_partial_spec_continues_and_revisits_uncommitted_batch(repo, tm
     assert jobs[0]["outcome"]["result"]["decision"] == "defer"
     assert jobs[1]["payload"]["targetfiles"]
     assert jobs[1]["payload"]["revisit_files"]
+    assert jobs[1]["payload"]["chunk"] == 1
+    if proposed == "discarded_changes":
+        # The discarded edit is a deferred-batch path: it is not applied and is revisited by the next batch.
+        assert jobs[0]["outcome"]["discarded_changes"] == ["src/file0.py"]
+        assert "src/file0.py" in jobs[0]["outcome"]["context_included"]
+        assert "src/file0.py" in jobs[1]["payload"]["revisit_files"]
+        assert (repo / "src/file0.py").read_text() == "# " + "x" * 44990 + "\n"
     assert "too_large.py" in jobs[1]["payload"]["unavailable_files"]
     if revise:
         retries = [j for j in jobs if j["payload"].get("round") == 1]

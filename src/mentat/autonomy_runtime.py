@@ -531,7 +531,7 @@ def _retain_rejected_result(output_dir: Path, answer: str) -> None:
     data = answer.encode("utf-8")
     if len(data) > OUTPUT_LIMIT:
         raise ValueError("agent response exceeds size limit")
-    name = f"codex-rejected-result-{hashlib.sha256(data).hexdigest()}.json"
+    name = f"rejected-result-{hashlib.sha256(data).hexdigest()}.json"
     directory = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory)
@@ -582,14 +582,22 @@ def prepare_output_dir(output_dir: Path) -> None:
     os.chmod(output_dir, 0o700)
 
 
-def accept_answer(payload: dict, answer: str, output_dir: Path) -> dict:
-    """Validate a structured agent answer; reviewers and deferred proposals may not change files."""
+def accept_answer(payload: dict, answer: str, output_dir: Path) -> tuple[dict, dict]:
+    """Validate a structured agent answer; reviewers may not change files and a deferral's proposed changes are discarded.
+
+    Returns the validated result and run-level audit fields for any discarded changes.
+    """
     result = _validate_result(json.loads(answer))
-    if result["changes"] and (payload["purpose"] != "generator" or result["decision"] == "defer"):
-        if payload["purpose"] == "discriminator":
-            _retain_rejected_result(output_dir, answer)
-        raise ValueError("reviewer or deferred response cannot modify files")
-    return result
+    if result["changes"] and payload["purpose"] != "generator":
+        _retain_rejected_result(output_dir, answer)
+        raise ValueError("reviewer response cannot modify files")
+    if result["changes"] and result["decision"] == "defer":
+        # Retained for audit; the deferral keeps its reason, summary and findings without the edits.
+        _retain_rejected_result(output_dir, answer)
+        audit = {"discarded_changes": [item["path"] for item in result["changes"]],
+                 "rejected_result_sha256": hashlib.sha256(answer.encode("utf-8")).hexdigest()}
+        return {**result, "changes": []}, audit
+    return result, {}
 
 
 # The Codex child must use only its own ChatGPT login, never an inherited API key.
@@ -636,21 +644,21 @@ class CodexAgent(_Cancellable):
                 if answer_path.stat().st_size > OUTPUT_LIMIT:
                     raise ValueError("agent response exceeds size limit")
                 answer = answer_path.read_text(encoding="utf-8")
-                result = accept_answer(payload, answer, output_dir)
+                result, audit = accept_answer(payload, answer, output_dir)
                 events = [json.loads(line) for line in output.splitlines() if line.strip()]
                 if not all(isinstance(event, dict) for event in events):
                     raise ValueError("invalid agent event")
                 if any(event.get("item", {}).get("type") == "command_execution" for event in events if isinstance(event.get("item"), dict)):
                     raise ValueError("agent attempted command execution")
                 session_id = next((event.get("thread_id") for event in events if event.get("type") == "thread.started"), None)
-                for name, data in (("codex-events.jsonl", output), ("codex-result.json", answer)):
+                for name, data in (("codex-events.jsonl", output), ("codex-result.json", json.dumps(result, sort_keys=True))):
                     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
                     fd = os.open(output_dir / name, flags, 0o600)
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
                         os.fchmod(stream.fileno(), 0o600)
                         stream.write(data)
                 event_summary = [{key: event[key] for key in ("type", "thread_id", "usage") if key in event} for event in events if event.get("type") in {"thread.started", "turn.started", "turn.completed", "turn.failed", "error"}]
-                return {"status": "succeeded", "result": result, "events": event_summary, "session_id": session_id, "model": _MODEL, "backend": "codex"}
+                return {"status": "succeeded", "result": result, "events": event_summary, "session_id": session_id, "model": _MODEL, "backend": "codex", **audit}
             except (OSError, RuntimeError, TimeoutError, ValueError, TypeError) as exc:
                 return {"status": "failed", "error": str(exc), "events": [], "session_id": None, "model": _MODEL, "backend": "codex"}
 

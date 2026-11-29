@@ -1586,6 +1586,8 @@ class Coordinator:
                 "diff_digest": proposal["diff_digest"],
             }
         if result["result"]["decision"] == "defer":
+            if changes:
+                raise ValueError("deferred proposal changed files")
             return {
                 **result,
                 "worktree": str(worktree),
