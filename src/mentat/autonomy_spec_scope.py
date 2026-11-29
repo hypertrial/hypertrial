@@ -53,14 +53,19 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def attach_cited_content(repo: Path, continuity: list[dict]) -> None:
-    """Give reviewers the cited text of changed specification files, or mark the entry unverified."""
+def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room: int) -> None:
+    """Attach cited OpenSpec text to changed review_spec entries; never raise for size.
+
+    room is the context budget left before continuity metadata is charged. Entries
+    that are over the cap, unreadable, or dropped for budget become unverified.
+    """
+    if payload.get("kind") != "review_spec":
+        return
     for item in continuity:
         path = item["path"]
-        if item["status"] != "changed" or item.get("ancestor") is not True:
+        if item["status"] != "changed" or item.get("ancestor") is not True or not path.startswith("openspec/specs/"):
             continue
-        if not (path.startswith("openspec/specs/") or path == FAS_PATH):
-            continue
+        safe_relative_path(path)
         try:
             raw = gitio.read_file(repo, item["cited_revision"], path)
             if len(raw) > CITED_CONTENT_LIMIT:
@@ -69,6 +74,13 @@ def attach_cited_content(repo: Path, continuity: list[dict]) -> None:
                 item["cited_content"] = raw.decode("utf-8")
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             item.update(status="unverified", reason="cited content unavailable")
+    while len(json.dumps(continuity, ensure_ascii=True)) + 64 > room:
+        held = [item for item in continuity if "cited_content" in item]
+        if not held:
+            return
+        largest = max(held, key=lambda item: len(json.dumps(item["cited_content"], ensure_ascii=True)))
+        largest.pop("cited_content")
+        largest.update(status="unverified", reason="context budget exhausted")
 
 
 def _bounded_json(path: Path) -> dict:

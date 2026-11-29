@@ -2496,8 +2496,7 @@ class Coordinator:
             raise ReviewContextCapacity(
                 "required FAS, lineage index and proposal diff exceed context capacity"
             )
-        # Configuration and OpenSpec documents are required context too; reserve
-        # them before admitting any optional application source.
+        # Configuration and OpenSpec documents are required; reserve them before optional source.
         mandatory = [
             path for path in paths if path == CONFIG_PATH or path.startswith("openspec/specs/")
         ]
@@ -2561,8 +2560,7 @@ class Coordinator:
                 refresh = self._spec_correspondence_refresh(proposal)
             if refresh is not None:
                 reserved += len(json.dumps(refresh, ensure_ascii=True))
-        # Review and correction contexts must inspect source underlying the
-        # unreviewed mappings and claims relative to the cumulative review base.
+        # Review and correction contexts must inspect source behind unreviewed mappings and claims.
         required_source: set[str] = set()
         cited_references: set[tuple[str, str | None, str | None]] = set()
 
@@ -2911,7 +2909,7 @@ class Coordinator:
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     item["reason"] = f"source continuity unavailable: {type(exc).__name__}"
             cited_continuity.append(item)
-        autonomy_spec_scope.attach_cited_content(self.repo, cited_continuity)
+        autonomy_spec_scope.attach_cited_content(self.repo, cited_continuity, job["payload"], 490_000 - used - reserved)
         continuity_by_path: dict[str, list[dict]] = {}
         for item in cited_continuity:
             continuity_by_path.setdefault(item["path"], []).append(item)
@@ -2996,9 +2994,7 @@ class Coordinator:
         encoded = json.dumps(context, ensure_ascii=True)
         encoded_size = len(encoded)
         included_targets = len(requested_targets & set(included))
-        # Late metadata (especially the complete omission list) is not known
-        # when optional files are admitted. Keep all mandatory evidence and
-        # evict only optional contents in deterministic reverse priority order.
+        # Late metadata is unknown when optional files are admitted; evict only optional contents.
         for path in reversed(optional_files):
             if encoded_size <= 500_000:
                 break
