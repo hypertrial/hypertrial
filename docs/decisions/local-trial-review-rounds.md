@@ -13,10 +13,11 @@ Approved by the owner on 2026-11-29 in chat: "Revisit round limit".
 ## Decision
 
 - Scope: local trials only. A trial pins `review_rounds` (1 to 5) in its `policy.json`; the pinned value is `5`.
-- Cohorts: the specification (SCL) and verification (IVL) review cohorts. A review round that requests revision is retried while the next round is below the limit. This includes the verification retry after protected checks fail, the source-correction pass limit, and the capacity-split retry, which all follow `review_rounds` in trials.
-- Round convention: round indexes are 0-based. The initial generation is round 0. A trial accepts correction rounds 0 through 4 (five review rounds) and rejects round 5. Ordinary sessions accept rounds 0 through 2 and reject round 3.
+- Cohorts: the specification (SCL) and verification (IVL) review cohorts. A review that requests revision is retried while the next round is below the limit. The same limit governs the verification repair retry after failed protected checks, the source-correction pass limit (the `register_source_pass` check and the `finalize_source_correction` failure count), and the capacity-split retry.
+- Round convention: round 0 is the initial generation. Each review of round `n` can start correction round `n + 1`. In a trial, correction rounds 1 to 4 are accepted and round 5 is rejected. In an ordinary session, correction rounds 1 and 2 are accepted and round 3 is rejected.
+- Source passes: a source cycle runs at most `review_rounds` failing passes and therefore at most `review_rounds - 1` corrections. Trials run 5 passes and 4 corrections. Ordinary sessions run 3 passes and 2 corrections.
 - Unchanged: job attempts still use `max_attempts` (3) for failed jobs. Ordinary sessions, including any non-trial `policy.json` that contains `review_rounds`, keep `max_attempts`. Acceptance is unchanged: every reviewer must accept, and there is no tie-break.
-- Compatibility: a trial policy pinned before this change has no `review_rounds` key. It keeps three review rounds and is not rewritten. A re-pin compares the request with the key removed.
+- Compatibility: a trial policy pinned before this change has no `review_rounds` key. Its review-round limit stays at the trial's `max_attempts`, which is the repository's `max_attempts` capped at 3 and is 3 by default. It is not rewritten. A re-pin compares the request with the key removed.
 
 ## Rationale
 
@@ -24,4 +25,12 @@ Titanic Track A v6 and v7 reached specification acceptance 5 of 5 and passed the
 
 ## Spend bound
 
-Each review round enqueues two reviewer jobs. A trial chain can now run up to five generator rounds and ten reviewer jobs per cohort, up from three and six. Per-job attempts stay at three. The trial's session limit of at most 3600 seconds still bounds wall-clock spend.
+Limits nest, so the worst case is the product of the levels. Counts below are jobs, and each job can run up to `max_attempts` (3) times. They assume one source batch per pass, exclude the session's initial specification and verification chains, and do not include protected-check runs.
+
+- Source passes: each pass enqueues two source reviewer jobs per batch.
+- Corrections: each correction starts a new SCL chain at round 0. That chain has up to `review_rounds` generator jobs (the correction itself plus revisions) and two reviewer jobs per reviewed round, so up to `5 + 10 = 15` jobs per trial correction and `3 + 6 = 9` per ordinary correction.
+- Trial, one batch: 5 passes (10 source reviewer jobs) plus 4 corrections (60 SCL jobs) is 70 jobs, or up to 210 model calls with three attempts each.
+- Ordinary, one batch: 3 passes (6 source reviewer jobs) plus 2 corrections (18 SCL jobs) is 24 jobs, or up to 72 model calls.
+- Each extra batch adds two source reviewer jobs per pass, so 10 jobs (30 calls) per batch in a trial.
+
+The trial session limit of at most 3600 seconds is the hard cap on wall-clock spend. The counts above are upper bounds and stop at that deadline.

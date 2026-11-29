@@ -45,6 +45,7 @@ from .autonomy_state import (
     Store,
     ordinary_review_pair,
     record_digest,
+    review_rounds,
 )
 from .project import safe_relative_path
 
@@ -575,7 +576,7 @@ class Coordinator:
         self.store.append_event(self.session_id, kind, payload)
 
     def _review_rounds(self) -> int:
-        return self.config.get("review_rounds") or self.config["max_attempts"]
+        return review_rounds(self.config)
 
     def _drain_transitions(self) -> None:
         assert self.session_id
@@ -1086,6 +1087,7 @@ class Coordinator:
             proposal["head"], proposal["parent"], plan["id"], evidence["check_key"],
             [scope["id"] for scope in batches], continuing=continuing,
             initiator_job_id=job.get("id"), expected_active_head=prior["active_head"] if continuing else None,
+            max_passes=self._review_rounds(),
         )
         for scope in batches:
             payload = {**job["payload"], "source_cycle_id": cycle_id,
@@ -2999,7 +3001,7 @@ class Coordinator:
         encoded = json.dumps(context, ensure_ascii=True)
         encoded_size = len(encoded)
         included_targets = len(requested_targets & set(included))
-        # Late metadata is unknown when optional files are admitted; evict only optional contents.
+        # Late metadata is unknown at admission; evict only optional contents.
         for path in reversed(optional_files):
             if encoded_size <= 500_000:
                 break

@@ -334,7 +334,8 @@ def test_failed_verification_repair_round_limit_follows_session_config(tmp_path,
     assert sorted(j["payload"]["round"] for j in jobs if j["payload"]["kind"] == "investigate_defect") == retried
 
 
-def test_legacy_trial_policy_repins_without_rewrite_and_keeps_three_rounds(tmp_path, monkeypatch):
+def _legacy_trial(tmp_path, monkeypatch):
+    """Re-pin a policy.json written before review_rounds existed; return a session on its config."""
     from mentat.autonomy_policy import pin_local_trial_policy, prepare_local_trial_config
 
     repo, store, _, _, _, _ = setup_trial(tmp_path, monkeypatch)
@@ -358,17 +359,28 @@ def test_legacy_trial_policy_repins_without_rewrite_and_keeps_three_rounds(tmp_p
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
     coordinator.tool_identity = {}
-    assert _split_verification_round(coordinator, store, base, 2) == []
+    return store, base, coordinator
 
 
-@pytest.mark.parametrize("value", [0, 6, "5", True])
-def test_trial_review_rounds_are_bounded(tmp_path, monkeypatch, value):
+@pytest.mark.parametrize("round_number, retried", [(1, [2]), (2, [])])
+def test_legacy_trial_policy_keeps_max_attempts_review_rounds(tmp_path, monkeypatch, round_number, retried):
+    store, base, coordinator = _legacy_trial(tmp_path, monkeypatch)
+    assert _split_verification_round(coordinator, store, base, round_number) == retried
+
+
+@pytest.mark.parametrize("value, accepted", [
+    (0, False), (1, True), (2, True), (3, True), (4, True), (5, True), (6, False), ("5", False), (True, False),
+])
+def test_trial_review_rounds_are_bounded(tmp_path, monkeypatch, value, accepted):
     from mentat.autonomy_policy import prepare_local_trial_config
 
     repo, _, policy, identity, _, _ = setup_trial(tmp_path, monkeypatch)
     policy["review_rounds"] = value
-    with pytest.raises(ValueError, match="invalid trial resource limits"):
-        prepare_local_trial_config(repo, identity["base"], policy["local_trial"], policy)
+    if not accepted:
+        with pytest.raises(ValueError, match="invalid trial resource limits"):
+            prepare_local_trial_config(repo, identity["base"], policy["local_trial"], policy)
+        return
+    assert prepare_local_trial_config(repo, identity["base"], policy["local_trial"], policy)["review_rounds"] == value
 
 
 def test_trial_review_rounds_do_not_change_job_attempts(tmp_path, monkeypatch):

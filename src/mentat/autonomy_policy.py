@@ -307,7 +307,7 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict) -> dict:
             os.unlink(temporary)
     existing = load_policy_path(store.path)
     if "review_rounds" not in existing:
-        # Legacy pins keep three review rounds; the file is never rewritten to add the key.
+        # Legacy pins keep max_attempts review rounds; the file is never rewritten to add the key.
         policy.pop("review_rounds")
     if existing != policy:
         raise ValueError("existing local trial policy differs from request")
