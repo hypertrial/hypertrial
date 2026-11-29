@@ -18,6 +18,11 @@ STATUSES = frozenset({"queued", "running", "paused", "completed", "blocked", "fa
 KINDS = frozenset({"requirement", "claim", "finding", "decision", "evidence"})
 
 
+def review_rounds(config: dict) -> int:
+    """Review-round limit: a local trial's pinned review_rounds, otherwise max_attempts."""
+    return config.get("review_rounds") or config.get("max_attempts", 3)
+
+
 class IntegrationCapacityError(ValueError):
     """A snapshot exceeds a documented integration size limit."""
 
@@ -481,7 +486,7 @@ class Store:
     def register_source_pass(self, session_id: str, cycle_id: str, root_item: str,
                              head: str, base: str, plan_id: str, check_key: str,
                              batch_ids: list[str], *, continuing: bool, initiator_job_id: str | None = None,
-                             expected_active_head: str | None = None) -> dict:
+                             expected_active_head: str | None = None, max_passes: int = 3) -> dict:
         """Pin the complete expected batch set before any source job can run."""
         encoded = _json({"batch_ids": batch_ids})
         if not batch_ids or len(set(batch_ids)) != len(batch_ids):
@@ -506,7 +511,7 @@ class Store:
                            (cycle_id, session_id, root_item, head, base, head))
             elif (cycle["session_id"] != session_id or cycle["root_item"] != root_item
                   or (expected_active_head is not None and cycle["active_head"] != expected_active_head)
-                  or cycle["origin_base"] != base or cycle["failed_passes"] >= 3
+                  or cycle["origin_base"] != base or cycle["failed_passes"] >= max_passes
                   or (cycle["active_head"] != head and cycle["status"] not in {"correcting", "aggregating"})):
                 raise ValueError("invalid source correction lineage")
             old = db.execute("SELECT * FROM source_correction_passes WHERE cycle_id=? AND head=?", (cycle_id, head)).fetchone()
@@ -892,7 +897,7 @@ class Store:
                 decisions = [json.loads(row[0]) for row in db.execute("SELECT data FROM records WHERE session_id=? AND kind='decision' AND json_extract(data,'$.review_cohort')=?", (session_id, cohort))]
                 if any(d.get("decision") == "revise" for d in decisions):
                     pair = self._source_scl_pair(db, session_id, cycle, cohort)
-                    maximum = json.loads(self._session(db, session_id)["policy"]).get("max_attempts", 3)
+                    maximum = review_rounds(json.loads(self._session(db, session_id)["policy"]))
                     if (pair is None or payload["scl_review_feedback"] != pair
                             or not any(r["result"].get("decision") == "revise" for r in pair)
                             or any(r["result"].get("decision") not in {"accept", "revise"} for r in pair)

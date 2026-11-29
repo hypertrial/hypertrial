@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Let local trials (`trial-run`) run up to five review rounds for specification (SCL) and verification (IVL) review
+  cohorts, through a pinned `review_rounds` policy key. The limit also governs the verification repair retry after
+  failed protected checks, the source-correction pass limit and the capacity-split retry in trials. Ordinary
+  sessions, job failure retries (`max_attempts`, 3) and acceptance (every reviewer must accept) are unchanged. Trial
+  policies pinned before this change keep their `max_attempts` (3 by default) as the review-round limit and are not
+  rewritten. See `docs/autonomy.md` and `docs/decisions/local-trial-review-rounds.md`.
+
 - Stop failing generator jobs that defer while proposing file changes. The job now succeeds on its first attempt
   instead of failing three attempts and exhausting. The deferral is recorded with its summary and findings, the
   proposed changes are discarded and listed on the job outcome, and the original answer is retained privately as

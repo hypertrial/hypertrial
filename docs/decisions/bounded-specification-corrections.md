@@ -2,6 +2,8 @@
 
 Status: approved implementation work specification; actual workflow qualification remains pending.
 
+The retry/round-limit clause below is superseded for local trials only by [local trial review rounds](local-trial-review-rounds.md).
+
 The v13 self-run preserved nine accepted partial specification checkpoints, then blocked before verification. An admitted draft changed only the worker-test surface. A reviewer requested a narrower statement, but the correction mapped seven additional included test surfaces. Its complete required source context exceeded the existing review bound at the final configured round. The controller correctly refused admission and checkpointed; this is not evidence of a missing eligible handoff. Preserve the blocked session, its limits and all raw evidence.
 
 ## Intended behavior

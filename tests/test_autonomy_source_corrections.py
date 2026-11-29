@@ -1396,3 +1396,122 @@ def test_scl_revision_pair_survives_reopen_lease_expiry_and_atomic_replay(tmp_pa
     assert frontier_job['payload']['feedback'] == feedback
     assert frontier_job['payload']['scl_review_feedback'] == pair
     assert Store(path).source_cycles(session)[0]['failed_passes'] == 1
+
+
+@pytest.mark.parametrize(('policy', 'round_number', 'accepted'), [
+    ({'max_attempts': 3, 'review_rounds': 5}, 4, True),
+    ({'max_attempts': 3, 'review_rounds': 5}, 5, False),
+    ({'max_attempts': 3}, 2, True),
+    ({'max_attempts': 3}, 3, False),
+])
+def test_scl_revision_round_limit_follows_session_policy(tmp_path, policy, round_number, accepted):
+    """Round 0 is the initial generation. Trials accept correction rounds 1..4; ordinary sessions accept 1..2."""
+    from mentat.autonomy_state import Store
+
+    store = Store(tmp_path / 'rounds/state.db')
+    session = store.new_session(str(tmp_path / 'repo'), 'base', 'h0', policy, 1, 1000)
+    store.register_source_pass(session, 'cycle', 'item', 'h0', 'base', 'plan', 'check', ['batch'],
+                               continuing=False)
+    for index, role in enumerate(('code-reviewer', 'data-reviewer')):
+        store.enqueue_job(session, 'ivl', role, f'source-{index}', f'source-input-{index}',
+                          _source_job_payload('h0', 'plan', 'check'))
+    feedback = []
+    for index in range(2):
+        job = store.claim_job(session, f'source-worker-{index}', now=2)
+        result = _review_result() if index == 0 else _review_result(decision='accept', corrections=[])
+        outcome, decision = _source_outcome_and_decision(
+            job['id'], 'h0', 'check', f'source-reviewer-{index}', f'source-decision-{index}', result)
+        store.finish_job(job['id'], job['lease_token'], outcome, now=3)
+        store.record_source_decision(session, 'cycle', decision)
+        store.finish_transition(job['id'])
+        feedback.append({'job_id': job['id'], 'decision_id': decision['id'], 'result': result})
+    correction = {'kind': 'generate_spec', 'target_head': 'h0', 'accepted_spec_base': 'h0',
+                  'review_base': 'base', 'source_cycle_id': 'cycle', 'source_cycle_round': 1,
+                  'feedback': feedback}
+    generator_id = store.finalize_source_correction(session, 'cycle', 'h0', feedback, 'corrector', 'input',
+                                                     correction, actionable=True, max_attempts=3)
+    generator = store.claim_job(session, 'generator', now=4)
+    assert generator and generator['id'] == generator_id
+    store.finish_job(generator_id, generator['lease_token'], {
+        'status': 'succeeded', 'head': 'h1', 'author_id': 'generator-author',
+        'result': {'decision': 'accept'}}, now=5)
+    store.finish_transition(generator_id)
+    # The prior proposal is one round before the successor being handed off.
+    proposal = {'head': 'h1', 'diff_digest': 'diff-h1', 'author_id': 'generator-author',
+                'prior_authors': [], 'round': round_number - 1}
+    review_payload = {'kind': 'review_spec', 'source_cycle_id': 'cycle', 'source_cycle_round': 1,
+                      'target_head': 'h1', 'review_cohort': 'cohort', 'proposal': proposal}
+    review_payload['source_epoch'] = store.source_finalization_epoch(session, review_payload)
+    for index in range(2):
+        store.enqueue_job(session, 'scl', 'code-reviewer', f'review-{index}', f'input-{index}', review_payload)
+    results = [{'decision': 'revise', 'summary': 'Repair the note', 'findings': [{'summary': 'note'}]},
+               {'decision': 'accept', 'summary': 'Scope is supported', 'findings': []}]
+    reviewers = []
+    for index in range(2):
+        job = store.claim_job(session, f'scl-reviewer-{index}', now=6)
+        store.finish_job(job['id'], job['lease_token'], {
+            'status': 'succeeded', 'head': 'h1', 'diff_digest': 'diff-h1',
+            'author_id': f'scl-reviewer-{index}', 'result': results[index]}, now=7)
+        store.put_record(session, 'decision', {
+            'id': f'scl-decision-{index}', 'job_id': job['id'], 'review_kind': 'review_spec',
+            'review_cohort': 'cohort', 'reviewer_id': f'scl-reviewer-{index}',
+            'head': 'h1', 'diff_digest': 'diff-h1', **results[index]})
+        reviewers.append(job)
+    pair = store.source_scl_pair(session, 'cycle', 'cohort')
+    assert pair and len(pair) == 2
+    successor = {**correction, 'target_head': 'h1', 'round': round_number, 'scl_review_feedback': pair}
+    if accepted:
+        successor_id = store.handoff_source_correction(session, 'cycle', reviewers[0]['id'], 'next',
+                                                       'next-input', successor)
+        assert successor_id
+    else:
+        with pytest.raises(ValueError, match='invalid source correction SCL revision'):
+            store.handoff_source_correction(session, 'cycle', reviewers[0]['id'], 'next', 'next-input', successor)
+
+
+@pytest.mark.parametrize(('policy', 'limit'), [
+    ({'max_attempts': 3, 'review_rounds': 5}, 5),
+    ({'max_attempts': 3}, 3),
+])
+def test_source_pass_limit_follows_review_rounds(tmp_path, policy, limit):
+    """A cycle runs `limit` failing passes with limit - 1 corrections, then blocks without parking."""
+    from mentat.autonomy_state import Store
+
+    store = Store(tmp_path / 'passes/state.db')
+    session = store.new_session(str(tmp_path / 'repo'), 'base', 'h0', policy, 1, 1000)
+    for index in range(limit):
+        head = f'h{index}'
+        store.register_source_pass(session, 'cycle', 'logical-final-item', head, 'base',
+                                   f'plan-{index}', f'check-{index}', ['batch'], continuing=index > 0,
+                                   max_passes=limit)
+        for actor, role in enumerate(('code-reviewer', 'data-reviewer')):
+            payload = _source_job_payload(head, f'plan-{index}', f'check-{index}')
+            payload['source_epoch'] = store.source_finalization_epoch(session, payload)
+            store.enqueue_job(session, 'ivl', role, f'source-{index}-{actor}', f'input-{index}-{actor}', payload)
+        jobs = [store.claim_job(session, f'worker-{actor}', now=10 + index * 10) for actor in range(2)]
+        assert all(jobs)
+        feedback = []
+        for actor, job in enumerate(jobs):
+            result = _review_result() if actor == 0 else _review_result(decision='accept', corrections=[])
+            outcome, decision = _source_outcome_and_decision(
+                job['id'], head, f'check-{index}', f'reviewer-{index}-{actor}', f'decision-{index}-{actor}', result)
+            store.finish_job(job['id'], job['lease_token'], outcome, now=11 + index * 10)
+            store.record_source_decision(session, 'cycle', decision)
+            store.finish_transition(job['id'])
+            feedback.append({'job_id': job['id'], 'decision_id': decision['id'], 'result': result})
+        correction = {'kind': 'generate_spec', 'target_head': head, 'accepted_spec_base': head,
+                      'source_cycle_id': 'cycle', 'source_cycle_round': index + 1, 'feedback': feedback}
+        correction_id = store.finalize_source_correction(
+            session, 'cycle', head, feedback, f'correction-{index}', f'digest-{index}', correction,
+            actionable=True, max_attempts=limit)
+        if index < limit - 1:
+            assert correction_id
+            job = store.claim_job(session, 'corrector', now=12 + index * 10)
+            assert job and job['id'] == correction_id
+            store.finish_job(job['id'], job['lease_token'], {'status': 'succeeded'}, now=13 + index * 10)
+            store.finish_transition(job['id'])
+        else:
+            assert correction_id is None
+    cycle = store.source_cycles(session)[0]
+    assert cycle['failed_passes'] == limit
+    assert cycle['status'] == 'blocked'
