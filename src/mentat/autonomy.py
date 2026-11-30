@@ -2555,7 +2555,7 @@ class Coordinator:
                                 "replay_source": replay_source, "replay_sha256": hashlib.sha256(replay_source.encode()).hexdigest()}
             reserved += len(json.dumps(composition, ensure_ascii=True))
             reserved += len(json.dumps(trusted_verifier, ensure_ascii=True))
-            reserved += len(json.dumps(job["payload"].get("check_summary"), ensure_ascii=True))
+            reserved += len(json.dumps([job["payload"].get("check_summary"), job["payload"].get("cited_evidence")], ensure_ascii=True))
             reserved += len(json.dumps(feedback_summary, ensure_ascii=True))
             reserved += len(json.dumps((proposal or job["payload"]).get("source_checks", []), ensure_ascii=True))
             if used + reserved > 490_000:
@@ -3121,7 +3121,7 @@ class Coordinator:
         if kind == "adjudicate_defect":
             return (
                 common
-                + "Independently assess whether, for the stated input domain, the established requirement entails this atomic source-contract obligation and whether the concrete witness refutes it. The obligation may cover only part of the requirement; omitted output-type, caller, and CLI guarantees remain separate gaps. Do not accept unjustified input constraints or an out-of-domain witness. Consider the actual function's supported input and return types and Python's concrete comparison behavior; do not generalize mixed int/bool comparisons beyond the values and types at issue. Accept only when the entailment and witness are justified; otherwise defer. Independent runtime reproduction and binding/domain review follow separately."
+                + autonomy_final_review.ADJUDICATE_DEFECT_INSTRUCTIONS
             )
         if kind == "adjudicate_domain":
             return (
@@ -3135,7 +3135,7 @@ class Coordinator:
             )
         return (
             common
-            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, request a concrete additional executable command or defer with the unsupported gap. Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem."
+            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, request a concrete additional executable command or defer with the unsupported gap. Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + autonomy_final_review.CITED_EVIDENCE_NOTE
         )
 
 
@@ -4264,6 +4264,18 @@ class Coordinator:
         if kind == "review_spec":
             review_payload["correspondence_refresh"] = self._spec_correspondence_refresh(proposal)
         cohort = self._review_cohort(kind, proposal, review_payload, check_id, check_key)
+        cited = []
+        if kind in {"review_verification", "review_fix", "review_final"}:
+            def ancestor(head: str) -> bool:
+                try:
+                    git(self.repo, "merge-base", "--is-ancestor", head, proposal["head"])
+                except (ValueError, RuntimeError):
+                    return False
+                return True
+
+            cited = autonomy_final_review.cited_check_evidence(
+                self.store.snapshot(self.session_id)["evidence"], proposal, check_id, ancestor
+            )
         for index in (1, 2):
             self._enqueue(
                 job["loop"],
@@ -4288,6 +4300,7 @@ class Coordinator:
                     "review_cohort": cohort,
                     "correspondence_refresh": review_payload.get("correspondence_refresh"),
                     "check_summary": self._check_summary(evidence) if evidence else None,
+                    "cited_evidence": cited,
                     **({"source_batch": job["payload"]["source_batch"], "source_batch_ids": job["payload"]["source_batch_ids"]} if job["payload"].get("source_batch") is not None else {}),
                     **({"source_coverage": job["payload"]["source_coverage"]} if job["payload"].get("source_coverage") is not None else {}),
                     **{key: review_payload[key] for key in ("source_cycle_id", "source_cycle_round", "source_epoch") if key in review_payload},

@@ -253,6 +253,52 @@ def check_summary(evidence: dict) -> dict:
     }
 
 
+ADJUDICATE_DEFECT_INSTRUCTIONS = "Independently assess whether, for the stated input domain, the established requirement entails this atomic source-contract obligation and whether the concrete witness refutes it. The obligation may cover only part of the requirement; omitted output-type, caller, and CLI guarantees remain separate gaps. Do not accept unjustified input constraints or an out-of-domain witness. Consider the actual function's supported input and return types and Python's concrete comparison behavior; do not generalize mixed int/bool comparisons beyond the values and types at issue. Accept only when the entailment and witness are justified; otherwise defer. Independent runtime reproduction and binding/domain review follow separately."
+
+CITED_EVIDENCE_LIMIT = 8
+CITED_EVIDENCE_NOTE = (
+    " cited_evidence holds the controller's check records for evidence IDs the proposal's defects cite, possibly from an"
+    " earlier commit (see head and ancestor); you may rely on them as worker-executed evidence for that commit."
+)
+
+
+def cited_check_evidence(evidence_records: list, proposal: dict, current_id: str | None, is_ancestor) -> list:
+    """Summarize controller check evidence cited by proposal defects, excluding the supplied current check.
+
+    Returns at most CITED_EVIDENCE_LIMIT items, followed by one ``omitted`` marker when more were cited.
+    ``is_ancestor(head)`` gives whether an evidence head is an ancestor of the proposal head, or None if unknown.
+    """
+    result = proposal.get("result") if isinstance(proposal, dict) else None
+    defects = result.get("defects") if isinstance(result, dict) else None
+    if not isinstance(defects, list):
+        return []
+    cited = []
+    for defect in defects:
+        value = defect.get("evidence_id") if isinstance(defect, dict) else None
+        if isinstance(value, str) and value and value != current_id and value not in cited:
+            cited.append(value)
+    records = {}
+    for record in evidence_records:
+        if isinstance(record, dict) and "check_key" in record and "checks" in record:
+            records.setdefault(record.get("id"), record)
+    items = []
+    for evidence_id in cited[:CITED_EVIDENCE_LIMIT]:
+        record = records.get(evidence_id)
+        if record is None:
+            items.append({"evidence_id": evidence_id, "status": "unavailable",
+                          "reason": "no controller check evidence with this id in this session"})
+            continue
+        try:
+            ancestor = is_ancestor(record["head"])
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            ancestor = None
+        items.append({**check_summary(record), "ancestor": ancestor})
+    if len(cited) > CITED_EVIDENCE_LIMIT:
+        items.append({"status": "omitted", "count": len(cited) - CITED_EVIDENCE_LIMIT,
+                      "reason": f"more than {CITED_EVIDENCE_LIMIT} cited evidence ids"})
+    return items
+
+
 def review_citation_path(citation: object, paths: set[str]) -> str | None:
     """Normalize a local review citation; external citations remain metadata."""
     if isinstance(citation, dict):
