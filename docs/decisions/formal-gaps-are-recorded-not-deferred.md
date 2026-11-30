@@ -20,9 +20,9 @@ In trial runs on a small web application, review agents deferred because the app
 
 - A test pass or an accepted review never proves a claim. The integration contract in `docs/integration-v1.md` is unchanged, including "A test pass or accepted review is never proof" and "blocked means unresolved work/gaps".
 - The session still ends `blocked` while any claim is unresolved, any gap finding remains, or any job failed. The choice of status and its timing are unchanged.
-- Hosted sessions are unchanged. Their reviewer prompts are byte-identical to 091fe28 for every kind, so a reviewer deferral on an unproved claim still stops acceptance and publication there.
+- Hosted reviewer prompts and publication are unchanged; only the checkpoint gains `blocked_by`, for all sessions. Hosted reviewer prompts are byte-identical to 091fe28 for every kind, so a reviewer deferral on an unproved claim still stops acceptance and publication there.
 - Generator kinds (`generate_spec`, `generate_verification`, `investigate_defect`), `review_spec`, and the adjudication kinds never receive the note. `review_base` and `review_cohort` are payload fields, not job kinds, and are not affected.
-- Publication does not check claim status. `_publication_guard` never reads claims. Hosted publication has been gated only indirectly: the review cohort returns before publishing when any decision is not `accept` (autonomy.py, review cohort path), so a reviewer deferral on an unproved claim stopped publication. Hosted sessions keep that gate. Local trials never publish (`_publish` returns early when `local_trial` is set), so this record has no merge effect.
+- Publication does not check claim status. `_publication_guard` never checks claim status (it reads claim records only for review composition and source coverage). Hosted publication has been gated only indirectly: the review cohort returns before publishing when any decision is not `accept` (`autonomy.py`, the all-`accept` check in the review cohort path, around line 3770), so a reviewer deferral on an unproved claim stopped publication. Hosted sessions keep that gate. Local trials never publish (`_publish` returns early when `local_trial` is set), so this record has no merge effect.
 
 ## Consequences
 

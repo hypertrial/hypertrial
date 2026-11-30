@@ -3131,7 +3131,7 @@ class Coordinator:
             )
         return (
             common
-            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, " + autonomy_final_review.gap_clause(local) + " Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
+            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, " + autonomy_final_review.gap_clause(kind, local) + " Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
         )
 
 

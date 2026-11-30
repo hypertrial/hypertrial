@@ -5,7 +5,14 @@ from test_autonomy import Agent, GitHub, Worker, run
 from test_autonomy import repo as repo  # noqa: F401
 
 from mentat.autonomy import Coordinator
-from mentat.autonomy_final_review import FORMAL_GAP_NOTE, blocked_by, has_gaps
+from mentat.autonomy_final_review import (
+    FORMAL_GAP_NOTE,
+    GAP_CLAUSE_HOSTED,
+    GAP_CLAUSE_LOCAL,
+    blocked_by,
+    gap_clause,
+    has_gaps,
+)
 from mentat.autonomy_state import STATUSES, Store
 
 REVIEW_KINDS = ("review_verification", "review_fix", "review_final", "review_final_source")
@@ -21,7 +28,7 @@ LOCAL_TRIAL = {"base": "a" * 40, "request_id": "request-1", "repair_paths": ()}
 # Local-trial wording.
 NAMING_TEXT = "name each such claim in a finding; the controller records its formal gap"
 EXCLUSION_TEXT = "Counterexamples (status unconfirmed-counterexample), refuted claims and evidenced violations are potential defects, so defer for them."
-DEFINITION_TEXT = "(claim proof gaps)"
+DEFINITION_TEXT = "solely because of a claim proof gap: a claim that is unattempted,"
 LOCAL_GAP_CLAUSE = "request a concrete additional executable command or defer; for a claim proof gap alone, name it in findings and do not defer."
 LOCAL_DEPENDENCY_TEXT = "Other unresolved dependencies go in unresolved_dependencies and mean defer; accept or revise only when it is empty. Only named claim proof gaps are exempt from unresolved_dependencies."
 # Hosted wording, copied from 091fe28.
@@ -183,3 +190,9 @@ def test_session_checkpoint_records_blocked_by(repo, tmp_path):
     assert snapshot["session"]["status"] == "blocked"
     assert "unresolved_claims" in checkpoint["blocked_by"]
     assert checkpoint["blocked_by"] == sorted(checkpoint["blocked_by"])
+
+
+def test_local_gap_clause_only_for_formal_gap_kinds():
+    assert gap_clause("review_verification", True) == GAP_CLAUSE_LOCAL
+    assert gap_clause("generate_fix", True) == GAP_CLAUSE_HOSTED
+    assert gap_clause("review_verification", False) == GAP_CLAUSE_HOSTED

@@ -271,9 +271,9 @@ FORMAL_GAP_KINDS = frozenset({"review_verification", "review_fix", "review_final
 FORMAL_GAP_NOTE = (
     "The controller independently records every claim that is not established-within-scope as a formal gap, and that"
     " gap keeps the session from formal completion. A test pass or an accepted review never establishes a claim."
-    " Do not defer, and do not withhold acceptance, solely because a claim is unattempted, unsupported, lacks a"
-    " formal_contract, or is outside the trusted source verifier's language (small pure-Python functions with exact int"
-    " and bool inputs) (claim proof gaps). Judge your own subject on the supplied evidence, and name each such claim in a finding; the"
+    " Do not defer, and do not withhold acceptance, solely because of a claim proof gap: a claim that is unattempted,"
+    " unsupported, lacks a formal_contract, or is outside the trusted source verifier's language (small pure-Python"
+    " functions with exact int and bool inputs). Judge your own subject on the supplied evidence, and name each such claim in a finding; the"
     " controller records its formal gap. Counterexamples (status unconfirmed-counterexample), refuted claims and"
     " evidenced violations are potential defects, so defer for them. Still defer for genuine defects, unresolved"
     " intent, weakened requirements, or missing evidence your subject needs."
@@ -293,9 +293,9 @@ DEPENDENCY_LOCAL = (
 )
 
 
-def gap_clause(local_trial: bool) -> str:
-    """Return the missing-method clause; hosted sessions keep their original wording."""
-    return GAP_CLAUSE_LOCAL if local_trial else GAP_CLAUSE_HOSTED
+def gap_clause(kind: str, local_trial: bool) -> str:
+    """Return the missing-method clause; hosted sessions and other kinds keep their original wording."""
+    return GAP_CLAUSE_LOCAL if local_trial and kind in FORMAL_GAP_KINDS else GAP_CLAUSE_HOSTED
 
 
 def dependency_rule(local_trial: bool) -> str:
