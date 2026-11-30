@@ -3068,10 +3068,11 @@ class Coordinator:
         scope = prompt_payload.pop("correction_scope", None)
         if scope is not None:
             prompt_payload["correction_scope_id"] = scope["id"]
+        local = self.local_trial is not None
         common = f"Mentat {job['loop'].upper()} {kind}. Session head {session['head']}; session base {session['base']}; task input revision {input_revision}. {_OUTPUT_INSTRUCTIONS}\n{autonomy_final_review.prompt_task(prompt_payload)}"
         if scope is not None:
             common += "The correction_scope in SOURCE_CONTEXT_JSON is the editable envelope; all other context is read-only and outside dependencies must be deferred.\n"
-        common += autonomy_final_review.reviewer_note(kind)
+        common += autonomy_final_review.reviewer_note(kind, local)
         if kind in {"generate_spec", "generate_verification", "investigate_defect"}:
             common += (
                 "The controller automatically runs configured completion gates and configured or reviewed FAS source contracts before acceptance reviews. "
@@ -3096,8 +3097,7 @@ class Coordinator:
                     "batch-linked requirement, claim, or surface targets explicitly; use an empty array otherwise. "
                     "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
                     "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
-                    "requests there. Defer suspected application defects as unresolved; never weaken intent. Other unresolved dependencies go in unresolved_dependencies and mean defer; accept or revise only when it is empty. Only named claim proof gaps are exempt. "
-                    "Correspondence is not a theorem.")
+                    "requests there. Defer suspected application defects as unresolved; never weaken intent. " + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem.")
         if kind == "review_final" and job["payload"].get("source_coverage"):
             return (common + "Aggregate the verified current source-batch inspections and their findings with the "
                     "complete cumulative diff, records, current checks, controls and proof evidence. Assess coverage, "
@@ -3131,7 +3131,7 @@ class Coordinator:
             )
         return (
             common
-            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, request a concrete additional executable command or defer; name only claim proof gaps in findings. Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
+            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, " + autonomy_final_review.gap_clause(local) + " Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
         )
 
 

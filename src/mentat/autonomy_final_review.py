@@ -273,7 +273,7 @@ FORMAL_GAP_NOTE = (
     " gap keeps the session from formal completion. A test pass or an accepted review never establishes a claim."
     " Do not defer, and do not withhold acceptance, solely because a claim is unattempted, unsupported, lacks a"
     " formal_contract, or is outside the trusted source verifier's language (small pure-Python functions with exact int"
-    " and bool inputs). Judge your own subject on the supplied evidence, and name each such claim in a finding; the"
+    " and bool inputs) (claim proof gaps). Judge your own subject on the supplied evidence, and name each such claim in a finding; the"
     " controller records its formal gap. Counterexamples (status unconfirmed-counterexample), refuted claims and"
     " evidenced violations are potential defects, so defer for them. Still defer for genuine defects, unresolved"
     " intent, weakened requirements, or missing evidence your subject needs."
@@ -281,9 +281,31 @@ FORMAL_GAP_NOTE = (
 GAP_FINDING_STATUSES = frozenset({"inconclusive", "unsupported", "gap"})
 
 
-def reviewer_note(kind: str) -> str:
-    """Return the formal-gap instructions, on their own line, for kinds that judge verification or source correspondence."""
-    return FORMAL_GAP_NOTE + "\n" if kind in FORMAL_GAP_KINDS else ""
+GAP_CLAUSE_HOSTED = "request a concrete additional executable command or defer with the unsupported gap."
+GAP_CLAUSE_LOCAL = (
+    "request a concrete additional executable command or defer; for a claim proof gap alone, name it in findings and do"
+    " not defer."
+)
+DEPENDENCY_HOSTED = "Accept or revise only with no unresolved dependency; otherwise defer. "
+DEPENDENCY_LOCAL = (
+    "Other unresolved dependencies go in unresolved_dependencies and mean defer; accept or revise only when it is empty."
+    " Only named claim proof gaps are exempt from unresolved_dependencies. "
+)
+
+
+def gap_clause(local_trial: bool) -> str:
+    """Return the missing-method clause; hosted sessions keep their original wording."""
+    return GAP_CLAUSE_LOCAL if local_trial else GAP_CLAUSE_HOSTED
+
+
+def dependency_rule(local_trial: bool) -> str:
+    """Return the source-review dependency sentence; hosted sessions keep their original wording."""
+    return DEPENDENCY_LOCAL if local_trial else DEPENDENCY_HOSTED
+
+
+def reviewer_note(kind: str, local_trial: bool) -> str:
+    """Return the formal-gap note, on its own line, for local-trial kinds that judge verification or source correspondence."""
+    return FORMAL_GAP_NOTE + "\n" if local_trial and kind in FORMAL_GAP_KINDS else ""
 
 
 def has_gaps(snapshot: dict, unresolved: list) -> bool:

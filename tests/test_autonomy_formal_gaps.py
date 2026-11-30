@@ -17,26 +17,87 @@ NON_REVIEW_KINDS = (
     "adjudicate_defect",
     "adjudicate_domain",
 )
+LOCAL_TRIAL = {"base": "a" * 40, "request_id": "request-1", "repair_paths": ()}
+# Local-trial wording.
 NAMING_TEXT = "name each such claim in a finding; the controller records its formal gap"
-EXCLUSION_TEXT = (
-    "Counterexamples (status unconfirmed-counterexample), refuted claims and evidenced violations are potential "
-    "defects, so defer for them."
-)
-FALLBACK_TEXT = (
-    "if a genuinely missing method is needed, request a concrete additional executable command or defer; "
-    "name only claim proof gaps in findings."
-)
-FINAL_SOURCE_TEXT = (
-    "Other unresolved dependencies go in unresolved_dependencies and mean defer; accept or revise only when it is "
-    "empty. Only named claim proof gaps are exempt."
-)
+EXCLUSION_TEXT = "Counterexamples (status unconfirmed-counterexample), refuted claims and evidenced violations are potential defects, so defer for them."
+DEFINITION_TEXT = "(claim proof gaps)"
+LOCAL_GAP_CLAUSE = "request a concrete additional executable command or defer; for a claim proof gap alone, name it in findings and do not defer."
+LOCAL_DEPENDENCY_TEXT = "Other unresolved dependencies go in unresolved_dependencies and mean defer; accept or revise only when it is empty. Only named claim proof gaps are exempt from unresolved_dependencies."
+# Hosted wording, copied from 091fe28.
+HOSTED_GAP_CLAUSE = "request a concrete additional executable command or defer with the unsupported gap. Return accept only"
+HOSTED_DEPENDENCY_TEXT = "Accept or revise only with no unresolved dependency; otherwise defer. Correspondence is not a theorem."
 
 
-def prompt_for(repo, tmp_path, kind, **payload):
-    coordinator = Coordinator(repo, Store(tmp_path / "state/state.db"), Agent(), Worker(), GitHub())
+def prompt_for(repo, tmp_path, kind, *, local=False, **payload):
+    coordinator = Coordinator(
+        repo,
+        Store(tmp_path / "state/state.db"),
+        Agent(),
+        Worker(),
+        GitHub(),
+        local_trial=LOCAL_TRIAL if local else None,
+    )
     return coordinator._prompt(
         {"loop": "ivl", "payload": {"kind": kind, **payload}}, {"head": "head", "base": "base"}
     )
+
+
+@pytest.mark.parametrize("kind", REVIEW_KINDS)
+def test_local_trial_reviewers_receive_formal_gap_note(repo, tmp_path, kind):
+    prompt = prompt_for(repo, tmp_path, kind, local=True)
+    assert FORMAL_GAP_NOTE in prompt
+    assert EXCLUSION_TEXT in prompt
+    assert NAMING_TEXT in prompt
+    assert DEFINITION_TEXT in prompt
+
+
+@pytest.mark.parametrize("kind", ("review_verification", "review_fix", "review_final"))
+def test_local_trial_fallback_names_claim_proof_gaps_without_deferring(repo, tmp_path, kind):
+    assert LOCAL_GAP_CLAUSE in prompt_for(repo, tmp_path, kind, local=True)
+
+
+def test_local_trial_source_review_limits_exemption_to_claim_proof_gaps(repo, tmp_path):
+    assert LOCAL_DEPENDENCY_TEXT in prompt_for(repo, tmp_path, "review_final_source", local=True)
+
+
+def test_local_trial_final_review_with_source_coverage_receives_formal_gap_note(repo, tmp_path):
+    prompt = prompt_for(repo, tmp_path, "review_final", local=True, source_coverage={"batches": 1})
+    assert "Aggregate the verified current source-batch inspections" in prompt
+    assert FORMAL_GAP_NOTE in prompt
+
+
+@pytest.mark.parametrize("kind", NON_REVIEW_KINDS)
+def test_local_trial_generators_spec_and_adjudication_omit_formal_gap_note(repo, tmp_path, kind):
+    prompt = prompt_for(repo, tmp_path, kind, local=True)
+    assert FORMAL_GAP_NOTE not in prompt
+    assert LOCAL_GAP_CLAUSE not in prompt
+    assert LOCAL_DEPENDENCY_TEXT not in prompt
+
+
+@pytest.mark.parametrize("kind", REVIEW_KINDS + NON_REVIEW_KINDS)
+def test_hosted_prompts_carry_no_formal_gap_wording(repo, tmp_path, kind):
+    prompt = prompt_for(repo, tmp_path, kind)
+    assert FORMAL_GAP_NOTE not in prompt
+    assert EXCLUSION_TEXT not in prompt
+    assert DEFINITION_TEXT not in prompt
+    assert LOCAL_GAP_CLAUSE not in prompt
+    assert LOCAL_DEPENDENCY_TEXT not in prompt
+
+
+@pytest.mark.parametrize("kind", ("review_verification", "review_fix", "review_final"))
+def test_hosted_fallback_keeps_defer_with_unsupported_gap(repo, tmp_path, kind):
+    assert HOSTED_GAP_CLAUSE in prompt_for(repo, tmp_path, kind)
+
+
+def test_hosted_source_review_keeps_original_dependency_rule(repo, tmp_path):
+    assert HOSTED_DEPENDENCY_TEXT in prompt_for(repo, tmp_path, "review_final_source")
+
+
+def test_hosted_final_review_with_source_coverage_has_no_note(repo, tmp_path):
+    prompt = prompt_for(repo, tmp_path, "review_final", source_coverage={"batches": 1})
+    assert "Aggregate the verified current source-batch inspections" in prompt
+    assert FORMAL_GAP_NOTE not in prompt
 
 
 def job(status="succeeded", decision=None):
@@ -46,42 +107,6 @@ def job(status="succeeded", decision=None):
 
 def state(jobs=(), findings=(), claims=()):
     return {"jobs": list(jobs), "findings": list(findings), "claims": list(claims)}
-
-
-@pytest.mark.parametrize("kind", REVIEW_KINDS)
-def test_verification_and_source_reviewers_receive_formal_gap_note(repo, tmp_path, kind):
-    prompt = prompt_for(repo, tmp_path, kind)
-    assert FORMAL_GAP_NOTE in prompt
-    assert EXCLUSION_TEXT in prompt
-    assert NAMING_TEXT in prompt
-
-
-def test_final_review_with_source_coverage_receives_formal_gap_note(repo, tmp_path):
-    prompt = prompt_for(repo, tmp_path, "review_final", source_coverage={"batches": 1})
-    assert "Aggregate the verified current source-batch inspections" in prompt
-    assert FORMAL_GAP_NOTE in prompt
-
-
-@pytest.mark.parametrize("kind", NON_REVIEW_KINDS)
-def test_generators_spec_and_adjudication_omit_formal_gap_note(repo, tmp_path, kind):
-    prompt = prompt_for(repo, tmp_path, kind)
-    assert FORMAL_GAP_NOTE not in prompt
-    assert EXCLUSION_TEXT not in prompt
-
-
-@pytest.mark.parametrize("kind", REVIEW_KINDS)
-def test_no_reviewer_instruction_defers_solely_for_unsupported_gap(repo, tmp_path, kind):
-    assert "defer with the unsupported gap" not in prompt_for(repo, tmp_path, kind)
-
-
-def test_fallback_keeps_defer_for_missing_methods(repo, tmp_path):
-    assert FALLBACK_TEXT in prompt_for(repo, tmp_path, "review_verification")
-    assert FALLBACK_TEXT in prompt_for(repo, tmp_path, "review_fix")
-    assert FALLBACK_TEXT in prompt_for(repo, tmp_path, "review_final")
-
-
-def test_source_review_sentence_limits_exemption_to_claim_proof_gaps(repo, tmp_path):
-    assert FINAL_SOURCE_TEXT in prompt_for(repo, tmp_path, "review_final_source")
 
 
 @pytest.mark.parametrize(
