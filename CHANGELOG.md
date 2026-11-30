@@ -20,9 +20,11 @@
   and context budget as cited specification text.
 
 - Give verification, fix and final reviewers the controller's check records for evidence IDs that a proposal's defects
-  cite, such as a failed protected check from an earlier round. A `cited_evidence` entry holds the check summary with
-  an `ancestor` flag for its commit, or an `unavailable` marker; at most 8 are sent, within the same context budget.
-  Previously reviewers rejected a passing round for citing evidence absent from its own check summary.
+  cite, such as a failed protected check from an earlier round. Each `cited_evidence` entry holds a bounded check
+  summary (first 20 checks, sources counted but omitted) with an `ancestor` flag for its commit, or a `stale`,
+  `unavailable` or `omitted` marker. At most 8 entries and 64,000 bytes are sent, and the list is placed in the
+  untrusted feedback block as data. Previously reviewers rejected a passing round for citing evidence absent from
+  its own check summary.
 
 - Fix the specification intent guard to compare origin downgrades against established intent, the `observed`
   or `intended` requirements of reviewed checkpoints, instead of the unaccepted draft. Reviewers can now correct

@@ -2498,6 +2498,7 @@ class Coordinator:
             reserved += len(', "correction_scope": ') + len(json.dumps(scope, ensure_ascii=True))
         if diff is not None:
             reserved += len(json.dumps(diff, ensure_ascii=True))
+        reserved += len(json.dumps(job["payload"].get("cited_evidence"), ensure_ascii=True))
         # Keep room for field names and omission metadata.
         if used > 360_000 or used + reserved > 490_000:
             raise ReviewContextCapacity(
@@ -2555,7 +2556,7 @@ class Coordinator:
                                 "replay_source": replay_source, "replay_sha256": hashlib.sha256(replay_source.encode()).hexdigest()}
             reserved += len(json.dumps(composition, ensure_ascii=True))
             reserved += len(json.dumps(trusted_verifier, ensure_ascii=True))
-            reserved += len(json.dumps([job["payload"].get("check_summary"), job["payload"].get("cited_evidence")], ensure_ascii=True))
+            reserved += len(json.dumps(job["payload"].get("check_summary"), ensure_ascii=True))
             reserved += len(json.dumps(feedback_summary, ensure_ascii=True))
             reserved += len(json.dumps((proposal or job["payload"]).get("source_checks", []), ensure_ascii=True))
             if used + reserved > 490_000:
@@ -3135,7 +3136,7 @@ class Coordinator:
             )
         return (
             common
-            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, request a concrete additional executable command or defer with the unsupported gap. Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + autonomy_final_review.CITED_EVIDENCE_NOTE
+            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, request a concrete additional executable command or defer with the unsupported gap. Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
         )
 
 
@@ -4265,16 +4266,10 @@ class Coordinator:
             review_payload["correspondence_refresh"] = self._spec_correspondence_refresh(proposal)
         cohort = self._review_cohort(kind, proposal, review_payload, check_id, check_key)
         cited = []
-        if kind in {"review_verification", "review_fix", "review_final"}:
-            def ancestor(head: str) -> bool:
-                try:
-                    git(self.repo, "merge-base", "--is-ancestor", head, proposal["head"])
-                except (ValueError, RuntimeError):
-                    return False
-                return True
-
+        if kind in autonomy_final_review.CITED_EVIDENCE_KINDS:
             cited = autonomy_final_review.cited_check_evidence(
-                self.store.snapshot(self.session_id)["evidence"], proposal, check_id, ancestor
+                self.store.snapshot(self.session_id)["evidence"], proposal, check_id,
+                lambda head: autonomy_final_review.revision_ancestor(self.repo, head, proposal["head"]),
             )
         for index in (1, 2):
             self._enqueue(
