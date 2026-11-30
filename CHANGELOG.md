@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Stop reviewers deferring solely because a claim is unproved or outside the trusted source verifier's language.
+  Verification, fix, final and final source reviewers are told that the controller records each such claim as a
+  formal gap that keeps the session from formal completion, and to name it in a finding. Genuine defects, unresolved
+  intent, weakened requirements and missing evidence still defer. Sessions stay `blocked` while gaps remain. The
+  `session_checkpoint` event now records `blocked_by` (`failed_jobs`, `deferred_decisions`, `gap_findings`,
+  `unresolved_claims`) when blocked, and `[]` otherwise. Tests never prove a claim. See
+  `docs/decisions/formal-gaps-are-recorded-not-deferred.md`.
+
 - Let local trials (`trial-run`) run up to five review rounds for specification (SCL) and verification (IVL) review
   cohorts, through a pinned `review_rounds` policy key. The limit also governs the verification repair retry after
   failed protected checks, the source-correction pass limit and the capacity-split retry in trials. Ordinary
