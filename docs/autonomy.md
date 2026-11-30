@@ -230,7 +230,7 @@ no reviewer approval; fitting proposals still require fresh independent reviews.
 
 When work is stable, deferred, cancelled, or out of budget, the controller checkpoints. Resumption preserves attempt counts and fences old workers. Changed source or policy makes prior evidence stale; it must not be displayed as current assurance. Review material fixes again and rerun the required local gate at the final candidate revision.
 
-The `session_checkpoint` event records `blocked_by` when its status is `blocked`: a sorted list of `failed_jobs`, `deferred_decisions` (a job whose result decision is `defer`), `gap_findings`, and `unresolved_claims`. It is `[]` otherwise. Reviewers record unproved claims as formal gaps instead of deferring for them; the session stays `blocked` while gaps remain. See `docs/decisions/formal-gaps-are-recorded-not-deferred.md`.
+The `session_checkpoint` event records `blocked_by` when its status is `blocked`: a sorted list of `failed_jobs`, `deferred_decisions` (a recorded job whose result decision is `defer`), `gap_findings`, and `unresolved_claims`. It is computed over all recorded jobs and findings, including history, and is `[]` otherwise. Reviewers record unproved claims as formal gaps instead of deferring for them, except counterexamples, refuted claims and evidenced violations, which they still defer for; the session stays `blocked` while gaps remain. Formal gaps have never gated publication or merge, and this does not change that: a hosted auto-merge session may merge with recorded formal gaps. Gating publication on formal gaps is an open owner decision. See `docs/decisions/formal-gaps-are-recorded-not-deferred.md`.
 
 ## Direct Python source evidence
 

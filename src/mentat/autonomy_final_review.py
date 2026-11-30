@@ -271,11 +271,12 @@ FORMAL_GAP_KINDS = frozenset({"review_verification", "review_fix", "review_final
 FORMAL_GAP_NOTE = (
     "The controller independently records every claim that is not established-within-scope as a formal gap, and that"
     " gap keeps the session from formal completion. A test pass or an accepted review never establishes a claim."
-    " Do not defer, and do not withhold acceptance, solely because a claim is unattempted or unsupported, lacks a"
+    " Do not defer, and do not withhold acceptance, solely because a claim is unattempted, unsupported, lacks a"
     " formal_contract, or is outside the trusted source verifier's language (small pure-Python functions with exact int"
-    " and bool inputs). Judge your own subject on the supplied evidence, and name each such claim in a finding as a"
-    " recorded formal gap. Still defer for genuine defects, unresolved intent, weakened requirements, or missing"
-    " evidence your subject needs."
+    " and bool inputs). Judge your own subject on the supplied evidence, and name each such claim in a finding; the"
+    " controller records its formal gap. Counterexamples (status unconfirmed-counterexample), refuted claims and"
+    " evidenced violations are potential defects, so defer for them. Still defer for genuine defects, unresolved"
+    " intent, weakened requirements, or missing evidence your subject needs."
 )
 GAP_FINDING_STATUSES = frozenset({"inconclusive", "unsupported", "gap"})
 
@@ -294,15 +295,20 @@ def has_gaps(snapshot: dict, unresolved: list) -> bool:
     )
 
 
+def _deferred(job: dict) -> bool:
+    """Return whether a recorded job's result decision is defer; malformed outcomes are not deferrals."""
+    outcome = job.get("outcome")
+    result = outcome.get("result") if isinstance(outcome, dict) else None
+    return isinstance(result, dict) and result.get("decision") == "defer"
+
+
 def blocked_by(snapshot: dict, unresolved: list, status: str) -> list[str]:
     """Name what blocks a blocked session, sorted; a deferred job is one whose outcome result decision is defer."""
     if status != "blocked":
         return []
     reasons = {
         "failed_jobs": any(job["status"] == "failed" for job in snapshot["jobs"]),
-        "deferred_decisions": any(
-            ((job.get("outcome") or {}).get("result") or {}).get("decision") == "defer" for job in snapshot["jobs"]
-        ),
+        "deferred_decisions": any(_deferred(job) for job in snapshot["jobs"]),
         "gap_findings": any(f.get("status") in GAP_FINDING_STATUSES for f in snapshot["findings"]),
         "unresolved_claims": not snapshot["claims"] or bool(unresolved),
     }

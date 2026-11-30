@@ -4,10 +4,12 @@
 
 - Stop reviewers deferring solely because a claim is unproved or outside the trusted source verifier's language.
   Verification, fix, final and final source reviewers are told that the controller records each such claim as a
-  formal gap that keeps the session from formal completion, and to name it in a finding. Genuine defects, unresolved
-  intent, weakened requirements and missing evidence still defer. Sessions stay `blocked` while gaps remain. The
-  `session_checkpoint` event now records `blocked_by` (`failed_jobs`, `deferred_decisions`, `gap_findings`,
-  `unresolved_claims`) when blocked, and `[]` otherwise. Tests never prove a claim. See
+  formal gap, and to name it in a finding. Counterexamples, refuted claims and evidenced violations still defer, and
+  so do genuine defects, unresolved intent, weakened requirements and missing evidence. Sessions stay `blocked` while
+  gaps remain. The `session_checkpoint` event now records `blocked_by` (`failed_jobs`, `deferred_decisions`,
+  `gap_findings`, `unresolved_claims`) when blocked, and `[]` otherwise. Formal gaps have never gated publication or
+  merge, and this does not change that: hosted auto-merge sessions may merge with recorded formal gaps, and gating
+  publication on them is an open owner decision. Tests never prove a claim. See
   `docs/decisions/formal-gaps-are-recorded-not-deferred.md`.
 
 - Let local trials (`trial-run`) run up to five review rounds for specification (SCL) and verification (IVL) review
