@@ -4,12 +4,12 @@
 
 - Count citations written in OpenSpec specifications toward citation continuity in specification review. A citation
   object such as `{"path":"app.py","revision":"<sha>"}` in an included `openspec/specs/**/spec.md` now gets a
-  `cited_source_continuity` entry judged by the FAS revision rules and by endpoint identity: `unchanged` when the cited
-  and candidate blobs match, even if the file is not in the context. No file is loaded for these citations, so they
-  never change the files, omissions or budget of a review. They never receive cited content, and they are appended last:
-  if they would overflow the prompt, they become one gap per specification. Citations beyond the 64-reference limit
-  become a gap. Generation, verification, final and final source contexts are unchanged. See
-  `docs/decisions/document-citation-continuity.md`.
+  `cited_source_continuity` entry judged by the FAS revision rules and by endpoint identity. It is `unchanged` when the
+  cited and candidate blobs match and the file is in the review context; otherwise it is `unverified`, a gap. No file is
+  loaded for these citations, so they never change the files, omissions or budget of a review. They never receive cited
+  content. They are appended last, and if they would overflow the context JSON they become one gap per specification.
+  Citations beyond the 64-reference limit become a gap. Generation, verification, final and final source contexts are
+  unchanged. See `docs/decisions/document-citation-continuity.md`.
 
 - Give final source reviewers the context a revised requirement needs. A `review_final_source` job now carries the
   cited specification text or FAS records of changed citations (`cited_content`, `cited_records`), as already happened for

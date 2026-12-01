@@ -2886,8 +2886,6 @@ class Coordinator:
                         item["reason"] = "candidate source is not included"
                     elif (item["cited_mode"], item["cited_blob"]) == (item["candidate_mode"], item["candidate_blob"]):
                         item["status"] = "unchanged"
-                        if path not in included:
-                            item["reason"] = "candidate content not included; endpoints identical"
                     else:
                         item["status"] = "changed"
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:

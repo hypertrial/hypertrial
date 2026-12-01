@@ -1148,7 +1148,7 @@ def test_document_citations_accept_backticked_and_bare_objects_and_report_malfor
         {'path': 'list.md', 'revision': sha},
         {'path': 'nested.md', 'revision': sha},
     ]
-    assert gaps == ['malformed or oversized document citation'] * 3
+    assert gaps == ['malformed document citation', 'not a citation: missing or non-string revision']
 
 
 def test_document_citations_collapse_duplicates():
@@ -1207,7 +1207,7 @@ def test_document_references_register_without_reserving_and_mark_only_new_keys()
         references.add((citation['path'], citation['revision'], None))
 
     added = document_references(included, references, cite)
-    assert reserves == [False, False]
+    assert reserves == [False, False, False, False]
     assert added == {('b.md', sha, None): spec, ('../x.md', None, 'unsafe citation path'): spec,
                      ('c.md', None, 'malformed or ambiguous citation revision'): spec}
 
@@ -1218,7 +1218,7 @@ def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failure
     sha = 'a' * 40
     spec = 'openspec/specs/app/spec.md'
     keys = {(f'doc{i}.md', sha, None): spec for i in range(10)}
-    documents = [{'path': f'doc{i}.md', 'cited_revision': sha, 'status': 'unchanged'} for i in range(10)]
+    documents = [{'path': f'doc{i}.md', 'cited_revision': sha, 'status': 'changed'} for i in range(10)]
     small = json.loads(attach_document_entries({'files': {}}, [], documents, keys, sha))
     assert small['cited_source_continuity'] == documents
     large = json.loads(attach_document_entries({'files': {'big.md': 'x' * 499_000}}, [], documents, keys, sha))
