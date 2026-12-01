@@ -137,66 +137,111 @@ def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room
 
 
 CITED_REFERENCE_LIMIT = 64
-DOCUMENT_CITATION_LIMIT = 256  # per document; reaching it records a gap
-DOCUMENT_SCAN_LIMIT = 4_096  # braces tried per document
+DOCUMENT_CITATION_LIMIT = 256  # per document
+DOCUMENT_SCAN_LIMIT = 4_096  # objects with a path key tried per document
 DOCUMENT_WINDOW = 4_096  # characters decoded per candidate object
-DOCUMENT_PATH_LIMIT = 256  # keeps each continuity entry small enough to reserve
-DOCUMENT_REFERENCE_BYTES = 1_024  # upper bound on one continuity entry, reserved while best-effort files load
+DOCUMENT_PATH_LIMIT = 256  # keeps each continuity entry small
+DOCUMENT_OPENING = re.compile(r'\{(?=[^{}]*"path"\s*:)')
+PROMPT_LIMIT = 500_000
 
 
-def document_citations(text: str) -> list[dict]:
-    """Citation objects written in OpenSpec text: backticked or bare JSON objects with string path and revision.
+def document_citations(text: str, gaps: list[str] | None = None) -> list[dict]:
+    """Citation objects in OpenSpec text: JSON objects with string path and revision, backticked or bare.
 
-    Malformed text yields nothing and never raises. Work is bounded by the braces tried, the window
-    decoded per candidate and the citations kept; http(s) paths and duplicate (path, revision) pairs are dropped.
+    Only objects that open with a path key are candidates; other braces are ordinary text and are skipped
+    silently. A candidate that does not decode to such an object, or that is longer than the window, is
+    malformed and is recorded in gaps. Exceeding a limit is recorded in gaps as well. http(s) paths are
+    not citations and duplicate (path, revision) pairs collapse. Never raises.
     """
+    gaps = [] if gaps is None else gaps
     decoder = json.JSONDecoder()
+    starts = [match.start() for match in itertools.islice(DOCUMENT_OPENING.finditer(text), DOCUMENT_SCAN_LIMIT + 1)]
+    if len(starts) > DOCUMENT_SCAN_LIMIT:
+        del starts[DOCUMENT_SCAN_LIMIT:]
+        gaps.append("document scan limit reached; later objects are not evaluated")
     found: dict[tuple[str, str], dict] = {}
-    for match in itertools.islice(re.finditer(r"\{", text), DOCUMENT_SCAN_LIMIT):
+    for start in starts:
         try:
-            value, _ = decoder.raw_decode(text[match.start():match.start() + DOCUMENT_WINDOW])
+            value, _ = decoder.raw_decode(text[start:start + DOCUMENT_WINDOW])
         except (ValueError, RecursionError):
-            continue
+            value = None
         if not isinstance(value, dict) or not isinstance(value.get("path"), str) or not isinstance(value.get("revision"), str):
+            gaps.append("malformed or oversized document citation")
             continue
         path, revision = value["path"], value["revision"]
-        if path.startswith(("http://", "https://")) or len(path) > DOCUMENT_PATH_LIMIT:
+        if path.startswith(("http://", "https://")):
+            continue
+        if len(path) > DOCUMENT_PATH_LIMIT:
+            gaps.append("malformed or oversized document citation")
             continue
         found.setdefault((path, revision), value)
         if len(found) == DOCUMENT_CITATION_LIMIT:
+            gaps.append("document citation limit reached; later citations are not evaluated")
             break
     return list(found.values())
 
 
-def document_references(included: dict[str, str], references: set[tuple[str, str | None, str | None]],
-                        cite: Callable[[dict], None], required: set[str], changed: set[str]) -> set[str]:
-    """Register citations written in included OpenSpec specifications as FAS citations are, but never raise for them.
+def document_references(included: dict[str, str], references: set, cite: Callable[..., None]) -> dict[tuple, str]:
+    """Register citations written in included OpenSpec specifications without loading any file.
 
-    cite registers one citation (cited_record). A file these citations newly require is best effort: it is
-    included only if it fits its size and budget, and otherwise its continuity reports that it is not included.
-    Changed files stay with the ordinary review path. Returns the best-effort paths.
+    cite registers one citation without reserving its file. Returns each key this call added, mapped to the
+    specification that wrote it. A key that FAS or surface citations already hold keeps their continuity rules.
+    Conflicting revisions for one path are ambiguous, so every such citation is unverified.
     """
-    found: set[str] = set()
+    added: dict[tuple, str] = {}
+
+    def mark(key: tuple, spec_path: str) -> None:
+        if len(references) >= CITED_REFERENCE_LIMIT:
+            key = (spec_path, None, "document citations beyond the reference limit are not evaluated")
+        if key not in references:
+            references.add(key)
+            added[key] = spec_path
+
+    entries: list[tuple[str, dict]] = []
     for spec_path in sorted(included):
-        if not (spec_path.startswith("openspec/specs/") and spec_path.endswith("/spec.md")):
+        if spec_path.startswith("openspec/specs/") and spec_path.endswith("/spec.md"):
+            gaps: list[str] = []
+            entries.extend((spec_path, citation) for citation in document_citations(included[spec_path], gaps))
+            for reason in dict.fromkeys(gaps):
+                mark((spec_path, None, reason), spec_path)
+    revisions: dict[str, set[str]] = {}
+    for _, citation in entries:
+        revisions.setdefault(citation["path"], set()).add(citation["revision"])
+    for spec_path, citation in entries:
+        path, revision = citation["path"], citation["revision"]
+        if len(revisions[path]) > 1:
+            mark((path, None, "malformed or ambiguous citation revision"), spec_path)
+        elif (path, revision, None) in references:
             continue
-        citations = document_citations(included[spec_path])
-        if len(citations) == DOCUMENT_CITATION_LIMIT:
-            references.add((spec_path, None, "document citation limit reached; later citations are not evaluated"))
-        for citation in citations:
-            if (citation["path"], citation["revision"], None) in references:
-                continue
-            if len(references) >= CITED_REFERENCE_LIMIT:
-                references.add((spec_path, None, "document citations beyond the reference limit are not evaluated"))
-                break
-            before = set(required)
+        elif len(references) >= CITED_REFERENCE_LIMIT:
+            mark((path, None, "document citations beyond the reference limit are not evaluated"), spec_path)
+        else:
+            before = set(references)
             try:
-                cite(citation)
+                cite(citation, reserve=False)
             except ValueError:
-                references.add((citation["path"], None, "unsafe citation path"))
-            found |= required - before
-    required.difference_update(found & changed)
-    return found - changed
+                mark((path, None, "unsafe citation path"), spec_path)
+            added.update(dict.fromkeys(references - before, spec_path))
+    return added
+
+
+def attach_document_entries(context: dict, continuity: list[dict], documents: list[dict], keys: dict[tuple, str],
+                            revision: str) -> str:
+    """Append document-only continuity entries and return the encoded context.
+
+    They are never charged against the budget of the other context, so they are the last to be admitted: if
+    they would exceed the prompt limit, they are replaced by one unverified gap per specification document.
+    """
+    gaps = [{"path": spec, "cited_revision": None, "candidate_revision": revision, "status": "unverified",
+             "cited_blob": None, "candidate_blob": None, "cited_mode": None, "candidate_mode": None,
+             "ancestor": None, "reason": "document citations dropped: context budget"}
+            for spec in sorted(set(keys.values()))]
+    entries = next((candidate for candidate in ([*continuity, *documents], [*continuity, *gaps], continuity)
+                    if len(json.dumps({**context, "cited_source_continuity": candidate},
+                                      ensure_ascii=True)) <= PROMPT_LIMIT), continuity)
+    if entries:
+        context["cited_source_continuity"] = entries
+    return json.dumps(context, ensure_ascii=True)
 
 
 def _bounded_json(path: Path) -> dict:

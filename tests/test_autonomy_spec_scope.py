@@ -1127,72 +1127,101 @@ def test_reviewed_checkpoint_without_fas_is_a_hard_error(tmp_path):
         _established(controller, {'accepted_spec_base': base})
 
 
-def test_document_citations_accept_backticked_and_bare_objects_only():
+
+def test_document_citations_accept_backticked_and_bare_objects_and_report_malformed_candidates():
     from mentat.autonomy_spec_scope import document_citations
 
     sha = 'a' * 40
     text = (f'Observed `{{"path":"app.py","revision":"{sha}","source":"table"}}` here.\n'
             f'{{"path": "README.md", "revision": "{sha}"}}\n'
             f'[{{"path": "list.md", "revision": "{sha}"}}]\n'
+            f'{{"requirements": [{{"path": "nested.md", "revision": "{sha}"}}]}}\n'
             '{"path": 1, "revision": "' + sha + '"}\n'
             '{"path": "x.md"}\n'
             '{"path": "y.md", "revision": 7}\n'
-            '{"requirements": [{"path": "nested.md", "revision": "' + sha + '"}]}\n')
-    assert document_citations(text) == [
+            '{"path": "https://example.com/a", "revision": "' + sha + '"}\n'
+            'plain braces {like this} stay silent\n')
+    gaps: list[str] = []
+    assert document_citations(text, gaps) == [
         {'path': 'app.py', 'revision': sha, 'source': 'table'},
         {'path': 'README.md', 'revision': sha},
         {'path': 'list.md', 'revision': sha},
         {'path': 'nested.md', 'revision': sha},
     ]
+    assert gaps == ['malformed or oversized document citation'] * 3
 
 
-def test_document_citations_drop_http_duplicates_and_overlong_paths_and_cap():
-    from mentat.autonomy_spec_scope import (
-        DOCUMENT_CITATION_LIMIT,
-        DOCUMENT_PATH_LIMIT,
-        document_citations,
-    )
+def test_document_citations_collapse_duplicates():
+    from mentat.autonomy_spec_scope import document_citations
 
     sha = 'b' * 40
-    text = ('{"path": "https://example.com/a", "revision": "' + sha + '"}\n'
-            '{"path": "a.md", "revision": "' + sha + '"}\n'
-            '{"path": "a.md", "revision": "' + sha + '"}\n'
-            '{"path": "' + 'p' * (DOCUMENT_PATH_LIMIT + 1) + '", "revision": "' + sha + '"}\n')
+    text = '{"path": "a.md", "revision": "' + sha + '"}\n' * 3
     assert document_citations(text) == [{'path': 'a.md', 'revision': sha}]
-    many = ''.join(f'{{"path": "f{i}.md", "revision": "{sha}"}}\n' for i in range(DOCUMENT_CITATION_LIMIT + 10))
-    assert len(document_citations(many)) == DOCUMENT_CITATION_LIMIT
+
+
+def test_document_citations_per_document_cap_is_recorded_as_a_gap():
+    from mentat.autonomy_spec_scope import DOCUMENT_CITATION_LIMIT, document_citations
+
+    sha = 'd' * 40
+    text = ''.join(f'{{"path": "f{i}.md", "revision": "{sha}"}}\n' for i in range(DOCUMENT_CITATION_LIMIT + 10))
+    gaps: list[str] = []
+    assert len(document_citations(text, gaps)) == DOCUMENT_CITATION_LIMIT
+    assert gaps == ['document citation limit reached; later citations are not evaluated']
+
+
+def test_document_citations_scan_limit_is_recorded_as_a_gap():
+    from mentat.autonomy_spec_scope import DOCUMENT_SCAN_LIMIT, document_citations
+
+    sha = 'e' * 40
+    text = ('{"path": "a.md", "revision": "' + sha + '"}\n') * (DOCUMENT_SCAN_LIMIT + 5)
+    gaps: list[str] = []
+    assert document_citations(text, gaps) == [{'path': 'a.md', 'revision': sha}]
+    assert gaps == ['document scan limit reached; later objects are not evaluated']
 
 
 @pytest.mark.parametrize('text', [
     '', '{', '{"path": "a.md", "revision"', '{"path": "a.md", "revision": "' + 'a' * 40 + '"',
-    '{' * 10_000, '{"a":' * 5_000, '{"path": "a.md", "revision": "' + 'a' * 40 + '"}' + '\\' * 9,
-    '\x00\xff{', '{"path": "a.md", "revision": "' + 'a' * 5_000 + '"}',
+    '{' * 10_000, '{"a":' * 5_000, '\x00\xff{', '{"path": "a.md", "revision": "' + 'a' * 5_000 + '"}',
 ])
-def test_document_citations_never_raise_on_malformed_text(text):
+def test_malformed_document_text_yields_no_citations_and_never_raises(text):
     from mentat.autonomy_spec_scope import document_citations
 
-    assert isinstance(document_citations(text), list)
+    assert document_citations(text) == []
 
 
-def test_document_references_are_best_effort_and_respect_changed_paths():
+def test_document_references_register_without_reserving_and_mark_only_new_keys():
     from mentat.autonomy_spec_scope import document_references
 
     sha = 'c' * 40
-    spec = ''.join(f'`{{"path": "{path}", "revision": "{sha}"}}`\n' for path in ('a.md', 'b.md', '../x.md'))
-    included = {'openspec/specs/app/spec.md': spec, 'README.md': '`{"path": "c.md", "revision": "' + sha + '"}`'}
-    references: set = set()
-    required: set[str] = set()
-    calls = []
+    other = 'f' * 40
+    spec = 'openspec/specs/app/spec.md'
+    included = {spec: ''.join(f'`{{"path": "{path}", "revision": "{rev}"}}`\n' for path, rev in (
+        ('a.md', sha), ('b.md', sha), ('../x.md', sha), ('c.md', sha), ('c.md', other)))}
+    references = {('a.md', sha, None)}
+    reserves = []
 
-    def cite(citation):
-        calls.append(citation['path'])
+    def cite(citation, *, reserve=True):
+        reserves.append(reserve)
         if citation['path'] == '../x.md':
             raise ValueError('unsafe')
-        references.add((citation['path'], sha, None))
-        required.add(citation['path'])
+        references.add((citation['path'], citation['revision'], None))
 
-    found = document_references(included, references, cite, required, {'b.md'})
-    assert calls == ['a.md', 'b.md', '../x.md']
-    assert found == {'a.md'}
-    assert 'b.md' not in required and 'a.md' in required
-    assert ('../x.md', None, 'unsafe citation path') in references
+    added = document_references(included, references, cite)
+    assert reserves == [False, False]
+    assert added == {('b.md', sha, None): spec, ('../x.md', None, 'unsafe citation path'): spec,
+                     ('c.md', None, 'malformed or ambiguous citation revision'): spec}
+
+
+def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failures():
+    from mentat.autonomy_spec_scope import attach_document_entries
+
+    sha = 'a' * 40
+    spec = 'openspec/specs/app/spec.md'
+    keys = {(f'doc{i}.md', sha, None): spec for i in range(10)}
+    documents = [{'path': f'doc{i}.md', 'cited_revision': sha, 'status': 'unchanged'} for i in range(10)]
+    small = json.loads(attach_document_entries({'files': {}}, [], documents, keys, sha))
+    assert small['cited_source_continuity'] == documents
+    large = json.loads(attach_document_entries({'files': {'big.md': 'x' * 499_000}}, [], documents, keys, sha))
+    assert [row['path'] for row in large['cited_source_continuity']] == [spec]
+    assert large['cited_source_continuity'][0]['reason'] == 'document citations dropped: context budget'
+    assert large['cited_source_continuity'][0]['status'] == 'unverified'
