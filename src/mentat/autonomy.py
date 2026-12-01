@@ -1019,7 +1019,7 @@ class Coordinator:
                             if path.startswith("openspec/specs/") or path == CONFIG_PATH}}
         if hashlib.sha256(_diff(self.repo, base, head)).hexdigest() != proposal["diff_digest"]:
             raise ValueError("final source diff identity mismatch")
-        plan = autonomy_final_review.build_plan(old_fas, current_fas, changed, Entries(entries), bindings)
+        plan = autonomy_final_review.with_prior(self.repo, autonomy_final_review.build_plan(old_fas, current_fas, changed, Entries(entries), bindings), base, head)
         for obligation in plan["obligations"]:
             current = obligation["current"]
             if current is not None and (current["type"] != "blob" or current["mode"] not in {"100644", "100755"}):
@@ -3097,7 +3097,7 @@ class Coordinator:
                     "batch-linked requirement, claim, or surface targets explicitly; use an empty array otherwise. "
                     "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
                     "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
-                    "requests there. Defer suspected application defects as unresolved; never weaken intent. " + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem.")
+                    "requests there. Defer suspected application defects as unresolved; never weaken intent. " + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem." + autonomy_final_review.FINAL_SOURCE_NOTE)
         if kind == "review_final" and job["payload"].get("source_coverage"):
             return (common + "Aggregate the verified current source-batch inspections and their findings with the "
                     "complete cumulative diff, records, current checks, controls and proof evidence. Assess coverage, "

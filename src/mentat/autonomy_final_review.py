@@ -6,7 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import gitio
+from . import autonomy_spec_scope, gitio
 from .project import safe_relative_path
 
 OUTPUT_INSTRUCTIONS = """Return the structured result required by the output schema. You have no execution or filesystem tools. Return file changes as {path, operation, content}; use write or delete for ordinary changes (empty content for delete). Only generate_spec may use patch_fas, only at .mentat/fas.json, under the detailed specification instructions. Reviewers must return an empty changes list. Your agreement is not proof. Never modify an established requirement to hide an application defect. Never commit, push, merge, edit controller state, or use credentials. Execution of candidate or generated verification programs belongs in the configured isolated worker, not the host. Record ambiguity and missing capabilities explicitly and continue unrelated work."""
@@ -20,6 +20,9 @@ OUTPUT_INSTRUCTIONS += (
 def prompt_task(payload: dict) -> str:
     """Separate feedback from the task descriptor without changing its contents."""
     task = dict(payload)
+    if isinstance(task.get("source_batch"), dict):
+        # The batch and its prior payload are sent once, in SOURCE_CONTEXT_JSON; the task names it by id.
+        task["source_batch"] = {"id": task["source_batch"]["id"]}
     feedback = {key: task.pop(key) for key in ("feedback", "human_feedback", "cited_evidence") if key in task}
     result = f"Task: {json.dumps(task)}\n"
     if feedback:
@@ -448,3 +451,112 @@ def citation_path(citation: str, paths: set[str]) -> str:
     return citation if citation in paths else re.sub(
         r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$", "", citation
     )
+
+
+PRIOR_COMMITS = 64
+PRIOR_BYTES = 96_000
+FINAL_SOURCE_NOTE = (
+    " cited_source_continuity entries with status changed carry cited_content (the cited specification text) or"
+    " cited_records (the cited FAS requirements and claims) at the cited endpoint; unverified entries are gaps."
+    " source_batch.records.prior holds the previous version of each revised requirement or claim and, for a"
+    " requirement, the spec text at the newest FAS commit holding it (it can predate later spec-only edits); check"
+    " that the revision does not weaken established intent. A prior"
+    " entry with status unavailable, whose spec text is omitted with a reason, or an omitted entry counting prior"
+    " records dropped for the byte budget, is a gap to assess independently."
+)
+
+
+def _find_prior(repo: Path, revision: str, pending: dict, found: dict) -> None:
+    """Record pending records matched by id and digest in one FAS revision; an unreadable FAS matches nothing."""
+    try:
+        fas = json.loads(gitio.read_file(repo, revision, autonomy_spec_scope.FAS_PATH))
+        for collection in ("requirements", "claims"):
+            for row in fas[collection]:
+                key = (collection, row["id"])
+                if (key in pending and key not in found
+                        and autonomy_spec_scope.digest(row) == pending[key]["previous_digest"]):
+                    found[key] = (revision, row)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
+        return
+
+
+def _spec_text(repo: Path, revision: str, spec_path: object) -> dict:
+    """Return the requirement's spec text at revision, or the reason it is unavailable or omitted."""
+    if not isinstance(spec_path, str):
+        return {"reason": "prior record has no spec_path"}
+    if not spec_path.startswith("openspec/specs/"):
+        return {"reason": "prior spec_path is outside openspec/specs/"}
+    try:
+        safe_relative_path(spec_path)
+        raw = gitio.read_file(repo, revision, spec_path)
+        if len(raw) > autonomy_spec_scope.CITED_CONTENT_LIMIT:
+            return {"reason": f"spec text exceeds {autonomy_spec_scope.CITED_CONTENT_LIMIT}-byte limit"}
+        return {"spec_content": raw.decode("utf-8")}
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+        return {"reason": "spec text unavailable at the prior revision"}
+
+
+def prior_records(repo: Path, base: str, head: str, current: dict) -> list[dict]:
+    """Return the immediately previous version of each revised record in the plan's current records.
+
+    The previous version (matched by id and canonical digest) is searched in the newest PRIOR_COMMITS FAS
+    commits of base..head, then base. Entries total at most PRIOR_BYTES: spec text that does not fit is
+    dropped with a reason, and records that still do not fit are counted in one trailing omitted entry.
+    """
+    pending: dict[tuple[str, str], dict] = {}
+    for collection in ("requirements", "claims"):
+        for record in current.get(collection, []):
+            revision = record.get("revision")
+            if (isinstance(revision, dict) and type(revision.get("version")) is int and revision["version"] > 1
+                    and isinstance(revision.get("previous_digest"), str)):
+                pending[(collection, record["id"])] = {
+                    "id": record["id"], "collection": collection, "previous_digest": revision["previous_digest"]}
+    if not pending:
+        return []
+    try:
+        commits = gitio.run(repo, "rev-list", "-n", str(PRIOR_COMMITS), f"{base}..{head}", "--",
+                            autonomy_spec_scope.FAS_PATH, limit=1 << 16).decode("ascii").split()
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, UnicodeError):
+        commits = []
+    found: dict[tuple[str, str], tuple[str, dict]] = {}
+    for revision in [*commits, base]:
+        if len(found) == len(pending):
+            break
+        _find_prior(repo, revision, pending, found)
+    entries: list[dict] = []
+    size, omitted = 0, 0
+    for key, item in pending.items():
+        entry = dict(item)
+        if key not in found:
+            entry.update(status="unavailable", reason=(
+                f"no FAS revision among the newest {PRIOR_COMMITS} commits of base..head, or base, has this record"
+                " with previous_digest"))
+        else:
+            revision, row = found[key]
+            entry.update(status="found", revision=revision, record=row)
+            if key[0] == "requirements":
+                entry["spec_path"] = row.get("spec_path")
+                entry.update(_spec_text(repo, revision, row.get("spec_path")))
+        cost = len(json.dumps(entry, ensure_ascii=True))
+        if size + cost > PRIOR_BYTES and "spec_content" in entry:
+            entry.pop("spec_content")
+            entry["reason"] = "spec text omitted: prior records exceed the byte budget"
+            cost = len(json.dumps(entry, ensure_ascii=True))
+        if size + cost > PRIOR_BYTES:
+            omitted += 1
+            continue
+        entries.append(entry)
+        size += cost
+    if omitted:
+        entries.append({"status": "omitted", "count": omitted, "reason": "prior records exceed the byte budget"})
+    return entries
+
+
+def with_prior(repo: Path, plan: dict, base: str, head: str) -> dict:
+    """Attach prior record versions as plan records["prior"], recomputing the id; no key when there are none."""
+    prior = prior_records(repo, base, head, plan["records"]["current"])
+    if not prior:
+        return plan
+    body = {key: value for key, value in plan.items() if key != "id"}
+    body["records"] = {**body["records"], "prior": prior}
+    return {**body, "id": identity(body)}
