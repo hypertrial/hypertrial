@@ -1,9 +1,12 @@
 """Immutable, record-level authority for SCL review corrections."""
 
 import hashlib
+import itertools
 import json
+import re
 import subprocess
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +134,69 @@ def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room
             item.pop(key, None)
         item.update(status="unverified", reason="context budget exhausted")
         total += len(json.dumps(item, ensure_ascii=True)) - size
+
+
+CITED_REFERENCE_LIMIT = 64
+DOCUMENT_CITATION_LIMIT = 256  # per document; reaching it records a gap
+DOCUMENT_SCAN_LIMIT = 4_096  # braces tried per document
+DOCUMENT_WINDOW = 4_096  # characters decoded per candidate object
+DOCUMENT_PATH_LIMIT = 256  # keeps each continuity entry small enough to reserve
+DOCUMENT_REFERENCE_BYTES = 1_024  # upper bound on one continuity entry, reserved while best-effort files load
+
+
+def document_citations(text: str) -> list[dict]:
+    """Citation objects written in OpenSpec text: backticked or bare JSON objects with string path and revision.
+
+    Malformed text yields nothing and never raises. Work is bounded by the braces tried, the window
+    decoded per candidate and the citations kept; http(s) paths and duplicate (path, revision) pairs are dropped.
+    """
+    decoder = json.JSONDecoder()
+    found: dict[tuple[str, str], dict] = {}
+    for match in itertools.islice(re.finditer(r"\{", text), DOCUMENT_SCAN_LIMIT):
+        try:
+            value, _ = decoder.raw_decode(text[match.start():match.start() + DOCUMENT_WINDOW])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(value, dict) or not isinstance(value.get("path"), str) or not isinstance(value.get("revision"), str):
+            continue
+        path, revision = value["path"], value["revision"]
+        if path.startswith(("http://", "https://")) or len(path) > DOCUMENT_PATH_LIMIT:
+            continue
+        found.setdefault((path, revision), value)
+        if len(found) == DOCUMENT_CITATION_LIMIT:
+            break
+    return list(found.values())
+
+
+def document_references(included: dict[str, str], references: set[tuple[str, str | None, str | None]],
+                        cite: Callable[[dict], None], required: set[str], changed: set[str]) -> set[str]:
+    """Register citations written in included OpenSpec specifications as FAS citations are, but never raise for them.
+
+    cite registers one citation (cited_record). A file these citations newly require is best effort: it is
+    included only if it fits its size and budget, and otherwise its continuity reports that it is not included.
+    Changed files stay with the ordinary review path. Returns the best-effort paths.
+    """
+    found: set[str] = set()
+    for spec_path in sorted(included):
+        if not (spec_path.startswith("openspec/specs/") and spec_path.endswith("/spec.md")):
+            continue
+        citations = document_citations(included[spec_path])
+        if len(citations) == DOCUMENT_CITATION_LIMIT:
+            references.add((spec_path, None, "document citation limit reached; later citations are not evaluated"))
+        for citation in citations:
+            if (citation["path"], citation["revision"], None) in references:
+                continue
+            if len(references) >= CITED_REFERENCE_LIMIT:
+                references.add((spec_path, None, "document citations beyond the reference limit are not evaluated"))
+                break
+            before = set(required)
+            try:
+                cite(citation)
+            except ValueError:
+                references.add((citation["path"], None, "unsafe citation path"))
+            found |= required - before
+    required.difference_update(found & changed)
+    return found - changed
 
 
 def _bounded_json(path: Path) -> dict:

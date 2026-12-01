@@ -69,18 +69,6 @@ class ReviewContextCapacity(ValueError):
         self.paths = sorted(paths or ())
 
 
-def _citation_path(citation: str, paths: set[str]) -> str:
-    return autonomy_final_review.citation_path(citation, paths)
-
-
-def _review_citation_path(citation: object, paths: set[str]) -> str | None:
-    return autonomy_final_review.review_citation_path(citation, paths)
-
-
-def _cited_source_entry(repo: Path, revision: str, path: str) -> tuple[str, str]:
-    return autonomy_review_inputs.source_entry(repo, revision, path)
-
-
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
@@ -106,10 +94,6 @@ def state_path(repo: Path, state_root: Path) -> Path:
 
 def default_config(repo: Path) -> dict:
     return workspace_config(repo, MODEL)
-
-
-def _source_timeout(configured: object, remaining: float) -> int:
-    return autonomy_final_review.source_timeout(configured, remaining)
 
 
 def validate_source_checks(checks: object) -> None:
@@ -1227,7 +1211,7 @@ class Coordinator:
                                          "status": "incomplete",
                                          "scope": "Direct selected-function replay; module binding and callers are outside scope."})
                     continue
-                timeout_ms = _source_timeout(check.get("timeout_ms", 5000), remaining)
+                timeout_ms = autonomy_final_review.source_timeout(check.get("timeout_ms", 5000), remaining)
                 negative = verify_source(self.repo, head, **case, **contract, timeout_ms=timeout_ms)
                 negative["id"] = digest({"head": head, "case": case, "contract": contract, "evidence": negative})
                 identity = negative.get("source_identity", {})
@@ -1297,7 +1281,7 @@ class Coordinator:
             remaining = deadline - self.clock()
             if self.stop.is_set() or remaining <= 0:
                 return {"status": "failed", "error": "session ended"}
-            timeout_ms = _source_timeout(configured_timeout, remaining)
+            timeout_ms = autonomy_final_review.source_timeout(configured_timeout, remaining)
             evidence = verify_source(self.repo, session["head"], **check, timeout_ms=timeout_ms)
             if self.stop.is_set() or self.clock() >= deadline:
                 return {"status": "failed", "error": "session ended"}
@@ -1426,7 +1410,7 @@ class Coordinator:
                 remaining = deadline - self.clock()
                 if self.stop.is_set() or remaining <= 0:
                     return {"status": "failed", "error": "session ended"}
-                timeout_ms = _source_timeout(configured_timeout, remaining)
+                timeout_ms = autonomy_final_review.source_timeout(configured_timeout, remaining)
                 evidence = verify_source(self.repo, head, **source_check, timeout_ms=timeout_ms)
                 if self.stop.is_set() or self.clock() >= deadline:
                     return {"status": "failed", "error": "session ended"}
@@ -2102,7 +2086,7 @@ class Coordinator:
                             raise ValueError("invalid specification citation")
                         if citation.startswith(("http://", "https://")):
                             continue
-                        path = _citation_path(
+                        path = autonomy_final_review.citation_path(
                             citation, {x["path"] for x in inventory(self.repo, head)}
                         )
                         sources[path] = blob(head, path)
@@ -2314,8 +2298,9 @@ class Coordinator:
         paths = [entry["path"] for entry in inventory(self.repo, revision)]
         inventory_paths = set(paths)
         source_batch = job["payload"].get("source_batch")
-        source_mode = job["payload"].get("kind") == "review_final_source"
-        aggregate_mode = job["payload"].get("kind") == "review_final" and bool(
+        review_kind = job["payload"].get("kind")
+        source_mode = review_kind == "review_final_source"
+        aggregate_mode = review_kind == "review_final" and bool(
             job["payload"].get("source_coverage")
         )
         if source_mode and not isinstance(source_batch, dict):
@@ -2359,16 +2344,15 @@ class Coordinator:
                 )
             )
             diff = _diff(self.repo, parent, revision).decode("utf-8", "strict")
-            diff_limit = 240_000
             if "GIT binary patch" in diff:
                 raise ValueError("proposal diff is incomplete or exceeds review context limit")
-            if len(diff.encode()) > diff_limit:
+            if len(diff.encode()) > 240_000:
                 raise ReviewContextCapacity(
                     "proposal diff is incomplete or exceeds review context limit"
                 )
 
         source_base = parent if isinstance(proposal, dict) else None
-        if job["payload"].get("kind") == "generate_spec" and "review_base" in job["payload"]:
+        if review_kind == "generate_spec" and "review_base" in job["payload"]:
             correction_base = job["payload"]["review_base"]
             if not isinstance(correction_base, str) or not correction_base:
                 raise ValueError("invalid specification correction review base")
@@ -2524,7 +2508,6 @@ class Coordinator:
                 raise ValueError(
                     f"required configuration or OpenSpec context unavailable or exceeds capacity: {path}: {exc}"
                 ) from exc
-        review_kind = job["payload"].get("kind")
         feedback = job["payload"].get("feedback")
         feedback_summary = feedback.get("check_summary") if isinstance(feedback, dict) else None
         if not isinstance(feedback_summary, dict):
@@ -2604,14 +2587,11 @@ class Coordinator:
             path = citation.get("path")
             if not isinstance(path, str) or path.startswith(("http://", "https://")):
                 return
-            path = _citation_path(path, citation_inventory if source_mode else inventory_paths)
+            path = autonomy_final_review.citation_path(path, citation_inventory if source_mode else inventory_paths)
             safe_relative_path(path)
             cited_reference(path, citation.get("source"), citation.get("revision", missing_revision),
                             reserve=reserve)
-        if source_base is not None and (
-            job["payload"].get("kind") == "review_spec"
-            or job["payload"].get("kind") == "generate_spec"
-        ):
+        if source_base is not None and review_kind in {"review_spec", "generate_spec"}:
             baseline_paths = set(
                 _git_paths(
                     self.repo, "ls-tree", "-r", "--name-only", "-z", source_base, "--", FAS_PATH
@@ -2674,7 +2654,7 @@ class Coordinator:
                 if not isinstance(citations, list):
                     raise ValueError("invalid review citations; revise the specification proposal")
                 for citation in citations:
-                    path = _review_citation_path(citation, inventory_paths)
+                    path = autonomy_final_review.review_citation_path(citation, inventory_paths)
                     if path is not None:
                         required_source.add(path)
             old_surfaces = {s["path"]: s for s in prior_fas.get("surfaces", [])}
@@ -2691,11 +2671,16 @@ class Coordinator:
                 for surface in current_fas.get("surfaces", []):
                     if surface.get("status") == "mapped" and surface.get("path") in refresh["source_paths"]:
                         cited_reference(surface["path"], autonomy_spec_scope.surface_observation(surface))
-            for path in sorted(required_source - set(included)):
+            document_paths = autonomy_spec_scope.document_references(
+                included, cited_references, cited_record, required_source, changed
+            ) if review_kind == "review_spec" else set()
+            for path in sorted(required_source - set(included), key=lambda item: (item in document_paths, item)):
+                best_effort = path in document_paths
+                extra = autonomy_spec_scope.DOCUMENT_REFERENCE_BYTES * len(cited_references) if best_effort else 0
                 try:
                     safe_relative_path(path)
                     raw = gitio.read_file(self.repo, revision, path)
-                    if len(raw) > 240_000:
+                    if len(raw) > (64_000 if best_effort else 240_000):
                         raise ReviewContextCapacity(
                             f"required review source unavailable or exceeds capacity: {path}: "
                             "required file exceeds 240000-byte limit; split or revise the specification proposal",
@@ -2703,7 +2688,7 @@ class Coordinator:
                         )
                     contents = raw.decode("utf-8")
                     cost = len(json.dumps({path: contents}, ensure_ascii=True))
-                    if used + cost > 360_000 or used + cost + reserved > 490_000:
+                    if used + cost > 360_000 or used + cost + reserved + extra > 490_000:
                         raise ReviewContextCapacity(
                             f"required review source unavailable or exceeds capacity: {path}: "
                             "required context exceeds capacity; split or revise the specification proposal",
@@ -2712,12 +2697,14 @@ class Coordinator:
                     included[path] = contents
                     used += cost
                 except ReviewContextCapacity:
-                    raise
+                    if not best_effort:
+                        raise
                 except (OSError, ValueError, UnicodeError) as exc:
-                    raise ValueError(
-                        f"required review source unavailable or exceeds capacity: {path}: {exc}; "
-                        "split or revise the specification proposal"
-                    ) from exc
+                    if not best_effort:
+                        raise ValueError(
+                            f"required review source unavailable or exceeds capacity: {path}: {exc}; "
+                            "split or revise the specification proposal"
+                        ) from exc
         if refresh is not None:
             for path in refresh["source_paths"]:
                 if path in included:
@@ -2794,7 +2781,7 @@ class Coordinator:
                     if not isinstance(citations, list):
                         raise ValueError("invalid review citations; revise the specification proposal")
                     for citation in citations:
-                        path = _review_citation_path(citation, inventory_paths)
+                        path = autonomy_final_review.review_citation_path(citation, inventory_paths)
                         if path is not None:
                             required_source.add(path)
                 for surface in fas["surfaces"]:
@@ -2850,7 +2837,7 @@ class Coordinator:
                 if isinstance(lineage, dict):
                     citations = [*citations, *lineage.get("evidence", [])]
                 for citation in citations:
-                    path = _review_citation_path(citation, citation_inventory)
+                    path = autonomy_final_review.review_citation_path(citation, citation_inventory)
                     if path is not None:
                         support.add(path)
                         cited_record(citation, reserve=False)
@@ -2863,7 +2850,7 @@ class Coordinator:
             required_source.update(support - deleted_support)
             for path in sorted(support - deleted_support - set(included)):
                 try:
-                    _cited_source_entry(self.repo, revision, path)
+                    autonomy_review_inputs.source_entry(self.repo, revision, path)
                     raw = gitio.read_file(self.repo, revision, path)
                     if len(raw) > 240_000:
                         raise ReviewContextCapacity("required source support exceeds 240000-byte limit", {path})
@@ -2898,8 +2885,8 @@ class Coordinator:
                         if exc.returncode != 1:
                             raise
                         item["ancestor"] = False
-                    item["cited_mode"], item["cited_blob"] = _cited_source_entry(self.repo, cited_revision, path)
-                    item["candidate_mode"], item["candidate_blob"] = _cited_source_entry(self.repo, revision, path)
+                    item["cited_mode"], item["cited_blob"] = autonomy_review_inputs.source_entry(self.repo, cited_revision, path)
+                    item["candidate_mode"], item["candidate_blob"] = autonomy_review_inputs.source_entry(self.repo, revision, path)
                     if item["ancestor"] is False:
                         item["reason"] = "cited revision is not a candidate ancestor"
                     elif path not in included:
