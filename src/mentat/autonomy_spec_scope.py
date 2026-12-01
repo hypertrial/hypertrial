@@ -88,12 +88,12 @@ def cited_records(raw: bytes) -> dict:
 
 
 def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room: int) -> None:
-    """Attach cited text or FAS records to changed review_spec entries; never raise for size.
+    """Attach cited text or FAS records to changed review_spec and review_final_source entries; never raise for size.
 
     room is the context budget left before continuity metadata is charged. Entries
     that are over the cap, unreadable, or dropped for budget become unverified.
     """
-    if payload.get("kind") != "review_spec":
+    if payload.get("kind") not in {"review_spec", "review_final_source"}:
         return
     for item in continuity:
         path = item["path"]

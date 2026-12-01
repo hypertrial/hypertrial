@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Give final source reviewers the context a revised requirement needs. A `review_final_source` job now carries the
+  cited specification text or FAS records of changed citations (`cited_content`, `cited_records`), as already happened for
+  specification reviews. Each requirement or claim revised to version 2 or later also gets its immediately previous version,
+  found by its `previous_digest` in the session's FAS commits, as `source_batch.records.prior` with that version's spec
+  text. Prior payload is capped at 96,000 bytes per plan; unavailable or over-budget entries are reported with a reason and
+  never block the session. Plans without revisions are unchanged. See `docs/decisions/final-source-prior-records.md`.
+
 - In local trials (`trial-run`) only, stop reviewers deferring solely because a claim proof gap (a claim that is
   unattempted, unsupported, lacks a `formal_contract`, or is outside the trusted source verifier's language) is unproved.
   Verification, fix, final and final source reviewers are told that the controller records each such claim as a formal
