@@ -705,3 +705,205 @@ def test_large_source_batch_sheds_cited_spec_instead_of_exceeding_context(histor
     assert item['status'] == 'unverified' and item['reason'] == 'context budget exhausted'
     assert 'cited_content' not in item
     assert len(json.dumps(data, ensure_ascii=True)) <= 500_000
+
+
+
+
+def _cite_in_spec(repo, *citations, text=''):
+    spec = repo / 'openspec/specs/app/spec.md'
+    spec.parent.mkdir(parents=True, exist_ok=True)
+    spec.write_text('Observed behaviour.\n' + text + ''.join(f'- `{json.dumps(c)}`\n' for c in citations))
+    return commit(repo, 'spec cites source')
+
+
+# Without targetfiles every candidate path is eligible for the optional pass, as in an ordinary spec review.
+def _eligible(base, observed=None):
+    return {'kind': 'review_spec', 'proposal': {'parent': base, 'observed_source_revision': observed}}
+
+
+def test_document_citation_at_unchanged_ancestor_reports_unchanged(history, tmp_path):
+    repo, _, old, blob = history
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old, 'source': 'value function'})
+    result = context(repo, tmp_path, head, _eligible(old, old))
+    item = _cited_row(result, 'src.py')
+    assert item['cited_revision'] == old and item['candidate_revision'] == head
+    assert item['status'] == 'unchanged' and item['ancestor'] is True
+    assert item['cited_blob'] == item['candidate_blob'] == blob
+    assert result['files']['src.py'] == 'def value(): return 1\n'
+
+
+def test_unchanged_document_citation_is_not_forced_into_context(history, tmp_path):
+    repo, _, _, _ = history
+    (repo / 'big.md').write_text('x' * 70_000)
+    base = commit(repo, 'large source')
+    head = _cite_in_spec(repo, {'path': 'big.md', 'revision': base})
+    result = context(repo, tmp_path, head, _eligible(base, base))
+    item = _cited_row(result, 'big.md')
+    assert item['status'] == 'unverified' and item['ancestor'] is True
+    assert item['reason'] == 'endpoints identical; candidate content not included'
+    assert 'big.md' not in result['files']
+
+
+def test_changed_document_citation_reports_changed_without_content(history, tmp_path):
+    repo, _, old, _ = history
+    (repo / 'src.py').write_text('def value(): return 2\n')
+    base = commit(repo, 'source changed after citation')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old})
+    item = _cited_row(context(repo, tmp_path, head, _eligible(base, base)), 'src.py')
+    assert item['status'] == 'changed' and item['ancestor'] is True
+    assert 'cited_content' not in item
+
+
+def test_document_rows_are_unchanged_only_when_their_file_is_in_the_context(history, tmp_path):
+    repo, _, old, _ = history
+    for i in range(6):
+        (repo / f'bulk{i}.md').write_text('b' * 60_000)
+    (repo / 'big.md').write_text('x' * 70_000)
+    base = commit(repo, 'sources near the budget')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'bulk0.md', 'revision': base},
+                         {'path': 'big.md', 'revision': base})
+    result = context(repo, tmp_path, head, _eligible(base, base))
+    assert result['omitted']
+    for row in result['cited_source_continuity']:
+        if row['status'] == 'unchanged':
+            assert row['path'] in result['files'], row
+        if 'not included' in row.get('reason', ''):
+            assert row['path'] not in result['files'], row
+    assert _cited_row(result, 'bulk0.md')['status'] == 'unchanged' and 'bulk0.md' in result['files']
+    assert _cited_row(result, 'big.md')['status'] == 'unverified'
+
+
+def test_document_citations_do_not_change_any_other_context_key(history, tmp_path, monkeypatch):
+    from mentat import autonomy_spec_scope
+
+    repo, _, old, _ = history
+    for i in range(6):
+        (repo / f'bulk{i}.md').write_text('b' * 60_000)
+    base = commit(repo, 'bulk sources near the budget')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'bulk0.md', 'revision': base},
+                         {'path': 'bulk1.md', 'revision': base}, text='Observed behaviour.\n')
+    with_docs = context(repo, tmp_path, head, _eligible(base, base))
+    monkeypatch.setattr(autonomy_spec_scope, 'document_references', lambda *args, **kwargs: {})
+    without = context(repo, tmp_path, head, _eligible(base, base))
+    assert with_docs['omitted'] and [row for row in with_docs['cited_source_continuity']
+                                     if row['path'] in {'src.py', 'bulk0.md', 'bulk1.md'}]
+    assert set(with_docs) - {'cited_source_continuity'} == set(without) - {'cited_source_continuity'}
+    for key in set(without) - {'cited_source_continuity'}:
+        assert with_docs[key] == without[key], key
+    assert 'cited_source_continuity' not in without
+
+
+def test_document_citation_does_not_change_fas_cited_content(history, tmp_path):
+    repo, fas, old, _ = history
+    cited, intermediate, _ = _cite_spec_then_correct(
+        repo, fas, old, 'intermediate requirement\n', 'corrected requirement\n')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, text='corrected requirement\n')
+    data = context(repo, tmp_path, head, _eligible(old, intermediate))
+    spec = _cited_row(data, 'openspec/specs/app/spec.md')
+    assert spec['cited_revision'] == cited and spec['status'] == 'changed'
+    assert spec['cited_content'] == 'intermediate requirement\n'
+    document = _cited_row(data, 'src.py')
+    assert document['status'] == 'unchanged' and 'cited_content' not in document
+
+
+def test_document_citations_with_conflicting_revisions_are_ambiguous(history, tmp_path):
+    repo, _, old, _ = history
+    (repo / 'other.txt').write_text('other\n')
+    other = commit(repo, 'other revision')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py', 'revision': other})
+    rows = [row for row in context(repo, tmp_path, head, _eligible(old, old))['cited_source_continuity']
+            if row['path'] == 'src.py']
+    assert [row['status'] for row in rows] == ['unverified']
+    assert rows[0]['reason'] == 'malformed or ambiguous citation revision'
+
+
+def test_line_anchored_path_with_another_revision_is_ambiguous(history, tmp_path):
+    repo, _, old, _ = history
+    (repo / 'other.txt').write_text('other\n')
+    other = commit(repo, 'other revision')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py:12', 'revision': other})
+    rows = [row for row in context(repo, tmp_path, head, _eligible(old, old))['cited_source_continuity']
+            if row['path'] == 'src.py']
+    assert len(rows) == 1 and rows[0]['status'] == 'unverified'
+    assert rows[0]['reason'] == 'malformed or ambiguous citation revision'
+
+
+def test_document_source_conflicting_with_revision_is_ambiguous(history, tmp_path):
+    repo, _, old, _ = history
+    (repo / 'other.txt').write_text('other\n')
+    other = commit(repo, 'other revision')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old, 'source': f'task input revision {other}'})
+    row = _cited_row(context(repo, tmp_path, head, _eligible(old, old)), 'src.py')
+    assert row['status'] == 'unverified' and row['reason'] == 'malformed or ambiguous citation revision'
+
+
+def test_document_citations_that_cannot_be_checked_are_gaps_not_failures(history, tmp_path):
+    repo, _, old, _ = history
+    head = _cite_in_spec(
+        repo,
+        {'path': '../outside.py', 'revision': old},
+        {'path': 'missing.py', 'revision': old},
+        {'path': 'src.py', 'revision': 'HEAD'},
+        {'path': 'bad.py', 'revision': 7},
+        {'path': 'example.md', 'status': 'draft'},
+    )
+    result = context(repo, tmp_path, head, _eligible(old, old))
+    assert _cited_row(result, '../outside.py')['reason'] == 'unsafe citation path'
+    assert _cited_row(result, 'missing.py')['status'] == 'unverified'
+    assert _cited_row(result, 'src.py')['reason'] == 'malformed or ambiguous citation revision'
+    spec_reasons = [row['reason'] for row in result['cited_source_continuity'] if row['path'] == 'openspec/specs/app/spec.md']
+    assert spec_reasons == ['not a citation: missing or non-string revision']
+
+
+def test_many_document_citations_do_not_raise_when_fas_citations_fit(history, tmp_path):
+    repo, fas, old, _ = history
+    for i in range(70):
+        (repo / f'source{i}.py').write_text(f'value {i}\n')
+    base = commit(repo, 'source inventory')
+    fas['requirements'].append({'id': str(uuid.uuid4()), 'citations': [
+        {'path': f'source{i}.py', 'revision': base} for i in range(64)]})
+    write_fas(repo, fas)
+    commit(repo, 'exactly the reference limit from FAS')
+    head = _cite_in_spec(repo, *({'path': f'source{i}.py', 'revision': base} for i in range(70)))
+    rows = context(repo, tmp_path, head, review_payload(base, base))['cited_source_continuity']
+    assert {row['path'] for row in rows if row['status'] == 'unchanged'} == {f'source{i}.py' for i in range(64)}
+    assert [row['reason'] for row in rows if row['path'] == 'openspec/specs/app/spec.md'] == [
+        'document citations beyond the reference limit are not evaluated']
+
+
+def test_document_citations_past_the_per_document_cap_are_a_gap(history, tmp_path):
+    from mentat.autonomy_spec_scope import DOCUMENT_CITATION_LIMIT
+
+    repo, _, old, _ = history
+    head = _cite_in_spec(repo, *({'path': f'missing{i}.md', 'revision': old} for i in range(DOCUMENT_CITATION_LIMIT + 4)))
+    result = context(repo, tmp_path, head, _eligible(old, old))
+    reasons = [row['reason'] for row in result['cited_source_continuity'] if row['path'] == 'openspec/specs/app/spec.md']
+    assert 'document citation limit reached; later citations are not evaluated' in reasons
+
+
+def test_overflowing_document_rows_become_one_gap_in_a_real_context(history, tmp_path, monkeypatch):
+    from mentat import autonomy_spec_scope
+
+    repo, _, old, _ = history
+    (repo / 'other.txt').write_text('other\n')
+    other = commit(repo, 'other revision')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'other.txt', 'revision': other})
+    payload = _eligible(old, old)
+    with monkeypatch.context() as patched:
+        patched.setattr(autonomy_spec_scope, 'document_references', lambda *args, **kwargs: {})
+        base_size = len(json.dumps(context(repo, tmp_path, head, payload), ensure_ascii=True))
+    # Two document rows (about 350 bytes each) overflow this limit, while one spec gap row (about 400 bytes) fits.
+    monkeypatch.setattr(autonomy_spec_scope, 'CONTEXT_JSON_LIMIT', base_size + 600)
+    rows = context(repo, tmp_path, head, payload)['cited_source_continuity']
+    assert not [row for row in rows if row['path'] in {'src.py', 'other.txt'}]
+    assert [row['reason'] for row in rows if row['path'] == 'openspec/specs/app/spec.md'] == [
+        'document citations dropped: context budget']
+
+
+def test_document_citations_are_checked_only_for_review_spec(history, tmp_path):
+    repo, _, old, _ = history
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old})
+    for payload in ({'kind': 'generate_spec', 'targetfiles': [], 'review_base': old},
+                    {'kind': 'review_fix', 'targetfiles': [], 'proposal': {'parent': old}}):
+        assert not any(row['path'] == 'src.py' for row in
+                       context(repo, tmp_path, head, payload).get('cited_source_continuity', []))
