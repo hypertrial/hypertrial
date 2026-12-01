@@ -77,6 +77,8 @@ def test_final_round_rejects_overbroad_correction_before_commit_and_retries(repo
     assert 'correction_scope' not in good[3]
     assert good[3]['correction_scope_id'] == good[4]['correction_scope']['id']
     assert 'read-only' in good[3]['prompt']
+    # The scope's files omit the FAS, so the prompt must say the listed FAS records stay editable.
+    assert 'its files, and in .mentat/fas.json only the records it lists' in good[3]['prompt']
     assert good[3]['prompt'].count('\"correction_scope\"') == 1
     jobs = [j for j in snapshot['jobs'] if j['id'] == bad[1]]
     assert len(jobs) == 1 and jobs[0]['attempt'] == 2
