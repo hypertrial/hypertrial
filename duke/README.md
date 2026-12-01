@@ -100,6 +100,8 @@ The default private state directory is `~/Library/Application Support/Hypertrial
 
 ## Checks
 
+Run `make help` for the Makefile targets that wrap these commands.
+
 ```sh
 pnpm typecheck
 pnpm test
