@@ -48,6 +48,8 @@ VERIFIER_MODULES = (
     "autonomy_integration",
     "autonomy_projection",
     "autonomy_worker",
+    "autonomy_config",
+    "autonomy_snapshot",
     "bridge",
     "canonical",
     "claims",

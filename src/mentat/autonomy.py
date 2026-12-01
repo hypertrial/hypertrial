@@ -17,7 +17,6 @@ import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any
 
 from . import (
     autonomy_final_review,
@@ -28,16 +27,19 @@ from . import (
     gitio,
     process,
 )
+from .autonomy_config import MODEL as MODEL
+from .autonomy_config import default_config, validate_config
+from .autonomy_config import validate_source_checks as validate_source_checks
 from .autonomy_policy import (
     check_policy,
     load_policy_path,
     normalize_local_trial,
     prepare_local_trial_config,
-    workspace_config,
     workspace_state_path,
 )
 from .autonomy_runtime import git
 from .autonomy_runtime import git_paths as _git_paths
+from .autonomy_snapshot import project_snapshot
 from .autonomy_state import (
     SourceBarrierHeld,
     SourceEpochStale,
@@ -50,7 +52,6 @@ from .autonomy_state import (
 from .project import safe_relative_path
 
 AREAS = ("product", "functional", "nonfunctional", "architecture", "data-api", "acceptance")
-MODEL = "gpt-6.1-terra"
 CONFIG_PATH = ".mentat/workspace.json"
 FAS_PATH = ".mentat/fas.json"
 MAX_ARTIFACT = 1_000_000
@@ -67,10 +68,6 @@ class ReviewContextCapacity(ValueError):
     def __init__(self, message: str, paths: set[str] | None = None):
         super().__init__(message)
         self.paths = sorted(paths or ())
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def current_tool_identity() -> dict:
@@ -90,86 +87,6 @@ def current_tool_identity() -> dict:
 
 def state_path(repo: Path, state_root: Path) -> Path:
     return workspace_state_path(repo, state_root)
-
-
-def default_config(repo: Path) -> dict:
-    return workspace_config(repo, MODEL)
-
-
-def validate_source_checks(checks: object) -> None:
-    if not isinstance(checks, list) or len(checks) > 128:
-        raise ValueError("invalid source checks")
-    total = 0
-    for check in checks:
-        if not isinstance(check, dict) or not {"path", "function", "inputs", "requires", "ensures"} <= set(check) or set(check) - {"path", "function", "inputs", "requires", "ensures", "claim_id", "requirement_id", "counterexample_cases", "timeout_ms"}:
-            raise ValueError("invalid source check")
-        if not isinstance(check["path"], str):
-            raise ValueError("invalid source path")
-        safe_relative_path(check["path"])
-        if not isinstance(check["function"], str) or not check["function"].isidentifier():
-            raise ValueError("invalid source function")
-        if not isinstance(check["inputs"], dict) or any(not isinstance(k, str) or not k.isidentifier() or v not in ("int", "bool") for k, v in check["inputs"].items()):
-            raise ValueError("invalid source inputs")
-        if any(not isinstance(check[k], str) or not check[k] or len(check[k]) > 4096 for k in ("requires", "ensures")):
-            raise ValueError("invalid source predicates")
-        if any(k in check and (not isinstance(check[k], str) or not check[k]) for k in ("claim_id", "requirement_id")):
-            raise ValueError("invalid source identity")
-        if "timeout_ms" in check and (type(check["timeout_ms"]) is not int or not 1 <= check["timeout_ms"] <= 30000):
-            raise ValueError("invalid source timeout")
-        identity = (check["path"], check["function"])
-        cases = check.get("counterexample_cases", [])
-        if not isinstance(cases, list) or len(cases) > 8:
-            raise ValueError("invalid counterexample cases")
-        total += len(cases)
-        case_seen = set()
-        for case in cases:
-            if not isinstance(case, dict) or set(case) != {"path", "function"}:
-                raise ValueError("invalid counterexample case")
-            if not isinstance(case["path"], str):
-                raise ValueError("invalid counterexample path")
-            safe_relative_path(case["path"])
-            if not isinstance(case["function"], str) or not case["function"].isidentifier():
-                raise ValueError("invalid counterexample function")
-            key = (case["path"], case["function"])
-            if key in case_seen or key == identity:
-                raise ValueError("duplicate counterexample case")
-            case_seen.add(key)
-    if total > 128:
-        raise ValueError("too many counterexample cases")
-
-
-def validate_config(value: Any) -> dict:
-    expected = set(default_config(Path("/nonexistent")))
-    if not isinstance(value, dict) or set(value) != expected or value.get("schema_version") != 1:
-        raise ValueError("unsupported workspace configuration")
-    if value["model"] != MODEL or value["reasoning_effort"] != "high":
-        raise ValueError("loop agents must use GPT-6.1 Terra at high effort")
-    for key, maximum in (("session_seconds", 7200), ("concurrency", 3), ("max_attempts", 3)):
-        if type(value[key]) is not int or not 1 <= value[key] <= maximum:
-            raise ValueError(f"invalid {key}")
-    if type(value["auto_merge"]) is not bool:
-        raise ValueError("auto_merge must be boolean")
-    for key in ("remote", "base_branch", "worker"):
-        if (
-            not isinstance(value[key], str)
-            or not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", value[key])
-            or value[key].startswith("-")
-        ):
-            raise ValueError(f"invalid {key}")
-    for key in ("local_checks", "worker_checks"):
-        if not isinstance(value[key], list) or len(value[key]) > 32:
-            raise ValueError(f"invalid {key}")
-        for argv in value[key]:
-            if (
-                not isinstance(argv, list)
-                or not argv
-                or any(not isinstance(x, str) or len(x) > 4096 or "\0" in x for x in argv)
-            ):
-                raise ValueError("checks must be argument arrays")
-    validate_source_checks(value["source_checks"])
-    if not isinstance(value["scope"], str) or not value["scope"].strip():
-        raise ValueError("a reviewed scope is required")
-    return copy.deepcopy(value)
 
 
 def initialize(repo: Path) -> dict:
@@ -206,149 +123,8 @@ def inventory(repo: Path, revision: str) -> list[dict]:
     return result
 
 
+digest = autonomy_spec_scope.digest
 validate_specification = autonomy_spec_scope.validate_specification
-
-
-def project_snapshot(snapshot: dict, *, identity: dict | None = None) -> dict:
-    """Derive conditional source claims from reviewed contracts and exact-head evidence."""
-    projected = copy.deepcopy(snapshot)
-    session = projected["session"]
-    stale = session.get("status") == "invalidated"
-    events = projected.get("events", [])
-    reviewed = [e["payload"] for e in events if e.get("kind") == "fas_reviewed"]
-    scopes = [e["payload"] for e in events if e.get("kind") == "claim_source_scope"]
-    config_checks = session.get("policy", {}).get("source_checks", [])
-    evidence = {e.get("id"): e for e in projected.get("evidence", [])}
-    scopes_by_claim: dict = {}
-    for scope in scopes:
-        ev = evidence.get(scope.get("evidence_id"))
-        if isinstance(ev, dict):
-            scopes_by_claim.setdefault(ev.get("claim_id"), []).append(scope)
-    reviewed_claims = {
-        (review.get("head"), claim_id, claim_digest)
-        for review in reviewed
-        for claim_id, claim_digest in review.get("claims", {}).items()
-    }
-    final_jobs = [
-        j
-        for j in projected.get("jobs", [])
-        if j.get("payload", {}).get("kind") in {"pre_review_checks", "final_checks"}
-    ]
-    latest_head = (
-        final_jobs[-1]["payload"].get("target_head")
-        if final_jobs
-        else (scopes[-1].get("head") if scopes else None)
-    )
-    for claim in projected.get("claims", []):
-        is_stale_claim = claim.get("freshness") == "stale"
-        claim_digest = digest({k: v for k, v in claim.items() if k != "freshness"})
-        declared = claim.get("status", "unattempted")
-        claim["declared_status"] = declared
-        claim["status"] = (
-            declared
-            if declared in {"unattempted", "unsupported", "inconclusive"}
-            else "unattempted"
-        )
-        claim["evidence_ids"] = []
-        contract = claim.get("formal_contract")
-        if (
-            stale
-            or is_stale_claim
-            or not isinstance(contract, dict)
-            or not isinstance(identity, dict)
-        ):
-            continue
-        matched = []
-        unproved = []
-        for scope in scopes_by_claim.get(claim.get("id"), []):
-            if scope.get("head") != latest_head:
-                continue
-            ev = evidence.get(scope.get("evidence_id"))
-            if (
-                not isinstance(ev, dict)
-                or ev.get("freshness") == "stale"
-                or ev.get("claim_id") != claim.get("id")
-            ):
-                continue
-            if (scope.get("fas_head"), claim["id"], claim_digest) not in reviewed_claims:
-                continue
-            source_identity = ev.get("source_identity", {})
-            if (
-                not isinstance(source_identity, dict)
-                or source_identity.get("revision") != scope.get("head")
-                or source_identity.get("path") != contract.get("path")
-                or source_identity.get("function") != contract.get("function")
-            ):
-                continue
-            if not source_identity.get("blob_oid") or not source_identity.get("source_sha256"):
-                continue
-            if ev.get("contract_origin") != "reviewed-fas" and not any(
-                isinstance(check, dict)
-                and check.get("claim_id") == claim["id"]
-                and {k: v for k, v in check.items() if k not in {"claim_id", "requirement_id", "counterexample_cases", "timeout_ms"}}
-                == contract
-                for check in config_checks
-            ):
-                continue
-            if ev.get("contract") != {
-                key: contract.get(key) for key in ("inputs", "requires", "ensures")
-            }:
-                continue
-            if ev.get("method") != "source-proof":
-                continue
-            if ev.get("status") != "proved":
-                unproved.append(ev)
-                continue
-            if (
-                ev.get("status") != "proved"
-                or ev.get("precondition") != "sat"
-                or ev.get("violation") != "unsat"
-                or not isinstance(ev.get("assumptions"), list)
-                or not ev["assumptions"]
-            ):
-                continue
-            if not all(
-                ev.get(key)
-                for key in (
-                    "frontend_sha256",
-                    "contract_sha256",
-                    "solver_version",
-                    "solver_library_sha256",
-                    "python_version",
-                )
-            ):
-                continue
-            if any(
-                not identity.get(key) or ev.get(key) != identity[key]
-                for key in (
-                    "frontend_sha256",
-                    "python_version",
-                    "python_implementation",
-                    "solver_version",
-                    "solver_binding_sha256",
-                    "solver_library_sha256",
-                )
-            ):
-                continue
-            matched.append(ev)
-        if not matched and unproved:
-            claim["status"] = (
-                "unconfirmed-counterexample"
-                if any(ev.get("status") == "counterexample" for ev in unproved)
-                else "inconclusive"
-            )
-            claim["evidence_ids"] = [ev["id"] for ev in unproved]
-        if matched:
-            claim["status"] = "established-within-scope"
-            claim["evidence_ids"] = [ev["id"] for ev in matched]
-            claim["proof_scope"] = {
-                "method": "source-proof",
-                "revision": matched[-1]["source_identity"]["revision"],
-                "assumptions": matched[-1]["assumptions"],
-                "claim_assumptions": claim.get("assumptions", []),
-                "qualification": "Conditional on the reviewed contract, exact source identity, and stated translator, runtime and solver assumptions.",
-            }
-    return projected
 
 
 def _diff(repo: Path, base: str, head: str) -> bytes:

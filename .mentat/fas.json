@@ -833,6 +833,12 @@
       "reason": "Awaiting independently reviewed source correspondence."
     },
     {
+      "path": "src/mentat/autonomy_config.py",
+      "status": "unexamined",
+      "requirement_ids": [],
+      "reason": "Extracted from autonomy.py without behaviour change; awaits independently reviewed source correspondence and verification. No formal proof is claimed."
+    },
+    {
       "path": "src/mentat/autonomy_final_review.py",
       "status": "gap",
       "requirement_ids": [],
@@ -867,6 +873,12 @@
       "status": "gap",
       "requirement_ids": [],
       "reason": "Awaiting independently reviewed source correspondence."
+    },
+    {
+      "path": "src/mentat/autonomy_snapshot.py",
+      "status": "unexamined",
+      "requirement_ids": [],
+      "reason": "Extracted from autonomy.py without behaviour change; awaits independently reviewed source correspondence and verification. No formal proof is claimed."
     },
     {
       "path": "src/mentat/autonomy_source_corrections.py",
