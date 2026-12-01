@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Move the controller's workspace configuration helpers (`MODEL`, `default_config`, `validate_config`,
+  `validate_source_checks`) to `autonomy_config` and `project_snapshot` to `autonomy_snapshot`, with no behavior
+  change; `autonomy.py` still exports the same names. Both are verifier modules and part of the trusted execution
+  identity, so the verifier digest and the execution identity change. Approvals, proof manifests and in-flight
+  autonomy sessions bound to the old identity are invalidated and must be renewed or restarted.
+
 - Count citations written in OpenSpec specifications toward citation continuity in specification review. A citation
   object such as `{"path":"app.py","revision":"<sha>"}` in an included `openspec/specs/**/spec.md` now gets a
   `cited_source_continuity` entry judged by the FAS revision rules and by endpoint identity. It is `unchanged` when the
