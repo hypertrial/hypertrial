@@ -46,6 +46,12 @@ cite intermediate revisions of `.mentat/fas.json` and `openspec/specs/*/spec.md`
   single-obligation capacity failure: if one obligation still exceeds capacity with the prior payload included, that
   failure takes the existing capacity-failure path, which blocks the session. Prior payload can cause that failure, but
   it cannot cause an oversized send.
+- Aggregate `review_final`. Aggregate jobs copy the first batch's payload, so their `Task:` line now names that
+  batch only by id. The aggregate reviewer works from `source_coverage` in its context and does not need that
+  batch's records.
+- Not changed here. Two older prompt-size gaps remain: aggregate `review_final` still carries `source_coverage` in
+  both `Task:` and the context, and `check_summary` in a `review_final_source` `Task:` line is not measured. Neither
+  is made worse by this change.
 - Reviewer instruction. The final source prompt explains `cited_content`, `cited_records`, `source_batch.records.prior`,
   the unavailable entries and the omitted entry.
 

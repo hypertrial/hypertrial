@@ -458,8 +458,9 @@ PRIOR_BYTES = 96_000
 FINAL_SOURCE_NOTE = (
     " cited_source_continuity entries with status changed carry cited_content (the cited specification text) or"
     " cited_records (the cited FAS requirements and claims) at the cited endpoint; unverified entries are gaps."
-    " source_batch.records.prior holds the immediately previous version of each revised requirement or claim, with"
-    " its spec_content for a requirement, so check that the revision does not weaken established intent. A prior"
+    " source_batch.records.prior holds the previous version of each revised requirement or claim and, for a"
+    " requirement, the spec text at the newest FAS commit holding it (it can predate later spec-only edits); check"
+    " that the revision does not weaken established intent. A prior"
     " entry with status unavailable, whose spec text is omitted with a reason, or an omitted entry counting prior"
     " records dropped for the byte budget, is a gap to assess independently."
 )
