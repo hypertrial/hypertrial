@@ -95,6 +95,9 @@ def attach_cited_content(repo: Path, continuity: list[dict], payload: dict, room
     """
     if payload.get("kind") not in {"review_spec", "review_final_source"}:
         return
+    if payload["kind"] == "review_final_source" and isinstance(payload.get("source_batch"), dict):
+        # The source batch is carried in the context but is charged to neither the caller's used nor reserved.
+        room -= len(json.dumps(payload["source_batch"], ensure_ascii=True))
     for item in continuity:
         path = item["path"]
         if (item["status"] != "changed" or item.get("ancestor") is not True

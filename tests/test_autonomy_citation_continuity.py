@@ -669,3 +669,39 @@ def test_cited_fas_nesting_bound_is_enforced_exactly(history, tmp_path):
         assert ('cited_records' in rows[0]) is accepted, depth_below
         if not accepted:
             assert rows[0]['status'] == 'unverified' and rows[0]['reason'] == 'cited content unavailable'
+
+
+def test_final_source_context_carries_changed_cited_fas_records(history, tmp_path):
+    repo, fas, old, _ = history
+    rid, cited, intermediate, head = _cite_fas_record_then_correct(repo, fas)
+    record = dict(fas['requirements'][0], citations=[{'path': '.mentat/fas.json', 'revision': cited}, 'src.py'])
+    batch = {'id': 'batch', 'obligations': [
+        {'path': 'src.py', 'mode': 'current-source', 'base_surface': None, 'current_surface': None}],
+        'records': {'base': {'requirements': [], 'claims': []},
+                    'current': {'requirements': [record], 'claims': []}}}
+    data = context(repo, tmp_path, head, {'kind': 'review_final_source', 'targetfiles': ['src.py'],
+                                          'proposal': {'parent': old}, 'source_batch': batch})
+    item = _cited_row(data, '.mentat/fas.json')
+    assert item['cited_revision'] == cited and item['status'] == 'changed' and item['ancestor'] is True
+    assert item['cited_records'] == {'requirements': [
+        {'id': rid, 'statement': 'predecessor statement', 'citations': []}], 'claims': []}
+    assert 'cited_content' not in item
+
+
+def test_large_source_batch_sheds_cited_spec_instead_of_exceeding_context(history, tmp_path):
+    repo, fas, old, _ = history
+    (repo / 'big.py').write_text('# large source\n' + 'b' * 200_000)
+    parent = commit(repo, 'large source base')
+    cited, intermediate, head = _cite_spec_then_correct(repo, fas, parent, 'y' * 240_000, 'corrected requirement\n')
+    record = dict(fas['requirements'][-1], statement='r' * 150_000,
+                  citations=[fas['requirements'][-1]['citations'][0], 'big.py'])
+    batch = {'id': 'batch', 'obligations': [
+        {'path': 'big.py', 'mode': 'current-source', 'base_surface': None, 'current_surface': None}],
+        'records': {'base': {'requirements': [], 'claims': []},
+                    'current': {'requirements': [record], 'claims': []}}}
+    data = context(repo, tmp_path, head, {'kind': 'review_final_source', 'targetfiles': ['big.py'],
+                                          'proposal': {'parent': parent}, 'source_batch': batch})
+    item = _cited_row(data, 'openspec/specs/app/spec.md')
+    assert item['status'] == 'unverified' and item['reason'] == 'context budget exhausted'
+    assert 'cited_content' not in item
+    assert len(json.dumps(data, ensure_ascii=True)) <= 500_000

@@ -20,6 +20,9 @@ OUTPUT_INSTRUCTIONS += (
 def prompt_task(payload: dict) -> str:
     """Separate feedback from the task descriptor without changing its contents."""
     task = dict(payload)
+    if isinstance(task.get("source_batch"), dict):
+        # The batch and its prior payload are sent once, in SOURCE_CONTEXT_JSON; the task names it by id.
+        task["source_batch"] = {"id": task["source_batch"]["id"]}
     feedback = {key: task.pop(key) for key in ("feedback", "human_feedback", "cited_evidence") if key in task}
     result = f"Task: {json.dumps(task)}\n"
     if feedback:
@@ -457,7 +460,8 @@ FINAL_SOURCE_NOTE = (
     " cited_records (the cited FAS requirements and claims) at the cited endpoint; unverified entries are gaps."
     " source_batch.records.prior holds the immediately previous version of each revised requirement or claim, with"
     " its spec_content for a requirement, so check that the revision does not weaken established intent. A prior"
-    " entry with status unavailable, or whose spec text is omitted with a reason, is a gap to assess independently."
+    " entry with status unavailable, whose spec text is omitted with a reason, or an omitted entry counting prior"
+    " records dropped for the byte budget, is a gap to assess independently."
 )
 
 
@@ -479,6 +483,8 @@ def _spec_text(repo: Path, revision: str, spec_path: object) -> dict:
     """Return the requirement's spec text at revision, or the reason it is unavailable or omitted."""
     if not isinstance(spec_path, str):
         return {"reason": "prior record has no spec_path"}
+    if not spec_path.startswith("openspec/specs/"):
+        return {"reason": "prior spec_path is outside openspec/specs/"}
     try:
         safe_relative_path(spec_path)
         raw = gitio.read_file(repo, revision, spec_path)

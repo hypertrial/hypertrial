@@ -6,8 +6,11 @@
   cited specification text or FAS records of changed citations (`cited_content`, `cited_records`), as already happened for
   specification reviews. Each requirement or claim revised to version 2 or later also gets its immediately previous version,
   found by its `previous_digest` in the session's FAS commits, as `source_batch.records.prior` with that version's spec
-  text. Prior payload is capped at 96,000 bytes per plan; unavailable or over-budget entries are reported with a reason and
-  never block the session. Plans without revisions are unchanged. See `docs/decisions/final-source-prior-records.md`.
+  text. Prior payload is capped at 96,000 bytes per plan. Unavailable or over-budget entries are reported with a reason
+  and do not raise, but a single-obligation batch that still exceeds capacity blocks the session as before. Sessions with
+  revisions get new plan, batch and review cohort ids. The final source prompt now names the source batch once in its
+  task; jobs recorded before this change fail prompt validation and must be re-run. Plans without revisions keep their
+  plan id. See `docs/decisions/final-source-prior-records.md`.
 
 - In local trials (`trial-run`) only, stop reviewers deferring solely because a claim proof gap (a claim that is
   unattempted, unsupported, lacks a `formal_contract`, or is outside the trusted source verifier's language) is unproved.
