@@ -7,6 +7,8 @@ uv sync --locked --extra polaris
 scripts/verify
 ```
 
+`make help` lists the Make targets that wrap these commands.
+
 Every PR and push also requires the real protected Linux checker gate on the
 dedicated local worker. After provisioning that worker as described in
 [the checker setup](docs/proofs.md#environment-and-contract), run this command
