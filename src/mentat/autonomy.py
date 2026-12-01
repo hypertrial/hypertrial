@@ -3053,7 +3053,7 @@ class Coordinator:
         local = self.local_trial is not None
         common = f"Mentat {job['loop'].upper()} {kind}. Session head {session['head']}; session base {session['base']}; task input revision {input_revision}. {_OUTPUT_INSTRUCTIONS}\n{autonomy_final_review.prompt_task(prompt_payload)}"
         if scope is not None:
-            common += "The correction_scope in SOURCE_CONTEXT_JSON is the editable envelope; all other context is read-only and outside dependencies must be deferred.\n"
+            common += f"The correction_scope in SOURCE_CONTEXT_JSON is the editable envelope: its files, and in {FAS_PATH} only the records it lists. All other context is read-only and outside dependencies must be deferred.\n"
         common += autonomy_final_review.reviewer_note(kind, local)
         if kind in {"generate_spec", "generate_verification", "investigate_defect"}:
             common += (
