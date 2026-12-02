@@ -74,6 +74,7 @@ VERIFIER_MODULES = (
     "proof_lean",
     "qualification",
     "records",
+    "report_html",
     "runner",
     "source_verify",
     "spec_review",

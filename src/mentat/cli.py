@@ -73,6 +73,7 @@ TimeLimit = Annotated[
     int,
     typer.Option("--time", callback=_time_limit_value, help="Time limit in seconds for a local analysis, 60 to 3600."),
 ]
+NoOpen = Annotated[bool, typer.Option("--no-open", help="Do not open the local analysis report in a browser.")]
 
 
 def _version(value: bool) -> None:
@@ -93,6 +94,7 @@ def configure(
     ] = None,
     cost_cap: CostCap = 2.0,
     time_limit: TimeLimit = 1800,
+    no_open: NoOpen = False,
 ) -> None:
     """Analyze this Git repository when no subcommand is given."""
     xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
@@ -103,9 +105,10 @@ def configure(
         "state_explicit": state is not None,
     }
     if ctx.invoked_subcommand is None:
-        raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit))
-    if _given(ctx, "cost_cap") or _given(ctx, "time_limit"):
-        raise typer.BadParameter("pass --cost-cap/--time after `check`, or with no subcommand")
+        raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit,
+                                           open_report=not no_open))
+    if _given(ctx, "cost_cap") or _given(ctx, "time_limit") or _given(ctx, "no_open"):
+        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand")
 
 
 def _given(ctx: typer.Context, name: str) -> bool:
@@ -114,9 +117,11 @@ def _given(ctx: typer.Context, name: str) -> bool:
 
 
 @app.command("check")
-def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800) -> None:
+def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
+                     no_open: NoOpen = False) -> None:
     """Analyze this Git repository, as bare mentat does."""
-    raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit))
+    raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit,
+                                       open_report=not no_open))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:
