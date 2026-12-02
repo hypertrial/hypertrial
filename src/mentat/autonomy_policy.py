@@ -258,7 +258,7 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
     return config
 
 
-def pin_local_trial_policy(store, repo: Path, local_trial: dict) -> dict:
+def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_configured_checks: bool = False) -> dict:
     """Atomically pin one local trial without a controller source checkout."""
     from .autonomy_runtime import git
     from .autonomy_worker import packaged_profile_identity
@@ -274,7 +274,9 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict) -> dict:
         raise ValueError("trial state must be outside the repository")
     config = local_trial_config(repo, head)
     local, worker = minimum_gates(repo)
-    if config["local_checks"] != local or config["worker_checks"] != worker:
+    if trust_configured_checks:
+        local, worker = copy.deepcopy(config["local_checks"]), copy.deepcopy(config["worker_checks"])
+    elif config["local_checks"] != local or config["worker_checks"] != worker:
         raise ValueError("configured checks require explicit trusted policy")
     minimum = minimum_source_checks(repo)
     if any(item not in config["source_checks"] for item in minimum):

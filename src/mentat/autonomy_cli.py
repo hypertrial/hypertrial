@@ -50,21 +50,31 @@ def _store(ctx: typer.Context, repo: Path) -> Store:
     return Store(state_path(repo.resolve(), ctx.obj["state"]))
 
 
-def _trial_store(ctx: typer.Context, repo: Path) -> Store:
-    if not ctx.obj["state_explicit"]:
-        raise ValueError("trial-run requires an explicit private --state directory per request")
-    path = state_path(repo, ctx.obj["state"])
-    root = Path(ctx.obj["state"]).expanduser().resolve()
+def private_directory(path: Path) -> Path:
+    """Create a directory only the operator can access, and refuse one that is shared."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("trial state must be owned by the operator and inaccessible to other users")
+    return path
+
+
+def private_store(state: Path, repo: Path) -> Store:
+    path = state_path(repo, state)
+    root = Path(state).expanduser().resolve()
     for directory in (root, path.parent.parent, path.parent):
-        directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("trial state must be owned by the operator and inaccessible to other users")
+        private_directory(directory)
     if path.exists() or path.is_symlink():
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ValueError("unsafe trial database")
     return Store(path)
+
+
+def _trial_store(ctx: typer.Context, repo: Path) -> Store:
+    if not ctx.obj["state_explicit"]:
+        raise ValueError("trial-run requires an explicit private --state directory per request")
+    return private_store(ctx.obj["state"], repo)
 
 
 def register(app: typer.Typer) -> None:

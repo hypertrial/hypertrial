@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the local `mentat` command: bare `mentat` or `mentat check` snapshots the current Git repository, runs one bounded analysis session with the autonomy coordinator under a dollar cap (`--cost-cap`, default 2.0) and time limit (`--time`, 60 to 3600 seconds, default 1800), and prints a short summary. Local runs use the Responses backend only, never publish, and discover the repository's own test command (Makefile, pytest, unittest or npm) as the pinned local checks. The new `pricing`, `check_discovery` and `local_command` modules are verifier modules and trusted execution sources, and a failed billed Responses call now reports its usage. The verifier digest and execution identity change, so approvals, proof manifests and in-flight autonomy sessions bound to the old identity are invalidated and must be renewed or restarted.
+
 - Move the controller's workspace configuration helpers (`MODEL`, `default_config`, `validate_config`,
   `validate_source_checks`) to `autonomy_config` and `project_snapshot` to `autonomy_snapshot`, with no behavior
   change; `autonomy.py` still exports the same names. Both are verifier modules and part of the trusted execution

@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -39,6 +40,9 @@ class FakeSocket:
 
     def close(self):
         self.calls.append("close")
+
+    def settimeout(self, value):
+        self.calls.append(("settimeout", value))
 
 
 def completed(model=_MODEL, text=None):
@@ -206,6 +210,100 @@ def test_response_identity_is_required(fake_http, tmp_path, change):
     assert not list((tmp_path / "out").glob("responses-*"))
 
 
+def test_failed_call_after_a_billed_response_reports_its_usage(fake_http, tmp_path):
+    response = completed()
+    response.pop("id")
+    fake_http["script"].append(FakeResponse(200, response))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["events"] == []
+    assert result["usage"] == {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+
+
+def test_failed_call_without_a_response_reports_no_usage(fake_http, tmp_path):
+    fake_http["script"].append(FakeResponse(400, {"error": {"code": "invalid_request_error", "message": "bad input"}}))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["usage"] is None
+
+
+def test_malformed_200_body_is_billed_but_its_usage_is_unknown(fake_http, tmp_path):
+    fake_http["script"].append(FakeResponse(200, b"not json at all"))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["usage"] is None
+    assert result["usage_unknown"] is True
+
+
+def test_oversize_200_body_is_billed_but_its_usage_is_unknown(fake_http, tmp_path):
+    fake_http["script"].append(FakeResponse(200, b"x" * (OUTPUT_LIMIT + 1)))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and "size limit" in result["error"]
+    assert result["usage_unknown"] is True
+
+
+class BrokenBody(FakeResponse):
+    def __init__(self, status, error):
+        super().__init__(status, b"")
+        self._error = error
+
+    def read(self, amount=-1):
+        raise self._error
+
+
+@pytest.mark.parametrize("error", [http.client.IncompleteRead(b"partial"), ConnectionResetError("reset by peer")])
+def test_body_read_failure_after_a_200_is_billed_unknown_and_never_retried(fake_http, tmp_path, error):
+    fake_http["script"].append(BrokenBody(200, error))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["usage_unknown"] is True
+    assert len(fake_http["requests"]) == 1
+
+
+def test_200_without_usage_that_fails_to_parse_is_flagged_usage_unknown(fake_http, tmp_path):
+    response = completed(text="not an answer")
+    response.pop("usage")
+    fake_http["script"].append(FakeResponse(200, response))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["usage_unknown"] is True
+
+
+def test_connect_uses_a_short_timeout_and_reads_get_the_remaining_budget(fake_http, tmp_path, monkeypatch):
+    seen = []
+    make = autonomy_responses._connection
+    monkeypatch.setattr(autonomy_responses, "_connection", lambda timeout: (seen.append(timeout), make(timeout))[1])
+    fake_http["script"].append(FakeResponse(200, completed()))
+    result = autonomy_responses.ResponsesAgent().run(tmp_path, JOB, tmp_path / "out", timeout_seconds=600)
+    assert result["status"] == "succeeded"
+    assert seen and seen[0] == 30
+    assert ("settimeout", pytest.approx(600, abs=5)) in [call for call in fake_http["sockets"][0].calls]
+
+
+def test_reset_while_reading_a_non_200_body_still_retries(fake_http, tmp_path, pauses):
+    fake_http["script"].extend([BrokenBody(500, ConnectionResetError("reset by peer")), FakeResponse(200, completed())])
+    result = run_job(tmp_path)
+    assert result["status"] == "succeeded"
+    assert len(fake_http["requests"]) == 2 and len(pauses) == 1
+
+
+def test_unpriceable_model_is_flagged_usage_unknown(fake_http, tmp_path):
+    fake_http["script"].append(FakeResponse(200, completed(model="gpt-5.5")))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and "does not match" in result["error"]
+    assert result["usage_unknown"] is True
+
+
+def test_unconfirmed_reasoning_effort_is_flagged_usage_unknown(fake_http, tmp_path):
+    response = completed()
+    response["reasoning"] = {"effort": "low"}
+    fake_http["script"].append(FakeResponse(200, response))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["usage_unknown"] is True
+
+
+def test_oversize_error_body_is_not_billed(fake_http, tmp_path):
+    fake_http["script"].append(FakeResponse(400, b"x" * (OUTPUT_LIMIT + 1)))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and "size limit" in result["error"]
+    assert "usage_unknown" not in result
+
+
 @pytest.mark.parametrize("status, payload", [
     (400, {"error": {"code": "invalid_request_error", "message": "bad input"}}),
     (200, {"id": "resp_2", "status": "incomplete", "model": _MODEL, "incomplete_details": {"reason": "max_output_tokens"}, "output": []}),
@@ -311,6 +409,7 @@ def test_cancel_during_retry_pause_stops_retrying(fake_http, tmp_path):
     ])
     result = run_job(tmp_path, agent=agent)
     assert result["status"] == "failed" and result["error"] == "operation cancelled"
+    assert result["cancelled"] is True
     assert len(fake_http["requests"]) == 1
 
 
@@ -319,6 +418,7 @@ def test_cancel_before_send_makes_no_request(fake_http, tmp_path):
     agent.cancel_all()
     result = run_job(tmp_path, agent=agent)
     assert result["status"] == "failed" and result["error"] == "operation cancelled"
+    assert result["cancelled"] is True
     assert fake_http["requests"] == []
 
 
@@ -327,9 +427,28 @@ def test_cancel_shuts_down_active_socket(fake_http, tmp_path):
     fake_http["on_response"] = agent.cancel_all
     fake_http["script"].append(OSError("socket closed"))
     result = run_job(tmp_path, agent=agent)
-    assert result["status"] == "failed" and result["error"] == "operation cancelled"
+    assert result["status"] == "failed" and result["error"] == "socket closed" and result["cancelled"] is True
+
+
+def test_incomplete_200_processed_after_cancel_keeps_its_real_message(fake_http, tmp_path):
+    agent = autonomy_responses.ResponsesAgent()
+    fake_http["on_response"] = agent.cancel_all
+    incomplete = {"id": "resp_2", "status": "incomplete", "model": _MODEL,
+                  "incomplete_details": {"reason": "max_output_tokens"}, "output": [],
+                  "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}}
+    fake_http["script"].append(FakeResponse(200, incomplete))
+    result = run_job(tmp_path, agent=agent)
+    assert result["status"] == "failed" and "response incomplete" in result["error"]
+    assert "cancelled" not in result
     [sock] = fake_http["sockets"]
     assert ("shutdown", socket.SHUT_RDWR) in sock.calls and "close" in sock.calls
+
+
+def test_genuine_socket_error_without_a_cancel_is_not_flagged_cancelled(fake_http, tmp_path):
+    fake_http["script"].append(OSError("socket closed"))
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and result["error"] == "socket closed"
+    assert "cancelled" not in result
 
 
 def test_cancel_during_connect_is_not_ignored(fake_http, tmp_path):
@@ -338,6 +457,7 @@ def test_cancel_during_connect_is_not_ignored(fake_http, tmp_path):
     fake_http["script"].append(FakeResponse(200, completed()))
     result = run_job(tmp_path, agent=agent)
     assert result["status"] == "failed" and result["error"] == "operation cancelled"
+    assert result["cancelled"] is True
     assert fake_http["requests"] == []
 
 
@@ -347,6 +467,7 @@ def test_cancel_after_response_writes_no_artifacts(fake_http, tmp_path):
     fake_http["script"].append(FakeResponse(200, completed()))
     result = run_job(tmp_path, agent=agent)
     assert result["status"] == "failed" and result["error"] == "operation cancelled"
+    assert result["cancelled"] is True
     assert list((tmp_path / "out").iterdir()) == []
 
 
