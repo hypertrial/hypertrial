@@ -1036,6 +1036,12 @@
       "reason": "Awaiting independently reviewed source correspondence."
     },
     {
+      "path": "src/mentat/report_html.py",
+      "status": "unexamined",
+      "requirement_ids": [],
+      "reason": "New module for the local HTML report rendered from report.json; awaits independently reviewed source correspondence and verification. No formal proof is claimed."
+    },
+    {
       "path": "src/mentat/runner.py",
       "status": "gap",
       "requirement_ids": [],

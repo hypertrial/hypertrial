@@ -20,7 +20,7 @@ def _python(code, *, package_root, env=None):
     ).stdout.strip()
 
 
-@pytest.mark.parametrize("helper", ["autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_config.py", "autonomy_snapshot.py", "local_command.py", "local_report.py", "check_discovery.py", "pricing.py"])
+@pytest.mark.parametrize("helper", ["autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_config.py", "autonomy_snapshot.py", "local_command.py", "local_report.py", "report_html.py", "check_discovery.py", "pricing.py"])
 def test_execution_identity_tracks_trusted_helper_and_rejects_loaded_drift(tmp_path, helper):
     package = tmp_path / "mentat"
     shutil.copytree(Path(mentat.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__"))

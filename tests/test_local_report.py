@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mentat import local_command, local_report
+from mentat import local_command, local_report, report_html
 from mentat.check_discovery import NO_CHECKS
 
 ZERO_COST = {"cap": 2.0, "spent": 0.0, "calls": 0, "unmetered": 0, "cancelled": 0, "failed": 0, "in_flight": 0,
@@ -96,6 +96,20 @@ def test_a_bug_without_a_verified_location_is_keyed_by_its_summary(checkout):
 
     (bug,) = report["bugs"]
     assert bug["location"] is None and bug["id"] == "B-" + digest("nowhere specific")
+    assert {"source": "unverified_location", "summary": f"bug location not verified: {bug['id']}"} in report["gaps"]
+
+
+def test_a_tracked_symlink_is_not_a_bug_location(checkout):
+    repo, commit = checkout
+    os.symlink("app.py", repo / "link.py")
+    git(repo, "add", "link.py")
+    git(repo, "commit", "-qm", "link")
+    link_commit = git(repo, "rev-parse", "HEAD").strip()
+
+    report = build_for((repo, link_commit), events=[domain("ev-1", "Bug", "link.py:1")])
+
+    (bug,) = report["bugs"]
+    assert bug["location"] is None
     assert {"source": "unverified_location", "summary": f"bug location not verified: {bug['id']}"} in report["gaps"]
 
 
@@ -482,6 +496,7 @@ def test_report_is_written_private_excluded_once_and_checked_by_git(checkout, tm
     assert exclude.count(".mentat/report.json") == 1 and exclude.count(".mentat/report.html") == 1
     assert json.loads((repo / ".mentat" / "report.json").read_text())["schema_version"] == 1
     assert git(repo, "check-ignore", ".mentat/.report.json.abc123").strip() == ".mentat/.report.json.abc123"
+    assert git(repo, "check-ignore", ".mentat/.report.html.abc123").strip() == ".mentat/.report.html.abc123"
     assert stat.S_IMODE((cache / "last-report.json").stat().st_mode) == 0o600
     assert stat.S_IMODE((run / "report.json").stat().st_mode) == 0o600
     assert git(repo, "status", "--porcelain") == ""
@@ -532,6 +547,96 @@ def test_symlinked_report_is_refused_and_the_target_is_untouched(checkout, tmp_p
         local_report.write(build_for(checkout), toplevel=repo, cache=cache, run=cache / "run")
 
     assert outside.read_text() == "keep"
+
+
+def test_report_html_is_rendered_from_the_json_beside_it(checkout, tmp_path):
+    repo, _ = checkout
+    cache = tmp_path / "state"
+    cache.mkdir()
+    (cache / "run").mkdir()
+
+    local_report.write(build_for(checkout), toplevel=repo, cache=cache, run=cache / "run")
+
+    page = repo / ".mentat" / "report.html"
+    rendered = json.loads((repo / ".mentat" / "report.json").read_text())
+    assert page.read_text(encoding="utf-8") == report_html.render(rendered)
+    assert stat.S_IMODE(page.stat().st_mode) == 0o644
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_symlinked_html_report_is_refused_before_anything_is_written(checkout, tmp_path):
+    repo, _ = checkout
+    (repo / ".mentat").mkdir()
+    outside = tmp_path / "outside.html"
+    outside.write_text("keep")
+    (repo / ".mentat" / "report.html").symlink_to(outside)
+    cache = tmp_path / "state"
+    cache.mkdir()
+    (cache / "run").mkdir()
+
+    with pytest.raises(ValueError, match="report.html must not be a symbolic link"):
+        local_report.write(build_for(checkout), toplevel=repo, cache=cache, run=cache / "run")
+
+    assert outside.read_text() == "keep"
+    assert not (repo / ".mentat" / "report.json").exists()
+    assert not (cache / "last-report.json").exists()
+    assert list((cache / "run").iterdir()) == []
+
+
+def test_a_rendering_failure_keeps_the_json_and_removes_the_stale_page(checkout, tmp_path, monkeypatch):
+    repo, _ = checkout
+    cache = tmp_path / "state"
+    cache.mkdir()
+    (cache / "run").mkdir()
+    (repo / ".mentat").mkdir()
+    (repo / ".mentat" / "report.html").write_text("old page")
+
+    def broken(report):
+        raise KeyError("/Users/example/secret")
+
+    monkeypatch.setattr(report_html, "render", broken)
+    with pytest.raises(local_report.PageError, match="^KeyError$"):
+        local_report.write(build_for(checkout), toplevel=repo, cache=cache, run=cache / "run")
+
+    assert json.loads((repo / ".mentat" / "report.json").read_text())["schema_version"] == 1
+    assert not (repo / ".mentat" / "report.html").exists()
+
+
+def test_last_report_advances_only_after_the_repository_report_is_written(checkout, tmp_path, monkeypatch):
+    repo, _ = checkout
+    cache = tmp_path / "state"
+    cache.mkdir()
+    (cache / "run").mkdir()
+    local_report.write(build_for(checkout), toplevel=repo, cache=cache, run=cache / "run")
+    kept = (cache / "last-report.json").read_bytes()
+    real_atomic = local_report._atomic
+
+    def denied(path, text, mode):
+        if path == repo / ".mentat" / "report.json":
+            raise PermissionError(13, "Permission denied")
+        real_atomic(path, text, mode)
+
+    monkeypatch.setattr(local_report, "_atomic", denied)
+    with pytest.raises(PermissionError):
+        local_report.write(build_for(checkout, status="partial"), toplevel=repo, cache=cache, run=cache / "run")
+
+    assert (cache / "last-report.json").read_bytes() == kept
+
+
+def test_a_page_that_cannot_be_encoded_keeps_the_json_and_leaves_no_temporary_file(checkout, tmp_path):
+    repo, _ = checkout
+    cache = tmp_path / "state"
+    cache.mkdir()
+    (cache / "run").mkdir()
+    report = build_for(checkout)
+    report["verdict"]["summary"] = "lone \ud800 surrogate"
+
+    with pytest.raises(local_report.PageError, match="^UnicodeEncodeError$"):
+        local_report.write(report, toplevel=repo, cache=cache, run=cache / "run")
+
+    assert json.loads((repo / ".mentat" / "report.json").read_text())["schema_version"] == 1
+    assert not (repo / ".mentat" / "report.html").exists()
+    assert list((repo / ".mentat").glob(".report.html.*")) == []
 
 
 def test_symlinked_git_info_directory_is_refused(checkout, tmp_path):

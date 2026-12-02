@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import gitio
+from . import gitio, report_html
 
 SCHEMA_VERSION = 1
 INTENT_LIMIT = 64 * 1024
@@ -21,7 +21,8 @@ _SECRET_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")
 _BODY = r"[^\s'\"`,;()\[\]]*"
 # host paths never reach the report; a path may continue over one space into a token that contains a slash
 _ABSOLUTE = re.compile(rf"(?:^|(?<=[\s'\"`(\[<=,])|(?<=:)(?!//))(?:~[\w.-]*)?/{_BODY}(?: (?=[^\s'\"`,;()\[\]]*/){_BODY})*")
-_EXCLUDES = (".mentat/report.json", ".mentat/report.html", ".mentat/.report.json.*")
+_EXCLUDES = (".mentat/report.json", ".mentat/report.html", ".mentat/.report.json.*",
+             ".mentat/.report.html.*")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _CLOSING = re.compile(r"(?:^|[ \t]+)#+$")
@@ -83,7 +84,8 @@ def _location(checkout: Path, commit: str, value: object) -> str | None:
     if not line.isdecimal() or len(line) > 9 or not _safe_relative(path):
         return None
     try:
-        if _git(checkout, "cat-file", "-t", f"{commit}:{path}").strip() != b"blob":
+        mode, kind = _git(checkout, "ls-tree", commit, "--", path).split()[:2]  # a tracked symlink is mode 120000
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
             return None
         count = len(_git(checkout, "cat-file", "blob", f"{commit}:{path}").splitlines())
     except (ValueError, subprocess.SubprocessError):
@@ -381,24 +383,35 @@ def _exclude(toplevel: Path) -> None:
             handle.write(("\n" if text and not text.endswith("\n") else "") + "".join(f"{line}\n" for line in missing))
 
 
-def write(report: dict[str, Any], *, toplevel: Path, cache: Path, run: Path, keep_questions: bool = False) -> None:
-    """Write the run copy and last report in the state directory, then .mentat/report.json in the repository.
+class PageError(ValueError):
+    """report.html could not be written after report.json was; the JSON is in place."""
 
-    keep_questions is for a run that never started a session: the last report keeps the questions it had, so the
-    next run still matches their answers.
+
+def write(report: dict[str, Any], *, toplevel: Path, cache: Path, run: Path, keep_questions: bool = False) -> None:
+    """Write .mentat/report.json and report.html in the repository, and the run copy and last report in the state.
+
+    Every refusal is checked before anything is written. keep_questions is for a run that never started a session:
+    the last report keeps the questions it had, so the next run still matches their answers.
     """
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    mentat = toplevel / ".mentat"
+    if mentat.is_symlink() or (mentat.exists() and not mentat.is_dir()):
+        raise ValueError(".mentat must be a real directory in the repository, not a link or a file")
+    for name in ("report.json", "report.html"):
+        if (mentat / name).is_symlink():
+            raise ValueError(f".mentat/{name} must not be a symbolic link")
+    _exclude(toplevel)
+    mentat.mkdir(mode=0o755, exist_ok=True)
     _atomic(run / "report.json", text, 0o600)
-    last = text
+    _atomic(mentat / "report.json", text, 0o644)
+    last = text  # advanced only once the repository report is in place, so answers match what the owner saw
     if keep_questions:
         kept = (previous(cache)[0] or {}).get("questions", [])
         last = json.dumps({**report, "questions": kept}, indent=2, sort_keys=True) + "\n"
     _atomic(cache / "last-report.json", last, 0o600)
-    mentat = toplevel / ".mentat"
-    if mentat.is_symlink() or (mentat.exists() and not mentat.is_dir()):
-        raise ValueError(".mentat must be a real directory in the repository, not a link or a file")
-    mentat.mkdir(mode=0o755, exist_ok=True)
-    if (mentat / "report.json").is_symlink():
-        raise ValueError(".mentat/report.json must not be a symbolic link")
-    _exclude(toplevel)
-    _atomic(mentat / "report.json", text, 0o644)
+    try:  # a stale page never outlives a new report; the page step may fail without touching the JSON
+        (mentat / "report.html").unlink(missing_ok=True)
+        page = report_html.render(json.loads(text))
+        _atomic(mentat / "report.html", page, 0o644)
+    except Exception as exc:  # the class name only: a message can echo page text or a path
+        raise PageError(type(exc).__name__) from exc

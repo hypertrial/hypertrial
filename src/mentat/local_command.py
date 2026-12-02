@@ -10,6 +10,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -326,7 +327,7 @@ def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: boo
     return (0 if session in {"completed", "blocked"} else 2), None
 
 
-def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
+def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool) -> int:
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
@@ -354,7 +355,7 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
     messages: dict[str, str] = {}
     hosts = (toplevel, root, run, repo, Path.home())
 
-    def write_report(stop: str | None) -> bool:
+    def write_report(stop: str | None) -> tuple[bool, bool]:
         return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
                              meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts)
 
@@ -403,7 +404,8 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
     except BaseException as exc:  # every exit after the snapshot leaves a report; the exception still propagates
         write_report("interrupted" if isinstance(exc, KeyboardInterrupt) else f"unexpected error ({type(exc).__name__})")
         raise
-    wrote = write_report(_stop_reason(code, session["status"], meter, interrupted=interrupted.is_set(), timed_out=timed))
+    wrote, page = write_report(_stop_reason(code, session["status"], meter, interrupted=interrupted.is_set(),
+                                            timed_out=timed))
     typer.echo(f"Session {status}")
     typer.echo(f"{len(result['requirements'])} requirements; {len(result['claims'])} claims; "
                f"{len(result['jobs'])} jobs")
@@ -416,6 +418,10 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
     typer.echo(f"State: {run}")
     if wrote:
         typer.echo("Report: .mentat/report.json")
+    if page:
+        typer.echo("Report: .mentat/report.html")
+        if open_report and sys.stdout.isatty():
+            _open_report(toplevel / ".mentat" / "report.html")
     partial = _partial_line(meter)
     if partial:
         typer.echo(partial, err=True)
@@ -425,6 +431,21 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
     if message:
         typer.echo(message, err=True)
     return code
+
+
+def _open_report(path: Path) -> None:
+    """Launch the platform opener without waiting for it, so no text browser can hold the terminal."""
+    if sys.platform == "darwin":
+        opener = "open"
+    elif (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+        opener = "xdg-open"
+    else:
+        return
+    try:
+        subprocess.Popen([opener, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        typer.echo("mentat: could not open .mentat/report.html in a browser", err=True)
 
 
 def _stop_reason(code: int, session: str, meter: _CostCap, *, interrupted: bool, timed_out: bool) -> str | None:
@@ -460,8 +481,9 @@ def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading
 
 def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: _CostCap,
                   stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
-                  messages: dict[str, str], hosts: tuple[Path, ...]) -> bool:
-    """Write this run's report. A failure prints one warning and never changes the exit code."""
+                  messages: dict[str, str], hosts: tuple[Path, ...]) -> tuple[bool, bool]:
+    """Write this run's report; returns (report.json written, report.html written). A failure prints one warning
+    and never changes the exit code."""
     try:
         raw = projection = None
         try:
@@ -477,10 +499,13 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
             messages=messages, hosts=hosts)
         local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None)
-        return True
+        return True, True
+    except local_report.PageError as exc:  # report.json is in place; only the page failed
+        typer.echo(f"mentat: report.html not written: {exc}", err=True)
+        return True, False
     except Exception as exc:
         typer.echo(f"mentat: report not written: {_describe(exc)}", err=True)
-        return False
+        return False, False
 
 
 def _describe(exc: BaseException) -> str:
@@ -492,10 +517,10 @@ def _describe(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def run(state: Path, *, cost_cap: float, seconds: int) -> int:
+def run(state: Path, *, cost_cap: float, seconds: int, open_report: bool = False) -> int:
     """Analyze the current repository and return the process exit code."""
     try:
-        return _analyze(state, cost_cap, seconds)
+        return _analyze(state, cost_cap, seconds, open_report)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

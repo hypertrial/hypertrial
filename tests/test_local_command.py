@@ -5,20 +5,23 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from mentat import local_command, local_report
+from mentat import local_command, local_report, report_html
 from mentat.autonomy_cli import private_store
 from mentat.autonomy_config import MODEL, default_config, validate_config
 from mentat.autonomy_policy import pin_local_trial_policy
@@ -366,6 +369,120 @@ def test_concurrent_calls_overshoot_only_by_the_worker_slots():
 
 
 # End-to-end runs with a fake agent
+
+@pytest.fixture
+def launches(monkeypatch):
+    """Records each opener launch on a macOS-like platform; every other process and lookup runs for real."""
+    state = SimpleNamespace(launched=[], xdg=True, error=None)
+    real_popen, real_which = subprocess.Popen, shutil.which
+
+    def popen(args, **kwargs):
+        if args[0] in ("open", "xdg-open"):
+            if state.error is not None:
+                raise state.error
+            state.launched.append((args, kwargs))
+            return None
+        return real_popen(args, **kwargs)
+
+    def which(name, *args, **kwargs):
+        if name == "xdg-open":
+            return "/usr/bin/xdg-open" if state.xdg else None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(shutil, "which", which)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    return state
+
+
+def test_the_report_opens_once_on_a_terminal_and_is_named_in_the_output(project, home, tmp_path, monkeypatch,
+                                                                         capsys, launches):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True)
+
+    out, err = capsys.readouterr()
+    assert "Report: .mentat/report.json" in out and "Report: .mentat/report.html" in out
+    ((args, kwargs),) = launches.launched
+    assert args == ["open", str(project / ".mentat" / "report.html")]
+    assert kwargs["start_new_session"] is True and kwargs["stdin"] == subprocess.DEVNULL
+
+
+def test_no_open_or_no_terminal_never_launches_the_opener(project, home, tmp_path, monkeypatch, capsys, launches):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True)
+
+    assert launches.launched == []
+
+
+@pytest.mark.parametrize(("platform", "env", "xdg", "opener"), [
+    ("linux", {"TERM": "xterm"}, True, None),
+    ("linux", {"DISPLAY": ":0"}, True, "xdg-open"),
+    ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, True, "xdg-open"),
+    ("linux", {"DISPLAY": ":0"}, False, None),
+    ("linux", {"TERM": "xterm", "DISPLAY": ":0"}, False, None),
+    ("darwin", {"TERM": "xterm"}, True, "open"),
+])
+def test_a_browser_opens_on_a_terminal_only_with_a_desktop_opener(project, home, tmp_path, monkeypatch, capsys,
+                                                                  launches, platform, env, xdg, opener):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    launches.xdg = xdg
+
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True)
+
+    if opener is None:
+        assert launches.launched == []
+    else:
+        ((args, _),) = launches.launched
+        assert args[0] == opener and args[1] == str(project / ".mentat" / "report.html")
+
+
+def test_a_failed_page_keeps_the_json_and_removes_the_old_page_with_one_warning(project, home, tmp_path, monkeypatch,
+                                                                               capsys, launches):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "report.html").write_text("old page")
+
+    def broken(report):
+        raise KeyError("/Users/example/secret")
+
+    monkeypatch.setattr(report_html, "render", broken)
+    result = runner.invoke(app, ["--state", str(tmp_path / "state"), "check"])
+
+    assert result.exit_code == 0, result.output
+    assert "Report: .mentat/report.json" in result.stdout
+    assert "report.html" not in result.stdout
+    assert result.stderr == "mentat: report.html not written: KeyError\n"
+    assert not (project / ".mentat" / "report.html").exists()
+    assert json.loads((project / ".mentat" / "report.json").read_text())["schema_version"] == 1
+    assert launches.launched == []
+
+
+@pytest.mark.parametrize("error", [OSError("no opener"), PermissionError(13, "denied")])
+def test_an_opener_error_warns_once_on_stderr_and_keeps_the_exit_code(project, home, tmp_path, monkeypatch, capsys,
+                                                                      launches, error):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    state = tmp_path.resolve() / "state"
+    expected = local_command.run(state, cost_cap=2.0, seconds=1800, open_report=False)
+    capsys.readouterr()
+    launches.error = error
+
+    code = local_command.run(state, cost_cap=2.0, seconds=1800, open_report=True)
+
+    _, err = capsys.readouterr()
+    assert code == expected == 0
+    assert err == "mentat: could not open .mentat/report.html in a browser\n"
+
 
 def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_path, monkeypatch, capsys):
     use_agent(monkeypatch, lambda: succeeded(LARGE))
@@ -887,8 +1004,8 @@ def test_missing_gitlink_and_replaced_file_are_labelled_gaps(project, tmp_path):
 def recorded(monkeypatch):
     calls = []
 
-    def fake(state, *, cost_cap, seconds):
-        calls.append((state, cost_cap, seconds))
+    def fake(state, *, cost_cap, seconds, open_report):
+        calls.append((state, cost_cap, seconds, open_report))
         return 0
 
     monkeypatch.setattr(local_command, "run", fake)
@@ -898,19 +1015,25 @@ def recorded(monkeypatch):
 def test_bare_mentat_runs_the_analysis_with_defaults(home, recorded):
     result = runner.invoke(app, [])
     assert result.exit_code == 0, result.output
-    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800)]
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, True)]
 
 
 def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
     result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "0.5", "--time", "600"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(tmp_path, 0.5, 600)]
+    assert recorded == [(tmp_path, 0.5, 600, True)]
 
 
 def test_root_flags_apply_to_bare_mentat(home, recorded):
     result = runner.invoke(app, ["--cost-cap", "3", "--time", "120"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120)]
+    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120, True)]
+
+
+def test_no_open_turns_the_browser_off_for_bare_mentat_and_check(home, recorded, tmp_path):
+    assert runner.invoke(app, ["--no-open"]).exit_code == 0
+    assert runner.invoke(app, ["--state", str(tmp_path), "check", "--no-open"]).exit_code == 0
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, False), (tmp_path, 2.0, 1800, False)]
 
 
 def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
@@ -922,11 +1045,12 @@ def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
     ["--cost-cap", "3", "check"],
     ["--time", "120", "claims", "--help"],
     ["--cost-cap", "3", "spec", "--help"],
+    ["--no-open", "spec", "--help"],
 ])
 def test_run_flags_with_a_subcommand_are_rejected(home, recorded, args):
     result = runner.invoke(app, args)
     assert result.exit_code == 2
-    assert "pass --cost-cap/--time after `check`" in result.output
+    assert "pass --cost-cap/--time/--no-open after `check`" in result.output
     assert recorded == []
 
 
