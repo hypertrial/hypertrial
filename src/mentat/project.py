@@ -64,6 +64,7 @@ VERIFIER_MODULES = (
     "evidence_report",
     "gitio",
     "local_command",
+    "local_report",
     "pricing",
     "process",
     "project",

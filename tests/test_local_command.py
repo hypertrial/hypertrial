@@ -1,20 +1,24 @@
 """Bare `mentat` and `mentat check`, exercised with a fake agent and worker. No network."""
 
+import errno
+import hashlib
 import json
 import os
 import re
 import signal
+import sqlite3
 import stat
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from mentat import local_command
+from mentat import local_command, local_report
 from mentat.autonomy_cli import private_store
 from mentat.autonomy_config import MODEL, default_config, validate_config
 from mentat.autonomy_policy import pin_local_trial_policy
@@ -301,8 +305,8 @@ def test_cost_sums_succeeded_and_failed_billed_calls():
     assert call(meter)["status"] == "succeeded"
     assert call(meter)["status"] == "failed"
     report = meter.report()
-    assert report == {"cap": 10, "spent": 0.003, "calls": 2, "unmetered": 0, "cancelled": 0, "in_flight": 0,
-                      "capped": False, "reason": None}
+    assert report == {"cap": 10, "spent": 0.003, "calls": 2, "unmetered": 0, "cancelled": 0, "failed": 1,
+                      "in_flight": 0, "capped": False, "reason": None}
     assert stops == []
 
 
@@ -322,7 +326,7 @@ def test_cap_refuses_later_calls_and_stops_the_session():
                        "model": MODEL, "backend": "responses"}
     assert agent.calls == 1
     assert meter.report() == {"cap": 0.10, "spent": 0.15, "calls": 1, "unmetered": 0, "cancelled": 0,
-                              "in_flight": 0, "capped": True, "reason": "cost cap reached"}
+                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
 
 
 def test_succeeded_call_without_usage_fails_closed():
@@ -382,7 +386,7 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
     for directory in (state, run, run / "repo", run / "state"):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert json.loads((run / "cost.json").read_text()) == {
-        "cap": 0.10, "spent": pytest.approx(0.15), "calls": 1, "unmetered": 0, "cancelled": 0, "in_flight": 0,
+        "cap": 0.10, "spent": pytest.approx(0.15), "calls": 1, "unmetered": 0, "cancelled": 0, "failed": 0, "in_flight": 0,
         "capped": True,
         "reason": "cost cap reached"}
     assert str(run) in out
@@ -946,3 +950,293 @@ def test_help_and_version_still_work():
         assert command in help_result.output
     version = runner.invoke(app, ["--version"])
     assert version.exit_code == 0 and version.output.startswith("mentat ")
+
+
+# Report on every exit path
+
+def report_of(project):
+    return json.loads((project / ".mentat" / "report.json").read_text())
+
+
+def crashing(monkeypatch, error):
+    class Crashing:
+        def __init__(self, *args, **kwargs):
+            self.stop = threading.Event()
+            self.session_id = None
+
+        def run(self):
+            raise error
+
+        def clock(self):
+            return 0.0
+
+    monkeypatch.setattr(local_command, "Coordinator", Crashing)
+
+
+def test_capped_run_writes_a_partial_report_without_host_paths(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(LARGE))
+    state = tmp_path.resolve() / "state"
+
+    code = local_command.run(state, cost_cap=0.10, seconds=1800)
+
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "Report: .mentat/report.json" in out
+    (run,) = (state / "local").glob("*/runs/*")
+    text = (project / ".mentat" / "report.json").read_text()
+    report = json.loads(text)
+    assert (report["status"], report["stop"], report["schema_version"]) == ("partial", "cost cap reached", 1)
+    assert report["cost"]["capped"] is True and report["repo"]["name"] == "project"
+    assert json.loads((run / "report.json").read_text()) == report
+    for path in (run, state, home, run / "repo", project):
+        assert str(path) not in text
+    assert "argv" not in text
+    cache = run.parent.parent
+    assert stat.S_IMODE((cache / "last-report.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((run / "report.json").stat().st_mode) == 0o600
+    assert git(project, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize(("error", "code", "stop"), [
+    (KeyboardInterrupt(), 130, "interrupted"),
+    (RuntimeError("boom"), 2, "unexpected error (RuntimeError)"),
+])
+def test_report_is_written_on_interrupt_and_on_unexpected_errors(project, home, tmp_path, monkeypatch, capsys,
+                                                                 error, code, stop):
+    crashing(monkeypatch, error)
+
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == code
+
+    report = report_of(project)
+    assert (report["status"], report["stop"]) == ("partial", stop)
+    assert report["repo"]["snapshot"] and report["questions"] == [] and report["bugs"] == []
+
+
+def test_projection_failure_leaves_a_partial_report(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+
+    def unavailable(raw, store_path=None):
+        raise ValueError("projection unavailable")
+
+    monkeypatch.setattr(local_command, "project", unavailable)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+
+    report = report_of(project)
+    assert (report["status"], report["stop"]) == ("partial", "projection unavailable")
+
+
+def test_report_write_failure_never_changes_the_exit_code(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(LARGE))
+
+    def denied(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", "/Users/example/secret")
+
+    monkeypatch.setattr(local_report, "write", denied)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800)
+
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "mentat: report not written: PermissionError" in err
+    assert "Report:" not in out and "/Users/example" not in out + err
+
+
+def test_intent_answer_to_an_unknown_question_is_a_gap(project, home, tmp_path, monkeypatch, capsys):
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "intent.md").write_text("## Q-0123456789\nYes.\n")
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+
+    report = report_of(project)
+    assert {"source": "unknown_answer", "summary": "answer to unknown question Q-0123456789"} in report["gaps"]
+    assert report["answers_sent"] == []
+
+
+def owner_answer(project, state):
+    """Set up a last report that asks one question, and an intent.md that answers it."""
+    qid = "Q-0123456789"
+    cache = state / "local" / hashlib.sha256(str(project).encode()).hexdigest()[:16]
+    for directory in (state, state / "local", cache):
+        directory.mkdir(mode=0o700)
+    (cache / "last-report.json").write_text(json.dumps({
+        "questions": [{"id": qid, "question": "Is this intended? Users log in"}], "answers_sent": []}))
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "intent.md").write_text(f"## {qid}\nYes, email only.\n")
+    return qid
+
+
+def feedback_consumed(state):
+    for db in state.rglob("state.db"):
+        try:
+            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)) as link:
+                return link.execute("SELECT count(*) FROM events WHERE kind = 'feedback_consumed'").fetchone()[0] > 0
+        except sqlite3.Error:
+            return False
+    return False
+
+
+def test_a_report_build_error_is_one_warning_and_keeps_the_exit_code(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(LARGE))
+
+    def broken(*args, **kwargs):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(local_report, "build", broken)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800)
+
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert err.count("mentat: report not written: boom") == 1
+    assert "Report:" not in out
+
+
+def test_an_owner_answer_is_delivered_consumed_and_recorded_as_sent(project, home, tmp_path, monkeypatch, capsys):
+    state = tmp_path.resolve() / "state"
+    qid = owner_answer(project, state)
+
+    def behave():  # hold the first model call until the session has consumed the feedback
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not feedback_consumed(state):
+            time.sleep(0.05)
+        return succeeded(SMALL)
+
+    use_agent(monkeypatch, behave)
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+
+    report = report_of(project)
+    answer_digest = hashlib.sha256(b"yes, email only.").hexdigest()
+    assert report["answers_sent"] == [{"id": qid, "digest": answer_digest}]
+    assert not [gap for gap in report["gaps"] if "not delivered" in gap["summary"]]
+    (db,) = state.rglob("state.db")
+    with closing(sqlite3.connect(db)) as link:
+        jobs = [json.loads(row[0]) for row in link.execute("SELECT payload FROM jobs")]
+    assert any(job.get("kind") == "generate_spec" and "Yes, email only." in job.get("human_feedback", "")
+               for job in jobs)
+
+
+def test_an_owner_answer_is_a_gap_when_the_session_never_starts(project, home, tmp_path, monkeypatch, capsys):
+    state = tmp_path.resolve() / "state"
+    qid = owner_answer(project, state)
+    crashing(monkeypatch, RuntimeError("boom"))
+
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+
+    report = report_of(project)
+    assert report["answers_sent"] == []
+    assert {"source": "answer", "summary": f"answer to {qid} was not delivered; it will be sent next run"} in report["gaps"]
+
+
+def test_a_failure_while_reading_owner_answers_still_leaves_a_report(project, home, tmp_path, monkeypatch, capsys):
+    def unreadable(toplevel, last):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(local_report, "owner_answers", unreadable)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+
+    assert code == 2
+    report = report_of(project)
+    assert (report["status"], report["stop"]) == ("partial", "unexpected error (RuntimeError)")
+
+
+def test_timeouts_and_os_errors_print_their_class_and_errno_text_never_argv_or_paths(home, tmp_path, monkeypatch,
+                                                                                    capsys):
+    def timed_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["git", "-C", "/secret/argv", "status"], 120)
+
+    monkeypatch.setattr(local_command, "_analyze", timed_out)
+    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60) == 2
+    assert capsys.readouterr().err == "mentat: TimeoutExpired\n"
+
+    def denied(*args, **kwargs):
+        raise OSError(errno.EACCES, "Permission denied", "/secret/path")
+
+    monkeypatch.setattr(local_command, "_analyze", denied)
+    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60) == 2
+    assert capsys.readouterr().err == "mentat: PermissionError: Permission denied\n"
+
+
+def test_owner_answers_are_sent_again_in_every_run_and_each_run_records_its_own_delivery(
+        project, home, tmp_path, monkeypatch, capsys):
+    state = tmp_path.resolve() / "state"
+    qid = local_report._question_id("R-1", "Is this intended? Users log in")
+    cache = state / "local" / hashlib.sha256(str(project).encode()).hexdigest()[:16]
+    for directory in (state, state / "local", cache):
+        directory.mkdir(mode=0o700)
+    # The previous run asked the question; each later run starts a new session, so it must send the answer again.
+    (cache / "last-report.json").write_text(json.dumps({
+        "questions": [{"id": qid, "question": "Is this intended? Users log in"}], "answers_sent": []}))
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "intent.md").write_text(f"## {qid}\nYes, email only.\n")
+    projection = {"requirements": [{"id": "R-1", "area": "functional", "statement": "Users log in",
+                                    "origin": "uncertain", "citations": []}]}
+    monkeypatch.setattr(local_command, "project", lambda *args, **kwargs: projection)
+    answer_digest = hashlib.sha256(b"yes, email only.").hexdigest()
+
+    use_agent(monkeypatch, delivering(state, set()))
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+    first = report_of(project)
+    assert first["answers_sent"] == [{"id": qid, "digest": answer_digest}]
+    first_dbs = set(state.rglob("state.db"))
+
+    use_agent(monkeypatch, delivering(state, first_dbs))
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+
+    second = report_of(project)
+    assert second["answers_sent"] == [{"id": qid, "digest": answer_digest}]
+    assert second["questions"][0]["answer"] == "Yes, email only."
+    assert not [gap for gap in second["gaps"] if "not delivered" in gap["summary"]]
+    (second_db,) = set(state.rglob("state.db")) - first_dbs
+    with closing(sqlite3.connect(second_db)) as link:
+        messages = [json.loads(row[0]).get("message", "") for row in
+                    link.execute("SELECT payload FROM events WHERE kind = 'human_feedback'")]
+        consumed = link.execute("SELECT count(*) FROM events WHERE kind = 'feedback_consumed'").fetchone()[0]
+    assert consumed == 1 and any("Yes, email only." in message for message in messages)
+
+
+def delivering(state, before):
+    """A model call that holds until the session of the current run has consumed its feedback."""
+    def behave():
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not feedback_consumed_in(set(state.rglob("state.db")) - before):
+            time.sleep(0.05)
+        return succeeded(SMALL)
+    return behave
+
+
+def feedback_consumed_in(dbs):
+    for db in dbs:
+        try:
+            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)) as link:
+                return link.execute("SELECT count(*) FROM events WHERE kind = 'feedback_consumed'").fetchone()[0] > 0
+        except sqlite3.Error:
+            return False
+    return False
+
+
+def test_a_run_that_never_starts_a_session_keeps_the_questions_so_the_next_run_still_delivers(
+        project, home, tmp_path, monkeypatch, capsys):
+    state = tmp_path.resolve() / "state"
+    qid = local_report._question_id("R-1", "Is this intended? Users log in")
+    projection = {"requirements": [{"id": "R-1", "area": "functional", "statement": "Users log in",
+                                    "origin": "uncertain", "citations": []}]}
+    monkeypatch.setattr(local_command, "project", lambda *args, **kwargs: projection)
+    real_coordinator = local_command.Coordinator
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    local_command.run(state, cost_cap=2.0, seconds=1800)  # run 1 asks the question
+    assert [question["id"] for question in report_of(project)["questions"]] == [qid]
+
+    crashing(monkeypatch, RuntimeError("boom"))  # run 2 fails before any session
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+    assert report_of(project)["questions"] == []
+    (last,) = state.rglob("last-report.json")
+    assert [question["id"] for question in json.loads(last.read_text())["questions"]] == [qid]
+
+    (project / ".mentat" / "intent.md").write_text(f"## {qid}\nYes, email only.\n")  # run 3 delivers the answer
+    monkeypatch.setattr(local_command, "Coordinator", real_coordinator)
+    before = set(state.rglob("state.db"))
+    use_agent(monkeypatch, delivering(state, before))
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+
+    third = report_of(project)
+    assert third["answers_sent"] == [{"id": qid, "digest": hashlib.sha256(b"yes, email only.").hexdigest()}]
+    assert third["questions"][0]["answer"] == "Yes, email only."

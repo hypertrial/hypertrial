@@ -56,6 +56,7 @@ CONFIG_PATH = ".mentat/workspace.json"
 FAS_PATH = ".mentat/fas.json"
 MAX_ARTIFACT = 1_000_000
 MAX_AGENT_SECONDS = 1200
+LOCATION_INSTRUCTION = " Set location to the defect's repository path and 1-based line as path:line, or an empty string if unknown."
 
 
 class RemoteOutcomeUnknown(RuntimeError):
@@ -2865,7 +2866,7 @@ class Coordinator:
         if kind == "review_spec":
             return (
                 common
-                + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required."
+                + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required." + autonomy_spec_scope.INTENT_QUESTION_INSTRUCTION
             )
         if kind == "generate_verification":
             return (
@@ -2875,12 +2876,12 @@ class Coordinator:
         if kind == "adjudicate_defect":
             return (
                 common
-                + autonomy_final_review.ADJUDICATE_DEFECT_INSTRUCTIONS
+                + autonomy_final_review.ADJUDICATE_DEFECT_INSTRUCTIONS + LOCATION_INSTRUCTION
             )
         if kind == "adjudicate_domain":
             return (
                 common
-                + "Independently inspect the entire source module, its actual binding, callers, requirement domain, and exact reproduced witness. Accept only if that witness satisfies the established requirement's domain and the selected function is actually bound and called in the specified application context. Function binding metadata alone is insufficient. Include a defect object with matching requirement_id, evidence_id and concrete source citations in summary. Defer if domain, module binding, or callers are uncertain."
+                + "Independently inspect the entire source module, its actual binding, callers, requirement domain, and exact reproduced witness. Accept only if that witness satisfies the established requirement's domain and the selected function is actually bound and called in the specified application context. Function binding metadata alone is insufficient. Include a defect object with matching requirement_id, evidence_id and concrete source citations in summary. Defer if domain, module binding, or callers are uncertain." + LOCATION_INSTRUCTION
             )
         if kind == "investigate_defect":
             return (

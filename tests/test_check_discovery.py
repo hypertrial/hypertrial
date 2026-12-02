@@ -1,4 +1,6 @@
 import json
+import os
+import time
 
 import pytest
 
@@ -134,3 +136,60 @@ def test_empty_repository_has_gap_and_no_checks(tmp_path):
 def test_directories_named_like_test_modules_are_not_test_files(tmp_path):
     (tmp_path / "tests" / "test_dir.py").mkdir(parents=True)
     assert discover(tmp_path)["gap"] == GAP
+
+
+CONFIG_FILES = ["Makefile", "pyproject.toml", "setup.cfg", "package.json"]
+
+
+@pytest.mark.parametrize("name", CONFIG_FILES)
+def test_symlinked_config_is_absent_and_a_zero_device_is_never_read(tmp_path, name):
+    os.symlink("/dev/zero", tmp_path / name)
+    assert discover(tmp_path)["gap"] == GAP
+
+
+@pytest.mark.parametrize("name", CONFIG_FILES)
+def test_fifo_config_is_absent_and_never_blocks(tmp_path, name):
+    os.mkfifo(tmp_path / name)
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_symlinked_makefile_is_absent_and_a_zero_device_does_not_hang(tmp_path):
+    os.symlink("/dev/zero", tmp_path / "Makefile")
+    write(tmp_path, "pyproject.toml", "[tool.pytest.ini_options]\n")
+    assert discover(tmp_path)["source"] == "pytest (configured)"
+
+
+def test_oversize_files_are_absent(tmp_path):
+    write(tmp_path, "Makefile", "check:\n\techo check\n" + " " * (1024 * 1024))
+    assert discover(tmp_path)["gap"] == GAP
+
+
+@pytest.mark.parametrize("make", [
+    os.mkfifo,
+    lambda path: os.symlink("/dev/zero", path),
+    lambda path: path.write_bytes(b" " * (1024 * 1024 + 1)),
+])
+def test_unreadable_or_oversize_test_modules_are_absent(tmp_path, make):
+    (tmp_path / "tests").mkdir()
+    make(tmp_path / "tests" / "test_x.py")
+    assert discover(tmp_path)["gap"] == GAP
+
+
+@pytest.mark.parametrize("name", ["pytest.ini", "conftest.py", "tests"])
+def test_symlinked_pytest_entries_are_absent(tmp_path, name):
+    target = tmp_path / "elsewhere" / name
+    if name == "tests":
+        target.mkdir(parents=True)
+        (target / "test_a.py").write_text("import pytest\n")
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("")
+    os.symlink(target, tmp_path / name)
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_a_one_mib_module_of_blank_lines_is_scanned_quickly(tmp_path):
+    write(tmp_path, "tests/test_blank.py", "\n" * (1024 * 1024))
+    started = time.perf_counter()
+    assert discover(tmp_path)["source"] == "unittest discovery (tests/)"
+    assert time.perf_counter() - started < 1

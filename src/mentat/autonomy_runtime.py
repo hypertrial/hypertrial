@@ -47,7 +47,7 @@ def _execution_sources() -> tuple[bytes, ...]:
             "autonomy_state.py", "autonomy_policy.py", "autonomy_cli.py", "autonomy_projection.py",
             "autonomy_integration.py", "autonomy.py", "autonomy_final_review.py",
             "autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_responses.py",
-            "autonomy_config.py", "autonomy_snapshot.py", "local_command.py", "check_discovery.py", "pricing.py",
+            "autonomy_config.py", "autonomy_snapshot.py", "local_command.py", "local_report.py", "check_discovery.py", "pricing.py",
         )),
     )
     return tuple(path.read_bytes() for path in paths)
@@ -87,7 +87,7 @@ _ITEM_FIELDS: dict[str, dict[str, dict[str, Any]]] = {
     "claims": {"id": {"type": "string"}, "summary": {"type": "string"}},
     "findings": {"id": {"type": "string"}, "summary": {"type": "string"}, "requirement_ids": {"type": "array", "items": {"type": "string"}}, "severity": {"type": "string"}},
     "verification_requests": {"argv": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}, "claim_ids": {"type": "array", "items": {"type": "string"}}, "method": {"type": "string"}},
-    "defects": {"id": {"type": "string"}, "requirement_id": {"type": "string"}, "evidence_id": {"type": "string"}, "summary": {"type": "string"}},
+    "defects": {"id": {"type": "string"}, "requirement_id": {"type": "string"}, "evidence_id": {"type": "string"}, "summary": {"type": "string"}, "location": {"type": "string"}},
     "changes": {"path": {"type": "string"}, "operation": {"type": "string", "enum": ["write", "delete", "patch_fas"]}, "content": {"type": "string"}},
 }
 AGENT_SCHEMA: dict[str, Any] = {
