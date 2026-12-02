@@ -34,10 +34,11 @@ _MAX_ATTEMPTS = 4
 _BILLING_CODES = {"insufficient_quota", "credit_balance_exhausted"}
 _QUOTA_SUFFIXES = ("_spend_limit_exceeded", "_usage_limit_exceeded")
 UNVERIFIED = "unverified"
+_CONNECT_SECONDS = 30  # bounds the TCP connect and TLS handshake; DNS resolution in getaddrinfo is not bounded by it
 _KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 
 
-def _key_file() -> Path:
+def key_file() -> Path:
     return Path(os.environ.get("MENTAT_OPENAI_ENV_FILE") or "~/.config/mentat/openai.env").expanduser()
 
 
@@ -71,7 +72,7 @@ def _api_key() -> tuple[str, str]:
     key = os.environ.get(_KEY_ENV, "").strip()
     if key:
         return _checked_key(key, "env")
-    path = _key_file()
+    path = key_file()
     key = _read_key_file(path)
     if key:
         return _checked_key(key, "file")
@@ -159,6 +160,14 @@ def _write_private(output_dir: Path, files: dict[str, str]) -> None:
             stream.write(data)
 
 
+class _Cancelled(RuntimeError):
+    """The call was cut short by cancel_all, not by an error of its own."""
+
+
+class _Unmetered(ValueError):
+    """A 200 response arrived, but its billed usage cannot be read or priced at the pinned rates."""
+
+
 class ResponsesAgent:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -183,11 +192,15 @@ class ResponsesAgent:
         prepare_output_dir(output_dir)
         deadline = time.monotonic() + timeout_seconds
         key = None
+        response: dict = {}
         try:
             key = _api_key()[0]
             response, request_id = self._send(key, payload["prompt"], deadline)
-            model = _checked_model(response)
-            effort, store = _echoed_settings(response)
+            try:
+                model = _checked_model(response)
+                effort, store = _echoed_settings(response)
+            except ValueError as exc:  # billed, but not at the pinned model or settings: never price it as Terra
+                raise _Unmetered(str(exc)) from exc
             result, audit = accept_answer(payload, _output_text(response), output_dir)
             session_id = response.get("id")
             if not isinstance(session_id, str) or not session_id:
@@ -196,14 +209,25 @@ class ResponsesAgent:
                      "reasoning_effort": effort, "store": store,
                      "usage": response.get("usage"), "request_id": request_id}
             if self._cancelled.is_set():
-                raise RuntimeError("operation cancelled")
+                raise _Cancelled("operation cancelled")
             _write_private(output_dir, {"responses-events.jsonl": json.dumps(event, sort_keys=True) + "\n",
                                         "responses-result.json": json.dumps(result, sort_keys=True)})
             return {"status": "succeeded", "result": result, "events": [event], "session_id": session_id,
                     "model": model, "backend": "responses", **audit}
         except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException) as exc:
-            error = "operation cancelled" if self._cancelled.is_set() else _redact(str(exc), key)
-            return {"status": "failed", "error": error, "events": [], "session_id": None, "model": MODEL, "backend": "responses"}
+            # Only a call cut short by cancel_all is cancelled; any other error keeps its real message.
+            cancelled = isinstance(exc, _Cancelled) or (
+                self._cancelled.is_set() and isinstance(exc, (OSError, http.client.HTTPException)))
+            # A response received before the failure is billed; its usage is kept for metering.
+            failure = {"status": "failed", "error": _redact(str(exc), key), "events": [], "session_id": None,
+                       "model": MODEL, "backend": "responses", "usage": response.get("usage")}
+            if cancelled:
+                failure["cancelled"] = True
+            if isinstance(exc, _Unmetered):  # a 200 was received, so the spend is billed but unreadable
+                failure["usage_unknown"] = True
+            elif response and not isinstance(response.get("usage"), dict):  # a 200 without usage is billed, not free
+                failure["usage_unknown"] = True
+            return failure
 
     def _send(self, key: str, prompt: str, deadline: float) -> tuple[dict, str | None]:
         body = json.dumps({
@@ -215,14 +239,18 @@ class ResponsesAgent:
             try:
                 status, request_id, retry_after, raw = self._exchange(body, headers, deadline)
             except ConnectionResetError:
+                # shortcut: a reset after the request was sent may hide a billed response that is not metered; upgrade if the API reports usage for it.
                 if attempt == _MAX_ATTEMPTS - 1:
                     raise
                 self._pause(_delay(attempt, None), deadline)
                 continue
             if status == 200:
-                response = json.loads(raw)
+                try:
+                    response = json.loads(raw)
+                except ValueError as exc:
+                    raise _Unmetered("invalid OpenAI response") from exc
                 if not isinstance(response, dict):
-                    raise ValueError("invalid OpenAI response")
+                    raise _Unmetered("invalid OpenAI response")
                 return response, request_id
             try:
                 parsed = json.loads(raw)
@@ -247,29 +275,40 @@ class ResponsesAgent:
         if time.monotonic() + delay >= deadline:
             raise TimeoutError("OpenAI retry exceeds the remaining time")
         if self._cancelled.wait(delay):
-            raise RuntimeError("operation cancelled")
+            raise _Cancelled("operation cancelled")
 
     def _exchange(self, body: bytes, headers: dict[str, str], deadline: float) -> tuple[int, str | None, str | None, bytes]:
         if self._cancelled.is_set():
-            raise RuntimeError("operation cancelled")
+            raise _Cancelled("operation cancelled")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("OpenAI request timed out")
-        conn = _connection(remaining)
+        conn = _connection(min(remaining, _CONNECT_SECONDS))
         with self._lock:
             if self._cancelled.is_set():
                 conn.close()
-                raise RuntimeError("operation cancelled")
+                raise _Cancelled("operation cancelled")
             self._connections.add(conn)
         try:
             conn.connect()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("OpenAI request timed out")
+            conn.sock.settimeout(remaining)  # the connect timeout ends here; reads get the remaining request time
             # A cancel during connect finds no socket to shut down, so re-check once connected.
             if self._cancelled.is_set():
-                raise RuntimeError("operation cancelled")
+                raise _Cancelled("operation cancelled")
             conn.request("POST", _PATH, body=body, headers=headers)
             response = conn.getresponse()
-            raw = response.read(OUTPUT_LIMIT + 1)
+            try:
+                raw = response.read(OUTPUT_LIMIT + 1)
+            except (OSError, http.client.HTTPException) as exc:
+                if response.status == 200:  # billed and the body is lost; a retry would bill again
+                    raise _Unmetered("OpenAI response body could not be read") from exc
+                raise
             if len(raw) > OUTPUT_LIMIT:
+                if response.status == 200:
+                    raise _Unmetered("agent response exceeds size limit")
                 raise ValueError("agent response exceeds size limit")
             return response.status, response.getheader("x-request-id"), response.getheader("Retry-After"), raw
         finally:

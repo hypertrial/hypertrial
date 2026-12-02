@@ -1,0 +1,136 @@
+import json
+
+import pytest
+
+from mentat.check_discovery import discover
+
+GAP = "No test command found; checks were not run"
+
+
+def write(repo, name, text=""):
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+@pytest.mark.parametrize("name", ["GNUmakefile", "makefile", "Makefile"])
+def test_makefile_check_target_wins_over_test_target(tmp_path, name):
+    write(tmp_path, name, "test:\n\techo test\ncheck: test\n\techo check\n")
+    assert discover(tmp_path) == {"checks": [["make", "check"]], "source": "make check (Makefile)", "gap": None}
+
+
+def test_makefile_test_target_is_used_without_check(tmp_path):
+    write(tmp_path, "Makefile", "build:\n\tcc\ntest:\n\tpytest\n")
+    assert discover(tmp_path)["checks"] == [["make", "test"]]
+
+
+@pytest.mark.parametrize("text", [
+    "check := echo no\n",
+    "check ::= echo no\n",
+    "check = echo no\n",
+    "check ?= echo no\n",
+    ".PHONY: check\n",
+    "\tcheck:\n",
+    "check-all:\n\techo no\n",
+])
+def test_makefile_non_rules_do_not_count_as_check(tmp_path, text):
+    write(tmp_path, "Makefile", text)
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_double_colon_check_rule_counts(tmp_path):
+    write(tmp_path, "Makefile", "check::\n\techo yes\n")
+    assert discover(tmp_path)["checks"] == [["make", "check"]]
+
+
+def test_pytest_ini_options_in_pyproject(tmp_path):
+    write(tmp_path, "pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
+    assert discover(tmp_path) == {"checks": [["python3", "-m", "pytest", "-q"]], "source": "pytest (configured)", "gap": None}
+
+
+def test_pyproject_without_pytest_table_is_not_pytest(tmp_path):
+    write(tmp_path, "pyproject.toml", "[tool.ruff]\nline-length = 100\n")
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_pytest_configured_by_pytest_ini(tmp_path):
+    write(tmp_path, "pytest.ini", "[pytest]\n")
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "pytest", "-q"]]
+
+
+def test_pytest_configured_by_setup_cfg_section(tmp_path):
+    write(tmp_path, "setup.cfg", "[tool:pytest]\ntestpaths = tests\n")
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "pytest", "-q"]]
+
+
+def test_pytest_configured_by_root_conftest(tmp_path):
+    write(tmp_path, "conftest.py", "")
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "pytest", "-q"]]
+
+
+def test_malformed_pyproject_is_ignored(tmp_path):
+    write(tmp_path, "pyproject.toml", "[tool.pytest.ini_options\n")
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_unittest_discovery_for_test_files_under_tests(tmp_path):
+    write(tmp_path, "tests/test_app.py", "import unittest\n")
+    assert discover(tmp_path) == {"checks": [["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]],
+                                  "source": "unittest discovery (tests/)", "gap": None}
+
+
+def test_test_modules_that_import_pytest_select_pytest(tmp_path):
+    write(tmp_path, "tests/test_app.py", "import pytest\n")
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "pytest", "-q"]]
+    write(tmp_path, "tests/test_app.py", "from pytest import fixture\n")
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "pytest", "-q"]]
+
+
+def test_pytest_like_names_do_not_select_pytest(tmp_path):
+    write(tmp_path, "tests/test_app.py", "import pytest_asyncio_plugin_name\n")
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]]
+
+
+def test_tests_directory_without_test_modules_is_a_gap(tmp_path):
+    write(tmp_path, "tests/helpers.py", "")
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_npm_test_script_defaults_to_npm(tmp_path):
+    write(tmp_path, "package.json", json.dumps({"scripts": {"test": "jest"}}))
+    assert discover(tmp_path) == {"checks": [["npm", "test"]], "source": "npm test (package.json)", "gap": None}
+
+
+def test_yarn_and_pnpm_lockfiles_select_their_manager(tmp_path):
+    write(tmp_path, "package.json", json.dumps({"scripts": {"test": "jest"}}))
+    write(tmp_path, "yarn.lock", "")
+    assert discover(tmp_path)["checks"] == [["yarn", "test"]]
+    write(tmp_path, "pnpm-lock.yaml", "")
+    assert discover(tmp_path)["checks"] == [["pnpm", "test"]]
+
+
+def test_npm_placeholder_test_script_is_a_gap(tmp_path):
+    write(tmp_path, "package.json", json.dumps({"scripts": {"test": 'echo "Error: no test specified" && exit 1'}}))
+    assert discover(tmp_path) == {"checks": [], "source": "none found", "gap": GAP}
+
+
+@pytest.mark.parametrize("text", ["not json", "[]", json.dumps({"scripts": []})])
+def test_invalid_package_json_is_ignored(tmp_path, text):
+    write(tmp_path, "package.json", text)
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_makefile_takes_precedence_over_python_and_npm(tmp_path):
+    write(tmp_path, "Makefile", "check:\n\ttrue\n")
+    write(tmp_path, "conftest.py", "")
+    write(tmp_path, "package.json", json.dumps({"scripts": {"test": "jest"}}))
+    assert discover(tmp_path)["checks"] == [["make", "check"]]
+
+
+def test_empty_repository_has_gap_and_no_checks(tmp_path):
+    assert discover(tmp_path) == {"checks": [], "source": "none found", "gap": GAP}
+
+
+def test_directories_named_like_test_modules_are_not_test_files(tmp_path):
+    (tmp_path / "tests" / "test_dir.py").mkdir(parents=True)
+    assert discover(tmp_path)["gap"] == GAP

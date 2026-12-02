@@ -1,5 +1,6 @@
 """Verify a Git commit against a separately approved project contract."""
 
+import math
 import os
 import shutil
 import stat
@@ -10,7 +11,7 @@ from typing import Annotated, Literal
 
 import typer
 
-from . import evidence, review_decisions, spec_review, verification
+from . import evidence, local_command, review_decisions, spec_review, verification
 from .autonomy_cli import register as register_autonomy
 from .claims import checked_claims, provenance_lines, write_claims
 from .claims_notion import notion_claims
@@ -26,7 +27,7 @@ from .project_formal import run_formal, tool_info
 from .runner import host_diagnostics, run_behavior, runner_info
 from .showcases.polaris.cli import app as polaris_app
 
-app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
+app = typer.Typer(pretty_exceptions_enable=False)
 register_autonomy(app)
 spec_app = typer.Typer(no_args_is_help=True)
 claims_app = typer.Typer(no_args_is_help=True)
@@ -52,13 +53,35 @@ JsonOutput = Annotated[bool, typer.Option("--json", help="Emit machine-readable 
 _USER_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 
+def _cost_cap_value(value: float) -> float:
+    if not math.isfinite(value) or value <= 0:
+        raise typer.BadParameter("must be a finite dollar amount greater than zero")
+    return value
+
+
+def _time_limit_value(value: int) -> int:
+    if not 60 <= value <= 3600:
+        raise typer.BadParameter("must be between 60 and 3600 seconds")
+    return value
+
+
+CostCap = Annotated[
+    float,
+    typer.Option("--cost-cap", callback=_cost_cap_value, help="Dollar cap on model spending for a local analysis."),
+]
+TimeLimit = Annotated[
+    int,
+    typer.Option("--time", callback=_time_limit_value, help="Time limit in seconds for a local analysis, 60 to 3600."),
+]
+
+
 def _version(value: bool) -> None:
     if value:
         typer.echo(f"mentat {version('hypertrial-mentat')}")
         raise typer.Exit()
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def configure(
     ctx: typer.Context,
     version_option: Annotated[
@@ -68,7 +91,10 @@ def configure(
     docker_context: Annotated[
         str | None, typer.Option("--docker-context", envvar="MENTAT_DOCKER_CONTEXT")
     ] = None,
+    cost_cap: CostCap = 2.0,
+    time_limit: TimeLimit = 1800,
 ) -> None:
+    """Analyze this Git repository when no subcommand is given."""
     xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
     ctx.obj = {
         "state": state
@@ -76,6 +102,21 @@ def configure(
         "docker": docker_context,
         "state_explicit": state is not None,
     }
+    if ctx.invoked_subcommand is None:
+        raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit))
+    if _given(ctx, "cost_cap") or _given(ctx, "time_limit"):
+        raise typer.BadParameter("pass --cost-cap/--time after `check`, or with no subcommand")
+
+
+def _given(ctx: typer.Context, name: str) -> bool:
+    source = ctx.get_parameter_source(name)
+    return source is not None and source.name != "DEFAULT"
+
+
+@app.command("check")
+def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800) -> None:
+    """Analyze this Git repository, as bare mentat does."""
+    raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:

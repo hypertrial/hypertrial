@@ -1,0 +1,948 @@
+"""Bare `mentat` and `mentat check`, exercised with a fake agent and worker. No network."""
+
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from mentat import local_command
+from mentat.autonomy_cli import private_store
+from mentat.autonomy_config import MODEL, default_config, validate_config
+from mentat.autonomy_policy import pin_local_trial_policy
+from mentat.cli import app
+
+KEY = "sk-local-fixture-0123456789"
+FILE_KEY = "sk-file-fixture-9876543210"
+SMALL = {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 100}  # $0.0015
+LARGE = {"input_tokens": 100_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 10_000}  # $0.15
+runner = CliRunner()
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def new_repo(path):
+    path.mkdir(parents=True)
+    git(path, "init", "-q")
+    git(path, "config", "user.name", "Test")
+    git(path, "config", "user.email", "test@example.com")
+    return path
+
+
+def succeeded(usage):
+    return {"status": "succeeded", "result": {"decision": "accept"}, "events": [{"type": "response.completed", "usage": usage}],
+            "session_id": "resp_1", "model": MODEL, "backend": "responses"}
+
+
+def failed(usage=None):
+    return {"status": "failed", "error": "boom", "events": [], "session_id": None, "model": MODEL,
+            "backend": "responses", "usage": usage}
+
+
+class FakeAgent:
+    """Stands in for ResponsesAgent; every call runs behave() and no request leaves the process."""
+
+    def __init__(self, behave):
+        self.behave = behave
+        self.calls = 0
+        self.cancelled = False
+        self._lock = threading.Lock()
+
+    def run(self, repo, job, output_dir, *, timeout_seconds):
+        with self._lock:
+            self.calls += 1
+        return self.behave()
+
+    def cancel_all(self):
+        self.cancelled = True
+
+
+class FakeWorker:
+    def cancel_all(self):
+        pass
+
+    def diagnostics(self):
+        return {"status": "incomplete", "reason": "fake worker"}
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    path = (tmp_path / "home").resolve()
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(path / "openai.env"))
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
+    monkeypatch.setattr(local_command, "LocalWorker", FakeWorker)
+    return path
+
+
+@pytest.fixture
+def project(tmp_path, home, monkeypatch):
+    repo = new_repo(tmp_path.resolve() / "project")
+    (repo / "app.py").write_text("print('hi')\n")
+    (repo / "Makefile").write_text("check:\n\ttrue\n")
+    (repo / ".gitignore").write_text("*.log\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def use_agent(monkeypatch, behave):
+    agent = FakeAgent(behave)
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: agent)
+    return agent
+
+
+def call(meter):
+    return meter.run(Path("."), {}, Path("."), timeout_seconds=5)
+
+
+def meter_with(behave, cap):
+    agent = FakeAgent(behave)
+    stops = []
+    meter = local_command._CostCap(agent, cap, lambda: stops.append(True), lambda: False)
+    return meter, agent, stops
+
+
+def scripted(*results):
+    queue = list(results)
+    return lambda: queue.pop(0)
+
+
+# Authentication source lines and key handling
+
+def test_environment_key_is_named_as_the_source(home):
+    assert local_command._auth_line() == "Using OPENAI_API_KEY from environment"
+
+
+def test_key_file_source_line_shows_home_relative_path_and_hides_value(home, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    path = home / "keys" / "openai.env"
+    path.parent.mkdir()
+    path.write_text(f"OPENAI_API_KEY={FILE_KEY}\n")
+    path.chmod(0o600)
+    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(path))
+    line = local_command._auth_line()
+    assert line == "Using OPENAI_API_KEY from ~/keys/openai.env"
+    assert FILE_KEY not in line
+
+
+def test_missing_key_names_both_sources_without_a_value(project, home, monkeypatch, capsys):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.count("\n") == 1 and err.startswith("mentat: no OpenAI API key")
+    assert "OPENAI_API_KEY" in err and str(home / "openai.env") in err
+    assert "sk-" not in err
+
+
+# Repository errors
+
+def test_outside_a_repository_is_a_one_line_error(home, tmp_path, monkeypatch, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("mentat: not inside a Git repository") and err.count("\n") == 1
+
+
+def test_repository_without_commits_is_a_one_line_error(home, tmp_path, monkeypatch, capsys):
+    empty = new_repo(tmp_path / "empty")
+    monkeypatch.chdir(empty)
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    assert "no commits yet" in capsys.readouterr().err
+
+
+def test_missing_git_is_a_one_line_error(home, tmp_path, monkeypatch, capsys):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    assert capsys.readouterr().err.startswith("mentat: git is not installed")
+
+
+# Snapshot
+
+def test_snapshot_copies_listed_files_and_leaves_the_user_repository_untouched(project, tmp_path):
+    (project / "keep.txt").write_text("kept\n")
+    (project / "gone.txt").write_text("gone\n")
+    (project / "tool.sh").write_text("#!/bin/sh\n")
+    os.chmod(project / "tool.sh", 0o755)
+    os.symlink("app.py", project / "link")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "more")
+    (project / "keep.txt").write_text("modified\n")
+    (project / "gone.txt").unlink()
+    (project / "new.txt").write_text("untracked\n")
+    (project / "sub").mkdir()
+    (project / "sub" / "nested.py").write_text("x = 1\n")
+    (project / "debug.log").write_text("ignored\n")
+    (project / "vendor").mkdir()
+    git(project, "update-index", "--add", "--cacheinfo", f"160000,{git(project, 'rev-parse', 'HEAD').strip()},vendor")
+    before = (
+        git(project, "status", "--porcelain"), git(project, "count-objects", "-v"),
+        (project / ".git" / "index").read_bytes(),
+    )
+
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+
+    files = set(git(target, "ls-files").split())
+    assert {"keep.txt", "new.txt", "sub/nested.py", "tool.sh", "link", "app.py"} <= files
+    assert not files & {"gone.txt", "debug.log", "vendor"}
+    assert (target / "keep.txt").read_text() == "modified\n"
+    assert (target / "link").is_symlink() and os.readlink(target / "link") == "app.py"
+    assert stat.S_IMODE((target / "tool.sh").stat().st_mode) & 0o111
+    assert result["gaps"] == ["submodule not copied: vendor"]
+    assert result["base"] == git(target, "rev-parse", "HEAD").strip()
+    assert git(target, "status", "--porcelain") == ""
+    assert git(target, "log", "--format=%an <%ae>") == "Mentat <mentat@localhost>\n"
+    after = (
+        git(project, "status", "--porcelain"), git(project, "count-objects", "-v"),
+        (project / ".git" / "index").read_bytes(),
+    )
+    assert after == before
+
+
+def test_paths_reached_through_a_symlinked_directory_are_not_read(project, tmp_path):
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir()
+    (outside / "file.txt").write_text("outside the repository\n")
+    (project / "dir").mkdir()
+    (project / "dir" / "file.txt").write_text("inside\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "dir")
+    (project / "dir" / "file.txt").unlink()
+    (project / "dir").rmdir()
+    os.symlink(outside, project / "dir")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert "dir/file.txt" not in git(target, "ls-files").split()
+    assert os.readlink(target / "dir") == str(outside)  # the untracked link is copied, never followed
+    assert result["gaps"] == ["not copied: dir/file.txt (under a symbolic link)"]
+
+
+def test_dangling_workspace_config_symlink_is_refused_and_never_written_through(project, tmp_path):
+    outside = (tmp_path / "outside.json").resolve()
+    (project / ".mentat").mkdir()
+    os.symlink(outside, project / ".mentat" / "workspace.json")
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "link")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="regular file"):
+        local_command._snapshot(project, target, 1800)
+    assert not outside.exists()
+
+
+def test_generated_config_uses_discovered_checks_and_validates(project, tmp_path):
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    config = json.loads((target / ".mentat" / "workspace.json").read_text())
+    assert config["local_checks"] == [["make", "check"]] and config["worker_checks"] == []
+    assert config["auto_merge"] is False and config["session_seconds"] == 1800
+    assert validate_config(config) == config
+    assert result["checks"] == "make check (Makefile)" and result["gaps"] == []
+
+
+def test_repository_workspace_config_keeps_its_checks_and_takes_the_time_limit(project, tmp_path):
+    custom = {**default_config(project), "session_seconds": 900, "local_checks": [["custom", "check"]]}
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "workspace.json").write_text(json.dumps(custom))
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "config")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert json.loads((target / ".mentat" / "workspace.json").read_text()) == {**custom, "session_seconds": 1800}
+    assert result["checks"] == "repository .mentat/workspace.json"
+
+
+def test_trusted_checks_pin_the_configured_checks(project, tmp_path):
+    custom = {**default_config(project), "local_checks": [["make", "check"]]}
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "workspace.json").write_text(json.dumps(custom))
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "config")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    base = local_command._snapshot(project, target, 1800)["base"]
+    store = private_store(tmp_path.resolve() / "state", target)
+    identity = {"base": base, "request_id": "local-test", "repair_paths": ()}
+    with pytest.raises(ValueError, match="explicit trusted policy"):
+        pin_local_trial_policy(store, target, identity)
+    policy = pin_local_trial_policy(store, target, identity, trust_configured_checks=True)
+    assert policy["mandatory_local_checks"] == [["make", "check"]]
+    assert policy["mandatory_worker_checks"] == []
+
+
+# Cost cap wrapper
+
+def test_cost_sums_succeeded_and_failed_billed_calls():
+    meter, _, stops = meter_with(scripted(succeeded(SMALL), failed(SMALL)), cap=10)
+    assert call(meter)["status"] == "succeeded"
+    assert call(meter)["status"] == "failed"
+    report = meter.report()
+    assert report == {"cap": 10, "spent": 0.003, "calls": 2, "unmetered": 0, "cancelled": 0, "in_flight": 0,
+                      "capped": False, "reason": None}
+    assert stops == []
+
+
+def test_cached_input_uses_the_cached_rate():
+    cached = {"input_tokens": 1_000_000, "input_tokens_details": {"cached_tokens": 1_000_000}, "output_tokens": 0}
+    meter, _, _ = meter_with(scripted(succeeded(cached)), cap=10)
+    call(meter)
+    assert meter.report()["spent"] == pytest.approx(0.05)
+
+
+def test_cap_refuses_later_calls_and_stops_the_session():
+    meter, agent, stops = meter_with(scripted(succeeded(LARGE)), cap=0.10)
+    assert call(meter)["status"] == "succeeded"
+    assert stops == [True]
+    refused = call(meter)
+    assert refused == {"status": "failed", "error": "cost cap reached", "events": [], "session_id": None,
+                       "model": MODEL, "backend": "responses"}
+    assert agent.calls == 1
+    assert meter.report() == {"cap": 0.10, "spent": 0.15, "calls": 1, "unmetered": 0, "cancelled": 0,
+                              "in_flight": 0, "capped": True, "reason": "cost cap reached"}
+
+
+def test_succeeded_call_without_usage_fails_closed():
+    meter, _, stops = meter_with(scripted(succeeded(None)), cap=10)
+    result = call(meter)
+    assert result["status"] == "failed" and result["error"] == "usage not reported"
+    # Unmetered spend fails closed, but it is not a budget stop, so it does not count as capped.
+    assert meter.report()["reason"] == "usage not reported" and not meter.report()["capped"]
+    assert stops == [True]
+
+
+def test_malformed_usage_on_a_failed_billed_call_fails_closed():
+    meter, _, stops = meter_with(scripted(failed({"input_tokens": "many"})), cap=10)
+    assert call(meter)["error"] == "usage not reported"
+    assert stops == [True]
+
+
+def test_cancel_is_forwarded_to_the_agent():
+    meter, agent, _ = meter_with(scripted(), cap=1)
+    meter.cancel_all()
+    assert agent.cancelled
+
+
+def test_concurrent_calls_overshoot_only_by_the_worker_slots():
+    def behave():
+        time.sleep(0.02)
+        return succeeded(SMALL)
+
+    meter, agent, stops = meter_with(behave, cap=0.002)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda _: call(meter), range(8)))
+    report = meter.report()
+    assert report["capped"] and stops
+    assert all(result["status"] in {"succeeded", "failed"} for result in results)
+    assert agent.calls == report["calls"] <= 4
+    assert report["spent"] == pytest.approx(report["calls"] * 0.0015)
+
+
+# End-to-end runs with a fake agent
+
+def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(LARGE))
+    before = (git(project, "status", "--porcelain"), git(project, "count-objects", "-v"))
+    state = tmp_path.resolve() / "state"
+
+    code = local_command.run(state, cost_cap=0.10, seconds=1800)
+
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "Using OPENAI_API_KEY from environment" in out
+    assert "Session " in out and "Spent $0.15 of $0.10 cap" in out
+    assert "Stopped: cost cap reached" in out
+    assert "Checks: make check (Makefile)" in out
+    assert KEY not in out + err
+    (run,) = (state / "local").glob("*/runs/*")
+    assert re.fullmatch(r"local-\d{8}T\d{6}Z-[0-9a-f]{6}", run.name)
+    for directory in (state, run, run / "repo", run / "state"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert json.loads((run / "cost.json").read_text()) == {
+        "cap": 0.10, "spent": pytest.approx(0.15), "calls": 1, "unmetered": 0, "cancelled": 0, "in_flight": 0,
+        "capped": True,
+        "reason": "cost cap reached"}
+    assert str(run) in out
+    assert (git(project, "status", "--porcelain"), git(project, "count-objects", "-v")) == before
+
+
+def test_failing_agent_exits_two_with_the_first_error(project, home, tmp_path, monkeypatch, capsys):
+    agent = use_agent(monkeypatch, lambda: failed(SMALL))
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    out, err = capsys.readouterr()
+    assert code == 2, out + err
+    assert "Session blocked" in out and "Spent $0.00" in out
+    assert err.strip() == "mentat: no model call succeeded; first error: boom"
+    assert agent.calls > 0
+
+
+@pytest.mark.parametrize("session, state, timed_out, expected", [
+    ("blocked", {"calls": 0}, False, 0),
+    ("blocked", {"calls": 3, "succeeded": 1}, False, 0),
+    ("completed", {"calls": 2, "succeeded": 2}, False, 0),
+    ("blocked", {"calls": 2, "failed": 2, "succeeded": 0, "first_error": "boom"}, False, 2),
+    ("paused", {"calls": 0}, False, 2),
+    ("blocked", {"calls": 1, "succeeded": 1, "capped": True, "reason": "cost cap reached"}, False, 3),
+    ("blocked", {"calls": 2, "failed": 2, "succeeded": 0, "first_error": "boom", "capped": True,
+                 "reason": "cost cap reached"}, False, 2),
+    ("blocked", {"calls": 1, "succeeded": 1}, True, 3),
+    ("blocked", {"calls": 1, "succeeded": 1, "failed": 1, "unmetered": 1, "unmetered_reason": "usage unknown",
+                 "reason": "usage unknown"}, True, 2),
+    ("blocked", {"calls": 2, "succeeded": 1, "failed": 1, "unmetered": 1, "unmetered_reason": "usage not reported",
+                 "reason": "usage not reported"}, False, 2),
+])
+def test_exit_code_reflects_success_stop_reason_and_precedence(session, state, timed_out, expected):
+    meter = local_command._CostCap(FakeAgent(lambda: failed()), 1.0, lambda: None, lambda: False)
+    for name, value in state.items():
+        setattr(meter, name, value)
+    assert local_command._verdict(session, meter, interrupted=False, timed_out=timed_out)[0] == expected
+    assert local_command._verdict(session, meter, interrupted=True, timed_out=False)[0] == 130
+
+
+def test_usage_unknown_fails_closed_as_an_unmetered_stop():
+    meter, agent, stops = meter_with(scripted(failed() | {"usage_unknown": True}), cap=10)
+    result = call(meter)
+    assert result["status"] == "failed" and result["error"] == "usage unknown"
+    report = meter.report()
+    assert report["reason"] == "usage unknown" and not report["capped"]
+    assert stops == [True]
+    assert call(meter)["error"] == "usage unknown" and agent.calls == 1
+
+
+def test_unexpected_agent_exception_stops_the_run_and_is_reraised():
+    def boom():
+        raise RuntimeError("socket exploded")
+
+    meter, _, stops = meter_with(boom, cap=10)
+    with pytest.raises(RuntimeError, match="socket exploded"):
+        call(meter)
+    report = meter.report()
+    assert report["reason"] == "agent call raised" and not report["capped"] and report["in_flight"] == 0
+    assert stops == [True]
+
+
+def test_drain_waits_for_in_flight_calls_and_reports_the_rest():
+    started, gate = threading.Event(), threading.Event()
+
+    def slow():
+        started.set()
+        gate.wait(5)
+        return succeeded(SMALL)
+
+    meter, _, _ = meter_with(slow, cap=10)
+    worker = threading.Thread(target=call, args=(meter,))
+    worker.start()
+    assert started.wait(5)
+    meter.drain(0.01)
+    assert meter.report()["in_flight"] == 1
+    gate.set()
+    worker.join(5)
+    meter.drain(5)
+    assert meter.report()["in_flight"] == 0 and meter.report()["spent"] == pytest.approx(0.0015)
+
+
+def test_time_limit_stops_the_session_with_exit_three(project, home, tmp_path, monkeypatch, capsys):
+    custom = {**default_config(project), "session_seconds": 3600}
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "workspace.json").write_text(json.dumps(custom))
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "config")
+
+    def slow():
+        time.sleep(2)
+        return succeeded(SMALL)
+
+    use_agent(monkeypatch, slow)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    out = capsys.readouterr().out
+    assert code == 3, out
+    assert "Session timed out" in out
+
+
+def test_ctrl_c_stops_the_session_and_exits_130(project, home, tmp_path, monkeypatch, capsys):
+    def interrupt():
+        os.kill(os.getpid(), signal.SIGINT)
+        return failed(SMALL)
+
+    use_agent(monkeypatch, interrupt)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    out = capsys.readouterr().out
+    assert code == 130, out
+    assert "Session interrupted" in out
+
+
+def test_state_inside_the_repository_is_refused_before_anything_is_created(project, home, capsys):
+    code = local_command.run(project / "state", cost_cap=2.0, seconds=1800)
+    err = capsys.readouterr().err
+    assert code == 2
+    assert err.startswith("mentat: --state must be outside the repository") and err.count("\n") == 1
+    assert not (project / "state").exists()
+
+
+def test_generated_config_time_limit_exits_three(project, home, tmp_path, monkeypatch, capsys):
+    def slow():
+        time.sleep(1.5)
+        return succeeded(SMALL)
+
+    use_agent(monkeypatch, slow)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    out = capsys.readouterr().out
+    assert code == 3, out
+    assert "Session timed out" in out
+
+
+def test_second_ctrl_c_aborts_and_restores_the_previous_handler(project, home, tmp_path, monkeypatch, capsys):
+    real_signal = signal.signal
+    original = signal.getsignal(signal.SIGINT)
+    installed = []
+
+    def spy(signum, handler):
+        if signum == signal.SIGINT:
+            installed.append(handler)
+        return real_signal(signum, handler)
+
+    def previous(signum, frame):
+        pass
+
+    def other(signum, frame):
+        pass
+
+    real_signal(signal.SIGINT, previous)
+    try:
+        monkeypatch.setattr(signal, "signal", spy)
+        use_agent(monkeypatch, lambda: succeeded(SMALL))
+        local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+        assert signal.getsignal(signal.SIGINT) is previous
+        handler = installed[0]  # the handler the run installed
+        assert handler is not previous
+        handler(signal.SIGINT, None)  # first press
+        real_signal(signal.SIGINT, other)
+        with pytest.raises(KeyboardInterrupt):
+            handler(signal.SIGINT, None)  # second press
+        assert signal.getsignal(signal.SIGINT) is previous
+    finally:
+        real_signal(signal.SIGINT, original)
+
+
+def test_local_run_never_calls_gh_or_the_gh_based_diagnostics(project, home, tmp_path, monkeypatch, capsys):
+    from mentat import autonomy_runtime, process
+
+    attempted = []
+
+    def forbidden(*args, **kwargs):
+        attempted.append("runtime helper")
+        raise AssertionError("gh-based diagnostics must not run on the local path")
+
+    def guard(real):
+        def check(argv, *args, **kwargs):
+            if argv and argv[0] == "gh":
+                attempted.append(list(argv))
+                raise AssertionError("gh must not run on the local path")
+            return real(argv, *args, **kwargs)
+        return check
+
+    monkeypatch.setattr(autonomy_runtime, "gh", forbidden)
+    monkeypatch.setattr(autonomy_runtime, "_gh", forbidden)
+    monkeypatch.setattr(autonomy_runtime, "diagnostics", forbidden)
+    monkeypatch.setattr(process, "run", guard(process.run))
+    monkeypatch.setattr(subprocess, "run", guard(subprocess.run))
+    use_agent(monkeypatch, lambda: succeeded(LARGE))
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800) == 3
+    assert attempted == []
+    assert "Analyzing " in capsys.readouterr().out
+
+
+def test_secret_like_untracked_files_are_not_sent_and_are_reported(project, home, tmp_path, monkeypatch, capsys):
+    (project / ".env").write_text("TOKEN=1\n")
+    (project / ".env.example").write_text("TOKEN=\n")
+    (project / "certs").mkdir()
+    (project / "certs" / "server.pem").write_text("pem\n")
+    (project / "credentials-prod.json").write_text("{}\n")
+    use_agent(monkeypatch, lambda: failed(SMALL))
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == 2
+    out = capsys.readouterr().out
+    assert "Gap: untracked secret-like file not sent: .env\n" in out
+    assert "Gap: untracked secret-like file not sent: certs/server.pem" in out
+    assert "Gap: untracked secret-like file not sent: credentials-prod.json" in out
+    (run,) = (tmp_path.resolve() / "state" / "local").glob("*/runs/*")
+    files = set(git(run / "repo", "ls-files").split())
+    assert ".env.example" in files and ".env" not in files and "certs/server.pem" not in files
+    assert "Analyzing " in out
+
+
+def test_tracked_secret_like_file_is_still_sent(project, tmp_path):
+    (project / ".env").write_text("TOKEN=1\n")
+    git(project, "add", "-f", ".env")
+    git(project, "commit", "-qm", "tracked env")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert ".env" in git(target, "ls-files").split() and result["gaps"] == []
+
+
+def test_untracked_secret_patterns_match_and_exempt_examples():
+    secret = local_command._secret_like
+    for name in (".env", ".env.local", "deploy/.env.production", "tls/server.pem", "id_rsa", "id_ed25519.pub",
+                 "id_ecdsa", "id_dsa.bak", "credentials.json", "credentials-ci.json", ".npmrc", ".pypirc", ".netrc",
+                 "a.p12", "a.pfx", "k.key", "ENV.KEY", ".aws/credentials", "home/.aws/credentials.bak",
+                 ".env.example.local", "credentials.json.template.bak"):
+        assert secret(name), name
+    for name in (".env.example", ".env.sample", ".env.template", ".env.production.sample", ".env.local.example",
+                 "credentials.example.json", "README.md", "credentials.txt", "keys.py", ".aws/config",
+                 "aws/credentials.md"):
+        assert not secret(name), name
+
+
+def test_read_only_repository_config_is_rewritten_with_the_time_limit(project, tmp_path, monkeypatch):
+    custom = {**default_config(project), "session_seconds": 900}
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "workspace.json").write_text(json.dumps(custom))
+    (project / ".mentat" / "workspace.json").chmod(0o444)
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "read-only config")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    removed = []
+    real_unlink = Path.unlink
+
+    def spy(self, *args, **kwargs):  # root can write read-only files, so the removal is what is checked
+        removed.append(self)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", spy)
+    local_command._snapshot(project, target, 1800)
+    assert target / ".mentat" / "workspace.json" in removed
+    assert json.loads((target / ".mentat" / "workspace.json").read_text())["session_seconds"] == 1800
+
+
+def test_symlinked_mentat_directory_is_refused_and_the_outside_file_is_untouched(project, home, tmp_path, monkeypatch, capsys):
+    outside = tmp_path.resolve() / "outside"
+    outside.mkdir()
+    config = outside / "workspace.json"
+    config.write_text(json.dumps(default_config(project)))
+    os.utime(config, ns=(1_000_000_000, 1_000_000_000))
+    before = (config.read_bytes(), config.stat().st_mtime_ns)
+    os.symlink(outside, project / ".mentat")
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "linked config dir")
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    assert code == 2 and "must be a real directory" in capsys.readouterr().err
+    assert (config.read_bytes(), config.stat().st_mtime_ns) == before
+
+
+def test_staged_but_uncommitted_secret_is_blocked(project, tmp_path):
+    (project / ".env").write_text("TOKEN=1\n")
+    git(project, "add", "-f", ".env")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert "untracked secret-like file not sent: .env" in result["gaps"]
+    assert ".env" not in git(target, "ls-files").split()
+
+
+def test_key_file_inside_the_repository_is_not_sent(project, home, monkeypatch, tmp_path):
+    key = project / "openai.env"
+    key.write_text("OPENAI_API_KEY=sk-file-fixture-9876543210\n")
+    key.chmod(0o600)
+    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(key))
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    gaps, _, _ = local_command._copy_listed(project, target)
+    assert "OpenAI key file not sent: openai.env" in gaps
+    assert not (target / "openai.env").exists()
+
+
+def test_case_varied_state_inside_the_repository_is_refused(project, home, capsys):
+    alias = Path(str(project).swapcase())
+    if not alias.exists():
+        pytest.skip("case-sensitive file system: no case-varied alias to test")
+    code = local_command.run(alias / "state", cost_cap=2.0, seconds=1800)
+    err = capsys.readouterr().err
+    assert code == 2 and "--state must be outside the repository" in err
+    assert not (project / "state").exists()
+
+
+def test_unreadable_and_oversize_files_become_gaps(project, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    locked = project / "locked.txt"
+    locked.write_text("x\n")
+    locked.chmod(0)
+    big = project / "big.bin"
+    with open(big, "wb") as stream:
+        stream.truncate(5 * 1024 * 1024 + 1)
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    try:
+        result = local_command._snapshot(project, target, 1800)
+    finally:
+        locked.chmod(0o600)
+    assert "unreadable, not sent: locked.txt" in result["gaps"]
+    assert "file over 5 MB not sent: big.bin" in result["gaps"]
+    assert (target / "app.py").exists()
+
+
+def test_unexpected_errors_print_only_the_exception_type(home, tmp_path, monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise ZeroDivisionError("/private/secret path")
+
+    monkeypatch.setattr(local_command, "_analyze", boom)
+    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60) == 2
+    assert capsys.readouterr().err == "mentat: unexpected error (ZeroDivisionError)\n"
+
+
+def test_partial_failures_print_one_line_and_the_run_still_exits_by_session(capsys):
+    meter, _, _ = meter_with(scripted(succeeded(SMALL), failed(SMALL), succeeded(SMALL)), cap=10)
+    for _ in range(3):
+        call(meter)
+    assert local_command._partial_line(meter) == "mentat: 1 of 3 model calls failed; first error: boom"
+    assert local_command._verdict("blocked", meter, interrupted=False, timed_out=False)[0] == 0
+    clean, _, _ = meter_with(scripted(succeeded(SMALL)), cap=10)
+    call(clean)
+    assert local_command._partial_line(clean) is None
+
+
+def test_genuine_400_after_a_stop_still_counts_as_a_failure():
+    error = "OpenAI request failed (400, request req_1): invalid_request_error bad input"
+    meter = local_command._CostCap(FakeAgent(lambda: {**failed(), "error": error}), 10, lambda: None, lambda: True)
+    call(meter)
+    assert meter.failed == 1 and meter.cancelled == 0
+    code, message = local_command._verdict("blocked", meter, interrupted=False, timed_out=True)
+    assert code == 2 and "bad input" in message
+
+
+def test_call_cut_by_the_time_limit_is_not_reported_as_a_model_failure(project, home, tmp_path, monkeypatch, capsys):
+    def cut_short():
+        time.sleep(2)
+        return {**failed(), "error": "operation cancelled", "cancelled": True}
+
+    use_agent(monkeypatch, cut_short)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "Session timed out" in out
+    assert "no model call succeeded" not in err and "model calls failed" not in err
+    assert "1 in-flight model call(s) were cut short; their spend may not be counted" in err
+
+
+def test_run_end_clock_decides_the_time_limit_not_the_drain_that_follows(project, home, tmp_path, monkeypatch, capsys):
+    created = []
+
+    class Recorder(local_command.Coordinator):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    def late_drain(self, seconds):
+        created[0].clock = lambda: 1e12  # the drain that follows the run carries the clock past the deadline
+
+    monkeypatch.setattr(local_command, "Coordinator", Recorder)
+    monkeypatch.setattr(local_command._CostCap, "drain", late_drain)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=60)
+    out, err = capsys.readouterr()
+    assert "Session timed out" not in out, out + err
+    assert code == 0, out + err
+
+
+def test_coordinator_cancel_at_the_session_deadline_is_a_time_limit_not_a_failure(project, home, tmp_path, monkeypatch, capsys):
+    class NeverFires:
+        def __init__(self, *args):
+            pass
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(local_command.threading, "Timer", NeverFires)
+    holder = {}
+
+    def wait_for_cancel():
+        end = time.monotonic() + 10
+        while not holder["agent"].cancelled and time.monotonic() < end:
+            time.sleep(0.01)
+        return {**failed(), "error": "operation cancelled", "cancelled": True}
+
+    holder["agent"] = use_agent(monkeypatch, wait_for_cancel)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "Session timed out" in out
+    assert "no model call succeeded" not in err
+
+
+def test_session_deadline_without_the_timer_is_a_time_limit_exit(project, home, tmp_path, monkeypatch, capsys):
+    class NeverFires:
+        def __init__(self, *args):
+            pass
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(local_command.threading, "Timer", NeverFires)
+
+    def slow():
+        time.sleep(1.5)
+        return succeeded(SMALL)
+
+    use_agent(monkeypatch, slow)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "Session timed out" in out
+
+
+def test_cost_report_is_written_even_when_the_drain_is_interrupted(project, home, tmp_path, monkeypatch):
+    def interrupted_drain(self, seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(local_command._CostCap, "drain", interrupted_drain)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    assert local_command.run(state, cost_cap=2.0, seconds=1800) == 130
+    (run,) = (state / "local").glob("*/runs/*")
+    assert "unmetered" in json.loads((run / "cost.json").read_text())
+
+
+def test_git_metadata_components_are_skipped_as_gaps(tmp_path, monkeypatch):
+    source, target = tmp_path / "src", tmp_path / "dst"
+    source.mkdir()
+    target.mkdir(mode=0o700)
+    (source / ".git").mkdir()
+    (source / ".git" / "config").write_text("[core]\n")
+
+    def listing(cwd, *args, env):
+        return b".git/config\0" if "--others" in args else b""
+
+    monkeypatch.setattr(local_command, "_git", listing)
+    gaps, files, size = local_command._copy_listed(source, target)
+    assert gaps == ["not copied: .git/config (Git metadata)"] and files == 0 and size == 0
+    assert not (target / ".git").exists()
+
+
+def test_symlinked_parent_inside_the_repository_is_a_gap_not_an_abort(project, tmp_path):
+    (project / "real").mkdir()
+    (project / "real" / "file.txt").write_text("inside\n")
+    (project / "dir").mkdir()
+    (project / "dir" / "file.txt").write_text("tracked\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "dirs")
+    (project / "dir" / "file.txt").unlink()
+    (project / "dir").rmdir()
+    os.symlink("real", project / "dir")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert result["gaps"] == ["not copied: dir/file.txt (under a symbolic link)"]
+    assert "real/file.txt" in git(target, "ls-files").split()
+
+
+def test_missing_gitlink_and_replaced_file_are_labelled_gaps(project, tmp_path):
+    git(project, "update-index", "--add", "--cacheinfo", f"160000,{git(project, 'rev-parse', 'HEAD').strip()},vendor")
+    (project / "app.py").unlink()
+    (project / "app.py").mkdir()
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert "submodule not copied: vendor" in result["gaps"]
+    assert "directory not copied: app.py" in result["gaps"]
+
+
+# Command wiring
+
+@pytest.fixture
+def recorded(monkeypatch):
+    calls = []
+
+    def fake(state, *, cost_cap, seconds):
+        calls.append((state, cost_cap, seconds))
+        return 0
+
+    monkeypatch.setattr(local_command, "run", fake)
+    return calls
+
+
+def test_bare_mentat_runs_the_analysis_with_defaults(home, recorded):
+    result = runner.invoke(app, [])
+    assert result.exit_code == 0, result.output
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800)]
+
+
+def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
+    result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "0.5", "--time", "600"])
+    assert result.exit_code == 0, result.output
+    assert recorded == [(tmp_path, 0.5, 600)]
+
+
+def test_root_flags_apply_to_bare_mentat(home, recorded):
+    result = runner.invoke(app, ["--cost-cap", "3", "--time", "120"])
+    assert result.exit_code == 0, result.output
+    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120)]
+
+
+def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
+    monkeypatch.setattr(local_command, "run", lambda *args, **kwargs: 3)
+    assert runner.invoke(app, ["check"]).exit_code == 3
+
+
+@pytest.mark.parametrize("args", [
+    ["--cost-cap", "3", "check"],
+    ["--time", "120", "claims", "--help"],
+    ["--cost-cap", "3", "spec", "--help"],
+])
+def test_run_flags_with_a_subcommand_are_rejected(home, recorded, args):
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2
+    assert "pass --cost-cap/--time after `check`" in result.output
+    assert recorded == []
+
+
+@pytest.mark.parametrize("args", [
+    ["check", "--cost-cap", "0"],
+    ["check", "--cost-cap", "-1"],
+    ["check", "--cost-cap", "nan"],
+    ["check", "--cost-cap", "inf"],
+    ["check", "--time", "59"],
+    ["check", "--time", "3601"],
+])
+def test_invalid_run_flags_are_rejected(home, recorded, args):
+    assert runner.invoke(app, args).exit_code == 2
+    assert recorded == []
+
+
+def test_help_and_version_still_work():
+    help_result = runner.invoke(app, ["--help"])
+    assert help_result.exit_code == 0
+    for command in ("check", "spec", "claims", "evidence", "proof", "run", "status", "worker"):
+        assert command in help_result.output
+    version = runner.invoke(app, ["--version"])
+    assert version.exit_code == 0 and version.output.startswith("mentat ")
