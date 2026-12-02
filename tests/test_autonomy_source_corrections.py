@@ -114,6 +114,9 @@ def test_source_revision_routes_to_current_head_specification_correction(
 ):
     from mentat import autonomy_runtime
 
+    # Callers in other modules miss this module's autouse login stub,
+    # so the real `codex login status` would decide the result.
+    monkeypatch.setattr(autonomy_runtime, "_codex_login_mode", lambda env: "chatgpt")
     repo = repo_fixture.__wrapped__(tmp_path)
     if correction_defers:
         for index in range(14):
