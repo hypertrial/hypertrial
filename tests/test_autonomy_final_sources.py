@@ -190,7 +190,7 @@ def test_current_source_batches_precede_aggregate_and_publication(tmp_path, monk
         if fault in {'defer_outcome', 'revise_outcome'}:
             altered_job['outcome']['result']['decision'] = fault.split('_')[0]
         elif fault == 'defect_outcome':
-            altered_job['outcome']['result']['defects'] = [{'summary': 'unresolved defect'}]
+            altered_job['outcome']['result']['defects'] = [{'id': 'defect', 'requirement_id': '', 'evidence_id': '', 'summary': 'unresolved defect', 'location': ''}]
         elif fault == 'wrong_cohort':
             altered_job['payload']['review_cohort'] = 'different'
         elif fault == 'wrong_attempt':
@@ -538,7 +538,7 @@ def test_accepted_source_defect_never_reaches_aggregate_or_publication(tmp_path)
             calls.append(kind)
             result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
             if kind == 'review_final_source':
-                result['result']['defects'] = [{'summary': 'Unresolved caller defect'}]
+                result['result']['defects'] = [{'id': 'defect', 'requirement_id': '', 'evidence_id': '', 'summary': 'Unresolved caller defect', 'location': ''}]
             return result
 
     snapshot, _, github = run(repo, tmp_path, agent=DefectAgent())

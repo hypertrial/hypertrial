@@ -2,16 +2,39 @@
 
 import configparser
 import json
+import os
 import re
+import stat
 import tomllib
 from pathlib import Path
 
 _NPM_PLACEHOLDER = 'echo "Error: no test specified" && exit 1'
-_NO_CHECKS = "No test command found; checks were not run"
+_LIMIT = 1024 * 1024
+NO_CHECKS = "No test command found; checks were not run"
 
 
 def _found(argv: list[str], source: str) -> dict:
     return {"checks": [argv], "source": source, "gap": None}
+
+
+def _kind(path: Path) -> int:
+    """The file type of a path, without following a link; 0 when there is none."""
+    try:
+        return stat.S_IFMT(os.lstat(path).st_mode)
+    except OSError:
+        return 0
+
+
+def _read(path: Path) -> str | None:
+    """Text of a regular file up to 1 MiB; a link, FIFO, device or larger file counts as absent."""
+    try:  # a directory fails in fdopen, not in the stat check
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = handle.read(_LIMIT + 1)
+    except OSError:
+        return None
+    return None if len(data) > _LIMIT else data.decode("utf-8", errors="replace")
 
 
 def _makefile_rule(text: str, target: str) -> bool:
@@ -20,31 +43,44 @@ def _makefile_rule(text: str, target: str) -> bool:
 
 
 def _pytest_configured(repo: Path) -> bool:
-    if (repo / "pytest.ini").is_file() or (repo / "conftest.py").is_file():
+    if _kind(repo / "pytest.ini") == stat.S_IFREG or _kind(repo / "conftest.py") == stat.S_IFREG:
         return True
+    pyproject = _read(repo / "pyproject.toml")
     try:
-        tool = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8")).get("tool")
+        tool = tomllib.loads(pyproject).get("tool") if pyproject is not None else None
         if isinstance(tool, dict) and isinstance(tool.get("pytest"), dict) and "ini_options" in tool["pytest"]:
             return True
-    except (OSError, ValueError):
+    except ValueError:
         pass
+    setup_text = _read(repo / "setup.cfg")
+    if setup_text is None:
+        return False
     setup_cfg = configparser.ConfigParser()
     try:
-        setup_cfg.read(repo / "setup.cfg", encoding="utf-8")
+        setup_cfg.read_string(setup_text)
     except (configparser.Error, ValueError):
         return False
     return setup_cfg.has_section("tool:pytest")
 
 
-def _uses_pytest(modules: list[Path]) -> bool:
-    return any(re.search(r"^\s*(?:import pytest\b|from pytest\b)", module.read_text(errors="replace"), re.MULTILINE)
-               for module in modules)
+def _test_texts(repo: Path) -> list[str]:
+    tests = repo / "tests"
+    if _kind(tests) != stat.S_IFDIR:
+        return []
+    return [text for text in map(_read, sorted(tests.glob("test*.py"))) if text is not None]
+
+
+def _uses_pytest(texts: list[str]) -> bool:
+    return any(re.search(r"^[ \t]*(?:import pytest\b|from pytest\b)", text, re.MULTILINE) for text in texts)
 
 
 def _npm_test_script(repo: Path) -> bool:
+    text = _read(repo / "package.json")
+    if text is None:
+        return False
     try:
-        value = json.loads((repo / "package.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        value = json.loads(text)
+    except ValueError:
         return False
     scripts = value.get("scripts") if isinstance(value, dict) else None
     script = scripts.get("test") if isinstance(scripts, dict) else None
@@ -53,22 +89,21 @@ def _npm_test_script(repo: Path) -> bool:
 
 def discover(repo: Path) -> dict:
     """Return {"checks": [argv], "source": label, "gap": str | None} for the repository's tests."""
-    makefile = next((repo / name for name in ("GNUmakefile", "makefile", "Makefile")
-                     if (repo / name).is_file()), None)
+    makefile = next((text for text in (_read(repo / name) for name in ("GNUmakefile", "makefile", "Makefile"))
+                     if text is not None), None)
     if makefile is not None:
-        text = makefile.read_text(encoding="utf-8", errors="replace")
         for target in ("check", "test"):
-            if _makefile_rule(text, target):
+            if _makefile_rule(makefile, target):
                 return _found(["make", target], f"make {target} (Makefile)")
     if _pytest_configured(repo):
         return _found(["python3", "-m", "pytest", "-q"], "pytest (configured)")
-    modules = sorted(path for path in (repo / "tests").glob("test*.py") if path.is_file()) if (repo / "tests").is_dir() else []
-    if modules and _uses_pytest(modules):
+    texts = _test_texts(repo)
+    if texts and _uses_pytest(texts):
         return _found(["python3", "-m", "pytest", "-q"], "pytest (tests import pytest)")
-    if modules:
+    if texts:
         return _found(["python3", "-m", "unittest", "discover", "-s", "tests", "-v"], "unittest discovery (tests/)")
     if _npm_test_script(repo):
         manager = ("pnpm" if (repo / "pnpm-lock.yaml").is_file()
                    else "yarn" if (repo / "yarn.lock").is_file() else "npm")
         return _found([manager, "test"], f"{manager} test (package.json)")
-    return {"checks": [], "source": "none found", "gap": _NO_CHECKS}
+    return {"checks": [], "source": "none found", "gap": NO_CHECKS}

@@ -359,6 +359,7 @@ def test_counterexample_requires_protected_reproduction(repo, tmp_path, protecte
                                 "requirement_id": job["payload"]["requirement"]["id"],
                                 "evidence_id": job["payload"]["evidence"]["id"],
                                 "summary": "src.py: direct function binding",
+                                "location": "src.py:1",
                             }
                         ],
                     },

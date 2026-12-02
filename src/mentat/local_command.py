@@ -17,14 +17,16 @@ from pathlib import Path
 
 import typer
 
-from . import gitio, pricing
+from . import gitio, local_report, pricing
 from .autonomy import Coordinator
 from .autonomy_cli import private_directory, private_store
 from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy
+from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent, key_file, key_status
 from .autonomy_runtime import GitHub, LocalWorker
-from .check_discovery import discover
+from .autonomy_state import Store
+from .check_discovery import NO_CHECKS, discover
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _CONFIG = ".mentat/workspace.json"
@@ -39,7 +41,7 @@ _SECRET_EXEMPT = re.compile(r"\.(example|sample|template)(\.json)?$")
 def _git(cwd: Path, *args: str, env: dict[str, str]) -> bytes:
     done = subprocess.run(["git", "-C", str(cwd), *args], env=env, capture_output=True, timeout=120, check=False)
     if done.returncode:
-        raise ValueError(done.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} failed")
+        raise ValueError(f"git {args[0]} failed")  # git's stderr is never shown: it can name a host path
     return done.stdout
 
 
@@ -286,7 +288,8 @@ class _CostCap:
     def report(self) -> dict:
         with self._idle:
             return {"cap": self._cap, "spent": round(self.spent, 6), "calls": self.calls,
-                    "unmetered": self.unmetered, "cancelled": self.cancelled, "in_flight": self.in_flight,
+                    "unmetered": self.unmetered, "cancelled": self.cancelled, "failed": self.failed,
+                    "in_flight": self.in_flight,
                     "capped": self.capped, "reason": self.reason}
 
 
@@ -334,17 +337,26 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
     project = hashlib.sha256(str(toplevel).encode()).hexdigest()[:16]
     request_id = f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
-    run = _private_tree(root, "local", project, "runs", request_id)
+    cache = _private_tree(root, "local", project)
+    run = _private_tree(cache, "runs", request_id)
     repo = private_directory(run / "repo")
     store = private_store(run / "state", repo)
     snapshot = _snapshot(toplevel, repo, seconds)
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
-    pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
     meter = _CostCap(ResponsesAgent(), cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set())
-    coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity)
     timed_out = threading.Event()
     interrupted = threading.Event()
+    done = threading.Event()
+    # Defaults for a report written before the intent answers are read; the try block below fills them in.
+    gaps = [("check_discovery" if gap == NO_CHECKS else "snapshot", gap) for gap in snapshot["gaps"]]
+    answers: dict[str, tuple[str, str]] = {}
+    messages: dict[str, str] = {}
+    hosts = (toplevel, root, run, repo, Path.home())
+
+    def write_report(stop: str | None) -> bool:
+        return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
+                             meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts)
 
     def expire() -> None:
         timed_out.set()
@@ -357,26 +369,41 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
         interrupted.set()
         coordinator.stop.set()
 
-    timer = threading.Timer(seconds, expire)
-    previous = signal.signal(signal.SIGINT, interrupt)
-    timer.start()
     try:
-        result = coordinator.run()
-        finished = coordinator.clock()  # the time limit is judged when the run ended, not after the drain
-    finally:
-        timer.cancel()
-        signal.signal(signal.SIGINT, previous)
+        last, previous_gaps = local_report.previous(cache)  # read before this run's report replaces it
+        answers, messages, intent_gaps = local_report.owner_answers(toplevel, last)
+        gaps = [*gaps, *previous_gaps, *intent_gaps]
+        pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
+        coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity)
+        timer = threading.Timer(seconds, expire)
+        previous = signal.signal(signal.SIGINT, interrupt)
+        timer.start()
+        feedback = _deliver(coordinator, messages, done) if messages else None
         try:
-            meter.drain(_DRAIN_SECONDS)
+            result = coordinator.run()
+            finished = coordinator.clock()  # the time limit is judged when the run ended, not after the drain
         finally:
-            report = meter.report()
-            (run / "cost.json").write_text(json.dumps(report, sort_keys=True) + "\n")
-    session = result["session"]
-    deadline = store.session(session["id"])["deadline"]
-    # The session deadline can end the run before the timer fires; that is still a time limit.
-    late = not interrupted.is_set() and meter.reason is None and finished >= deadline
-    timed = timed_out.is_set() or late
-    status = "interrupted" if interrupted.is_set() else "timed out" if timed else session["status"]
+            timer.cancel()
+            signal.signal(signal.SIGINT, previous)
+            done.set()
+            if feedback is not None:
+                feedback.join()
+            try:
+                meter.drain(_DRAIN_SECONDS)
+            finally:
+                report = meter.report()
+                (run / "cost.json").write_text(json.dumps(report, sort_keys=True) + "\n")
+        session = result["session"]
+        deadline = store.session(session["id"])["deadline"]
+        # The session deadline can end the run before the timer fires; that is still a time limit.
+        late = not interrupted.is_set() and meter.reason is None and finished >= deadline
+        timed = timed_out.is_set() or late
+        status = "interrupted" if interrupted.is_set() else "timed out" if timed else session["status"]
+        code, message = _verdict(session["status"], meter, interrupted=interrupted.is_set(), timed_out=timed)
+    except BaseException as exc:  # every exit after the snapshot leaves a report; the exception still propagates
+        write_report("interrupted" if isinstance(exc, KeyboardInterrupt) else f"unexpected error ({type(exc).__name__})")
+        raise
+    wrote = write_report(_stop_reason(code, session["status"], meter, interrupted=interrupted.is_set(), timed_out=timed))
     typer.echo(f"Session {status}")
     typer.echo(f"{len(result['requirements'])} requirements; {len(result['claims'])} claims; "
                f"{len(result['jobs'])} jobs")
@@ -387,24 +414,90 @@ def _analyze(state: Path, cost_cap: float, seconds: int) -> int:
     for gap in snapshot["gaps"]:
         typer.echo(f"Gap: {gap}")
     typer.echo(f"State: {run}")
+    if wrote:
+        typer.echo("Report: .mentat/report.json")
     partial = _partial_line(meter)
     if partial:
         typer.echo(partial, err=True)
     if meter.cancelled:
         typer.echo(f"mentat: {meter.cancelled} in-flight model call(s) were cut short; "
                    "their spend may not be counted", err=True)
-    code, message = _verdict(session["status"], meter, interrupted=interrupted.is_set(), timed_out=timed)
     if message:
         typer.echo(message, err=True)
     return code
+
+
+def _stop_reason(code: int, session: str, meter: _CostCap, *, interrupted: bool, timed_out: bool) -> str | None:
+    """Why the run did not finish cleanly, as fixed words; None when it did."""
+    if code == 0:
+        return None
+    if interrupted:
+        return "interrupted"
+    if timed_out:
+        return "time limit reached"
+    if meter.reason:
+        return meter.reason
+    return "no model call succeeded" if meter.failed and not meter.succeeded else f"session {session}"
+
+
+def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading.Event) -> threading.Thread:
+    """Send each owner answer as feedback once the session exists; done ends the wait and the sending."""
+    def send() -> None:
+        while coordinator.session_id is None and not done.is_set():
+            done.wait(0.05)
+        for message in messages.values():
+            if coordinator.session_id is None or done.is_set():
+                return
+            try:
+                coordinator.control("feedback", {"message": message})
+            except Exception:  # not recorded; the report gaps it as not delivered
+                continue
+
+    thread = threading.Thread(target=send, daemon=True)
+    thread.start()
+    return thread
+
+
+def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: _CostCap,
+                  stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
+                  messages: dict[str, str], hosts: tuple[Path, ...]) -> bool:
+    """Write this run's report. A failure prints one warning and never changes the exit code."""
+    try:
+        raw = projection = None
+        try:
+            session = store.trial_session_id()
+            raw = store.integration_snapshot(session) if session is not None else None
+            projection = project(raw, store_path=store.path) if raw is not None else None
+        except Exception:  # any failure leaves a partial report, with the reason in stop
+            stop = stop or "projection unavailable"
+        env = gitio.git_env()
+        report = local_report.build(
+            raw, projection, toplevel=toplevel, head=_git(toplevel, "rev-parse", "HEAD", env=env).decode().strip(),
+            uncommitted=bool(_git(toplevel, "status", "--porcelain", "--untracked-files=normal", env=env)),
+            checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
+            messages=messages, hosts=hosts)
+        local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None)
+        return True
+    except Exception as exc:
+        typer.echo(f"mentat: report not written: {_describe(exc)}", err=True)
+        return False
+
+
+def _describe(exc: BaseException) -> str:
+    """Our own ValueError messages; otherwise only the class (and errno text), never a path or argv."""
+    if isinstance(exc, ValueError):
+        return str(exc)
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return type(exc).__name__
 
 
 def run(state: Path, *, cost_cap: float, seconds: int) -> int:
     """Analyze the current repository and return the process exit code."""
     try:
         return _analyze(state, cost_cap, seconds)
-    except _ERRORS as exc:
-        typer.echo(f"mentat: {exc}", err=True)
+    except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
+        typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2
     except KeyboardInterrupt:
         typer.echo("mentat: interrupted", err=True)

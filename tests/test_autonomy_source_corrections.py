@@ -545,7 +545,7 @@ def test_unsupported_or_ambiguous_source_correction_never_qualifies(fault):
     elif fault == 'accept_targets':
         result['decision'] = 'accept'
     elif fault == 'unsupported_defect':
-        result['defects'] = [{'summary': 'Application defect'}]
+        result['defects'] = [{'id': 'defect', 'requirement_id': '', 'evidence_id': '', 'summary': 'Application defect', 'location': ''}]
     else:
         result['findings'] = [{'summary': 'x' * 4097}]
     result['summary'] = json.dumps(detail)
@@ -857,7 +857,7 @@ def test_deferred_source_outcome_is_preserved_without_applying_changes(tmp_path)
     git(repo, 'commit', '-qam', 'candidate CAS')
     proposed = [{'path': 'untrusted.py', 'operation': 'write', 'content': 'untrusted = True\n'}]
     defects = [{'id': 'defect', 'requirement_id': requirement, 'evidence_id': '',
-                'summary': 'Potential application issue needs investigation.'}]
+                'summary': 'Potential application issue needs investigation.', 'location': ''}]
 
     class DeferredSourceAgent(Agent):
         def run(self, repo, job, output, *, timeout_seconds):

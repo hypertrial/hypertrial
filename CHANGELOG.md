@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Each local `mentat` run writes `.mentat/report.json` (schema version 1) with confirmed bugs, questions, requirements and gaps, and keeps the last report per repository for a later `--block` comparison. The working-tree report is git-excluded. Confirmed bugs need reviewer domain adjudication after a trusted reproduction and carry a verified `path:line` location. Questions come from uncertain requirements, intent deferrals, and agent `intent_question` findings. Answers in `.mentat/intent.md` are sent to the session as owner feedback. The autonomy agent schema gains a required `location` field on defects, and the verifier digest and execution identity change, so approvals, proof manifests and in-flight sessions must be renewed or restarted.
+
 - Add the local `mentat` command: bare `mentat` or `mentat check` snapshots the current Git repository, runs one bounded analysis session with the autonomy coordinator under a dollar cap (`--cost-cap`, default 2.0) and time limit (`--time`, 60 to 3600 seconds, default 1800), and prints a short summary. Local runs use the Responses backend only, never publish, and discover the repository's own test command (Makefile, pytest, unittest or npm) as the pinned local checks. The new `pricing`, `check_discovery` and `local_command` modules are verifier modules and trusted execution sources, and a failed billed Responses call now reports its usage. The verifier digest and execution identity change, so approvals, proof manifests and in-flight autonomy sessions bound to the old identity are invalidated and must be renewed or restarted.
 
 - Move the controller's workspace configuration helpers (`MODEL`, `default_config`, `validate_config`,

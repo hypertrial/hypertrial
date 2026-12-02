@@ -278,6 +278,17 @@ def test_structured_agent_records_require_provider_fields() -> None:
         runtime._validate_result(value)
 
 
+def test_defect_items_require_a_location_field() -> None:
+    import pytest
+
+    defect = {"id": "d", "requirement_id": "r", "evidence_id": "e", "summary": "s", "location": "app.py:3"}
+    value = {"schema_version": 1, "decision": "accept", "summary": "ok", "requirements": [], "claims": [], "findings": [], "verification_requests": [], "defects": [defect], "changes": []}
+    assert runtime._validate_result(value) == value
+    assert runtime.AGENT_SCHEMA["properties"]["defects"]["items"]["required"] == list(defect)
+    with pytest.raises(ValueError, match="fields"):
+        runtime._validate_result({**value, "defects": [{k: v for k, v in defect.items() if k != "location"}]})
+
+
 def test_embedded_checker_installer_matches_pinned_source() -> None:
     import base64
     import hashlib
