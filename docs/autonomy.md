@@ -148,6 +148,17 @@ passes with 4 corrections, and each correction can run up to 5 SCL rounds, with 
 job; that is up to 210 model calls for one batch, bounded by the 3600-second session limit. See
 [local trial review rounds](decisions/local-trial-review-rounds.md).
 
+In a read-only local Audit, a deferred verification pair can nominate a defect for
+one separate reproduction attempt. Mentat keeps the deferral and uses a reviewed
+Python source contract or a single reviewed unittest or pytest case on the original
+application snapshot. A native test file stays in a disposable commit, and the
+isolated worker runs the case through a Mentat-owned adapter. An assertion failure
+only becomes a confirmed finding when independent adjudication connects it to the
+accepted documented requirement. Skips, runner errors, and unsupported cases are
+gaps. The native case and the application share the worker's Python interpreter,
+so adjudicators check the observed result against the pinned source and test.
+This evidence path does not grant repair or delivery authority.
+
 SCL maintains all six CAS areas and records observed, intended, inferred, and uncertain requirements. IVL separately records formal obligations, models, implementation connections, executable checks, and unsupported scope. IIL handles evidenced violations of established requirements. Each generator is independently reviewed; consequential checker, CI, acceptance, and guarantee changes require two independent reviews. Application rewrites solely to ease verification are excluded.
 
 Specification generators can propose small FAS record upserts with `patch_fas`

@@ -19,6 +19,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import (
+    autonomy_audit,
     autonomy_final_review,
     autonomy_private_merge,
     autonomy_review_inputs,
@@ -173,6 +174,8 @@ def _changed_paths(repo: Path) -> set[str]:
 
 
 def _allowed_path(kind: str, path: str) -> bool:
+    if kind == autonomy_audit.PREPARE:
+        return path == autonomy_audit.native.TEST_PATH
     return autonomy_source_corrections.allowed_path(kind, path)
 
 
@@ -1050,6 +1053,10 @@ class Coordinator:
         session = self.store.session(self.session_id)
         if self.stop.is_set() or self.clock() >= deadline:
             return {"status": "failed", "error": "session ended"}
+        if kind in autonomy_audit.JOBS:
+            autonomy_audit.authenticate(self, job)
+            if kind == autonomy_audit.REPRODUCE:
+                return autonomy_audit.execute(self, job, deadline)
         if kind == "investigate_defect" and self.local_trial is not None and not self.local_trial["repair_paths"]:
             return {"status": "succeeded", "repair_checkpoint_gap": "Local trial does not authorize application repair."}
         if kind == "source_check":
@@ -1263,6 +1270,11 @@ class Coordinator:
             and job["payload"]["evidence"]["source_identity"]["path"] not in included_paths
         ):
             raise ValueError("domain reviewer cannot inspect the complete source module")
+        if kind in {autonomy_audit.REVIEW, autonomy_audit.CONFIRM}:
+            replay = job["payload"]["proposal"]["audit_replay"]
+            relevant = replay.get("contract", {}).get("path", autonomy_audit.native.TEST_PATH)
+            if relevant not in included_paths:
+                raise ValueError("Audit reviewer cannot inspect the complete reproduction artifact")
         task_payload = dict(job["payload"])
         task_scope = task_payload.pop("correction_scope", None)
         if task_scope is not None:
@@ -1290,6 +1302,13 @@ class Coordinator:
             return result
         if kind == "review_final_source":
             self._validate_source_result(job, result["result"], job["payload"]["source_batch"])
+        if kind == autonomy_audit.PREPARE:
+            if result["result"]["decision"] == "accept":
+                result = {**result, "audit_replay": autonomy_audit.preparation(
+                    result["result"], job["payload"]["audit_scope"]
+                )}
+            elif result["result"].get("changes"):
+                raise ValueError("unsubmitted Audit reproduction cannot change files")
         # File contents are committed in Git; do not duplicate them or the raw
         # provider event stream into every durable job and review payload.
         if not isinstance(result.get("session_id"), str) or not result["session_id"]:
@@ -1325,7 +1344,11 @@ class Coordinator:
                 item.get("path") not in self.local_trial["repair_paths"] for item in proposed_changes
             ):
                 raise ValueError("trial repair proposal exceeds authorized paths")
-            apply_changes(worktree, proposed_changes, kind=kind, protected_paths=protected)
+            apply_changes(
+                worktree, proposed_changes,
+                kind="generate_verification" if kind == autonomy_audit.PREPARE else kind,
+                protected_paths=protected,
+            )
         structured = dict(result["result"])
         if "changes" in structured and kind != "review_final_source":
             structured["changes"] = [
@@ -1343,6 +1366,7 @@ class Coordinator:
             return {
                 **result,
                 **input_artifacts,
+                **({"audit_sources": sorted(included_paths)} if kind == autonomy_audit.CONFIRM else {}),
                 "worktree": str(worktree),
                 "author_id": result["session_id"],
                 "head": parent,
@@ -1383,6 +1407,8 @@ class Coordinator:
             for directory in (".mentat/verification", "verification"):
                 if (worktree / directory).exists():
                     git(worktree, "add", "-f", "-A", "--", directory)
+        elif kind == autonomy_audit.PREPARE and result.get("audit_replay", {}).get("kind") == "native":
+            git(worktree, "add", "-f", "--", autonomy_audit.native.TEST_PATH)
         elif kind == "generate_spec":
             for directory in ("openspec/specs", FAS_PATH):
                 if (worktree / directory).exists():
@@ -2859,6 +2885,10 @@ class Coordinator:
         if scope is not None:
             common += f"The correction_scope in SOURCE_CONTEXT_JSON is the editable envelope: its files, and in {FAS_PATH} only the records it lists. All other context is read-only and outside dependencies must be deferred.\n"
         common += autonomy_final_review.reviewer_note(kind, local)
+        if kind in autonomy_audit.JOBS:
+            return common + autonomy_audit.prompt(kind)
+        if kind == "review_verification" and autonomy_audit.enabled(self, job["payload"]):
+            common += autonomy_audit.NOMINATION
         if kind in {"generate_spec", "generate_verification", "investigate_defect"}:
             common += (
                 "The controller automatically runs configured completion gates and configured or reviewed FAS source contracts before acceptance reviews. "
@@ -2929,6 +2959,9 @@ class Coordinator:
             return digest({"job": job["id"], "record": label})
 
         session = self.store.session(self.session_id)
+        if kind in autonomy_audit.JOBS:
+            autonomy_audit.advance(self, job, outcome)
+            return
         if kind == "investigate_defect" and "repair_checkpoint_gap" in outcome:
             self.store.put_record(
                 self.session_id, "finding", {
@@ -3492,6 +3525,8 @@ class Coordinator:
             return
         outcomes = [entry["outcome"]["result"] for entry in pair]
         if any(entry["decision"] != "accept" for entry in outcomes):
+            if kind == "review_verification":
+                autonomy_audit.nominate(self, job, pair)
             next_round = proposal.get("round", 0) + 1
             retry = all(entry["decision"] in {"accept", "revise"} for entry in outcomes) and any(entry["decision"] == "revise" for entry in outcomes) and next_round < self._review_rounds()
             if retry:

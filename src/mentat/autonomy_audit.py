@@ -1,0 +1,439 @@
+"""Reproduce a deferred verification finding without authorizing an application change."""
+
+import hashlib
+import json
+from typing import Any
+
+from . import autonomy_audit_runtime as native
+from . import gitio
+from .autonomy_config import validate_source_checks
+from .autonomy_runtime import _strict_json, git, git_paths
+from .autonomy_spec_scope import digest
+from .autonomy_state import ordinary_review_pair, record_digest
+from .project import safe_relative_path
+
+PREPARE = "generate_audit_reproduction"
+REVIEW = "review_audit_reproduction"
+REPRODUCE = "reproduce_audit_defect"
+CONFIRM = "review_audit_defect"
+JOBS = frozenset({PREPARE, REVIEW, REPRODUCE, CONFIRM})
+ESTABLISHED = {"observed", "intended"}
+FAS_PATH = ".mentat/fas.json"
+
+NOMINATION = (
+    " For a specific suspected application defect, defer and include a defects entry naming its reviewed "
+    "requirement, source location and concrete case or witness. If relevant include a verification request "
+    "as a hint for preparing a separate isolated test. The request itself is never executed."
+)
+
+
+def enabled(controller: Any, payload: dict) -> bool:
+    trial = controller.local_trial
+    return (trial is not None and not trial["repair_paths"] and controller.spec_surface is None
+            and not payload.get("repair") and not payload.get("source_cycle_id"))
+
+
+def _checkpoint(snapshot: dict) -> dict | None:
+    for event in reversed(snapshot["events"]):
+        if event["kind"] == "fas_reviewed":
+            return event["payload"]
+    return None
+
+
+def _requirements(controller: Any, checkpoint: dict) -> dict[str, dict]:
+    fas = json.loads(gitio.read_file(controller.repo, checkpoint["head"], FAS_PATH))
+    requirements = {entry["id"]: entry for entry in fas["requirements"]}
+    if {rid: digest(entry) for rid, entry in requirements.items()} != checkpoint["requirements"]:
+        raise ValueError("Audit reviewed requirements do not match the checkpoint")
+    return requirements
+
+
+def _hints(pair: list[dict], requirements: dict) -> list[dict]:
+    hints = []
+    for reviewer in sorted(pair, key=lambda entry: entry["item_id"]):
+        result = reviewer["outcome"]["result"]
+        if result["decision"] != "defer":
+            continue
+        for defect in result.get("defects", []):
+            rid, summary = defect.get("requirement_id"), defect.get("summary")
+            if rid in requirements and isinstance(summary, str) and summary.strip():
+                hint = {
+                    "requirement_id": rid,
+                    "summary": summary[:2000],
+                    "location": defect.get("location", "")[:512],
+                    "native_requested": bool(result.get("verification_requests")),
+                }
+                if hint not in hints:
+                    hints.append(hint)
+                break
+    return hints
+
+
+def nominate(controller: Any, job: dict, pair: list[dict]) -> None:
+    """Start one evidence attempt for this authenticated verification cohort."""
+    payload = job["payload"]
+    if payload["kind"] != "review_verification" or not enabled(controller, payload):
+        return
+    snapshot = controller.store.snapshot(controller.session_id)
+    checkpoint = _checkpoint(snapshot)
+    if checkpoint is None or controller.store.source_head_fenced(controller.session_id, payload["target_head"]):
+        return
+    requirements = _requirements(controller, checkpoint)
+    hints = _hints(pair, requirements)
+    if not hints:
+        return
+    direct = {hint["requirement_id"] for hint in hints}
+    eligible = sorted(
+        (r for r in requirements.values() if r["origin"] in ESTABLISHED),
+        key=lambda r: (r["id"] not in direct, r["area"] not in {"product", "functional"}, r["id"]),
+    )[:24]
+    if not eligible:
+        return
+    scope = {
+        "base": snapshot["session"]["base"],
+        "head": snapshot["session"]["head"],
+        "checkpoint": checkpoint["head"],
+        "cohort": payload["review_cohort"],
+        "nominators": sorted(reviewer["id"] for reviewer in pair),
+        "eligible": {r["id"]: record_digest(r) for r in eligible},
+    }
+    controller._enqueue("ivl", "implementer", "audit.prepare." + scope["cohort"], {
+        "kind": PREPARE, "target_head": scope["head"], "audit_scope": scope,
+        "approved_requirements": [
+            {"id": r["id"], "origin": r["origin"], "statement": r["statement"][:1600],
+             "citations": r.get("citations", [])[:4]} for r in eligible
+        ],
+        "feedback": hints,
+        "prior_authors": [reviewer["decision"]["reviewer_id"] for reviewer in pair],
+    })
+
+
+def _scope(controller: Any, scope: dict) -> dict[str, dict]:
+    snapshot = controller.store.snapshot(controller.session_id)
+    session = snapshot["session"]
+    checkpoint = _checkpoint(snapshot)
+    if (
+        not enabled(controller, {})
+        or session["base"] != scope["base"]
+        or session["head"] != scope["head"]
+        or checkpoint is None or checkpoint["head"] != scope["checkpoint"]
+        or controller.store.source_head_fenced(controller.session_id, scope["head"])
+        or controller.store.source_head_fenced(controller.session_id, scope["checkpoint"])
+    ):
+        raise ValueError("Audit reproduction scope is stale or no longer authorized")
+    reviews = [j for j in snapshot["jobs"] if j["id"] in scope["nominators"]]
+    if len(reviews) != 2 or not all(enabled(controller, j["payload"]) for j in reviews):
+        raise ValueError("Audit verification reviewers unavailable")
+    proposal = reviews[0]["payload"]["proposal"]
+    pair = ordinary_review_pair(controller, "review_verification", scope["cohort"], proposal)
+    requirements = _requirements(controller, checkpoint)
+    if (
+        not pair or sorted(j["id"] for j in pair) != scope["nominators"]
+        or not _hints(pair, requirements)
+        or controller.store.source_head_fenced(controller.session_id, proposal["head"])
+        or git(controller.repo, "merge-base", scope["checkpoint"], proposal["head"]) != scope["checkpoint"]
+    ):
+        raise ValueError("Audit verification nomination changed")
+    current = {r["id"]: r for r in snapshot["requirements"]}
+    for rid, identity in scope["eligible"].items():
+        r = requirements.get(rid)
+        if r is None or r["origin"] not in ESTABLISHED or record_digest(r) != identity or current.get(rid) != r:
+            raise ValueError("Audit reproduction requirement changed")
+    return requirements
+
+
+def preparation(result: dict, scope: dict) -> dict:
+    """Parse only the version-independent, bounded preparation descriptor."""
+    summary = result["summary"]
+    if len(summary.encode()) > 8192:
+        raise ValueError("Audit reproduction descriptor exceeds capacity")
+    replay = _strict_json(summary)
+    if not isinstance(replay, dict) or replay.get("requirement_id") not in scope["eligible"]:
+        raise ValueError("Audit reproduction needs an accepted established requirement")
+    if replay.get("kind") == "native" and set(replay) == {"kind", "requirement_id", "framework", "case"}:
+        if not native.valid_case(replay["framework"], replay["case"]):
+            raise ValueError("Audit native test case is unsupported")
+        changes = result.get("changes", [])
+        if (
+            len(changes) != 1 or changes[0].get("path") != native.TEST_PATH
+            or changes[0].get("operation") != "write" or not changes[0].get("content", "").strip()
+            or len(changes[0]["content"].encode()) > 32768
+        ):
+            raise ValueError("Audit reproduction requires one bounded native test file")
+    elif replay.get("kind") == "source" and set(replay) == {"kind", "requirement_id", "contract"}:
+        contract = replay["contract"]
+        if (
+            not isinstance(contract, dict)
+            or set(contract) != {"path", "function", "inputs", "requires", "ensures"}
+            or result.get("changes")
+        ):
+            raise ValueError("Audit source reproduction requires a contract and no file changes")
+        validate_source_checks([contract])
+    else:
+        raise ValueError("unsupported Audit reproduction descriptor")
+    return replay
+
+
+def _artifact(repo, snapshot: str, head: str, replay: dict) -> dict:
+    if replay["kind"] == "source":
+        if head != snapshot:
+            raise ValueError("Audit source reproduction changed the original revision")
+        path = replay["contract"]["path"]
+        return {"source_sha256": hashlib.sha256(gitio.read_file(repo, snapshot, path)).hexdigest()}
+    changed = git_paths(repo, "diff", "--name-only", "-z", "--no-renames", snapshot, head)
+    added = git_paths(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", snapshot, head)
+    if changed != [native.TEST_PATH] or added != changed:
+        raise ValueError("Audit worker revision differs by more than the test file")
+    if git(repo, "rev-list", "--parents", "-n", "1", head).split() != [head, snapshot]:
+        raise ValueError("Audit test was not prepared directly on the snapshot")
+    mode, _, content = gitio.read_file_entry(repo, head, native.TEST_PATH)
+    if mode != "100644" or not content or len(content) > 32768:
+        raise ValueError("invalid Audit native test artifact")
+    return {"artifact_sha256": hashlib.sha256(content).hexdigest()}
+
+
+def _gap(controller: Any, job: dict, summary: str) -> None:
+    controller.store.put_record(controller.session_id, "finding", {
+        "id": record_digest({"audit": job["id"]}), "loop": "ivl", "status": "inconclusive",
+        "summary": summary,
+    })
+
+
+def _approval(controller: Any, proposal: dict, cohort: str) -> list[dict]:
+    pair = ordinary_review_pair(controller, REVIEW, cohort, proposal)
+    if not pair or any(r["decision"]["decision"] != "accept" for r in pair):
+        raise ValueError("Audit reproduction lacks two current independent approvals")
+    return pair
+
+
+def _proposal(controller: Any, proposal: dict) -> tuple[dict, dict]:
+    scope = proposal["audit_scope"]
+    requirements = _scope(controller, scope)
+    replay = proposal["audit_replay"]
+    if (
+        proposal["parent"] != scope["head"]
+        or proposal["audit_artifact"] != _artifact(controller.repo, scope["head"], proposal["head"], replay)
+        or replay["requirement_id"] not in scope["eligible"]
+        or proposal["audit_requirement"] != requirements[replay["requirement_id"]]
+    ):
+        raise ValueError("Audit replay artifact or requirement changed")
+    return scope, requirements[replay["requirement_id"]]
+
+
+def authenticate(controller: Any, job: dict) -> None:
+    payload = job["payload"]
+    kind = payload["kind"]
+    if kind == PREPARE:
+        scope = payload["audit_scope"]
+        _scope(controller, scope)
+        if payload["target_head"] != scope["head"]:
+            raise ValueError("Audit preparation is not pinned to the original snapshot")
+        return
+    proposal = payload["proposal"]
+    _, requirement = _proposal(controller, proposal)
+    if payload["target_head"] != proposal["head"]:
+        raise ValueError("Audit job target does not match the reviewed artifact")
+    if kind in {REPRODUCE, CONFIRM}:
+        _approval(controller, proposal, payload["audit_approval"])
+    if kind == CONFIRM:
+        evidence = payload["evidence"]
+        current = next((e for e in controller.store.snapshot(controller.session_id)["evidence"]
+                        if e["id"] == evidence["id"]), None)
+        if (
+            current is None or current != evidence or current.get("freshness") == "stale"
+            or evidence["status"] != "violation"
+            or payload["requirement"] != requirement
+        ):
+            raise ValueError("Audit confirmation lacks current reproduction evidence")
+
+
+def prompt(kind: str) -> str:
+    if kind == PREPARE:
+        return (
+            " Prepare one reproduction for the included verification finding, with the original application "
+            "untouched. Select an approved requirement whose documented meaning entails the expected result; "
+            "an inferred arithmetic restatement is not authority. If a native test was requested, prefer it. "
+            f"For native reproduction, write exactly one file at {native.TEST_PATH} with operation write. "
+            "It must define one unparameterized named unittest or pytest case exercising the real application. "
+            "No setup changes, runner commands, fixtures requiring plugins, or synthetic failures. Assert the "
+            "expected result explicitly in the named test function or method. Set summary to a JSON string "
+            'with exactly {"kind":"native","framework":"unittest" or "pytest","case":"Class.test_method for '
+            'unittest or test_func / Class::test_method for pytest","requirement_id":"approved ID"}. '
+            "For a supported pure Python source contract, propose no file changes and use a JSON summary "
+            'with exactly {"kind":"source","requirement_id":"approved ID","contract":{"path":"...","function":"...",'
+            '"inputs":{"arg":"int or bool"},"requires":"...","ensures":"..."}}. '
+            "Accept only to submit the artifact for independent review, or defer with an explicit gap. "
+            "Do not request executable commands."
+        )
+    if kind == REVIEW:
+        return (
+            " Independently review the bound audit case and exact artifact against the documented requirement "
+            "and application. Accept only if the case is in the documented domain and a failed assertion or "
+            "counterexample would demonstrate the claimed violation. For a test file, verify that it exercises "
+            "the real implementation, would pass on conforming behavior, identifies one assertion in the named "
+            "test, and has no unrelated effects. Do not edit or request execution. Defer any ambiguity."
+        )
+    return (
+        " Independently adjudicate the exact recorded worker evidence against the accepted documented "
+        "requirement and original application. Inspect the complete relevant source and, for a native case, "
+        "its reviewed artifact and the named assertion. A native test and the application share an interpreter. "
+        "Treat its output as an observation. Verify the mismatch from the pinned application and approved test "
+        "as well; defer on possible interference, missing application context, or ambiguous results. "
+        "The documented queue or API rule can entail a "
+        "numeric case without treating an inferred requirement as established. Accept only for a proven "
+        "case within the documented input domain. On acceptance include one defects item with matching "
+        "requirement_id and evidence_id, source location as path:line, and a summary stating the expected "
+        "and observed behavior. Otherwise defer. Do not propose code changes or commands."
+    )
+
+
+def execute(controller: Any, job: dict, deadline: float) -> dict:
+    payload = job["payload"]
+    proposal = payload["proposal"]
+    scope = proposal["audit_scope"]
+    replay, artifact = proposal["audit_replay"], proposal["audit_artifact"]
+    remaining = deadline - controller.clock()
+    if remaining <= 0 or controller.stop.is_set():
+        return {"status": "failed", "error": "session ended"}
+    source = None
+    result: dict[str, Any]
+    if replay["kind"] == "native":
+        result = native.run_native_case(
+            controller.worker, controller.repo, proposal["head"], framework=replay["framework"],
+            case=replay["case"], artifact_sha256=artifact["artifact_sha256"],
+            timeout_seconds=min(600, max(1, int(remaining))),
+        )
+        status = {"assertion-failed": "violation", "passed": "not-reproduced"}.get(result["status"], "incomplete")
+    else:
+        from .source_verify import verify_source
+
+        source = verify_source(controller.repo, scope["head"], **replay["contract"],
+                               timeout_ms=min(5000, max(1, int(remaining * 1000))))
+        result = {"status": "incomplete", "reason": "Audit source counterexample unavailable"}
+        status = "incomplete"
+        reproduce = getattr(controller.worker, "reproduce", None)
+        if source["status"] == "proved":
+            status = "not-reproduced"
+            result = source
+        elif source["status"] == "counterexample" and callable(reproduce):
+            remaining = deadline - controller.clock()
+            if remaining <= 0 or controller.stop.is_set():
+                return {"status": "failed", "error": "session ended"}
+            source = {**source, "id": record_digest({"audit-source": job["id"]}),
+                      "requirement_id": replay["requirement_id"]}
+            witness = source["counterexample"]
+            replay_result = reproduce(
+                controller.repo, scope["head"], source, timeout_seconds=min(600, max(1, int(remaining))),
+            )
+            if isinstance(replay_result, dict):
+                result = replay_result
+            inputs = result.get("inputs")
+            if (
+                result.get("status") == "passed" and result.get("revision") == scope["head"]
+                and result.get("source_sha256") == artifact["source_sha256"]
+                and result.get("evidence_id") == source["id"]
+                and result.get("method") == "protected-runtime-reproduction"
+                and isinstance(inputs, dict) and record_digest(inputs) == record_digest(witness)
+                and result.get("precondition") is True and result.get("postcondition") is False
+                and result.get("violated") is True and result.get("tools")
+            ):
+                status = "violation"
+    if controller.stop.is_set() or controller.clock() >= deadline:
+        return {"status": "failed", "error": "session ended"}
+    return {"status": "succeeded", "evidence": {
+        "status": status, "method": "local-audit-reproduction", "base": scope["base"],
+        "head": scope["head"], "worker_head": proposal["head"], "checkpoint": scope["checkpoint"],
+        "requirement_id": replay["requirement_id"], "artifact": artifact,
+        "review_cohort": payload["audit_approval"], "reproduction": result, "source": source,
+        **({"scope": "Native case observation; the application and test share the worker interpreter."}
+           if replay["kind"] == "native" else {}),
+    }}
+
+
+def _source_location(repo, head: str, value: str) -> bool:
+    path, separator, line = value.rpartition(":")
+    if not separator or not line.isascii() or not line.isdecimal() or len(line) > 9:
+        return False
+    try:
+        raw = gitio.read_file(repo, head, safe_relative_path(path))
+    except (OSError, ValueError):
+        return False
+    return 1 <= int(line) <= len(raw.splitlines())
+
+
+def advance(controller: Any, job: dict, outcome: dict) -> None:
+    payload = job["payload"]
+    kind = payload["kind"]
+    authenticate(controller, job)
+    if kind == PREPARE:
+        if outcome["result"]["decision"] != "accept":
+            _gap(controller, job, "Audit reproduction preparation deferred")
+            return
+        scope = payload["audit_scope"]
+        replay = outcome["audit_replay"]
+        artifact = _artifact(controller.repo, scope["head"], outcome["head"], replay)
+        requirement = _scope(controller, scope)[replay["requirement_id"]]
+        proposal = {
+            "head": outcome["head"], "parent": outcome["parent"],
+            "author_id": outcome["author_id"], "diff_digest": outcome["diff_digest"],
+            "root_item": job["item_id"], "audit_scope": scope,
+            "audit_replay": replay, "audit_artifact": artifact, "audit_requirement": requirement,
+        }
+        controller._enqueue_reviewers(job, proposal, REVIEW)
+        return
+    proposal = payload["proposal"]
+    scope, requirement = _proposal(controller, proposal)
+    if kind == REVIEW:
+        result = outcome["result"]
+        controller.store.put_record(controller.session_id, "decision", {
+            "id": record_digest({"audit-review": job["id"]}), "job_id": job["id"],
+            "author_id": proposal["author_id"], "reviewer_id": outcome["author_id"],
+            "decision": result["decision"], "status": "passed" if result["decision"] == "accept" else "incomplete",
+            "summary": result["summary"], "head": outcome["head"], "base": scope["base"],
+            "diff_digest": outcome["diff_digest"], "review_kind": REVIEW,
+            "review_cohort": payload["review_cohort"], "check_evidence_id": None, "check_key": None,
+        })
+        pair = ordinary_review_pair(controller, REVIEW, payload["review_cohort"], proposal)
+        if not pair:
+            return
+        if any(r["decision"]["decision"] != "accept" for r in pair):
+            _gap(controller, job, "Independent reviewers did not approve the Audit reproduction")
+            return
+        controller._enqueue("ivl", "verifier", "audit.run." + scope["cohort"], {
+            "kind": REPRODUCE, "target_head": proposal["head"], "proposal": proposal,
+            "audit_approval": payload["review_cohort"],
+        })
+        return
+    if kind == REPRODUCE:
+        evidence = {"id": record_digest({"audit-run": job["id"]}), "job_id": job["id"], **outcome["evidence"]}
+        controller.store.put_record(controller.session_id, "evidence", evidence)
+        if evidence["status"] != "violation":
+            if evidence["status"] == "incomplete":
+                _gap(controller, job, "Audit reproduction did not produce usable worker evidence")
+            elif proposal["audit_replay"]["kind"] == "native":
+                _gap(controller, job, "The native case reported a pass; the suspected defect remains unresolved")
+            controller._event("audit_reproduction_finished", {"evidence_id": evidence["id"], "status": evidence["status"]})
+            return
+        controller._enqueue("ivl", "code-reviewer", "audit.confirm." + scope["cohort"], {
+            **payload, "kind": CONFIRM, "evidence": evidence, "requirement": requirement,
+        })
+        return
+    evidence = payload["evidence"]
+    result = outcome["result"]
+    excluded = {proposal["author_id"], *proposal["prior_authors"]}
+    excluded.update(r["decision"]["reviewer_id"] for r in _approval(controller, proposal, payload["audit_approval"]))
+    defects = result.get("defects", [])
+    if (
+        result["decision"] != "accept" or outcome["author_id"] in excluded or len(defects) != 1
+        or defects[0].get("requirement_id") != requirement["id"]
+        or defects[0].get("evidence_id") != evidence["id"] or not defects[0]["summary"].strip()
+        or defects[0].get("location", "").rpartition(":")[0] not in outcome["audit_sources"]
+        or not _source_location(controller.repo, scope["head"], defects[0].get("location", ""))
+    ):
+        _gap(controller, job, "Independent adjudication did not confirm the Audit defect")
+        return
+    if not any(
+        event["kind"] == "domain_adjudicated" and event["payload"]["defect"]["evidence_id"] == evidence["id"]
+        for event in controller.store.snapshot(controller.session_id)["events"]
+    ):
+        controller._event("domain_adjudicated", {"reviewer_id": outcome["author_id"], "defect": defects[0]})

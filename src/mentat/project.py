@@ -37,6 +37,8 @@ PRESENTATION_MODULES = ("claims_notion", "openspec")
 VERIFIER_MODULES = (
     "__init__",
     "autonomy",
+    "autonomy_audit",
+    "autonomy_audit_runtime",
     "autonomy_final_review",
     "autonomy_git_transaction",
     "autonomy_review_inputs",
