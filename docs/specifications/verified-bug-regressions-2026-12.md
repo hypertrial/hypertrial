@@ -22,3 +22,13 @@ rerun them after the fixes. Run focused tests, independent review, `scripts/veri
 and `scripts/verify-worker` on the dedicated Linux checker. Record the checked
 revision and outcomes along with any unavailable prerequisites. Verify the hosted
 syntax and whitespace check locally when working without a published branch.
+
+## Implementation evidence
+
+Verified code revision `11bb2af01e04df3cf5324af078e042756304356e`.
+
+- Regression fixtures reproduced all eight reported defects on the base behavior. Independent review identified two compatibility gaps in the first implementation. Added fixtures exercised legacy unittest filenames and `load_tests` hooks, and terminal state after the final allowed job failure. The code, security, and data re-reviews found no unresolved actionable findings on the verified revision.
+- Independent acceptance ran `UV_CACHE_DIR=/private/tmp/mentat-acceptance-uv-cache PYTHONDONTWRITEBYTECODE=1 uv run --locked --no-sync pytest -q -rs -n 0 -p no:cacheprovider tests/test_autonomy_state.py tests/test_bridge.py tests/test_check_discovery.py tests/test_local_command.py tests/test_verification_gates.py tests/test_evidence_comparison.py`, with **305 passed**. The same command with `tests/test_pricing.py tests/test_autonomy_policy.py` had **14 passed**.
+- Native completion ran `UV_OFFLINE=true PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true PYTEST_XDIST_AUTO_NUM_WORKERS=6 PYTEST_ADDOPTS='--dist=worksteal --tb=short -r fEs -p no:cacheprovider' scripts/verify` with Hypothesis storage redirected outside the checkout. Ruff and the Claims Spec passed. Pytest reported **3,097 passed, 53 skipped** in 1,067.14 seconds. The skips cover Lean 4.31.0, Nano ID and Iceberg Go replay mirrors, and Linux-only checker fixtures.
+- Protected Linux verification ran `scripts/verify-worker` on the dedicated aarch64 worker from `git archive 11bb2af01e04df3cf5324af078e042756304356e`. It used `/opt/mentat-tools/bin` and `/opt/mentat-tools/.venv/bin` on `PATH`, `UV_PROJECT_ENVIRONMENT=/opt/mentat-tools/.venv`, `PYTHONPATH` pointing to the archived `src`, `UV_OFFLINE=true`, `PYTHONDONTWRITEBYTECODE=1`, and `PYTEST_ADDOPTS='-p no:cacheprovider'`. **45 passed, zero skips** in 378.07 seconds. The new structured skip gate passed.
+- `UV_OFFLINE=true PYTHONDONTWRITEBYTECODE=1 PATH="$PWD/.venv/bin:$PATH" scripts/check-autonomy-package` passed both installed artifact checks. Hosted-equivalent Python syntax and `git diff --check HEAD^1 HEAD` passed for all 161 tracked Python files. Shell syntax passed with `sh -n scripts/verify-worker` and `bash -n scripts/verify-release`.
