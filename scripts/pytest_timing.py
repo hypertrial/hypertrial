@@ -39,7 +39,21 @@ class Timings:
 
     def _emit(self, payload):
         if self.output is not None:
-            self.output.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            try:
+                self.output.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            except OSError as exc:
+                self._close_report(exc)
+
+    def _close_report(self, error=None):
+        output, self.output = self.output, None
+        if output is not None:
+            try:
+                output.close()
+            except OSError as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            print(f"Mentat timing report is incomplete ({error})", file=sys.stderr)
 
     def pytest_runtest_logreport(self, report):
         if self.worker:
@@ -73,5 +87,4 @@ class Timings:
             self.config.workeroutput["mentat_timings"] = summary
         else:
             self._emit({**summary, "worker": "main"})
-            if self.output:
-                self.output.close()
+            self._close_report()

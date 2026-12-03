@@ -99,8 +99,10 @@ and release gates still enforce their structured skip checks.
 The private JSONL report contains one event per test phase with the node ID,
 worker ID, start and stop times, elapsed seconds, result, and any skip or xfail
 reason. Workers that finish normally report their elapsed span, exit status, and
-peak resident memory for the pytest process. Keep reports local because node IDs
-and skip reasons can contain fixture details. Compare worker counts with the same
+peak resident memory for the pytest process. If writing the report fails after
+startup, pytest reports the incomplete timing file and preserves the test result.
+Keep reports local because node IDs and skip reasons can contain fixture details.
+Compare worker counts with the same
 revision, test inventory, skip reasons, and toolchain. Compare code changes first
 with the same worker count and scheduler.
 

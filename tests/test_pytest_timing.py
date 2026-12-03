@@ -45,3 +45,29 @@ def test_timing_report_records_phases_outcomes_and_workers(tmp_path, workers):
         repeat = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
         assert repeat.returncode == 4 and "Cannot create timing report" in repeat.stderr
         assert report.read_text() == content
+
+
+@pytest.mark.parametrize(("passes", "fails"), [(1, 0), (40, 1)])
+def test_timing_report_write_failure_preserves_pytest_result(tmp_path, passes, fails):
+    suite = tmp_path / "test_sample.py"
+    suite.write_text(
+        "".join(f"def test_pass_{n}(): pass\n" for n in range(passes))
+        + ("def test_fail(): assert False\n" if fails else "")
+    )
+    run_pytest = (
+        "import resource, signal, sys, pytest\n"
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))\n"
+        "raise SystemExit(pytest.main(sys.argv[1:]))\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS), "PYTEST_ADDOPTS": ""}
+    result = subprocess.run(
+        [
+            sys.executable, "-B", "-c", run_pytest, "-q", "-n", "0", "-p", "no:cacheprovider",
+            "-p", "pytest_timing", "--mentat-timings", "timing.jsonl", str(suite),
+        ],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == fails, result.stdout + result.stderr
+    assert f"{passes} passed" in result.stdout
+    assert result.stderr.count("Mentat timing report is incomplete") == 1
