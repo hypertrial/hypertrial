@@ -3,6 +3,21 @@
 The approved scope and delivery gate are in [implementation-plan.md](implementation-plan.md).
 This record distinguishes implemented behavior, completed checks, and pending readiness work.
 
+## Native Audit assertion classification
+
+Review of `78f1cbea1b7e7f186fac4d43159f9b60510a6d96` reproduced a false
+assertion result in both unittest and pytest. An application assertion fired
+while the reviewed test was evaluating its input. The adapter now requires the
+selected test frame to be the origin, allowing only the standard unittest
+assertion helper frames after it. The reviewed adapter Git blob is
+`7aa71ab3a7916f39c46da447a2bad1d2ed96ea12`.
+
+- `scripts/test-dev` passed lint, the claims check, and 340 smoke tests.
+- `scripts/test-dev tests/test_autonomy_audit_runtime.py tests/test_autonomy_audit.py tests/test_boundaries.py::test_no_private_name_crosses_a_mentat_module_boundary` passed all 56 tests.
+- `scripts/test-dev tests/test_autonomy_spec_scope.py tests/test_audit_regressions.py tests/test_lean_audit_imports.py` passed 73 tests with 17 Lean prerequisite skips. Mentat's source identity guard stopped an earlier run when the adapter changed mid-run. The recorded pass used a fresh process on the final source.
+- Independent review and scoped verification passed. Direct test assertions and standard unittest helpers reported the selected line, including both logging helpers. Application assertions left the evidence incomplete. The local equivalent of the hosted syntax check passed for all 167 tracked Python files, and `git diff --check` passed.
+- The recorded results for `scripts/verify`, `scripts/verify-worker`, and the blind `roller-coaster-line` rerun apply to `78f1cbe`, before this review patch.
+
 ## FAS operation guidance after v10
 
 The v10 session `6633d94356324d5eac8452f5627a14c7` blocked after 12

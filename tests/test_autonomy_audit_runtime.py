@@ -60,15 +60,20 @@ def test_valid_case_restricts_selection_to_one_named_case(framework, case, expec
 @pytest.mark.parametrize(('body', 'status'), [
     ('self.assertEqual(1, 1)', 'passed'),
     ('self.assertEqual(1, 2)', 'assertion-failed'),
+    ('with self.assertLogs("boarding"): pass', 'assertion-failed'),
+    ('with self.assertNoLogs("boarding"): logging.getLogger("boarding").warning("unexpected")', 'assertion-failed'),
     ('raise ValueError("bad")', 'incomplete'),
     ('self.skipTest("skip")', 'incomplete'),
 ])
 def test_unittest_outcomes(tmp_path, body, status):
-    source = f'import unittest\nclass TestBoarding(unittest.TestCase):\n    def test_first_waits(self):\n        {body}\n'
+    source = (
+        'import logging\nimport unittest\nclass TestBoarding(unittest.TestCase):\n'
+        f'    def test_first_waits(self):\n        {body}\n'
+    )
     result = run_case(tmp_path, source)
     assert result['status'] == status
     if status == 'assertion-failed':
-        assert result['assertion_line'] == 4
+        assert result['assertion_line'] == 5
 
 
 @pytest.mark.parametrize('source', [
@@ -97,6 +102,18 @@ def test_pytest_phases(tmp_path, source, status):
     assert result['status'] == status
     if status == 'assertion-failed':
         assert result['assertion_line'] == 2
+
+
+@pytest.mark.parametrize(('framework', 'case', 'source'), [
+    ('unittest', 'TestBoarding.test_first_waits',
+     'import unittest\nfrom boarding import count\nclass TestBoarding(unittest.TestCase):\n'
+     '    def test_first_waits(self): self.assertEqual(count(), 0)\n'),
+    ('pytest', 'test_first_waits',
+     'from boarding import count\ndef test_first_waits():\n    assert count() == 0\n'),
+])
+def test_application_assertion_is_distinct_from_the_reviewed_assertion(tmp_path, framework, case, source):
+    (tmp_path / 'boarding.py').write_text('def count():\n    assert False, "internal invariant"\n')
+    assert run_case(tmp_path, source, framework=framework, case=case)['status'] == 'incomplete'
 
 
 def test_invalid_request_never_reaches_worker(tmp_path):

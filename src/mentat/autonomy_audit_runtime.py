@@ -31,9 +31,11 @@ import tempfile
 import traceback
 import unittest
 from pathlib import Path
+from unittest import _log
 
 root = Path.cwd().resolve()
 path = root / ".mentat/verification/audit/test_reproduction.py"
+unittest_assertion_sources = {Path(module.__file__).resolve() for module in (unittest.case, _log)}
 framework, case, expected = sys.argv[1:4]
 result = {"status": "incomplete", "framework": framework, "case": case,
           "artifact_sha256": expected, "reason": "test did not complete"}
@@ -41,10 +43,15 @@ result = {"status": "incomplete", "framework": framework, "case": case,
 def assertion_line(exc, tb, method):
     if not isinstance(exc, AssertionError):
         return None
-    frames = traceback.extract_tb(tb)
-    lines = [frame.lineno for frame in frames
-             if Path(frame.filename).resolve() == path and frame.name == method]
-    return lines[-1] if lines else None
+    # An error from application code can propagate through the selected test.
+    # Only the test itself and standard unittest assertion helpers may raise it.
+    for frame in reversed(traceback.extract_tb(tb)):
+        source = Path(frame.filename).resolve()
+        if source == path and frame.name == method:
+            return frame.lineno
+        if source not in unittest_assertion_sources:
+            break
+    return None
 
 try:
     if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
