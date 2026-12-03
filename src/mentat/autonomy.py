@@ -2578,14 +2578,13 @@ class Coordinator:
                     raise ValueError(f"mandatory proof target unavailable: {path}: {exc}") from exc
         optional_files: list[str] = []
         if source_mode:
-            for obligation in source_batch["obligations"]:
-                if obligation["mode"] != "current-source":
-                    continue
-                path = obligation["path"]
-                required_source.add(path)
-                if path in included:
-                    continue
-                raw = gitio.read_file(self.repo, revision, path)
+            current_paths = dict.fromkeys(obligation["path"] for obligation in source_batch["obligations"]
+                                          if obligation["mode"] == "current-source")
+            required_source.update(current_paths)
+            missing_current = (path for path in current_paths if path not in included)
+            for path, raw in gitio.read_files(self.repo, revision, missing_current):
+                if isinstance(raw, ValueError):
+                    raise raw
                 if len(raw) > 240_000:
                     raise ReviewContextCapacity("source batch file exceeds 240000-byte limit", {path})
                 contents = raw.decode("utf-8")
@@ -2619,10 +2618,11 @@ class Coordinator:
             deleted_support = {path for path in support if path not in inventory_paths
                                and path in changed and path in citation_inventory}
             required_source.update(support - deleted_support)
-            for path in sorted(support - deleted_support - set(included)):
+            missing_support = sorted(support - deleted_support - set(included))
+            for path, raw in gitio.read_files(self.repo, revision, missing_support):
                 try:
-                    autonomy_review_inputs.source_entry(self.repo, revision, path)
-                    raw = gitio.read_file(self.repo, revision, path)
+                    if isinstance(raw, ValueError):
+                        raise raw
                     if len(raw) > 240_000:
                         raise ReviewContextCapacity("required source support exceeds 240000-byte limit", {path})
                     contents = raw.decode("utf-8")
@@ -2640,6 +2640,15 @@ class Coordinator:
                            for path in sorted(deleted_support))
         doc_keys = autonomy_spec_scope.document_references(included, cited_references, cited_record) if review_kind == "review_spec" else {}
         cited_continuity, doc_items = [], []
+        ancestry: dict[str, bool] = {}
+        cited_entries: dict[tuple[str, str], tuple[str, str]] = {}
+
+        def citation_entry(endpoint: str, path: str) -> tuple[str, str]:
+            key = endpoint, path
+            if key not in cited_entries:
+                cited_entries[key] = autonomy_review_inputs.source_entry(self.repo, endpoint, path)
+            return cited_entries[key]
+
         for path, cited_revision, problem in sorted(cited_references, key=lambda item: (item[0], item[1] or "", item[2] or "")):
             from_doc = (path, cited_revision, problem) in doc_keys
             item = {"path": path, "cited_revision": cited_revision, "candidate_revision": revision,
@@ -2650,16 +2659,18 @@ class Coordinator:
             else:
                 try:
                     assert cited_revision is not None
-                    gitio.verify_revision(self.repo, cited_revision)
-                    try:
-                        gitio.run(self.repo, "merge-base", "--is-ancestor", cited_revision, revision, limit=1024)
-                        item["ancestor"] = True
-                    except subprocess.CalledProcessError as exc:
-                        if exc.returncode != 1:
-                            raise
-                        item["ancestor"] = False
-                    item["cited_mode"], item["cited_blob"] = autonomy_review_inputs.source_entry(self.repo, cited_revision, path)
-                    item["candidate_mode"], item["candidate_blob"] = autonomy_review_inputs.source_entry(self.repo, revision, path)
+                    if cited_revision not in ancestry:
+                        gitio.verify_revision(self.repo, cited_revision)
+                        try:
+                            gitio.run(self.repo, "merge-base", "--is-ancestor", cited_revision, revision, limit=1024)
+                            ancestry[cited_revision] = True
+                        except subprocess.CalledProcessError as exc:
+                            if exc.returncode != 1:
+                                raise
+                            ancestry[cited_revision] = False
+                    item["ancestor"] = ancestry[cited_revision]
+                    item["cited_mode"], item["cited_blob"] = citation_entry(cited_revision, path)
+                    item["candidate_mode"], item["candidate_blob"] = citation_entry(revision, path)
                     if item["ancestor"] is False:
                         item["reason"] = "cited revision is not a candidate ancestor"
                     elif path not in included and not from_doc:

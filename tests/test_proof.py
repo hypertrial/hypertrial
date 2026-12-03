@@ -16,12 +16,12 @@ from helpers import git
 from typer.testing import CliRunner
 
 import mentat
-from mentat import cli, evidence, proof
+from mentat import cli, decision, evidence, proof
 from mentat import proof_checker as real_checker
 from mentat.project import load_project, snapshot
 
 
-def _build_campaign(root, patch, param=None, check_argv=None, first="first"):
+def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, approve_via_cli=False):
     identity = {"checker": "synthetic-v1", "version": "4.35.0", "toolchain_sha256": "a" * 64,
                 "bwrap_sha256": "b" * 64, "policy_sha256": "c" * 64}
     outcomes = []
@@ -86,12 +86,16 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first"):
     def invoke(*args):
         return CliRunner().invoke(cli.app, ["--state", str(state), *args])
     patch.setattr(cli, "operator_confirm", lambda _: None)
-    checked = invoke("spec", "check", *scope, "--json")
-    assert checked.exit_code == 0, checked.output
-    digest = json.loads(checked.output)["contract_digest"]
-    approved = invoke("spec", "approve", digest, *scope)
-    assert approved.exit_code == 0, approved.output
-    approval = evidence.read_json(state / "approvals" / f"{digest}.json")
+    if approve_via_cli:
+        checked = invoke("spec", "check", *scope, "--json")
+        assert checked.exit_code == 0, checked.output
+        digest = json.loads(checked.output)["contract_digest"]
+        approved = invoke("spec", "approve", digest, *scope)
+        assert approved.exit_code == 0, approved.output
+    else:
+        record = {**decision.scope(project), "approved_at": evidence.now()}
+        evidence.write_record(decision.approval_path(state, project), evidence.json_bytes(record))
+    approval = decision.approval(state, project)
 
     def prepare(name="task", targets=None):
         out = root / name
@@ -762,9 +766,9 @@ def test_prepare_rejects_malformed_or_unaccepted_approved_audit(campaign, tmp_pa
     assert not (c.state / "proof-campaigns").exists()
 
 
-def test_cli_prepare_check_and_repeat_campaigns_recheck_formal_gate(campaign, tmp_path):
+def test_cli_prepare_check_and_repeat_campaigns_recheck_formal_gate(tmp_path, monkeypatch):
     """Synthetic checker exercises the CLI integration; it does not prove Lean acceptance."""
-    c = campaign
+    c = _build_campaign(tmp_path, monkeypatch, approve_via_cli=True)
     ids = []
     for target in ("first", "second"):
         task = tmp_path / f"cli-task-{target}"

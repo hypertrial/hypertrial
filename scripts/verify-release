@@ -17,6 +17,11 @@ case $(uname -s) in
     Darwin) set -- --ignore=tests/test_proof_checker.py ;;
     *) echo 'Release verification requires Linux or macOS' >&2; exit 1 ;;
 esac
+if [[ -n ${MENTAT_TEST_TIMINGS:-} ]]; then
+    export PYTHONPATH="$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
+    set -- "$@" -p pytest_timing --mentat-timings="$MENTAT_TEST_TIMINGS"
+    unset MENTAT_TEST_TIMINGS
+fi
 uv run --locked --no-sync --extra polaris pytest -q -rs -n 0 --junitxml="$tmp/pytest.xml" "$@"
 if ! python3 scripts/check-pytest-result.py "$tmp/pytest.xml"; then
     echo 'Release prerequisites must cover the complete suite; skipped tests are not allowed.' >&2

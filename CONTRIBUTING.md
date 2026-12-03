@@ -83,6 +83,27 @@ Classify each new top-level `src/mentat` module as a verifier or presentation mo
 
 ## Measure import and runtime costs
 
+To profile a required verification run, choose a fresh report path:
+
+```sh
+TIMING_DIR=$(mktemp -d)
+MENTAT_TEST_TIMINGS="$TIMING_DIR/native.jsonl" \
+  PYTEST_XDIST_AUTO_NUM_WORKERS=6 PYTEST_ADDOPTS=--dist=worksteal scripts/verify
+```
+
+`scripts/verify-worker` and `scripts/verify-release` also accept
+`MENTAT_TEST_TIMINGS`. The timing option is applied to the gate's pytest
+process. Nested invocations run with their own settings. The protected worker
+and release gates still enforce their structured skip checks.
+
+The private JSONL report contains one event per test phase with the node ID,
+worker ID, start and stop times, elapsed seconds, result, and any skip or xfail
+reason. Workers that finish normally report their elapsed span, exit status, and
+peak resident memory for the pytest process. Keep reports local because node IDs
+and skip reasons can contain fixture details. Compare worker counts with the same
+revision, test inventory, skip reasons, and toolchain. Compare code changes first
+with the same worker count and scheduler.
+
 Run the OpenSpec benchmark with the installed development environment:
 
 ```sh

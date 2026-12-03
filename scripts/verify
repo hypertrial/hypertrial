@@ -3,4 +3,10 @@ set -eu
 cd "$(dirname "$0")/.."
 uv run --locked --no-sync ruff check .
 sh -c 'uv run --locked --no-sync mentat claims check --repo . --base "$(git rev-parse HEAD)"'
-uv run --locked --no-sync pytest -q -rs
+set --
+if [ -n "${MENTAT_TEST_TIMINGS:-}" ]; then
+  export PYTHONPATH="$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
+  set -- -p pytest_timing --mentat-timings="$MENTAT_TEST_TIMINGS"
+  unset MENTAT_TEST_TIMINGS
+fi
+uv run --locked --no-sync pytest -q -rs "$@"

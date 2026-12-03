@@ -531,6 +531,7 @@ def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: b
         dest.write_bytes(raw)
         if not isinstance(value, dict) or not isinstance(value.get("requirements"), list):
             raise ValueError("invalid correction FAS")
+        paths = {}
         for requirement in value["requirements"]:
             if not isinstance(requirement, dict):
                 raise ValueError("invalid correction requirement")
@@ -540,9 +541,13 @@ def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: b
             safe_relative_path(path)
             if not path.startswith("openspec/specs/"):
                 raise ValueError("invalid correction specification path")
+            paths[path] = None
+        for path, content in gitio.read_files(controller.repo, revision, paths):
+            if isinstance(content, ValueError):
+                raise content
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(gitio.read_file(controller.repo, revision, path))
+            target.write_bytes(content)
         return validate_specification(root, tracked=tracked)
 
 

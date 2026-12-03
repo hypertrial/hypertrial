@@ -5,26 +5,29 @@ import json
 import os
 import re
 import stat
-import time
 from pathlib import Path
 
 from . import gitio
 from .project import safe_relative_path
 
 
+def _required_entry(entry: tuple[str, str, bytes] | ValueError) -> tuple[str, str, bytes]:
+    if isinstance(entry, ValueError):
+        if str(entry).startswith("missing Git file:"):
+            raise ValueError("missing or non-regular file") from entry
+        raise entry
+    return entry
+
+
 def source_entry(repo: Path, revision: str, path: str) -> tuple[str, str]:
     """Read a verified regular Git entry and its blob identity."""
     safe_relative_path(path)
-    rows = list(gitio.ls_tree(repo, revision, "-z", [b":(literal)" + path.encode()], time.monotonic() + 60))
-    gitio.verify_listing(repo, revision, rows, set())
-    if len(rows) != 1:
-        raise ValueError("missing or non-regular file")
-    meta, name = rows[0].split(b"\t", 1)
-    mode, kind, blob = meta.split(b" ")
-    if name != path.encode() or mode not in (b"100644", b"100755") or kind != b"blob":
-        raise ValueError("missing or non-regular file")
-    gitio.read_file(repo, revision, path)
-    return mode.decode(), blob.decode()
+    try:
+        entry = gitio.read_file_entry(repo, revision, path)
+    except ValueError as exc:
+        entry = exc
+    mode, blob, _ = _required_entry(entry)
+    return mode, blob
 
 
 def _directory(root: Path, job_id: str, attempt: int, *, create: bool) -> int:
@@ -91,8 +94,13 @@ def persist(repo: Path, root: Path, job: dict, prompt: str, context: str, bindin
     supplied = json.loads(context.split("\nSOURCE_CONTEXT_JSON:\n", 1)[1])
     revision = supplied["revision"]
     files = []
-    for path, content in sorted(supplied["files"].items()):
-        mode, blob = source_entry(repo, revision, path)
+    selected = sorted(supplied["files"].items())
+    for path, _ in selected:
+        safe_relative_path(path)
+    for (path, content), (_, entry) in zip(
+        selected, gitio.read_file_entries(repo, revision, (path for path, _ in selected)), strict=True
+    ):
+        mode, blob, _ = _required_entry(entry)
         files.append({"path": path, "mode": mode, "blob": blob,
                       "content_sha256": hashlib.sha256(content.encode()).hexdigest()})
     prompt_bytes = prompt.encode("utf-8")
@@ -143,9 +151,14 @@ def validate(repo: Path, root: Path, job: dict, decision: dict, bindings: dict,
             or context.get("omitted") != manifest.get("omitted")):
         raise ValueError("source input context differs from manifest")
     actual = []
-    for path, content in sorted(context["files"].items()):
-        mode, blob = source_entry(repo, bindings["head"], path)
-        if gitio.read_file(repo, bindings["head"], path) != content.encode():
+    selected = sorted(context["files"].items())
+    for path, _ in selected:
+        safe_relative_path(path)
+    for (path, content), (_, entry) in zip(
+        selected, gitio.read_file_entries(repo, bindings["head"], (path for path, _ in selected)), strict=True
+    ):
+        mode, blob, data = _required_entry(entry)
+        if data != content.encode():
             raise ValueError("source input content differs from Git")
         actual.append({"path": path, "mode": mode, "blob": blob,
                        "content_sha256": hashlib.sha256(content.encode()).hexdigest()})

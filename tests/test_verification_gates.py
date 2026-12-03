@@ -15,11 +15,12 @@ def executable(path, contents):
     path.chmod(0o755)
 
 
-def run_gate(tmp_path, gate, test_body, addopts, *, platform=None):
+def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copy(ROOT / "scripts" / gate, scripts / gate)
     shutil.copy(ROOT / "scripts/check-pytest-result.py", scripts)
+    shutil.copy(ROOT / "scripts/pytest_timing.py", scripts)
     executable(scripts / "check-release-artifacts.sh", "#!/bin/sh\nexit 0\n")
     tests = tmp_path / "tests"
     tests.mkdir()
@@ -51,6 +52,8 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None):
         "MENTAT_NANOID_SOURCE": str(tmp_path),
         "MENTAT_ICEBERG_GO_SOURCE": str(tmp_path),
     }
+    if timings is not None:
+        env["MENTAT_TEST_TIMINGS"] = str(timings)
     return subprocess.run(
         [str(scripts / gate)], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60
     )
@@ -82,6 +85,21 @@ def test_linux_gate_allows_xfail(tmp_path, gate, platform):
                       "--no-summary", platform=platform)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 xfailed" in result.stdout
+
+
+@pytest.mark.parametrize("gate", ["verify-release", "verify-worker"])
+def test_timed_gate_still_rejects_skips_and_consumes_options(tmp_path, gate):
+    timings = tmp_path / "gate timings.jsonl"
+    result = run_gate(
+        tmp_path, gate,
+        "def test_fixture():\n"
+        "    import os\n"
+        "    assert 'MENTAT_TEST_TIMINGS' not in os.environ\n"
+        "    pytest.skip('fixture')\n",
+        "", timings=timings,
+    )
+    assert result.returncode != 0 and "1 skipped" in result.stdout
+    assert '"skip_reason":"Skipped: fixture"' in timings.read_text()
 
 
 @pytest.mark.parametrize("report", [None, "<testsuites", "<testsuites />",

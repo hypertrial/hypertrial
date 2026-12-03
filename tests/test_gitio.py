@@ -422,3 +422,41 @@ def test_read_files_limits_blob_batches_to_sixteen(tmp_path, monkeypatch):
     results = list(gitio.read_files(tmp_path, revision, [f"source{i}.txt" for i in range(17)]))
     assert all(value == b"alpha\n" for _, value in results)
     assert sizes == [16, 1]
+
+
+def test_read_file_entries_preserve_identity_order_and_revisions(tmp_path):
+    first = _fixed_repo(tmp_path)
+    os.symlink('a.txt', tmp_path / 'link')
+    (tmp_path / 'a.txt').write_bytes(b'changed\x00bytes\n')
+    second = _commit_all(tmp_path)
+    paths = ['dir/b.py', 'missing', 'a.txt', 'dir', 'link', 'dir/b.py']
+    results = list(gitio.read_file_entries(tmp_path, second, paths))
+    assert [path for path, _ in results] == paths
+    for index in (1, 3, 4):
+        assert isinstance(results[index][1], ValueError)
+    executable_oid = git(tmp_path, 'rev-parse', f'{second}:dir/b.py')
+    ordinary_oid = git(tmp_path, 'rev-parse', f'{second}:a.txt')
+    assert results[0][1] == ('100755', executable_oid, b'print(1)\n')
+    assert results[5][1] == results[0][1]
+    assert results[2][1] == ('100644', ordinary_oid, b'changed\x00bytes\n')
+    old_oid = git(tmp_path, 'rev-parse', f'{first}:a.txt')
+    assert gitio.read_file_entry(tmp_path, first, 'a.txt') == ('100644', old_oid, b'alpha\n')
+    assert gitio.read_file_entry(tmp_path, second, 'a.txt') == results[2][1]
+    assert gitio.read_file(tmp_path, first, 'a.txt') == b'alpha\n'
+    assert list(gitio.read_files(tmp_path, second, ['a.txt'])) == [('a.txt', b'changed\x00bytes\n')]
+    for path in ('missing', 'dir', 'link'):
+        with pytest.raises(ValueError, match='missing Git file'):
+            gitio.read_file_entry(tmp_path, second, path)
+    assert list(gitio.read_file_entries(tmp_path, second, [])) == []
+
+
+def test_read_file_entries_groups_nested_files_into_fewer_git_processes(tmp_path, monkeypatch):
+    revision = _fixed_repo(tmp_path)
+    paths = ['a.txt', 'dir/b.py', '.mentat/model.smt2', '.mentat/check.py']
+    calls = _counted_runs(monkeypatch)
+    individual = [gitio.read_file_entry(tmp_path, revision, path) for path in paths]
+    single_count = len(calls)
+    calls.clear()
+    grouped = list(gitio.read_file_entries(tmp_path, revision, paths))
+    assert grouped == list(zip(paths, individual, strict=True))
+    assert len(calls) < single_count

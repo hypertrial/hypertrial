@@ -1227,3 +1227,37 @@ def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failure
     assert [row['path'] for row in large['cited_source_continuity']] == [spec]
     assert large['cited_source_continuity'][0]['reason'] == 'document citations dropped: context budget'
     assert large['cited_source_continuity'][0]['status'] == 'unverified'
+
+
+@pytest.mark.parametrize('missing_id', [None, REQUIREMENT_IDS[-1]])
+def test_endpoint_reads_shared_spec_once_and_checks_each_requirement(tmp_path, monkeypatch, missing_id):
+    from types import SimpleNamespace
+
+    from mentat import gitio
+    from mentat.autonomy import inventory
+    from mentat.autonomy_spec_scope import _endpoint
+
+    root = _init_repo(tmp_path)
+    fas = _fas()
+    fas['surfaces'] = [{'path': path, 'status': 'gap'} for path in ('.mentat/fas.json', SPEC_PATH)]
+    _write_fas(root, fas)
+    if missing_id is not None:
+        (root / SPEC_PATH).write_text('\n'.join(rid for rid in REQUIREMENT_IDS if rid != missing_id))
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'specification')
+    revision = git(root, 'rev-parse', 'HEAD')
+    calls = []
+    read_files = gitio.read_files
+
+    def counted(repo, rev, paths):
+        paths = list(paths)
+        calls.extend((rev, path) for path in paths)
+        return read_files(repo, rev, paths)
+
+    monkeypatch.setattr(gitio, 'read_files', counted)
+    if missing_id is None:
+        assert _endpoint(SimpleNamespace(repo=root), revision, inventory) == fas
+    else:
+        with pytest.raises(ValueError, match='missing its persistent requirement ID'):
+            _endpoint(SimpleNamespace(repo=root), revision, inventory)
+    assert calls.count((revision, SPEC_PATH)) == 1
