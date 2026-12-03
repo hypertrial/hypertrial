@@ -71,6 +71,8 @@ def journal(state):
             seen.add(entry["requestId"])
     except (ValueError, TypeError, KeyError):
         raise ValueError("Review decision journal is invalid") from None
+    # A previous replace can be visible even when its directory sync failed.
+    evidence.sync_directory(state)
     return entries
 
 
@@ -101,11 +103,6 @@ def save(state, entries):
     if len(raw) > 1_000_000:
         raise ValueError("Review decision journal is full")
     evidence.write_record(state / "review-decisions.json", raw)
-    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def evaluation(project, approved, record, manifest):

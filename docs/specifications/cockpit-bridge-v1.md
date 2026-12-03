@@ -40,6 +40,11 @@ See the [evidence projection](cockpit-evidence-projection-v1.md) and [review dec
 - A repeated operation ID may return its prior receipt only for the same inputs. A lost reply is reconciled by reading durable operation state. Incomplete or orphaned work is never automatically replayed. A saved completed violation is an operation `completed` with an assurance failure. A cancellation that cannot establish that all work stopped is `incomplete`, including uncertain descendant cleanup. Operation status can be `running`, `completed`, `failed`, `incomplete`, `cancel_requested`, `interrupted` or `canceled`.
 - Use the existing validated legacy reader for retained bundles and current machine-readable format for new bundles. Compare and export authoritative checked evidence. Keep a fresh approval when the verifier fingerprint changes. Display text and untrusted artifacts carry no authority.
 - Verification checks for cancellation before starting the next behavior check or negative control. An in-flight child still follows the existing termination and uncertainty rules.
+- The bridge makes an operation reservation durable before starting work, and
+  makes cancellation and terminal state durable before acknowledging them.
+  An uncertain write is resolved from the existing record without redispatch.
+  For scoped history, receipt-checked manifest metadata determines which
+  bundles need full artifact validation. Every returned run is fully validated.
 
 ## Acceptance and evidence
 

@@ -754,6 +754,38 @@ def test_review_decisions_block_acceptance_and_recover(quickstart):
         restarted.call("reviewDecision.prepare", {**base, "requestId": "request-3", "action": "reject", "reason": "no"})
 
 
+def test_review_decision_retry_syncs_visible_journal(quickstart, monkeypatch):
+    repo, state, scope, revision = quickstart
+    bridge = Bridge(state)
+    token = bridge.call("approval.prepare", {**scope, "hostConsent": True})["token"]
+    bridge.call("approval.commit", {"token": token})
+    result = CliRunner().invoke(cli.app, ["--state", str(state), "verify", "--repo", str(repo),
+        "--base", scope["base"], "--runner", "host", "--rev", revision, "--json"])
+    assert result.exit_code == 0, result.output
+    run_id = json.loads(result.output)["run_id"]
+    params = {**scope, "runId": run_id, "revision": revision, "hostConsent": True,
+              "requestId": "defer-sync", "action": "defer", "reason": "needs review"}
+    lookup = {"requestId": params["requestId"], "runId": run_id}
+    token = bridge.call("reviewDecision.prepare", params)["token"]
+    sync = evidence.sync_directory
+
+    def fail_journal(path):
+        if path == state and (path / "review-decisions.json").exists():
+            raise OSError("journal sync failed")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_journal)
+    with pytest.raises(OSError, match="journal sync failed"):
+        bridge.call("reviewDecision.commit", {"token": token})
+    restarted = Bridge(state)
+    with pytest.raises(OSError, match="journal sync failed"):
+        restarted.call("reviewDecision.prepare", params)
+    with pytest.raises(OSError, match="journal sync failed"):
+        restarted.call("reviewDecision.get", lookup)
+    monkeypatch.setattr(evidence, "sync_directory", sync)
+    assert restarted.call("reviewDecision.prepare", params) == restarted.call("reviewDecision.get", lookup)
+
+
 def test_review_decision_stale_and_corrupt_journal(quickstart):
     repo, state, scope, revision = quickstart
     bridge = Bridge(state)
@@ -857,3 +889,172 @@ def test_existing_legacy_acceptance_returns_bounded_source(quickstart):
     response = bridge.call("acceptance.commit", {"token": token})
     assert response["source"] == "unreported"
     assert path.read_bytes() == original
+
+
+def test_scoped_runs_list_does_not_read_unrelated_artifacts(quickstart, monkeypatch):
+    from test_evidence_comparison import save
+
+    repo, state, scope, revision = quickstart
+    state = evidence.state_directory(state)
+    selected, unrelated = "a" * 32, "b" * 32
+    save(state, selected, repo=str(repo), revision=revision, base=scope["base"])
+    other = save(state, unrelated, repo=str(repo), revision=revision, base="f" * 40)
+    artifact = next(path for path in other.iterdir() if path.name != "manifest.json")
+    artifact.write_bytes(b"corrupt unrelated artifact")
+    bridge = Bridge(state)
+    assert [run["runId"] for run in bridge.call("runs.list", scope)["runs"]] == [selected]
+    with pytest.raises(ValueError, match="integrity"):
+        bridge.call("runs.list", {})
+    (state / "receipts" / unrelated).write_text("bad")
+    with pytest.raises(ValueError, match="integrity"):
+        bridge.call("runs.list", scope)
+
+
+def test_failed_reservation_sync_never_dispatches(quickstart, monkeypatch):
+    from mentat import bridge as module
+
+    _, state, scope, revision = quickstart
+    bridge = Bridge(state)
+    token = bridge.call("approval.prepare", {**scope, "hostConsent": True})["token"]
+    bridge.call("approval.commit", {"token": token})
+    calls = []
+    monkeypatch.setattr(module.verification, "verify", lambda *a, **kw: calls.append(True))
+    sync = evidence.sync_directory
+
+    def fail_reservation(path):
+        if path.name == "bridge-operations":
+            raise OSError("reservation sync failed")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_reservation)
+    args = {**scope, "revision": revision, "operationId": "sync-job", "hostConsent": True}
+    with pytest.raises(OSError, match="reservation sync failed"):
+        bridge.call("verification.start", args)
+    monkeypatch.setattr(evidence, "sync_directory", sync)
+    with pytest.raises(ValueError, match="scope is unknown"):
+        bridge.call("verification.start", args)
+    assert bridge.call("operation.get", {"operationId": "sync-job"})["status"] == "interrupted"
+    assert not calls
+
+
+def test_cancel_sync_failure_is_not_acknowledged(quickstart, monkeypatch):
+    import threading
+
+    from mentat import bridge as module
+
+    _, state, scope, revision = quickstart
+    entered, release = threading.Event(), threading.Event()
+    notifications = []
+
+    def blocking_verify(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        raise ValueError("worker stopped")
+
+    monkeypatch.setattr(module.verification, "verify", blocking_verify)
+    bridge = Bridge(state, notify=notifications.append)
+    token = bridge.call("approval.prepare", {**scope, "hostConsent": True})["token"]
+    bridge.call("approval.commit", {"token": token})
+    args = {**scope, "revision": revision, "operationId": "cancel-sync", "hostConsent": True}
+    bridge.call("verification.start", args)
+    assert entered.wait(5)
+    sync = evidence.sync_directory
+
+    def fail_cancel(path):
+        if path.name == "cancel-sync":
+            raise OSError("cancel sync failed")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_cancel)
+    try:
+        with pytest.raises(OSError, match="cancel sync failed"):
+            bridge.call("verification.cancel", {"operationId": "cancel-sync"})
+        assert notifications == []
+        with pytest.raises(OSError, match="cancel sync failed"):
+            bridge.call("operation.get", {"operationId": "cancel-sync"})
+        monkeypatch.setattr(evidence, "sync_directory", sync)
+        assert bridge.call("verification.cancel", {"operationId": "cancel-sync"})["status"] == "cancel_requested"
+    finally:
+        monkeypatch.setattr(evidence, "sync_directory", sync)
+        release.set()
+        bridge.close()
+
+
+def test_failed_receipt_sync_retry_never_dispatches(quickstart, monkeypatch):
+    from mentat import bridge as module
+
+    _, state, scope, revision = quickstart
+    bridge = Bridge(state)
+    token = bridge.call("approval.prepare", {**scope, "hostConsent": True})["token"]
+    bridge.call("approval.commit", {"token": token})
+    calls = []
+    monkeypatch.setattr(module.verification, "verify", lambda *a, **kw: calls.append(True))
+    sync = evidence.sync_directory
+    operation = state / "bridge-operations" / "receipt-sync"
+
+    def fail_receipt(path):
+        if path == operation and (path / "receipt.json").exists():
+            raise OSError("receipt sync failed")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_receipt)
+    args = {**scope, "revision": revision, "operationId": "receipt-sync", "hostConsent": True}
+    with pytest.raises(OSError, match="receipt sync failed"):
+        bridge.call("verification.start", args)
+    with pytest.raises(OSError, match="receipt sync failed"):
+        bridge.call("verification.start", args)
+    with pytest.raises(OSError, match="receipt sync failed"):
+        bridge.call("operation.get", {"operationId": "receipt-sync"})
+    monkeypatch.setattr(evidence, "sync_directory", sync)
+    assert bridge.call("verification.start", args) == {"operationId": "receipt-sync"}
+    assert bridge.call("operation.get", {"operationId": "receipt-sync"})["status"] == "failed"
+    assert not calls
+
+
+def test_acceptance_retry_syncs_existing_receipt(quickstart, monkeypatch):
+    repo, state, scope, revision = quickstart
+    bridge = Bridge(state)
+    token = bridge.call("approval.prepare", {**scope, "hostConsent": True})["token"]
+    bridge.call("approval.commit", {"token": token})
+    result = CliRunner().invoke(cli.app, ["--state", str(state), "verify", "--repo", str(repo),
+        "--base", scope["base"], "--runner", "host", "--rev", revision, "--json"])
+    assert result.exit_code == 0, result.output
+    run_id = json.loads(result.output)["run_id"]
+    params = {**scope, "runId": run_id, "revision": revision, "hostConsent": True}
+    sync = evidence.sync_directory
+
+    def fail_receipt(path):
+        if path.name == "acceptances" and (path / f"{run_id}.json").exists():
+            raise OSError("acceptance sync failed")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_receipt)
+    for _ in range(2):
+        token = bridge.call("acceptance.prepare", params)["token"]
+        with pytest.raises(OSError, match="acceptance sync failed"):
+            bridge.call("acceptance.commit", {"token": token})
+    monkeypatch.setattr(evidence, "sync_directory", sync)
+    token = bridge.call("acceptance.prepare", params)["token"]
+    assert bridge.call("acceptance.commit", {"token": token})["accepted"]
+
+
+def test_terminal_receipt_sync_failure_is_not_acknowledged(tmp_path, monkeypatch):
+    state = evidence.state_directory(tmp_path / "state")
+    directory = state / "bridge-operations" / "terminal-sync"
+    evidence.durable_directory(directory)
+    sync = evidence.sync_directory
+
+    def fail_receipt(path):
+        if path == directory and (path / "receipt.json").exists():
+            raise OSError("terminal sync failed")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_receipt)
+    with pytest.raises(OSError, match="terminal sync failed"):
+        evidence.write_record(directory / "receipt.json", evidence.json_bytes(
+            {"operationId": "terminal-sync", "status": "completed"}))
+    bridge = Bridge(state)
+    with pytest.raises(OSError, match="terminal sync failed"):
+        bridge.call("operation.get", {"operationId": "terminal-sync"})
+    monkeypatch.setattr(evidence, "sync_directory", sync)
+    assert bridge.call("operation.get", {"operationId": "terminal-sync"})["status"] == "completed"

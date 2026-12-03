@@ -48,8 +48,29 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def durable_directory(path: Path) -> None:
+    if path.exists():
+        if path != path.parent:
+            sync_directory(path.parent)
+        return
+    durable_directory(path.parent)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    sync_directory(path.parent)
+
+
 def write_record(path: Path, data: bytes) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    durable_directory(path.parent)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -57,6 +78,7 @@ def write_record(path: Path, data: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
             temporary.replace(path)
+            sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -71,7 +93,7 @@ def state_directory(path: Path, *, create: bool = True, candidate_root: Path | N
     ):
         raise ValueError("Mentat state must be outside the candidate repository")
     if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        durable_directory(path)
     stat = path.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
         raise ValueError("Mentat state must be an operator-owned directory with mode 0700")
@@ -99,7 +121,7 @@ def save_run(state: Path, record: dict, artifacts: dict[str, bytes]) -> Path:
         }
     )
     runs = state / "runs"
-    runs.mkdir(mode=0o700, exist_ok=True)
+    durable_directory(runs)
     destination = runs / run_id
     with tempfile.TemporaryDirectory(dir=runs) as staging:
         bundle = Path(staging) / "bundle"
@@ -114,11 +136,14 @@ def save_run(state: Path, record: dict, artifacts: dict[str, bytes]) -> Path:
             if destination.exists() or destination.is_symlink():
                 raise FileExistsError(f"Evidence run already exists: {run_id}")
             write_record(state / "receipts" / run_id, digest(manifest).encode())
+            sync_directory(bundle.parent)
             bundle.rename(destination)
+            sync_directory(bundle.parent)
+            sync_directory(runs)
     return destination
 
 
-def read_run_snapshot(state: Path, run_id: str) -> tuple[Path, dict, str]:
+def read_run_manifest(state: Path, run_id: str) -> tuple[Path, dict, str]:
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("Invalid run identifier")
     bundle = state / "runs" / run_id
@@ -146,7 +171,14 @@ def read_run_snapshot(state: Path, run_id: str) -> tuple[Path, dict, str]:
         for name in record["artifacts"]
     ):
         raise ValueError("Invalid evidence filename")
-    if record["run_id"] != run_id or set(path.name for path in bundle.iterdir()) != {
+    if record.get("run_id") != run_id:
+        raise ValueError("Invalid saved evidence identity")
+    return bundle, record, digest(raw)
+
+
+def read_run_snapshot(state: Path, run_id: str) -> tuple[Path, dict, str]:
+    bundle, record, manifest_digest = read_run_manifest(state, run_id)
+    if set(path.name for path in bundle.iterdir()) != {
         "manifest.json",
         *record["artifacts"],
     }:
@@ -180,7 +212,7 @@ def read_run_snapshot(state: Path, run_id: str) -> tuple[Path, dict, str]:
             incomplete_first=True,
         ):
             raise ValueError("Saved verdict contradicts qualification evidence")
-    return bundle, record, digest(raw)
+    return bundle, record, manifest_digest
 
 
 def read_run(state: Path, run_id: str) -> tuple[Path, dict]:

@@ -140,6 +140,15 @@ def _assurance(state, record, manifest, revision=None):
     return result
 
 
+def _sync_cancel(directory):
+    fd = os.open(directory / "cancel", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    evidence.sync_directory(directory)
+
+
 def _export(bundle, record, manifest, out):
     # Open files relative to the verified directory without following replacement symlinks.
     directory = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -301,6 +310,8 @@ class Bridge:
             if present:
                 if not existing:
                     raise ValueError("Existing acceptance receipt is invalid")
+                evidence.sync_directory(state)
+                evidence.sync_directory(state / "acceptances")
                 return {"accepted": True, "source": (existing.get("decision_source")
                         if isinstance(existing.get("decision_source"), str)
                         and 0 < len(existing["decision_source"]) <= 128 else "unreported"),
@@ -429,10 +440,14 @@ class Bridge:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     if (directory / "cancel").exists():
+                        _sync_cancel(directory)
                         receipt["status"] = "cancel_requested"
                 else:
                     receipt.update(status="interrupted", error="Bridge stopped before verification finished")
                     evidence.write_record(path, json_bytes(receipt))
+        if receipt.get("status") not in ("running", "cancel_requested"):
+            evidence.sync_directory(directory.parent)
+            evidence.sync_directory(directory)
         snapshot = {key: receipt[key] for key in ("operationId", "status", "runId", "error") if key in receipt}
         if receipt.get("status") == "completed" and "runId" in receipt:
             try:
@@ -468,11 +483,12 @@ class Bridge:
             raise ValueError("Host execution requires explicit consent")
         binding = {**_scope(project), "revision": revision, "state": str(state),
                    "hostConsent": consent, "dockerContext": self.docker_context}
-        directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        evidence.durable_directory(directory.parent)
         with (directory.parent / ".reservation.lock").open("a+b") as reservation:
             fcntl.flock(reservation, fcntl.LOCK_EX)
             try:
                 directory.mkdir(mode=0o700)
+                evidence.sync_directory(directory.parent)
                 created = True
             except FileExistsError:
                 created = False
@@ -482,8 +498,10 @@ class Bridge:
                     if not path.exists():
                         self.operation_snapshot(operation_id, directory)
                     receipt = evidence.read_json(path)
-                    if receipt.get("scope") != binding:
+                    if receipt.get("operationId") != operation_id or receipt.get("scope") != binding:
                         raise ValueError("Operation ID is already bound to a different scope or its scope is unknown")
+                    evidence.sync_directory(directory.parent)
+                    evidence.sync_directory(directory)
                     return {"operationId": operation_id}
                 owner = (directory / "owner.lock").open("x+b")
                 fcntl.flock(owner, fcntl.LOCK_EX)
@@ -502,10 +520,12 @@ class Bridge:
                 except Exception:
                     self.workers.pop((str(state), operation_id), None)
                     self.notification_gates.pop((str(state), operation_id), None)
-                    evidence.write_record(path, json_bytes(
-                        {"operationId": operation_id, "scope": binding, "status": "failed",
-                         "error": "Verification could not be started"}))
-                    owner.close()
+                    try:
+                        evidence.write_record(path, json_bytes(
+                            {"operationId": operation_id, "scope": binding, "status": "failed",
+                             "error": "Verification could not be started"}))
+                    finally:
+                        owner.close()
                     raise
         return {"operationId": operation_id}
 
@@ -579,6 +599,7 @@ class Bridge:
                         pass
                     else:
                         os.close(fd)
+                    _sync_cancel(directory)
                     snapshot["status"] = "cancel_requested"
                     if not self.closing:
                         self.notify(snapshot)
@@ -682,6 +703,19 @@ class Bridge:
             for path in sorted(directory.iterdir()) if directory.exists() else []:
                 if not evidence.RUN_ID.fullmatch(path.name):
                     continue
+                if project:
+                    _, metadata, _ = evidence.read_run_manifest(state, path.name)
+                    kind = metadata.get("kind")
+                    if not isinstance(kind, str) or not kind:
+                        raise ValueError("Invalid saved evidence scope")
+                    if kind == "project-verification":
+                        keys = ("repo", "base", "runner")
+                        if any(not isinstance(metadata.get(k), str) or not metadata[k] for k in keys):
+                            raise ValueError("Invalid saved evidence scope")
+                        if any(metadata[k] != _scope(project)[k] for k in keys):
+                            continue
+                    else:
+                        continue
                 _, record = _saved_run(state, path.name)
                 if record.get("kind") != "project-verification":
                     continue

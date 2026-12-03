@@ -243,3 +243,40 @@ def test_export_of_saved_polaris_run_copies_its_bundle(tmp_path):
     )
     assert result.exit_code == 0, result.output
     assert (out / "manifest.json").is_file()
+
+
+def test_publication_syncs_receipt_before_publishing_bundle(tmp_path, monkeypatch):
+    events = []
+    sync = evidence.sync_directory
+    rename = Path.rename
+
+    def record_sync(path):
+        events.append(("sync", path))
+        sync(path)
+
+    def record_rename(path, target):
+        if path.name == "bundle":
+            events.append(("publish", target))
+        return rename(path, target)
+
+    monkeypatch.setattr(evidence, "sync_directory", record_sync)
+    monkeypatch.setattr(Path, "rename", record_rename)
+    evidence.save_run(tmp_path, record(), {"result.json": b"data"})
+    publish = events.index(("publish", tmp_path / "runs" / RUN_ID))
+    assert ("sync", tmp_path / "receipts") in events[:publish]
+    assert any(event == "sync" and path.name == "bundle" for event, path in events[:publish])
+    assert ("sync", tmp_path / "runs") in events[publish + 1:]
+
+
+def test_publication_directory_sync_failure_is_not_acknowledged(tmp_path, monkeypatch):
+    sync = evidence.sync_directory
+
+    def fail_receipts(path):
+        if path.name == "receipts":
+            raise OSError("injected directory sync failure")
+        sync(path)
+
+    monkeypatch.setattr(evidence, "sync_directory", fail_receipts)
+    with pytest.raises(OSError, match="injected"):
+        evidence.save_run(tmp_path, record(), {"result.json": b"data"})
+    assert not (tmp_path / "runs" / RUN_ID).exists()
