@@ -19,4 +19,15 @@ Record exact-revision Ruff, Claims Spec, native completion and protected Linux r
 
 ## Implementation evidence
 
-Baseline and final gate timings, independent review, and remaining calibration limits will be recorded here.
+### Same-worker comparison
+
+| Revision | Native workers | Elapsed | Pytest |
+|---|---:|---:|---|
+| `49fa47ee6cf3320fbf26419f74b89fa001776d98` | 6 | 964.29 s | 3,105 passed, 53 skips |
+| `a8293ffb3b9863a636d04e6fc4afa0e90ad5e078` | 6 | 831.97 s | 3,113 passed, 53 skips |
+
+Both runs used disposable local checkouts, Python 3.12.14 on macOS arm64, offline uv, pytest 9.2.0, xdist 3.8.0 with `--dist=worksteal`, disabled the pytest cache, and used separate temporary test and Hypothesis directories. The baseline ran `scripts/verify-fast` followed by the same pytest command as `scripts/verify`, with the timing plugin supplied outside the baseline checkout. The candidate ran the gate as documented in [CONTRIBUTING](../../CONTRIBUTING.md#measure-import-and-runtime-costs).
+
+The six-worker gate saved 132.32 seconds (13.7%). Every original node ID had the same outcome, including the same prerequisite skip reasons. The eight additions passed. Aggregate test duration across workers fell from 5,654 to 4,798 seconds. The source-correction module's aggregate dropped by 17.6%, specification scope by 24.9%, final source review by 29.9%, and proof campaigns by 7.6%. Elapsed comparisons are single runs on this host.
+
+Independent code and security reviewers found no actionable issues. Independent acceptance passed 94 targeted tests, the fast gate, shell syntax and whitespace checks, and nested pytest isolation in the timed native, worker and release wrappers. The PR records the worker-count comparison and complete gate outcomes for its final revision.
