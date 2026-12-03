@@ -7,9 +7,10 @@ from typing import Any
 from . import autonomy_audit_runtime as native
 from . import gitio
 from .autonomy_config import validate_source_checks
-from .autonomy_runtime import _strict_json, git, git_paths
+from .autonomy_runtime import git, git_paths
 from .autonomy_spec_scope import digest
 from .autonomy_state import ordinary_review_pair, record_digest
+from .canonical import decode_json
 from .project import safe_relative_path
 
 PREPARE = "generate_audit_reproduction"
@@ -144,10 +145,7 @@ def _scope(controller: Any, scope: dict) -> dict[str, dict]:
 
 def preparation(result: dict, scope: dict) -> dict:
     """Parse only the version-independent, bounded preparation descriptor."""
-    summary = result["summary"]
-    if len(summary.encode()) > 8192:
-        raise ValueError("Audit reproduction descriptor exceeds capacity")
-    replay = _strict_json(summary)
+    replay = decode_json(result["summary"].encode(), limit=8192)
     if not isinstance(replay, dict) or replay.get("requirement_id") not in scope["eligible"]:
         raise ValueError("Audit reproduction needs an accepted established requirement")
     if replay.get("kind") == "native" and set(replay) == {"kind", "requirement_id", "framework", "case"}:
