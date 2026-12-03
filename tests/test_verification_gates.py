@@ -15,6 +15,53 @@ def executable(path, contents):
     path.chmod(0o755)
 
 
+@pytest.mark.parametrize(
+    ("selectors", "fast_exit", "pytest_exit"),
+    [
+        ([], 0, 0),
+        ([], 7, 0),
+        ([], 0, 1),
+        (["tests/a test.py::test_case[with space]", "tests/test_other.py"], 7, 1),
+    ],
+    ids=["smoke", "lint-or-claims-failure", "smoke-test-failure", "focused"],
+)
+def test_development_command_selects_mode_and_preserves_exit(tmp_path, selectors, fast_exit, pytest_exit):
+    checkout = (tmp_path / "checkout with spaces").resolve()
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy(ROOT / "scripts/test-dev", scripts / "test-dev")
+    executable(
+        scripts / "verify-fast",
+        '#!/bin/sh\ncd "$(dirname "$0")/.." || exit 2\n'
+        f'printf "%s\\n" verify-fast "$PWD"\nexit {fast_exit}\n',
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable(bin_dir / "uv", f'#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\nexit {pytest_exit}\n')
+    cdpath = tmp_path / "other root"
+    (cdpath / checkout.name / "scripts").mkdir(parents=True)
+    (cdpath / "scripts").mkdir()
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "CDPATH": str(cdpath)}
+
+    result = subprocess.run(
+        [f"{checkout.name}/scripts/test-dev", *selectors], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == (pytest_exit if selectors else fast_exit or pytest_exit), result.stderr
+    options = ["run", "--locked", "--no-sync", "pytest", "-q", "-p", "no:cacheprovider", "-n"]
+    if selectors:
+        assert result.stdout.splitlines() == [str(checkout), *options, "0", "-x", "--", *selectors]
+    elif fast_exit:
+        assert result.stdout.splitlines() == ["verify-fast", str(checkout)]
+    else:
+        assert result.stdout.splitlines() == [
+            "verify-fast", str(checkout), str(checkout), *options, "4",
+            "tests/test_assurance.py", "tests/test_claims.py", "tests/test_gitio.py",
+            "tests/test_check_discovery.py", "tests/test_autonomy_policy.py",
+            "tests/test_autonomy_state.py", "tests/test_local_report.py", "tests/test_pricing.py",
+        ]
+
+
 def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None):
     scripts = tmp_path / "scripts"
     scripts.mkdir()

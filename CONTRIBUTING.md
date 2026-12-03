@@ -81,6 +81,23 @@ uv run --locked mentat claims render --repo .
 
 Classify each new top-level `src/mentat` module as a verifier or presentation module in `src/mentat/project.py`; Commands that load a project refuse to run, and the tests fail, until you do. Packages other than `showcases/` are refused.
 
+## Fast development checks
+
+After setting up the development environment, run `scripts/test-dev` while
+editing. It uses the installed environment to run lint, the Claims Spec
+check, and a smoke suite with four pytest workers.
+
+```sh
+scripts/test-dev
+scripts/test-dev tests/test_gitio.py
+scripts/test-dev tests/test_check_discovery.py::test_imported_or_assigned_load_tests_hook_runs
+```
+
+Pass one or more test files or node IDs to run only those tests, serially
+and stopping at the first failure. Relative paths start at the root of the
+checkout containing the script. Before pushing, run `scripts/verify` and the
+[required Linux gate](docs/proofs.md#environment-and-contract).
+
 ## Measure import and runtime costs
 
 To profile a required verification run, choose a fresh report path:

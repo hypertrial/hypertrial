@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+# Resolve paths in this checkout, including in the verify-fast child.
+unset CDPATH
+cd "$(dirname "$0")/.."
+
+if [ "$#" -gt 0 ]; then
+  exec uv run --locked --no-sync pytest -q -p no:cacheprovider -n 0 -x -- "$@"
+fi
+
+scripts/verify-fast
+exec uv run --locked --no-sync pytest -q -p no:cacheprovider -n 4 \
+  tests/test_assurance.py tests/test_claims.py tests/test_gitio.py \
+  tests/test_check_discovery.py tests/test_autonomy_policy.py \
+  tests/test_autonomy_state.py tests/test_local_report.py tests/test_pricing.py
