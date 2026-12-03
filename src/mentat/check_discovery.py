@@ -13,7 +13,8 @@ _NPM_PLACEHOLDER = 'echo "Error: no test specified" && exit 1'
 _LIMIT = 1024 * 1024
 _MAX_TEST_ENTRIES = 16_384
 _MAKE_TARGET = re.compile(r"[A-Za-z0-9_./%+@-]+")
-_PYTEST_STANDALONE = "pytest (standalone test functions)"
+_MAKE_ASSIGNMENT = re.compile(r"(?:(?:export|override|private|unexport)[ \t]+)*[^:=+?!|;# \t]+[ \t]*(?:[+?!]|:{1,3})?=")
+_PYTEST_INFERRED = "pytest (test modules)"
 _UNITTEST = ("python3", "-m", "unittest", "discover", "-s", "tests", "-v")
 NO_CHECKS = "No test command found; checks were not run"
 
@@ -47,7 +48,7 @@ def _makefile_rule(text: str, target: str) -> bool:
         if line.lstrip(" ").startswith("\t"):
             continue
         names, colon, rest = line.partition(":")
-        if not colon or rest.startswith(("=", ":=", "::")):
+        if not colon or rest.startswith(("=", ":=", "::")) or _MAKE_ASSIGNMENT.match(rest.lstrip(" :\t")):
             continue
         targets = names.split()
         if target in targets and all(_MAKE_TARGET.fullmatch(name) for name in targets):
@@ -91,33 +92,40 @@ def _python_tests(repo: Path) -> tuple[bool, str | None, bool] | None:
     tests = repo / "tests"
     if _kind(tests) != stat.S_IFDIR:
         return False, None, False
-    pending = [tests]
-    found = standalone = load_tests = False
+    pending = [(tests, True)]
+    found = pytest_detected = load_tests = False
     entries = 0
     try:
         while pending:
-            with os.scandir(pending.pop()) as directory:
+            parent, unittest_reachable = pending.pop()
+            with os.scandir(parent) as directory:
                 for entry in directory:
                     entries += 1
                     if entries > _MAX_TEST_ENTRIES:
                         return None
                     path = Path(entry.path)
                     if entry.is_dir(follow_symlinks=False):
-                        # unittest discovery recurses into packages only.
-                        if _kind(path / "__init__.py") == stat.S_IFREG:
-                            pending.append(path)
-                            load_tests = load_tests or "load_tests" in (_read(path / "__init__.py") or "")
-                    elif entry.name.startswith("test") and entry.name.endswith(".py"):
-                        text = _read(path)
-                        if text is not None:
-                            found = True
-                            if re.search(r"^[ \t]*(?:import pytest\b|from pytest\b)", text, re.MULTILINE):
-                                return True, "pytest (tests import pytest)", False
-                            load_tests = load_tests or "load_tests" in text
-                            standalone = standalone or _standalone_tests(text)
+                        initializer = path / "__init__.py"
+                        package = unittest_reachable and _kind(initializer) == stat.S_IFREG
+                        pending.append((path, package))
+                        if package and not load_tests:
+                            load_tests = "load_tests" in (_read(initializer) or "")
+                        continue
+                    name = entry.name
+                    unittest_file = unittest_reachable and name.startswith("test") and name.endswith(".py")
+                    pytest_file = (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
+                    if not (unittest_file or pytest_file) or (text := _read(path)) is None:
+                        continue
+                    imports_pytest = re.search(r"^[ \t]*(?:import pytest\b|from pytest\b)", text, re.MULTILINE)
+                    if imports_pytest and parent == tests and unittest_file:
+                        return True, "pytest (tests import pytest)", False
+                    if unittest_file:
+                        found = True
+                        load_tests = load_tests or "load_tests" in text
+                    pytest_detected = pytest_detected or bool(imports_pytest) or _standalone_tests(text)
     except OSError:
         return None
-    return found or load_tests, _PYTEST_STANDALONE if standalone else None, load_tests
+    return found or load_tests, _PYTEST_INFERRED if pytest_detected else None, load_tests
 
 
 def _npm_test_script(repo: Path) -> bool:
@@ -148,7 +156,7 @@ def discover(repo: Path) -> dict:
         found, source, load_tests = python_tests
         if source:
             argv = ["python3", "-m", "pytest", "-q"]
-            if source == _PYTEST_STANDALONE:
+            if source == _PYTEST_INFERRED:
                 # Retain files that the previous unittest fallback would collect.
                 argv.extend(["-o", "python_files=test*.py *_test.py", "tests"])
                 if load_tests:

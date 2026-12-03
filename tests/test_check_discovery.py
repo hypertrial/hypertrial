@@ -250,6 +250,29 @@ def test_behavior():
     assert "test_behavior" in result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(("path", "prefix"), [
+    ("tests/behavior_test.py", ""),
+    ("tests/unit/test_behavior.py", ""),
+    ("tests/unit/behavior_test.py", "import pytest\n"),
+])
+def test_unconfigured_mixed_suite_discovers_both_pytest_layouts(tmp_path, path, prefix):
+    write(tmp_path, "tests/testlegacy.py", """\
+import unittest
+
+class Legacy(unittest.TestCase):
+    def test_passes(self):
+        pass
+""")
+    write(tmp_path, path, prefix + "def test_behavior():\n    assert False\n")
+    [command] = discover(tmp_path)["checks"]
+    result = subprocess.run(
+        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
+        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 failed, 1 passed" in result.stdout
+
+
 def test_standalone_pytest_detection_preserves_unittest_filename_patterns(tmp_path):
     write(tmp_path, "tests/testlegacy.py", """\
 import unittest
@@ -297,6 +320,29 @@ def test_multi_target_make_rule_selects_failing_check_before_fallback(tmp_path):
     assert command == ["make", "check"]
     result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode != 0
+
+
+@pytest.mark.parametrize("assignment", ["MODE = debug", "private MODE := debug", "override MODE += debug"])
+def test_make_target_specific_assignments_do_not_preempt_real_checks(tmp_path, assignment):
+    write(tmp_path, "Makefile", f"check test: {assignment}\n")
+    write(tmp_path, "pytest.ini", "[pytest]\n")
+    assert discover(tmp_path)["source"] == "pytest (configured)"
+
+
+def test_inline_make_recipe_with_an_environment_assignment_is_a_rule(tmp_path):
+    write(tmp_path, "Makefile", "check test: ;MODE=debug true\n")
+    assert discover(tmp_path)["checks"] == [["make", "check"]]
+
+
+def test_unittest_discovery_ignores_nonpackage_directories(tmp_path):
+    write(tmp_path, "tests/unit/test_app.py", """\
+import unittest
+
+class TestUndiscovered(unittest.TestCase):
+    def test_case(self):
+        pass
+""")
+    assert discover(tmp_path)["gap"] == GAP
 
 
 def test_nested_unittest_package_is_discovered_and_run(tmp_path):

@@ -19,7 +19,10 @@ scripts/verify-worker
 ```
 
 This gate sets `MENTAT_REQUIRE_PROOF_CHECKER=1`, runs the real checker fixtures,
-and rejects skipped tests. A macOS run of `scripts/verify` does not replace it.
+and rejects skipped tests. The worker and release gates read pytest's structured
+test results. An absent or invalid report fails the gate, and expected failures
+retain pytest's xfail handling. The protected Linux gate is required alongside
+the macOS `scripts/verify` run.
 If a worker or prerequisite is unavailable, record the check as incomplete and
 leave the PR unmerged. Include both local gate results and their exact revision
 in the PR. The full no-skip upstream replay matrix remains a pre-release gate.

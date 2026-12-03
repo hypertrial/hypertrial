@@ -82,6 +82,17 @@ snapshots oldest first when it needs space, while retaining session state and
 reports. Earlier snapshots, active or unresolved runs, and the snapshots
 referenced by the latest reports are protected. Pass `--keep-snapshot` to
 bare `mentat` or `mentat check` to retain that run's snapshot for replay.
+A completed snapshot archived outside the managed cache releases its charge
+when both the snapshot and any interrupted-prune directory are absent.
+
+## Automatic test discovery
+
+With no `.mentat/workspace.json`, Mentat gives literal Makefile `check` or
+`test` rules precedence, including rules with multiple targets. Mentat also
+recognizes both pytest filename conventions in real directories under `tests/`.
+When standalone test functions trigger pytest, Mentat preserves unittest's
+legacy filenames and `load_tests` hooks. When bounded discovery cannot finish,
+the report records a check-discovery gap.
 
 ## Implementation choices not in the plan
 
