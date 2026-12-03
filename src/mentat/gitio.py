@@ -410,11 +410,23 @@ def read_files(
     root: Path, revision: str, paths: Iterable[str]
 ) -> Generator[tuple[str, bytes | ValueError], None, None]:
     """Read optional committed files in bounded batches, isolating individual failures."""
-    iterator = iter(paths)
-    while batch := list(itertools.islice(iterator, 16)):
+    selected = list(paths)
+    if not selected:
+        return
+    try:
+        tree = _commit_tree(root, revision)
+        directories = {path.rpartition("/")[0].encode() for path in selected}
+        verified_trees = _load_trees(root, tree, directories, {})
+    except (ValueError, OSError, subprocess.SubprocessError):
+        # A corrupt or oversized set of trees must not hide valid neighbors.
+        verified_trees = None
+
+    for batch in itertools.batched(selected, 16):
         try:
-            directories = [path.rpartition("/")[0].encode() for path in batch]
-            loaded = _load_trees(root, _commit_tree(root, revision), directories, {})
+            loaded = verified_trees
+            if loaded is None:
+                directories = {path.rpartition("/")[0].encode() for path in batch}
+                loaded = _load_trees(root, _commit_tree(root, revision), directories, {})
             entries = {}
             errors = {}
             for path in batch:

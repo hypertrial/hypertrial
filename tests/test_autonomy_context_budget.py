@@ -233,3 +233,30 @@ def test_optional_batch_reads_preserve_context_and_omissions(budget_history, tmp
     monkeypatch.setattr(gitio, 'read_files', sequential)
     expected = final_context(budget_history, tmp_path, monkeypatch)
     assert actual == expected
+
+
+def test_optional_source_context_bounds_git_subprocesses(tmp_path, monkeypatch):
+    repo = tmp_path / "source-context"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Audit")
+    git(repo, "config", "user.email", "audit@example.invalid")
+    for index in range(100):
+        (repo / f"source{index:04}.py").write_text("# source\n" + "x" * 60_000)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "cached context")
+    revision = git(repo, "rev-parse", "HEAD")
+    coordinator = Coordinator(repo, None, None, None, None)
+    coordinator.config = {"source_checks": []}
+    original = subprocess.Popen
+    process_count = 0
+
+    def counted(*args, **kwargs):
+        nonlocal process_count
+        process_count += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", counted)
+    _, omitted, included, _ = coordinator._source_context(revision, {"payload": {"kind": "generate_spec"}})
+    assert len(included) == 5 and len(omitted) == 95
+    assert process_count <= 20
