@@ -3,12 +3,14 @@
 import fcntl
 import json
 import os
+import re
 import shutil
 import stat
 from contextlib import contextmanager
 from pathlib import Path
 
 from .autonomy_cli import private_directory
+from .canonical import decode_json
 
 _BUDGET = 2 * 1024**3
 _RESERVATION = 640 * 1024**2
@@ -33,17 +35,30 @@ def _read(path: Path, limit: int) -> dict:
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("metadata too large")
-    result = json.loads(data)
+    result = decode_json(data, limit=limit)
     if not isinstance(result, dict):
         raise ValueError("invalid metadata")
     return result
 
 
+def _snapshot_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", value) is not None
+
+
 def _metadata(run: Path) -> dict | None:
     try:
         data = _read(run / "snapshot-policy.json", 4096)
-        if data.get("version") == 1 and data.get("status") in {"active", "complete", "pruning", "pruned"}:
+        version, status, keep = data.get("version"), data.get("status"), data.get("keep")
+        if type(version) is not int or version != 1 or type(keep) is not bool:
+            return None
+        if status == "active":
             return data
+        if status in ("complete", "pruning", "pruned"):
+            amount = data.get("bytes")
+            if not _snapshot_id(data.get("snapshot")) or type(amount) is not int or not 0 <= amount <= _RESERVATION:
+                return None
+            if status == "complete" or not keep:
+                return data
     except (OSError, ValueError):
         pass
     return None
@@ -84,7 +99,9 @@ def size(repo: Path) -> int:
 
 def _finish_prune(run: Path, data: dict) -> None:
     repo, tombstone = run / "repo", run / "repo.pruning"
-    if repo.is_dir() and not repo.is_symlink() and not os.path.lexists(tombstone):
+    if os.path.lexists(repo):
+        if os.path.lexists(tombstone) or repo.is_symlink() or not repo.is_dir():
+            return
         os.replace(repo, tombstone)
         _sync(run)
     if tombstone.is_dir() and not tombstone.is_symlink():
@@ -97,25 +114,13 @@ def _finish_prune(run: Path, data: dict) -> None:
 def admit(cache: Path, request_id: str, *, keep: bool, toplevel: Path) -> Path:
     """Reserve capacity before creating a snapshot. Caller holds the project lock."""
     runs = private_directory(cache / "runs")
-    managed = []
-    for run in sorted(runs.iterdir()):
-        if not run.is_dir() or run.is_symlink():
-            continue
-        data = _metadata(run)
-        if data and data["status"] == "pruning":
-            _finish_prune(run, data)
-            data = _metadata(run)
-        if data and data["status"] != "pruned":
-            managed.append((run, data))
-        elif data is None and os.path.lexists(run / "snapshot-policy.json"):
-            managed.append((run, {}))  # malformed managed metadata remains reserved
     latest = set()
     for path in (cache / "last-report.json", toplevel / ".mentat" / "report.json"):
         try:
             if path.parent.is_symlink():
                 raise ValueError("linked report directory")
             snapshot = _read(path, 8 * 1024**2)["repo"]["snapshot"]
-            if not isinstance(snapshot, str) or not snapshot:
+            if not _snapshot_id(snapshot):
                 raise ValueError("invalid snapshot")
             latest.add(snapshot)
         except FileNotFoundError:
@@ -124,9 +129,22 @@ def admit(cache: Path, request_id: str, *, keep: bool, toplevel: Path) -> Path:
             latest = set()
             break
 
+    managed = []
+    for run in sorted(runs.iterdir()):
+        if not run.is_dir() or run.is_symlink():
+            continue
+        data = _metadata(run)
+        if data and data["status"] == "pruning" and latest and data["snapshot"] not in latest:
+            _finish_prune(run, data)
+            data = _metadata(run)
+        if data and data["status"] != "pruned":
+            managed.append((run, data))
+        elif ((data is None and os.path.lexists(run / "snapshot-policy.json"))
+              or (data is not None and any(os.path.lexists(run / name) for name in ("repo", "repo.pruning")))):
+            managed.append((run, {}))  # ambiguous managed metadata remains reserved
+
     def charge(data: dict) -> int:
-        amount = data.get("bytes")
-        return amount if data.get("status") == "complete" and type(amount) is int and 0 <= amount <= _RESERVATION else _RESERVATION
+        return data["bytes"] if data.get("status") == "complete" else _RESERVATION
 
     used = sum(charge(data) for _, data in managed)
     for run, data in managed:

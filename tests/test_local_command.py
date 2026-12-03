@@ -1401,16 +1401,16 @@ def test_snapshot_retention_prunes_only_unpinned_completed_repos(project, tmp_pa
         (first / "repo").mkdir()
         (first / "repo" / "file").write_bytes(b"x" * 9)
         (first / "state").mkdir()
-        local_retention.complete(first, "first")
+        local_retention.complete(first, "a" * 40)
         pinned = local_retention.admit(cache, "b", keep=True, toplevel=project)
         (pinned / "repo").mkdir()
         (pinned / "repo" / "file").write_bytes(b"x" * 9)
-        local_retention.complete(pinned, "pinned")
+        local_retention.complete(pinned, "b" * 40)
         latest = local_retention.admit(cache, "c", keep=False, toplevel=project)
         (latest / "repo").mkdir()
         (latest / "repo" / "file").write_bytes(b"x" * 9)
-        local_retention.complete(latest, "latest")
-        report = json.dumps({"repo": {"snapshot": "latest"}})
+        local_retention.complete(latest, "c" * 40)
+        report = json.dumps({"repo": {"snapshot": "c" * 40}})
         (cache / "last-report.json").write_text(report)
         (project / ".mentat").mkdir()
         (project / ".mentat" / "report.json").write_text(report)
@@ -1419,6 +1419,27 @@ def test_snapshot_retention_prunes_only_unpinned_completed_repos(project, tmp_pa
     assert (first / "state").is_dir()
     assert (pinned / "repo").is_dir()
     assert (latest / "repo").is_dir()
+
+
+@pytest.mark.parametrize("status", ["complete", "pruning"])
+@pytest.mark.parametrize("missing", ["snapshot", "bytes"])
+def test_retention_never_prunes_with_incomplete_metadata(project, tmp_path, monkeypatch, status, missing):
+    from mentat import local_retention
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(local_retention, "_BUDGET", local_retention._RESERVATION)
+    with local_retention.locked(cache):
+        run = local_retention.admit(cache, "incomplete", keep=False, toplevel=project)
+        (run / "repo").mkdir()
+        (run / "repo" / "file").write_text("replay material")
+        (cache / "last-report.json").write_text(json.dumps({"repo": {"snapshot": "a" * 40}}))
+        data = {"version": 1, "status": status, "keep": False, "snapshot": "b" * 40, "bytes": 15}
+        del data[missing]
+        local_retention._write(run, data)
+        with pytest.raises(ValueError, match="capacity"):
+            local_retention.admit(cache, "next", keep=False, toplevel=project)
+    assert (run / "repo" / "file").read_text() == "replay material"
 
 
 def test_snapshot_report_uses_capture_identity(project, home, tmp_path, monkeypatch):
@@ -1447,7 +1468,8 @@ def test_keep_snapshot_cli(home, monkeypatch, args):
     assert seen[0]["keep_snapshot"] is True
 
 
-def test_retention_recovers_interrupted_prune_and_keeps_state(project, tmp_path, monkeypatch):
+@pytest.mark.parametrize("latest", ["another", "same", "unknown"])
+def test_retention_recovers_interrupted_prune_and_keeps_state(project, tmp_path, latest):
     from mentat import local_retention
 
     cache = tmp_path / "cache"
@@ -1456,13 +1478,16 @@ def test_retention_recovers_interrupted_prune_and_keeps_state(project, tmp_path,
         run = local_retention.admit(cache, "a", keep=False, toplevel=project)
         (run / "repo").mkdir()
         (run / "state").mkdir()
-        local_retention.complete(run, "old")
+        local_retention.complete(run, "a" * 40)
         data = local_retention._metadata(run)
         local_retention._write(run, {**data, "status": "pruning"})
         os.rename(run / "repo", run / "repo.pruning")
+        report = (json.dumps({"repo": {"snapshot": ("a" if latest == "same" else "b") * 40}})
+                  if latest != "unknown" else "incomplete report")
+        (cache / "last-report.json").write_text(report)
         local_retention.admit(cache, "b", keep=False, toplevel=project)
-    assert local_retention._metadata(run)["status"] == "pruned"
-    assert not (run / "repo.pruning").exists()
+    assert local_retention._metadata(run)["status"] == ("pruned" if latest == "another" else "pruning")
+    assert (run / "repo.pruning").exists() == (latest != "another")
     assert (run / "state").is_dir()
 
 
