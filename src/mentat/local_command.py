@@ -14,6 +14,7 @@ import sys
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 
 import typer
@@ -285,8 +286,9 @@ class _CostCap:
     def __init__(self, agent: ResponsesAgent, cap: float, stop: Callable[[], object],
                  stopping: Callable[[], bool]) -> None:
         self._agent, self._cap, self._stop, self._stopping = agent, cap, stop, stopping
+        self._cap_units = Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
-        self.spent = 0.0
+        self._spent_units = 0
         self.calls = 0
         self.succeeded = 0
         self.failed = 0
@@ -300,29 +302,29 @@ class _CostCap:
 
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         with self._idle:
-            if self.reason is not None or self.spent >= self._cap:
+            if self.reason is not None or self._spent_units >= self._cap_units:
                 return _refused(self.reason or "cost cap reached")
             self.calls += 1
             self.in_flight += 1
         try:
             result = self._agent.run(repo, job, output_dir, timeout_seconds=timeout_seconds)
         except Exception:
-            self._settle(0.0, "agent call raised", None)
+            self._settle(0, "agent call raised", None)
             raise
         if result.get("usage_unknown"):
-            cost, reason = 0.0, "usage unknown"
+            cost, reason = 0, "usage unknown"
         else:
             try:
                 cost, reason = _billed(result), None
             except ValueError:
-                cost, reason = 0.0, "usage not reported"
+                cost, reason = 0, "usage not reported"
         self._settle(cost, reason, result)
         return result if reason is None else _refused(reason)
 
-    def _settle(self, cost: float, reason: str | None, result: dict | None) -> None:
+    def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
         with self._idle:
             self.in_flight -= 1
-            self.spent += cost
+            self._spent_units += cost
             cancelled = (reason is None and result is not None and result.get("cancelled") is True
                          and self._stopping())
             if cancelled:
@@ -337,7 +339,7 @@ class _CostCap:
                 self.unmetered += 1
                 self.unmetered_reason = self.unmetered_reason or reason
             newly_stopped = False
-            if self.reason is None and (reason is not None or self.spent >= self._cap):
+            if self.reason is None and (reason is not None or self._spent_units >= self._cap_units):
                 self.reason = reason or "cost cap reached"
                 self.capped = self.reason == "cost cap reached"
                 newly_stopped = True
@@ -356,7 +358,7 @@ class _CostCap:
 
     def report(self) -> dict:
         with self._idle:
-            return {"cap": self._cap, "spent": round(self.spent, 6), "calls": self.calls,
+            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "calls": self.calls,
                     "unmetered": self.unmetered, "cancelled": self.cancelled, "failed": self.failed,
                     "in_flight": self.in_flight,
                     "capped": self.capped, "reason": self.reason}
@@ -367,13 +369,13 @@ def _refused(error: str) -> dict:
             "model": MODEL, "backend": "responses"}
 
 
-def _billed(result: dict) -> float:
-    """Cost of every response a result reports; a succeeded call without usage raises ValueError."""
+def _billed(result: dict) -> int:
+    """Cost in billing units; a succeeded call without usage raises ValueError."""
     # shortcut: a request sent and cancelled before any response is metered at $0; flagging it would turn every normal cap or timeout stop into exit 2, so upgrade only if the API reports billed cancelled requests.
     usages = [event.get("usage") for event in result.get("events", [])]
     if result.get("usage") is not None:  # a billed response whose call failed afterwards
         usages.append(result["usage"])
-    return sum((pricing.cost(usage) for usage in usages), 0.0)
+    return sum(pricing.units(usage) for usage in usages)
 
 
 def _partial_line(meter: _CostCap) -> str | None:

@@ -3,14 +3,15 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Linux ] || { echo 'The required checker gate needs Linux' >&2; exit 2; }
-worker_log=$(mktemp)
-trap 'rm -f "$worker_log"' EXIT HUP INT TERM
-if ! MENTAT_REQUIRE_PROOF_CHECKER=1 uv run --locked --no-sync pytest -q -rs -n 0 tests/test_proof_checker.py >"$worker_log" 2>&1; then
+worker_tmp=$(mktemp -d "${TMPDIR:-/tmp}/mentat-worker.XXXXXXXX")
+trap 'rm -rf -- "$worker_tmp"' EXIT HUP INT TERM
+worker_log="$worker_tmp/pytest.log"
+if ! MENTAT_REQUIRE_PROOF_CHECKER=1 uv run --locked --no-sync pytest -q -rs -n 0 --junitxml="$worker_tmp/pytest.xml" tests/test_proof_checker.py >"$worker_log" 2>&1; then
   cat "$worker_log"
   exit 1
 fi
 cat "$worker_log"
-if grep -q '^SKIPPED ' "$worker_log"; then
+if ! python3 scripts/check-pytest-result.py "$worker_tmp/pytest.xml"; then
   echo 'A required worker test was skipped' >&2
   exit 1
 fi

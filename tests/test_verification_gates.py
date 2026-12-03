@@ -1,0 +1,96 @@
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def executable(path, contents):
+    path.write_text(contents)
+    path.chmod(0o755)
+
+
+def run_gate(tmp_path, gate, test_body, addopts, *, platform=None):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(ROOT / "scripts" / gate, scripts / gate)
+    shutil.copy(ROOT / "scripts/check-pytest-result.py", scripts)
+    executable(scripts / "check-release-artifacts.sh", "#!/bin/sh\nexit 0\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / ("test_proof_checker.py" if gate == "verify-worker" else "test_fixture.py")).write_text(
+        "import pytest\n\n" + test_body
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable(
+        bin_dir / "uv",
+        "#!/bin/sh\n"
+        "while [ \"$#\" -gt 0 ]; do\n"
+        "  if [ \"$1\" = pytest ]; then\n"
+        "    shift\n"
+        f"    exec {shlex.quote(sys.executable)} -B -m pytest -p no:cacheprovider \"$@\"\n"
+        "  fi\n"
+        "  shift\n"
+        "done\n"
+        "exit 0\n",
+    )
+    for name in ("lean", "node", "go", "git"):
+        executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
+    platform = platform or ("Linux" if gate == "verify-worker" else "Darwin")
+    executable(bin_dir / "uname", f"#!/bin/sh\necho {platform}\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "PYTEST_ADDOPTS": addopts,
+        "MENTAT_NANOID_SOURCE": str(tmp_path),
+        "MENTAT_ICEBERG_GO_SOURCE": str(tmp_path),
+    }
+    return subprocess.run(
+        [str(scripts / gate)], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60
+    )
+
+
+@pytest.mark.parametrize("gate", ["verify-release", "verify-worker"])
+@pytest.mark.parametrize("addopts", ["--color=yes", "--no-summary"])
+def test_gate_rejects_skipped_tests_even_when_summary_changes(tmp_path, gate, addopts):
+    result = run_gate(tmp_path, gate, "def test_fixture():\n    pytest.skip('fixture')\n", addopts)
+    assert "1 skipped" in result.stdout + result.stderr
+    assert result.returncode != 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("gate", ["verify-release", "verify-worker"])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [("def test_fixture():\n    assert True\n", 0), ("def test_fixture():\n    assert False\n", 1)],
+    ids=["passing", "failing"],
+)
+def test_gate_preserves_pytest_success_and_failure(tmp_path, gate, body, expected):
+    result = run_gate(tmp_path, gate, body, "")
+    assert (result.returncode == 0) == (expected == 0), result.stdout + result.stderr
+    assert ("1 passed" if expected == 0 else "1 failed") in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("gate,platform", [("verify-release", "Linux"), ("verify-worker", "Linux")])
+def test_linux_gate_allows_xfail(tmp_path, gate, platform):
+    result = run_gate(tmp_path, gate, "@pytest.mark.xfail\ndef test_fixture():\n    assert False\n",
+                      "--no-summary", platform=platform)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 xfailed" in result.stdout
+
+
+@pytest.mark.parametrize("report", [None, "<testsuites", "<testsuites />",
+    '<testsuite tests="1" skipped="0"><testcase><skipped /></testcase></testsuite>'])
+def test_gate_rejects_missing_or_invalid_junit(tmp_path, report):
+    path = tmp_path / "pytest.xml"
+    if report is not None:
+        path.write_text(report)
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/check-pytest-result.py"), str(path)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    assert "Cannot verify pytest result" in result.stderr

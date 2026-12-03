@@ -1058,3 +1058,51 @@ def test_terminal_receipt_sync_failure_is_not_acknowledged(tmp_path, monkeypatch
         bridge.call("operation.get", {"operationId": "terminal-sync"})
     monkeypatch.setattr(evidence, "sync_directory", sync)
     assert bridge.call("operation.get", {"operationId": "terminal-sync"})["status"] == "completed"
+
+
+@pytest.mark.parametrize("change", ["move-before", "move-after", "reseal-before", "reseal-after", "none"])
+def test_scoped_compare_rechecks_manifests_after_both_snapshots(quickstart, monkeypatch, change):
+    from test_evidence_comparison import save
+
+    repo, state, scope, revision = quickstart
+    state = evidence.state_directory(state)
+    ids = ("a" * 32, "b" * 32)
+    refs = []
+    for run_id in ids:
+        save(state, run_id, repo=str(repo), revision=revision, base=scope["base"])
+        refs.append({"runId": run_id, "base": scope["base"], "revision": revision,
+                     "runner": "host", "contractDigest": "c" * 64})
+    original_read = evidence.read_run_snapshot
+    reads = []
+    artifact_reads = []
+    original_bytes = Path.read_bytes
+
+    def counted_bytes(path):
+        if path.name == "example.witness.json":
+            artifact_reads.append(path)
+        return original_bytes(path)
+
+    def race_read(state, run_id):
+        result = original_read(state, run_id)
+        reads.append(run_id)
+        if len(reads) == 2 and change != "none":
+            target = ids[0 if change.endswith("before") else 1]
+            manifest = state / "runs" / target / "manifest.json"
+            if change.startswith("move"):
+                manifest.rename(manifest.with_name("moved-manifest.json"))
+            else:
+                raw = original_bytes(manifest) + b" "
+                manifest.write_bytes(raw)
+                (state / "receipts" / target).write_text(evidence.digest(raw))
+        return result
+
+    monkeypatch.setattr(Path, "read_bytes", counted_bytes)
+    monkeypatch.setattr(evidence, "read_run_snapshot", race_read)
+    params = {"repo": str(repo), "before": refs[0], "after": refs[1]}
+    if change == "none":
+        assert Bridge(state).call("evidence.compareScoped", params)["status"] == "pass"
+    else:
+        with pytest.raises((ValueError, OSError)):
+            Bridge(state).call("evidence.compareScoped", params)
+    assert reads == list(ids)
+    assert len(artifact_reads) == 2

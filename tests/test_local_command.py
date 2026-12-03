@@ -1625,3 +1625,82 @@ def test_timed_out_snapshot_remains_reserved(project, home, tmp_path, monkeypatc
     run = next(state.glob("local/*/runs/*"))
     assert local_retention._metadata(run)["status"] == "active"
     assert (run / "repo").is_dir()
+
+
+def test_exact_cost_cap_refuses_the_next_call():
+    usage = {"input_tokens": 25_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0}
+    meter, agent, stops = meter_with(lambda: succeeded(usage), cap=2.0)
+    for _ in range(79):
+        assert call(meter)["status"] == "succeeded"
+    assert stops == []
+    assert call(meter)["status"] == "succeeded"
+    assert call(meter)["error"] == "cost cap reached"
+    assert agent.calls == 80
+    assert stops == [True]
+    assert meter.report()["capped"] is True
+
+
+def test_manually_archived_completed_snapshot_releases_capacity(project, tmp_path, monkeypatch):
+    from mentat import local_retention
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(local_retention, "_RESERVATION", 10)
+    monkeypatch.setattr(local_retention, "_BUDGET", 10)
+    with local_retention.locked(cache):
+        run = local_retention.admit(cache, "first", keep=False, toplevel=project)
+        (run / "repo").mkdir()
+        (run / "repo" / "file").write_bytes(b"x" * 10)
+        (run / "state").mkdir()
+        local_retention.complete(run, "a" * 40)
+        os.rename(run / "repo", tmp_path / "archive")
+        next_run = local_retention.admit(cache, "next", keep=False, toplevel=project)
+    assert next_run.is_dir()
+    assert (run / "state").is_dir()
+    assert (run / "snapshot-policy.json").is_file()
+    assert (tmp_path / "archive" / "file").read_bytes() == b"x" * 10
+
+
+@pytest.mark.parametrize("metadata", ["active", "ambiguous"])
+def test_missing_repo_keeps_active_or_ambiguous_reservation(project, tmp_path, monkeypatch, metadata):
+    from mentat import local_retention
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(local_retention, "_RESERVATION", 10)
+    monkeypatch.setattr(local_retention, "_BUDGET", 10)
+    with local_retention.locked(cache):
+        run = local_retention.admit(cache, "first", keep=False, toplevel=project)
+        if metadata == "ambiguous":
+            (run / "snapshot-policy.json").write_text("invalid")
+        with pytest.raises(ValueError, match="capacity"):
+            local_retention.admit(cache, "next", keep=False, toplevel=project)
+
+
+@pytest.mark.parametrize("snapshot", ["tombstone", "unreadable"])
+def test_completed_run_keeps_uncertain_snapshot_reservation(project, tmp_path, monkeypatch, snapshot):
+    from mentat import local_retention
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(local_retention, "_RESERVATION", 10)
+    monkeypatch.setattr(local_retention, "_BUDGET", 10)
+    with local_retention.locked(cache):
+        run = local_retention.admit(cache, "first", keep=True, toplevel=project)
+        repo = run / "repo"
+        repo.mkdir()
+        (repo / "file").write_bytes(b"x" * 10)
+        local_retention.complete(run, "a" * 40)
+        if snapshot == "tombstone":
+            repo.rename(run / "repo.pruning")
+        else:
+            original_lstat = Path.lstat
+
+            def inaccessible_repo(path):
+                if path == repo:
+                    raise PermissionError("fixture")
+                return original_lstat(path)
+
+            monkeypatch.setattr(Path, "lstat", inaccessible_repo)
+        with pytest.raises(ValueError, match="capacity"):
+            local_retention.admit(cache, "next", keep=False, toplevel=project)

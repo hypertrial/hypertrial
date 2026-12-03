@@ -64,6 +64,16 @@ def test_expired_attempts_are_bounded_across_restarts(tmp_path: Path) -> None:
     assert store.snapshot(session)["jobs"][0]["status"] == "failed"
 
 
+def test_last_allowed_failure_is_terminal_before_another_claim(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    session = store.new_session(str(tmp_path / "repo"), "base", "head", {"max_attempts": 1}, 1, 100)
+    job_id = enqueue(store, session)
+    job = store.claim_job(session, "worker", now=2)
+    assert job is not None
+    store.finish_job(job_id, job["lease_token"], {"status": "failed"}, now=3)
+    assert Store(store.path).snapshot(session)["jobs"][0]["status"] == "failed"
+
+
 def test_records_immutable_and_requirements_separate_from_claims(tmp_path: Path) -> None:
     store, session = make_store(tmp_path)
     requirement = {"id": "r", "area": "acceptance", "text": "works"}
@@ -504,3 +514,40 @@ def test_ready_source_drain_uses_scoped_records(tmp_path, monkeypatch):
     monkeypatch.setattr(store, 'snapshot', lambda *args: pytest.fail('loaded full ledger'))
     coordinator._drain_source_cycles()
     assert store.source_pass('cycle', 'head')['status'] == 'resolved'
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_pinned_attempt_limit_survives_expiry_reopen_and_resume(tmp_path: Path, limit: int) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    session = store.new_session(str(tmp_path / "repo"), "base", "head", {"max_attempts": limit}, 1, 1000)
+    job_id = enqueue(store, session)
+    for attempt in range(1, limit + 1):
+        store = Store(store.path)
+        job = store.claim_job(session, "worker", now=attempt * 2, lease_seconds=1)
+        assert job is not None and job["attempt"] == attempt
+        store.session_status(session, "paused")
+        store = Store(store.path)
+        store.resume_session(session, now=attempt * 2 + 1, deadline=1000)
+    assert store.snapshot(session)["jobs"][0]["status"] == "failed"
+    assert Store(store.path).claim_job(session, "worker", now=20) is None
+    with pytest.raises(ValueError, match="lease"):
+        store.finish_job(job_id, job["lease_token"], {"status": "succeeded"}, now=20)
+
+
+def test_pinned_attempt_limit_fences_other_roles_and_active_claims(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    session = store.new_session(str(tmp_path / "repo"), "base", "head", {"max_attempts": 2}, 1, 1000)
+    for role in ("explorer", "debugger", "verifier"):
+        store.enqueue_job(session, "scl", role, "item", "same", {})
+    first = store.claim_job(session, "one", now=2, lease_seconds=1)
+    second = store.claim_job(session, "two", now=2, lease_seconds=10)
+    assert first is not None and second is not None
+    assert store.claim_job(session, "three", now=2) is None
+    store = Store(store.path)
+    assert store.recover(session, 3) == 1
+    assert store.claim_job(session, "three", now=3) is None
+    assert store.recover(session, 12) == 1
+    assert Store(store.path).claim_job(session, "three", now=12) is None
+    assert all(job["status"] == "failed" for job in store.snapshot(session)["jobs"])
+    store.enqueue_job(session, "scl", "explorer", "item", "different", {})
+    assert store.claim_job(session, "new-input", now=13) is not None

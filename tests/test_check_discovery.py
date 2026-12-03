@@ -228,3 +228,104 @@ def test_a_one_mib_module_of_blank_lines_is_scanned_quickly(tmp_path):
     started = time.perf_counter()
     assert discover(tmp_path)["source"] == "unittest discovery (tests/)"
     assert time.perf_counter() - started < 1
+
+
+def test_unconfigured_mixed_suite_runs_standalone_pytest_failure(tmp_path):
+    write(tmp_path, "tests/test_app.py", """\
+import unittest
+
+class SmokeTest(unittest.TestCase):
+    def test_smoke(self):
+        self.assertTrue(True)
+
+def test_behavior():
+    assert False
+""")
+    [command] = discover(tmp_path)["checks"]
+    result = subprocess.run(
+        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
+        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "test_behavior" in result.stdout + result.stderr
+
+
+def test_standalone_pytest_detection_preserves_unittest_filename_patterns(tmp_path):
+    write(tmp_path, "tests/testlegacy.py", """\
+import unittest
+
+class Legacy(unittest.TestCase):
+    def test_failure(self):
+        self.fail('legacy failure')
+""")
+    write(tmp_path, "tests/test_app.py", "def test_pytest():\n    assert True\n")
+    [command] = discover(tmp_path)["checks"]
+    result = subprocess.run(
+        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
+        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "legacy failure" in result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+
+
+@pytest.mark.parametrize("hook", ["tests/test_legacy.py", "tests/unit/__init__.py"])
+def test_standalone_pytest_detection_preserves_unittest_load_tests(tmp_path, hook):
+    write(tmp_path, hook, """\
+import unittest
+
+def legacy_failure():
+    raise AssertionError('load_tests failure')
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([unittest.FunctionTestCase(legacy_failure)])
+""")
+    write(tmp_path, "tests/test_app.py", "def test_pytest():\n    assert True\n")
+    results = [subprocess.run(
+        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
+        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
+    ) for command in discover(tmp_path)["checks"]]
+    assert any(result.returncode == 1 and "load_tests failure" in result.stderr for result in results)
+    assert any(result.returncode == 0 and "1 passed" in result.stdout for result in results)
+
+
+def test_multi_target_make_rule_selects_failing_check_before_fallback(tmp_path):
+    write(tmp_path, "Makefile", "check test:\n\t@false\n")
+    write(tmp_path, "pytest.ini", "[pytest]\n")
+    write(tmp_path, "tests/test_app.py", "def test_pass():\n    assert True\n")
+    [command] = discover(tmp_path)["checks"]
+    assert command == ["make", "check"]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode != 0
+
+
+def test_nested_unittest_package_is_discovered_and_run(tmp_path):
+    write(tmp_path, "tests/unit/__init__.py")
+    write(tmp_path, "tests/unit/test_app.py", """\
+import unittest
+class TestNested(unittest.TestCase):
+    def test_failure(self):
+        self.fail('nested failure')
+""")
+    [command] = discover(tmp_path)["checks"]
+    assert command == ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+    result = subprocess.run([sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
+                            timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert result.returncode != 0 and "nested failure" in result.stderr
+
+
+def test_nested_symlinked_test_directory_is_not_discovered(tmp_path):
+    write(tmp_path, "elsewhere/test_app.py", "import pytest\n")
+    (tmp_path / "tests").mkdir()
+    os.symlink(tmp_path / "elsewhere", tmp_path / "tests" / "unit")
+    assert discover(tmp_path)["gap"] == GAP
+
+
+def test_incomplete_nested_scan_does_not_select_a_fallback(tmp_path, monkeypatch):
+    from mentat import check_discovery
+
+    monkeypatch.setattr(check_discovery, "_MAX_TEST_ENTRIES", 1)
+    write(tmp_path, "tests/unit/__init__.py")
+    write(tmp_path, "tests/unit/test_app.py", "import pytest\n")
+    write(tmp_path, "package.json", json.dumps({"scripts": {"test": "echo unrelated"}}))
+    assert discover(tmp_path) == {"checks": [], "source": "none found", "gap": GAP}

@@ -111,6 +111,18 @@ def _finish_prune(run: Path, data: dict) -> None:
         _write(run, {**data, "status": "pruned"})
 
 
+def _snapshot_absent(run: Path) -> bool:
+    for name in ("repo", "repo.pruning"):
+        try:
+            (run / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
 def admit(cache: Path, request_id: str, *, keep: bool, toplevel: Path) -> Path:
     """Reserve capacity before creating a snapshot. Caller holds the project lock."""
     runs = private_directory(cache / "runs")
@@ -137,6 +149,8 @@ def admit(cache: Path, request_id: str, *, keep: bool, toplevel: Path) -> Path:
         if data and data["status"] == "pruning" and latest and data["snapshot"] not in latest:
             _finish_prune(run, data)
             data = _metadata(run)
+        if data and data["status"] == "complete" and _snapshot_absent(run):
+            continue
         if data and data["status"] != "pruned":
             managed.append((run, data))
         elif ((data is None and os.path.lexists(run / "snapshot-policy.json"))

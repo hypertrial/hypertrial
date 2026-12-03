@@ -2,7 +2,7 @@
 
 # Source: openai.com API pricing for GPT-6.1 Terra, read 2026-11-30. USD per 1M tokens.
 # Reasoning tokens are billed inside output_tokens.
-_INPUT, _CACHED, _OUTPUT = 1.00, 0.05, 5.00
+UNITS_PER_DOLLAR = 20_000_000
 
 
 def _count(value: object) -> int:
@@ -11,8 +11,8 @@ def _count(value: object) -> int:
     return value
 
 
-def cost(usage: dict) -> float:
-    """Return the dollar cost of a Responses API usage object; malformed usage fails closed."""
+def units(usage: dict) -> int:
+    """Return cost in twentieths of a microdollar; malformed usage fails closed."""
     try:
         total = _count(usage["input_tokens"])
         cached = _count(usage["input_tokens_details"]["cached_tokens"])
@@ -21,4 +21,9 @@ def cost(usage: dict) -> float:
         raise ValueError("usage is missing or malformed") from exc
     if cached > total:
         raise ValueError("usage is missing or malformed")
-    return ((total - cached) * _INPUT + cached * _CACHED + output * _OUTPUT) / 1_000_000
+    return (total - cached) * 20 + cached + output * 100
+
+
+def cost(usage: dict) -> float:
+    """Return the dollar cost of a Responses API usage object."""
+    return units(usage) / UNITS_PER_DOLLAR

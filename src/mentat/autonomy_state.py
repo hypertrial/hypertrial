@@ -23,6 +23,10 @@ def review_rounds(config: dict) -> int:
     return config.get("review_rounds") or config.get("max_attempts", 3)
 
 
+def _job_attempt_limit(session: sqlite3.Row) -> int:
+    return json.loads(session["policy"]).get("max_attempts", 3)
+
+
 class IntegrationCapacityError(ValueError):
     """A snapshot exceeds a documented integration size limit."""
 
@@ -1139,10 +1143,10 @@ class Store:
         return job_id
 
     @staticmethod
-    def _recover(db: sqlite3.Connection, session_id: str, now: float, *, all_leases: bool = False) -> int:
+    def _recover(db: sqlite3.Connection, session_id: str, now: float, max_attempts: int, *, all_leases: bool = False) -> int:
         rows = db.execute("SELECT id, attempt FROM jobs WHERE session_id=? AND status='running' AND (lease_until<=? OR ?)", (session_id, now, all_leases)).fetchall()
         for row in rows:
-            status = "failed" if row["attempt"] >= 3 else "queued"
+            status = "failed" if row["attempt"] >= max_attempts else "queued"
             db.execute("UPDATE jobs SET status=?, worker_id=NULL, lease_token=NULL, lease_until=NULL WHERE id=?", (status, row["id"]))
             Store._event(db, session_id, "job_lease_expired", {"job_id": row["id"], "attempt": row["attempt"], "status": status, "now": now})
         return len(rows)
@@ -1151,8 +1155,8 @@ class Store:
         now = _time(now)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._session(db, session_id)
-            count = self._recover(db, session_id, now)
+            session = self._session(db, session_id)
+            count = self._recover(db, session_id, now, _job_attempt_limit(session))
             db.commit()
             return count
 
@@ -1164,7 +1168,8 @@ class Store:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             session = self._session(db, session_id)
-            self._recover(db, session_id, now)
+            max_attempts = _job_attempt_limit(session)
+            self._recover(db, session_id, now, max_attempts)
             row = None
             running = db.execute("SELECT count(*) FROM jobs WHERE session_id=? AND status='running'", (session_id,)).fetchone()[0]
             if session["status"] == "running" and now < session["deadline"] and running < 3:
@@ -1193,10 +1198,10 @@ class Store:
                             continue
                     totals = db.execute("SELECT coalesce(sum(attempt - CASE WHEN status IN ('running', 'succeeded') THEN 1 ELSE 0 END), 0), sum(CASE WHEN status='running' THEN 1 ELSE 0 END) FROM jobs WHERE session_id=? AND item_id=? AND input_digest=?", (session_id, candidate["item_id"], candidate["input_digest"])).fetchone()
                     failures, active = totals[0], totals[1] or 0
-                    if failures >= 3:
+                    if failures >= max_attempts:
                         db.execute("UPDATE jobs SET status='failed' WHERE id=?", (candidate["id"],))
                         self._event(db, session_id, "job_retry_limit", {"job_id": candidate["id"]})
-                    elif failures + active < 3:
+                    elif failures + active < max_attempts:
                         row = candidate
                         break
             if row is None:
@@ -1228,7 +1233,9 @@ class Store:
             if (payload.get("kind") == "generate_spec" and payload.get("source_cycle_id")
                     and self._source_fenced(db, row["session_id"], payload, job_id)):
                 raise ValueError("source head fenced during job")
-            status = "succeeded" if outcome["status"] == "succeeded" else ("failed" if row["attempt"] >= 3 else "queued")
+            status = outcome["status"]
+            if status == "failed" and row["attempt"] < _job_attempt_limit(session):
+                status = "queued"
             db.execute("UPDATE jobs SET status=?, outcome=?, worker_id=NULL, lease_token=NULL, lease_until=NULL WHERE id=?", (status, encoded, job_id))
             self._event(db, row["session_id"], "job_finished", {"job_id": job_id, "attempt": row["attempt"], "status": status, "outcome": outcome, "now": now})
             if status == "succeeded":
@@ -1312,7 +1319,7 @@ class Store:
                 raise ValueError("invalidated session cannot be resumed")
             if db.execute("SELECT 1 FROM jobs WHERE session_id=? AND status='running' AND lease_until>? LIMIT 1", (session_id, now)).fetchone():
                 raise ValueError("live job leases prevent resume")
-            self._recover(db, session_id, now)
+            self._recover(db, session_id, now, _job_attempt_limit(session))
             db.execute("UPDATE sessions SET status='running', deadline=? WHERE id=?", (deadline, session_id))
             self._event(db, session_id, "session_resumed", {"now": now, "deadline": deadline})
             db.commit()

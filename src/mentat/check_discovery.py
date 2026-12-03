@@ -1,5 +1,6 @@
 """Find a repository's own test command from its local files, using only the standard library."""
 
+import ast
 import configparser
 import json
 import os
@@ -10,6 +11,10 @@ from pathlib import Path
 
 _NPM_PLACEHOLDER = 'echo "Error: no test specified" && exit 1'
 _LIMIT = 1024 * 1024
+_MAX_TEST_ENTRIES = 16_384
+_MAKE_TARGET = re.compile(r"[A-Za-z0-9_./%+@-]+")
+_PYTEST_STANDALONE = "pytest (standalone test functions)"
+_UNITTEST = ("python3", "-m", "unittest", "discover", "-s", "tests", "-v")
 NO_CHECKS = "No test command found; checks were not run"
 
 
@@ -38,8 +43,16 @@ def _read(path: Path) -> str | None:
 
 
 def _makefile_rule(text: str, target: str) -> bool:
-    # A rule starts at column 0 with the target; `check := x` and `check ::= x` are variables.
-    return re.search(rf"^{target}[ \t]*(?::(?![:=])|::(?!=))", text, re.MULTILINE) is not None
+    for line in text.splitlines():
+        if line.lstrip(" ").startswith("\t"):
+            continue
+        names, colon, rest = line.partition(":")
+        if not colon or rest.startswith(("=", ":=", "::")):
+            continue
+        targets = names.split()
+        if target in targets and all(_MAKE_TARGET.fullmatch(name) for name in targets):
+            return True
+    return False
 
 
 def _pytest_configured(repo: Path) -> bool:
@@ -65,15 +78,46 @@ def _pytest_configured(repo: Path) -> bool:
     return setup_cfg.has_section("tool:pytest")
 
 
-def _test_texts(repo: Path) -> list[str]:
+def _standalone_tests(text: str) -> bool:
+    try:
+        module = ast.parse(text)
+    except (SyntaxError, RecursionError):
+        return False
+    return any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+               for node in module.body)
+
+
+def _python_tests(repo: Path) -> tuple[bool, str | None, bool] | None:
     tests = repo / "tests"
     if _kind(tests) != stat.S_IFDIR:
-        return []
-    return [text for text in map(_read, sorted(tests.glob("test*.py"))) if text is not None]
-
-
-def _uses_pytest(texts: list[str]) -> bool:
-    return any(re.search(r"^[ \t]*(?:import pytest\b|from pytest\b)", text, re.MULTILINE) for text in texts)
+        return False, None, False
+    pending = [tests]
+    found = standalone = load_tests = False
+    entries = 0
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as directory:
+                for entry in directory:
+                    entries += 1
+                    if entries > _MAX_TEST_ENTRIES:
+                        return None
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        # unittest discovery recurses into packages only.
+                        if _kind(path / "__init__.py") == stat.S_IFREG:
+                            pending.append(path)
+                            load_tests = load_tests or "load_tests" in (_read(path / "__init__.py") or "")
+                    elif entry.name.startswith("test") and entry.name.endswith(".py"):
+                        text = _read(path)
+                        if text is not None:
+                            found = True
+                            if re.search(r"^[ \t]*(?:import pytest\b|from pytest\b)", text, re.MULTILINE):
+                                return True, "pytest (tests import pytest)", False
+                            load_tests = load_tests or "load_tests" in text
+                            standalone = standalone or _standalone_tests(text)
+    except OSError:
+        return None
+    return found or load_tests, _PYTEST_STANDALONE if standalone else None, load_tests
 
 
 def _npm_test_script(repo: Path) -> bool:
@@ -99,12 +143,22 @@ def discover(repo: Path) -> dict:
                 return _found(["make", target], f"make {target} (Makefile)")
     if _pytest_configured(repo):
         return _found(["python3", "-m", "pytest", "-q"], "pytest (configured)")
-    texts = _test_texts(repo)
-    if texts and _uses_pytest(texts):
-        return _found(["python3", "-m", "pytest", "-q"], "pytest (tests import pytest)")
-    if texts:
-        return _found(["python3", "-m", "unittest", "discover", "-s", "tests", "-v"], "unittest discovery (tests/)")
-    if _npm_test_script(repo):
+    python_tests = _python_tests(repo)
+    if python_tests is not None:
+        found, source, load_tests = python_tests
+        if source:
+            argv = ["python3", "-m", "pytest", "-q"]
+            if source == _PYTEST_STANDALONE:
+                # Retain files that the previous unittest fallback would collect.
+                argv.extend(["-o", "python_files=test*.py *_test.py", "tests"])
+                if load_tests:
+                    # Pytest does not honor unittest's load_tests protocol.
+                    return {"checks": [list(_UNITTEST), [*argv, "-p", "no:unittest"]],
+                            "source": "unittest and pytest (load_tests hooks)", "gap": None}
+            return _found(argv, source)
+        if found:
+            return _found(list(_UNITTEST), "unittest discovery (tests/)")
+    if python_tests is not None and _npm_test_script(repo):
         manager = ("pnpm" if (repo / "pnpm-lock.yaml").is_file()
                    else "yarn" if (repo / "yarn.lock").is_file() else "npm")
         return _found([manager, "test"], f"{manager} test (package.json)")

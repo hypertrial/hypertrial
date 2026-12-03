@@ -154,4 +154,8 @@ def compare(state, repo, before_ref, after_ref, across_contracts):
               "omissions": OMISSIONS}
     if across_contracts:
         result["inputChanges"] = comparison["input_changes"]
-    return _bounded(result)
+    result = _bounded(result)
+    for ref, manifest in ((before_ref, before_manifest), (after_ref, after_manifest)):
+        if evidence.read_run_manifest(state, ref["runId"])[2] != manifest:
+            raise ValueError("Evidence manifest changed during comparison")
+    return result
