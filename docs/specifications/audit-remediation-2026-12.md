@@ -60,3 +60,30 @@ Run focused checks, `scripts/verify-fast`, `scripts/verify`,
 Require independent code, security, SQLite and final acceptance reviews.
 Refresh the recorded evidence after material fixes and leave the PR unmerged
 while any required gate is pending.
+
+## Implementation evidence
+
+The verified code revision is `d7c7445215780fcfee099e31d4f4ca99a964abc4`.
+This evidence is recorded in a subsequent documentation-only commit.
+
+| Gate | Command and result |
+| --- | --- |
+| Native completion | `UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true PYTEST_XDIST_AUTO_NUM_WORKERS=6 PYTEST_ADDOPTS='--dist=worksteal --tb=short -r fEs' scripts/verify`. Ruff and Claims Spec passed. **3,058 passed, 53 skipped** in 1,193.42 seconds. The skips cover Lean 4.31, upstream replay mirrors, and Linux-only checker fixtures. |
+| Protected Linux | Archived the exact code revision into the dedicated arm64 worker and ran `scripts/verify-worker` with its prepared environment and archived `src` on `PYTHONPATH`. **45 passed, zero skips** in 486.43 seconds. |
+| Wheel and sdist | `UV_OFFLINE=1 scripts/check-autonomy-package` with the checkout virtual environment on `PATH`. Both installed artifact checks passed. |
+| Cockpit bridge | `MENTAT_BIN=<installed-wheel-executable> pnpm exec vitest run tests/unit/mentat-integration.test.ts` at Cockpit `559a8a7`. The failing baseline, repaired candidate, export, stale-candidate refusal, and acceptance workflow passed. Wheel SHA-256 `203256b9790164311df1fe852bf5984a4049fff08863096f4a8720eaf1419d23`. |
+| Independent verification | `.venv/bin/python -m pytest -q -rs tests/test_local_command.py tests/test_local_report.py tests/test_boundaries.py tests/test_verifier_digest.py` passed **375** cases after the final retention change. Independent code, security, and SQLite semantic reviews found no unresolved actionable findings. |
+
+An earlier native run on the same revision reported one connection reset in
+the unchanged slow-client HTTP fixture. The fixture passed five consecutive
+isolated repetitions and passed in the full rerun above.
+
+Local regression fixtures at `3740da1` exercised the same performance code
+as the verified revision. The 100-file source-context fixture produced the
+same five included files and 95 omissions with **11 Git subprocesses** per
+build, compared with 302 during the audit. Oversized Git fixtures with
+10,000, 100,000, and 500,000 logical files refused with peak tracked Python
+allocations of **0.65, 0.68, and 0.73 MiB**, respectively. Idle scheduler drains
+read **zero full ledger snapshots** at 10, 100, and 300 completed jobs. Scoped
+history with 128 retained runs read the selected 1 MiB artifact and **zero
+unrelated artifact bytes**. These measurements describe the local fixtures.
