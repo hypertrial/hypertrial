@@ -3,6 +3,7 @@
 import hashlib
 import subprocess
 import time
+from contextlib import closing, nullcontext
 from itertools import pairwise
 from pathlib import Path
 
@@ -10,7 +11,9 @@ from markdown_it import MarkdownIt
 
 from .gitio import (
     MAX_FILES,
+    MAX_LISTING_BYTES,
     MAX_TOTAL,
+    MAX_TREES,
     ls_tree,
     read_blobs,
     repo_root,
@@ -18,6 +21,8 @@ from .gitio import (
     verify_revision,
 )
 from .project import safe_git_path
+
+_MAX_NON_TREE = 16_384
 
 
 def _read_failure(exc: Exception) -> str:
@@ -37,7 +42,24 @@ def import_spec(repo: Path, base: str) -> dict:
         if len(diagnostics) < MAX_FILES:
             diagnostics.append({"path": path, "line": line, "detail": detail})
 
-    records = list(ls_tree(root, revision, "-rtz", [b":(literal)openspec/specs"], deadline))
+    records = []
+    listing_bytes = trees = non_trees = specs = 0
+    stream = ls_tree(root, revision, "-rtz", [b":(literal)openspec/specs"], deadline)
+    with (closing(stream) if hasattr(stream, "close") else nullcontext(stream)) as stream:
+        for record in stream:
+            listing_bytes += len(record) + 1
+            meta, path = record.split(b"\t", 1)
+            kind = meta.split(b" ")[1]
+            if kind == b"tree":
+                trees += 1
+            else:
+                non_trees += 1
+                specs += path.endswith(b"/spec.md")
+            if listing_bytes > MAX_LISTING_BYTES or trees > MAX_TREES or non_trees > _MAX_NON_TREE:
+                raise ValueError("OpenSpec listing exceeds size limit")
+            if specs > MAX_FILES:
+                raise ValueError("too many spec files")
+            records.append(record)
     # Only listed paths whose records match the committed trees may appear in citations.
     verify_listing(root, revision, records, {b"openspec/specs"})
     for record in records:

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import typer
 
-from . import gitio, local_report, pricing
+from . import gitio, local_report, local_retention, pricing
 from .autonomy import Coordinator
 from .autonomy_cli import private_directory, private_store
 from .autonomy_config import MODEL, default_config, validate_config
@@ -34,6 +34,8 @@ _CONFIG = ".mentat/workspace.json"
 _SNAPSHOT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false")
 _DRAIN_SECONDS = 30
 _MAX_FILE_BYTES = 5 * 1024 * 1024
+_MAX_CAPTURE_BYTES = 256 * 1024 * 1024
+_MAX_CAPTURE_ENTRIES = 16_384
 _SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
                  "credentials*.json*", ".npmrc", ".pypirc", ".netrc", "*.p12", "*.pfx")
 _SECRET_EXEMPT = re.compile(r"\.(example|sample|template)(\.json)?$")
@@ -112,6 +114,20 @@ def _private_tree(root: Path, *parts: str) -> Path:
     return path
 
 
+def _open_selected(source: Path, name: str) -> int:
+    """Open a selected file without following links in any path component."""
+    parts = Path(name).parts
+    directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
 def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
     """Copy each working-tree path Git lists, leaving the source repository untouched.
 
@@ -130,6 +146,8 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
                  _git(source, "ls-tree", "-r", "-z", "--name-only", "HEAD", env=env).split(b"\0") if raw}
     untracked = [os.fsdecode(raw) for raw in
                  _git(source, "ls-files", "-z", "--others", "--exclude-standard", env=env).split(b"\0") if raw]
+    if len(tracked) + len(untracked) > _MAX_CAPTURE_ENTRIES:
+        raise ValueError("snapshot entry limit exceeded")
     key = key_file()
     gaps, files, size = [], 0, 0
     for name in [*tracked, *untracked]:
@@ -165,24 +183,68 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
         if stat.S_ISREG(info.st_mode) and info.st_size > _MAX_FILE_BYTES:
             gaps.append(f"file over 5 MB not sent: {name}")
             continue
+        if size + info.st_size > _MAX_CAPTURE_BYTES:
+            raise ValueError("snapshot byte limit exceeded")
         _private_tree(target, *Path(name).parent.parts)
         try:
             if stat.S_ISLNK(info.st_mode):
                 os.symlink(os.readlink(path), target / name)
             else:
-                shutil.copy2(path, target / name)
+                fd = _open_selected(source, name)
+                with os.fdopen(fd, "rb") as source_file:
+                    opened = os.fstat(source_file.fileno())
+                    if _identity(opened) != _identity(info):
+                        raise ValueError("checkout changed during snapshot capture")
+                    data = source_file.read(_MAX_FILE_BYTES + 1)
+                    if len(data) != info.st_size or _identity(os.fstat(source_file.fileno())) != _identity(info):
+                        raise ValueError("checkout changed during snapshot capture")
+                (target / name).write_bytes(data)
+                os.chmod(target / name, stat.S_IMODE(info.st_mode))
         except OSError:
             gaps.append(f"unreadable, not sent: {name}")
             continue
-        if stat.S_ISREG(info.st_mode):
-            size += info.st_size
+        size += info.st_size
         files += 1
     return gaps, files, size
 
 
+def _identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _checkout_identity(source: Path) -> tuple:
+    env = gitio.git_env()
+    commands = (("rev-parse", "HEAD"), ("status", "--porcelain", "-z", "--untracked-files=all"),
+                ("ls-files", "-z", "-s"), ("ls-files", "-z", "--others", "--exclude-standard"))
+    return tuple(_git(source, *command, env=env) for command in commands)
+
+
+def _file_identities(source: Path, listing: tuple) -> dict:
+    names = set()
+    for entry in listing[2].split(b"\0"):
+        if entry:
+            names.add(os.fsdecode(entry.partition(b"\t")[2]))
+    names.update(os.fsdecode(entry) for entry in listing[3].split(b"\0") if entry)
+    if len(names) > _MAX_CAPTURE_ENTRIES:
+        raise ValueError("snapshot entry limit exceeded")
+    result = {}
+    for name in names:
+        path = source / name
+        try:
+            result[name] = _identity(path.lstat()) if not _symlinked_parent(source, name) else None
+        except (FileNotFoundError, NotADirectoryError):
+            result[name] = None
+    return result
+
+
 def _snapshot(source: Path, target: Path, seconds: int) -> dict:
     """Commit a private copy of the working tree in target and return its base and check plan."""
+    before = _checkout_identity(source)
+    identities = _file_identities(source, before)
     gaps, files, size = _copy_listed(source, target)
+    after = _checkout_identity(source)
+    if before != after or identities != _file_identities(source, after):
+        raise ValueError("checkout changed during snapshot capture")
     mentat = target / ".mentat"
     if mentat.is_symlink() or (mentat.exists() and not mentat.is_dir()):
         raise ValueError(".mentat must be a real directory in the repository, not a link or a file")
@@ -208,7 +270,8 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
     _git(target, *_SNAPSHOT_FLAGS, "commit", "-q", "--no-verify", "--allow-empty",
          "-m", "Snapshot for local Mentat analysis", env=_snapshot_env())
     base = _git(target, "rev-parse", "HEAD", env=_snapshot_env()).decode().strip()
-    return {"base": base, "checks": checks, "gaps": gaps, "files": files, "bytes": size}
+    return {"base": base, "checks": checks, "gaps": gaps, "files": files, "bytes": size,
+            "head": before[0].decode().strip(), "uncommitted": bool(before[1])}
 
 
 class _CostCap:
@@ -327,7 +390,24 @@ def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: boo
     return (0 if session in {"completed", "blocked"} else 2), None
 
 
-def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool) -> int:
+def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) -> bool:
+    """Only a durably terminal session with no remaining work may be pruned."""
+    try:
+        if os.path.lexists(store.path.with_suffix(".termination-unconfirmed")):
+            return False
+        if any(not task.done() for task in coordinator._pending_tasks):
+            return False
+        current = store.snapshot(session_id)
+        return (current["session"]["status"] == "completed"
+                and not any(job["status"] in {"queued", "running"} for job in current["jobs"])
+                and not store.pending_transitions(session_id)
+                and not store.pending_feedback(session_id, limit=1))
+    except Exception:
+        # Unreadable state cannot prove that the workspace is safe to remove.
+        return False
+
+
+def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep_snapshot: bool = False) -> int:
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
@@ -339,10 +419,17 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool) -> i
     request_id = f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
     cache = _private_tree(root, "local", project)
-    run = _private_tree(cache, "runs", request_id)
-    repo = private_directory(run / "repo")
-    store = private_store(run / "state", repo)
-    snapshot = _snapshot(toplevel, repo, seconds)
+    with local_retention.locked(cache):
+        run = local_retention.admit(cache, request_id, keep=keep_snapshot, toplevel=toplevel)
+    try:
+        repo = private_directory(run / "repo")
+        store = private_store(run / "state", repo)
+        snapshot = _snapshot(toplevel, repo, seconds)
+        local_retention.size(repo)  # refuse an oversized staged repository before any model calls
+    except BaseException:
+        with local_retention.locked(cache):
+            shutil.rmtree(run)
+        raise
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
     meter = _CostCap(ResponsesAgent(), cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set())
@@ -356,8 +443,10 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool) -> i
     hosts = (toplevel, root, run, repo, Path.home())
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
-        return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
-                             meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts)
+        with local_retention.locked(cache):
+            return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
+                                 head=snapshot["head"], uncommitted=snapshot["uncommitted"],
+                                 meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts)
 
     def expire() -> None:
         timed_out.set()
@@ -406,6 +495,10 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool) -> i
         raise
     wrote, page = write_report(_stop_reason(code, session["status"], meter, interrupted=interrupted.is_set(),
                                             timed_out=timed))
+    if wrote and code == 0 and not meter.report()["in_flight"]:
+        with local_retention.locked(cache):
+            if _retention_settled(store, coordinator, session["id"]):
+                local_retention.complete(run, snapshot["base"])
     typer.echo(f"Session {status}")
     typer.echo(f"{len(result['requirements'])} requirements; {len(result['claims'])} claims; "
                f"{len(result['jobs'])} jobs")
@@ -481,7 +574,7 @@ def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading
 
 def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: _CostCap,
                   stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
-                  messages: dict[str, str], hosts: tuple[Path, ...]) -> tuple[bool, bool]:
+                  messages: dict[str, str], hosts: tuple[Path, ...], head: str, uncommitted: bool) -> tuple[bool, bool]:
     """Write this run's report; returns (report.json written, report.html written). A failure prints one warning
     and never changes the exit code."""
     try:
@@ -492,10 +585,8 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
             projection = project(raw, store_path=store.path) if raw is not None else None
         except Exception:  # any failure leaves a partial report, with the reason in stop
             stop = stop or "projection unavailable"
-        env = gitio.git_env()
         report = local_report.build(
-            raw, projection, toplevel=toplevel, head=_git(toplevel, "rev-parse", "HEAD", env=env).decode().strip(),
-            uncommitted=bool(_git(toplevel, "status", "--porcelain", "--untracked-files=normal", env=env)),
+            raw, projection, toplevel=toplevel, head=head, uncommitted=uncommitted,
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
             messages=messages, hosts=hosts)
         local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None)
@@ -517,9 +608,11 @@ def _describe(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def run(state: Path, *, cost_cap: float, seconds: int, open_report: bool = False) -> int:
+def run(state: Path, *, cost_cap: float, seconds: int, open_report: bool = False, keep_snapshot: bool = False) -> int:
     """Analyze the current repository and return the process exit code."""
     try:
+        if keep_snapshot:
+            return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=True)
         return _analyze(state, cost_cap, seconds, open_report)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)

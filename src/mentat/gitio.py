@@ -2,6 +2,7 @@
 
 import functools
 import hashlib
+import itertools
 import os
 import re
 import selectors
@@ -21,6 +22,7 @@ MAX_PATH = 512
 # Tree objects read to check a listing: a count and a byte budget across all directory levels.
 MAX_TREES = 8192
 MAX_TREE_BYTES = 16_000_000
+MAX_LISTING_BYTES = 32 * 1024 * 1024
 # Long enough for a repository path or an object name from rev-parse.
 _LINE = 4096
 _INTEGRITY = "Git object failed integrity validation"
@@ -116,6 +118,7 @@ def ls_tree(
             assert child.stdout is not None
             selector.register(child.stdout, selectors.EVENT_READ)
             pending = b""
+            total = 0
             try:
                 while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
                     chunk = os.read(child.stdout.fileno(), 65536)
@@ -123,6 +126,9 @@ def ls_tree(
                         if pending or child.wait(timeout=max(0, deadline - time.monotonic())):
                             raise ValueError("git command failed: ls-tree")
                         return
+                    total += len(chunk)
+                    if total > MAX_LISTING_BYTES:
+                        raise ValueError("Git tree listing exceeds size limit")
                     *records, pending = (pending + chunk).split(b"\0")
                     yield from records
                     if len(pending) > 4 * MAX_PATH + 100:
@@ -398,3 +404,41 @@ def read_file(root: Path, revision: str, path: str) -> bytes:
     if entry is None or entry[0] not in (b"100644", b"100755"):
         raise ValueError(f"missing Git file: {path}")
     return read_blobs(root, {path: (int(entry[0], 8) & 0o777, entry[2])})[path][1]
+
+
+def read_files(
+    root: Path, revision: str, paths: Iterable[str]
+) -> Generator[tuple[str, bytes | ValueError], None, None]:
+    """Read optional committed files in bounded batches, isolating individual failures."""
+    iterator = iter(paths)
+    while batch := list(itertools.islice(iterator, 16)):
+        try:
+            directories = [path.rpartition("/")[0].encode() for path in batch]
+            loaded = _load_trees(root, _commit_tree(root, revision), directories, {})
+            entries = {}
+            errors = {}
+            for path in batch:
+                directory, _, name = path.rpartition("/")
+                entry = loaded.get(directory.encode(), {}).get(name.encode())
+                if entry is None or entry[0] not in (b"100644", b"100755"):
+                    errors[path] = ValueError(f"missing Git file: {path}")
+                else:
+                    entries[path] = (int(entry[0], 8) & 0o777, entry[2])
+            try:
+                blobs = read_blobs(root, entries)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                blobs = {}
+                for path, entry in entries.items():
+                    try:
+                        blobs.update(read_blobs(root, {path: entry}))
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        errors[path] = exc if isinstance(exc, ValueError) else ValueError("git blob read failed")
+            for path in batch:
+                yield path, errors[path] if path in errors else blobs[path][1]
+        except (ValueError, OSError, subprocess.SubprocessError):
+            # A corrupt tree may affect only one path; retry each through its own ancestry.
+            for path in batch:
+                try:
+                    yield path, read_file(root, revision, path)
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    yield path, exc if isinstance(exc, ValueError) else ValueError("git blob read failed")

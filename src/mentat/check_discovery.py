@@ -43,12 +43,14 @@ def _makefile_rule(text: str, target: str) -> bool:
 
 
 def _pytest_configured(repo: Path) -> bool:
+    if any(_read(repo / name) is not None for name in ("pytest.toml", ".pytest.toml")):
+        return True
     if _kind(repo / "pytest.ini") == stat.S_IFREG or _kind(repo / "conftest.py") == stat.S_IFREG:
         return True
     pyproject = _read(repo / "pyproject.toml")
     try:
         tool = tomllib.loads(pyproject).get("tool") if pyproject is not None else None
-        if isinstance(tool, dict) and isinstance(tool.get("pytest"), dict) and "ini_options" in tool["pytest"]:
+        if isinstance(tool, dict) and isinstance(tool.get("pytest"), dict):
             return True
     except ValueError:
         pass

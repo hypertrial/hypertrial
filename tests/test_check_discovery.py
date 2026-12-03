@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import time
 
 import pytest
@@ -48,6 +50,39 @@ def test_double_colon_check_rule_counts(tmp_path):
 def test_pytest_ini_options_in_pyproject(tmp_path):
     write(tmp_path, "pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
     assert discover(tmp_path) == {"checks": [["python3", "-m", "pytest", "-q"]], "source": "pytest (configured)", "gap": None}
+
+
+def test_native_pytest_configuration_runs_the_whole_mixed_suite(tmp_path):
+    write(tmp_path, "pyproject.toml", "[tool.pytest]\ntestpaths = ['tests']\n")
+    write(tmp_path, "tests/test_app.py", """\
+import unittest
+
+class SmokeTest(unittest.TestCase):
+    def test_smoke(self):
+        self.assertTrue(True)
+
+def test_behavior():
+    assert False
+""")
+    [command] = discover(tmp_path)["checks"]
+    assert command == ["python3", "-m", "pytest", "-q"]
+    result = subprocess.run(
+        [sys.executable, *command[1:], "-p", "no:cacheprovider"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "test_behavior" in result.stdout
+
+
+@pytest.mark.parametrize("name", ["pytest.toml", ".pytest.toml"])
+@pytest.mark.parametrize("config", ["", "[pytest]\ntestpaths = ['tests']\n"])
+def test_dedicated_pytest_toml_selects_pytest(tmp_path, name, config):
+    write(tmp_path, name, config)
+    assert discover(tmp_path)["checks"] == [["python3", "-m", "pytest", "-q"]]
 
 
 def test_pyproject_without_pytest_table_is_not_pytest(tmp_path):
@@ -138,7 +173,7 @@ def test_directories_named_like_test_modules_are_not_test_files(tmp_path):
     assert discover(tmp_path)["gap"] == GAP
 
 
-CONFIG_FILES = ["Makefile", "pyproject.toml", "setup.cfg", "package.json"]
+CONFIG_FILES = ["Makefile", "pyproject.toml", "pytest.toml", ".pytest.toml", "setup.cfg", "package.json"]
 
 
 @pytest.mark.parametrize("name", CONFIG_FILES)

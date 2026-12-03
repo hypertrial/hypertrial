@@ -360,3 +360,65 @@ def test_batch_output_past_the_limit_is_a_size_error(tmp_path, monkeypatch):
     monkeypatch.setattr(gitio, "run", overflow)
     with pytest.raises(ValueError, match="^Git objects exceed size limit$"):
         gitio.read_blobs(tmp_path, {"a.txt": (0o644, blob.encode())})
+
+
+def test_read_files_isolates_missing_paths(tmp_path):
+    revision = _fixed_repo(tmp_path)
+    results = list(gitio.read_files(tmp_path, revision, ["a.txt", "missing", "dir/b.py"]))
+    assert [path for path, _ in results] == ["a.txt", "missing", "dir/b.py"]
+    assert results[0][1] == b"alpha\n"
+    assert isinstance(results[1][1], ValueError)
+    assert results[2][1] == b"print(1)\n"
+
+
+def test_project_listing_stops_at_file_limit(tmp_path, monkeypatch):
+    consumed = []
+    closed = []
+
+    def listing(root, revision, flags, scope, deadline):
+        try:
+            for index in range(10):
+                consumed.append(index)
+                yield f"100644 blob {'a' * 40}\tfile{index}".encode()
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(project, "ls_tree", listing)
+    monkeypatch.setattr(project, "MAX_FILES", 2)
+    with pytest.raises(ValueError, match="too many files"):
+        project._tree_records(tmp_path, "unused", approved=True)
+    assert consumed == [0, 1, 2]
+    assert closed == [True]
+
+
+def test_read_files_isolates_failed_batch(tmp_path, monkeypatch):
+    revision = _fixed_repo(tmp_path)
+    real_read = gitio.read_blobs
+
+    def fail_one(root, entries, **kwargs):
+        if "a.txt" in entries:
+            raise OSError("unavailable")
+        return real_read(root, entries, **kwargs)
+
+    monkeypatch.setattr(gitio, "read_blobs", fail_one)
+    results = dict(gitio.read_files(tmp_path, revision, ["a.txt", "dir/b.py"]))
+    assert isinstance(results["a.txt"], ValueError)
+    assert results["dir/b.py"] == b"print(1)\n"
+
+
+def test_read_files_limits_blob_batches_to_sixteen(tmp_path, monkeypatch):
+    _fixed_repo(tmp_path)
+    for index in range(17):
+        (tmp_path / f"source{index}.txt").write_bytes(b"alpha\n")
+    revision = _commit_all(tmp_path)
+    sizes = []
+    real_read = gitio.read_blobs
+
+    def record(root, entries, **kwargs):
+        sizes.append(len(entries))
+        return real_read(root, entries, **kwargs)
+
+    monkeypatch.setattr(gitio, "read_blobs", record)
+    results = list(gitio.read_files(tmp_path, revision, [f"source{i}.txt" for i in range(17)]))
+    assert all(value == b"alpha\n" for _, value in results)
+    assert sizes == [16, 1]

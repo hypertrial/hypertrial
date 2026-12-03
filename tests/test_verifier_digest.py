@@ -139,13 +139,12 @@ def test_presentation_edit_keeps_verifier_digest_and_fingerprint(checked_repo, v
     assert after.fingerprint == before.fingerprint
 
 
-def test_verifier_edit_changes_verifier_digest_and_fingerprint(checked_repo, verifier):
-    before = _load(checked_repo)
+def test_verifier_edit_requires_restart(checked_repo, verifier):
+    _load(checked_repo)
     with (verifier / "runner.py").open("a") as stream:
         stream.write("\n# verifier change\n")
-    after = _load(checked_repo)
-    assert after.verifier_digest != before.verifier_digest
-    assert after.fingerprint != before.fingerprint
+    with pytest.raises(ValueError, match="restart"):
+        _load(checked_repo)
 
 
 def test_missing_verifier_module_is_refused(checked_repo, verifier):

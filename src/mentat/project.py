@@ -5,7 +5,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Iterable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path, PurePosixPath
@@ -14,11 +14,14 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import _SOURCE_IDENTITIES
 from .canonical import decode_json
 from .gitio import (
     MAX_FILES,
+    MAX_LISTING_BYTES,
     MAX_PATH,
     MAX_TOTAL,
+    MAX_TREES,
     ls_tree,
     read_blobs,
     repo_root,
@@ -65,6 +68,7 @@ VERIFIER_MODULES = (
     "gitio",
     "local_command",
     "local_report",
+    "local_retention",
     "pricing",
     "process",
     "project",
@@ -610,12 +614,39 @@ def _tree_records(
 ) -> tuple[list[bytes], set[bytes], list[bytes] | None]:
     """Return the recursive records, their scope paths, and the root listing for a candidate."""
     deadline = time.monotonic() + 60
+    records: list[bytes] = []
+    listing_bytes = 0
+    files = trees = 0
+
+    def collect(scope: list[bytes], flags: str, target: list[bytes], *, count: bool) -> None:
+        nonlocal listing_bytes, files, trees
+        stream = ls_tree(root, revision, flags, scope, deadline)
+        with (closing(stream) if hasattr(stream, "close") else nullcontext(stream)) as stream:
+            for record in stream:
+                listing_bytes += len(record) + 1
+                if listing_bytes > MAX_LISTING_BYTES:
+                    raise ValueError("Git tree listing exceeds size limit")
+                if count and not (flags == "-z" and record.split(b"\t", 1)[1] == b".mentat"):
+                    kind = record.split(b"\t", 1)[0].split(b" ")[1]
+                    if kind == b"tree":
+                        trees += 1
+                        if trees > MAX_TREES:
+                            raise ValueError("too many Git trees")
+                    else:
+                        files += 1
+                        if files > MAX_FILES:
+                            raise ValueError("too many files")
+                target.append(record)
+
     if approved:
-        return list(ls_tree(root, revision, "-rtz", [b".mentat"], deadline)), {b".mentat"}, None
+        collect([b".mentat"], "-rtz", records, count=True)
+        return records, {b".mentat"}, None
 
     # ls-tree accepts literal paths but cannot exclude a subtree by pathspec.
-    roots = list(ls_tree(root, revision, "-z", [], deadline))
-    records = []
+    roots: list[bytes] = []
+    collect([], "-z", roots, count=True)
+    # The recursive listing repeats root entries; enforce its limits independently.
+    files = trees = 0
     scopes = set()
     scope = []
     size = 0
@@ -629,14 +660,14 @@ def _tree_records(
         pathspec = b":(literal)" + raw_path
         weight = len(pathspec) + 9
         if size + weight > 32_768:
-            records.extend(ls_tree(root, revision, "-rtz", scope, deadline))
+            collect(scope, "-rtz", records, count=True)
             scope = []
             size = 0
         scope.append(pathspec)
         scopes.add(raw_path)
         size += weight
     if scope:
-        records.extend(ls_tree(root, revision, "-rtz", scope, deadline))
+        collect(scope, "-rtz", records, count=True)
     return records, scopes, roots
 
 
@@ -711,7 +742,11 @@ def _verifier_files() -> dict[str, tuple[int, bytes]]:
     files = {}
     for name in VERIFIER_MODULES:
         try:
-            files[f"{name}.py"] = (0o644, (Path(__file__).parent / f"{name}.py").read_bytes())
+            filename = f"{name}.py"
+            content = (Path(__file__).parent / filename).read_bytes()
+            if hashlib.sha256(content).digest() != _SOURCE_IDENTITIES.get(filename):
+                raise ValueError("Verifier source changed; restart Mentat")
+            files[filename] = (0o644, content)
         except FileNotFoundError as exc:
             raise ValueError("Verifier source file is missing") from exc
     try:

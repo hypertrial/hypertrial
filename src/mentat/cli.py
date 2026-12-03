@@ -74,6 +74,7 @@ TimeLimit = Annotated[
     typer.Option("--time", callback=_time_limit_value, help="Time limit in seconds for a local analysis, 60 to 3600."),
 ]
 NoOpen = Annotated[bool, typer.Option("--no-open", help="Do not open the local analysis report in a browser.")]
+KeepSnapshot = Annotated[bool, typer.Option("--keep-snapshot", help="Keep this local snapshot.")]
 
 
 def _version(value: bool) -> None:
@@ -95,6 +96,7 @@ def configure(
     cost_cap: CostCap = 2.0,
     time_limit: TimeLimit = 1800,
     no_open: NoOpen = False,
+    keep_snapshot: KeepSnapshot = False,
 ) -> None:
     """Analyze this Git repository when no subcommand is given."""
     xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
@@ -106,9 +108,9 @@ def configure(
     }
     if ctx.invoked_subcommand is None:
         raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit,
-                                           open_report=not no_open))
-    if _given(ctx, "cost_cap") or _given(ctx, "time_limit") or _given(ctx, "no_open"):
-        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand")
+                                           open_report=not no_open, **({"keep_snapshot": True} if keep_snapshot else {})))
+    if _given(ctx, "cost_cap") or _given(ctx, "time_limit") or _given(ctx, "no_open") or _given(ctx, "keep_snapshot"):
+        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand; also pass --keep-snapshot after `check`")
 
 
 def _given(ctx: typer.Context, name: str) -> bool:
@@ -118,10 +120,10 @@ def _given(ctx: typer.Context, name: str) -> bool:
 
 @app.command("check")
 def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
-                     no_open: NoOpen = False) -> None:
+                     no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False) -> None:
     """Analyze this Git repository, as bare mentat does."""
     raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit,
-                                       open_report=not no_open))
+                                       open_report=not no_open, **({"keep_snapshot": True} if keep_snapshot else {})))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:

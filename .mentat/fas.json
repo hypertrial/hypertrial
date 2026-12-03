@@ -976,6 +976,12 @@
       "reason": "New module for the local report and intent answers; awaits independently reviewed source correspondence and verification. No formal proof is claimed."
     },
     {
+      "path": "src/mentat/local_retention.py",
+      "status": "unexamined",
+      "requirement_ids": [],
+      "reason": "Local snapshot reservations and retention await independently reviewed source correspondence and verification. No formal proof is claimed."
+    },
+    {
       "path": "src/mentat/openspec.py",
       "status": "gap",
       "requirement_ids": [],

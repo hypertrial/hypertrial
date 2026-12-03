@@ -1364,3 +1364,200 @@ def test_a_run_that_never_starts_a_session_keeps_the_questions_so_the_next_run_s
     third = report_of(project)
     assert third["answers_sent"] == [{"id": qid, "digest": hashlib.sha256(b"yes, email only.").hexdigest()}]
     assert third["questions"][0]["answer"] == "Yes, email only."
+
+
+def test_snapshot_refuses_checkout_drift(project, tmp_path, monkeypatch):
+    target = tmp_path / "snapshot-drift"
+    target.mkdir(mode=0o700)
+    copy = local_command._copy_listed
+
+    def mutate_after_copy(source, destination):
+        result = copy(source, destination)
+        (source / "app.py").write_text("changed during capture\n")
+        return result
+
+    monkeypatch.setattr(local_command, "_copy_listed", mutate_after_copy)
+    with pytest.raises(ValueError, match="drift|changed"):
+        local_command._snapshot(project, target, 60)
+
+
+def test_snapshot_refuses_selected_byte_overflow(project, tmp_path, monkeypatch):
+    target = tmp_path / "snapshot-overflow"
+    target.mkdir(mode=0o700)
+    monkeypatch.setattr(local_command, "_MAX_CAPTURE_BYTES", 1, raising=False)
+    with pytest.raises(ValueError, match="limit|capacity|exceed"):
+        local_command._snapshot(project, target, 60)
+
+
+def test_snapshot_retention_prunes_only_unpinned_completed_repos(project, tmp_path, monkeypatch):
+    from mentat import local_retention
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(local_retention, "_RESERVATION", 10)
+    monkeypatch.setattr(local_retention, "_BUDGET", 30)
+    with local_retention.locked(cache):
+        first = local_retention.admit(cache, "a", keep=False, toplevel=project)
+        (first / "repo").mkdir()
+        (first / "repo" / "file").write_bytes(b"x" * 9)
+        (first / "state").mkdir()
+        local_retention.complete(first, "first")
+        pinned = local_retention.admit(cache, "b", keep=True, toplevel=project)
+        (pinned / "repo").mkdir()
+        (pinned / "repo" / "file").write_bytes(b"x" * 9)
+        local_retention.complete(pinned, "pinned")
+        latest = local_retention.admit(cache, "c", keep=False, toplevel=project)
+        (latest / "repo").mkdir()
+        (latest / "repo" / "file").write_bytes(b"x" * 9)
+        local_retention.complete(latest, "latest")
+        report = json.dumps({"repo": {"snapshot": "latest"}})
+        (cache / "last-report.json").write_text(report)
+        (project / ".mentat").mkdir()
+        (project / ".mentat" / "report.json").write_text(report)
+        local_retention.admit(cache, "d", keep=False, toplevel=project)
+    assert not (first / "repo").exists()
+    assert (first / "state").is_dir()
+    assert (pinned / "repo").is_dir()
+    assert (latest / "repo").is_dir()
+
+
+def test_snapshot_report_uses_capture_identity(project, home, tmp_path, monkeypatch):
+    head = git(project, "rev-parse", "HEAD").strip()
+    agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
+    original = local_command._snapshot
+
+    def edit_after_capture(*args):
+        result = original(*args)
+        (project / "app.py").write_text("later change\n")
+        return result
+
+    monkeypatch.setattr(local_command, "_snapshot", edit_after_capture)
+    local_command.run(tmp_path / "state", cost_cap=0.1, seconds=60)
+    report = json.loads((project / ".mentat" / "report.json").read_text())
+    assert agent.calls
+    assert report["repo"]["head"] == head
+    assert report["repo"]["uncommitted"] is False
+
+
+@pytest.mark.parametrize("args", [["--keep-snapshot"], ["check", "--keep-snapshot"]])
+def test_keep_snapshot_cli(home, monkeypatch, args):
+    seen = []
+    monkeypatch.setattr(local_command, "run", lambda *a, **kw: seen.append(kw) or 0)
+    assert runner.invoke(app, args).exit_code == 0
+    assert seen[0]["keep_snapshot"] is True
+
+
+def test_retention_recovers_interrupted_prune_and_keeps_state(project, tmp_path, monkeypatch):
+    from mentat import local_retention
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    with local_retention.locked(cache):
+        run = local_retention.admit(cache, "a", keep=False, toplevel=project)
+        (run / "repo").mkdir()
+        (run / "state").mkdir()
+        local_retention.complete(run, "old")
+        data = local_retention._metadata(run)
+        local_retention._write(run, {**data, "status": "pruning"})
+        os.rename(run / "repo", run / "repo.pruning")
+        local_retention.admit(cache, "b", keep=False, toplevel=project)
+    assert local_retention._metadata(run)["status"] == "pruned"
+    assert not (run / "repo.pruning").exists()
+    assert (run / "state").is_dir()
+
+
+def test_capture_refusal_preserves_previous_report(project, home, tmp_path, monkeypatch):
+    report_dir = project / ".mentat"
+    report_dir.mkdir()
+    report = report_dir / "report.json"
+    report.write_text("previous report")
+    agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
+    monkeypatch.setattr(local_command, "_MAX_CAPTURE_BYTES", 1)
+    state = tmp_path / "state"
+    assert local_command.run(state, cost_cap=0.1, seconds=60) == 2
+    assert report.read_text() == "previous report"
+    assert agent.calls == 0
+    assert list(state.glob("local/*/runs/*")) == []
+
+
+@pytest.mark.parametrize("status,jobs,transitions,unfinished,marker,expected", [
+    ("completed", [], [], False, False, True),
+    ("blocked", [], [], False, False, False),
+    ("paused", [], [], False, False, False),
+    ("completed", [{"status": "queued"}], [], False, False, False),
+    ("completed", [{"status": "running"}], [], False, False, False),
+    ("completed", [], [object()], False, False, False),
+    ("completed", [], [], True, False, False),
+    ("completed", [], [], False, True, False),
+])
+def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, transitions, unfinished, marker, expected):
+    class State:
+        path = tmp_path / "state.db"
+
+        def snapshot(self, session_id):
+            return {"session": {"status": status}, "jobs": jobs}
+
+        def pending_transitions(self, session_id):
+            return transitions
+
+        def pending_feedback(self, session_id, limit):
+            return []
+
+    if marker:
+        State.path.with_suffix(".termination-unconfirmed").touch()
+    task = SimpleNamespace(done=lambda: not unfinished)
+    coordinator = SimpleNamespace(_pending_tasks=[task])
+    assert local_command._retention_settled(State(), coordinator, "session") is expected
+
+
+@pytest.mark.parametrize("status", ["paused", "blocked"])
+def test_unresolved_snapshot_remains_protected_after_new_report(project, home, tmp_path, monkeypatch, status):
+    from mentat import local_retention
+
+    class UnresolvedFirst(local_command.Coordinator):
+        calls = 0
+
+        def run(self, **kwargs):
+            result = super().run(**kwargs)
+            type(self).calls += 1
+            if type(self).calls == 1:
+                self.store.session_status(self.session_id, status)
+            return result
+
+    monkeypatch.setattr(local_command, "Coordinator", UnresolvedFirst)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path / "state"
+    assert local_command.run(state, cost_cap=2, seconds=60) == 0
+    cache = next((state / "local").iterdir())
+    first = next((cache / "runs").iterdir())
+    assert local_retention._metadata(first)["status"] == "active"
+    assert local_command.run(state, cost_cap=2, seconds=60) == 0
+    assert local_retention._metadata(first)["status"] == "active"
+    assert (first / "repo").is_dir()
+    # The first snapshot remains reserved even after it is no longer the latest report.
+    monkeypatch.setattr(local_retention, "_BUDGET", local_retention._RESERVATION)
+    with local_retention.locked(cache), pytest.raises(ValueError, match="capacity"):
+        local_retention.admit(cache, "overflow", keep=False, toplevel=project)
+    assert (first / "repo").is_dir()
+
+
+def test_timed_out_snapshot_remains_reserved(project, home, tmp_path, monkeypatch):
+    from mentat import local_retention
+
+    class ExpiredTimer:
+        def __init__(self, seconds, callback):
+            self.callback = callback
+
+        def start(self):
+            self.callback()
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(local_command.threading, "Timer", ExpiredTimer)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path / "state"
+    assert local_command.run(state, cost_cap=2, seconds=60) == 3
+    run = next(state.glob("local/*/runs/*"))
+    assert local_retention._metadata(run)["status"] == "active"
+    assert (run / "repo").is_dir()

@@ -606,3 +606,12 @@ def test_import_honors_aggregate_size_and_diagnostic_limits(repo, monkeypatch):
     draft = openspec.import_spec(repo, revision)
     assert draft["status"] == "incomplete"
     assert len(draft["diagnostics"]) == 4
+
+
+def test_import_refuses_oversized_listing_before_claims(repo, monkeypatch):
+    for index in range(3):
+        write(repo, f"openspec/specs/{index}/other.txt", "data")
+    revision = commit(repo)
+    monkeypatch.setattr(openspec, "_MAX_NON_TREE", 2)
+    with pytest.raises(ValueError, match="OpenSpec listing exceeds size limit"):
+        openspec.import_spec(repo, revision)

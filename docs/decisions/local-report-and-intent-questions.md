@@ -16,7 +16,7 @@ Status: implemented for local `mentat` runs (item 5 of the local command plan). 
 `.mentat/report.json` has `schema_version: 1`; readers check it before reading other fields. Fields:
 
 - `generated_at`, `status` (`complete` or `partial`), `stop` (a fixed reason or null), `answers_sent`.
-- `repo`: `name` (basename only), `head` (the user's HEAD), `snapshot` (the snapshot commit), `uncommitted`.
+- `repo`: `name` (basename only), `head` and `uncommitted` at snapshot capture, and `snapshot` (the private snapshot commit).
 - `verdict`: `confirmed_bugs`, `questions`, `gaps` and a one-line `summary`.
 - `bugs`, `questions`, `requirements`, `gaps`, `cost` (the run's cost record).
 
@@ -65,6 +65,21 @@ Agent findings are persisted only inside review decisions and review records, no
 ## Writes
 
 Only these writes go to the user's repository: `.mentat/report.json` and `.mentat/report.html` (both atomic, 0644; the page is rendered from the JSON by `report_html.render`, and a stale page is removed before the new one is rendered) and the two lines appended to the Git exclude file (`git rev-parse --git-path info/exclude`, so linked worktrees share one file). A symbolic link at `.mentat`, `report.json`, the exclude file, or the exclude directory is refused. `.mentat` is created 0755 if absent. The run copy and `last-report.json` are atomic and 0600. A malformed `last-report.json` counts as no previous report and adds the gap "previous report unreadable". A write failure prints one `mentat:` warning and never changes the exit code. If only the page fails, `report.json` is still written and `mentat: report.html not written: <class>` is printed. Every refusal is checked before the run copy and `last-report.json` are written. Git failures print a fixed message, never Git's stderr.
+
+## Snapshot capture and retention
+
+Local analysis copies up to 256 MiB and 16,384 selected entries per run.
+If the checkout changes during capture or the selected content exceeds the
+budget, the command exits before using the model. The previous report stays
+available. Edits made after capture do not change the report's source identity.
+
+The managed snapshot budget is 2 GiB per checkout and state root. Each new
+capture reserves 640 MiB. A completed run is charged for its snapshot's
+logical file bytes, including Git objects. Mentat removes eligible managed
+snapshots oldest first when it needs space, while retaining session state and
+reports. Earlier snapshots, active or unresolved runs, and the snapshots
+referenced by the latest reports are protected. Pass `--keep-snapshot` to
+bare `mentat` or `mentat check` to retain that run's snapshot for replay.
 
 ## Implementation choices not in the plan
 
