@@ -69,9 +69,11 @@ Only these writes go to the user's repository: `.mentat/report.json` and `.menta
 ## Snapshot capture and retention
 
 Local analysis copies up to 256 MiB and 16,384 selected entries per run.
-If the checkout changes during capture or the selected content exceeds the
-budget, the command exits before using the model. The previous report stays
-available. Edits made after capture do not change the report's source identity.
+If the checkout changes during capture, the selected content exceeds the
+budget, or the private snapshot cannot be written, the command exits before
+using the model. The previous report stays available. Unreadable source files
+are recorded as omissions. Edits made after capture do not change the
+report's source identity.
 
 The managed snapshot budget is 2 GiB per checkout and state root. Each new
 capture reserves 640 MiB. A completed run is charged for its snapshot's

@@ -1389,6 +1389,45 @@ def test_snapshot_refuses_selected_byte_overflow(project, tmp_path, monkeypatch)
         local_command._snapshot(project, target, 60)
 
 
+def test_snapshot_source_open_is_nonblocking(project, monkeypatch):
+    original_open = os.open
+    flags_seen = []
+
+    def observe_open(path, flags, *args, **kwargs):
+        if path == "app.py":
+            flags_seen.append(flags)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", observe_open)
+    with os.fdopen(local_command._open_selected(project, "app.py"), "rb") as source:
+        assert source.read() == b"print('hi')\n"
+    [flags] = flags_seen
+    assert flags & os.O_NONBLOCK
+
+
+def test_failed_snapshot_write_preserves_previous_report(project, tmp_path, monkeypatch, capsys):
+    report_dir = project / ".mentat"
+    report_dir.mkdir()
+    report = report_dir / "report.json"
+    report.write_text("previous report")
+    state = tmp_path / "state"
+    agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
+    original_write = Path.write_bytes
+
+    def partial_write(path, data):
+        if path.name == "app.py" and state in path.parents:
+            original_write(path, data[:1])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original_write(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", partial_write)
+    assert local_command.run(state, cost_cap=0.1, seconds=60) == 2
+    assert "No space left on device" in capsys.readouterr().err
+    assert agent.calls == 0
+    assert report.read_text() == "previous report"
+    assert list(state.glob("local/*/runs/*")) == []
+
+
 def test_snapshot_retention_prunes_only_unpinned_completed_repos(project, tmp_path, monkeypatch):
     from mentat import local_retention
 

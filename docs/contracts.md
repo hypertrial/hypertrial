@@ -118,6 +118,9 @@ scenario receives a new ID. Level-four scenario headings can use a plain name or
 `Scenario:` prefix. Unsupported entries, including symbolic links and submodules in the
 specs tree, are reported with a path and line number. A well-formed draft exits `0`.
 Missing, malformed, or unsupported specs exit `2`, with any usable claims still in the output.
+The importer refuses an oversized Git listing before returning any claims.
+The listing is capped at 32 MiB, 8,192 listed trees, and 16,384 non-tree entries,
+including at most 4,096 spec entries.
 
 Review the draft, copy the selected `claims[].claim` objects into the contract, and map them
 to approved checks. Each adopted claim needs a behavior check, and the contract needs at
@@ -173,7 +176,10 @@ Use `--docker-context NAME` before the command to override the environment. Supp
 
 Mentat accepts regular Git blobs with executable bits preserved. Candidate snapshots also preserve relative symlinks that resolve entirely within the selected tree to a tracked regular file. Link targets and all intermediate directories are validated against the committed tree before staging; absolute, escaping, chained, missing, directory, or excluded `.mentat` targets are rejected. Case and Unicode aliases that could redirect a staged path are rejected. Approved contract inputs and `base_files` must remain regular files. Unsupported symlinks, submodules, and unresolved Git LFS pointers yield incomplete results. Limits per loaded tree are 4,096 files, 1 MB per file, and 32 MB total. The candidate snapshot skips the root `.mentat` entry before traversal, so its contents do not count toward these limits. Selected paths retain their spelling from the Git tree. The snapshot excludes Git metadata and uncommitted files.
 
-Lean source compilation still executes reviewed code with host permissions. The toolchain's kernel checker then replays every declaration of the compiled model, so a declaration the kernel rejects cannot pass. The axiom audit runs a separate trusted driver, loads the compiled model without its environment extensions, and inspects the checked theorem and its transitive axiom dependencies. Model-defined commands cannot replace that audit. Existing approvals must be renewed when the verifier fingerprint changes.
+The candidate and approved-input Git listings each have a 32 MiB metadata
+limit and may contain at most 8,192 listed trees.
+
+Lean source compilation still executes reviewed code with host permissions. The toolchain's kernel checker then replays every declaration of the compiled model, so a declaration the kernel rejects cannot pass. The axiom audit runs a separate trusted driver, loads the compiled model without its environment extensions, and inspects the checked theorem and its transitive axiom dependencies. Model-defined commands cannot replace that audit. Existing approvals must be renewed when the verifier fingerprint changes. Restart running Mentat processes after updating the verifier.
 
 ## Review, verify, and accept
 

@@ -87,3 +87,18 @@ allocations of **0.65, 0.68, and 0.73 MiB**, respectively. Idle scheduler drains
 read **zero full ledger snapshots** at 10, 100, and 300 completed jobs. Scoped
 history with 128 retained runs read the selected 1 MiB artifact and **zero
 unrelated artifact bytes**. These measurements describe the local fixtures.
+
+## Follow-up branch review
+
+Reviewed PR #107 at `efd6a3b25bd437d2e7b9d812b81ab6a91761eda5` against
+`62476048d49b5a514f88dfc5dad94e58f189b86d`. The two snapshot regressions
+reproduced on the original code. Local capture now opens selected files
+without blocking on special files and stops on a destination write failure,
+before starting analysis or replacing an existing report.
+
+- `.venv/bin/python -B -m pytest -n 0 -p no:cacheprovider -q tests/test_local_command.py tests/test_local_report.py` passed **209** tests on the follow-up working tree.
+- `.venv/bin/python -B -m pytest -n 0 -p no:cacheprovider -q tests/test_gitio.py tests/test_openspec.py tests/test_evidence_publication.py tests/test_bridge.py tests/test_autonomy_context_budget.py tests/test_autonomy_state.py tests/test_check_discovery.py` passed **221** tests.
+- `UV_NO_CACHE=1 UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true scripts/verify-fast` passed Ruff and the Claims Spec check.
+- `.venv/bin/pyright --pythonpath "$PWD/.venv/bin/python" src/mentat/local_command.py` passed.
+- Independent filesystem review found no actionable issue in the follow-up.
+- The [hosted check](https://github.com/hypertrial/mentat/actions/runs/47077062863/job/144150953993) covers the published PR head. The completion and protected-worker results above cover the earlier committed code revision.

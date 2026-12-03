@@ -123,7 +123,8 @@ def _open_selected(source: Path, name: str) -> int:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             os.close(directory)
             directory = child
-        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        # A file can become a pipe between lstat and open. Inspect the fd before reading.
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     finally:
         os.close(directory)
 
@@ -188,21 +189,25 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
         _private_tree(target, *Path(name).parent.parts)
         try:
             if stat.S_ISLNK(info.st_mode):
-                os.symlink(os.readlink(path), target / name)
+                content = os.readlink(path)
             else:
                 fd = _open_selected(source, name)
                 with os.fdopen(fd, "rb") as source_file:
                     opened = os.fstat(source_file.fileno())
                     if _identity(opened) != _identity(info):
                         raise ValueError("checkout changed during snapshot capture")
-                    data = source_file.read(_MAX_FILE_BYTES + 1)
-                    if len(data) != info.st_size or _identity(os.fstat(source_file.fileno())) != _identity(info):
+                    content = source_file.read(_MAX_FILE_BYTES + 1)
+                    if len(content) != info.st_size or _identity(os.fstat(source_file.fileno())) != _identity(info):
                         raise ValueError("checkout changed during snapshot capture")
-                (target / name).write_bytes(data)
-                os.chmod(target / name, stat.S_IMODE(info.st_mode))
         except OSError:
             gaps.append(f"unreadable, not sent: {name}")
             continue
+        destination = target / name
+        if isinstance(content, str):
+            os.symlink(content, destination)
+        else:
+            destination.write_bytes(content)
+            os.chmod(destination, stat.S_IMODE(info.st_mode))
         size += info.st_size
         files += 1
     return gaps, files, size
