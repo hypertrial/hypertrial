@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import _SOURCE_IDENTITIES
+from . import verifier_source_matches
 from .canonical import decode_json
 from .gitio import (
     MAX_FILES,
@@ -744,7 +744,7 @@ def _verifier_files() -> dict[str, tuple[int, bytes]]:
         try:
             filename = f"{name}.py"
             content = (Path(__file__).parent / filename).read_bytes()
-            if hashlib.sha256(content).digest() != _SOURCE_IDENTITIES.get(filename):
+            if not verifier_source_matches(filename, content):
                 raise ValueError("Verifier source changed; restart Mentat")
             files[filename] = (0o644, content)
         except FileNotFoundError as exc:

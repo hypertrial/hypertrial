@@ -188,7 +188,7 @@ def test_changed_candidate_approval_verifier_and_checker_are_not_reusable(campai
     altered.write_bytes(altered.read_bytes() + b"\n# changed verifier\n")
     with monkeypatch.context() as scoped:
         scoped.setattr(project_module, "__file__", str(copied / "project.py"))
-        with pytest.raises(ValueError, match="Project or candidate snapshot changed"):
+        with pytest.raises(ValueError, match="Verifier source changed; restart Mentat"):
             proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
     c.identity["checker"] = "synthetic-v2"
     with pytest.raises(ValueError, match="Proof checker identity changed"):

@@ -12,3 +12,8 @@ for _path in Path(__file__).parent.glob("*.py"):
     except OSError:
         # A missing or unreadable verifier is rejected when a project is loaded.
         pass
+
+
+def verifier_source_matches(filename: str, content: bytes) -> bool:
+    """Check that the verifier source still matches the package startup identity."""
+    return hashlib.sha256(content).digest() == _SOURCE_IDENTITIES.get(filename)

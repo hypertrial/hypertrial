@@ -135,10 +135,11 @@ def test_old_formal_engines_forbid_comparator_policy(engine):
         Contract.model_validate(value)
 
 
-def test_future_approval_fingerprint_includes_qualification_verifier(tmp_path, monkeypatch):
+def test_future_approval_fingerprint_includes_qualification_verifier(tmp_path):
     import json
     import shutil
     import subprocess
+    import sys
     from pathlib import Path
 
     import mentat.project as project_module
@@ -157,17 +158,24 @@ def test_future_approval_fingerprint_includes_qualification_verifier(tmp_path, m
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-    verifier = tmp_path / "verifier"
+    verifier = tmp_path / "mentat"
     verifier.mkdir()
     for path in Path(project_module.__file__).parent.glob("*.py"):
         shutil.copyfile(path, verifier / path.name)
-    monkeypatch.setattr(project_module, "__file__", str(verifier / "project.py"))
     before = project_module.load_project(repo, base, "host")
     path = verifier / "qualification.py"
     path.write_bytes(path.read_bytes() + b"\n# verifier version change\n")
-    after = project_module.load_project(repo, base, "host")
-    assert after.verifier_digest != before.verifier_digest
-    assert after.fingerprint != before.fingerprint
+    after_digest, after_fingerprint = subprocess.check_output(
+        [sys.executable, "-I", "-c",
+         "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+         "from mentat.project import load_project; "
+         "p = load_project(Path(sys.argv[2]), sys.argv[3], 'host'); "
+         "print(p.verifier_digest, p.fingerprint)",
+         str(tmp_path), str(repo), base],
+        text=True,
+    ).split()
+    assert after_digest != before.verifier_digest
+    assert after_fingerprint != before.fingerprint
 
 
 def test_legacy_claim_render_does_not_invent_assurance_sections():
