@@ -241,11 +241,7 @@ class SmokeTest(unittest.TestCase):
 def test_behavior():
     assert False
 """)
-    [command] = discover(tmp_path)["checks"]
-    result = subprocess.run(
-        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
-        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
-    )
+    [result] = run_discovered_python_checks(tmp_path)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "test_behavior" in result.stdout + result.stderr
 
@@ -264,11 +260,7 @@ class Legacy(unittest.TestCase):
         pass
 """)
     write(tmp_path, path, prefix + "def test_behavior():\n    assert False\n")
-    [command] = discover(tmp_path)["checks"]
-    result = subprocess.run(
-        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
-        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
-    )
+    [result] = run_discovered_python_checks(tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "1 failed, 1 passed" in result.stdout
 
@@ -282,11 +274,7 @@ class Legacy(unittest.TestCase):
         self.fail('legacy failure')
 """)
     write(tmp_path, "tests/test_app.py", "def test_pytest():\n    assert True\n")
-    [command] = discover(tmp_path)["checks"]
-    result = subprocess.run(
-        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
-        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
-    )
+    [result] = run_discovered_python_checks(tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "legacy failure" in result.stdout + result.stderr
     assert "1 passed" in result.stdout
@@ -304,10 +292,7 @@ def load_tests(loader, tests, pattern):
     return unittest.TestSuite([unittest.FunctionTestCase(legacy_failure)])
 """)
     write(tmp_path, "tests/test_app.py", "def test_pytest():\n    assert True\n")
-    results = [subprocess.run(
-        [sys.executable, *command[1:]], cwd=tmp_path, capture_output=True, text=True,
-        timeout=30, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"},
-    ) for command in discover(tmp_path)["checks"]]
+    results = run_discovered_python_checks(tmp_path)
     assert any(result.returncode == 1 and "load_tests failure" in result.stderr for result in results)
     assert any(result.returncode == 0 and "1 passed" in result.stdout for result in results)
 

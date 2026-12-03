@@ -153,6 +153,14 @@ and test delta against the same base has SHA-256
   and Linux gates above apply to the initial delta. The updated delta is
   pending those completion gates before publication.
 
+### Discovery test cleanup
+
+The test-only patch against `b304a211d269f1184fd955379662fdc9521ae716` has SHA-256 `d5928e0c0f885a58d253fb470b001651efeb958ead99c7f55ebc0150e4883796` from `git diff --binary -- tests/test_check_discovery.py`. It reuses the existing runner for four test definitions and keeps all 51 discovery test definitions, assertions, and parameter sets.
+
+- `scripts/test-dev tests/test_check_discovery.py` passed all 92 tests. Local CI-equivalent Python syntax and `git diff --check` passed.
+- `UV_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true PYTEST_XDIST_AUTO_NUM_WORKERS=8 PYTEST_ADDOPTS='--dist=worksteal --tb=short -r fEs -p no:cacheprovider' /usr/bin/time -p scripts/verify` passed on macOS in 887.34 seconds. Pytest reported 3,138 passed and 53 skips for Lean 4.31.0, local Nano ID and Iceberg Go replay mirrors, or Linux-only fixtures. Timing and Hypothesis output went to temporary storage.
+- `UV_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1 PYTEST_ADDOPTS='-p no:cacheprovider' /usr/bin/time -p scripts/verify-worker` passed 45 tests with zero skips on the dedicated Linux worker in 497.08 seconds. The worker used an archive of the base revision with the hashed test patch applied.
+
 ## Implementation choices not in the plan
 
 - The `adjudicate_defect` sentence is appended in `autonomy.py` (the prompt text is built there), and the intent-question sentence lives in `autonomy_spec_scope.py` beside the generation instructions.
