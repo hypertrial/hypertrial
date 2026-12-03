@@ -205,3 +205,31 @@ def test_many_tiny_evictions_serialize_full_context_at_most_twice(
         with pytest.raises(ReviewContextCapacity):
             final_context(history, tmp_path, monkeypatch, mandatory_growth=mandatory_growth)
     assert 1 <= len(full_context_serializations) <= 2
+
+
+def test_optional_batch_reads_preserve_context_and_omissions(budget_history, tmp_path, monkeypatch):
+    from mentat import gitio
+
+    original_batch = gitio.read_files
+    original_read = gitio.read_file
+    batches = []
+
+    def counted(root, revision, paths):
+        paths = list(paths)
+        batches.append(paths)
+        yield from original_batch(root, revision, paths)
+
+    monkeypatch.setattr(gitio, 'read_files', counted)
+    actual = final_context(budget_history, tmp_path, monkeypatch)
+    assert batches and len(batches[0]) > 16
+
+    def sequential(root, revision, paths):
+        for path in paths:
+            try:
+                yield path, original_read(root, revision, path)
+            except (OSError, ValueError) as exc:
+                yield path, exc
+
+    monkeypatch.setattr(gitio, 'read_files', sequential)
+    expected = final_context(budget_history, tmp_path, monkeypatch)
+    assert actual == expected

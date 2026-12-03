@@ -425,3 +425,82 @@ def test_projection_keeps_scope_order_across_claims() -> None:
         assert claim["status"] == "unconfirmed-counterexample"
         assert claim["evidence_ids"] == [claim["id"] + "b", claim["id"] + "a"]
     assert all("evidence_ids" not in claim for claim in snapshot["claims"])
+
+
+def test_idle_source_drain_does_not_read_full_snapshot(tmp_path, monkeypatch):
+    from mentat.autonomy import Coordinator
+
+    store = Store(tmp_path / 'state.db')
+    session = store.new_session(str(tmp_path / 'repo'), 'base', 'head', {}, 1, 1000)
+    coordinator = Coordinator(tmp_path / 'repo', store, None, None, None)
+    coordinator.session_id = session
+
+    def reject_snapshot(*args, **kwargs):
+        raise AssertionError('idle drain loaded the ledger')
+
+    monkeypatch.setattr(store, 'snapshot', reject_snapshot)
+    coordinator._drain_source_cycles()
+
+
+def test_scoped_source_records_preserve_order_and_evidence_freshness(tmp_path):
+    store = Store(tmp_path / 'state.db')
+    session = store.new_session(str(tmp_path / 'repo'), 'base', 'head', {}, 1, 1000)
+    payload = {'kind': 'review_final_source', 'source_cycle_id': 'cycle', 'target_head': 'head'}
+    job_id = store.enqueue_job(session, 'ivl', 'code-reviewer', 'item', 'digest', payload)
+    for record in [
+        {'id': 'first', 'job_id': job_id, 'review_kind': 'review_final_source',
+         'head': 'head', 'check_evidence_id': 'check'},
+        {'id': 'unrelated', 'job_id': job_id, 'review_kind': 'review_spec', 'head': 'head'},
+        {'id': 'second', 'job_id': job_id, 'review_kind': 'review_final_source',
+         'head': 'head', 'check_evidence_id': 'check'},
+    ]:
+        store.put_record(session, 'decision', record)
+    store.put_record(session, 'evidence', {'id': 'check', 'status': 'passed'})
+    expected = [d for d in store.snapshot(session)['decisions'] if d['review_kind'] == 'review_final_source']
+    for kwargs in ({'cycle_id': 'cycle'}, {'evidence_id': 'check'}):
+        decisions, jobs = store.source_review_records(session, 'head', **kwargs)
+        assert decisions == expected
+        assert jobs[job_id]['payload'] == payload
+    assert store.source_evidence(session, 'check') == store.snapshot(session)['evidence'][0]
+    with store._connect() as db:
+        db.execute("INSERT INTO stale_records VALUES (?, 'evidence', 'check')", (session,))
+    assert store.source_evidence(session, 'check') == store.snapshot(session)['evidence'][0]
+    assert store.source_evidence(session, 'missing') is None
+
+
+def test_ready_source_drain_uses_scoped_records(tmp_path, monkeypatch):
+    from test_autonomy_source_corrections import (
+        _review_result,
+        _source_job_payload,
+        _source_outcome_and_decision,
+    )
+
+    from mentat.autonomy import Coordinator
+
+    store = Store(tmp_path / 'state.db')
+    session = store.new_session(str(tmp_path / 'repo'), 'base', 'head', {}, 1, 1000)
+    store.register_source_pass(session, 'cycle', 'item', 'head', 'base',
+                               'plan', 'check', ['batch'], continuing=False)
+    for index, role in enumerate(('code-reviewer', 'data-reviewer')):
+        store.enqueue_job(session, 'ivl', role, f'item-{index}', f'input-{index}',
+                          _source_job_payload('head', 'plan', 'check'))
+    for index in range(2):
+        job = store.claim_job(session, f'worker-{index}', now=2)
+        outcome, decision = _source_outcome_and_decision(
+            job['id'], 'head', 'check', f'reviewer-{index}', f'decision-{index}',
+            _review_result(decision='accept', corrections=[]))
+        decision.update(review_kind='review_final_source', author_id='author', status='passed')
+        store.finish_job(job['id'], job['lease_token'], outcome, now=3)
+        store.record_source_decision(session, 'cycle', decision)
+        store.finish_transition(job['id'])
+    store.put_record(session, 'evidence', {'id': 'evidence', 'head': 'head',
+                                           'check_key': 'check', 'status': 'passed'})
+    coordinator = Coordinator(tmp_path / 'repo', store, None, None, None)
+    coordinator.session_id = session
+    monkeypatch.setattr(coordinator, '_validate_source_input', lambda *args: None)
+    monkeypatch.setattr(coordinator, '_final_source_coverage', lambda *args: {'batches': []})
+    monkeypatch.setattr(coordinator, '_enqueue_reviewers', lambda *args: None)
+    monkeypatch.setattr(store, 'mark_source_aggregate_scheduled', lambda *args: None)
+    monkeypatch.setattr(store, 'snapshot', lambda *args: pytest.fail('loaded full ledger'))
+    coordinator._drain_source_cycles()
+    assert store.source_pass('cycle', 'head')['status'] == 'resolved'

@@ -179,6 +179,14 @@ def test_current_source_batches_precede_aggregate_and_publication(tmp_path, monk
         def source_head_fenced(self, session_id, head):
             return store.source_head_fenced(session_id, head)
 
+        def source_review_records(self, session_id, head, *, evidence_id):
+            assert session_id == coordinator.session_id
+            decisions = [d for d in self.value['decisions']
+                         if d.get('review_kind') == 'review_final_source'
+                         and d.get('head') == head and d.get('check_evidence_id') == evidence_id]
+            jobs = {job['id']: job for job in self.value['jobs']}
+            return decisions, jobs
+
     coordinator.store = SnapshotStore(durable)
     assert coordinator._final_source_coverage(proposal, evidence)['batches']
     for fault in ('defer_outcome', 'revise_outcome', 'wrong_cohort', 'wrong_attempt',

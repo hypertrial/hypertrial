@@ -385,7 +385,6 @@ class Coordinator:
         """Drain completed source passes."""
         assert self.session_id
         self.store.checkpoint_source_scl_failures(self.session_id)
-        snapshot = self.store.snapshot(self.session_id)
         for cycle in self.store.source_cycles(self.session_id):
             if cycle["status"] not in {"reviewing", "draining", "resolved"}:
                 continue
@@ -405,7 +404,8 @@ class Coordinator:
                 or (job["status"] == "succeeded" and job["transition_status"] != "done") for job in jobs
             ):
                 continue
-            decisions = {d["job_id"]: d for d in snapshot["decisions"] if d.get("review_kind") == "review_final_source"}
+            records, _ = self.store.source_review_records(self.session_id, head, cycle_id=cycle_id)
+            decisions = {d["job_id"]: d for d in records}
             if any(job["status"] != "succeeded" or job["id"] not in decisions for job in jobs):
                 self.store.block_source_cycle(self.session_id, cycle_id, head, "invalid source pass")
                 continue
@@ -429,9 +429,11 @@ class Coordinator:
                     raise ValueError("reviewers not independent")
                 proposal = jobs[0]["payload"]["proposal"]
                 check_id = jobs[0]["payload"]["check_evidence_id"]
-                evidence = next(e for e in snapshot["evidence"] if e.get("id") == check_id
-                        and e.get("check_key") == current["check_key"] and e.get("status") == "passed"
-                        and e.get("freshness") != "stale" and e.get("head") == head)
+                evidence = self.store.source_evidence(self.session_id, check_id)
+                if not evidence or not (evidence.get("check_key") == current["check_key"]
+                        and evidence.get("status") == "passed" and evidence.get("freshness") != "stale"
+                        and evidence.get("head") == head):
+                    raise ValueError("source pass evidence unavailable or stale")
                 outcomes = [item["result"]["decision"] for item in feedback]
                 if all(value == "accept" for value in outcomes):
                     coverage = self._final_source_coverage(proposal, evidence)
@@ -451,7 +453,7 @@ class Coordinator:
                         "feedback": feedback, "surfaces": inventory(self.repo, head),
                         "prior_authors": [*proposal.get("prior_authors", []), proposal["author_id"]],
                         "source_checks": proposal.get("source_checks", []), "repair": proposal.get("repair")}
-                    inputs = {"head": snapshot["session"]["head"], "policy": self.config,
+                    inputs = {"head": self.store.session(self.session_id)["head"], "policy": self.config,
                         "authority_digest": self.authority_digest, "tool_identity": self.tool_identity,
                         "item": cycle["root_item"], "payload": payload}
                     self.store.finalize_source_correction(self.session_id, cycle_id, head, feedback,
@@ -876,12 +878,13 @@ class Coordinator:
         assert self.session_id
         original = {key: value for key, value in proposal.items() if key != "source_coverage"}
         plan = self._final_source_plan(original, evidence)
-        snapshot = self.store.snapshot(self.session_id)
+        decisions, jobs = self.store.source_review_records(
+            self.session_id, original["head"], evidence_id=evidence["id"])
         stub = {"payload": {}, "item_id": original.get("root_item", "final"), "loop": "ivl"}
         batches = self._final_source_batches(stub, original, evidence, plan)
         reviews = []
         for scope in batches:
-            matches = [d for d in snapshot["decisions"] if d.get("review_kind") == "review_final_source"
+            matches = [d for d in decisions if d.get("review_kind") == "review_final_source"
                        and d.get("source_batch_id") == scope["id"] and d.get("status") == "passed"
                        and d.get("decision") == "accept" and d.get("head") == original["head"]
                        and d.get("base") == original["parent"] and d.get("diff_digest") == original["diff_digest"]
@@ -901,7 +904,7 @@ class Coordinator:
                 seen.add(reviewer)
                 if not isinstance(reviewer, str) or not reviewer or reviewer in [original["author_id"], *original.get("prior_authors", [])]:
                     raise ValueError("final source reviewer is an author")
-                source_job = next((item for item in snapshot["jobs"] if item["id"] == decision["job_id"]), None)
+                source_job = jobs.get(decision["job_id"])
                 if (not source_job or source_job["role"] not in {"code-reviewer", "data-reviewer"}
                         or source_job["payload"].get("kind") != "review_final_source"
                         or source_job["payload"].get("source_batch") != scope
@@ -2677,12 +2680,25 @@ class Coordinator:
         if used + reserved > 490_000:
             raise ReviewContextCapacity("cited source continuity exceeds context capacity", required_source)
         cited_paths = {path for path, _, _ in cited_references - set(doc_keys)}
-        for path in paths:
-            if path == FAS_PATH or path in mandatory or path in required_source:
-                continue
+        optional_paths = [path for path in paths
+                          if path != FAS_PATH and path not in mandatory and path not in required_source]
+        invalid_paths = {}
+        for path in optional_paths:
             try:
                 safe_relative_path(path)
-                raw = gitio.read_file(self.repo, revision, path)
+            except (OSError, ValueError, UnicodeError) as exc:
+                invalid_paths[path] = exc
+        reads = iter(gitio.read_files(self.repo, revision,
+                                    (path for path in optional_paths if path not in invalid_paths)))
+        for path in optional_paths:
+            try:
+                if path in invalid_paths:
+                    raise invalid_paths[path]
+                read_path, raw = next(reads)
+                if read_path != path:
+                    raise ValueError("source read order changed")
+                if isinstance(raw, Exception):
+                    raise raw
                 if len(raw) > 240_000:
                     raise ValueError("file exceeds supported 240000-byte limit")
                 if len(raw) > 64_000 and path not in target_set:

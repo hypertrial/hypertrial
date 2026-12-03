@@ -631,6 +631,50 @@ class Store:
                 jobs.append(job)
             return jobs
 
+    def source_review_records(self, session_id: str, head: str, *, cycle_id: str | None = None,
+                              evidence_id: str | None = None) -> tuple[list[dict], dict[str, dict]]:
+        """Read source decisions in ledger order and their bound jobs."""
+        with self._connect() as db:
+            query = """SELECT records.data AS decision, jobs.* FROM records
+                LEFT JOIN jobs ON jobs.session_id=records.session_id
+                    AND jobs.id=json_extract(records.data,'$.job_id')
+                WHERE records.session_id=? AND records.kind='decision'
+                    AND json_extract(records.data,'$.review_kind')='review_final_source'"""
+            args: list = [session_id]
+            if cycle_id is not None:
+                query += " AND json_extract(jobs.payload,'$.source_cycle_id')=? AND json_extract(jobs.payload,'$.target_head')=?"
+                args.extend((cycle_id, head))
+            else:
+                query += " AND json_extract(records.data,'$.head')=? AND json_extract(records.data,'$.check_evidence_id')=?"
+                args.extend((head, evidence_id))
+            decisions, jobs = [], {}
+            for row in db.execute(query + " ORDER BY records.rowid", args):
+                job = dict(row)
+                decisions.append(json.loads(job.pop("decision")))
+                if job["id"] is not None:
+                    job.pop("lease_token", None)
+                    job["payload"] = json.loads(job["payload"])
+                    if job["outcome"] is not None:
+                        job["outcome"] = json.loads(job["outcome"])
+                    jobs[job["id"]] = job
+            return decisions, jobs
+
+    def source_evidence(self, session_id: str, evidence_id: str) -> dict | None:
+        """Read one evidence record with the freshness semantics of snapshot()."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            session = self._session(db, session_id)
+            row = db.execute("SELECT data FROM records WHERE session_id=? AND kind='evidence' AND id=?",
+                             (session_id, evidence_id)).fetchone()
+            if row is None:
+                return None
+            evidence = json.loads(row[0])
+            stale = db.execute("SELECT 1 FROM stale_records WHERE session_id=? AND kind='evidence' AND id=?",
+                               (session_id, evidence_id)).fetchone()
+            if session["status"] == "invalidated" or stale:
+                evidence["freshness"] = "stale"
+            return evidence
+
     def resolve_source_pass(self, session_id: str, cycle_id: str, head: str) -> None:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
