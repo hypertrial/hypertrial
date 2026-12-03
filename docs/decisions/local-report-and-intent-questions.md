@@ -88,11 +88,70 @@ when both the snapshot and any interrupted-prune directory are absent.
 ## Automatic test discovery
 
 With no `.mentat/workspace.json`, Mentat gives literal Makefile `check` or
-`test` rules precedence, including rules with multiple targets. Mentat also
-recognizes both pytest filename conventions in real directories under `tests/`.
-When standalone test functions trigger pytest, Mentat preserves unittest's
-legacy filenames and `load_tests` hooks. When bounded discovery cannot finish,
-the report records a check-discovery gap.
+`test` rules precedence, including rules with multiple targets. Text inside
+Make `define` blocks is ignored, including definitions with punctuation in
+the variable name. Mentat recognizes standalone pytest functions
+and plain `Test*` classes in both pytest filename conventions under `tests/`.
+Automatic pytest discovery preserves unittest's legacy `test*.py` filenames.
+When a test module or package initializer defines, imports, or assigns
+`load_tests` at module scope, unittest discovers its usual files and applies
+the hooks. Comments, strings, and definitions in nested scopes do not trigger
+this split. Pytest runs standalone tests and collects `TestCase` classes
+from files outside unittest's discovery paths. An empty pytest run in this
+paired check is valid because the unittest result is reported separately.
+An explicit hook that adds cases from outside those discovery paths can make
+the same cases eligible for both checks.
+When bounded discovery cannot finish, the report records a check-discovery gap.
+
+Regression coverage executes the discovered commands for root pytest imports,
+failing hooks and legacy filenames, hybrid suites with hook-excluded cases,
+plain pytest classes, and nested Make `define` blocks. Explicit check commands
+and pytest configuration keep their existing precedence. Verification uses
+`scripts/verify-fast`, `scripts/verify`, and `scripts/verify-worker` on the
+dedicated Linux worker.
+
+### Verification evidence
+
+The initial code and test delta against `4a1cf658c6259643ac1a665a535b88d584562f24`
+had SHA-256 `c173d0b0d61412c1ca276ed312cc7de691a5b4a4d6aa5c75d837e2d88d477861`
+from `git diff --binary -- src/mentat/check_discovery.py tests/test_check_discovery.py`.
+
+- `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m pytest -n 0 -q -p no:cacheprovider tests/test_check_discovery.py`
+  passed all 84 cases. Running the 11 new cases with the base revision's
+  discovery code produced 10 failures and one passing hook-exclusion check.
+  Independent acceptance ran the same command with `tests/test_local_command.py
+  tests/test_local_report.py tests/test_audit_regressions.py` and passed all 225
+  cases. Independent review found no actionable issues.
+- `scripts/verify-fast`, Pyright on `src/mentat/check_discovery.py`, and the
+  hosted CI equivalent of compiling all 163 tracked Python files and running
+  `git diff --check` passed.
+- `UV_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true
+  PYTEST_XDIST_AUTO_NUM_WORKERS=8 PYTEST_ADDOPTS='--dist=worksteal --tb=short -r fEs -p no:cacheprovider'
+  scripts/verify` passed on macOS with 3,126 tests passing and 53 skipped.
+  Timing and Hypothesis output went to temporary storage. The skips cover
+  Lean 4.31.0, local Nano ID and Iceberg Go replay mirrors, and Linux-only
+  checker fixtures.
+- `UV_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1
+  PYTEST_ADDOPTS='-p no:cacheprovider' scripts/verify-worker` passed on the
+  dedicated Linux worker with 45 tests passing and zero skips. The worker ran
+  an archive of the base revision with the checked delta applied, the worker's
+  provisioned environment, and `PYTHONPATH` directed to the archived `src`.
+
+The working-tree review fixed false hook detection and the handling of Make
+definitions whose variable names start with punctuation. The reviewed code
+and test delta against the same base has SHA-256
+`bab0702a375d45d36ea371885cef2c0e83d64ceb3ddceac17c14edb8099e9151`.
+
+- `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m pytest -n 4 -q -p no:cacheprovider
+  --tb=short tests/test_check_discovery.py tests/test_local_command.py
+  tests/test_local_report.py tests/test_audit_regressions.py` passed all 317
+  tests. Five new regression cases failed on the initial delta. Imported and
+  assigned hooks and ordinary assignments to the Make variable `define` have
+  coverage as compatibility controls.
+- The ordinary review uses `scripts/verify-fast`, focused Pyright, and local
+  syntax, documentation link, and whitespace checks. The recorded full macOS
+  and Linux gates above apply to the initial delta. The updated delta is
+  pending those completion gates before publication.
 
 ## Implementation choices not in the plan
 

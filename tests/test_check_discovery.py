@@ -375,3 +375,184 @@ def test_incomplete_nested_scan_does_not_select_a_fallback(tmp_path, monkeypatch
     write(tmp_path, "tests/unit/test_app.py", "import pytest\n")
     write(tmp_path, "package.json", json.dumps({"scripts": {"test": "echo unrelated"}}))
     assert discover(tmp_path) == {"checks": [], "source": "none found", "gap": GAP}
+
+
+def run_discovered_python_checks(repo):
+    return [subprocess.run(
+        [sys.executable, *command[1:]], cwd=repo, capture_output=True, text=True,
+        timeout=30, check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-n 0 -p no:cacheprovider"},
+    ) for command in discover(repo)["checks"]]
+
+
+@pytest.mark.parametrize("hook", ["tests/test_legacy.py", "tests/unit/__init__.py"])
+def test_root_pytest_import_preserves_failing_unittest_hooks(tmp_path, hook):
+    write(tmp_path, hook, """\
+import unittest
+
+def failure():
+    raise AssertionError('hook failure')
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([unittest.FunctionTestCase(failure)])
+""")
+    write(tmp_path, "tests/test_app.py", "import pytest\n")
+    results = run_discovered_python_checks(tmp_path)
+    assert any(r.returncode != 0 and "hook failure" in r.stdout + r.stderr for r in results)
+
+
+def test_root_pytest_import_preserves_legacy_unittest_filename(tmp_path):
+    write(tmp_path, "tests/test_app.py", "import pytest\n")
+    write(tmp_path, "tests/testlegacy.py", """\
+import unittest
+class Legacy(unittest.TestCase):
+    def test_failure(self):
+        self.fail('legacy failure')
+""")
+    results = run_discovered_python_checks(tmp_path)
+    assert any(r.returncode != 0 and "legacy failure" in r.stdout + r.stderr for r in results)
+
+
+@pytest.mark.parametrize("path", ["tests/extra_test.py", "tests/unit/test_extra.py"])
+def test_hybrid_runs_unittest_cases_outside_unittest_discovery_once(tmp_path, path):
+    write(tmp_path, "tests/test_main.py", """\
+import unittest
+class TestMain(unittest.TestCase):
+    def test_once(self):
+        with open('runs', 'a') as f:
+            f.write('x')
+
+def test_pytest():
+    pass
+
+def load_tests(loader, tests, pattern):
+    return tests
+""")
+    write(tmp_path, path, """\
+import unittest
+class TestExtra(unittest.TestCase):
+    def test_failure(self):
+        self.fail('extra failure')
+""")
+    results = run_discovered_python_checks(tmp_path)
+    assert [r.returncode for r in results] == [0, 1], [(r.stdout, r.stderr) for r in results]
+    assert "extra failure" in results[1].stdout
+    assert (tmp_path / "runs").read_text() == "x"
+
+
+def test_hybrid_respects_hook_exclusions_and_runs_pytest_functions(tmp_path):
+    write(tmp_path, "tests/test_app.py", """\
+import unittest
+class TestExcluded(unittest.TestCase):
+    def test_failure(self):
+        self.fail('excluded case ran')
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite()
+
+def test_function():
+    assert False, 'pytest function ran'
+""")
+    results = run_discovered_python_checks(tmp_path)
+    output = "\n".join(r.stdout + r.stderr for r in results)
+    assert any(r.returncode != 0 for r in results)
+    assert "pytest function ran" in output
+    assert "excluded case ran" not in output
+
+
+def test_pytest_import_with_passing_hook_suite_is_green(tmp_path):
+    write(tmp_path, "tests/test_app.py", """\
+import pytest
+import unittest
+class TestExcluded(unittest.TestCase):
+    def test_failure(self):
+        self.fail('excluded case ran')
+
+def passing_case():
+    pass
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([unittest.FunctionTestCase(passing_case)])
+""")
+    results = run_discovered_python_checks(tmp_path)
+    assert results and all(r.returncode == 0 for r in results), [(r.stdout, r.stderr) for r in results]
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("tests/test_notes.py", "# This module has no load_tests hook.\n"),
+    ("tests/unit/__init__.py", '"""This package has no load_tests hook."""\n'),
+    ("tests/test_notes.py", "class Helper:\n    def load_tests(self):\n        pass\n"),
+])
+def test_load_tests_mentions_leave_pytest_fixtures_enabled(tmp_path, path, text):
+    write(tmp_path, path, text)
+    write(tmp_path, "tests/test_app.py", """\
+import pytest
+import unittest
+
+@pytest.fixture
+def ready(request):
+    request.cls.ready = True
+
+@pytest.mark.usefixtures('ready')
+class TestApp(unittest.TestCase):
+    def test_is_ready(self):
+        assert self.ready
+""")
+    results = run_discovered_python_checks(tmp_path)
+    assert [r.returncode for r in results] == [0], [(r.stdout, r.stderr) for r in results]
+    assert "1 passed" in results[0].stdout
+
+
+@pytest.mark.parametrize("binding", [
+    "from legacy import hook as load_tests",
+    "from legacy import hook\nload_tests = hook",
+])
+def test_imported_or_assigned_load_tests_hook_runs(tmp_path, binding):
+    write(tmp_path, "tests/legacy.py", """\
+import unittest
+
+def fail():
+    raise AssertionError('custom suite failure')
+
+def hook(loader, tests, pattern):
+    return unittest.TestSuite([unittest.FunctionTestCase(fail)])
+""")
+    write(tmp_path, "tests/test_app.py", f"import pytest\n{binding}\n")
+    unittest_result, pytest_result = run_discovered_python_checks(tmp_path)
+    assert unittest_result.returncode == 1 and "custom suite failure" in unittest_result.stderr
+    assert pytest_result.returncode == 0, pytest_result.stdout + pytest_result.stderr
+
+
+@pytest.mark.parametrize("path", ["tests/test_class.py", "tests/class_test.py"])
+def test_plain_pytest_class_failure_is_discovered(tmp_path, path):
+    write(tmp_path, path, """\
+class TestPlain:
+    def test_failure(self):
+        assert False, 'plain class failure'
+""")
+    results = run_discovered_python_checks(tmp_path)
+    assert any(r.returncode != 0 and "plain class failure" in r.stdout + r.stderr for r in results)
+
+
+@pytest.mark.parametrize("directive", ["define", "override define"])
+@pytest.mark.parametrize("name", ["OUTER", "+OUTER"])
+def test_make_define_body_does_not_create_check_target(tmp_path, directive, name):
+    write(tmp_path, "Makefile", f"""\
+{directive} {name}
+check:
+define INNER
+check:
+endef
+endef
+test:
+\t@true
+""")
+    [command] = discover(tmp_path)["checks"]
+    assert command == ["make", "test"]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_make_define_variable_assignment_does_not_hide_test_target(tmp_path):
+    write(tmp_path, "Makefile", "define += value\ntest:\n\t@true\n")
+    assert discover(tmp_path)["checks"] == [["make", "test"]]
