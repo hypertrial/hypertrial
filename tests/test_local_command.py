@@ -1707,11 +1707,21 @@ def test_completed_run_keeps_uncertain_snapshot_reservation(project, tmp_path, m
 
 
 @pytest.mark.parametrize('first_delivered', [True, False])
+@pytest.mark.parametrize('replace_cache', [False, True])
 def test_omitted_question_remains_recognized_across_fresh_sessions(
-        project, home, tmp_path, monkeypatch, capsys, first_delivered):
+        project, home, tmp_path, monkeypatch, capsys, first_delivered, replace_cache):
     state = tmp_path.resolve() / 'state'
     qid = owner_answer(project, state)
-    monkeypatch.setattr(local_command, 'project', lambda *args, **kwargs: {'requirements': []})
+    (last_report,) = state.rglob('last-report.json')
+    starting_question = json.loads(last_report.read_text())['questions'][0]
+    replaced = []
+    def projection(*args, **kwargs):
+        if replace_cache and not replaced:
+            replaced.append(True)
+            last_report.write_text(json.dumps({'questions': [{'id': 'Q-9876543210',
+                'question': 'Different prior question'}], 'answers_sent': []}))
+        return {'requirements': []}
+    monkeypatch.setattr(local_command, 'project', projection)
     digest = hashlib.sha256(b'yes, email only.').hexdigest()
     if first_delivered:
         use_agent(monkeypatch, delivering(state, set()))
@@ -1723,6 +1733,8 @@ def test_omitted_question_remains_recognized_across_fresh_sessions(
             local_command.run(state, cost_cap=2.0, seconds=1800)
     first = report_of(project)
     assert first['questions'] == []
+    assert bool(replaced) == replace_cache
+    assert starting_question in json.loads(last_report.read_text())['questions']
     assert first['answers_sent'] == ([{'id': qid, 'digest': digest}] if first_delivered else [])
     if not first_delivered:
         assert {'source': 'answer', 'summary': f'answer to {qid} was not delivered; it will be sent next run'} in first['gaps']

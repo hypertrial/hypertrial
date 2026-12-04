@@ -447,13 +447,15 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep
     gaps = [("check_discovery" if gap == NO_CHECKS else "snapshot", gap) for gap in snapshot["gaps"]]
     answers: dict[str, tuple[str, str]] = {}
     messages: dict[str, str] = {}
+    retained_questions: list[dict] = []
     hosts = (toplevel, root, run, repo, Path.home())
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
         with local_retention.locked(cache):
             return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
                                  head=snapshot["head"], uncommitted=snapshot["uncommitted"],
-                                 meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts)
+                                 meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts,
+                                 retained_questions=retained_questions)
 
     def expire() -> None:
         timed_out.set()
@@ -469,6 +471,9 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep
     try:
         last, previous_gaps = local_report.previous(cache)  # read before this run's report replaces it
         answers, messages, intent_gaps = local_report.owner_answers(toplevel, last)
+        retained_questions = list({q["id"]: q for q in (last or {}).get("questions", [])
+                                   if isinstance(q, dict) and isinstance(q.get("id"), str)
+                                   and isinstance(q.get("question"), str) and q["id"] in answers}.values())
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity)
@@ -581,7 +586,8 @@ def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading
 
 def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: _CostCap,
                   stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
-                  messages: dict[str, str], hosts: tuple[Path, ...], head: str, uncommitted: bool) -> tuple[bool, bool]:
+                  messages: dict[str, str], hosts: tuple[Path, ...], head: str, uncommitted: bool,
+                  retained_questions: list[dict]) -> tuple[bool, bool]:
     """Write this run's report; returns (report.json written, report.html written). A failure prints one warning
     and never changes the exit code."""
     try:
@@ -597,7 +603,7 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
             messages=messages, hosts=hosts)
         local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None,
-                           retain_question_ids=answers)
+                           retained_questions=retained_questions)
         return True, True
     except local_report.PageError as exc:  # report.json is in place; only the page failed
         typer.echo(f"mentat: report.html not written: {exc}", err=True)

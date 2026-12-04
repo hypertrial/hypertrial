@@ -15,11 +15,14 @@ failure through the pinned attempt limit with fake adapters.
 
 Each Audit starts a fresh session. Retain the previous question records needed
 to recognize answers already read from the owner's intent file, even when the
-current report has no corresponding question. Keep these records in the
-private last-report cache. Leave the current report's questions and delivered
-answer evidence scoped to the current session. Preserve the existing
-no-session recovery and unknown-answer checks. Exercise delivered and
-undelivered answers when the next report omits the prior question.
+current report has no corresponding question. Retain the records from the
+report the run read when it recognized the answers. An overlapping Audit can
+replace the cache before this run writes its own report. Keep these records in
+the private last-report cache. Leave the current report's questions and
+delivered answer evidence scoped to the current session. Preserve the
+existing no-session recovery and unknown-answer checks. Exercise delivered and
+undelivered answers when the next report omits the prior question, with and
+without an intervening report write.
 
 ## Classify skipped Polaris native tests as incomplete
 

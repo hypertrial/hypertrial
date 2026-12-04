@@ -388,7 +388,7 @@ class PageError(ValueError):
 
 
 def write(report: dict[str, Any], *, toplevel: Path, cache: Path, run: Path, keep_questions: bool = False,
-          retain_question_ids: Iterable[str] = ()) -> None:
+          retained_questions: Iterable[dict] = ()) -> None:
     """Write .mentat/report.json and report.html in the repository, and the run copy and last report in the state.
 
     Every refusal is checked before anything is written. keep_questions is for a run that never started a session:
@@ -409,15 +409,12 @@ def write(report: dict[str, Any], *, toplevel: Path, cache: Path, run: Path, kee
     if keep_questions:
         kept = (previous(cache)[0] or {}).get("questions", [])
         last = json.dumps({**report, "questions": kept}, indent=2, sort_keys=True) + "\n"
-    elif retain_question_ids:
-        retained = set(retain_question_ids)
+    elif retained_questions:
         questions = list(report["questions"])
         current_ids = {question["id"] for question in questions}
-        for question in (previous(cache)[0] or {}).get("questions", []):
-            if not isinstance(question, dict):
-                continue
-            qid = question.get("id")
-            if isinstance(qid, str) and qid in retained and qid not in current_ids:
+        for question in retained_questions:
+            qid = question["id"]
+            if qid not in current_ids:
                 questions.append(question)
                 current_ids.add(qid)
         last = json.dumps({**report, "questions": questions}, indent=2, sort_keys=True) + "\n"
