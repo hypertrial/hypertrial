@@ -84,6 +84,10 @@ three attempts and the recorded errors were `surface inventory omits tracked
 paths`. The audited checkout's `.mentat/fas.json` named 324 surfaces for 371
 tracked paths.
 
+The engine defect behind the diagnostic failure is specified and fixed in
+[inherited inventory gaps](local-audit-inherited-inventory.md). The engine
+changed, so the application run is repeated before the self-audit.
+
 Estimated cumulative trial spend after these runs is about $38.7 against a stop
 at $48. The estimate adds the five runs of 2026-12-04 to the $34.5 recorded on
 2026-12-01. Cancelled requests and connection resets can be billed without
