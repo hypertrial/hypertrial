@@ -26,6 +26,29 @@ NOMINATION = (
     "requirement, source location and concrete case or witness. If relevant include a verification request "
     "as a hint for preparing a separate isolated test. The request itself is never executed."
 )
+AUTHOR_SOURCE_CONTRACT = (
+    '\nAuthor a reviewed source obligation when the included source supports it. Link the claim to an '
+    'established requirement and cite the exact included file and observed revision. Use an optional '
+    'formal_contract object shaped like this example: '
+    '{"path":"module.py","function":"name","inputs":{"value":"int"},'
+    '"requires":"value >= 0","ensures":"result >= 0"}. Use the actual path and function name. '
+    'Cover every parameter by its exact name and type (int or bool). Choose an undecorated top-level pure Python '
+    'function with ordinary parameters, no defaults, and an explicit same-type return on every branch. '
+    'Use conditionals, simple local assignment without rebinding, comparisons, Boolean logic, integer '
+    'addition or subtraction, and printable ASCII string literals without backslashes. Calls, loops, '
+    'and mutable state are outside this verifier. Match requires to the requirement domain and make ensures a substantive postcondition '
+    'over the inputs and result. Use result only in ensures. This obligation is scoped to the selected function. '
+    'Record unsupported or unattempted coverage explicitly. Do not defer solely because another claim '
+    'cannot be encoded, and never invent a contract or assert proof status.\n'
+)
+REVIEW_SOURCE_CONTRACT = (
+    '\nReview each formal_contract against the exact included source and linked requirement. Check the '
+    'selected function, parameter types, input domain, assumptions and postcondition. Require a satisfiable '
+    'domain and check that the assumptions and postcondition preserve the requirement. Keep conclusions scoped '
+    'to the selected function. Module binding, callers and application behavior need their own evidence. '
+    'Flag fabricated or unsupported obligations and accept explicit gaps when the rest is defensible. '
+    'The controller runs the proof after specification acceptance and derives its status.\n'
+)
 
 
 def enabled(controller: Any, payload: dict) -> bool:

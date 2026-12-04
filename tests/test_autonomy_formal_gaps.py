@@ -196,3 +196,86 @@ def test_local_gap_clause_only_for_formal_gap_kinds():
     assert gap_clause("review_verification", True) == GAP_CLAUSE_LOCAL
     assert gap_clause("generate_fix", True) == GAP_CLAUSE_HOSTED
     assert gap_clause("review_verification", False) == GAP_CLAUSE_HOSTED
+
+
+def test_read_only_audit_handoff_requests_supported_source_contract_and_review(repo, tmp_path):
+    generator = prompt_for(repo, tmp_path, 'generate_spec', local=True)
+    reviewer = prompt_for(repo, tmp_path, 'review_spec', local=True)
+    assert 'Author a reviewed source obligation' in generator
+    assert 'when the included source supports it' in generator
+    assert 'Do not defer solely' in generator
+    assert 'formal_contract' in generator
+    for field in ('path', 'function', 'inputs', 'requires', 'ensures'):
+        assert f'"{field}"' in generator
+    assert 'pure Python' in generator
+    assert 'included' in generator and 'requirement' in generator
+    assert 'unsupported' in generator.lower() and 'unattempted' in generator.lower()
+    assert 'Review each formal_contract' in reviewer
+    assert 'selected function' in reviewer
+    for term in ('source', 'domain', 'assumptions', 'postcondition'):
+        assert term in reviewer.lower()
+    assert 'controller' in reviewer.lower() and 'proof' in reviewer.lower()
+
+
+@pytest.mark.parametrize('excluded', ['hosted', 'repair-paths', 'repair-job', 'source-cycle', 'qualification'])
+def test_formal_handoff_is_limited_to_read_only_whole_repository_audit(repo, tmp_path, excluded):
+    trial = None if excluded == 'hosted' else {
+        **LOCAL_TRIAL, 'repair_paths': ('src.py',) if excluded == 'repair-paths' else ()}
+    coordinator = Coordinator(repo, Store(tmp_path / 'state/state.db'), Agent(), Worker(), GitHub(),
+                              local_trial=trial)
+    if excluded == 'qualification':
+        coordinator.spec_surface = 'src.py'
+    for kind in ('generate_spec', 'review_spec'):
+        payload = {'kind': kind}
+        if excluded == 'repair-job':
+            payload['repair'] = {'source': 'approved repair'}
+        if excluded == 'source-cycle':
+            payload['source_cycle_id'] = 'repair-source-cycle'
+        prompt = coordinator._prompt({'loop': 'scl', 'payload': payload}, {'head': 'head', 'base': 'base'})
+        assert 'Author a reviewed source obligation' not in prompt
+        assert 'Review each formal_contract' not in prompt
+
+
+def test_verification_generator_does_not_acquire_specification_authority(repo, tmp_path):
+    prompt = prompt_for(repo, tmp_path, 'generate_verification', local=True)
+    assert 'Author a reviewed source obligation' not in prompt
+    assert 'Review each formal_contract' not in prompt
+    assert 'formal contracts remain owned by specification generation and its reviewers' in prompt
+    assert 'Add isolated verification artifacts only' in prompt
+
+
+def test_local_generation_prompt_is_supplied_with_actual_committed_source(repo, tmp_path):
+    import json
+
+    from test_autonomy import git
+
+    from mentat.autonomy import default_config
+
+    coordinator = Coordinator(repo, Store(tmp_path / 'state/state.db'), Agent(), Worker(), GitHub(),
+                              local_trial=LOCAL_TRIAL)
+    coordinator.config = default_config(repo)
+    head = git(repo, 'rev-parse', 'HEAD')
+    job = {'loop': 'scl', 'payload': {'kind': 'generate_spec', 'target_head': head}}
+    text, _, _, _ = coordinator._source_context(head, job)
+    prompt = coordinator._prompt(job, {'head': head, 'base': head}) + text
+    context = json.loads(prompt.split('SOURCE_CONTEXT_JSON:\n', 1)[1])
+    assert context['files']['src.py'] == 'def value(): return 1\n'
+    assert 'Author a reviewed source obligation' in prompt
+
+
+def test_source_contract_solver_keeps_proof_and_counterexample_distinct(repo):
+    from test_autonomy import git
+
+    from mentat.source_verify import verify_source
+
+    (repo / 'src.py').write_text('def clamp(x): return 0 if x < 0 else 10 if x > 10 else x\n')
+    git(repo, 'add', 'src.py')
+    git(repo, 'commit', '-qm', 'bounded source')
+    head = git(repo, 'rev-parse', 'HEAD')
+    contract = {'path': 'src.py', 'function': 'clamp', 'inputs': {'x': 'int'}, 'requires': 'True'}
+    proved = verify_source(repo, head, **contract, ensures='0 <= result <= 10')
+    counterexample = verify_source(repo, head, **contract, ensures='1 <= result <= 10')
+    assert proved['status'] == 'proved'
+    assert counterexample['status'] == 'counterexample'
+    witness = counterexample['counterexample']['x']
+    assert type(witness) is int and max(0, min(10, witness)) < 1

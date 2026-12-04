@@ -88,6 +88,14 @@ Install Lima on the controller before provisioning. The managed Ubuntu ARM64 VM 
 
 Git operations use the existing SSH remote. PR metadata and protected merges use existing `gh` authentication. Missing CLI authentication, unreadable branch rules in protected mode, stale checks, or unavailable worker tools prevent the corresponding operation; errors never select another enforcement policy or host execution. Provision the application's development dependencies in the trusted worker environment before requiring its checks.
 
+For a local Audit that requires `scripts/verify-worker`, run the controller from
+its clean, matching Git source checkout. Mentat pins that checkout's commit
+independently of the application being evaluated. The protected worker validates
+candidate checker inputs against the pinned controller and runs its trusted
+fixtures. An installed package without a verifiable source checkout records the
+protected check as incomplete. Start with fresh local state when introducing or
+changing a source pin.
+
 Writable build caches stay outside the application checkout. Provisioning seeds
 the pinned isolated-build dependency closure before freezing the trusted cache.
 Installed-artifact checks ignore inherited Python import overrides so that they

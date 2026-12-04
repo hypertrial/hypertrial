@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -258,8 +259,50 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
     return config
 
 
+def _controller_source_revision(packaged_profile: dict) -> str | None:
+    """Use only the executing controller's clean, matching Git checkout."""
+    from importlib.resources import files
+
+    from . import gitio
+    from .autonomy_runtime import execution_identity, git
+    from .autonomy_worker import profile_identity
+
+    root = Path(__file__).resolve().parents[2]
+    paths = ["src/mentat/autonomy_policy.py", "src/mentat/autonomy_worker.py", "pyproject.toml", "uv.lock"]
+    paths += ["src/mentat/worker_assets/" + name for name in (
+        "baseline-pyproject.toml", "baseline-uv.lock", "requirements-314.txt", "package.json", "package-lock.json")]
+
+    def index_visible() -> bool:
+        entries = gitio.run(root, "ls-files", "-v", "-z", limit=32_000_000).split(b"\0")
+        return entries[-1] == b"" and all(entry.startswith(b"H ") and len(entry) > 2 for entry in entries[:-1])
+
+    try:
+        execution_identity()
+        if str(root) != git(root, "rev-parse", "--show-toplevel"):
+            return None
+        head = git(root, "rev-parse", "HEAD")
+        gitio.verify_revision(root, head)
+        status = ("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none")
+        if (git(root, *status) or not index_visible() or profile_identity(root) != packaged_profile
+                or Path(_controller_source_revision.__code__.co_filename).read_bytes() != Path(__file__).read_bytes()):
+            return None
+        for path, data in gitio.read_files(root, head, paths):
+            target = root / path
+            if isinstance(data, ValueError) or target.is_symlink() or not target.is_file() or target.read_bytes() != data:
+                return None
+        assets = files("mentat").joinpath("worker_assets")
+        if any((root / path).read_bytes() != assets.joinpath(Path(path).name).read_bytes()
+               for path in paths if path.startswith("src/mentat/worker_assets/")):
+            return None
+        if git(root, "rev-parse", "HEAD") != head or git(root, *status) or not index_visible():
+            return None
+        return head
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
 def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_configured_checks: bool = False) -> dict:
-    """Atomically pin one local trial without a controller source checkout."""
+    """Atomically pin one local trial and any available protected checker baseline."""
     from .autonomy_runtime import git
     from .autonomy_worker import packaged_profile_identity
 
@@ -281,6 +324,12 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
     minimum = minimum_source_checks(repo)
     if any(item not in config["source_checks"] for item in minimum):
         raise ValueError("repository configuration removes a required source check")
+    packaged_profile = packaged_profile_identity()
+    worker_profile = packaged_profile
+    if ["scripts/verify-worker"] in worker:
+        revision = _controller_source_revision(worker_profile)
+        if revision is not None:
+            worker_profile = {**worker_profile, "source_revision": revision}
     policy = {
         "schema_version": 2, "repo": str(repo), "mandatory_local_checks": local,
         "mandatory_worker_checks": worker,
@@ -289,7 +338,7 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
         "session_seconds": min(3600, config["session_seconds"]),
         "concurrency": config["concurrency"], "max_attempts": min(3, config["max_attempts"]),
         "review_rounds": 5,
-        "trust": "trusted local trial caller", "worker_profile": packaged_profile_identity(),
+        "trust": "trusted local trial caller", "worker_profile": worker_profile,
         "local_trial": trial,
     }
     path = store.path.parent / "policy.json"
@@ -311,6 +360,8 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
     if "review_rounds" not in existing:
         # Legacy pins keep max_attempts review rounds; the file is never rewritten to add the key.
         policy.pop("review_rounds")
+    if existing.get("worker_profile") == packaged_profile:
+        policy["worker_profile"] = packaged_profile
     if existing != policy:
         raise ValueError("existing local trial policy differs from request")
     return existing
