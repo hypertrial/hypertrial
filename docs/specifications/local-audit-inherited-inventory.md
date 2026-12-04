@@ -20,6 +20,10 @@ and the candidate also does not list. Each adopted path becomes
 candidate FAS, and the changed FAS is staged with the proposal. This is the row
 the controller already adds for newly created paths.
 
+A requested revision of that proposal must still be retried. Deriving the
+reviewed change compares the committed base with the draft, so reading the
+committed base must not fail because its own inventory is incomplete.
+
 ## Invariants
 
 - A path that the committed FAS lists and the candidate drops is still rejected
@@ -31,6 +35,9 @@ the controller already adds for newly created paths.
   and it counts as an unmapped surface wherever unmapped surfaces are reported.
 - The complete candidate inventory is still validated before publication.
 - No model call is added and no application file is changed.
+- A read-only selected-surface qualification still stages nothing. Adoption is
+  off there and an incomplete committed inventory is rejected as before.
+- The draft endpoint of a reviewed change is still validated for completeness.
 
 ## Regression surfaces
 
@@ -45,6 +52,10 @@ stay within its 240,000-byte limit.
 - A model-free regression where the committed FAS omits a tracked path and the
   generator patches only other records: it fails before the change and the
   accepted candidate lists the path as `unexamined` after it.
+- A model-free regression where one reviewer requests a revision of a proposal
+  made over an incomplete committed FAS: the retry is enqueued.
+- A model-free regression for the selected-surface mode over an incomplete
+  committed FAS: nothing is staged.
 - The existing dropped-path, duplicate-path and publication tests stay strict.
 - Replay the three retained generator patches from the failed self-audit
   through patch application and validation without a model.

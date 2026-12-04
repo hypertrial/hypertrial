@@ -1466,7 +1466,7 @@ class Coordinator:
                 else None
             )
             accepted = autonomy_spec_scope.accepted_fas(self, job["payload"], inventory)
-            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted, adopt_inherited=True)
+            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted, adopt_inherited=self.spec_surface is None)
             # New specification files and tracked paths the committed FAS never listed
             # become unexamined rows; a path the committed FAS lists was rejected above.
             candidate_paths = set(_git_paths(worktree, "ls-files", "--cached", "-z"))

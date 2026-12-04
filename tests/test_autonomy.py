@@ -2398,10 +2398,8 @@ def test_new_surface_gaps_do_not_repair_invalid_parent_inventory(repo, tmp_path,
     assert not any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
 
 
-@pytest.mark.parametrize("drop_listed", [False, True])
-def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_is_dropped(
-    repo, tmp_path, drop_listed
-):
+def _commit_fas_omitting_src(repo):
+    # src.py is tracked but the committed FAS omits it, as in an unexamined file commit.
     spec_path = "openspec/specs/application/spec.md"
     spec = repo / spec_path
     spec.parent.mkdir(parents=True)
@@ -2416,7 +2414,6 @@ def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_i
         for area in AREAS
     ]
     spec.write_text("\n".join(item["id"] for item in requirements))
-    # src.py is tracked but the committed FAS omits it, as in an unexamined file commit.
     listed = [".mentat/workspace.json", ".mentat/fas.json", spec_path]
     fas = {
         "schema_version": 1,
@@ -2428,6 +2425,13 @@ def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_i
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "committed inventory omits src.py")
     git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("drop_listed", [False, True])
+def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_is_dropped(
+    repo, tmp_path, drop_listed
+):
+    _commit_fas_omitting_src(repo)
 
     class PartialAgent(Agent):
         def run(self, repo, job, output, *, timeout_seconds):
@@ -2468,6 +2472,34 @@ def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_i
         published = json.loads(git(repo, "show", f"{head}:.mentat/fas.json"))
         assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
         assert any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
+
+
+def test_revision_over_committed_fas_gap_enqueues_retry(repo, tmp_path):
+    _commit_fas_omitting_src(repo)
+    revised = []
+
+    class RevisingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                return {"status": "succeeded", "session_id": job["id"], "result": {
+                    "decision": "accept", "summary": "no change", "findings": [],
+                    "verification_requests": []}}
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "review_spec" and not revised:
+                revised.append(job["id"])
+                result["result"]["decision"] = "revise"
+            return result
+
+    snapshot, _, _ = run(repo, tmp_path, agent=RevisingAgent())
+    assert revised
+    assert not any(
+        "surface inventory omits tracked paths" in f.get("summary", "")
+        for f in snapshot["findings"]
+    )
+    assert any(
+        j["payload"]["kind"] == "generate_spec" and j["payload"].get("round") == 1
+        for j in snapshot["jobs"]
+    )
 
 
 @pytest.mark.parametrize("delete", [False, True])

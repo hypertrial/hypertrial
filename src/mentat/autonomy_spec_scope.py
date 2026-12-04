@@ -567,7 +567,8 @@ def validate_delta(scope: dict, before: dict, after: dict, changed_paths: list[s
 
 
 
-def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: bool = False) -> dict:
+def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: bool = False, complete: bool = True) -> dict:
+    """Read a FAS endpoint; complete=False skips inventory completeness for an un-adopted base."""
     import tempfile
 
     from . import gitio
@@ -611,7 +612,7 @@ def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: b
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        return validate_specification(root, tracked=tracked)
+        return validate_specification(root, tracked=tracked if complete else None)
 
 
 def validate_seeded_surface(controller: Any, base: str, head: str, path: str, inventory: Any, git: Any) -> None:
@@ -734,7 +735,8 @@ def derive_for_review(controller: Any, review_job_id: str, decision_id: str, inv
             delta_base = binding["review_base"]
             initial = {"basis": "initial", "delta_base": delta_base,
                        "review_jobs": pair, "cutoff": cutoff}
-    old, new = _endpoint(controller, delta_base, inventory, allow_absent=True), _endpoint(controller, binding["draft"], inventory)
+    old = _endpoint(controller, delta_base, inventory, allow_absent=True, complete=False)
+    new = _endpoint(controller, binding["draft"], inventory)
     paths = git_paths(controller.repo, "diff", "--name-only", "-z", "--no-renames",
                        "--no-ext-diff", "--no-textconv", delta_base, binding["draft"])
     if initial is not None:
@@ -773,7 +775,7 @@ def authenticate(controller: Any, job: dict, inventory: Any, git_paths: Any) -> 
     parent = payload.get("target_head")
     if not isinstance(parent, str) or git(controller.repo, "merge-base", binding["accepted"], parent) != binding["accepted"]:
         raise ValueError("correction input is not an authorized descendant")
-    original = _endpoint(controller, binding["accepted"], inventory, allow_absent=True)
+    original = _endpoint(controller, binding["accepted"], inventory, allow_absent=True, complete=False)
     current = _endpoint(controller, parent, inventory, allow_absent=parent == binding["accepted"])
     changed = git_paths(controller.repo, "diff", "--name-only", "-z", "--no-renames",
                         "--no-ext-diff", "--no-textconv", binding["accepted"], parent)
