@@ -2909,6 +2909,14 @@ class Coordinator:
         scope = prompt_payload.pop("correction_scope", None)
         if scope is not None:
             prompt_payload["correction_scope_id"] = scope["id"]
+        if kind == autonomy_audit.PREPARE and "audit_revision" in prompt_payload:
+            revision = prompt_payload["audit_revision"]
+            feedback = {"reviews": prompt_payload["feedback"]}
+            if revision["rejected_replay"]["kind"] == "native":
+                feedback["rejected_test"] = gitio.read_file(
+                    self.repo, revision["proposal"]["head"], autonomy_audit.native.TEST_PATH
+                ).decode("utf-8")
+            prompt_payload["feedback"] = feedback
         local = self.local_trial is not None
         common = f"Mentat {job['loop'].upper()} {kind}. Session head {session['head']}; session base {session['base']}; task input revision {input_revision}. {_OUTPUT_INSTRUCTIONS}\n{autonomy_final_review.prompt_task(prompt_payload)}"
         if scope is not None:
