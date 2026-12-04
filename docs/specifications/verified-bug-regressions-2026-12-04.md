@@ -41,3 +41,10 @@ Reproduce the three failures on the audited revision. Run focused regression
 and adjacent contract tests, then `scripts/verify` and the protected Linux gate
 `scripts/verify-worker` on the exact fix revision. Record the results and any
 unavailable prerequisites.
+
+## Implementation evidence
+
+Fix revision `502335c`, with owner-answer follow-ups `c1f6122` and `757ef97`. The fix revision has no verification record of its own. The results below come from the local `mentat-verification` Git note on descendant `9fbe2d53f97f1cfaacdc638737e8570ce8419889`.
+
+- Eight assertions ran model-free against audited revision `cf083fe8b69d92ecaa5b162bb4822e158cf10101` and against `757ef971175164f688256b07b9de94602991bf83`. The retry and lease, owner-answer replay and Polaris skip regressions gave seven expected failures at the audited revision. The adjacent passing-test control passed at both. All eight passed at the corrected revision.
+- `scripts/verify` and `scripts/verify-worker` were not run on `502335c` itself. Both passed on descendant `9fbe2d5`: **3,250 passed, 53 skipped** on macOS and **45 passed, zero skips** on the Linux worker.
