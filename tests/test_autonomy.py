@@ -4517,3 +4517,37 @@ def test_repair_review_precedes_finished_sibling_and_survives_reopen(repo, tmp_p
     reviews = [job for job in snapshot['jobs'] if job['payload'].get('kind') == 'review_spec']
     assert all(job['status'] == 'succeeded' for job in reviews)
     assert len({job['outcome']['author_id'] for job in reviews}) == len(reviews)
+
+
+@pytest.mark.parametrize('persistent', [False, True])
+def test_git_command_failure_retries_bounded_job_and_releases_lease(repo, tmp_path, monkeypatch, persistent):
+    from mentat import process
+
+    original = process.run
+    failures = []
+
+    def failing_git(argv, **kwargs):
+        if (argv[0] == 'git' and argv[-2:] == ['rev-parse', 'HEAD']
+                and '/state/worktrees/' in str(argv[argv.index('-C') + 1])
+                and (persistent or not failures)):
+            failures.append(list(argv))
+            return 128, b'', b'temporary git failure'
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(process, 'run', failing_git)
+    snapshot, _, github = run(repo, tmp_path)
+    job = next(row for row in snapshot['jobs'] if row['payload']['kind'] == 'generate_spec')
+    attempts = [event['payload']['attempt'] for event in snapshot['events']
+                if event['kind'] == 'job_claimed' and event['payload']['job_id'] == job['id']]
+    assert attempts == ([1, 2, 3] if persistent else [1, 2])
+    assert len(failures) == (3 if persistent else 1)
+    assert job['status'] == 'succeeded' and job['attempt'] == len(attempts)
+    assert not any(row['status'] == 'running' for row in snapshot['jobs'])
+    if persistent:
+        assert job['outcome']['exhausted'] is True
+        assert snapshot['session']['status'] == 'blocked'
+        assert any('temporary git failure' in row['summary'] for row in snapshot['findings'])
+        assert not github.published and not github.merged
+    else:
+        assert not job['outcome'].get('exhausted')
+        assert len([row for row in snapshot['decisions'] if row['review_kind'] == 'review_spec']) == 2

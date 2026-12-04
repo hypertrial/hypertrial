@@ -596,7 +596,8 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
             raw, projection, toplevel=toplevel, head=head, uncommitted=uncommitted,
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
             messages=messages, hosts=hosts)
-        local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None)
+        local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None,
+                           retain_question_ids=answers)
         return True, True
     except local_report.PageError as exc:  # report.json is in place; only the page failed
         typer.echo(f"mentat: report.html not written: {exc}", err=True)

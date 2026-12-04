@@ -1704,3 +1704,36 @@ def test_completed_run_keeps_uncertain_snapshot_reservation(project, tmp_path, m
             monkeypatch.setattr(Path, "lstat", inaccessible_repo)
         with pytest.raises(ValueError, match="capacity"):
             local_retention.admit(cache, "next", keep=False, toplevel=project)
+
+
+@pytest.mark.parametrize('first_delivered', [True, False])
+def test_omitted_question_remains_recognized_across_fresh_sessions(
+        project, home, tmp_path, monkeypatch, capsys, first_delivered):
+    state = tmp_path.resolve() / 'state'
+    qid = owner_answer(project, state)
+    monkeypatch.setattr(local_command, 'project', lambda *args, **kwargs: {'requirements': []})
+    digest = hashlib.sha256(b'yes, email only.').hexdigest()
+    if first_delivered:
+        use_agent(monkeypatch, delivering(state, set()))
+        local_command.run(state, cost_cap=2.0, seconds=1800)
+    else:
+        with monkeypatch.context() as patched:
+            patched.setattr(local_command.Coordinator, '_consume_feedback', lambda self: None)
+            use_agent(patched, lambda: succeeded(SMALL))
+            local_command.run(state, cost_cap=2.0, seconds=1800)
+    first = report_of(project)
+    assert first['questions'] == []
+    assert first['answers_sent'] == ([{'id': qid, 'digest': digest}] if first_delivered else [])
+    if not first_delivered:
+        assert {'source': 'answer', 'summary': f'answer to {qid} was not delivered; it will be sent next run'} in first['gaps']
+    assert not any(gap['source'] == 'unknown_answer' for gap in first['gaps'])
+    before = set(state.rglob('state.db'))
+    assert before
+    use_agent(monkeypatch, delivering(state, before))
+    local_command.run(state, cost_cap=2.0, seconds=1800)
+    second = report_of(project)
+    assert second['questions'] == []
+    assert second['answers_sent'] == [{'id': qid, 'digest': digest}]
+    assert not any(gap['source'] == 'unknown_answer' for gap in second['gaps'])
+    (second_db,) = set(state.rglob('state.db')) - before
+    assert feedback_consumed_in({second_db})

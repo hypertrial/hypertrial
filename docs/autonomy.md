@@ -150,8 +150,8 @@ A local trial may run up to five review rounds (`review_rounds` in its pinned po
 specification and verification review cohorts, including verification repair retries, the
 source-correction pass limit and the capacity-split retry. Round 0 is the initial generation;
 trial corrections are rounds 1 to 4. Ordinary sessions and job failure retries keep `max_attempts`
-(3). A trial policy pinned before this option keeps its `max_attempts` as the review-round limit
-(3 by default). Every reviewer must still accept. Limits nest: a trial source cycle can run 5
+(3). A failed Git command during job execution uses that same attempt limit. A trial policy pinned
+before this option keeps its `max_attempts` as the review-round limit (3 by default). Every reviewer must still accept. Limits nest: a trial source cycle can run 5
 passes with 4 corrections, and each correction can run up to 5 SCL rounds, with up to 3 attempts per
 job; that is up to 210 model calls for one batch, bounded by the 3600-second session limit. See
 [local trial review rounds](decisions/local-trial-review-rounds.md).

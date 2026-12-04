@@ -29,29 +29,31 @@ def assertion_failure(error):
 
 class Results:
     assertions = 0
-    errors = 0
+    incomplete = False
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
         report = (yield).get_result()
-        if report.failed:
+        if report.skipped or hasattr(report, "wasxfail"):
+            self.incomplete = True
+        elif report.failed:
             if (report.when == "call" and call.excinfo is not None
                     and assertion_failure(call.excinfo.value)):
                 self.assertions += 1
             else:
-                self.errors += 1
+                self.incomplete = True
 
     def pytest_collectreport(self, report):
-        if report.failed:
-            self.errors += 1
+        if report.failed or report.skipped:
+            self.incomplete = True
 
     def pytest_keyboard_interrupt(self, excinfo):
-        self.errors += 1
+        self.incomplete = True
 
 results = Results()
 code = pytest.main(["-q", "-p", "no:cacheprovider", "/opt/test_candidate.py"], plugins=[results])
 status = "incomplete"
-if not results.errors:
+if not results.incomplete:
     if code == 0 and not results.assertions:
         status = "pass"
     elif code == 1 and results.assertions:

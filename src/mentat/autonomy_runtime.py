@@ -122,6 +122,10 @@ def _check_repository_filters(repo: Path, env: dict[str, str]) -> None:
         raise ValueError("cannot verify repository-local Git filters")
 
 
+class GitCommandError(RuntimeError):
+    """A bounded Git command failed during autonomous work."""
+
+
 def git(repo: Path, *args: str) -> str:
     """Execute bounded Git with caller Git environment and repository hooks disabled."""
     env = gitio.git_env()
@@ -130,7 +134,10 @@ def git(repo: Path, *args: str) -> str:
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
     env["GIT_ALLOW_PROTOCOL"] = "ssh"
     _check_repository_filters(repo, env)
-    return _run(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args], timeout=60, env=env).strip()
+    try:
+        return _run(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args], timeout=60, env=env).strip()
+    except RuntimeError as exc:
+        raise GitCommandError(str(exc)) from exc
 
 
 def git_paths(repo: Path, *args: str) -> list[str]:

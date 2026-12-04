@@ -66,7 +66,7 @@ The report compares frozen upstream pytest, a Hypothesis-generated test corpus, 
 
 Native pytest runs candidate code inside its container, so its result is advisory and may be influenced by the candidate. `advisory_results` names it as `native_regression`. The two test baselines, `upstream-pytest` and `hypothesis`, run on the same candidate snapshots, so their counts may be influenced by the candidate too. Baseline counts are comparison data. They never decide pass or violation, but an incomplete baseline still makes the evaluation incomplete. Native results are not in the scored counts. Pass and violation come from the live oracle's comparison (`counts.mentat`).
 
-An incomplete oracle attempt takes precedence in the evaluation exit status. If Docker preflight fails, the report records the common failure on the planned rows, with zero execution time.
+A native test run with skipped tests or expected-failure results is incomplete. An incomplete oracle attempt takes precedence in the evaluation exit status. If Docker preflight fails, the report records the common failure on the planned rows, with zero execution time.
 
 ## Run the runtime smoke check
 

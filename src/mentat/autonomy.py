@@ -38,7 +38,7 @@ from .autonomy_policy import (
     prepare_local_trial_config,
     workspace_state_path,
 )
-from .autonomy_runtime import git
+from .autonomy_runtime import GitCommandError, git
 from .autonomy_runtime import git_paths as _git_paths
 from .autonomy_snapshot import project_snapshot
 from .autonomy_state import (
@@ -654,7 +654,7 @@ class Coordinator:
                             job = active.pop(future)
                             try:
                                 result = future.result()
-                            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                            except (OSError, ValueError, GitCommandError, subprocess.SubprocessError) as exc:
                                 result = {"status": "failed", "error": str(exc)}
                             if self.stop.is_set() or self.clock() >= deadline:
                                 continue

@@ -64,6 +64,13 @@ def test_pytest_cleanup_failure_cannot_report_success_or_violation(
     [
         ("def test_ok(): pass\n", "pass"),
         ("def test_failure(): assert False\n", "violation"),
+        ("import pytest\n@pytest.mark.skip(reason='missing')\ndef test_one(): pass\n", "incomplete"),
+        ("import pytest\ndef test_one(): pass\n@pytest.mark.skip(reason='missing')\ndef test_two(): pass\n", "incomplete"),
+        ("import pytest\ndef test_one(): assert False\n@pytest.mark.skip(reason='missing')\ndef test_two(): pass\n", "incomplete"),
+        ("import pytest\npytest.skip('unavailable', allow_module_level=True)\n", "incomplete"),
+        ("import pytest\n@pytest.mark.xfail(reason='pending')\ndef test_one(): assert False\n", "incomplete"),
+        ("import pytest\n@pytest.mark.xfail(reason='pending')\ndef test_one(): pass\n", "incomplete"),
+        ("import pytest\n@pytest.mark.xfail(reason='pending', strict=True)\ndef test_one(): pass\n", "incomplete"),
         (
             "import pytest\n@pytest.fixture(autouse=True)\ndef setup(): raise RuntimeError()\n"
             "def test_ok(): pass\n",
