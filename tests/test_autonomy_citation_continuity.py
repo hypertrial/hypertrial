@@ -907,3 +907,12 @@ def test_document_citations_are_checked_only_for_review_spec(history, tmp_path):
                     {'kind': 'review_fix', 'targetfiles': [], 'proposal': {'parent': old}}):
         assert not any(row['path'] == 'src.py' for row in
                        context(repo, tmp_path, head, payload).get('cited_source_continuity', []))
+
+
+def test_prose_cannot_repair_an_invalid_document_citation(history, tmp_path):
+    repo, _, old, _ = history
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': 'HEAD'},
+                         text=f'src.py was inspected at task input revision `{old}`.\n')
+    row = _cited_row(context(repo, tmp_path, head, _eligible(old, old)), 'src.py')
+    assert row['status'] == 'unverified'
+    assert row['reason'] == 'malformed or ambiguous citation revision'

@@ -6,6 +6,8 @@ import json
 import re
 import subprocess
 import uuid
+from bisect import bisect_right
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,7 @@ CITED_RECORD_DEPTH = 64
 INTENT_QUESTION_INSTRUCTION = " Raise a question only the repository owner can answer about intended behaviour as a finding with severity 'intent_question', its summary the question and requirement_ids the related requirement IDs."
 
 
-GENERATION_INSTRUCTIONS = f"Cite the immutable task input revision and actual observed file blobs or content for observations. For requirement and claim observations and revision evidence, use a citation object {{path: actual repository path, revision: full immutable task input commit SHA, source: precise observed scope}}. For a mapped surface, write observations in the string field note; to cite a revision, use the exact phrase task input revision followed by the full SHA. When changing a surface note, replace a disputed assertion with a current-source observation grounded in the included file and cite exactly one task input revision, the actual input revision for that observation. Do not add a retrospective claim about an earlier proposal, observation, or review unless the actual historical evidence is supplied to later reviewers. Preserve the surface path, supported requirement links, unrelated records and unchanged citations. Preserve existing citations and provenance unless the record actually changes; never invent an observed revision or claim to have inspected external material. Continuity descriptors compare endpoints and do not establish semantic correspondence or review acceptance. A resulting proposal commit is created after generation, so never require a document to cite its own resulting commit hash. Work incrementally on the INCLUDED files in this batch. Preserve all existing records and IDs; map only facts supported by included files and keep omitted surfaces unexamined or gap. Leave newly created CAS/FAS paths unexamined or gap until observed in committed context; the controller adds missing new-path inventory rows. Do not defer the whole batch solely because files are omitted: the controller queues remaining batches. Write OpenSpec CAS documents under openspec/specs/*/spec.md and {FAS_PATH}. For small edits to an existing committed FAS, prefer operation patch_fas when the bounded patch fits; do not defer solely because a complete FAS response would not fit. A new FAS requires a full write; genuine capacity limits, unsafe changes, or missing evidence remain explicit gaps. Use patch_fas only at exactly {FAS_PATH}, with content a JSON string containing {{schema_version: 1, expected_sha256: fas_sha256, edits: [{{collection: requirements/claims/surfaces, key: UUID or exact surface path, expected_digest: null for insertion or patch_record_digest_index digest for update, record: complete replacement object}}]}}. Include only changed records, at most 128 edits; no deletions. The complete resulting FAS and all changes together must fit 300000 bytes. Use prior_revision_index for requirement and claim revision lineage (its digest differs from patch_record_digest_index). FAS JSON exact keys schema_version=1, requirements, claims, surfaces. Every requirement has persistent UUID id, area in {AREAS}, nonempty statement, origin observed/intended/inferred/uncertain, citations, spec_path containing the UUID in an HTML comment. Preserve existing IDs and lineage. For every changed existing requirement or claim, add revision {{version: previous version plus one (initial version 1), previous_digest: SHA-256 canonical digest of previous JSON record, reason: nonempty explanation, evidence: nonempty citations}}; do not remove prior IDs or weaken established intent. Every claim has UUID id, requirement_ids, statement, assumptions, status (unattempted/unsupported/inconclusive only; the controller derives proof status), formal_meaning. Every surface has path, status mapped/gap/unsupported/unexamined and requirement_ids. Account for all six areas, including unknown requirements explicitly. Do not change application code. Flag actual established defects separately; uncertainty is not a defect." + INTENT_QUESTION_INSTRUCTION
+GENERATION_INSTRUCTIONS = f"In OpenSpec documents, write a JSON citation object for each cited file, for example {{\"path\":\"app.py\",\"revision\":\"<full task input SHA>\",\"source\":\"request routing\"}}; use its actual repository path and observed full immutable revision. Do not write task input revision plus a SHA in prose outside such an object. Cite the immutable task input revision and actual observed file blobs or content for observations. For requirement and claim observations and revision evidence, use a citation object {{path: actual repository path, revision: full immutable task input commit SHA, source: precise observed scope}}. For a mapped surface, write observations in the string field note; to cite a revision, use the exact phrase task input revision followed by the full SHA. When changing a surface note, replace a disputed assertion with a current-source observation grounded in the included file and cite exactly one task input revision, the actual input revision for that observation. Do not add a retrospective claim about an earlier proposal, observation, or review unless the actual historical evidence is supplied to later reviewers. Preserve the surface path, supported requirement links, unrelated records and unchanged citations. Preserve existing citations and provenance unless the record actually changes; never invent an observed revision or claim to have inspected external material. Continuity descriptors compare endpoints and do not establish semantic correspondence or review acceptance. A resulting proposal commit is created after generation, so never require a document to cite its own resulting commit hash. Work incrementally on the INCLUDED files in this batch. Preserve all existing records and IDs; map only facts supported by included files and keep omitted surfaces unexamined or gap. Leave newly created CAS/FAS paths unexamined or gap until observed in committed context; the controller adds missing new-path inventory rows. Do not defer the whole batch solely because files are omitted: the controller queues remaining batches. Write OpenSpec CAS documents under openspec/specs/*/spec.md and {FAS_PATH}. For small edits to an existing committed FAS, prefer operation patch_fas when the bounded patch fits; do not defer solely because a complete FAS response would not fit. A new FAS requires a full write; genuine capacity limits, unsafe changes, or missing evidence remain explicit gaps. Use patch_fas only at exactly {FAS_PATH}, with content a JSON string containing {{schema_version: 1, expected_sha256: fas_sha256, edits: [{{collection: requirements/claims/surfaces, key: UUID or exact surface path, expected_digest: null for insertion or patch_record_digest_index digest for update, record: complete replacement object}}]}}. Include only changed records, at most 128 edits; no deletions. The complete resulting FAS and all changes together must fit 300000 bytes. Use prior_revision_index for requirement and claim revision lineage (its digest differs from patch_record_digest_index). FAS JSON exact keys schema_version=1, requirements, claims, surfaces. Every requirement has persistent UUID id, area in {AREAS}, nonempty statement, origin observed/intended/inferred/uncertain, citations, spec_path containing the UUID in an HTML comment. Preserve existing IDs and lineage. For every changed existing requirement or claim, add revision {{version: previous version plus one (initial version 1), previous_digest: SHA-256 canonical digest of previous JSON record, reason: nonempty explanation, evidence: nonempty citations}}; do not remove prior IDs or weaken established intent. Every claim has UUID id, requirement_ids, statement, assumptions, status (unattempted/unsupported/inconclusive only; the controller derives proof status), formal_meaning. Every surface has path, status mapped/gap/unsupported/unexamined and requirement_ids. Account for all six areas, including unknown requirements explicitly. Do not change application code. Flag actual established defects separately; uncertainty is not a defect." + INTENT_QUESTION_INSTRUCTION
 
 
 def surface_observation(surface: dict) -> str:
@@ -148,7 +150,7 @@ DOCUMENT_OPENING = re.compile(r'\{(?=[^{}]*"path"\s*:)(?=[^{}]*"revision"\s*:)')
 CONTEXT_JSON_LIMIT = 500_000  # the context JSON, not the whole prompt
 
 
-def document_citations(text: str, gaps: list[str] | None = None) -> list[dict]:
+def document_citations(text: str, gaps: list[str] | None = None, *, spans: list[tuple[int, int]] | None = None) -> list[dict]:
     """Citation objects in OpenSpec text: JSON objects with string path and revision, backticked or bare.
 
     Only objects whose body names both a path and a revision key are candidates, so other JSON examples and
@@ -166,7 +168,7 @@ def document_citations(text: str, gaps: list[str] | None = None) -> list[dict]:
     found: dict[tuple[str, str], dict] = {}
     for start in starts:
         try:
-            value, _ = decoder.raw_decode(text[start:start + DOCUMENT_WINDOW])
+            value, end = decoder.raw_decode(text[start:start + DOCUMENT_WINDOW])
         except (ValueError, RecursionError):
             value = None
         if not isinstance(value, dict) or not isinstance(value.get("path"), str):
@@ -183,11 +185,67 @@ def document_citations(text: str, gaps: list[str] | None = None) -> list[dict]:
         if len(path) > DOCUMENT_PATH_LIMIT:
             gaps.append("malformed document citation")
             continue
+        if spans is not None:
+            spans.append((start, start + end))
         found.setdefault((path, revision), value)
         if len(found) == DOCUMENT_CITATION_LIMIT:
             gaps.append("document citation limit reached; later citations are not evaluated")
             break
     return list(found.values())
+
+
+_PROSE_REVISION = re.compile(r"task\s+input\s+revision\s+`?[0-9a-fA-F]{40}(?![0-9A-Za-z_])`?")
+
+
+def staged_citation_feedback(repo: Path, staged: list[str]) -> str | None:
+    """Detect newly introduced prose revision references from staged regular Git blobs."""
+    paths = {path for path in staged if path.startswith("openspec/specs/") and path.endswith("/spec.md")}
+    if not paths:
+        return None
+    raw = gitio.run(repo, "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames",
+                    "--no-ext-diff", "--no-textconv", "--", "openspec/specs", limit=1_000_000)
+    parts = raw.split(b"\0")
+    if parts[-1] != b"" or len(parts) % 2 != 1:
+        raise ValueError("invalid staged Git diff")
+    entries = {}
+    selected = []
+    for header, path_bytes in zip(parts[::2], parts[1::2], strict=False):
+        path = path_bytes.decode("utf-8")
+        if path not in paths:
+            continue
+        match = re.fullmatch(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) [A-Z]", header)
+        if match is None:
+            raise ValueError("invalid staged Git diff entry")
+        old_mode, new_mode, old_oid, new_oid = match.groups()
+        if new_mode not in (b"100644", b"100755"):
+            continue
+        selected.append(path)
+        entries[path + "\0new"] = (int(new_mode, 8), new_oid)
+        if old_mode in (b"100644", b"100755"):
+            entries[path + "\0old"] = (int(old_mode, 8), old_oid)
+    blobs = gitio.read_blobs(repo, entries)
+    for path in sorted(selected):
+        before = blobs.get(path + "\0old", (0, b""))[1].decode("utf-8")
+        after = blobs[path + "\0new"][1].decode("utf-8")
+        def unsupported_blocks(text: str):
+            spans: list[tuple[int, int]] = []
+            document_citations(text, spans=spans)
+            line_starts = [0, *(match.end() for match in re.finditer("\n", text))]
+            for match in _PROSE_REVISION.finditer(text):
+                if any(match.start() >= left and match.end() <= right for left, right in spans):
+                    continue
+                first = bisect_right(line_starts, match.start()) - 1
+                last = bisect_right(line_starts, match.end() - 1) - 1
+                end = line_starts[last + 1] if last + 1 < len(line_starts) else len(text)
+                yield first + 1, text[line_starts[first]:end].rstrip("\r\n")
+
+        remaining = Counter(block for _, block in unsupported_blocks(before))
+        for number, block in unsupported_blocks(after):
+            if remaining[block]:
+                remaining[block] -= 1
+            else:
+                return f"OpenSpec document {json.dumps(path, ensure_ascii=True)} line {number}: replace prose task input revision with a per-path JSON citation object"
+    return None
 
 
 def document_references(included: dict[str, str], references: set, cite: Callable[..., None]) -> dict[tuple, str]:

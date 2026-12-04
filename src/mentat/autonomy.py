@@ -1298,6 +1298,8 @@ class Coordinator:
         )
         if "spec_context_capacity" in result:
             raise ValueError("agent cannot produce controller capacity outcomes")
+        if "citation_feedback" in result:
+            raise ValueError("agent cannot produce controller citation feedback")
         if result.get("status") != "succeeded":
             return result
         if kind == "review_final_source":
@@ -1565,6 +1567,10 @@ class Coordinator:
                     "--no-textconv",
                 )
             validate_specification(worktree, tracked=sorted(candidate_paths), prior=prior, accepted=prior)
+        if kind == "generate_spec":
+            feedback = autonomy_spec_scope.staged_citation_feedback(worktree, staged)
+            if feedback:
+                return {"status": "failed", "error": feedback, "citation_feedback": True}
         if self.stop.is_set() or self.clock() >= deadline:
             raise ValueError("session ended")
         if staged:
@@ -2900,10 +2906,17 @@ class Coordinator:
         if self.spec_surface is not None and kind in {"generate_spec", "generate_verification"}:
             return common + "This qualification is read-only: propose no file changes. Inspect the committed observation and defer if unsupported."
         if kind == "generate_spec":
-            return (
-                common
-                + autonomy_spec_scope.GENERATION_INSTRUCTIONS
-            )
+            prior = job.get("outcome")
+            try:
+                previous = json.loads(prior) if isinstance(prior, str) else None
+            except (ValueError, RecursionError):
+                previous = None
+            if (job.get("attempt", 0) > 1 and isinstance(previous, dict)
+                    and set(previous) == {"status", "error", "citation_feedback"}
+                    and previous.get("status") == "failed" and previous.get("citation_feedback") is True
+                    and isinstance(previous.get("error"), str)):
+                common += "Previous generation attempt feedback: " + previous["error"] + "\n"
+            return common + autonomy_spec_scope.GENERATION_INSTRUCTIONS
         if kind == "review_final_source":
             return (common + "Inspect only the specified source batch contribution against its records and relevant full diff. "
                     "Do not claim to review omitted files. Return summary as a JSON object encoded in the summary string "

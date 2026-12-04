@@ -1261,3 +1261,117 @@ def test_endpoint_reads_shared_spec_once_and_checks_each_requirement(tmp_path, m
         with pytest.raises(ValueError, match='missing its persistent requirement ID'):
             _endpoint(SimpleNamespace(repo=root), revision, inventory)
     assert calls.count((revision, SPEC_PATH)) == 1
+
+
+@pytest.mark.parametrize('always_invalid', [False, True])
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_correction_retries_unstructured_revision_and_reviews_structured_citation(repo, tmp_path, always_invalid, wrapped):
+    calls = []
+    spec_path = 'openspec/specs/application/spec.md'
+
+    class CitationAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            payload = job['payload']
+            kind = payload['kind']
+            head = git(repo, 'rev-parse', 'HEAD')
+            context = json.loads(payload['prompt'].split('SOURCE_CONTEXT_JSON:\n', 1)[1])
+            calls.append((kind, job['id'], job['attempt'], payload, context, head))
+            if kind == 'generate_spec' and payload.get('round') == 1:
+                spec = repo / spec_path
+                current = spec.read_text()
+                if job['attempt'] == 1 or always_invalid:
+                    separator = '\n' if wrapped else ' '
+                    addition = f'\nObserved at task input revision{separator}`{head}`.\n'
+                else:
+                    addition = '\nObserved source: `' + json.dumps({
+                        'path': 'src.py', 'revision': head, 'source': 'value function'}) + '`\n'
+                return response(job, [{'path': spec_path, 'operation': 'write',
+                                       'content': current + addition}])
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if kind == 'review_spec' and payload['proposal'].get('round', 0) == 0:
+                result['result']['decision'] = 'revise'
+                result['result']['findings'] = [{'summary': 'Clarify the observed value function.'}]
+            return result
+
+    base = git(repo, 'rev-parse', 'HEAD')
+    snapshot, _, _ = run(repo, tmp_path, agent=CitationAgent())
+    generations = [entry for entry in calls if entry[0] == 'generate_spec' and entry[3].get('round') == 1]
+    if always_invalid:
+        assert len(generations) == 3, snapshot
+        assert len({entry[1] for entry in generations}) == 1
+        assert [entry[2] for entry in generations] == [1, 2, 3]
+        assert len({entry[5] for entry in generations}) == 1
+        assert not [entry for entry in calls if entry[0] == 'review_spec'
+                    and entry[3]['proposal'].get('round') == 1]
+        findings = [f for f in snapshot['findings'] if f['status'] == 'inconclusive']
+        assert any(spec_path in f['summary'] and 'line' in f['summary'].lower() for f in findings), findings
+        return
+    assert len(generations) == 2, snapshot
+    bad, corrected = generations
+    assert bad[1] == corrected[1] and (bad[2], corrected[2]) == (1, 2)
+    assert bad[5] == corrected[5] != base
+    assert bad[3]['target_head'] == corrected[3]['target_head'] == bad[5]
+    assert bad[3]['round'] == corrected[3]['round'] == 1
+    expected_line = len(git(repo, 'show', f'{bad[5]}:{spec_path}').splitlines()) + 1
+    assert f'OpenSpec document "{spec_path}" line {expected_line}' in corrected[3]['prompt']
+    reviews = [entry for entry in calls if entry[0] == 'review_spec'
+               and entry[3]['proposal'].get('round') == 1]
+    assert len(reviews) == 2
+    candidate = reviews[0][3]['proposal']['head']
+    assert candidate != bad[5]
+    assert all(entry[3]['proposal']['head'] == candidate for entry in reviews)
+    contents = git(repo, 'show', f'{candidate}:{spec_path}')
+    assert f'task input revision `{bad[5]}`' not in contents
+    assert f'task input revision\n`{bad[5]}`' not in contents
+    assert json.dumps({'path': 'src.py', 'revision': bad[5], 'source': 'value function'}) in contents
+    blob = git(repo, 'rev-parse', f'{bad[5]}:src.py')
+    for entry in reviews:
+        row = next(row for row in entry[4]['cited_source_continuity'] if row['path'] == 'src.py')
+        assert row['cited_revision'] == bad[5] and row['candidate_revision'] == candidate
+        assert row['ancestor'] is True and row['status'] == 'unchanged'
+        assert row['cited_blob'] == row['candidate_blob'] == blob
+        assert row['cited_mode'] == row['candidate_mode'] == '100644'
+
+
+@pytest.mark.parametrize('case', ['inherited', 'json-source', 'duplicate', 'source-to-prose'])
+def test_generation_accepts_inherited_prose_and_structured_source_text(repo, tmp_path, case):
+    spec_path = 'openspec/specs/application/spec.md'
+    old = git(repo, 'rev-parse', 'HEAD')
+    legacy = f'Previously recorded task input revision `{old}`.\n'
+    if case == 'source-to-prose':
+        legacy = json.dumps({'path': 'src.py', 'revision': old, 'source': legacy.strip()}) + '\n'
+    if case in {'inherited', 'duplicate', 'source-to-prose'}:
+        spec = repo / spec_path
+        spec.parent.mkdir(parents=True, exist_ok=True)
+        spec.write_text(legacy)
+        git(repo, 'add', spec_path)
+        git(repo, 'commit', '-qm', 'previously recorded prose')
+        git(repo, 'update-ref', 'refs/remotes/origin/main', git(repo, 'rev-parse', 'HEAD'))
+    observed = git(repo, 'rev-parse', 'HEAD')
+    calls = []
+
+    class AgentWithCompatibleText(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            kind = job['payload']['kind']
+            calls.append((kind, job['attempt'], job['payload']))
+            if kind == 'generate_spec' and case in {'inherited', 'duplicate', 'source-to-prose'}:
+                (repo / spec_path).unlink()
+                (repo / spec_path).parent.rmdir()
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if kind == 'generate_spec':
+                spec = repo / spec_path
+                if case in {'inherited', 'duplicate', 'source-to-prose'}:
+                    extra = legacy if case == 'duplicate' and job['attempt'] == 1 else ''
+                    prefix = (f'Previously recorded task input revision `{old}`.\n'
+                              if case == 'source-to-prose' and job['attempt'] == 1 else legacy)
+                    spec.write_text(prefix + spec.read_text() + '\n' + extra)
+                else:
+                    citation = {'path': 'src.py', 'revision': observed,
+                                'source': f'task input revision `{observed}` inspected value'}
+                    spec.write_text(spec.read_text() + '\n' + json.dumps(citation) + '\n')
+            return result
+
+    snapshot, _, _ = run(repo, tmp_path, agent=AgentWithCompatibleText())
+    expected = [1, 2] if case in {'duplicate', 'source-to-prose'} else [1]
+    assert [attempt for kind, attempt, _ in calls if kind == 'generate_spec'] == expected, snapshot
+    assert len([payload for kind, _, payload in calls if kind == 'review_spec']) == 2, snapshot

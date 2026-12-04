@@ -2,6 +2,40 @@
 
 Status: implemented for specification review (2026-12-01).
 
+## Generation handoff
+
+When a generated OpenSpec document attributes an observation to a Git revision,
+write a JSON citation object for each cited file. Use the actual repository
+`path` and the full immutable `revision` for that observation. The optional
+`source` describes what was inspected. For example,
+`{"path":"app.py","revision":"<full task input SHA>","source":"request routing"}`.
+
+A proposal can mention an earlier task input in prose even though its actual
+source files are unchanged. The review context only receives continuity for
+recognized citation objects. Before committing a generated proposal, check its
+added or edited OpenSpec text for the explicit prose form `task input revision`
+followed by a full SHA, including a backticked SHA or a line break. Report the
+document path and starting line when an occurrence appears outside a recognized
+citation object. Retain legacy occurrences when their full lines match the
+parent. When the draft edits surrounding text on those lines, it must cite its
+source in the supported form.
+Ordinary prose and hashes without that marker have no citation authority.
+
+The controller rejects a flagged proposal before scheduling review and gives
+the reason to the next generation attempt on the same input. Retries use the
+existing job, time and budget limits. On exhaustion the finding remains
+inconclusive. Mentat never guesses a path or revision from prose. Review still
+uses the existing citation validation, context limits, and independent approval.
+
+Use a model-free Git fixture with a base, an intermediate input revision and a
+review candidate. Require the prose proposal to trigger a generation retry,
+then require the corrected citations to reach both reviewers and produce
+`unchanged` only for matching regular-file blobs and modes with proven ancestry.
+Keep invalid or ambiguous citations unverified. Run the focused specification
+and citation tests, `scripts/verify` and the dedicated `scripts/verify-worker`
+gate on the final revision. The pinned external CLI replay is separate trial
+evidence.
+
 ## Problem
 
 A specification generator writes citation objects in `openspec/specs/**/spec.md` prose, for example
