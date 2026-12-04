@@ -1114,9 +1114,19 @@ class Coordinator:
                     "source_evidence": job["payload"]["evidence"],
                 },
             }
-        if kind in {"pre_review_checks", "final_checks"}:
+        if kind in {"pre_review_checks", "final_checks", "audit_configured_checks"}:
             head = job["payload"]["target_head"]
-            commands = self._check_plan(job["payload"].get("commands", []))
+            audit_checks = kind == "audit_configured_checks"
+            commands = self._check_plan([] if audit_checks else job["payload"].get("commands", []))
+            if audit_checks:
+                if (set(job["payload"]) != {"kind", "target_head"}
+                        or not autonomy_audit.enabled(self, job["payload"])
+                        or not commands or self.store.source_head_fenced(self.session_id, head)):
+                    raise ValueError("invalid configured Audit check scope")
+                reviewed = self.store.snapshot(self.session_id)["events"]
+                if (not any(event["kind"] == "fas_reviewed" and event["payload"].get("head") == head
+                            for event in reviewed) or self._review_composition(head)["checkpoint"] != head):
+                    raise ValueError("configured Audit checks require the accepted specification head")
             checks = []
             for argv in commands:
                 if self.stop.is_set() or self.clock() >= deadline:
@@ -1129,13 +1139,20 @@ class Coordinator:
                     raise ValueError("invalid verification command")
                 trusted = argv == ["scripts/verify-worker"] and argv in self.mandatory_worker_checks
                 options = {"trusted_checker": True} if trusted else {}
-                result = self.worker.run(
-                    self.repo,
-                    head,
-                    argv,
-                    timeout_seconds=min(600, max(1, int(deadline - self.clock()))),
-                    **options,
-                )
+                try:
+                    result = self.worker.run(
+                        self.repo,
+                        head,
+                        argv,
+                        timeout_seconds=min(600, max(1, int(deadline - self.clock()))),
+                        **options,
+                    )
+                except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
+                    if not audit_checks:
+                        raise
+                    result = {"status": "incomplete", "reason": str(exc)}
+                if audit_checks and not isinstance(result, dict):
+                    result = {"status": "incomplete", "reason": "invalid worker result"}
                 checks.append(
                     {
                         "head": head,
@@ -1154,6 +1171,12 @@ class Coordinator:
                         "returncode": result.get("returncode"),
                     }
                 )
+            if audit_checks:
+                return {"status": "succeeded", "evidence": {
+                    "method": "local-audit-configured-checks",
+                    "status": "passed" if all(check["status"] == "passed" for check in checks) else "incomplete",
+                    "head": head, "base": session["base"], "checks": checks,
+                }}
             repair = job["payload"].get("repair")
             repair_check = None
             if repair is not None:
@@ -2939,6 +2962,10 @@ class Coordinator:
                 + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required." + autonomy_spec_scope.INTENT_QUESTION_INSTRUCTION
             )
         if kind == "generate_verification":
+            if autonomy_audit.enabled(self, job["payload"]):
+                common += ("Identify missing claim proof coverage as a gap and proceed with verification generation; "
+                           "formal contracts remain owned by specification generation and its reviewers. "
+                           "Unresolved intent, suspected defects, or missing capabilities needed for verification may still require deferral. ")
             return (
                 common
                 + "Inspect CAS/FAS. Add isolated verification artifacts only under .mentat/verification/ or verification/. Preserve statements and assumptions; expose unsupported semantic connections. Controller-owned counterexample cases are supplied in mandatory source contracts and checked automatically; do not request a redundant command. For each additional executable command use {argv:[nonempty strings],claim_ids:[UUIDs],method:string}. Include prerequisites. Do not rewrite application to ease verification."
@@ -3008,6 +3035,14 @@ class Coordinator:
         if "evidence" in outcome:
             evidence = {"id": record_id("evidence"), "job_id": job["id"], **outcome["evidence"]}
             self.store.put_record(self.session_id, "evidence", evidence)
+            if kind == "audit_configured_checks":
+                if evidence.get("status") != "passed":
+                    self.store.put_record(self.session_id, "finding", {
+                        "id": record_id("audit-configured-gap"), "status": "inconclusive", "loop": job["loop"],
+                        "summary": "Configured Audit checks did not pass on the accepted specification commit",
+                        "evidence_id": evidence["id"],
+                    })
+                return
             if kind in {"pre_review_checks", "final_checks"}:
                 reviewed = [
                     event["payload"]
@@ -3755,6 +3790,9 @@ class Coordinator:
                     end_correction_scope=True,
                 )
                 return
+            if autonomy_audit.enabled(self, job["payload"]) and self._check_plan([]):
+                audit_payload = {"kind": "audit_configured_checks", "target_head": proposal["head"]}
+                self._enqueue("ivl", "verifier", "audit.configured." + proposal["head"], audit_payload)
             human = job["payload"].get("human_feedback")
             verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "")
             self._enqueue(

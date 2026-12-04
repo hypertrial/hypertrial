@@ -226,3 +226,131 @@ def test_source_reproduction_requires_an_established_requirement_and_no_changes(
         preparation({**result, 'summary': json.dumps({**descriptor, 'requirement_id': 'uncertain'})}, scope)
     with pytest.raises(ValueError):
         preparation({**result, 'summary': json.dumps({**descriptor, 'contract': {**contract, 'argv': ['sh']}})}, scope)
+
+
+@pytest.mark.parametrize('worker_mode', ['pass', 'failure', 'wrong-revision', 'unavailable'])
+def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_path, monkeypatch, worker_mode):
+    suite_passes = worker_mode != 'failure'
+    from mentat.autonomy import default_config
+    from mentat.autonomy_runtime import accept_answer
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    (repo / 'boarding.py').write_text('def released(count):\n    return count >= 2\n')
+    (repo / 'test_existing.py').write_text(
+        'import unittest\nfrom boarding import released\nclass TestExisting(unittest.TestCase):\n'
+        f'    def test_boarding(self):\n        self.assert{("True" if suite_passes else "False")}(released(2))\n')
+    command = ['python3', '-m', 'unittest', 'discover']
+    config = default_config(repo)
+    config.update(local_checks=[command, command], worker_checks=[], source_checks=[], auto_merge=False)
+    (repo / '.mentat').mkdir()
+    (repo / '.mentat/workspace.json').write_text(json.dumps(config))
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'configured source')
+    base = git(repo, 'rev-parse', 'HEAD')
+    identity = {'base': base, 'request_id': 'configured-audit', 'repair_paths': ()}
+    store = Store(tmp_path / 'state/state.db')
+    policy = {'schema_version': 2, 'repo': str(repo.resolve()),
+              'mandatory_local_checks': [command, command], 'mandatory_worker_checks': [],
+              'mandatory_source_checks': [], 'model': 'gpt-6.1-terra', 'reasoning_effort': 'high',
+              'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3,
+              'local_trial': identity}
+    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    from mentat import source_verify
+
+    frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
+    monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
+
+    class DeferringAgent(AuditAgent):
+        def __init__(self):
+            super().__init__('native')
+            self.claim_id = str(uuid.uuid4())
+
+        def run(self, repo, job, output, *, timeout_seconds):
+            kind = job['payload']['kind']
+            if kind == 'generate_verification':
+                self.calls.append((kind, job['payload']))
+                answer = {'schema_version': 1, 'decision': 'defer', 'summary': 'Unresolved test capability',
+                          'requirements': [], 'claims': [], 'findings': [], 'defects': [],
+                          'verification_requests': [{'argv': ['never-run-generator-command'],
+                                                     'claim_ids': [], 'method': 'test'}],
+                          'changes': [{'path': 'verification/untrusted.py', 'operation': 'write',
+                                       'content': 'raise RuntimeError("never run")\n'}]}
+                result, audit = accept_answer(job['payload'], json.dumps(answer), output)
+                return {'status': 'succeeded', 'session_id': job['id'], 'result': result, **audit}
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if kind == 'generate_spec':
+                path = repo / '.mentat/fas.json'
+                fas = json.loads(path.read_text())
+                fas['claims'].append({'id': self.claim_id, 'requirement_ids': [self.requirement_id],
+                    'statement': 'Two riders may board', 'assumptions': [],
+                    'formal_meaning': 'unattempted', 'status': 'unattempted'})
+                path.write_text(json.dumps(fas))
+            return result
+
+    class DenyRemote(NoRemote):
+        def publish(self, *args, **kwargs):
+            pytest.fail('read-only audit attempted publication')
+
+        def merge(self, *args, **kwargs):
+            pytest.fail('read-only audit attempted merge')
+
+    class ControlledWorker(NativeWorker):
+        def run(self, repo, revision, argv, *, timeout_seconds):
+            if worker_mode == 'unavailable':
+                self.calls.append((revision, argv))
+                raise OSError('worker unavailable')
+            result = super().run(repo, revision, argv, timeout_seconds=timeout_seconds)
+            if worker_mode == 'wrong-revision':
+                result['revision'] = base
+            return result
+
+    agent, worker = DeferringAgent(), ControlledWorker()
+    coordinator = Coordinator(repo, store, agent, worker, DenyRemote(), local_trial=identity)
+    snapshot = coordinator.run()
+    assert len([1 for kind, _ in agent.calls if kind == 'review_spec']) == 2
+    spec_reviews = [row for row in snapshot['decisions'] if row['review_kind'] == 'review_spec']
+    assert len(spec_reviews) == 2 and all(row['decision'] == 'accept' for row in spec_reviews)
+    assert len({row['reviewer_id'] for row in spec_reviews}) == 2
+    assert len([1 for kind, _ in agent.calls if kind == 'generate_verification']) == 1
+    assert not [kind for kind, _ in agent.calls if kind in {'review_verification', 'investigate_defect'}]
+    reviewed = [e for e in snapshot['events'] if e['kind'] == 'fas_reviewed']
+    assert len(reviewed) == 1
+    checkpoint = reviewed[0]['payload']['head']
+    assert checkpoint != base
+    enqueued = [event['payload']['payload']['kind'] for event in snapshot['events']
+                if event['kind'] == 'job_enqueued']
+    assert enqueued.index('audit_configured_checks') < enqueued.index('generate_verification')
+    assert worker.calls == [(checkpoint, command)]
+    jobs = [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
+    assert len(jobs) == 1 and jobs[0]['status'] == 'succeeded'
+    evidence = next(row for row in snapshot['evidence'] if row.get('method') == 'local-audit-configured-checks')
+    assert evidence['base'] == base and evidence['head'] == checkpoint
+    assert evidence['status'] == ('passed' if worker_mode == 'pass' else 'incomplete')
+    assert 'check_key' not in evidence
+    assert len(evidence['checks']) == 1
+    check = evidence['checks'][0]
+    assert check['command'] == command and check['head'] == checkpoint
+    if worker_mode == 'unavailable':
+        assert 'worker unavailable' in check['worker_result']['reason']
+    else:
+        assert check['worker_result']['revision'] == (base if worker_mode == 'wrong-revision' else checkpoint)
+        assert check['worker_result']['returncode'] == (0 if suite_passes else 1)
+        assert 'Ran 1 test' in check['worker_result']['stderr']
+    assert check['status'] == ('passed' if worker_mode == 'pass' else 'incomplete')
+    if worker_mode != 'pass':
+        assert any(row['status'] == 'inconclusive' and row.get('evidence_id') == evidence['id']
+                   for row in snapshot['findings'])
+    claim = next(row for row in snapshot['claims'] if row['id'] == agent.claim_id)
+    assert 'formal_contract' not in claim and claim['status'] != 'established-within-scope'
+    assert any(e['kind'] == 'formal_gaps' and agent.claim_id in e['payload']['claim_ids']
+               for e in snapshot['events'])
+    assert snapshot['session']['status'] == 'blocked'
+    generation = next(job for job in snapshot['jobs'] if job['payload']['kind'] == 'generate_verification')
+    assert generation['outcome']['result']['decision'] == 'defer'
+    assert generation['outcome']['discarded_changes'] == ['verification/untrusted.py']
+    assert git(repo, 'ls-tree', '-r', '--name-only', checkpoint, '--', 'verification/untrusted.py') == ''
+    assert git(repo, 'rev-parse', 'HEAD') == base and git(repo, 'status', '--porcelain') == ''

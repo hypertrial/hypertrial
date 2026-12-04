@@ -28,6 +28,14 @@ and empty `changes`. The job succeeds on its first attempt and is not retried. A
 deferral records an `inconclusive` finding; claims stay unresolved and nothing is published from it.
 The retained artifact shows why. Reviewer answers that propose changes are retained and rejected.
 Malformed answers remain failed runs without artifacts.
+
+In read-only local Audit, the controller queues the pinned native checks as soon as the final
+specification batch is accepted. The checks run on that accepted commit even when verification
+generation defers. Their results appear as `local-audit-configured-checks` evidence in the retained
+session, and an unsuccessful run leaves a gap. Candidate checks still run on the proposed commit.
+The Audit generator reports missing claim proofs and can propose additional executable checks.
+Only a reviewed specification can supply formal contracts.
+
 With `--agent-backend codex`, the private `codex-events.jsonl` keeps the raw Codex event stream, which can
 also contain the original answer text; `codex-result.json` holds only the stripped result.
 Responses are checked against the requested model; a different model fails the job.
