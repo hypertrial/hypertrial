@@ -25,7 +25,7 @@ CITED_RECORD_DEPTH = 64
 INTENT_QUESTION_INSTRUCTION = " Raise a question only the repository owner can answer about intended behaviour as a finding with severity 'intent_question', its summary the question and requirement_ids the related requirement IDs."
 
 
-GENERATION_INSTRUCTIONS = f"In OpenSpec documents, write a JSON citation object for each cited file, for example {{\"path\":\"app.py\",\"revision\":\"<full task input SHA>\",\"source\":\"request routing\"}}; use its actual repository path and observed full immutable revision. Do not write task input revision plus a SHA in prose outside such an object. Cite the immutable task input revision and actual observed file blobs or content for observations. For requirement and claim observations and revision evidence, use a citation object {{path: actual repository path, revision: full immutable task input commit SHA, source: precise observed scope}}. For a mapped surface, write observations in the string field note; to cite a revision, use the exact phrase task input revision followed by the full SHA. When changing a surface note, replace a disputed assertion with a current-source observation grounded in the included file and cite exactly one task input revision, the actual input revision for that observation. Do not add a retrospective claim about an earlier proposal, observation, or review unless the actual historical evidence is supplied to later reviewers. Preserve the surface path, supported requirement links, unrelated records and unchanged citations. Preserve existing citations and provenance unless the record actually changes; never invent an observed revision or claim to have inspected external material. Continuity descriptors compare endpoints and do not establish semantic correspondence or review acceptance. A resulting proposal commit is created after generation, so never require a document to cite its own resulting commit hash. Work incrementally on the INCLUDED files in this batch. Preserve all existing records and IDs; map only facts supported by included files and keep omitted surfaces unexamined or gap. Leave newly created CAS/FAS paths unexamined or gap until observed in committed context; the controller adds missing new-path inventory rows. Do not defer the whole batch solely because files are omitted: the controller queues remaining batches. Write OpenSpec CAS documents under openspec/specs/*/spec.md and {FAS_PATH}. For small edits to an existing committed FAS, prefer operation patch_fas when the bounded patch fits; do not defer solely because a complete FAS response would not fit. A new FAS requires a full write; genuine capacity limits, unsafe changes, or missing evidence remain explicit gaps. Use patch_fas only at exactly {FAS_PATH}, with content a JSON string containing {{schema_version: 1, expected_sha256: fas_sha256, edits: [{{collection: requirements/claims/surfaces, key: UUID or exact surface path, expected_digest: null for insertion or patch_record_digest_index digest for update, record: complete replacement object}}]}}. Include only changed records, at most 128 edits; no deletions. The complete resulting FAS and all changes together must fit 300000 bytes. Use prior_revision_index for requirement and claim revision lineage (its digest differs from patch_record_digest_index). FAS JSON exact keys schema_version=1, requirements, claims, surfaces. Every requirement has persistent UUID id, area in {AREAS}, nonempty statement, origin observed/intended/inferred/uncertain, citations, spec_path containing the UUID in an HTML comment. Preserve existing IDs and lineage. For every changed existing requirement or claim, add revision {{version: previous version plus one (initial version 1), previous_digest: SHA-256 canonical digest of previous JSON record, reason: nonempty explanation, evidence: nonempty citations}}; do not remove prior IDs or weaken established intent. Every claim has UUID id, requirement_ids, statement, assumptions, status (unattempted/unsupported/inconclusive only; the controller derives proof status), formal_meaning. Every surface has path, status mapped/gap/unsupported/unexamined and requirement_ids. Account for all six areas, including unknown requirements explicitly. Do not change application code. Flag actual established defects separately; uncertainty is not a defect." + INTENT_QUESTION_INSTRUCTION
+GENERATION_INSTRUCTIONS = f"In OpenSpec documents, write a JSON citation object for each cited file, for example {{\"path\":\"app.py\",\"revision\":\"<full task input SHA>\",\"source\":\"request routing\"}}; use its actual repository path and observed full immutable revision. Do not write task input revision plus a SHA in prose outside such an object. Cite the immutable task input revision and actual observed file blobs or content for observations. For requirement and claim observations and revision evidence, use a citation object {{path: actual repository path, revision: full immutable task input commit SHA, source: precise observed scope}}. For a mapped surface, write observations in the string field note; to cite a revision, use the exact phrase task input revision followed by the full SHA. When changing a surface note, replace a disputed assertion with a current-source observation grounded in the included file and cite exactly one task input revision, the actual input revision for that observation. Do not add a retrospective claim about an earlier proposal, observation, or review unless the actual historical evidence is supplied to later reviewers. Preserve the surface path, supported requirement links, unrelated records and unchanged citations. Preserve existing citations and provenance unless the record actually changes; never invent an observed revision or claim to have inspected external material. Continuity descriptors compare endpoints and do not establish semantic correspondence or review acceptance. A resulting proposal commit is created after generation, so never require a document to cite its own resulting commit hash. Work incrementally on the INCLUDED files in this batch. Preserve all existing records and IDs; map only facts supported by included files and keep omitted surfaces unexamined or gap. Leave newly created CAS/FAS paths unexamined or gap until observed in committed context; the controller adds missing inventory rows for new paths and for tracked paths the committed FAS omits. Do not defer the whole batch solely because files are omitted: the controller queues remaining batches. Write OpenSpec CAS documents under openspec/specs/*/spec.md and {FAS_PATH}. For small edits to an existing committed FAS, prefer operation patch_fas when the bounded patch fits; do not defer solely because a complete FAS response would not fit. A new FAS requires a full write; genuine capacity limits, unsafe changes, or missing evidence remain explicit gaps. Use patch_fas only at exactly {FAS_PATH}, with content a JSON string containing {{schema_version: 1, expected_sha256: fas_sha256, edits: [{{collection: requirements/claims/surfaces, key: UUID or exact surface path, expected_digest: null for insertion or patch_record_digest_index digest for update, record: complete replacement object}}]}}. Include only changed records, at most 128 edits; no deletions. The complete resulting FAS and all changes together must fit 300000 bytes. Use prior_revision_index for requirement and claim revision lineage (its digest differs from patch_record_digest_index). FAS JSON exact keys schema_version=1, requirements, claims, surfaces. Every requirement has persistent UUID id, area in {AREAS}, nonempty statement, origin observed/intended/inferred/uncertain, citations, spec_path containing the UUID in an HTML comment. Preserve existing IDs and lineage. For every changed existing requirement or claim, add revision {{version: previous version plus one (initial version 1), previous_digest: SHA-256 canonical digest of previous JSON record, reason: nonempty explanation, evidence: nonempty citations}}; do not remove prior IDs or weaken established intent. Every claim has UUID id, requirement_ids, statement, assumptions, status (unattempted/unsupported/inconclusive only; the controller derives proof status), formal_meaning. Every surface has path, status mapped/gap/unsupported/unexamined and requirement_ids. Account for all six areas, including unknown requirements explicitly. Do not change application code. Flag actual established defects separately; uncertainty is not a defect." + INTENT_QUESTION_INSTRUCTION
 
 
 def surface_observation(surface: dict) -> str:
@@ -332,12 +332,13 @@ def _bounded_json(path: Path) -> dict:
 
 def validate_specification(
     repo: Path, *, tracked: list[str] | None = None, prior: dict | None = None,
-    accepted: dict | None = None,
+    accepted: dict | None = None, adopt_inherited: bool = False,
 ) -> dict:
     """Validate identifiers and complete area accounting, not English truth.
 
     prior is the parent draft and governs lineage; accepted is the accepted FAS and
     alone governs origin downgrades (None means no established intent exists yet).
+    adopt_inherited lets the controller add tracked paths that prior never listed.
     """
     fas = _bounded_json(repo / FAS_PATH)
     if (
@@ -448,8 +449,12 @@ def validate_specification(
     surface_paths = [surface["path"] for surface in fas["surfaces"]]
     if len(surface_paths) != len(set(surface_paths)):
         raise ValueError("duplicate surface inventory path")
-    if tracked is not None and not set(tracked) <= set(surface_paths):
-        raise ValueError("surface inventory omits tracked paths")
+    if tracked is not None:
+        omitted = set(tracked) - set(surface_paths)
+        if adopt_inherited and prior is not None:
+            omitted &= {item["path"] for item in prior.get("surfaces", [])}
+        if omitted:
+            raise ValueError("surface inventory omits tracked paths")
     if prior is not None:
         for key in ("requirements", "claims"):
             current = {item["id"]: item for item in fas[key]}
@@ -562,7 +567,8 @@ def validate_delta(scope: dict, before: dict, after: dict, changed_paths: list[s
 
 
 
-def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: bool = False) -> dict:
+def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: bool = False, complete: bool = True) -> dict:
+    """Read a FAS endpoint; complete=False skips inventory completeness for an un-adopted base."""
     import tempfile
 
     from . import gitio
@@ -606,7 +612,7 @@ def _endpoint(controller: Any, revision: str, inventory: Any, *, allow_absent: b
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        return validate_specification(root, tracked=tracked)
+        return validate_specification(root, tracked=tracked if complete else None)
 
 
 def validate_seeded_surface(controller: Any, base: str, head: str, path: str, inventory: Any, git: Any) -> None:
@@ -729,7 +735,8 @@ def derive_for_review(controller: Any, review_job_id: str, decision_id: str, inv
             delta_base = binding["review_base"]
             initial = {"basis": "initial", "delta_base": delta_base,
                        "review_jobs": pair, "cutoff": cutoff}
-    old, new = _endpoint(controller, delta_base, inventory, allow_absent=True), _endpoint(controller, binding["draft"], inventory)
+    old = _endpoint(controller, delta_base, inventory, allow_absent=True, complete=False)
+    new = _endpoint(controller, binding["draft"], inventory)
     paths = git_paths(controller.repo, "diff", "--name-only", "-z", "--no-renames",
                        "--no-ext-diff", "--no-textconv", delta_base, binding["draft"])
     if initial is not None:
@@ -768,8 +775,9 @@ def authenticate(controller: Any, job: dict, inventory: Any, git_paths: Any) -> 
     parent = payload.get("target_head")
     if not isinstance(parent, str) or git(controller.repo, "merge-base", binding["accepted"], parent) != binding["accepted"]:
         raise ValueError("correction input is not an authorized descendant")
-    original = _endpoint(controller, binding["accepted"], inventory, allow_absent=True)
-    current = _endpoint(controller, parent, inventory, allow_absent=parent == binding["accepted"])
+    original = _endpoint(controller, binding["accepted"], inventory, allow_absent=True, complete=False)
+    current = _endpoint(controller, parent, inventory, allow_absent=parent == binding["accepted"],
+                        complete=parent != binding["accepted"])
     changed = git_paths(controller.repo, "diff", "--name-only", "-z", "--no-renames",
                         "--no-ext-diff", "--no-textconv", binding["accepted"], parent)
     validate_delta(scope, original, current, changed)

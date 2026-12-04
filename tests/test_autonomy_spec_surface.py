@@ -9,6 +9,7 @@ from test_autonomy import Agent, GitHub, Worker, _valid_publication_spec, git
 from test_autonomy import repo as repo
 from test_autonomy_bootstrap import _setup
 
+from mentat import autonomy_spec_scope
 from mentat.autonomy import Coordinator
 from mentat.autonomy_state import Store
 
@@ -118,6 +119,33 @@ def test_scoped_run_rejects_gitlink_change_hidden_by_diff_config(seeded):
         Coordinator(repo, store, Agent(), Worker(), GitHub()).run(spec_surface='src.py')
     with closing(store._connect()) as db:
         assert db.execute('SELECT count(*) FROM sessions').fetchone()[0] == 0
+
+
+def test_scoped_generation_adopts_nothing_over_incomplete_committed_fas(seeded, monkeypatch):
+    repo, store, _, _, _ = seeded
+    # The seeded check rejects an incomplete committed inventory before any job, so stub it
+    # to reach the generation guard, which must still reject the same inventory.
+    monkeypatch.setattr(autonomy_spec_scope, 'validate_seeded_surface', lambda *args: None)
+    fas_path = repo / '.mentat/fas.json'
+    fas = json.loads(fas_path.read_text())
+    fas['surfaces'] = [row for row in fas['surfaces'] if row['path'] != '.mentat/workspace.json']
+    fas_path.write_text(json.dumps(fas))
+    git(repo, 'commit', '-qam', 'committed inventory omits workspace')
+    head = git(repo, 'rev-parse', 'HEAD')
+
+    class NoChangeAgent(Agent):
+        def run(self, worktree, job, output, *, timeout_seconds):
+            if job['payload']['kind'] == 'generate_spec':
+                return {'status': 'succeeded', 'session_id': job['id'], 'result': {
+                    'decision': 'accept', 'summary': 'No changes', 'findings': [],
+                    'verification_requests': [], 'changes': []}}
+            return super().run(worktree, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot = Coordinator(repo, store, NoChangeAgent(), Worker(), GitHub()).run(spec_surface='src.py')
+    assert any('surface inventory omits tracked paths' in f.get('summary', '') for f in snapshot['findings'])
+    assert not any(j['payload']['kind'] == 'review_spec' for j in snapshot['jobs'])
+    assert git(repo, 'rev-parse', 'HEAD') == head
+    assert git(repo, 'status', '--porcelain') == ''
 
 
 def test_scoped_bootstrap_is_atomic_and_resume_retains_selection(seeded, monkeypatch):

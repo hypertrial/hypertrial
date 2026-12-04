@@ -1269,7 +1269,8 @@ class Coordinator:
             autonomy_spec_scope.validate_live_frontier(self, correction_scope, parent)
             tracked_input = [item["path"] for item in inventory(self.repo, parent)]
             if FAS_PATH in tracked_input:
-                validate_specification(worktree, tracked=tracked_input)
+                # The accepted base may be un-adopted; its gaps are adopted by this generation.
+                validate_specification(worktree, tracked=None if parent == correction_scope["binding"]["accepted"] else tracked_input)
             elif parent != correction_scope["binding"]["accepted"]:
                 raise ValueError("correction input has no FAS")
         output = self.store.path.parent / "agents" / job["id"] / str(job["attempt"])
@@ -1466,13 +1467,12 @@ class Coordinator:
                 else None
             )
             accepted = autonomy_spec_scope.accepted_fas(self, job["payload"], inventory)
-            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted)
-            # New specification files are also tracked surfaces. Add only missing
-            # newly created paths as explicit gaps; an omitted parent path is an
-            # invalid inventory and was rejected above.
+            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted, adopt_inherited=self.spec_surface is None)
+            # New specification files and tracked paths the committed FAS never listed
+            # become unexamined rows; a path the committed FAS lists was rejected above.
             candidate_paths = set(_git_paths(worktree, "ls-files", "--cached", "-z"))
             surface_paths = {surface["path"] for surface in fas["surfaces"]}
-            added = sorted(candidate_paths - set(tracked) - surface_paths)
+            added = sorted(candidate_paths - surface_paths)
             if added:
                 fas["surfaces"].extend(
                     {"path": path, "status": "unexamined", "requirement_ids": []} for path in added

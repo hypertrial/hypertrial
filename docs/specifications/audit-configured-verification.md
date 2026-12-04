@@ -51,3 +51,14 @@ On `cb532de`, both the passing and failing suite fixtures made zero worker
 calls after the specification was accepted and the generator deferred. The
 regression also exercises a result for the wrong worker revision and an
 unavailable worker, both of which leave inconclusive evidence.
+
+## Implementation evidence
+
+Verified code revision `cf083fe8b69d92ecaa5b162bb4822e158cf10101`. The full record is the local `mentat-verification` Git note on that commit.
+
+- On base `cb532de`, the regression's passing and failing controls both failed because no worker call ran. On the fix, all four cases passed, including a wrong worker revision and an unavailable worker.
+- `.venv/bin/python -m pytest -q -n 0 tests/test_autonomy_audit.py tests/test_autonomy_formal_gaps.py tests/test_autonomy.py::test_generator_deferral_with_changes_is_recorded_without_exhausting_verification` had **62 passed**.
+- `scripts/verify` on macOS passed lint and the Claims Spec check, with **3,211 passed, 53 skipped** in 948.39 seconds.
+- `scripts/verify-worker` on the dedicated Linux aarch64 worker, from the exact Git archive, had **45 passed, zero skips** in 471.66 seconds.
+- A model-free replay of the archived session's accepted specification ran the pinned check on the fixed executor: 63 tests passed with zero provider calls.
+- The pinned application rerun through the CLI ran on later revisions. See [standalone convergence](standalone-convergence.md).

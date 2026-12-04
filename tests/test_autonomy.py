@@ -201,6 +201,23 @@ def test_inventory_rejects_missing_surface(repo, tmp_path):
         validate_specification(worktree, tracked=["missing.py"])
 
 
+def test_inherited_adoption_without_committed_fas_and_other_checks_stay_strict(repo, tmp_path):
+    import shutil
+
+    snapshot, _, _ = run(repo, tmp_path)
+    spec_job = next(j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_spec")
+    worktree = Path(spec_job["outcome"]["worktree"])
+    with pytest.raises(ValueError, match="omits"):
+        validate_specification(worktree, tracked=["missing.py"], adopt_inherited=True)
+    copied = tmp_path / "copied"
+    shutil.copytree(worktree, copied)
+    fas = json.loads((copied / ".mentat/fas.json").read_text())
+    fas["surfaces"].append(dict(fas["surfaces"][0]))
+    (copied / ".mentat/fas.json").write_text(json.dumps(fas))
+    with pytest.raises(ValueError, match="duplicate surface inventory path"):
+        validate_specification(copied, tracked=None, adopt_inherited=True)
+
+
 @pytest.mark.parametrize(
     ("protected", "domain"),
     [
@@ -2396,6 +2413,156 @@ def test_new_surface_gaps_do_not_repair_invalid_parent_inventory(repo, tmp_path,
     )
     assert any(expected in finding.get("summary", "") for finding in snapshot["findings"])
     assert not any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
+
+
+def _commit_fas_omitting_src(repo):
+    # src.py is tracked but the committed FAS omits it, as in an unexamined file commit.
+    spec_path = "openspec/specs/application/spec.md"
+    spec = repo / spec_path
+    spec.parent.mkdir(parents=True)
+    requirements = [
+        {
+            "id": str(uuid.uuid4()),
+            "area": area,
+            "origin": "uncertain",
+            "statement": "Unspecified",
+            "spec_path": spec_path,
+        }
+        for area in AREAS
+    ]
+    spec.write_text("\n".join(item["id"] for item in requirements))
+    listed = [".mentat/workspace.json", ".mentat/fas.json", spec_path]
+    fas = {
+        "schema_version": 1,
+        "requirements": requirements,
+        "claims": [],
+        "surfaces": [{"path": path, "status": "gap", "requirement_ids": []} for path in listed],
+    }
+    (repo / ".mentat/fas.json").write_text(json.dumps(fas))
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "committed inventory omits src.py")
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("drop_listed", [False, True])
+def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_is_dropped(
+    repo, tmp_path, drop_listed
+):
+    _commit_fas_omitting_src(repo)
+
+    class PartialAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                path = repo / ".mentat/fas.json"
+                fas = json.loads(path.read_text())
+                if drop_listed:
+                    fas["surfaces"] = [s for s in fas["surfaces"] if s["path"] != ".mentat/workspace.json"]
+                else:
+                    for surface in fas["surfaces"]:
+                        if surface["path"] == ".mentat/workspace.json":
+                            surface["status"] = "unsupported"
+                path.write_text(json.dumps(fas))
+                return {
+                    "status": "succeeded",
+                    "session_id": job["id"],
+                    "result": {
+                        "decision": "accept",
+                        "summary": "partial inventory",
+                        "findings": [],
+                        "verification_requests": [],
+                    },
+                }
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=PartialAgent())
+    rejected = any(
+        "surface inventory omits tracked paths" in finding.get("summary", "")
+        for finding in snapshot["findings"]
+    )
+    if drop_listed:
+        assert rejected
+        assert not any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
+    else:
+        assert not rejected
+        generation = next(j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_spec")
+        head = generation["outcome"]["head"]
+        published = json.loads(git(repo, "show", f"{head}:.mentat/fas.json"))
+        assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
+        assert any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
+
+
+def test_revision_over_committed_fas_gap_enqueues_retry(repo, tmp_path):
+    _commit_fas_omitting_src(repo)
+    revised = []
+
+    class RevisingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                return {"status": "succeeded", "session_id": job["id"], "result": {
+                    "decision": "accept", "summary": "no change", "findings": [],
+                    "verification_requests": []}}
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "review_spec" and not revised:
+                revised.append(job["id"])
+                result["result"]["decision"] = "revise"
+            return result
+
+    snapshot, _, _ = run(repo, tmp_path, agent=RevisingAgent())
+    assert revised
+    assert not any(
+        "surface inventory omits tracked paths" in f.get("summary", "")
+        for f in snapshot["findings"]
+    )
+    retry = next(
+        j for j in snapshot["jobs"]
+        if j["payload"]["kind"] == "generate_spec" and j["payload"].get("round") == 1
+    )
+    assert retry["outcome"]["status"] == "succeeded", retry["outcome"]
+    published = json.loads(git(repo, "show", f"{retry['outcome']['head']}:.mentat/fas.json"))
+    assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
+
+
+def test_correction_capacity_retry_over_committed_fas_gap_succeeds(repo, tmp_path, monkeypatch):
+    from mentat.autonomy import ReviewContextCapacity
+
+    _commit_fas_omitting_src(repo)
+    revised = []
+
+    class RevisingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                return {"status": "succeeded", "session_id": job["id"], "result": {
+                    "decision": "accept", "summary": "no change", "findings": [],
+                    "verification_requests": []}}
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "review_spec" and not revised:
+                revised.append(job["id"])
+                result["result"]["decision"] = "revise"
+            return result
+
+    # Force the first correction (round 1) to exceed context capacity so it retries from the accepted base.
+    original = Coordinator._source_context
+
+    def forced(self, revision, job):
+        payload = job["payload"]
+        if payload["kind"] == "generate_spec" and "correction_scope" in payload and payload.get("round") == 1:
+            raise ReviewContextCapacity("forced correction capacity", {"src.py"})
+        return original(self, revision, job)
+
+    monkeypatch.setattr(Coordinator, "_source_context", forced)
+    snapshot, _, _ = run(repo, tmp_path, agent=RevisingAgent())
+    assert revised
+    assert not any(
+        "surface inventory omits tracked paths" in f.get("summary", "")
+        for f in snapshot["findings"]
+    )
+    retry = next(
+        j for j in snapshot["jobs"]
+        if j["payload"]["kind"] == "generate_spec" and j["payload"].get("round") == 2
+    )
+    assert retry["outcome"]["status"] == "succeeded", retry["outcome"]
+    published = json.loads(git(repo, "show", f"{retry['outcome']['head']}:.mentat/fas.json"))
+    assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
 
 
 @pytest.mark.parametrize("delete", [False, True])

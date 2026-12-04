@@ -31,3 +31,12 @@ or repair authority from the checker pin.
 - Preserve the worker's existing checker input comparison and run the actual
   protected checker in the dedicated local worker against the matched pin.
 - Run `scripts/verify` and `scripts/verify-worker` on the exact revision.
+
+## Implementation evidence
+
+Verified code revision `9fbe2d53f97f1cfaacdc638737e8570ce8419889`. The full record is the local `mentat-verification` Git note on that commit.
+
+- The baseline local checker policy omitted trusted source provenance. The fixed standalone initializer pins the separate clean executing controller.
+- The formal-gap and protected-policy tests had **71 passed** with the target source on `PYTHONPATH`.
+- The actual `LocalWorker` protected command compared the target checker inputs to the pinned controller revision and ran all **45 protected fixtures with zero skips** in 590.43 seconds.
+- `scripts/verify` and `scripts/verify-worker` on the exact revision passed, with the counts recorded in [the formal handoff evidence](local-audit-formal-handoff.md).
