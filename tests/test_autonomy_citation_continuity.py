@@ -916,3 +916,15 @@ def test_prose_cannot_repair_an_invalid_document_citation(history, tmp_path):
     row = _cited_row(context(repo, tmp_path, head, _eligible(old, old)), 'src.py')
     assert row['status'] == 'unverified'
     assert row['reason'] == 'malformed or ambiguous citation revision'
+
+
+def test_staged_citation_guard_recognizes_the_standalone_marker(history):
+    from mentat.autonomy_spec_scope import staged_citation_feedback
+
+    repo, _, revision, _ = history
+    spec_path = 'openspec/specs/app/spec.md'
+    spec = repo / spec_path
+    spec.parent.mkdir(parents=True)
+    spec.write_text(f'The log displays the subtask input revision `{revision}`.\n')
+    git(repo, 'add', '--', spec_path)
+    assert staged_citation_feedback(repo, [spec_path]) is None

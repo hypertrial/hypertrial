@@ -1,6 +1,6 @@
 # Citations written in OpenSpec documents feed citation continuity
 
-Status: implemented for specification review (2026-12-01).
+Status: implemented for specification generation and review.
 
 ## Generation handoff
 
@@ -13,7 +13,7 @@ write a JSON citation object for each cited file. Use the actual repository
 A proposal can mention an earlier task input in prose even though its actual
 source files are unchanged. The review context only receives continuity for
 recognized citation objects. Before committing a generated proposal, check its
-added or edited OpenSpec text for the explicit prose form `task input revision`
+added or edited OpenSpec text for the standalone phrase `task input revision`
 followed by a full SHA, including a backticked SHA or a line break. Report the
 document path and starting line when an occurrence appears outside a recognized
 citation object. Retain legacy occurrences when their full lines match the

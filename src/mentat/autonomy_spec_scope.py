@@ -194,7 +194,7 @@ def document_citations(text: str, gaps: list[str] | None = None, *, spans: list[
     return list(found.values())
 
 
-_PROSE_REVISION = re.compile(r"task\s+input\s+revision\s+`?[0-9a-fA-F]{40}(?![0-9A-Za-z_])`?")
+_PROSE_REVISION = re.compile(r"\btask\s+input\s+revision\s+`?[0-9a-fA-F]{40}(?![0-9A-Za-z_])`?")
 
 
 def staged_citation_feedback(repo: Path, staged: list[str]) -> str | None:
