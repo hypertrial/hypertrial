@@ -1269,7 +1269,8 @@ class Coordinator:
             autonomy_spec_scope.validate_live_frontier(self, correction_scope, parent)
             tracked_input = [item["path"] for item in inventory(self.repo, parent)]
             if FAS_PATH in tracked_input:
-                validate_specification(worktree, tracked=tracked_input)
+                # The accepted base may be un-adopted; its gaps are adopted by this generation.
+                validate_specification(worktree, tracked=None if parent == correction_scope["binding"]["accepted"] else tracked_input)
             elif parent != correction_scope["binding"]["accepted"]:
                 raise ValueError("correction input has no FAS")
         output = self.store.path.parent / "agents" / job["id"] / str(job["attempt"])

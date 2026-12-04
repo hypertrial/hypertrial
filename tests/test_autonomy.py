@@ -201,6 +201,23 @@ def test_inventory_rejects_missing_surface(repo, tmp_path):
         validate_specification(worktree, tracked=["missing.py"])
 
 
+def test_inherited_adoption_without_committed_fas_and_other_checks_stay_strict(repo, tmp_path):
+    import shutil
+
+    snapshot, _, _ = run(repo, tmp_path)
+    spec_job = next(j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_spec")
+    worktree = Path(spec_job["outcome"]["worktree"])
+    with pytest.raises(ValueError, match="omits"):
+        validate_specification(worktree, tracked=["missing.py"], adopt_inherited=True)
+    copied = tmp_path / "copied"
+    shutil.copytree(worktree, copied)
+    fas = json.loads((copied / ".mentat/fas.json").read_text())
+    fas["surfaces"].append(dict(fas["surfaces"][0]))
+    (copied / ".mentat/fas.json").write_text(json.dumps(fas))
+    with pytest.raises(ValueError, match="duplicate surface inventory path"):
+        validate_specification(copied, tracked=None, adopt_inherited=True)
+
+
 @pytest.mark.parametrize(
     ("protected", "domain"),
     [
@@ -2496,10 +2513,56 @@ def test_revision_over_committed_fas_gap_enqueues_retry(repo, tmp_path):
         "surface inventory omits tracked paths" in f.get("summary", "")
         for f in snapshot["findings"]
     )
-    assert any(
-        j["payload"]["kind"] == "generate_spec" and j["payload"].get("round") == 1
-        for j in snapshot["jobs"]
+    retry = next(
+        j for j in snapshot["jobs"]
+        if j["payload"]["kind"] == "generate_spec" and j["payload"].get("round") == 1
     )
+    assert retry["outcome"]["status"] == "succeeded", retry["outcome"]
+    published = json.loads(git(repo, "show", f"{retry['outcome']['head']}:.mentat/fas.json"))
+    assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
+
+
+def test_correction_capacity_retry_over_committed_fas_gap_succeeds(repo, tmp_path, monkeypatch):
+    from mentat.autonomy import ReviewContextCapacity
+
+    _commit_fas_omitting_src(repo)
+    revised = []
+
+    class RevisingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                return {"status": "succeeded", "session_id": job["id"], "result": {
+                    "decision": "accept", "summary": "no change", "findings": [],
+                    "verification_requests": []}}
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "review_spec" and not revised:
+                revised.append(job["id"])
+                result["result"]["decision"] = "revise"
+            return result
+
+    # Force the first correction (round 1) to exceed context capacity so it retries from the accepted base.
+    original = Coordinator._source_context
+
+    def forced(self, revision, job):
+        payload = job["payload"]
+        if payload["kind"] == "generate_spec" and "correction_scope" in payload and payload.get("round") == 1:
+            raise ReviewContextCapacity("forced correction capacity", {"src.py"})
+        return original(self, revision, job)
+
+    monkeypatch.setattr(Coordinator, "_source_context", forced)
+    snapshot, _, _ = run(repo, tmp_path, agent=RevisingAgent())
+    assert revised
+    assert not any(
+        "surface inventory omits tracked paths" in f.get("summary", "")
+        for f in snapshot["findings"]
+    )
+    retry = next(
+        j for j in snapshot["jobs"]
+        if j["payload"]["kind"] == "generate_spec" and j["payload"].get("round") == 2
+    )
+    assert retry["outcome"]["status"] == "succeeded", retry["outcome"]
+    published = json.loads(git(repo, "show", f"{retry['outcome']['head']}:.mentat/fas.json"))
+    assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
 
 
 @pytest.mark.parametrize("delete", [False, True])

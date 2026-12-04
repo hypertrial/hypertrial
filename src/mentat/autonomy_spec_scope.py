@@ -776,7 +776,8 @@ def authenticate(controller: Any, job: dict, inventory: Any, git_paths: Any) -> 
     if not isinstance(parent, str) or git(controller.repo, "merge-base", binding["accepted"], parent) != binding["accepted"]:
         raise ValueError("correction input is not an authorized descendant")
     original = _endpoint(controller, binding["accepted"], inventory, allow_absent=True, complete=False)
-    current = _endpoint(controller, parent, inventory, allow_absent=parent == binding["accepted"])
+    current = _endpoint(controller, parent, inventory, allow_absent=parent == binding["accepted"],
+                        complete=parent != binding["accepted"])
     changed = git_paths(controller.repo, "diff", "--name-only", "-z", "--no-renames",
                         "--no-ext-diff", "--no-textconv", binding["accepted"], parent)
     validate_delta(scope, original, current, changed)

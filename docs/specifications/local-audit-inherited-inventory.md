@@ -24,6 +24,11 @@ A requested revision of that proposal must still be retried. Deriving the
 reviewed change compares the committed base with the draft, so reading the
 committed base must not fail because its own inventory is incomplete.
 
+A capacity retry of a correction restarts from the accepted base. When that
+base is the correction's own input, it is read without the completeness rule
+and generation adopts the missing paths again. Any other correction input is a
+proposal head and stays strict.
+
 ## Invariants
 
 - A path that the committed FAS lists and the candidate drops is still rejected
