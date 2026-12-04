@@ -1466,13 +1466,12 @@ class Coordinator:
                 else None
             )
             accepted = autonomy_spec_scope.accepted_fas(self, job["payload"], inventory)
-            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted)
-            # New specification files are also tracked surfaces. Add only missing
-            # newly created paths as explicit gaps; an omitted parent path is an
-            # invalid inventory and was rejected above.
+            fas = validate_specification(worktree, tracked=tracked, prior=prior, accepted=accepted, adopt_inherited=True)
+            # New specification files and tracked paths the committed FAS never listed
+            # become unexamined rows; a path the committed FAS lists was rejected above.
             candidate_paths = set(_git_paths(worktree, "ls-files", "--cached", "-z"))
             surface_paths = {surface["path"] for surface in fas["surfaces"]}
-            added = sorted(candidate_paths - set(tracked) - surface_paths)
+            added = sorted(candidate_paths - surface_paths)
             if added:
                 fas["surfaces"].extend(
                     {"path": path, "status": "unexamined", "requirement_ids": []} for path in added

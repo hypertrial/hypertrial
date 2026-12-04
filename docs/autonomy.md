@@ -250,6 +250,10 @@ New verification artifacts receive explicit unexamined inventory entries from th
 controller. This does not establish a requirement link or proof. The complete
 candidate inventory is validated again before publication.
 
+When a specification is generated against a committed FAS, tracked paths that the
+committed FAS never listed receive the same unexamined entries instead of blocking
+generation. A path the committed FAS lists must still appear in the candidate.
+
 Specification corrections reserve the sources needed for the draft under review
 as well. A correction is not asked to edit a mapped observation without receiving
 the corresponding source; genuine capacity uses the same bounded recovery path.

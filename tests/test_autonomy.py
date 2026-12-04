@@ -2398,6 +2398,78 @@ def test_new_surface_gaps_do_not_repair_invalid_parent_inventory(repo, tmp_path,
     assert not any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
 
 
+@pytest.mark.parametrize("drop_listed", [False, True])
+def test_tracked_path_missing_from_committed_fas_is_adopted_unless_listed_path_is_dropped(
+    repo, tmp_path, drop_listed
+):
+    spec_path = "openspec/specs/application/spec.md"
+    spec = repo / spec_path
+    spec.parent.mkdir(parents=True)
+    requirements = [
+        {
+            "id": str(uuid.uuid4()),
+            "area": area,
+            "origin": "uncertain",
+            "statement": "Unspecified",
+            "spec_path": spec_path,
+        }
+        for area in AREAS
+    ]
+    spec.write_text("\n".join(item["id"] for item in requirements))
+    # src.py is tracked but the committed FAS omits it, as in an unexamined file commit.
+    listed = [".mentat/workspace.json", ".mentat/fas.json", spec_path]
+    fas = {
+        "schema_version": 1,
+        "requirements": requirements,
+        "claims": [],
+        "surfaces": [{"path": path, "status": "gap", "requirement_ids": []} for path in listed],
+    }
+    (repo / ".mentat/fas.json").write_text(json.dumps(fas))
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "committed inventory omits src.py")
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
+
+    class PartialAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                path = repo / ".mentat/fas.json"
+                fas = json.loads(path.read_text())
+                if drop_listed:
+                    fas["surfaces"] = [s for s in fas["surfaces"] if s["path"] != ".mentat/workspace.json"]
+                else:
+                    for surface in fas["surfaces"]:
+                        if surface["path"] == ".mentat/workspace.json":
+                            surface["status"] = "unsupported"
+                path.write_text(json.dumps(fas))
+                return {
+                    "status": "succeeded",
+                    "session_id": job["id"],
+                    "result": {
+                        "decision": "accept",
+                        "summary": "partial inventory",
+                        "findings": [],
+                        "verification_requests": [],
+                    },
+                }
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=PartialAgent())
+    rejected = any(
+        "surface inventory omits tracked paths" in finding.get("summary", "")
+        for finding in snapshot["findings"]
+    )
+    if drop_listed:
+        assert rejected
+        assert not any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
+    else:
+        assert not rejected
+        generation = next(j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_spec")
+        head = generation["outcome"]["head"]
+        published = json.loads(git(repo, "show", f"{head}:.mentat/fas.json"))
+        assert {"path": "src.py", "status": "unexamined", "requirement_ids": []} in published["surfaces"]
+        assert any(j["payload"]["kind"] == "review_spec" for j in snapshot["jobs"])
+
+
 @pytest.mark.parametrize("delete", [False, True])
 def test_existing_inventory_is_not_rewritten_for_noop_or_deletion(repo, tmp_path, delete):
     spec_path = "openspec/specs/application/spec.md"
