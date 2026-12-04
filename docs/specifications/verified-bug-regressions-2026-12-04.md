@@ -22,7 +22,9 @@ the private last-report cache. Leave the current report's questions and
 delivered answer evidence scoped to the current session. Preserve the
 existing no-session recovery and unknown-answer checks. Exercise delivered and
 undelivered answers when the next report omits the prior question, with and
-without an intervening report write.
+without an intervening report write. If the run never starts a session,
+its private cache keeps the intervening report's questions and recognized
+questions that are still awaiting delivery.
 
 ## Classify skipped Polaris native tests as incomplete
 

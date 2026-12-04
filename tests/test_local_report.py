@@ -602,6 +602,32 @@ def test_a_rendering_failure_keeps_the_json_and_removes_the_stale_page(checkout,
     assert not (repo / ".mentat" / "report.html").exists()
 
 
+def test_failed_start_keeps_recognized_intent_and_questions_from_an_intervening_report(checkout, tmp_path):
+    repo, sha = checkout
+    cache, run = tmp_path / "cache", tmp_path / "run"
+    cache.mkdir()
+    run.mkdir()
+    prior = {"id": "Q-aaaaaaaaaa", "question": "Require email login?"}
+    newer = {"id": "Q-bbbbbbbbbb", "question": "Require two-factor authentication?"}
+    write_intent(repo, "## Q-aaaaaaaaaa\nUse email only.\n")
+    answers, messages, _ = local_report.owner_answers(repo, {"questions": [prior]})
+    assert prior["id"] in answers
+    # An overlapping session writes a new question after this run reads its answer.
+    (cache / "last-report.json").write_text(json.dumps({"questions": [newer]}))
+    report = local_report.build(None, None, toplevel=repo, head=sha, uncommitted=False, checkout=repo,
+                                snapshot=sha, stop=None, cost=ZERO_COST, gaps=[], answers=answers,
+                                messages=messages, hosts=())
+    local_report.write(report, toplevel=repo, cache=cache, run=run, keep_questions=True,
+                       retained_questions=[prior])
+
+    saved, _ = local_report.previous(cache)
+    assert saved["questions"] == [newer, prior]
+    _, next_messages, gaps = local_report.owner_answers(repo, saved)
+    assert prior["id"] in next_messages and not gaps
+    public = json.loads((repo / ".mentat/report.json").read_text())
+    assert public["questions"] == [] and public["answers_sent"] == []
+
+
 def test_last_report_advances_only_after_the_repository_report_is_written(checkout, tmp_path, monkeypatch):
     repo, _ = checkout
     cache = tmp_path / "state"

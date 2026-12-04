@@ -406,12 +406,11 @@ def write(report: dict[str, Any], *, toplevel: Path, cache: Path, run: Path, kee
     _atomic(run / "report.json", text, 0o600)
     _atomic(mentat / "report.json", text, 0o644)
     last = text  # advanced only once the repository report is in place, so answers match what the owner saw
-    if keep_questions:
-        kept = (previous(cache)[0] or {}).get("questions", [])
-        last = json.dumps({**report, "questions": kept}, indent=2, sort_keys=True) + "\n"
-    elif retained_questions:
-        questions = list(report["questions"])
-        current_ids = {question["id"] for question in questions}
+    if keep_questions or retained_questions:
+        cached = (previous(cache)[0] or {}).get("questions", []) if keep_questions else report["questions"]
+        questions = list(cached)
+        current_ids = {question["id"] for question in questions
+                       if isinstance(question, dict) and isinstance(question.get("id"), str)}
         for question in retained_questions:
             qid = question["id"]
             if qid not in current_ids:
