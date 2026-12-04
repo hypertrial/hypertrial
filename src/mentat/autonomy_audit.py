@@ -8,7 +8,7 @@ from . import autonomy_audit_runtime as native
 from . import gitio
 from .autonomy_config import validate_source_checks
 from .autonomy_runtime import git, git_paths
-from .autonomy_spec_scope import digest
+from .autonomy_spec_scope import INTENT_QUESTION_INSTRUCTION, digest
 from .autonomy_state import ordinary_review_pair, record_digest
 from .canonical import decode_json
 from .project import safe_relative_path
@@ -227,10 +227,49 @@ def _approval(controller: Any, proposal: dict, cohort: str) -> list[dict]:
     return pair
 
 
+def _review_feedback(pair: list[dict]) -> list[dict]:
+    return [
+        {"decision": r["decision"]["decision"], "summary": r["decision"]["summary"][:2000]}
+        for r in sorted(pair, key=lambda entry: entry["item_id"])
+    ]
+
+
+def _revision(controller: Any, revision: dict, scope: dict) -> list[dict]:
+    original = revision["proposal"]
+    if original.get("round", 0) != 0 or original.get("audit_revision"):
+        raise ValueError("Audit reproduction correction is already exhausted")
+    original_scope, _ = _proposal(controller, original)
+    pair = ordinary_review_pair(controller, REVIEW, revision["cohort"], original)
+    if not pair or any(r["decision"]["decision"] not in {"accept", "revise"} for r in pair) or not any(
+        r["decision"]["decision"] == "revise" for r in pair
+    ):
+        raise ValueError("Audit correction lacks an authenticated revision request")
+    rid = original["audit_replay"]["requirement_id"]
+    expected_scope = {**original_scope, "eligible": {rid: original_scope["eligible"][rid]}}
+    if scope != expected_scope or revision.get("rejected_replay") != original["audit_replay"]:
+        raise ValueError("Audit correction inputs changed")
+    return pair
+
+
 def _proposal(controller: Any, proposal: dict) -> tuple[dict, dict]:
     scope = proposal["audit_scope"]
     requirements = _scope(controller, scope)
     replay = proposal["audit_replay"]
+    revision = proposal.get("audit_revision")
+    if revision is not None:
+        old = revision["proposal"]
+        pair = _revision(controller, revision, scope)
+        excluded = {old["author_id"], *old["prior_authors"],
+                    *(r["decision"]["reviewer_id"] for r in pair)}
+        if (proposal.get("round") != 1 or proposal.get("root_item") != old["root_item"]
+                or not excluded <= set(proposal.get("prior_authors", []))):
+            raise ValueError("Audit correction round, root or reviewer exclusions changed")
+        if (replay["kind"] == old["audit_replay"]["kind"]
+                and (replay == old["audit_replay"] if replay["kind"] == "source"
+                     else proposal["audit_artifact"] == old["audit_artifact"])):
+            raise ValueError("Audit correction reused the rejected reproduction")
+    elif proposal.get("round", 0) != 0:
+        raise ValueError("Audit reproduction round lacks a revision request")
     if (
         proposal["parent"] != scope["head"]
         or proposal["audit_artifact"] != _artifact(controller.repo, scope["head"], proposal["head"], replay)
@@ -247,6 +286,23 @@ def authenticate(controller: Any, job: dict) -> None:
     if kind == PREPARE:
         scope = payload["audit_scope"]
         _scope(controller, scope)
+        revision = payload.get("audit_revision")
+        if revision is not None:
+            pair = _revision(controller, revision, scope)
+            original = revision["proposal"]
+            excluded = {original["author_id"], *original["prior_authors"],
+                        *(r["decision"]["reviewer_id"] for r in pair)}
+            requirement = _scope(controller, scope)[original["audit_replay"]["requirement_id"]]
+            approved = [{"id": requirement["id"], "origin": requirement["origin"],
+                         "statement": requirement["statement"][:1600],
+                         "citations": requirement.get("citations", [])[:4]}]
+            if (payload.get("round") != 1 or job["item_id"] != original["root_item"]
+                    or not excluded <= set(payload.get("prior_authors", []))
+                    or payload.get("feedback") != _review_feedback(pair)
+                    or payload.get("approved_requirements") != approved):
+                raise ValueError("Audit correction inputs, identities or round changed")
+        elif payload.get("round", 0) != 0:
+            raise ValueError("Audit correction lacks its revision request")
         if payload["target_head"] != scope["head"]:
             raise ValueError("Audit preparation is not pinned to the original snapshot")
         return
@@ -272,7 +328,9 @@ def prompt(kind: str) -> str:
     if kind == PREPARE:
         return (
             " Prepare one reproduction for the included verification finding, with the original application "
-            "untouched. Select an approved requirement whose documented meaning entails the expected result; "
+            "untouched. When audit_revision is provided, correct the rejected reproduction using both review "
+            "summaries and the supplied rejected test or source contract, and stay within the same requirement. "
+            "Select an approved requirement whose documented meaning entails the expected result; "
             "an inferred arithmetic restatement is not authority. If a native test was requested, prefer it. "
             f"For native reproduction, write exactly one file at {native.TEST_PATH} with operation write. "
             "It must define one unparameterized named unittest or pytest case exercising the real application. "
@@ -285,6 +343,7 @@ def prompt(kind: str) -> str:
             '"inputs":{"arg":"int or bool"},"requires":"...","ensures":"..."}}. '
             "Accept only to submit the artifact for independent review, or defer with an explicit gap. "
             "Do not request executable commands."
+            + INTENT_QUESTION_INSTRUCTION
         )
     if kind == REVIEW:
         return (
@@ -292,7 +351,10 @@ def prompt(kind: str) -> str:
             "and application. Accept only if the case is in the documented domain and a failed assertion or "
             "counterexample would demonstrate the claimed violation. For a test file, verify that it exercises "
             "the real implementation, would pass on conforming behavior, identifies one assertion in the named "
-            "test, and has no unrelated effects. Do not edit or request execution. Defer any ambiguity."
+            "test, and has no unrelated effects. Revise for a correctable defect in the test or contract and "
+            "name the needed correction in summary; "
+            "defer when an owner decision is needed or the issue cannot be corrected. Do not edit or request execution."
+            + INTENT_QUESTION_INSTRUCTION
         )
     return (
         " Independently adjudicate the exact recorded worker evidence against the accepted documented "
@@ -399,7 +461,10 @@ def advance(controller: Any, job: dict, outcome: dict) -> None:
             "author_id": outcome["author_id"], "diff_digest": outcome["diff_digest"],
             "root_item": job["item_id"], "audit_scope": scope,
             "audit_replay": replay, "audit_artifact": artifact, "audit_requirement": requirement,
+            "round": payload.get("round", 0), "prior_authors": payload.get("prior_authors", []),
+            **({"audit_revision": payload["audit_revision"]} if "audit_revision" in payload else {}),
         }
+        _proposal(controller, proposal)
         controller._enqueue_reviewers(job, proposal, REVIEW)
         return
     proposal = payload["proposal"]
@@ -418,7 +483,27 @@ def advance(controller: Any, job: dict, outcome: dict) -> None:
         if not pair:
             return
         if any(r["decision"]["decision"] != "accept" for r in pair):
-            _gap(controller, job, "Independent reviewers did not approve the Audit reproduction")
+            decisions = [r["decision"]["decision"] for r in pair]
+            if (proposal.get("round", 0) == 0 and "revise" in decisions
+                    and all(d in {"accept", "revise"} for d in decisions)):
+                rid = proposal["audit_replay"]["requirement_id"]
+                revised_scope = {**scope, "eligible": {rid: scope["eligible"][rid]}}
+                revision = {
+                    "proposal": proposal, "cohort": payload["review_cohort"],
+                    "rejected_replay": proposal["audit_replay"],
+                }
+                controller._enqueue("ivl", "implementer", proposal["root_item"], {
+                    "kind": PREPARE, "target_head": scope["head"], "audit_scope": revised_scope,
+                    "round": 1, "audit_revision": revision,
+                    "approved_requirements": [{"id": requirement["id"], "origin": requirement["origin"],
+                                               "statement": requirement["statement"][:1600],
+                                               "citations": requirement.get("citations", [])[:4]}],
+                    "feedback": _review_feedback(pair),
+                    "prior_authors": list(dict.fromkeys([*proposal["prior_authors"], proposal["author_id"],
+                        *(r["decision"]["reviewer_id"] for r in pair)])),
+                })
+            else:
+                _gap(controller, job, "Independent reviewers did not approve the Audit reproduction")
             return
         controller._enqueue("ivl", "verifier", "audit.run." + scope["cohort"], {
             "kind": REPRODUCE, "target_head": proposal["head"], "proposal": proposal,

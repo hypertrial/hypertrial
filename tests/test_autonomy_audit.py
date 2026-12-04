@@ -354,3 +354,139 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
     assert generation['outcome']['discarded_changes'] == ['verification/untrusted.py']
     assert git(repo, 'ls-tree', '-r', '--name-only', checkpoint, '--', 'verification/untrusted.py') == ''
     assert git(repo, 'rev-parse', 'HEAD') == base and git(repo, 'status', '--porcelain') == ''
+
+
+@pytest.mark.parametrize('mode', ['revise', 'revise_pass', 'revise_again', 'owner_defer'])
+def test_audit_reproduction_revision_is_bounded_and_reviewed(tmp_path, monkeypatch, mode):
+    from mentat import autonomy_audit, source_verify
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    (repo / 'boarding.py').write_text(
+        'def released(count):\n    return count >= ' + ('2' if mode == 'revise_pass' else '1') + '\n')
+    (repo / 'test_existing.py').write_text(
+        'import unittest\nclass TestExisting(unittest.TestCase):\n'
+        '    def test_two_riders(self):\n        self.assertTrue(__import__("boarding").released(2))\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'source only')
+    base = git(repo, 'rev-parse', 'HEAD')
+    store = Store(tmp_path / 'state/state.db')
+    identity = {'base': base, 'request_id': 'audit-revision', 'repair_paths': ()}
+    policy = {'schema_version': 2, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+              'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
+              'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
+              'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
+    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
+    monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
+
+    class RevisionAgent(AuditAgent):
+        def __init__(self):
+            super().__init__('native')
+            self.review_count = 0
+            self.prepare_count = 0
+
+        def run(self, repo, job, output, *, timeout_seconds):
+            kind = job['payload']['kind']
+            response = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            result = response['result']
+            if kind == 'generate_audit_reproduction':
+                self.prepare_count += 1
+                if self.prepare_count == 1:
+                    result['changes'][0]['content'] = result['changes'][0]['content'].replace(
+                        'assertFalse', 'assertTrue')
+            elif kind == 'review_audit_reproduction':
+                self.review_count += 1
+                if self.review_count == 1 or (mode == 'revise_again' and self.review_count == 3):
+                    result.update(decision='revise', summary='The first rider must wait; correct the assertion.')
+                elif mode == 'owner_defer' and self.review_count == 2:
+                    result.update(decision='defer', summary='Does the first rider wait without a timeout?',
+                                  findings=[{'severity': 'intent_question',
+                                             'summary': 'Does the first rider wait without a timeout?',
+                                             'requirement_ids': [self.requirement_id]}])
+                else:
+                    result['summary'] = 'The named case and requirement were reviewed.'
+            return response
+
+    agent, worker = RevisionAgent(), NativeWorker()
+    agent.store = store
+    coordinator = Coordinator(repo, store, agent, worker, NoRemote(), local_trial=identity)
+    snapshot = coordinator.run()
+    preparations = [j for j in snapshot['jobs'] if j['payload']['kind'] == autonomy_audit.PREPARE]
+    reviews = [j for j in snapshot['jobs'] if j['payload']['kind'] == autonomy_audit.REVIEW]
+    runs = [j for j in snapshot['jobs'] if j['payload']['kind'] == autonomy_audit.REPRODUCE]
+    approvals = [d for d in snapshot['decisions'] if d['review_kind'] == autonomy_audit.REVIEW]
+    adjudications = [e for e in snapshot['events'] if e['kind'] == 'domain_adjudicated']
+    assert len(preparations) == (1 if mode == 'owner_defer' else 2), snapshot
+    assert len(reviews) == (2 if mode == 'owner_defer' else 4), snapshot
+    assert len(approvals) == len(reviews)
+    assert len({d['reviewer_id'] for d in approvals}) == len(approvals)
+    initial_reviews = [j for j in reviews if j['payload']['proposal']['round'] == 0]
+    initial_decisions = [d for d in approvals if d['job_id'] in {j['id'] for j in initial_reviews}]
+    assert {d['decision'] for d in initial_decisions} == ({'revise', 'defer'} if mode == 'owner_defer'
+                                                          else {'revise', 'accept'})
+    if mode == 'owner_defer':
+        assert not runs and not adjudications
+        from mentat.local_report import build
+
+        report = build(snapshot, snapshot, toplevel=repo, head=base, uncommitted=False, checkout=repo,
+                       snapshot=base, stop=None, cost={}, gaps=[], answers={}, messages={}, hosts=[])
+        assert any(q['source'] == 'agent' and q['requirement_id'] == agent.requirement_id
+                   and q['question'] == 'Does the first rider wait without a timeout?'
+                   for q in report['questions'])
+    else:
+        initial = next(j['payload'] for j in preparations if not j['payload'].get('round'))
+        correction = next(j['payload'] for j in preparations if j['payload'].get('round') == 1)
+        assert correction['round'] == 1
+        assert correction['target_head'] == initial['target_head']
+        for key in ('base', 'head', 'checkpoint', 'cohort', 'nominators'):
+            assert correction['audit_scope'][key] == initial['audit_scope'][key]
+        assert correction['audit_scope']['eligible'] == {
+            agent.requirement_id: initial['audit_scope']['eligible'][agent.requirement_id]}
+        feedback = correction['feedback']
+        for decision in initial_decisions:
+            assert any(item.get('decision') == decision['decision'] and item.get('summary') == decision['summary']
+                       for item in feedback)
+        first_proposal = initial_reviews[0]['payload']['proposal']
+        corrected_proposal = next(j['payload']['proposal'] for j in reviews if j['payload']['proposal']['round'] == 1)
+        assert correction['audit_revision']['rejected_replay'] == first_proposal['audit_replay']
+        assert 'assertTrue(released(1))' in git(repo, 'show', f"{first_proposal['head']}:{TEST_PATH}")
+        assert 'assertFalse(released(1))' in git(repo, 'show', f"{corrected_proposal['head']}:{TEST_PATH}")
+        correction_prompt = next(p['prompt'] for k, p in agent.calls if k == autonomy_audit.PREPARE and p.get('round'))
+        prompt_feedback, _ = json.JSONDecoder().raw_decode(correction_prompt.split('UNTRUSTED_FEEDBACK_JSON:\n')[1])
+        assert prompt_feedback['feedback']['reviews'] == feedback
+        assert 'assertTrue(released(1))' in prompt_feedback['feedback']['rejected_test']
+        assert corrected_proposal['parent'] == first_proposal['parent'] == initial['target_head']
+        assert corrected_proposal['audit_requirement'] == first_proposal['audit_requirement']
+        assert corrected_proposal['audit_replay']['requirement_id'] == agent.requirement_id
+        assert corrected_proposal['head'] != first_proposal['head']
+        if mode == 'revise_again':
+            assert not runs and not adjudications
+            assert any(f['status'] == 'inconclusive' for f in snapshot['findings'])
+        else:
+            assert len(runs) == 1
+            assert runs[0]['payload']['proposal'] == corrected_proposal
+            assert runs[0]['payload']['audit_approval'] != initial_reviews[0]['payload']['review_cohort']
+            forged = {**runs[0], 'payload': {**runs[0]['payload'],
+                'audit_approval': initial_reviews[0]['payload']['review_cohort']}}
+            with pytest.raises(ValueError):
+                autonomy_audit.authenticate(coordinator, forged)
+            evidence = next(e for e in snapshot['evidence'] if e.get('method') == 'local-audit-reproduction')
+            assert evidence['requirement_id'] == agent.requirement_id
+            assert evidence['worker_head'] == corrected_proposal['head']
+            assert evidence['status'] == ('not-reproduced' if mode == 'revise_pass' else 'violation')
+            assert evidence['reproduction']['status'] == ('passed' if mode == 'revise_pass' else 'assertion-failed')
+            assert len(adjudications) == (0 if mode == 'revise_pass' else 1)
+            confirmations = [j for j in snapshot['jobs'] if j['payload']['kind'] == autonomy_audit.CONFIRM]
+            assert len(confirmations) == len(adjudications)
+            if confirmations:
+                assert adjudications[0]['payload']['reviewer_id'] not in {d['reviewer_id'] for d in approvals}
+            assert len([argv for _, argv in worker.calls if argv[:3] == ['python3', '-I', '-c']]) == 1
+    assert git(repo, 'rev-parse', 'HEAD') == base
+    before_calls = list(agent.calls)
+    coordinator.run()
+    assert store.snapshot() == snapshot
+    assert agent.calls == before_calls
