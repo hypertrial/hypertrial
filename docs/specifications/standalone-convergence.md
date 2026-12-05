@@ -224,6 +224,49 @@ The run then ended on the time limit during verification:
 Spend was $1.906069 across 14 calls, with no cancelled, failed or unmetered
 call. Mapping used about half and two verification generations used the rest.
 
+### Diagnosis of the stalled verification
+
+A read-only, model-free investigation of the retained self-audit ledger on
+2026-12-05. The stall itself is not reproduced and not explained.
+
+Established:
+
+- The first proposal failed `scripts/verify` because the generated script
+  `.mentat/verification/check_acceptance_eligibility.py` broke a lint rule the
+  repository enforces. Ruff runs first, so the Claims Spec check and pytest
+  never ran on that commit. The second proposal changed only those three
+  lines. This is a defect in what the generator wrote.
+- The controller records a check command that exits non-zero as `incomplete`,
+  the same status as a worker that could not run, and reports it as
+  "Protected checks did not pass" although the failing check was the ordinary
+  one.
+- The command `python3 .mentat/verification/check_acceptance_eligibility.py`
+  entered the mandatory check plan from the generator's
+  `verification_requests`. Any argv the generator names becomes a gate. It
+  runs in the isolated worker.
+- A full pre-review check plan on the second proposal takes 385 seconds alone
+  and about 610 seconds when it overlaps the configured-checks job on the one
+  worker. Both orders were replayed through the worker and every check
+  passed. After mapping ended at 480 seconds the session had room for four to
+  five such plans, so the time limit alone does not explain the stall.
+- No recorded check ran past its 600-second limit. The longest took 413.
+
+Not established: the second pre-review job was claimed at 927 seconds and
+wrote nothing for the remaining 2,670 seconds, and the process took a further
+770 seconds to exit after the deadline. Neither interval is located. Settling
+it needs timestamps around each worker call or a three-way concurrency test on
+the worker.
+
+Latent defects found by reading the worker code, not observed in this run:
+
+- After any worker timeout, `run()` calls `cancel_all()`, which sets a
+  cancelled flag that is never reset. One timeout fails every later worker
+  call in the session and kills other jobs' children.
+- The worker's cleanup waits on its child with no time bound while holding
+  its lock.
+- Every claimed job's lease runs to the session deadline, so a hung job holds
+  its slot until the session ends.
+
 ### What these runs show
 
 - Decision 2 is implemented and does what it was decided to do. A repository
@@ -255,9 +298,12 @@ Decisions 2 and 3 were settled on 2026-12-05. Decisions 1 and 4 need the owner.
 5. **Generator deferral over a suspected defect.** Decide whether a
    verification generator deferral that names a suspected defect should be
    nominated for reproduction, as a reviewer deferral is.
-6. **Verification that fails the repository's own checks.** Diagnose the
-   stalled pre-review run in the self-audit before any further paid run, then
-   decide how a session bounds the time spent on generated verification.
+6. **Bounding generated verification.** The stall is diagnosed only in part,
+   above. Proposed order: log each worker call with timestamps; stop a worker
+   timeout from cancelling the whole session and bound the cleanup wait; then
+   decide whether to lint generated files before proposing them, whether a
+   generator-named command may become a mandatory gate, and whether a failed
+   command should be reported apart from an unavailable worker.
 
 Both paid runs approved on 2026-12-05 are used. No further run is approved.
 
