@@ -384,6 +384,16 @@ class Coordinator:
                             "summary": str(exc),
                         },
                     )
+            try:  # catch-all: a specification job that queued no further batch ends mapping if it is not verified
+                if job["payload"]["kind"] in {"generate_spec", "review_spec"}:
+                    self._stop_mapping(job, "no further specification batch was queued")
+            except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                self.store.put_record(
+                    self.session_id,
+                    "finding",
+                    {"id": digest({"job": job["id"], "record": "mapping-error"}), "status": "inconclusive",
+                     "loop": job["loop"], "summary": str(exc)},
+                )
             self.store.finish_transition(job["id"])
         self._drain_source_cycles()
 
@@ -3011,15 +3021,15 @@ class Coordinator:
     def _stop_mapping(self, job: dict, reason: str) -> None:
         """End local Audit mapping early, at most once: queue verification on the latest accepted checkpoint, then record the gap."""
         assert self.session_id
-        if not autonomy_audit.enabled(self, job["payload"]):
-            return
+        if not autonomy_audit.enabled(self, job["payload"]) or self.store.specification_work_active(self.session_id, job["id"]):
+            return  # unfinished specification work reaches its own end and stops mapping then
         snapshot = self.store.snapshot(self.session_id)
         checkpoint = autonomy_audit._checkpoint(snapshot)
         if checkpoint is None or any(e["kind"] == "mapping_stopped" for e in snapshot["events"]):
             return
-        if self.store.specification_work_active(self.session_id, job["id"]):
-            return  # the remaining specification work reaches its own end and stops mapping then
         head = checkpoint["head"]
+        if self.store.verification_queued(self.session_id, head):
+            return  # the final path, or an earlier early stop, already verifies this checkpoint
         if self._review_composition(head)["checkpoint"] != head:
             self.store.put_record(
                 self.session_id,
@@ -3841,7 +3851,6 @@ class Coordinator:
                         "paths": pending_paths,
                     },
                 )
-                self._stop_mapping(job, "context limits prevent examining remaining files")
                 return
             # Files seen only by an earlier deferred agent were never recorded in
             # an accepted draft, so revisit them after this reviewed batch.
@@ -3866,7 +3875,6 @@ class Coordinator:
                             "paths": pending_paths,
                         },
                     )
-                    self._stop_mapping(job, "context batch limit reached")
                     return
                 if autonomy_audit.enabled(self, job["payload"]) and self._mapping_share_spent(session):
                     self._stop_mapping(job, "the mapping share of the session budget is spent")

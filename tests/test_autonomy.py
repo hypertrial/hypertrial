@@ -4893,3 +4893,45 @@ def test_hosted_exhausted_batch_queues_no_checkpoint_verification(repo, tmp_path
     snapshot, _, _ = run(repo, tmp_path, agent=ExhaustedLaterBatch())
     assert not [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
     assert not [f for f in snapshot["findings"] if "ended early" in f["summary"]]
+
+
+def test_hosted_deferred_later_review_queues_no_verification(repo, tmp_path):
+    folder = repo / "src"
+    folder.mkdir()
+    for i in range(10):
+        (folder / f"file{i}.py").write_text("# " + "x" * 44990 + "\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "large inventory")
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
+
+    class DeferredLaterReview(Agent):
+        def __init__(self):
+            super().__init__()
+            self.reviews = 0
+
+        def run(self, repo, job, output, *, timeout_seconds):
+            kind = job["payload"]["kind"]
+            if kind == "review_spec":
+                self.reviews += 1
+                if self.reviews > 2:
+                    return {"status": "succeeded", "session_id": job["id"], "result": {
+                        "decision": "defer", "summary": "needs more context", "findings": [],
+                        "verification_requests": [], "requirements": [], "claims": [], "defects": [],
+                        "changes": []}}
+            if kind == "generate_spec" and job["payload"].get("targetfiles"):
+                path = repo / ".mentat/fas.json"
+                fas = json.loads(path.read_text())
+                existing = {s["path"] for s in fas["surfaces"]}
+                for name in (".mentat/fas.json", "openspec/specs/application/spec.md"):
+                    if name not in existing:
+                        fas["surfaces"].append({"path": name, "status": "gap", "requirement_ids": []})
+                path.write_text(json.dumps(fas))
+                return {"status": "succeeded", "session_id": job["id"], "result": {
+                    "decision": "accept", "summary": "continued inventory", "findings": [],
+                    "verification_requests": []}}
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=DeferredLaterReview())
+    assert [j for j in snapshot["jobs"] if j["payload"]["kind"] == "review_spec"]
+    assert not [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    assert not [f for f in snapshot["findings"] if "ended early" in f["summary"]]

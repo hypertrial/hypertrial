@@ -505,9 +505,11 @@ class MappingAgent(NoRemote):
     """Maps src/file0.py and gaps the other surfaces. fail='first' or 'later' makes generation fail for
     that batch class; defer='later' makes later batches defer without changes."""
 
-    def __init__(self, fail=None, defer=None):
+    def __init__(self, fail=None, defer=None, defer_reviews=False):
         self.fail = fail
         self.defer = defer
+        self.defer_reviews = defer_reviews  # reviewers defer every review after the first batch's two
+        self.reviews = 0
         self.calls = []
 
     def run(self, repo, job, output, *, timeout_seconds):
@@ -520,6 +522,11 @@ class MappingAgent(NoRemote):
             raise OSError('model unavailable')
         result = {'decision': 'accept', 'summary': 'accepted', 'findings': [], 'requirements': [],
                   'claims': [], 'defects': [], 'changes': [], 'verification_requests': []}
+        if kind == 'review_spec':
+            self.reviews += 1
+            if self.defer_reviews and self.reviews > 2:
+                return {'status': 'succeeded', 'session_id': job['id'],
+                        'result': {**result, 'decision': 'defer', 'summary': 'needs more context'}}
         if kind == 'generate_spec' and self.defer == 'later' and batch_later:
             return {'status': 'succeeded', 'session_id': job['id'],
                     'result': {**result, 'decision': 'defer', 'summary': 'needs more context'}}
@@ -729,7 +736,22 @@ def test_mapping_inside_the_share_verifies_once_without_an_early_stop(tmp_path, 
     assert len(checkpoints) == 1
     assert [j['payload']['target_head'] for j in checks] == checkpoints
     assert [j['payload']['target_head'] for j in verification] == checkpoints
+    assert len(verification) == 1  # the final path alone; the catch-all does not fire after it
     assert stops == []
+
+
+def test_deferred_later_review_stops_mapping_on_the_accepted_checkpoint(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, MappingAgent(defer_reviews=True))
+    snapshot = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(snapshot)
+    assert len(checkpoints) == 1  # batch 1 accepted; batch 2 reviewed by two deferring reviewers
+    assert [j['payload']['target_head'] for j in checks] == checkpoints
+    assert [j['payload']['target_head'] for j in verification] == checkpoints
+    assert len(stops) == 1 and stops[0]['status'] == 'inconclusive'
+    assert '12 tracked paths are not mapped' in stops[0]['summary']
+    assert 'no further specification batch was queued' in stops[0]['summary']
 
 
 def test_early_stop_waits_for_other_specification_work_then_verifies_the_final_head(tmp_path, monkeypatch):

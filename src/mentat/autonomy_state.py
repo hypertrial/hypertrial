@@ -1268,6 +1268,14 @@ class Store:
                   AND (j.status IN ('queued','running') OR (j.status='succeeded' AND t.status='pending'))
                 LIMIT 1""", (session_id, job_id)).fetchone() is not None
 
+    def verification_queued(self, session_id: str, head: str) -> bool:
+        """Check whether verification generation already targets this specification checkpoint."""
+        with self._connect() as db:
+            self._session(db, session_id)
+            return db.execute("""SELECT 1 FROM jobs WHERE session_id=?
+                AND json_extract(payload,'$.kind')='generate_verification' AND json_extract(payload,'$.target_head')=?
+                LIMIT 1""", (session_id, head)).fetchone() is not None
+
     def pending_transitions(self, session_id: str) -> list[dict]:
         """Return successful jobs whose advancement has not been acknowledged."""
         with self._connect() as db:
