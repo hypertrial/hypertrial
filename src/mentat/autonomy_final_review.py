@@ -259,6 +259,43 @@ def check_summary(evidence: dict) -> dict:
     }
 
 
+CHECK_NOTE_CHECKS = 5
+CHECK_NOTE_COMMAND_CHARS = 120
+
+
+def failed_checks_note(evidence: dict, configured: list) -> str:
+    """Name up to five non-passing checks for a finding, or return "" when no check failed.
+
+    Uses only controller fields (argv and return code), never check output. Generator text is never sliced:
+    an argv whose JSON is too long, or that matches the projection's secret or host-path rule, is replaced by a
+    fixed placeholder, so every visible entry ends with a complete controller-written label. An argv not in
+    ``configured`` (the session's configured local and worker checks) was added by the generator. The total is
+    bounded by construction: at most five entries of at most 168 characters plus the exit code digits, the
+    separators, the prefix and the tail, which is under 1000 characters for exit codes of up to three digits.
+    """
+    # Imported lazily: the projection imports the autonomy controller, which imports this module.
+    from .autonomy_projection import private_text
+
+    failing = [check for check in evidence.get("checks", []) if check.get("status") != "passed"]
+    entries = []
+    for check in failing[:CHECK_NOTE_CHECKS]:
+        argv = check.get("command", [])
+        command = json.dumps(argv)
+        if private_text(command):
+            command = "a command not shown"
+        elif len(command) > CHECK_NOTE_COMMAND_CHARS:
+            command = "a long command not shown"
+        origin = "configured" if argv in configured else "added by the generator"
+        outcome = (f"failed with exit code {check.get('returncode')}"
+                   if check.get("status") == "failed" else "could not run")
+        entries.append(f"{command} ({origin}) {outcome}")
+    if len(failing) > CHECK_NOTE_CHECKS:
+        entries.append(f"{len(failing) - CHECK_NOTE_CHECKS} more not listed")
+    if not entries:
+        return ""
+    return ". Failing checks: " + "; ".join(entries) + "."
+
+
 ADJUDICATE_DEFECT_INSTRUCTIONS = "Independently assess whether, for the stated input domain, the established requirement entails this atomic source-contract obligation and whether the concrete witness refutes it. The obligation may cover only part of the requirement; omitted output-type, caller, and CLI guarantees remain separate gaps. Do not accept unjustified input constraints or an out-of-domain witness. Consider the actual function's supported input and return types and Python's concrete comparison behavior; do not generalize mixed int/bool comparisons beyond the values and types at issue. Accept only when the entailment and witness are justified; otherwise defer. Independent runtime reproduction and binding/domain review follow separately."
 
 CITED_EVIDENCE_KINDS = frozenset({"review_verification", "review_fix", "review_final"})
@@ -493,7 +530,7 @@ REVIEW_DEFAULT_TAIL = (
     " Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem."
 )
 VERIFICATION_GENERATION_PROMPT = (
-    "Inspect CAS/FAS. Add isolated verification artifacts only under .mentat/verification/ or verification/. Preserve statements and assumptions; expose unsupported semantic connections. Controller-owned counterexample cases are supplied in mandatory source contracts and checked automatically; do not request a redundant command. For each additional executable command use {argv:[nonempty strings],claim_ids:[UUIDs],method:string}. Include prerequisites. Do not rewrite application to ease verification."
+    "Inspect CAS/FAS. Add isolated verification artifacts only under .mentat/verification/ or verification/. Files you add are run through the repository's configured checks, including any linter those checks run. Preserve statements and assumptions; expose unsupported semantic connections. Controller-owned counterexample cases are supplied in mandatory source contracts and checked automatically; do not request a redundant command. For each additional executable command use {argv:[nonempty strings],claim_ids:[UUIDs],method:string}. Include prerequisites. Do not rewrite application to ease verification."
 )
 INVESTIGATE_DEFECT_PROMPT = (
     "Reproduce only the attached established violation against the recorded requirement; fix the application narrowly and add regression evidence. You own correction or removal of your invalid additional verification requests; keep mandatory plans unchanged. If the committed repair already passes and no change is needed, accept with changes=[] and no unnecessary verification_requests. Route an actual specification or encoding error back to its responsible loop. Never weaken requirements or checks."

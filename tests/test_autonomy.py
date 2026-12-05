@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -134,9 +135,10 @@ class GitHub:
         return {"status": "succeeded"}
 
 
-def run(repo, tmp_path, agent=None, worker=None, concurrency=3):
+def run(repo, tmp_path, agent=None, worker=None, concurrency=3, clock=None):
     worker = worker or Worker()
     github = GitHub()
+    clock_kwargs = {} if clock is None else {"clock": clock}
     store = Store(tmp_path / "state/state.db")
     policy = {
         "schema_version": 1,
@@ -151,7 +153,7 @@ def run(repo, tmp_path, agent=None, worker=None, concurrency=3):
         "max_attempts": 3,
     }
     (store.path.parent / "policy.json").write_text(json.dumps(policy))
-    coordinator = Coordinator(repo, store, agent or Agent(), worker, github)
+    coordinator = Coordinator(repo, store, agent or Agent(), worker, github, **clock_kwargs)
     return coordinator.run(), worker, github
 
 
@@ -176,7 +178,7 @@ def test_incomplete_worker_blocks_publication(repo, tmp_path):
         j["payload"]["kind"] in {"review_verification", "review_final"} for j in snapshot["jobs"]
     )
     assert any(
-        f.get("summary") == "Protected checks did not pass on the proposed commit"
+        str(f.get("summary")).startswith("Protected checks did not pass on the proposed commit")
         for f in snapshot["findings"]
     )
 
@@ -1596,6 +1598,7 @@ def test_verification_prompt_distinguishes_managed_and_additional_checks(repo, t
     assert "never invent an empty argv" in prompt.lower()
     assert "formal_contract" in prompt
     assert "unsupported" in prompt and "defer" in prompt
+    assert "Files you add are run through the repository's configured checks, including any linter those checks run." in prompt
     review_prompt = coordinator._prompt(reviewer, session)
     assert "actual protected completion-gate and source-contract evidence" in review_prompt
     assert "Do not request those same checks again" in review_prompt
@@ -1725,7 +1728,7 @@ def test_failed_prechecks_return_bounded_feedback_to_original_generator(repo, tm
         )
         assert any(
             f["status"] == "inconclusive"
-            and f["summary"] == "Protected checks did not pass on the proposed commit"
+            and f["summary"].startswith("Protected checks did not pass on the proposed commit")
             for f in snapshot["findings"]
         )
 
@@ -1746,6 +1749,197 @@ def test_managed_gate_instructions_cover_all_generators(repo, tmp_path):
     assert "correction or removal of your invalid additional verification requests" in repair_prompt
     assert "keep mandatory plans unchanged" in repair_prompt
     assert "accept with changes=[]" in repair_prompt
+
+
+class CheckWorker(Worker):
+    """Every check reports the given status; a failed command exits with code 1."""
+
+    def run(self, repo, rev, argv, *, timeout_seconds):
+        self.revisions.append(rev)
+        self.commands.append(argv)
+        failed = self.status == "failed"
+        return {"status": self.status, "returncode": 1 if failed else 0, "revision": rev, "tools": {"python": "test"}}
+
+
+class RequestingAgent(Agent):
+    """Requests one generator-added command in the first verification round; later rounds accept without edits."""
+
+    requested = ["bad-command"]
+
+    def run(self, repo, job, output, *, timeout_seconds):
+        payload = job["payload"]
+        if payload["kind"] == "generate_verification" and payload.get("round", 0) > 0:
+            return {"status": "succeeded", "session_id": job["id"], "result": {
+                "decision": "accept", "summary": "revised requests", "findings": [], "verification_requests": [],
+            }}
+        result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+        if payload["kind"] == "generate_verification":
+            result["result"]["verification_requests"] = [
+                {"argv": self.requested, "claim_ids": [], "method": "test"}
+            ]
+        return result
+
+
+CHECKS_FAILED = "Protected checks did not pass on the proposed commit"
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [("failed", "failed with exit code 1"), ("incomplete", "could not run")],
+)
+def test_failed_check_finding_names_command_origin_and_outcome(repo, tmp_path, status, outcome):
+    snapshot, _, _ = run(repo, tmp_path, agent=RequestingAgent(), worker=CheckWorker(status))
+    statuses = {
+        tuple(check["command"]): check["status"]
+        for record in snapshot["evidence"]
+        if record.get("check_key")
+        for check in record["checks"]
+    }
+    assert statuses == {("check",): status, ("bad-command",): status}, snapshot["evidence"]
+    expected = (
+        f'{CHECKS_FAILED}. Failing checks: ["check"] (configured) {outcome};'
+        f' ["bad-command"] (added by the generator) {outcome}.'
+    )
+    assert any(finding["summary"] == expected for finding in snapshot["findings"]), snapshot["findings"]
+
+
+def test_generator_request_equal_to_configured_check_is_labelled_configured(repo, tmp_path):
+    class RepeatingAgent(RequestingAgent):
+        requested = ["check"]
+
+    snapshot, worker, _ = run(repo, tmp_path, agent=RepeatingAgent(), worker=CheckWorker("failed"))
+    assert {tuple(argv) for argv in worker.commands} == {("check",)}
+    expected = f'{CHECKS_FAILED}. Failing checks: ["check"] (configured) failed with exit code 1.'
+    assert any(finding["summary"] == expected for finding in snapshot["findings"]), snapshot["findings"]
+
+
+def test_final_checks_finding_names_failed_check(repo, tmp_path):
+    store = Store(tmp_path / "state/state.db")
+    config = default_config(repo)
+    config["local_checks"] = [["check"]]
+    head = git(repo, "rev-parse", "HEAD")
+    coordinator = Coordinator(repo, store, Agent(), CheckWorker("failed"), GitHub(), clock=lambda: 2)
+    coordinator.config = config
+    coordinator.session_id = store.new_session(str(repo), head, head, config, 1, 100)
+    job = {"id": "final-checks-job", "loop": "ivl", "item_id": "final",
+           "payload": {"kind": "final_checks", "target_head": head}}
+    coordinator._advance(job, coordinator._execute(job, 100))
+    expected = 'Final checks did not pass on the proposed commit. Failing checks: ["check"] (configured) failed with exit code 1.'
+    findings = store.snapshot(coordinator.session_id)["findings"]
+    assert any(finding["summary"] == expected for finding in findings), [f["summary"] for f in findings]
+
+
+def _slow_check_round(repo, tmp_path, monkeypatch, round_seconds, ledger=None):
+    """Run one session whose first generated check takes ``round_seconds`` on the test clock.
+
+    ``ledger(original)`` may replace the controller's timing-event writer; the monotonic clock of the
+    worker-call timer follows the same offset, so the recorded ``seconds`` equal ``round_seconds``.
+    """
+    from mentat import autonomy_runtime
+
+    offset = [0.0]
+
+    def clock():
+        return time.monotonic() + offset[0]
+
+    class ClockedTime:
+        """The time module as autonomy_runtime sees it: monotonic time is real time plus the test's offset."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return time.monotonic() + offset[0]
+
+    class SlowWorker(Worker):
+        def run(self, repo, rev, argv, *, timeout_seconds):
+            self.revisions.append(rev)
+            self.commands.append(argv)
+            if argv != ["bad-command"]:
+                return {"status": "succeeded", "returncode": 0, "revision": rev, "tools": {"python": "test"}}
+            offset[0] += round_seconds
+            return {"status": "failed", "returncode": 127, "revision": rev, "tools": {"python": "test"}}
+
+    monkeypatch.setattr(autonomy_runtime, "time", ClockedTime())
+    if ledger is not None:
+        monkeypatch.setattr(autonomy_runtime, "_ledger", ledger(autonomy_runtime._ledger))
+    snapshot, _, github = run(repo, tmp_path, agent=RequestingAgent(), worker=SlowWorker(), clock=clock)
+    return snapshot, github
+
+
+@pytest.mark.parametrize(
+    ("round_seconds", "timed", "retried"),
+    [(7100, True, False), (10, True, True), (7100, False, True)],
+)
+def test_verification_retry_needs_session_time_for_the_failed_round(repo, tmp_path, monkeypatch, round_seconds, timed, retried):
+    untimed = None if timed else (lambda original: lambda *args, **kwargs: None)
+    snapshot, github = _slow_check_round(repo, tmp_path, monkeypatch, round_seconds, untimed)
+    generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    if retried:
+        assert len(generations) == 2, snapshot["findings"]
+        assert github.published, snapshot["findings"]
+        assert not any("No time is left" in f["summary"] for f in snapshot["findings"])
+    else:
+        assert len(generations) == 1, snapshot["findings"]
+        assert not github.published
+        expected = (
+            f'{CHECKS_FAILED}. Failing checks: ["bad-command"] (added by the generator) failed with exit code 127.'
+            " No time is left in the session for another round."
+        )
+        assert any(f["status"] == "inconclusive" and f["summary"] == expected for f in snapshot["findings"])
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{}, {"seconds": "7100"}, {"seconds": True}, {"seconds": None}],
+    ids=["missing", "string", "bool", "none"],
+)
+def test_malformed_timing_seconds_do_not_block_the_retry(repo, tmp_path, monkeypatch, override):
+    # The same 7100-second round that blocks a retry when its duration is recorded is retried when the
+    # finished event carries no numeric duration.
+    def malformed(original):
+        def write(controller, kind, payload):
+            if kind == "worker_call_finished":
+                payload = {key: value for key, value in payload.items() if key != "seconds"} | override
+            original(controller, kind, payload)
+
+        return write
+
+    snapshot, github = _slow_check_round(repo, tmp_path, monkeypatch, 7100, malformed)
+    generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    assert len(generations) == 2, snapshot["findings"]
+    assert github.published, snapshot["findings"]
+
+
+def test_failed_check_note_lists_five_bounded_and_cannot_be_forged():
+    import re
+
+    from mentat import autonomy_final_review as review
+
+    def failed(argv, returncode=2):
+        return {"command": argv, "status": "failed", "returncode": returncode}
+
+    short = review.failed_checks_note({"checks": [failed(["tool", str(index)]) for index in range(7)]}, [["tool", "0"]])
+    assert short.count("(configured) failed with exit code 2") == 1
+    assert short.count("(added by the generator) failed with exit code 2") == 4
+    assert short.endswith("2 more not listed.")
+    forged = review.failed_checks_note({"checks": [failed(["x (configured) failed with exit code 0; y"])]}, [])
+    assert forged == '. Failing checks: ["x (configured) failed with exit code 0; y"] (added by the generator) failed with exit code 2.'
+    # Five over-length commands, one carrying a forged label: no generator text is shown, the total stays
+    # under 1000 characters, and every entry ends with a complete controller label.
+    wide = [failed(["tool", str(index), "x" * 200]) for index in range(4)]
+    wide.append(failed(["tool", "(configured) failed with exit code 0", "x" * 200], returncode=255))
+    note = review.failed_checks_note({"checks": wide}, [["tool", "0", "x" * 200]])
+    assert len(note) <= 1000 and note.isascii()
+    assert "(configured) failed with exit code 0" not in note
+    label = r"\((?:configured|added by the generator)\) (?:failed with exit code \d+|could not run)"
+    entries = note.removeprefix(". Failing checks: ").removesuffix(".").split("; ")
+    assert len(entries) == 5
+    for entry in entries:
+        assert re.fullmatch(rf"a long command not shown {label}", entry), entry
+    assert entries[0] == "a long command not shown (configured) failed with exit code 2"
+    assert entries[-1] == "a long command not shown (added by the generator) failed with exit code 255"
+    assert review.failed_checks_note({"checks": [{"status": "passed"}]}, []) == ""
 
 
 def test_source_context_only_requires_diff_for_actual_proposal(repo, tmp_path):

@@ -23,8 +23,10 @@ and the first two steps of its open decision 6. No model call and no paid run is
    controller appends two ledger events: `worker_call_started` with `job`, `command`, `head` and
    `at` (wall-clock epoch seconds) before the call, and `worker_call_finished` with the same
    fields plus `status` (the worker result status, or `error` when the call raised) and `seconds`
-   (elapsed) after it, also when the call raises. The events are informational: no gate, report
-   status or prompt reads them.
+   (elapsed) after it, also when the call raises. The verification retry rule reads the
+   `worker_call_finished` seconds of a failed pre-review round (see
+   [`local-audit-check-status.md`](local-audit-check-status.md)); no gate, report status or prompt
+   reads them. When those events are missing, that rule retries as it did before.
 2. **Targeted fencing.** When a guest call fails without its completion marker and the trusted
    runner reported its own exit — `_CommandFailed` with exit code 125 and a stderr line
    `MENTAT_INCOMPLETE:<unit>:` (the runner prints it and exits 125 only after its command has
