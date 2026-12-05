@@ -107,10 +107,15 @@ def nominate_generated(controller: Any, job: dict, outcome: dict) -> None:
     payload = job["payload"]
     if payload["kind"] != "generate_verification" or not enabled(controller, payload):
         return
-    checkpoint = latest_checkpoint(controller.store.snapshot(controller.session_id))
+    snapshot = controller.store.snapshot(controller.session_id)
+    if any(j["item_id"] == "audit.prepare." + job["id"] for j in snapshot["jobs"]):
+        return  # one nomination per generator job, also when its transition is replayed
+    checkpoint = latest_checkpoint(snapshot)
     # A retry round generates from its own proposal, so the checkpoint must be an ancestor, not the target.
     if checkpoint is None or git(controller.repo, "merge-base", checkpoint["head"], outcome["head"]) != checkpoint["head"]:
         return
+    if controller.store.source_head_fenced(controller.session_id, snapshot["session"]["head"]):
+        return  # enqueueing the reproduction on a fenced session head would be refused
     _start(controller, outcome["head"], job["id"], [{"id": job["id"], "item_id": job["item_id"], "outcome": outcome}],
            [outcome["author_id"]])
 

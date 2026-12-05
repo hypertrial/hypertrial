@@ -24,9 +24,11 @@ Status: specified 2026-12-05. Implements
    recorded, and the generator's changes and command requests are discarded. A command request
    is used only as the existing "native requested" hint and is never executed.
 4. Nothing is queued when the session is not an enabled Audit, there is no accepted checkpoint or
-   the checkpoint is not an ancestor of the generated revision, the target head is fenced, no
-   defect names a checkpoint requirement, or no requirement is eligible. None of these is an error.
-5. At most one nomination comes from one generator job, also when its transition is replayed.
+   the checkpoint is not an ancestor of the generated revision, the generated head or the session
+   head is fenced, no defect names a checkpoint requirement, or no requirement is eligible. None of
+   these is an error.
+5. At most one nomination comes from one generator job, also when its transition is replayed. A
+   replay after the checkpoint has moved does not nominate again.
 6. The verification generation prompt, in an enabled Audit only, carries the nomination
    instruction reviewers already get.
 
@@ -62,15 +64,22 @@ Model-free tests that fail before the change:
 - a deferral that also carries changes and command requests is nominated, its changes are
   discarded, and the worker never runs its command;
 - an accepted generation that carries a defect is not nominated;
-- a deferral on a checkpoint that has moved on is not nominated, and a reproduction whose checkpoint
-  moved while it was under review is refused at authentication;
-- replaying the generator's transition queues no second job;
+- a reproduction whose checkpoint moved to a valid descendant while it was under review is refused at
+  authentication with "Audit reproduction scope is stale or no longer authorized";
+- replaying the generator's transition queues no second job, also after the checkpoint has moved;
+- a generated head or session head that is fenced queues nothing;
+- a generator whose transition is stale is refused at authentication with "Audit verification
+  nomination changed";
 - a reproduction returned under the deferring generator's author id is refused;
 - the generation prompt carries the nomination instruction only in an enabled Audit.
 
-Guards that pass before the change and keep the new path narrow: a defect on an unknown
-requirement, a deferral with no defect, a hosted session with a checkpoint, and a session without a
-checkpoint each queue none.
+Guards, which check that the new path stays narrow and are not fail-before tests for the change: a
+defect on an unknown requirement, a deferral with no defect, a hosted session with a checkpoint, a
+session without a checkpoint, and a deferral on an older checkpoint (no longer an ancestor of the
+generated revision) each queue none. The older-checkpoint case guards the ancestry rule; it does not
+show the change from target equality to ancestry, which the correction-round tests cover. A generated
+head that is fenced is a guard too: it is refused by the existing check, while the session-head
+fence is new.
 
 Then `tests/test_static_checks.py`, `tests/test_boundaries.py`, `scripts/verify` on macOS and
 `scripts/verify-worker` on the Linux worker with no skips, on the exact revision.

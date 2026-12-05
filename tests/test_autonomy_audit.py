@@ -231,6 +231,7 @@ def test_source_reproduction_requires_an_established_requirement_and_no_changes(
 
 
 UNITTEST_REQUEST = [{'argv': ['python3', '-m', 'unittest', 'discover'], 'claim_ids': [], 'method': 'test'}]
+PREPARE_KIND = 'generate_audit_reproduction'
 PROPOSED_FILE_CHECK = ['python3', '-c', 'import os, sys; sys.exit(1 if os.path.exists("verification/proposed.txt") else 0)']
 DEFECT_SUMMARY = 'One rider should wait, but is released.'
 CHECKPOINT_REQUIREMENT = {'id': 'first-rider-waits', 'area': 'functional', 'origin': 'observed',
@@ -248,10 +249,16 @@ def _answer(decision, summary, **fields):
             'claims': [], 'defects': [], 'verification_requests': [], 'changes': [], **fields}
 
 
+def _descendant_checkpoint(repo, checkpoint):
+    """A later accepted checkpoint on the same tree, so its specification is still valid."""
+    tree = git(repo, 'rev-parse', f"{checkpoint['head']}^{{tree}}")
+    return {**checkpoint, 'head': git(repo, 'commit-tree', tree, '-p', checkpoint['head'], '-m', 'moved checkpoint')}
+
+
 class DeferringGenerator(AuditAgent):
     """Verification generation defers with defect 'native' (a checkpoint requirement), 'unknown' or 'none'.
 
-    With moved=True the checkpoint moves to the session base while the reproduction is reviewed.
+    With moved=True the checkpoint moves to a valid descendant commit while the reproduction is reviewed.
     """
 
     def __init__(self, defect, *, moved=False):
@@ -266,7 +273,8 @@ class DeferringGenerator(AuditAgent):
         if self.moved and kind == 'review_audit_reproduction' and not self.checkpoint_moved:
             self.checkpoint_moved = True
             session = self.store.snapshot()['session']
-            self.store.append_event(session['id'], 'fas_reviewed', {'head': session['base']})
+            current = [e['payload'] for e in self.store.snapshot(session['id'])['events'] if e['kind'] == 'fas_reviewed'][-1]
+            self.store.append_event(session['id'], 'fas_reviewed', _descendant_checkpoint(repo, current))
         if kind != 'generate_verification':
             return super().run(repo, job, output, timeout_seconds=timeout_seconds)
         self.calls.append((kind, job['payload']))
@@ -485,6 +493,9 @@ def test_generator_nomination_is_refused_when_the_checkpoint_moves(tmp_path, mon
     runs = [j for j in snapshot['jobs'] if j['payload']['kind'] == 'reproduce_audit_defect']
     assert not runs and 'review_audit_defect' not in kinds
     assert not [e for e in snapshot['events'] if e['kind'] == 'domain_adjudicated']
+    moved = [e['payload'] for e in snapshot['events'] if e['kind'] == 'fas_reviewed'][-1]
+    assert moved['head'] != [e['payload'] for e in snapshot['events'] if e['kind'] == 'fas_reviewed'][0]['head']
+    assert any(f['summary'] == 'Audit reproduction scope is stale or no longer authorized' for f in snapshot['findings'])
 
 
 def test_generator_cannot_author_its_own_reproduction(tmp_path, monkeypatch):
@@ -572,6 +583,73 @@ def test_generator_deferral_on_an_older_checkpoint_is_not_nominated(tmp_path):
     job, outcome = _direct_generation(older)
     autonomy_audit.nominate_generated(coordinator, job, outcome)
     assert store.snapshot(coordinator.session_id)['jobs'] == []
+
+
+def _seeded_audit(tmp_path):
+    """A local Audit whose latest accepted checkpoint is a committed FAS revision on top of the session base."""
+    repo, base = _audit_repo(tmp_path)
+    checkpoint = _checkpoint_commit(repo, CHECKPOINT_REQUIREMENT)
+    store = Store(tmp_path / 'state/state.db')
+    identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()}
+    coordinator = Coordinator(repo, store, object(), object(), NoRemote(), local_trial=identity)
+    coordinator.config = default_config(repo)
+    now = time.time()
+    coordinator.session_id = store.new_session(str(repo), base, base, coordinator.config, now, now + 60)
+    _checkpoint(store, coordinator.session_id, checkpoint)
+    return repo, base, checkpoint, store, coordinator
+
+
+@pytest.mark.parametrize('fenced_head', ['generator', 'session', 'none'])
+def test_nomination_is_withheld_when_a_head_is_fenced(tmp_path, monkeypatch, fenced_head):
+    from mentat import autonomy_audit
+
+    repo, base, checkpoint, store, coordinator = _seeded_audit(tmp_path)
+    fenced = {'generator': checkpoint, 'session': base, 'none': None}[fenced_head]
+    real = store.source_head_fenced
+    monkeypatch.setattr(store, 'source_head_fenced', lambda session_id, head: head == fenced or real(session_id, head))
+    job, outcome = _direct_generation(checkpoint)
+    autonomy_audit.nominate_generated(coordinator, job, outcome)
+    prepared = [j for j in store.snapshot(coordinator.session_id)['jobs'] if j['payload']['kind'] == PREPARE_KIND]
+    assert len(prepared) == (1 if fenced_head == 'none' else 0)
+
+
+def test_reproduction_is_refused_when_its_generator_transition_is_stale(tmp_path, monkeypatch):
+    from mentat import autonomy_audit
+
+    agent = DeferringGenerator('native')
+    repo, base, store, coordinator, worker = _audit_session(tmp_path, monkeypatch, agent)
+    snapshot = coordinator.run()
+    generator = _generator(snapshot)
+    prepared = next(j for j in snapshot['jobs'] if j['payload']['kind'] == 'generate_audit_reproduction')
+    real = store.transition_status
+    monkeypatch.setattr(store, 'transition_status', lambda job_id: 'stale' if job_id == generator['id'] else real(job_id))
+    with pytest.raises(ValueError, match='Audit verification nomination changed'):
+        autonomy_audit.authenticate(coordinator, prepared)
+    monkeypatch.setattr(store, 'transition_status', real)
+    autonomy_audit.authenticate(coordinator, prepared)
+
+
+def test_replayed_generator_nominates_once_after_the_checkpoint_moves(tmp_path):
+    from mentat import autonomy_audit
+
+    repo, base, checkpoint, store, coordinator = _seeded_audit(tmp_path)
+    session = coordinator.session_id
+    latest = [e['payload'] for e in store.snapshot(session)['events'] if e['kind'] == 'fas_reviewed'][-1]
+    moved = _descendant_checkpoint(repo, latest)
+    # The revision descends from the moved checkpoint, so the replay still passes the ancestry rule.
+    head = git(repo, 'commit-tree', git(repo, 'rev-parse', f"{checkpoint}^{{tree}}"), '-p', moved['head'], '-m', 'revision')
+    job = {'id': 'generation', 'item_id': 'verification.inventory', 'loop': 'ivl',
+           'payload': {'kind': 'generate_verification', 'target_head': checkpoint}}
+    outcome = {'head': head, 'author_id': 'generator', 'result': {'decision': 'defer', 'summary': 'gap',
+        'defects': [{'requirement_id': CHECKPOINT_REQUIREMENT['id'], 'summary': 'The rider is released.',
+                     'location': 'boarding.py:1'}], 'verification_requests': []}}
+    autonomy_audit.nominate_generated(coordinator, job, outcome)
+    store.append_event(session, 'fas_reviewed', moved)
+    autonomy_audit.nominate_generated(coordinator, job, outcome)
+    queued = [e['payload'] for e in store.snapshot(session)['events'] if e['kind'] == 'job_enqueued'
+              and e['payload']['payload']['kind'] == PREPARE_KIND]
+    assert len(queued) == 1
+    assert queued[0]['payload']['audit_scope']['checkpoint'] == checkpoint
 
 
 @pytest.mark.parametrize('audit', [True, False])
