@@ -171,25 +171,23 @@ is stored as succeeded and is caught by `gap_findings`, not as a failed job.
 
 ## Open decisions
 
-None of these is decided here. Each needs the owner.
+Decisions 2 and 3 were settled on 2026-12-05. Decisions 1 and 4 need the owner.
 
 1. **Unsupported claims and item 4.** Decide whether a claim the controller
    cannot formalize should stop convergence. As written, convergence on the
    application depends on how many claims the generator writes.
-2. **When a large repository is verified.** Choose between running configured
-   checks and verification on the latest accepted checkpoint while recording
-   the unmapped paths as a gap, a higher cost cap for the self-audit, or a
-   narrower self-audit scope. The first contradicts the current rule that
-   checks follow the final batch (`docs/autonomy.md`,
-   `audit-configured-verification.md`).
-3. **Retry feedback.** Forward the validation error to a generator retry and
-   name the surface and claim in the linked-obligation message. Both are small
-   and contradict no recorded decision. Neither is enough alone to converge.
+2. **When a large repository is verified.** Decided: checks and verification
+   run on the latest accepted checkpoint when mapping stops early, and mapping
+   may use half the cost cap and half the session time. See
+   [the decision](../decisions/audit-verifies-latest-checkpoint.md) and
+   [checkpoint verification](local-audit-checkpoint-verification.md).
+3. **Retry feedback.** Done in
+   [generation retry feedback](local-audit-generation-retry-feedback.md).
 4. **Local report ownership.** Answer the self-audit's question about
    `report.html` and the headless-engine decision.
 
-Any engine change for items 2 or 3 requires both runs again, which is two paid
-runs. One approved run remains.
+The owner approved two further paid runs on 2026-12-05, one for the
+application and one for the self-audit, under the same $48 stop.
 
 ## Handoff
 

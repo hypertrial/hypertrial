@@ -16,30 +16,45 @@ during mapping. The session then ends `blocked` with no check evidence.
 In a read-only local Audit (`autonomy_audit.enabled`), with at least one
 accepted specification checkpoint in the session:
 
-1. **Early stop.** When mapping ends by any of the four non-budget paths
-   above, the controller queues the same work the final batch queues today,
-   on the latest accepted checkpoint: the configured checks job when a check
-   plan exists, then verification generation with that checkpoint's FAS.
-2. **Mapping share.** After a batch is accepted with paths still pending, the
-   controller queues another batch only while the mapping share remains. The
-   share is spent when the metered cost has reached half the cost cap or half
-   the session time has elapsed. When it is spent, the controller proceeds as
-   in item 1 on the batch just accepted.
-3. **Gap.** Each early stop records one gap finding that states the reason
-   and how many tracked paths are not mapped. The session ends `blocked` with
-   `gap_findings`, and the local report lists the gap.
-4. The latest accepted checkpoint is the head of the last `fas_reviewed` event
-   that `_review_composition` validates, as the checks job already requires.
+1. **Early stop.** When a `generate_spec` or `review_spec` transition has been
+   handled and specification work has ended without verification being queued
+   for the latest accepted checkpoint, the controller queues the same work the
+   final batch queues: the configured checks job when a check plan exists,
+   then verification generation with that checkpoint's FAS. This covers an
+   exhausted generation job, a deferral without bounded progress, the
+   `context-stalled` and `context-bound` returns, reviewers that defer or
+   reject a later batch, and any other end of mapping.
+2. **Mapping share.** After a batch is accepted with paths pending, or a
+   generator deferral would queue a continuation, the controller queues
+   another batch only while the mapping share remains. The share is spent when
+   the metered cost has reached half the cost cap or half the session time has
+   elapsed. When it is spent, the controller stops as in item 1. With no
+   accepted checkpoint a deferral continuation is still queued, since stopping
+   would leave nothing to verify.
+3. **Waiting.** An early stop does nothing while another `generate_spec` or
+   `review_spec` job is queued, running or awaiting its transition, or while
+   owner feedback is pending. The remaining work reaches its own end.
+4. **Gap.** An early stop records one gap finding per checkpoint that states
+   the reason and how many tracked paths are not mapped. The session ends
+   `blocked` with `gap_findings`, and the local report lists the gap.
+5. **Checkpoint.** The latest accepted checkpoint is the head of the last
+   `fas_reviewed` event. If `_review_composition` does not validate it, the
+   controller queues nothing and records one finding that the checkpoint
+   could not be validated.
 
 ## Invariants
 
-- Checks and verification are queued at most once per session, and only on an
-  accepted checkpoint. A rejected or unreviewed draft is never verified.
+- The final-batch path is unchanged: every accepted final batch queues checks
+  and verification on its head.
+- An early stop is idempotent per checkpoint. It queues nothing while live
+  verification exists for that head. Verification that went stale, failed or
+  exhausted does not count, so a later stop can queue it again.
+- Only an accepted, validated checkpoint is verified. A rejected or unreviewed
+  draft never is.
 - With no accepted checkpoint, behavior is unchanged: nothing is queued.
-- A run whose mapping finishes inside the share behaves exactly as before.
 - Hosted sessions, repair trials and `--spec-surface` qualification keep
-  their scheduling. A coordinator with no cost signal applies only the time
-  half.
+  their scheduling and record no new events or payload keys. A coordinator
+  with no cost signal applies only the time half.
 - The cost cap, its exit codes and its fail-closed metering are unchanged.
   The coordinator learns only whether the mapping share is spent.
 - No validation or review rule is relaxed. Unexamined rows stay `unexamined`.
@@ -76,3 +91,27 @@ dedicated Linux worker on the exact revision, recorded here. The fixed engine
 is re-qualified as [standalone convergence](standalone-convergence.md)
 requires: Titanic, then the self-audit, two paid runs approved 2026-12-05
 under the $48 stop.
+
+## Implementation evidence
+
+Verified code revision `18aa76e3d4dafad87023b46916b052274bcc51e8`. Later commits on the branch change documentation only.
+
+- Regressions in `tests/test_autonomy_audit.py` that fail before their change and pass after: an exhausted batch after an accepted one; the mapping share spent by cost and by time; the `context-bound` and `context-stalled` returns; the share on a deferral continuation; reviewers deferring a later batch; an early stop waiting for other specification work and for owner feedback; a final batch after an early stop; re-queue of stale verification; and the unvalidated checkpoint. Guards that pass on both sides cover no accepted checkpoint, mapping inside the share, and hosted sessions (`tests/test_autonomy.py`). `tests/test_local_command.py` pins the meter at exactly half the cap, and `tests/test_autonomy_state.py` pins which verification jobs count as live.
+- The prompt move was checked by rendering `Coordinator._prompt` for 1,584 combinations of trial type, job kind, loop and payload before and after. All outputs were byte-identical.
+- Native completion ran `UV_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true PYTEST_XDIST_AUTO_NUM_WORKERS=6 PYTEST_ADDOPTS='--dist=worksteal --tb=short -r fEs -p no:cacheprovider' scripts/verify` at umask `022` with Hypothesis storage outside the checkout. Ruff and the Claims Spec check passed. Pytest reported **3,287 passed, 53 skipped** in 927.63 seconds. The skips are the Linux checker, Lean and local replay mirrors.
+- The same command on the preceding revision `bcce0d8` failed one static check, which rejects reaching a private name in another module. `18aa76e` renames `autonomy_audit._checkpoint` to `latest_checkpoint` and changes nothing else.
+- Protected Linux verification ran `scripts/verify-worker` on the dedicated aarch64 worker `mentat-autonomy` from `git archive 18aa76e`, with the environment recorded in [inherited inventory gaps](local-audit-inherited-inventory.md). **45 passed, zero skips** in 172.22 seconds.
+- `src/mentat/autonomy.py` is 239,940 bytes against its 240,000-byte limit. The next controller change must move code out first.
+- Three independent review rounds. The first found that a session-wide once-only guard left a later final checkpoint unverified. The second found that an early stop could fire just before pending owner feedback became specification work. Both led to the per-checkpoint design above and were retested. The third found no blocking defect.
+- Paid re-qualification is recorded in [standalone convergence](standalone-convergence.md).
+
+## Known limitations
+
+Found in review and not fixed here:
+
+- Owner feedback after an early stop starts from the session base, so its checkpoint is a sibling of the verified one. The engine does not validate a sibling, so that checkpoint gets the unvalidated finding and no verification.
+- The mapping share is checked between batches. Revise rounds inside one batch are not limited by it and can use part of the reserve. The cost cap still applies.
+- Checks are queued together with verification. When verification is queued again for a head, its checks run again even if they passed. A stop and the final path on one identical head queue verification twice.
+- A correction opened by the final source review after an early stop is not seen by the early-stop gate. The final-batch path behaves the same way.
+- A crash between queuing verification and writing the gap loses the gap. Queued specification jobs left at the deadline, and a specification job whose lease expires at its attempt limit, produce no early stop. After an exception in a transition the gap states the generic reason.
+- A checkpoint written by an earlier engine has no review chain recorded and cannot be verified by an early stop. Sessions restart on an engine change, so this needs a resumed session across versions.

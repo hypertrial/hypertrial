@@ -2,6 +2,9 @@
 
 ## Intended behavior
 
+Since 2026-12-05 the same job is also queued on the latest accepted checkpoint
+when mapping stops early; see [checkpoint verification](local-audit-checkpoint-verification.md).
+
 Once both reviewers accept the final specification batch in a read-only local
 Audit, the controller queues the configured native checks on that exact Git
 revision. This job is independent of verification generation, so even a
