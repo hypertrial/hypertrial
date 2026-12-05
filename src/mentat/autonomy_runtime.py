@@ -697,12 +697,12 @@ def completion_status(marker, unit, service_returncode):
         assert completion["unit"] == unit and type(completion["returncode"]) is int
         command_returncode = completion["returncode"]
     except (OSError, ValueError, AssertionError):
-        print("MENTAT_INCOMPLETE:"+unit+":command did not complete", file=sys.stderr, flush=True)
+        print("\nMENTAT_INCOMPLETE:"+unit+":command did not complete", file=sys.stderr, flush=True)
         return 125
     if command_returncode < 0 or command_returncode > 255 or service_returncode != command_returncode:
-        print("MENTAT_INCOMPLETE:"+unit+":service status mismatch", file=sys.stderr, flush=True)
+        print("\nMENTAT_INCOMPLETE:"+unit+":service status mismatch", file=sys.stderr, flush=True)
         return 125
-    print("MENTAT_FINISHED:"+unit+":"+str(command_returncode), file=sys.stderr, flush=True)
+    print("\nMENTAT_FINISHED:"+unit+":"+str(command_returncode), file=sys.stderr, flush=True)
     return command_returncode
 """
 
@@ -776,7 +776,7 @@ try:
         cmd += ["--ro-bind", "/opt/lean-4.35.0", "/opt/lean-4.35.0"]
     if os.path.isdir("/lib64"):
         cmd += ["--ro-bind", "/lib64", "/lib64"]
-    bootstrap = 'if [ -f pyproject.toml ]; then if [ -e /tmp/mentat-package ]; then printf "%s\\n" "$1" >&2; exit 125; fi; uv pip install --target /tmp/mentat-package --no-deps --no-build-isolation --offline /work || { printf "%s\\n" "$1" >&2; exit 125; }; fi; shift; exec "$@"'
+    bootstrap = 'if [ -f pyproject.toml ]; then if [ -e /tmp/mentat-package ]; then printf "\\n%s\\n" "$1" >&2; exit 125; fi; uv pip install --target /tmp/mentat-package --no-deps --no-build-isolation --offline /work || { printf "\\n%s\\n" "$1" >&2; exit 125; }; fi; shift; exec "$@"'
     cmd += ["--", "/bin/sh", "-c", bootstrap, "mentat-bootstrap", "MENTAT_BOOTSTRAP_FAILED:"+unit] + args
     result = subprocess.run(cmd, timeout=seconds+20, check=False)
     sys.exit(completion_status(marker, unit, result.returncode))
@@ -921,6 +921,7 @@ class LocalWorker(_Cancellable):
     def __init__(self, trusted_repo: Path | None = None, expected_profile: dict | None = None) -> None:
         super().__init__()
         self._units: set[str] = set()
+        self._vm_unconfirmed = False
         self.trusted_repo = (trusted_repo or Path(__file__).resolve().parents[2]).resolve()
         self._packaged_profile = trusted_repo is None and not (
             (self.trusted_repo / "pyproject.toml").is_file() and (self.trusted_repo / "uv.lock").is_file()
@@ -937,13 +938,15 @@ class LocalWorker(_Cancellable):
         return actual
 
     def cancel_all(self) -> None:
+        # Set the cancelled flag first, so a unit registered by a racing run() is in the snapshot.
+        super().cancel_all()
         with self._lock:
             units = list(self._units)
-        super().cancel_all()
-        if not units:
+        if not units and not self._vm_unconfirmed:
             return
         # Stopping the entire dedicated VM also fences a unit whose remote start
         # races the cancellation request. Confirm shutdown before returning.
+        self._vm_unconfirmed = True
         try:
             for unit in units:
                 try:
@@ -957,6 +960,7 @@ class LocalWorker(_Cancellable):
                 raise RuntimeError("worker VM shutdown could not be confirmed")
         except (OSError, TimeoutError, ValueError, TypeError) as exc:
             raise RuntimeError("worker VM shutdown could not be confirmed") from exc
+        self._vm_unconfirmed = False
 
     def _fence_call(self, unit: str, exc: _CommandFailed) -> bool:
         """Stop one guest unit only after its trusted runner reported its own exit; True only if the host sees it inactive."""

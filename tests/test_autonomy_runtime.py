@@ -356,6 +356,37 @@ def test_execute_releases_lock_when_child_cannot_be_reaped(monkeypatch) -> None:
     assert not worker._children
 
 
+def test_runner_status_lines_start_on_their_own_line(tmp_path, capsys) -> None:
+    import sys
+
+    # The guest runner shares stderr with the candidate, whose last output may lack a newline.
+    namespace: dict = {}
+    exec(runtime._SERVICE_COMPLETION_HELPERS, namespace)
+    completion = tmp_path / "completion.json"
+    completion.write_text(json.dumps({"unit": "unit", "returncode": 0}))
+    sys.stderr.write("building 3/40")
+    assert namespace["completion_status"](str(completion), "unit", 0) == 0
+    assert namespace["completion_status"](str(tmp_path / "missing.json"), "unit", 0) == 125
+    err = capsys.readouterr().err
+    assert "MENTAT_FINISHED:unit:0" in err.splitlines()
+    assert "MENTAT_INCOMPLETE:unit:command did not complete" in err.splitlines()
+    assert err.replace("MENTAT_FINISHED:unit:0", "").strip().startswith("building 3/40")
+
+
+def test_execute_survives_eperm_group_kill(monkeypatch) -> None:
+    worker = runtime.LocalWorker()
+    def denied(pid, sig):
+        raise PermissionError("operation not permitted")
+    monkeypatch.setattr(runtime.os, "killpg", denied)
+    assert worker._execute(["sh", "-c", "echo ok"], timeout=30) == "ok\n"
+    with pytest.raises(runtime._CommandFailed) as exc:
+        worker._execute(["sh", "-c", "echo failed >&2; exit 3"], timeout=30)
+    assert exc.value.code == 3
+    assert not worker._children
+    assert worker._lock.acquire(timeout=1)
+    worker._lock.release()
+
+
 def test_timed_worker_run_ledgers_call_even_when_worker_raises() -> None:
     from types import SimpleNamespace
 
@@ -383,6 +414,25 @@ def test_timed_worker_run_ledgers_call_even_when_worker_raises() -> None:
     assert runtime.timed_worker_run(broken, job, "a" * 40, ["ok"], timeout_seconds=5)["status"] == "succeeded"
     with pytest.raises(RuntimeError, match="worker down"):
         runtime.timed_worker_run(broken, job, "a" * 40, ["boom"], timeout_seconds=5)
+
+
+def test_unconfirmed_vm_stop_is_retried_by_a_later_cancel(monkeypatch) -> None:
+    state = {"status": "Running"}
+    calls = []
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "list":
+            return f'{{"name":"mentat-autonomy","status":"{state["status"]}"}}'
+        return ""
+    monkeypatch.setattr(runtime, "_run", fake_run)
+    worker = runtime.LocalWorker()
+    worker._units.add("mentat-job-test")
+    with pytest.raises(RuntimeError, match="could not be confirmed"):
+        worker.cancel_all()
+    worker._units.discard("mentat-job-test")
+    state["status"] = "Stopped"
+    worker.cancel_all()
+    assert sum(argv[1:4] == ["stop", "--force", "mentat-autonomy"] for argv in calls) == 2
 
 
 def test_verified_tree_does_not_apply_export_attributes(tmp_path: Path) -> None:

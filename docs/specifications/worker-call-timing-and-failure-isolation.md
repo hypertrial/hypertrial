@@ -44,6 +44,11 @@ and the first two steps of its open decision 6. No model call and no paid run is
    the lock, then waits for it outside the lock for at most 10 seconds. A child that cannot be
    reaped in that time does not block other calls or `cancel_all()`.
 5. Session-level `cancel_all()` is unchanged.
+6. **Runner status lines.** Each status line the guest runner writes (`MENTAT_INCOMPLETE`,
+   `MENTAT_FINISHED`, `MENTAT_BOOTSTRAP_FAILED`) starts its own line. The runner shares stderr with
+   the candidate, whose last output may lack a newline, and the host's line-based checks must still see it.
+7. **Retried VM stop.** A VM stop that cannot be confirmed is remembered. Every later `cancel_all()`
+   retries it, even after the unit was discarded and no unit is registered.
 
 ## Invariants
 
@@ -84,23 +89,23 @@ the Linux worker with no skips, on the exact revision.
 - A runner that fails before it reports (for example an assertion in the guest runner) prints no
   `MENTAT_INCOMPLETE` line and still stops the VM.
 - The events time the host call, not the phases inside the guest.
+- `_Cancellable.cancel_all`'s own killpg loop still handles only ProcessLookupError, so an EPERM there
+  stops the loop before the remaining children are killed. Follow-up.
 - The integration API has no name for the two new event kinds (its allowlist omits them), so it
   surfaces them as generic `state_changed` notices with `kind` unavailable.
 
 ## Implementation evidence
 
-Implementation: commit 4ef262d (first pass) and the commit that follows it (review fixes: runner-line
-fence condition, EPERM-safe kill with unconditional cleanup, suppressed ledger writes, tests and docs).
+Implementation: commits 4ef262d, 05fb1ee and the commit after 05fb1ee (guest status lines on their
+own line, retried VM stop, EPERM test).
 
-Review fixes, relative to 4ef262d: four tests fail there and pass now. These are the unfenced rows
-with exit codes 1 and -9 and with exit 125 without the runner line, which the old condition fenced,
-and the ledger test that did not suppress a raising store.
+Fail-before for the last commit, against 05fb1ee: `test_runner_status_lines_start_on_their_own_line`
+and `test_unconfirmed_vm_stop_is_retried_by_a_later_cancel` fail. The EPERM test passes there because
+the EPERM branch landed in 05fb1ee; it guards that branch.
 
 Commands (macOS, `uv run --locked --no-sync`):
 
-- `ruff check .`: passed. `mentat claims check --repo . --base <HEAD>`: passed. `git diff --check`: clean.
-- `pytest -q -p no:cacheprovider -n 0 tests/test_static_checks.py tests/test_autonomy_final_sources.py tests/test_autonomy_runtime.py tests/test_autonomy_integration.py tests/test_autonomy.py tests/test_autonomy_audit.py tests/test_local_command.py`: 518 passed.
+- `ruff check .`: passed; `git diff --check`: clean.
+- `pytest -q -p no:cacheprovider -n 0 tests/test_static_checks.py tests/test_autonomy_final_sources.py tests/test_autonomy_runtime.py tests/test_autonomy_integration.py tests/test_autonomy.py tests/test_autonomy_audit.py tests/test_local_command.py`: 521 passed.
 
 Not run here: `scripts/verify` and `scripts/verify-worker` on the Linux worker. The maintainer records those gate results.
-
-Known limits are listed above.
