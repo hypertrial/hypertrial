@@ -4,6 +4,7 @@ Adapter failures are returned as incomplete evidence, never as successful verifi
 """
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -525,19 +526,24 @@ class _Cancellable:
                 raise _CommandFailed(f"{argv[0]} failed ({code}): {detail}", code, output[child.stdout].decode("utf-8", "replace"), output[child.stderr].decode("utf-8", "replace"))
             return output[child.stdout].decode("utf-8", "strict")
         finally:
-            with self._lock:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self._children.discard(child)
-            # Reaping outside the lock: a child that will not exit must not block other calls or cancel_all.
             try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-            for stream in output:
-                stream.close()
+                with self._lock:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        child.kill()  # macOS reports EPERM for an exited but unreaped group leader.
+                    finally:
+                        self._children.discard(child)
+                # Reaping outside the lock: a child that will not exit must not block other calls or cancel_all.
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            finally:
+                for stream in output:
+                    stream.close()
 
 
 def _retain_rejected_result(output_dir: Path, answer: str) -> None:
@@ -952,8 +958,10 @@ class LocalWorker(_Cancellable):
         except (OSError, TimeoutError, ValueError, TypeError) as exc:
             raise RuntimeError("worker VM shutdown could not be confirmed") from exc
 
-    def _fence_call(self, unit: str) -> bool:
-        """Stop one guest unit whose runner exited by itself; True only if the host sees it inactive."""
+    def _fence_call(self, unit: str, exc: _CommandFailed) -> bool:
+        """Stop one guest unit only after its trusted runner reported its own exit; True only if the host sees it inactive."""
+        if exc.code != 125 or not any(line.startswith(f"MENTAT_INCOMPLETE:{unit}:") for line in exc.stderr.splitlines()):
+            return False
         try:
             _run(["limactl", "shell", self.name, "sudo", "systemctl", "stop", unit], timeout=10)
         except Exception:  # The host query below decides; a failed stop is not trusted either way.
@@ -1135,7 +1143,7 @@ fi
                 except _CommandFailed as exc:
                     marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
                     if marker not in exc.stderr.splitlines():
-                        if exc.code == 255 or not self._fence_call(unit):
+                        if not self._fence_call(unit, exc):
                             self.cancel_all()
                         raise
                     if f"MENTAT_BOOTSTRAP_FAILED:{unit}" in exc.stderr.splitlines():
@@ -1190,7 +1198,7 @@ fi
                 except _CommandFailed as exc:
                     marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
                     if marker not in exc.stderr.splitlines():
-                        if exc.code == 255 or not self._fence_call(unit):
+                        if not self._fence_call(unit, exc):
                             self.cancel_all()
                         raise
                     return {**metadata, "status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip()}
@@ -1247,18 +1255,24 @@ fi
             return {"status": "incomplete", "reason": str(exc)}
 
 
+def _ledger(controller: Any, kind: str, payload: dict) -> None:
+    # Timing events are informational: a ledger error must not change the call's result or error.
+    with contextlib.suppress(Exception):
+        controller.store.append_event(controller.session_id, kind, payload)
+
+
 def timed_worker_run(controller: Any, job: dict, head: str, argv: list[str], *, timeout_seconds: int, **options: Any) -> dict:
     """Run one verification command on the controller's worker, ledgering informational start and end events."""
     fields = {"job": job["id"], "command": argv, "head": head}
     started = time.monotonic()
-    controller.store.append_event(controller.session_id, "worker_call_started", {**fields, "at": time.time()})
+    _ledger(controller, "worker_call_started", {**fields, "at": time.time()})
     status = "error"
     try:
         result = controller.worker.run(controller.repo, head, argv, timeout_seconds=timeout_seconds, **options)
         status = result.get("status") if isinstance(result, dict) else None
         return result
     finally:
-        controller.store.append_event(controller.session_id, "worker_call_finished", {**fields, "at": time.time(), "status": status, "seconds": round(time.monotonic() - started, 3)})
+        _ledger(controller, "worker_call_finished", {**fields, "at": time.time(), "status": status, "seconds": round(time.monotonic() - started, 3)})
 
 
 class GitHub:

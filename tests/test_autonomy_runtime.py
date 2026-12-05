@@ -273,23 +273,60 @@ def test_guest_failure_without_marker_fences_only_its_unit(tmp_path: Path, monke
     assert worker.run(tmp_path, "a" * 40, ["scripts/verify"])["status"] == "succeeded"
 
 
-@pytest.mark.parametrize("show, failure", [
-    ("active\n", runtime._CommandFailed("failed", 125, "", "MENTAT_INCOMPLETE:unit:command did not complete")),
-    ("inactive\n", runtime._CommandFailed("failed", 255, "", "")),
-    ("inactive\n", TimeoutError("execution timed out")),
-    ("inactive\n", RuntimeError("execution output exceeded limit")),
+def test_checker_runner_exit_fences_only_its_unit(tmp_path: Path, monkeypatch) -> None:
+    base, head = "a" * 40, "b" * 40
+    calls, units = [], []
+    def host(argv, **kwargs):
+        calls.append(argv)
+        return "inactive\n" if "show" in argv else ""
+    def guest(self, argv, **kwargs):
+        if "sh" in argv:
+            return "python3.12, python3.14, uv, node, chromium, lean"
+        units.append(argv[-2])
+        raise runtime._CommandFailed("failed", 125, "", f"MENTAT_INCOMPLETE:{units[0]}:command did not complete")
+    worker = runtime.LocalWorker(trusted_repo=tmp_path, expected_profile={"source_revision": base})
+    monkeypatch.setattr(runtime, "_run", host)
+    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
+    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
+    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: path.encode())
+    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"tests/test_proof_checker.py": (0o644, b"test")})
+    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
+    assert worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)["status"] == "incomplete"
+    assert ["limactl", "shell", worker.name, "sudo", "systemctl", "stop", units[0]] in calls
+    assert not any("--force" in argv for argv in calls) and not worker._cancelled
+
+
+def _exit(code, runner_line=True):
+    def failure(unit):
+        stderr = f"MENTAT_INCOMPLETE:{unit}:command did not complete" if runner_line else "guest failed"
+        return runtime._CommandFailed("failed", code, "", stderr)
+    return failure
+
+
+@pytest.mark.parametrize("failure, show", [
+    (_exit(1), "inactive\n"),
+    (_exit(-9), "inactive\n"),
+    (_exit(125, runner_line=False), "inactive\n"),
+    (_exit(125), RuntimeError("guest unreachable")),
+    (_exit(125), "deactivating\n"),
+    (_exit(125), ""),
+    (_exit(255), "inactive\n"),
+    (lambda unit: TimeoutError("execution timed out"), "inactive\n"),
+    (lambda unit: RuntimeError("execution output exceeded limit"), "inactive\n"),
 ])
-def test_unfenced_guest_failures_still_stop_the_vm(tmp_path: Path, monkeypatch, show, failure) -> None:
+def test_unfenced_guest_failures_still_stop_the_vm(tmp_path: Path, monkeypatch, failure, show) -> None:
     calls = []
     def host(argv, **kwargs):
         calls.append(argv)
         if "show" in argv:
+            if isinstance(show, Exception):
+                raise show
             return show
         return '{"name":"mentat-autonomy","status":"Stopped"}' if argv[1] == "list" else ""
     def guest(self, argv, **kwargs):
         if "sh" in argv:
             return "tools"
-        raise failure
+        raise failure(argv[-2])
     worker = _guest_worker(monkeypatch, host, guest)
     assert worker.run(tmp_path, "a" * 40, ["scripts/verify"])["status"] == "incomplete"
     assert ["limactl", "stop", "--force", worker.name] in calls and worker._cancelled
@@ -298,18 +335,21 @@ def test_unfenced_guest_failures_still_stop_the_vm(tmp_path: Path, monkeypatch, 
 def test_execute_releases_lock_when_child_cannot_be_reaped(monkeypatch) -> None:
     import subprocess
 
+    worker = runtime.LocalWorker()
     real_popen = subprocess.Popen
     def popen(*args, **kwargs):
         child = real_popen(*args, **kwargs)
         def wait(timeout=None):
             # Stands in for a child that survives SIGKILL: only the bounded reap is allowed to return.
-            if timeout is None or timeout == 10:
+            if timeout == 10:
+                assert not worker._lock.locked()
+                raise subprocess.TimeoutExpired("child", timeout)
+            if timeout is None:
                 raise subprocess.TimeoutExpired("child", timeout)
             return real_popen.wait(child, timeout)
         child.wait = wait
         return child
     monkeypatch.setattr(runtime.subprocess, "Popen", popen)
-    worker = runtime.LocalWorker()
     assert worker._execute(["sh", "-c", "echo ok"], timeout=30) == "ok\n"
     assert worker._lock.acquire(timeout=1)
     worker._lock.release()
@@ -336,6 +376,13 @@ def test_timed_worker_run_ledgers_call_even_when_worker_raises() -> None:
     assert [kind for kind, _ in events] == ["worker_call_started", "worker_call_finished"] * 2
     assert events[1][1]["status"] == "succeeded" and events[3][1]["status"] == "error"
     assert events[3][1]["job"] == "job-1" and events[3][1]["command"] == ["boom"] and events[3][1]["seconds"] >= 0
+    class BrokenStore:
+        def append_event(self, session_id, kind, payload):
+            raise OSError("ledger locked")
+    broken = SimpleNamespace(store=BrokenStore(), session_id="s", repo=Path("/repo"), worker=Worker())
+    assert runtime.timed_worker_run(broken, job, "a" * 40, ["ok"], timeout_seconds=5)["status"] == "succeeded"
+    with pytest.raises(RuntimeError, match="worker down"):
+        runtime.timed_worker_run(broken, job, "a" * 40, ["boom"], timeout_seconds=5)
 
 
 def test_verified_tree_does_not_apply_export_attributes(tmp_path: Path) -> None:

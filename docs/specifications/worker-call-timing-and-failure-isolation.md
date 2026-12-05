@@ -25,15 +25,19 @@ and the first two steps of its open decision 6. No model call and no paid run is
    fields plus `status` (the worker result status, or `error` when the call raised) and `seconds`
    (elapsed) after it, also when the call raises. The events are informational: no gate, report
    status or prompt reads them.
-2. **Targeted fencing.** When a guest call fails without its completion marker and the remote
-   runner is known to have exited by itself — `_CommandFailed` with an exit code other than 255
-   (255 is the transport's own failure code) — the worker stops only that call's unit
+2. **Targeted fencing.** When a guest call fails without its completion marker and the trusted
+   runner reported its own exit — `_CommandFailed` with exit code 125 and a stderr line
+   `MENTAT_INCOMPLETE:<unit>:` (the runner prints it and exits 125 only after its command has
+   returned). A local exit code alone does not prove this: it is `limactl`'s status, which is
+   -9 when killed locally and unknown when the connection drops, and the runner may still start the
+   unit later. The worker stops only that call's unit
    (`systemctl stop <unit>`) and then confirms from the host that the unit is not running
    (`ActiveState` is `inactive` or `failed`). When confirmed, the call returns
    `{"status": "incomplete", ...}` as today, the cancelled flag stays clear, the VM keeps
    running, and other calls are unaffected.
-3. **Fail closed otherwise.** A host-side timeout, an output overflow, an `OSError`, exit code
-   255, or a targeted stop that cannot be confirmed keeps today's behavior: `cancel_all()`,
+3. **Fail closed otherwise.** A host-side timeout, an output overflow, an `OSError`, any other exit
+   code (including 255, the transport's own failure code, and negative codes), a missing runner line,
+   or a targeted stop that cannot be confirmed keeps today's behavior: `cancel_all()`,
    including the VM stop and its confirmation. In those cases the remote runner may still be
    alive and able to start the unit later, which only stopping the VM fences.
 4. **Bounded cleanup.** `_execute` kills the child's process group and forgets the child under
@@ -77,34 +81,26 @@ the Linux worker with no skips, on the exact revision.
 
 - Targeted fencing does not cover host-side timeouts or transport failures; those still end the
   worker for the session.
+- A runner that fails before it reports (for example an assertion in the guest runner) prints no
+  `MENTAT_INCOMPLETE` line and still stops the VM.
 - The events time the host call, not the phases inside the guest.
+- The integration API has no name for the two new event kinds (its allowlist omits them), so it
+  surfaces them as generic `state_changed` notices with `kind` unavailable.
 
 ## Implementation evidence
 
-Implemented on `fix/worker-timeout-isolation` in the commit that adds this section. Changed:
-`autonomy_runtime.py` (`timed_worker_run`, `LocalWorker._fence_call`, both `_CommandFailed`
-branches, bounded reap in `_Cancellable._execute`), the one call site and import in `autonomy.py`
-(`autonomy.py` is now 239,816 bytes), `tests/test_autonomy_runtime.py` (three new tests),
-`tests/test_autonomy_integration.py` (a synthetic job now carries an `id`, which the timing events need),
-`docs/autonomy.md` and `CHANGELOG.md`.
+Implementation: commit 4ef262d (first pass) and the commit that follows it (review fixes: runner-line
+fence condition, EPERM-safe kill with unconditional cleanup, suppressed ledger writes, tests and docs).
 
-Fail-before: `test_guest_failure_without_marker_fences_only_its_unit`,
-`test_execute_releases_lock_when_child_cannot_be_reaped` and
-`test_timed_worker_run_ledgers_call_even_when_worker_raises` fail on the previous source.
-`test_unfenced_guest_failures_still_stop_the_vm` passes on both and guards the fail-closed cases.
+Review fixes, relative to 4ef262d: four tests fail there and pass now. These are the unfenced rows
+with exit codes 1 and -9 and with exit 125 without the runner line, which the old condition fenced,
+and the ledger test that did not suppress a raising store.
 
-Commands, all with `uv run --locked --no-sync` on macOS:
+Commands (macOS, `uv run --locked --no-sync`):
 
-- `ruff check .`: passed.
-- `mentat claims check --repo . --base <HEAD>`: passed.
-- `pytest -q -p no:cacheprovider -n 0 tests/test_static_checks.py tests/test_autonomy_final_sources.py tests/test_boundaries.py`: 210 passed.
-- `pytest ... tests/test_autonomy.py tests/test_autonomy_audit.py tests/test_autonomy_runtime.py tests/test_local_command.py`: 398 passed.
-- `pytest ... tests/test_autonomy_projection.py tests/test_autonomy_integration.py tests/test_local_report.py tests/test_report_html.py tests/test_autonomy_local_trial.py tests/test_autonomy_feedback_continuity.py`: 184 passed and 16 errors before the integration fixture fix. The 16 errors were the synthetic job without `id`; `tests/test_autonomy_integration.py` then passed 16 of 16.
+- `ruff check .`: passed. `mentat claims check --repo . --base <HEAD>`: passed. `git diff --check`: clean.
+- `pytest -q -p no:cacheprovider -n 0 tests/test_static_checks.py tests/test_autonomy_final_sources.py tests/test_autonomy_runtime.py tests/test_autonomy_integration.py tests/test_autonomy.py tests/test_autonomy_audit.py tests/test_local_command.py`: 518 passed.
 
-Not run: `scripts/verify` (the maintainer's completion gate) and `scripts/verify-worker` on the Linux worker.
-Both remain required before merge.
+Not run here: `scripts/verify` and `scripts/verify-worker` on the Linux worker. The maintainer records those gate results.
 
-Known limits: the events time the host call only. Targeted fencing covers only guest exits without a
-marker and exit code other than 255; timeouts and transport failures still stop the VM for the session.
-The integration notice stream maps the two new kinds to its generic `state_changed` notice, because they
-are not in its event allowlist; this was left unchanged.
+Known limits are listed above.
