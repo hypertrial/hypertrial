@@ -108,8 +108,9 @@ def nominate_generated(controller: Any, job: dict, outcome: dict) -> None:
     if payload["kind"] != "generate_verification" or not enabled(controller, payload):
         return
     checkpoint = latest_checkpoint(controller.store.snapshot(controller.session_id))
-    if checkpoint is None or payload["target_head"] != checkpoint["head"]:
-        return  # verification of an older checkpoint is not nominated against a newer one
+    # A retry round generates from its own proposal, so the checkpoint must be an ancestor, not the target.
+    if checkpoint is None or git(controller.repo, "merge-base", checkpoint["head"], outcome["head"]) != checkpoint["head"]:
+        return
     _start(controller, outcome["head"], job["id"], [{"id": job["id"], "item_id": job["item_id"], "outcome": outcome}],
            [outcome["author_id"]])
 
@@ -149,13 +150,14 @@ def _start(controller: Any, head: str, cohort: str, nominators: list[dict], prio
     })
 
 
-def _nominators(controller: Any, snapshot: dict, scope: dict, checkpoint: dict) -> tuple[list[dict], str]:
+def _nominators(controller: Any, snapshot: dict, scope: dict) -> tuple[list[dict], str]:
     """Re-derive the nominating entries and their proposal head: a reviewer pair, or one deferring generator."""
     jobs = [j for j in snapshot["jobs"] if j["id"] in scope["nominators"]]
     if len(jobs) == 1 and jobs[0]["payload"]["kind"] == "generate_verification":
         job = jobs[0]
         if (scope["nominators"] != [job["id"]] or scope["cohort"] != job["id"] or job["status"] != "succeeded"
-                or job["payload"]["target_head"] != checkpoint["head"] or not enabled(controller, job["payload"])):
+                or job["outcome"]["head"] != job["payload"]["target_head"] or not enabled(controller, job["payload"])
+                or controller.store.transition_status(job["id"]) == "stale"):
             raise ValueError("Audit verification nomination changed")
         return [{"id": job["id"], "item_id": job["item_id"], "outcome": job["outcome"]}], job["outcome"]["head"]
     if len(jobs) != 2 or not all(enabled(controller, j["payload"]) for j in jobs):
@@ -181,7 +183,7 @@ def _scope(controller: Any, scope: dict) -> dict[str, dict]:
     ):
         raise ValueError("Audit reproduction scope is stale or no longer authorized")
     requirements = _requirements(controller, checkpoint)
-    nominators, head = _nominators(controller, snapshot, scope, checkpoint)
+    nominators, head = _nominators(controller, snapshot, scope)
     if (
         not _hints(nominators, requirements)
         or controller.store.source_head_fenced(controller.session_id, head)
@@ -479,6 +481,7 @@ def advance(controller: Any, job: dict, outcome: dict) -> None:
     kind = payload["kind"]
     authenticate(controller, job)
     if kind == PREPARE:
+        # shortcut: author id is a per-call backend id, so this catches only a reused id; upgrade with a stable author identity
         if outcome["author_id"] in payload.get("prior_authors", []):
             _gap(controller, job, "Audit reproduction was prepared by a prior author")
             return
