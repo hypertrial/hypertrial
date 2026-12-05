@@ -185,11 +185,13 @@ _OUTPUT_INSTRUCTIONS = autonomy_final_review.OUTPUT_INSTRUCTIONS
 class Coordinator:
     """One active controller owns a workspace; adapters are injectable for acceptance tests."""
 
-    def __init__(self, repo: Path, store: Store, agents, worker, github, *, clock=time.time, local_trial: dict | None = None):
+    def __init__(self, repo: Path, store: Store, agents, worker, github, *, clock=time.time, local_trial: dict | None = None,
+                 mapping_share_spent=None):
         self.repo = repo.resolve()
         self.store, self.agents, self.worker, self.github = store, agents, worker, github
         self.clock = clock
         self.local_trial = normalize_local_trial(local_trial) if local_trial is not None else None
+        self.mapping_share_spent = mapping_share_spent  # whether metered spend has reached the mapping share
         self.stop = threading.Event()
         self.session_id: str | None = None
         self.spec_surface: str | None = None
@@ -355,7 +357,7 @@ class Coordinator:
             if autonomy_spec_scope.ordinary_review(job) and self.store.repair_work_active(self.session_id):
                 continue
             outcome = job["outcome"]
-            if not outcome.get("exhausted"):
+            if not outcome.get("exhausted") or job["payload"]["kind"] == "generate_spec":
                 try:
                     self._advance(job, outcome)
                 except (RemoteOutcomeUnknown, SourceRemotePending) as exc:
@@ -382,6 +384,16 @@ class Coordinator:
                             "summary": str(exc),
                         },
                     )
+            try:  # catch-all: a specification job that queued no further batch ends mapping if it is not verified
+                if job["payload"]["kind"] in {"generate_spec", "review_spec"}:
+                    self._stop_mapping(job, "no further specification batch was queued")
+            except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                self.store.put_record(
+                    self.session_id,
+                    "finding",
+                    {"id": digest({"job": job["id"], "record": "mapping-error"}), "status": "inconclusive",
+                     "loop": job["loop"], "summary": str(exc)},
+                )
             self.store.finish_transition(job["id"])
         self._drain_source_cycles()
 
@@ -2936,13 +2948,7 @@ class Coordinator:
         if kind == "review_verification" and autonomy_audit.enabled(self, job["payload"]):
             common += autonomy_audit.NOMINATION
         if kind in {"generate_spec", "generate_verification", "investigate_defect"}:
-            common += (
-                "The controller automatically runs configured completion gates and configured or reviewed FAS source contracts before acceptance reviews. "
-                "verification_requests are only additional executable commands in the isolated worker; each argv must be nonempty and invoke an executable, not describe a target or formal proof. "
-                "Return an empty verification_requests list and accept when no additional command is needed; do not defer merely because controller-managed evidence is pending. "
-                "Never invent an empty argv or target descriptor to request a formal proof. Express source obligations in the reviewed claim's formal_contract. "
-                "If a genuinely required capability is unsupported, defer and describe the explicit gap.\n"
-            )
+            common += autonomy_final_review.CONTROLLER_GATES_NOTE
         if self.spec_surface is not None and kind in {"generate_spec", "generate_verification"}:
             return common + "This qualification is read-only: propose no file changes. Inspect the committed observation and defer if unsupported."
         if kind == "generate_spec":
@@ -2962,15 +2968,7 @@ class Coordinator:
                 instructions += autonomy_audit.AUTHOR_SOURCE_CONTRACT
             return common + instructions
         if kind == "review_final_source":
-            return (common + "Inspect only the specified source batch contribution against its records and relevant full diff. "
-                    "Do not claim to review omitted files. Return summary as a JSON object encoded in the summary string "
-                    "with exactly these four keys: schema_version 2, findings (nonempty string), unresolved_dependencies (array of strings), "
-                    "and spec_corrections (array of {collection, key, reason}). Include scope and validation explanations in findings. "
-                    "For revise, identify existing "
-                    "batch-linked requirement, claim, or surface targets explicitly; use an empty array otherwise. "
-                    "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
-                    "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
-                    "requests there. Defer suspected application defects as unresolved; never weaken intent. " + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem." + autonomy_final_review.FINAL_SOURCE_NOTE)
+            return (common + autonomy_final_review.REVIEW_FINAL_SOURCE_PROMPT + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem." + autonomy_final_review.FINAL_SOURCE_NOTE)
         if kind == "review_final" and job["payload"].get("source_coverage"):
             return (common + "Aggregate the verified current source-batch inspections and their findings with the "
                     "complete cumulative diff, records, current checks, controls and proof evidence. Assess coverage, "
@@ -2982,7 +2980,7 @@ class Coordinator:
                 common += autonomy_audit.REVIEW_SOURCE_CONTRACT
             return (
                 common
-                + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required." + autonomy_spec_scope.INTENT_QUESTION_INSTRUCTION
+                + autonomy_final_review.REVIEW_SPEC_PROMPT + autonomy_spec_scope.INTENT_QUESTION_INSTRUCTION
             )
         if kind == "generate_verification":
             if autonomy_audit.enabled(self, job["payload"]):
@@ -2991,7 +2989,7 @@ class Coordinator:
                            "Unresolved intent, suspected defects, or missing capabilities needed for verification may still require deferral. ")
             return (
                 common
-                + "Inspect CAS/FAS. Add isolated verification artifacts only under .mentat/verification/ or verification/. Preserve statements and assumptions; expose unsupported semantic connections. Controller-owned counterexample cases are supplied in mandatory source contracts and checked automatically; do not request a redundant command. For each additional executable command use {argv:[nonempty strings],claim_ids:[UUIDs],method:string}. Include prerequisites. Do not rewrite application to ease verification."
+                + autonomy_final_review.VERIFICATION_GENERATION_PROMPT
             )
         if kind == "adjudicate_defect":
             return (
@@ -3006,17 +3004,110 @@ class Coordinator:
         if kind == "investigate_defect":
             return (
                 common
-                + "Reproduce only the attached established violation against the recorded requirement; fix the application narrowly and add regression evidence. You own correction or removal of your invalid additional verification requests; keep mandatory plans unchanged. If the committed repair already passes and no change is needed, accept with changes=[] and no unnecessary verification_requests. Route an actual specification or encoding error back to its responsible loop. Never weaken requirements or checks."
+                + autonomy_final_review.INVESTIGATE_DEFECT_PROMPT
             )
         return (
             common
-            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, " + autonomy_final_review.gap_clause(kind, local) + " Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
+            + autonomy_final_review.REVIEW_DEFAULT_HEAD + autonomy_final_review.gap_clause(kind, local) + autonomy_final_review.REVIEW_DEFAULT_TAIL + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
         )
 
+
+    def _mapping_share_spent(self, session: dict) -> bool:
+        """Mapping queues no further batch once half the cost cap or half the session time is spent."""
+        if self.mapping_share_spent is not None and self.mapping_share_spent():
+            return True
+        return self.clock() >= session["deadline"] - self.config["session_seconds"] / 2
+
+    def _stop_mapping(self, job: dict, reason: str) -> None:
+        """End local Audit mapping early on the latest accepted checkpoint, once per checkpoint head."""
+        assert self.session_id
+        if (not autonomy_audit.enabled(self, job["payload"]) or self.store.specification_work_active(self.session_id, job["id"])
+                or self.store.pending_feedback(self.session_id, limit=1)):
+            return  # unfinished specification work or owner feedback reaches its own end and stops mapping then
+        snapshot = self.store.snapshot(self.session_id)
+        checkpoint = autonomy_audit.latest_checkpoint(snapshot)
+        if checkpoint is None:
+            return
+        head = checkpoint["head"]
+        if self.store.verification_queued(self.session_id, head):
+            return  # the final path, or an earlier early stop, already verifies this checkpoint
+        try:
+            composed = self._review_composition(head)["checkpoint"] == head
+            error = ""
+        except ValueError as exc:  # e.g. a sibling checkpoint that needs reconciliation
+            composed, error = False, f" ({exc})"
+        if not composed:
+            self.store.put_record(
+                self.session_id,
+                "finding",
+                {
+                    "id": digest({"head": head, "record": "mapping-unvalidated"}),
+                    "status": "inconclusive",
+                    "loop": "scl",
+                    "summary": f"The latest accepted specification checkpoint could not be validated{error}, "
+                               "so no checks or verification were queued.",
+                },
+            )
+            return
+        if "authors" not in checkpoint:
+            raise ValueError("accepted specification checkpoint lacks its review chain; cannot queue verification")
+        fas = json.loads(gitio.read_file(self.repo, head, FAS_PATH))
+        mapped = {surface["path"] for surface in fas["surfaces"] if surface["status"] == "mapped"}
+        unmapped = sum(1 for entry in inventory(self.repo, head) if entry["path"] not in mapped)
+        # Each stopping job gets its own items, so a stale verification is replaced; a restart re-finds the same items.
+        self._queue_verification(job, head, fas, checkpoint["authors"], suffix="." + job["id"])
+        gap = digest({"head": head, "record": "mapping-stopped"})
+        if not any(finding["id"] == gap for finding in snapshot["findings"]):  # the first stop's gap stands
+            self.store.put_record(
+                self.session_id,
+                "finding",
+                {
+                    "id": gap,
+                    "status": "inconclusive",
+                    "loop": "scl",
+                    "summary": f"Specification mapping ended early: {reason}. {unmapped} tracked paths are not mapped; "
+                               "checks and verification are queued on the latest accepted checkpoint.",
+                },
+            )
+
+    def _queue_verification(self, job: dict, head: str, fas: dict, authors: list[str], suffix: str = "") -> None:
+        """Queue Audit checks and verification on one accepted checkpoint; the final batch and early stops share this."""
+        assert self.session_id
+        if autonomy_audit.enabled(self, job["payload"]) and self._check_plan([]):
+            audit_payload = {"kind": "audit_configured_checks", "target_head": head}
+            self._enqueue("ivl", "verifier", "audit.configured." + head + suffix, audit_payload)
+        human = job["payload"].get("human_feedback")
+        verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "") + suffix
+        self._enqueue(
+            "ivl",
+            "implementer",
+            verification_item,
+            {
+                "kind": "generate_verification",
+                **{key: job["payload"][key] for key in ("source_cycle_id", "source_cycle_round") if key in job["payload"]},
+                "target_head": head,
+                "specification": fas,
+                "prior_authors": authors,
+                "source_checks": [
+                    {
+                        **claim["formal_contract"],
+                        "claim_id": claim["id"],
+                        "contract_origin": "reviewed-fas",
+                    }
+                    for claim in fas["claims"]
+                    if isinstance(claim.get("formal_contract"), dict)
+                ],
+                "repair": job["payload"].get("repair"),
+            },
+            predecessor=job,
+        )
 
     def _advance(self, job: dict, outcome: dict) -> None:
         assert self.session_id
         kind = job["payload"]["kind"]
+        if outcome.get("exhausted"):  # _drain_transitions passes only exhausted specification generation here
+            self._stop_mapping(job, "generation attempts were exhausted")
+            return
 
         def record_id(label: str) -> str:
             return digest({"job": job["id"], "record": label})
@@ -3390,6 +3481,11 @@ class Coordinator:
                     and (previous is None or set(pending) < set(previous))
                 )
                 if progress:
+                    if (kind == "generate_spec" and autonomy_audit.enabled(self, job["payload"])
+                            and self._mapping_share_spent(session)
+                            and autonomy_audit.latest_checkpoint(self.store.snapshot(self.session_id)) is not None):
+                        self._stop_mapping(job, "the mapping share of the session budget is spent")
+                        return
                     included = set(outcome.get("context_included", []))
                     if previous is None:
                         lost = {
@@ -3459,6 +3555,8 @@ class Coordinator:
                             "loop": job["loop"],
                         },
                     )
+                    if kind == "generate_spec":
+                        self._stop_mapping(job, "generation deferred without bounded progress")
                 return
             review_kind = {
                 "generate_spec": "review_spec",
@@ -3731,6 +3829,7 @@ class Coordinator:
                 self.store.refresh_record(
                     self.session_id, "claim", claim["id"], expected_digest=record_digest(claim)
                 )
+            authors = [*proposal.get("prior_authors", []), proposal["author_id"]]
             self._event(
                 "fas_reviewed",
                 {
@@ -3739,6 +3838,7 @@ class Coordinator:
                     "requirements": {requirement["id"]: digest(requirement) for requirement in fas["requirements"]},
                     "decision_ids": [d["id"] for d in decisions],
                     **({"repair_backed": True} if isinstance(job["payload"].get("repair"), dict) else {}),
+                    **({"authors": authors} if autonomy_audit.enabled(self, job["payload"]) else {}),
                 },
             )
             pending_paths = proposal.get("context_pending", [])
@@ -3784,6 +3884,9 @@ class Coordinator:
                         },
                     )
                     return
+                if autonomy_audit.enabled(self, job["payload"]) and self._mapping_share_spent(session):
+                    self._stop_mapping(job, "the mapping share of the session budget is spent")
+                    return
                 self._enqueue(
                     "scl",
                     "implementer",
@@ -3813,34 +3916,7 @@ class Coordinator:
                     end_correction_scope=True,
                 )
                 return
-            if autonomy_audit.enabled(self, job["payload"]) and self._check_plan([]):
-                audit_payload = {"kind": "audit_configured_checks", "target_head": proposal["head"]}
-                self._enqueue("ivl", "verifier", "audit.configured." + proposal["head"], audit_payload)
-            human = job["payload"].get("human_feedback")
-            verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "")
-            self._enqueue(
-                "ivl",
-                "implementer",
-                verification_item,
-                {
-                    "kind": "generate_verification",
-                    **{key: job["payload"][key] for key in ("source_cycle_id", "source_cycle_round") if key in job["payload"]},
-                    "target_head": proposal["head"],
-                    "specification": fas,
-                    "prior_authors": [*proposal.get("prior_authors", []), proposal["author_id"]],
-                    "source_checks": [
-                        {
-                            **claim["formal_contract"],
-                            "claim_id": claim["id"],
-                            "contract_origin": "reviewed-fas",
-                        }
-                        for claim in fas["claims"]
-                        if isinstance(claim.get("formal_contract"), dict)
-                    ],
-                    "repair": job["payload"].get("repair"),
-                },
-                predecessor=job,
-            )
+            self._queue_verification(job, proposal["head"], fas, authors)
         elif kind == "review_fix":
             repair = job["payload"].get("repair")
             if not isinstance(repair, dict):

@@ -1640,6 +1640,16 @@ def test_exact_cost_cap_refuses_the_next_call():
     assert meter.report()["capped"] is True
 
 
+def test_mapping_share_is_spent_at_half_the_cost_cap():
+    usage = {"input_tokens": 25_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0}  # $0.025 a call
+    meter, _, stops = meter_with(lambda: succeeded(usage), cap=2.0)
+    for _ in range(39):
+        assert call(meter)["status"] == "succeeded"
+    assert not meter.mapping_share_spent()
+    assert call(meter)["status"] == "succeeded"
+    assert meter.mapping_share_spent() and stops == []
+
+
 def test_manually_archived_completed_snapshot_releases_capacity(project, tmp_path, monkeypatch):
     from mentat import local_retention
 

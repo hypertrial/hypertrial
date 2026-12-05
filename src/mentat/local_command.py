@@ -347,6 +347,11 @@ class _CostCap:
         if newly_stopped:
             self._stop()
 
+    def mapping_share_spent(self) -> bool:
+        """Whether settled spend has reached half the cap, the share the coordinator reserves for checks and verification."""
+        with self._idle:
+            return self._spent_units * 2 >= self._cap_units
+
     def drain(self, seconds: float) -> None:
         """Wait up to seconds for in-flight calls, so that their spend is counted."""
         with self._idle:
@@ -476,7 +481,8 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep
                                    and isinstance(q.get("question"), str) and q["id"] in answers}.values())
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
-        coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity)
+        coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity,
+                                  mapping_share_spent=meter.mapping_share_spent)
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()

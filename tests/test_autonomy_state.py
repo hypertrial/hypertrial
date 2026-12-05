@@ -381,6 +381,21 @@ def test_pending_feedback_is_bounded_and_ordered(tmp_path: Path) -> None:
     assert [event["seq"] for event in Store(store.path).pending_feedback(session, limit=2)] == ids[1:3]
 
 
+def test_verification_queued_ignores_stale_and_failed_jobs(tmp_path: Path) -> None:
+    store, session = make_store(tmp_path)
+    payload = {"kind": "generate_verification", "target_head": "head-1"}
+    stale = store.enqueue_job(session, "ivl", "implementer", "verification.a", "d1", payload)
+    assert store.verification_queued(session, "head-1")
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE jobs SET status='stale' WHERE id=?", (stale,))
+    assert not store.verification_queued(session, "head-1")
+    failed = store.enqueue_job(session, "ivl", "implementer", "verification.b", "d2", payload)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE jobs SET status='failed' WHERE id=?", (failed,))
+    assert not store.verification_queued(session, "head-1")
+    assert not store.verification_queued(session, "head-2")
+
+
 def test_migration_failure_rolls_back_indexes_and_version(tmp_path: Path) -> None:
     store, session = make_store(tmp_path)
     before = store.snapshot(session)

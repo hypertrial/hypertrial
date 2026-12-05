@@ -57,7 +57,7 @@ def enabled(controller: Any, payload: dict) -> bool:
             and not payload.get("repair") and not payload.get("source_cycle_id"))
 
 
-def _checkpoint(snapshot: dict) -> dict | None:
+def latest_checkpoint(snapshot: dict) -> dict | None:
     for event in reversed(snapshot["events"]):
         if event["kind"] == "fas_reviewed":
             return event["payload"]
@@ -99,7 +99,7 @@ def nominate(controller: Any, job: dict, pair: list[dict]) -> None:
     if payload["kind"] != "review_verification" or not enabled(controller, payload):
         return
     snapshot = controller.store.snapshot(controller.session_id)
-    checkpoint = _checkpoint(snapshot)
+    checkpoint = latest_checkpoint(snapshot)
     if checkpoint is None or controller.store.source_head_fenced(controller.session_id, payload["target_head"]):
         return
     requirements = _requirements(controller, checkpoint)
@@ -135,7 +135,7 @@ def nominate(controller: Any, job: dict, pair: list[dict]) -> None:
 def _scope(controller: Any, scope: dict) -> dict[str, dict]:
     snapshot = controller.store.snapshot(controller.session_id)
     session = snapshot["session"]
-    checkpoint = _checkpoint(snapshot)
+    checkpoint = latest_checkpoint(snapshot)
     if (
         not enabled(controller, {})
         or session["base"] != scope["base"]
