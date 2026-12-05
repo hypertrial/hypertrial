@@ -2303,6 +2303,161 @@ def test_budget_deferred_prior_mapping_requires_unchanged_lineage_and_is_revisit
         )
 
 
+def test_changed_claim_of_unexamined_mapped_surface_is_fed_back_to_generation_retry(repo, tmp_path):
+    (repo / "src").mkdir()
+    # Over the 64000-byte targeted-context limit, so the first attempt omits this mapped surface.
+    (repo / "src/mapped.py").write_text("# " + "m" * 65_000 + "\n")
+    spec_path = "openspec/specs/application/spec.md"
+    (repo / spec_path).parent.mkdir(parents=True)
+    requirements = [
+        {"id": str(uuid.uuid4()), "area": area, "origin": "uncertain",
+         "statement": "existing intent", "spec_path": spec_path}
+        for area in AREAS
+    ]
+    (repo / spec_path).write_text("\n".join(item["id"] for item in requirements))
+    claim = {
+        "id": str(uuid.uuid4()), "requirement_ids": [requirements[0]["id"]],
+        "statement": "existing obligation", "assumptions": [],
+        "status": "unattempted", "formal_meaning": "unknown",
+    }
+    surfaces = [
+        {"path": path, "status": "gap", "requirement_ids": []}
+        for path in (".mentat/workspace.json", ".mentat/fas.json", spec_path, "src.py")
+    ]
+    surfaces.append({"path": "src/mapped.py", "status": "mapped",
+                     "requirement_ids": [requirements[0]["id"]]})
+    (repo / ".mentat/fas.json").write_text(json.dumps(
+        {"schema_version": 1, "requirements": requirements, "claims": [claim], "surfaces": surfaces}
+    ))
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "mapped prior source")
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
+    prompts = []
+
+    class RetryAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            payload = job["payload"]
+            if payload["kind"] == "generate_spec" and not payload.get("targetfiles"):
+                if job["attempt"] == 1:
+                    from mentat.autonomy import digest
+
+                    path = repo / ".mentat/fas.json"
+                    fas = json.loads(path.read_text())
+                    item = next(item for item in fas["claims"] if item["id"] == claim["id"])
+                    old = dict(item)
+                    item["statement"] = "changed obligation"
+                    item["revision"] = {"version": 2, "previous_digest": digest(old),
+                                        "reason": "edit", "evidence": ["source"]}
+                    path.write_text(json.dumps(fas))
+                else:
+                    prompts.append(payload["prompt"])
+            if payload["kind"] == "generate_spec":
+                return {"status": "succeeded", "session_id": job["id"], "result": {
+                    "decision": "accept", "summary": "draft", "findings": [],
+                    "verification_requests": []}}
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=RetryAgent())
+    assert prompts, snapshot["jobs"]
+    lines = [line for line in prompts[0].splitlines()
+             if line.startswith("Previous generation attempt feedback: ")]
+    assert len(lines) == 1, prompts[0]
+    message = json.loads(lines[0].removeprefix("Previous generation attempt feedback: "))
+    assert message.startswith("unexamined source cannot be marked mapped")
+    assert "src/mapped.py" in message and claim["id"] in message, message
+    job = next(j for j in snapshot["jobs"]
+               if j["payload"]["kind"] == "generate_spec" and not j["payload"].get("targetfiles"))
+    assert job["attempt"] == 2 and job["outcome"]["status"] == "succeeded", job["outcome"]
+
+
+@pytest.mark.parametrize("forged", [True, False])
+def test_only_controller_validation_feedback_is_forwarded_to_generation_retry(repo, tmp_path, forged):
+    prompts = []
+
+    class FailingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            payload = job["payload"]
+            if payload["kind"] == "generate_spec" and job["attempt"] == 1:
+                failure = {"status": "failed", "error": "backend unavailable"}
+                return {**failure, "validation_feedback": True} if forged else failure
+            if payload["kind"] == "generate_spec":
+                prompts.append(payload["prompt"])
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=FailingAgent())
+    assert prompts, snapshot["jobs"]
+    assert "backend unavailable" not in prompts[0]
+    if forged:
+        # The agent's marker is rejected; the controller's rejection text is the only feedback.
+        assert ("Previous generation attempt feedback: "
+                + json.dumps("agent cannot produce controller validation feedback") + "\n") in prompts[0]
+    else:
+        assert "Previous generation attempt feedback: " not in prompts[0]
+
+
+@pytest.mark.parametrize("capacity", [False, True])
+def test_failure_before_agent_runs_is_not_fed_back_to_generation_retry(repo, tmp_path, monkeypatch, capacity):
+    from mentat.autonomy import ReviewContextCapacity
+
+    original = Coordinator._source_context
+
+    def failing(self, revision, job):
+        if job["payload"]["kind"] == "generate_spec" and job["attempt"] == 1:
+            if capacity:
+                raise ReviewContextCapacity("forced capacity", set())
+            raise ValueError("forced source read failure")
+        return original(self, revision, job)
+
+    monkeypatch.setattr(Coordinator, "_source_context", failing)
+    prompts = []
+
+    class RecordingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                prompts.append(job["payload"]["prompt"])
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=RecordingAgent())
+    assert prompts, snapshot["jobs"]
+    assert "Previous generation attempt feedback: " not in prompts[0]
+
+
+def test_generation_feedback_is_forwarded_as_one_bounded_line(repo, tmp_path):
+    outcome = {"status": "failed", "error": "first line\n" + "z" * 600, "validation_feedback": True}
+    coordinator = Coordinator(repo, Store(tmp_path / "state/state.db"), Agent(), Worker(), GitHub())
+    job = {"id": "job", "loop": "scl", "attempt": 2, "outcome": json.dumps(outcome),
+           "payload": {"kind": "generate_spec", "surfaces": []}}
+    prompt = coordinator._prompt(job, {"head": "h", "base": "b"})
+    lines = [line for line in prompt.splitlines() if line.startswith("Previous generation attempt feedback: ")]
+    assert lines == ["Previous generation attempt feedback: " + json.dumps(outcome["error"][:500])]
+
+
+def test_mapping_error_names_only_changed_existing_linked_records():
+    from mentat.autonomy_spec_scope import unexamined_mapping_error
+
+    surface = {"path": "src/a.py", "status": "mapped", "requirement_ids": ["r1", "r2"]}
+    prior = {
+        "requirements": [{"id": "r1", "statement": "a"}],
+        "claims": [{"id": "c1", "requirement_ids": ["r1"], "statement": "a"}]
+        + [{"id": f"x{i}", "requirement_ids": ["r1"], "statement": "a"} for i in range(5)],
+    }
+    fas = {
+        "requirements": [{"id": "r1", "statement": "b"}, {"id": "r2", "statement": "new"}],
+        "claims": [{"id": "c1", "requirement_ids": ["r1"], "statement": "b"},
+                   {"id": "c2", "requirement_ids": ["r2"], "statement": "new"}]
+        + [{"id": f"x{i}", "requirement_ids": ["r1"], "statement": "b"} for i in range(5)],
+    }
+    message = unexamined_mapping_error(surface, prior, fas)
+    assert message.startswith(
+        'unexamined source cannot be marked mapped: surface "src/a.py"; leave the changed linked records unchanged'
+    )
+    assert message.endswith('requirements ["r1"]; claims ["c1", "x0", "x1", "x2", "x3"] and 1 more'), message
+    assert unexamined_mapping_error(surface, None, fas) == (
+        'unexamined source cannot be marked mapped: surface "src/a.py"; do not link new records to this surface '
+        "unless it is examined in this batch or marked gap"
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "first", "second"),
     [

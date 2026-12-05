@@ -823,3 +823,33 @@ def accepted_fas(controller: Any, payload: dict, inventory: Any) -> dict:
             if record.get("origin") in {"observed", "intended"}:
                 established[record["id"]] = record["origin"]
     return {"requirements": [{"id": rid, "origin": origin} for rid, origin in established.items()]}
+
+
+def unexamined_mapping_error(surface: dict, prior: dict | None, fas: dict) -> str:
+    """Name a rejected mapped surface and the linked records that differ from the prior FAS."""
+    message = "unexamined source cannot be marked mapped: surface " + json.dumps(surface["path"], ensure_ascii=True)
+    old = prior or {}
+    refs = set(surface.get("requirement_ids", []))
+    old_requirements = {item["id"]: item for item in old.get("requirements", [])}
+    new_requirements = {item["id"]: item for item in fas["requirements"]}
+    old_claims = {item["id"]: item for item in old.get("claims", []) if set(item.get("requirement_ids", [])) & refs}
+    new_claims = {item["id"]: item for item in fas["claims"] if set(item.get("requirement_ids", [])) & refs}
+    all_old_claims = {item["id"]: item for item in old.get("claims", [])}
+    new_all_claims = {item["id"]: item for item in fas["claims"]}
+    changed = [
+        sorted(ref for ref in refs if ref in old_requirements and old_requirements[ref] != new_requirements.get(ref)),
+        sorted(cid for cid in old_claims.keys() | new_claims.keys()
+               if cid in all_old_claims and all_old_claims[cid] != new_all_claims.get(cid)),
+    ]
+    added = any(ref not in old_requirements and ref in new_requirements for ref in refs) or any(
+        cid not in all_old_claims for cid in new_claims)
+    if not any(changed) and not added:
+        return message
+    head = []
+    if any(changed):
+        head.append("leave the changed linked records unchanged")
+    if added:
+        head.append("do not link new records to this surface unless it is examined in this batch or marked gap")
+    lists = [f"{label} " + json.dumps(ids[:5], ensure_ascii=True) + (f" and {len(ids) - 5} more" if len(ids) > 5 else "")
+             for label, ids in (("requirements", changed[0]), ("claims", changed[1])) if ids]
+    return message + "; " + " and ".join(head) + (": " + "; ".join(lists) if lists else "")
