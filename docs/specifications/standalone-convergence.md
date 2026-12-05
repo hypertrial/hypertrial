@@ -312,8 +312,8 @@ neither has blocked a run.
    failing command, whether it was configured or generator-added, and whether
    it failed or could not run; a retry is not started when the remaining
    session time cannot hold another round; the generator is told its files
-   meet the repository's own checks. No controller-side linter. Not yet
-   implemented.
+   meet the repository's own checks. No controller-side linter. Implemented
+   in [check status](local-audit-check-status.md).
 
 The order of work is: move code out of `autonomy.py` (it is within 200 bytes
 of its limit), implement decision 6, implement decision 5, then re-qualify.

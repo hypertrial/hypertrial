@@ -88,4 +88,22 @@ Then `tests/test_static_checks.py`, `tests/test_boundaries.py`, `scripts/verify`
 
 ## Implementation evidence
 
-To be recorded.
+Implementation: d31b4ba, 01684d0 and 16a57ba. Verified revision: 16a57ba. `autonomy.py` is
+220,811 bytes.
+
+Gates on 16a57ba, 2026-12-05:
+
+- Linux worker `mentat-autonomy`, `scripts/verify-worker` on `git archive 16a57ba`: 45 passed, no
+  skips, 170.81 s.
+- macOS, `scripts/verify` (offline, four xdist workers, `--dist=worksteal`): 3,320 passed,
+  53 skipped (Linux-only and optional-toolchain cases) in 1,256.88 s.
+
+Review: two rounds by an independent reviewer. Round one found no weakened gate; it found that a
+generator command could be worded to read as a configured check, that a command matching the
+projection's private-text rule dropped the whole finding summary, and that the retry rule counts
+check time only (recorded under Known limitations). Round two found that cutting a long command
+could remove the controller's own label; 16a57ba replaces any over-long command with a fixed
+placeholder and cuts nothing. That last fix was prescribed by the reviewer, read by the
+maintainer, and not reviewed a third time.
+
+Logs: `reports/verify-logs/2026-12-05-check-status/16a57ba/`.
