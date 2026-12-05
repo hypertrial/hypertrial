@@ -185,11 +185,13 @@ _OUTPUT_INSTRUCTIONS = autonomy_final_review.OUTPUT_INSTRUCTIONS
 class Coordinator:
     """One active controller owns a workspace; adapters are injectable for acceptance tests."""
 
-    def __init__(self, repo: Path, store: Store, agents, worker, github, *, clock=time.time, local_trial: dict | None = None):
+    def __init__(self, repo: Path, store: Store, agents, worker, github, *, clock=time.time, local_trial: dict | None = None,
+                 mapping_share_spent=None):
         self.repo = repo.resolve()
         self.store, self.agents, self.worker, self.github = store, agents, worker, github
         self.clock = clock
         self.local_trial = normalize_local_trial(local_trial) if local_trial is not None else None
+        self.mapping_share_spent = mapping_share_spent  # whether metered spend has reached the mapping share
         self.stop = threading.Event()
         self.session_id: str | None = None
         self.spec_surface: str | None = None
@@ -355,7 +357,7 @@ class Coordinator:
             if autonomy_spec_scope.ordinary_review(job) and self.store.repair_work_active(self.session_id):
                 continue
             outcome = job["outcome"]
-            if not outcome.get("exhausted"):
+            if not outcome.get("exhausted") or job["payload"]["kind"] == "generate_spec":
                 try:
                     self._advance(job, outcome)
                 except (RemoteOutcomeUnknown, SourceRemotePending) as exc:
@@ -3000,9 +3002,83 @@ class Coordinator:
         )
 
 
+    def _mapping_share_spent(self, session: dict) -> bool:
+        """Mapping queues no further batch once half the cost cap or half the session time is spent."""
+        if self.mapping_share_spent is not None and self.mapping_share_spent():
+            return True
+        return self.clock() >= session["deadline"] - self.config["session_seconds"] / 2
+
+    def _stop_mapping(self, job: dict, reason: str) -> None:
+        """End local Audit mapping early: record one gap, then verify the latest accepted checkpoint."""
+        assert self.session_id
+        if not autonomy_audit.enabled(self, job["payload"]):
+            return
+        snapshot = self.store.snapshot(self.session_id)
+        checkpoint = autonomy_audit._checkpoint(snapshot)
+        if checkpoint is None or any(e["kind"] == "checkpoint_verification_queued" for e in snapshot["events"]):
+            return
+        head = checkpoint["head"]
+        if self._review_composition(head)["checkpoint"] != head:
+            return
+        fas = json.loads(gitio.read_file(self.repo, head, FAS_PATH))
+        mapped = {surface["path"] for surface in fas["surfaces"] if surface["status"] == "mapped"}
+        unmapped = sum(1 for entry in inventory(self.repo, head) if entry["path"] not in mapped)
+        self.store.put_record(
+            self.session_id,
+            "finding",
+            {
+                "id": digest({"job": job["id"], "record": "mapping-stopped"}),
+                "status": "inconclusive",
+                "loop": "scl",
+                "summary": f"Specification mapping ended early: {reason}. {unmapped} tracked paths are not mapped; "
+                           "checks and verification ran on the latest accepted checkpoint.",
+            },
+        )
+        self._queue_verification(job, head, fas, checkpoint["authors"])
+
+    def _queue_verification(self, job: dict, head: str, fas: dict, authors: list[str]) -> None:
+        """Queue Audit checks and verification on one accepted checkpoint; the final batch and early stops share this."""
+        assert self.session_id
+        audit = autonomy_audit.enabled(self, job["payload"])
+        if audit and any(e["kind"] == "checkpoint_verification_queued" for e in self.store.snapshot(self.session_id)["events"]):
+            return
+        if audit and self._check_plan([]):
+            audit_payload = {"kind": "audit_configured_checks", "target_head": head}
+            self._enqueue("ivl", "verifier", "audit.configured." + head, audit_payload)
+        human = job["payload"].get("human_feedback")
+        verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "")
+        self._enqueue(
+            "ivl",
+            "implementer",
+            verification_item,
+            {
+                "kind": "generate_verification",
+                **{key: job["payload"][key] for key in ("source_cycle_id", "source_cycle_round") if key in job["payload"]},
+                "target_head": head,
+                "specification": fas,
+                "prior_authors": authors,
+                "source_checks": [
+                    {
+                        **claim["formal_contract"],
+                        "claim_id": claim["id"],
+                        "contract_origin": "reviewed-fas",
+                    }
+                    for claim in fas["claims"]
+                    if isinstance(claim.get("formal_contract"), dict)
+                ],
+                "repair": job["payload"].get("repair"),
+            },
+            predecessor=job,
+        )
+        if audit:
+            self._event("checkpoint_verification_queued", {"head": head, "job_id": job["id"]})
+
     def _advance(self, job: dict, outcome: dict) -> None:
         assert self.session_id
         kind = job["payload"]["kind"]
+        if outcome.get("exhausted"):  # _drain_transitions passes only exhausted specification generation here
+            self._stop_mapping(job, "generation attempts were exhausted")
+            return
 
         def record_id(label: str) -> str:
             return digest({"job": job["id"], "record": label})
@@ -3445,6 +3521,8 @@ class Coordinator:
                             "loop": job["loop"],
                         },
                     )
+                    if kind == "generate_spec":
+                        self._stop_mapping(job, "generation deferred without bounded progress")
                 return
             review_kind = {
                 "generate_spec": "review_spec",
@@ -3717,6 +3795,7 @@ class Coordinator:
                 self.store.refresh_record(
                     self.session_id, "claim", claim["id"], expected_digest=record_digest(claim)
                 )
+            authors = [*proposal.get("prior_authors", []), proposal["author_id"]]
             self._event(
                 "fas_reviewed",
                 {
@@ -3725,6 +3804,7 @@ class Coordinator:
                     "requirements": {requirement["id"]: digest(requirement) for requirement in fas["requirements"]},
                     "decision_ids": [d["id"] for d in decisions],
                     **({"repair_backed": True} if isinstance(job["payload"].get("repair"), dict) else {}),
+                    **({"authors": authors} if autonomy_audit.enabled(self, job["payload"]) else {}),
                 },
             )
             pending_paths = proposal.get("context_pending", [])
@@ -3745,6 +3825,7 @@ class Coordinator:
                         "paths": pending_paths,
                     },
                 )
+                self._stop_mapping(job, "context limits prevent examining remaining files")
                 return
             # Files seen only by an earlier deferred agent were never recorded in
             # an accepted draft, so revisit them after this reviewed batch.
@@ -3769,6 +3850,10 @@ class Coordinator:
                             "paths": pending_paths,
                         },
                     )
+                    self._stop_mapping(job, "context batch limit reached")
+                    return
+                if autonomy_audit.enabled(self, job["payload"]) and self._mapping_share_spent(session):
+                    self._stop_mapping(job, "the mapping share of the session budget is spent")
                     return
                 self._enqueue(
                     "scl",
@@ -3799,34 +3884,7 @@ class Coordinator:
                     end_correction_scope=True,
                 )
                 return
-            if autonomy_audit.enabled(self, job["payload"]) and self._check_plan([]):
-                audit_payload = {"kind": "audit_configured_checks", "target_head": proposal["head"]}
-                self._enqueue("ivl", "verifier", "audit.configured." + proposal["head"], audit_payload)
-            human = job["payload"].get("human_feedback")
-            verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "")
-            self._enqueue(
-                "ivl",
-                "implementer",
-                verification_item,
-                {
-                    "kind": "generate_verification",
-                    **{key: job["payload"][key] for key in ("source_cycle_id", "source_cycle_round") if key in job["payload"]},
-                    "target_head": proposal["head"],
-                    "specification": fas,
-                    "prior_authors": [*proposal.get("prior_authors", []), proposal["author_id"]],
-                    "source_checks": [
-                        {
-                            **claim["formal_contract"],
-                            "claim_id": claim["id"],
-                            "contract_origin": "reviewed-fas",
-                        }
-                        for claim in fas["claims"]
-                        if isinstance(claim.get("formal_contract"), dict)
-                    ],
-                    "repair": job["payload"].get("repair"),
-                },
-                predecessor=job,
-            )
+            self._queue_verification(job, proposal["head"], fas, authors)
         elif kind == "review_fix":
             repair = job["payload"].get("repair")
             if not isinstance(repair, dict):

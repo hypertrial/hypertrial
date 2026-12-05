@@ -29,9 +29,12 @@ deferral records an `inconclusive` finding; claims stay unresolved and nothing i
 The retained artifact shows why. Reviewer answers that propose changes are retained and rejected.
 Malformed answers remain failed runs without artifacts.
 
-In read-only local Audit, the controller queues the pinned native checks as soon as the final
-specification batch is accepted. The checks run on that accepted commit even when verification
-generation defers. Their results appear as `local-audit-configured-checks` evidence in the retained
+In read-only local Audit, the controller queues the pinned native checks and verification on the latest accepted
+specification checkpoint when mapping ends: after the final batch, or early when a generation attempt is exhausted,
+context limits or a lack of bounded progress stop batches, or half the cost cap or half the session time is spent.
+Each early stop records an `inconclusive` gap that names the unmapped tracked-path count and blocks the session;
+checks and verification are queued at most once per session. The checks run on that accepted commit even when
+verification generation defers. Their results appear as `local-audit-configured-checks` evidence in the retained
 session, and an unsuccessful run leaves a gap. Candidate checks still run on the proposed commit.
 The Audit generator reports missing claim proofs and can propose additional executable checks.
 Only a reviewed specification can supply formal contracts.
