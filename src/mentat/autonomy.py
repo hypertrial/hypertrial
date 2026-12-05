@@ -3025,7 +3025,7 @@ class Coordinator:
                 or self.store.pending_feedback(self.session_id, limit=1)):
             return  # unfinished specification work or owner feedback reaches its own end and stops mapping then
         snapshot = self.store.snapshot(self.session_id)
-        checkpoint = autonomy_audit._checkpoint(snapshot)
+        checkpoint = autonomy_audit.latest_checkpoint(snapshot)
         if checkpoint is None:
             return
         head = checkpoint["head"]
@@ -3483,7 +3483,7 @@ class Coordinator:
                 if progress:
                     if (kind == "generate_spec" and autonomy_audit.enabled(self, job["payload"])
                             and self._mapping_share_spent(session)
-                            and autonomy_audit._checkpoint(self.store.snapshot(self.session_id)) is not None):
+                            and autonomy_audit.latest_checkpoint(self.store.snapshot(self.session_id)) is not None):
                         self._stop_mapping(job, "the mapping share of the session budget is spent")
                         return
                     included = set(outcome.get("context_included", []))
