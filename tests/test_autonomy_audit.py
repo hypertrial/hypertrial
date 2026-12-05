@@ -346,6 +346,12 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
     if worker_mode != 'pass':
         assert any(row['status'] == 'inconclusive' and row.get('evidence_id') == evidence['id']
                    for row in snapshot['findings'])
+        finding = next(row for row in snapshot['findings'] if row.get('evidence_id') == evidence['id'])
+        assert finding['summary'].startswith(
+            'Configured Audit checks did not pass on the accepted specification commit. Failing checks: ')
+        assert f'{json.dumps(command)} (configured) ' in finding['summary']
+        if worker_mode == 'unavailable':
+            assert finding['summary'].endswith(f'{json.dumps(command)} (configured) could not run.')
     claim = next(row for row in snapshot['claims'] if row['id'] == agent.claim_id)
     assert 'formal_contract' not in claim and claim['status'] != 'established-within-scope'
     assert any(e['kind'] == 'formal_gaps' and agent.claim_id in e['payload']['claim_ids']

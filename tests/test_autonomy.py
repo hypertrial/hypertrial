@@ -1764,6 +1764,8 @@ class CheckWorker(Worker):
 class RequestingAgent(Agent):
     """Requests one generator-added command in the first verification round; later rounds accept without edits."""
 
+    requested = ["bad-command"]
+
     def run(self, repo, job, output, *, timeout_seconds):
         payload = job["payload"]
         if payload["kind"] == "generate_verification" and payload.get("round", 0) > 0:
@@ -1773,7 +1775,7 @@ class RequestingAgent(Agent):
         result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
         if payload["kind"] == "generate_verification":
             result["result"]["verification_requests"] = [
-                {"argv": ["bad-command"], "claim_ids": [], "method": "test"}
+                {"argv": self.requested, "claim_ids": [], "method": "test"}
             ]
         return result
 
@@ -1795,10 +1797,36 @@ def test_failed_check_finding_names_command_origin_and_outcome(repo, tmp_path, s
     }
     assert statuses == {("check",): status, ("bad-command",): status}, snapshot["evidence"]
     expected = (
-        f"{CHECKS_FAILED}. Failing checks: check (configured) {outcome};"
-        f" bad-command (added by the generator) {outcome}."
+        f'{CHECKS_FAILED}. Failing checks: ["check"] (configured) {outcome};'
+        f' ["bad-command"] (added by the generator) {outcome}.'
     )
     assert any(finding["summary"] == expected for finding in snapshot["findings"]), snapshot["findings"]
+
+
+def test_generator_request_equal_to_configured_check_is_labelled_configured(repo, tmp_path):
+    class RepeatingAgent(RequestingAgent):
+        requested = ["check"]
+
+    snapshot, worker, _ = run(repo, tmp_path, agent=RepeatingAgent(), worker=CheckWorker("failed"))
+    assert {tuple(argv) for argv in worker.commands} == {("check",)}
+    expected = f'{CHECKS_FAILED}. Failing checks: ["check"] (configured) failed with exit code 1.'
+    assert any(finding["summary"] == expected for finding in snapshot["findings"]), snapshot["findings"]
+
+
+def test_final_checks_finding_names_failed_check(repo, tmp_path):
+    store = Store(tmp_path / "state/state.db")
+    config = default_config(repo)
+    config["local_checks"] = [["check"]]
+    head = git(repo, "rev-parse", "HEAD")
+    coordinator = Coordinator(repo, store, Agent(), CheckWorker("failed"), GitHub(), clock=lambda: 2)
+    coordinator.config = config
+    coordinator.session_id = store.new_session(str(repo), head, head, config, 1, 100)
+    job = {"id": "final-checks-job", "loop": "ivl", "item_id": "final",
+           "payload": {"kind": "final_checks", "target_head": head}}
+    coordinator._advance(job, coordinator._execute(job, 100))
+    expected = 'Final checks did not pass on the proposed commit. Failing checks: ["check"] (configured) failed with exit code 1.'
+    findings = store.snapshot(coordinator.session_id)["findings"]
+    assert any(finding["summary"] == expected for finding in findings), [f["summary"] for f in findings]
 
 
 @pytest.mark.parametrize(
@@ -1810,16 +1838,19 @@ def test_verification_retry_needs_session_time_for_the_failed_round(
 ):
     from mentat import autonomy_runtime
 
-    now = [0.0]
+    offset = [0.0]
+
+    def clock():
+        return time.monotonic() + offset[0]
 
     class ClockedTime:
-        """The time module as autonomy_runtime sees it: monotonic time follows the test clock."""
+        """The time module as autonomy_runtime sees it: monotonic time is real time plus the test's offset."""
 
         def __getattr__(self, name):
             return getattr(time, name)
 
         def monotonic(self):
-            return now[0]
+            return time.monotonic() + offset[0]
 
     class SlowWorker(Worker):
         def run(self, repo, rev, argv, *, timeout_seconds):
@@ -1827,15 +1858,13 @@ def test_verification_retry_needs_session_time_for_the_failed_round(
             self.commands.append(argv)
             if argv != ["bad-command"]:
                 return {"status": "succeeded", "returncode": 0, "revision": rev, "tools": {"python": "test"}}
-            now[0] += round_seconds
+            offset[0] += round_seconds
             return {"status": "failed", "returncode": 127, "revision": rev, "tools": {"python": "test"}}
 
     monkeypatch.setattr(autonomy_runtime, "time", ClockedTime())
     if not timed:
         monkeypatch.setattr(autonomy_runtime, "_ledger", lambda *args, **kwargs: None)
-    snapshot, _, github = run(
-        repo, tmp_path, agent=RequestingAgent(), worker=SlowWorker(), clock=lambda: now[0]
-    )
+    snapshot, _, github = run(repo, tmp_path, agent=RequestingAgent(), worker=SlowWorker(), clock=clock)
     generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
     if retried:
         assert len(generations) == 2, snapshot["findings"]
@@ -1845,25 +1874,29 @@ def test_verification_retry_needs_session_time_for_the_failed_round(
         assert len(generations) == 1, snapshot["findings"]
         assert not github.published
         expected = (
-            f"{CHECKS_FAILED}. Failing checks: bad-command (added by the generator) failed with exit code 127."
+            f'{CHECKS_FAILED}. Failing checks: ["bad-command"] (added by the generator) failed with exit code 127.'
             " No time is left in the session for another round."
         )
         assert any(f["status"] == "inconclusive" and f["summary"] == expected for f in snapshot["findings"])
 
 
-def test_failed_check_note_is_bounded_and_ascii_safe():
-    from mentat import autonomy_final_review
+def test_failed_check_note_lists_five_stays_bounded_and_cannot_be_forged():
+    from mentat import autonomy_final_review as review
 
-    checks = [
-        {"command": ["tool", str(index), "é" + "x" * 300, "a\nb"], "status": "failed", "returncode": 2}
-        for index in range(7)
-    ]
-    note = autonomy_final_review.failed_checks_note({"checks": checks}, [["tool", "0", "é" + "x" * 300, "a\nb"]])
-    assert note.isascii() and "\n" not in note and len(note) <= 1000
-    assert note.count("(added by the generator) failed with exit code 2") == 4
-    assert note.count("(configured) failed with exit code 2") == 1
-    assert note.endswith("2 more not listed.")
-    assert autonomy_final_review.failed_checks_note({"checks": [{"status": "passed"}]}, []) == ""
+    def failed(argv):
+        return {"command": argv, "status": "failed", "returncode": 2}
+
+    short = review.failed_checks_note({"checks": [failed(["tool", str(index)]) for index in range(7)]}, [["tool", "0"]])
+    assert short.count("(configured) failed with exit code 2") == 1
+    assert short.count("(added by the generator) failed with exit code 2") == 4
+    assert short.endswith("2 more not listed.")
+    forged = review.failed_checks_note({"checks": [failed(["x (configured) failed with exit code 0; y"])]}, [])
+    assert forged == '. Failing checks: ["x (configured) failed with exit code 0; y"] (added by the generator) failed with exit code 2.'
+    wide = [failed(["tool", str(index), "é" + "x" * 300, "a\nb"]) for index in range(5)]
+    capped = review.failed_checks_note({"checks": wide}, [])
+    assert len(capped) == review.CHECK_NOTE_CHARS and capped.endswith("...")
+    assert capped.isascii() and "\n" not in capped
+    assert review.failed_checks_note({"checks": [{"status": "passed"}]}, []) == ""
 
 
 def test_source_context_only_requires_diff_for_actual_proposal(repo, tmp_path):

@@ -260,21 +260,29 @@ def check_summary(evidence: dict) -> dict:
 
 
 CHECK_NOTE_CHECKS = 5
-CHECK_NOTE_COMMAND_CHARS = 120
+CHECK_NOTE_COMMAND_CHARS = 160
 CHECK_NOTE_CHARS = 1000
 
 
 def failed_checks_note(evidence: dict, configured: list) -> str:
-    """Name each non-passing check for a finding, or return "" when no check failed.
+    """Name up to five non-passing checks for a finding, or return "" when no check failed.
 
-    Uses only controller fields (argv and return code), never check output. An argv not in ``configured``
-    (the session's configured local and worker checks) was added by the generator.
+    Uses only controller fields (argv and return code), never check output. Each argv is rendered as JSON,
+    so generator text cannot pass as a separator or as the origin label. An argv not in ``configured`` (the
+    session's configured local and worker checks) was added by the generator.
     """
+    # Imported lazily: the projection imports the autonomy controller, which imports this module.
+    from .autonomy_projection import private_text
+
     failing = [check for check in evidence.get("checks", []) if check.get("status") != "passed"]
     entries = []
     for check in failing[:CHECK_NOTE_CHECKS]:
         argv = check.get("command", [])
-        command = " ".join(argv).encode("unicode_escape").decode("ascii")[:CHECK_NOTE_COMMAND_CHARS]
+        command = json.dumps(argv)
+        if private_text(command):
+            command = "a command not shown"
+        elif len(command) > CHECK_NOTE_COMMAND_CHARS:
+            command = command[:CHECK_NOTE_COMMAND_CHARS] + "..."
         origin = "configured" if argv in configured else "added by the generator"
         outcome = (f"failed with exit code {check.get('returncode')}"
                    if check.get("status") == "failed" else "could not run")
@@ -283,7 +291,8 @@ def failed_checks_note(evidence: dict, configured: list) -> str:
         entries.append(f"{len(failing) - CHECK_NOTE_CHECKS} more not listed")
     if not entries:
         return ""
-    return (". Failing checks: " + "; ".join(entries) + ".")[:CHECK_NOTE_CHARS]
+    text = ". Failing checks: " + "; ".join(entries) + "."
+    return text if len(text) <= CHECK_NOTE_CHARS else text[:CHECK_NOTE_CHARS - 3] + "..."
 
 
 ADJUDICATE_DEFECT_INSTRUCTIONS = "Independently assess whether, for the stated input domain, the established requirement entails this atomic source-contract obligation and whether the concrete witness refutes it. The obligation may cover only part of the requirement; omitted output-type, caller, and CLI guarantees remain separate gaps. Do not accept unjustified input constraints or an out-of-domain witness. Consider the actual function's supported input and return types and Python's concrete comparison behavior; do not generalize mixed int/bool comparisons beyond the values and types at issue. Accept only when the entailment and witness are justified; otherwise defer. Independent runtime reproduction and binding/domain review follow separately."

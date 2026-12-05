@@ -2611,11 +2611,15 @@ class Coordinator:
 
 
     def _round_fits_session(self, job: dict, session: dict) -> bool:
-        """A failed check round is followed by another only if the session time left covers that round's worker calls."""
+        """A failed check round is followed by another only if the session time left covers that round's check calls.
+
+        Events without a numeric duration are ignored; with none left, the retry is queued as before.
+        """
         spent = [
-            event["payload"].get("seconds", 0)
+            event["payload"]["seconds"]
             for event in self.store.snapshot(self.session_id)["events"]
             if event["kind"] == "worker_call_finished" and event["payload"].get("job") == job["id"]
+            and type(event["payload"].get("seconds")) in (int, float)
         ]
         return not spent or session["deadline"] - self.clock() >= sum(spent)
 

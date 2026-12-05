@@ -1260,13 +1260,14 @@ fi
 
 
 def _ledger(controller: Any, kind: str, payload: dict) -> None:
-    # Timing events are informational: a ledger error must not change the call's result or error.
+    # A ledger error must not change the call's result or error. The verification retry rule reads the
+    # finished events; with none recorded it retries as before (see Coordinator._round_fits_session).
     with contextlib.suppress(Exception):
         controller.store.append_event(controller.session_id, kind, payload)
 
 
 def timed_worker_run(controller: Any, job: dict, head: str, argv: list[str], *, timeout_seconds: int, **options: Any) -> dict:
-    """Run one verification command on the controller's worker, ledgering informational start and end events."""
+    """Run one verification command on the controller's worker, ledgering its start and end events."""
     fields = {"job": job["id"], "command": argv, "head": head}
     started = time.monotonic()
     _ledger(controller, "worker_call_started", {**fields, "at": time.time()})

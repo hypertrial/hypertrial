@@ -2,6 +2,8 @@
 import json
 import subprocess
 
+import pytest
+
 from mentat.autonomy_projection import project
 from mentat.autonomy_state import Store
 
@@ -186,3 +188,17 @@ def test_inventory_mapping_requires_current_reviewed_requirement_at_base(tmp_pat
     assert [item["status"] for item in _project_inner(raw)["inventory"]] == ["mapped", "unmapped"]
     raw["requirements"][0]["statement"] = "Changed after review"
     assert [item["status"] for item in _project_inner(raw)["inventory"]] == ["unmapped", "unmapped"]
+
+
+@pytest.mark.parametrize("argv", [["sh", "-c", "echo token=abc"], ["python3", "/tmp/check.py"]])
+def test_secret_like_check_command_keeps_finding_summary(argv):
+    from mentat.autonomy_final_review import failed_checks_note
+    from mentat.autonomy_projection import _FIELDS, _record
+
+    summary = "Protected checks did not pass on the proposed commit" + failed_checks_note(
+        {"checks": [{"command": argv, "status": "failed", "returncode": 1}]}, [])
+    projected = _record({"id": "f", "status": "inconclusive", "summary": summary}, _FIELDS["findings"], [], None)
+    assert projected["summary"] == (
+        "Protected checks did not pass on the proposed commit. Failing checks: "
+        "a command not shown (added by the generator) failed with exit code 1.")
+    assert "summary" not in projected["unavailable_fields"]

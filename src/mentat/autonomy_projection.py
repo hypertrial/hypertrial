@@ -122,6 +122,11 @@ def _path(value: object) -> bool:
     return isinstance(value, str) and bool(value) and len(value) <= 1024 and not any(c in value for c in ("\\", ":", "%")) and not any(ord(c) < 32 or ord(c) >= 0xD800 and ord(c) <= 0xDFFF for c in value) and all(part not in ("", ".", "..") and part.lower() != ".git" for part in value.split("/"))
 
 
+def private_text(value: str) -> bool:
+    """Whether the projection omits this text as secret-like or host-path."""
+    return bool(_SECRET.search(value))
+
+
 def _clean(value: object, feedback: list[str], depth: int = 0) -> object:
     if depth > 6:
         raise ValueError("nested value omitted")
@@ -132,7 +137,7 @@ def _clean(value: object, feedback: list[str], depth: int = 0) -> object:
             raise ValueError("nonfinite value")
         return value
     if isinstance(value, str):
-        if len(value) > 4096 or _SECRET.search(value) or any(s and s in value for s in feedback):
+        if len(value) > 4096 or private_text(value) or any(s and s in value for s in feedback):
             raise ValueError("private or oversized text omitted")
         return value
     if isinstance(value, list):

@@ -26,16 +26,18 @@ No controller-side linter.
 2. **Findings name the cause.** The three findings "Protected checks did not pass on the proposed
    commit", "Final checks did not pass on the proposed commit" and "Configured Audit checks did
    not pass on the accepted specification commit" keep that sentence and append, for each
-   non-passing check, the command, its origin (`configured` when it is in the session's configured
+   of up to five non-passing checks, the command (as JSON, or "a command not shown" when it matches
+   the projection's secret or host-path rule), its origin (`configured` when it is in the session's configured
    local or worker checks, otherwise `added by the generator`) and `failed with exit code N` or
    `could not run`. At most five checks are listed and the text is bounded. When the cause is not
    a check (source evidence, source case, repair check) the sentence is unchanged.
 3. **Retries fit the session.** Before queuing a verification retry after failed pre-review
-   checks, the controller compares the session time left with the time the failed round's worker
-   calls took (the `seconds` of that job's `worker_call_finished` events). When the time left is
-   smaller, no retry is queued and the finding is `inconclusive` with the added sentence "No time
-   is left in the session for another round." When no timing events exist for the job the retry
-   is queued as today.
+   checks, the controller compares the session time left with the time the failed round's check
+   calls took: the `seconds` of that job's `worker_call_finished` events, which time only the
+   worker calls for its verification commands. Generator calls and source checks are not counted.
+   When the time left is smaller, no retry is queued and the finding is `inconclusive` with the
+   added sentence "No time is left in the session for another round." Events without a numeric
+   duration are ignored. When no timing events exist for the job the retry is queued as today.
 4. **Generator is told.** The verification generation prompt states that files it adds are run
    through the repository's configured checks, including any linter those checks run.
 
@@ -72,6 +74,16 @@ Model-free tests that fail before the change:
 
 Then `tests/test_static_checks.py`, `tests/test_boundaries.py`, `scripts/verify` on macOS and
 `scripts/verify-worker` on the Linux worker with no skips, on the exact revision.
+
+## Known limitations
+
+- Generator and source-check time are not counted by the retry rule. A retry can therefore start
+  with too little session time, and the deadline then ends that round partial: the session ends
+  without a verdict for it.
+- After a crash between recording the pre-review finding and finishing its transition, a replay
+  with less time left can record a transition-error finding beside a live retry.
+- The rule falls back to an unbounded retry when timing events are missing for the failed job,
+  for example for sessions recorded before the events existed or when the ledger write failed.
 
 ## Implementation evidence
 
