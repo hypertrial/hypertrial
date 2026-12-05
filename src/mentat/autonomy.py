@@ -2936,13 +2936,7 @@ class Coordinator:
         if kind == "review_verification" and autonomy_audit.enabled(self, job["payload"]):
             common += autonomy_audit.NOMINATION
         if kind in {"generate_spec", "generate_verification", "investigate_defect"}:
-            common += (
-                "The controller automatically runs configured completion gates and configured or reviewed FAS source contracts before acceptance reviews. "
-                "verification_requests are only additional executable commands in the isolated worker; each argv must be nonempty and invoke an executable, not describe a target or formal proof. "
-                "Return an empty verification_requests list and accept when no additional command is needed; do not defer merely because controller-managed evidence is pending. "
-                "Never invent an empty argv or target descriptor to request a formal proof. Express source obligations in the reviewed claim's formal_contract. "
-                "If a genuinely required capability is unsupported, defer and describe the explicit gap.\n"
-            )
+            common += autonomy_final_review.CONTROLLER_GATES_NOTE
         if self.spec_surface is not None and kind in {"generate_spec", "generate_verification"}:
             return common + "This qualification is read-only: propose no file changes. Inspect the committed observation and defer if unsupported."
         if kind == "generate_spec":
@@ -2962,15 +2956,7 @@ class Coordinator:
                 instructions += autonomy_audit.AUTHOR_SOURCE_CONTRACT
             return common + instructions
         if kind == "review_final_source":
-            return (common + "Inspect only the specified source batch contribution against its records and relevant full diff. "
-                    "Do not claim to review omitted files. Return summary as a JSON object encoded in the summary string "
-                    "with exactly these four keys: schema_version 2, findings (nonempty string), unresolved_dependencies (array of strings), "
-                    "and spec_corrections (array of {collection, key, reason}). Include scope and validation explanations in findings. "
-                    "For revise, identify existing "
-                    "batch-linked requirement, claim, or surface targets explicitly; use an empty array otherwise. "
-                    "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
-                    "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
-                    "requests there. Defer suspected application defects as unresolved; never weaken intent. " + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem." + autonomy_final_review.FINAL_SOURCE_NOTE)
+            return (common + autonomy_final_review.REVIEW_FINAL_SOURCE_PROMPT + autonomy_final_review.dependency_rule(local) + "Correspondence is not a theorem." + autonomy_final_review.FINAL_SOURCE_NOTE)
         if kind == "review_final" and job["payload"].get("source_coverage"):
             return (common + "Aggregate the verified current source-batch inspections and their findings with the "
                     "complete cumulative diff, records, current checks, controls and proof evidence. Assess coverage, "
@@ -2982,7 +2968,7 @@ class Coordinator:
                 common += autonomy_audit.REVIEW_SOURCE_CONTRACT
             return (
                 common
-                + "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required." + autonomy_spec_scope.INTENT_QUESTION_INSTRUCTION
+                + autonomy_final_review.REVIEW_SPEC_PROMPT + autonomy_spec_scope.INTENT_QUESTION_INSTRUCTION
             )
         if kind == "generate_verification":
             if autonomy_audit.enabled(self, job["payload"]):
@@ -2991,7 +2977,7 @@ class Coordinator:
                            "Unresolved intent, suspected defects, or missing capabilities needed for verification may still require deferral. ")
             return (
                 common
-                + "Inspect CAS/FAS. Add isolated verification artifacts only under .mentat/verification/ or verification/. Preserve statements and assumptions; expose unsupported semantic connections. Controller-owned counterexample cases are supplied in mandatory source contracts and checked automatically; do not request a redundant command. For each additional executable command use {argv:[nonempty strings],claim_ids:[UUIDs],method:string}. Include prerequisites. Do not rewrite application to ease verification."
+                + autonomy_final_review.VERIFICATION_GENERATION_PROMPT
             )
         if kind == "adjudicate_defect":
             return (
@@ -3006,11 +2992,11 @@ class Coordinator:
         if kind == "investigate_defect":
             return (
                 common
-                + "Reproduce only the attached established violation against the recorded requirement; fix the application narrowly and add regression evidence. You own correction or removal of your invalid additional verification requests; keep mandatory plans unchanged. If the committed repair already passes and no change is needed, accept with changes=[] and no unnecessary verification_requests. Route an actual specification or encoding error back to its responsible loop. Never weaken requirements or checks."
+                + autonomy_final_review.INVESTIGATE_DEFECT_PROMPT
             )
         return (
             common
-            + "Independently inspect actual source and all changes against recorded requirements. For fix, verification, and final reviews the controller supplies actual protected completion-gate and source-contract evidence in check_summary before acceptance review. Do not request those same checks again; if a genuinely missing method is needed, " + autonomy_final_review.gap_clause(kind, local) + " Return accept only for defensible correspondence; identify source/model gaps, weakened requirements, unsupported assumptions, hidden failures, unintended changes, and incomplete cases. Do not edit anything. Agent acceptance does not establish a theorem." + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
+            + autonomy_final_review.REVIEW_DEFAULT_HEAD + autonomy_final_review.gap_clause(kind, local) + autonomy_final_review.REVIEW_DEFAULT_TAIL + (autonomy_final_review.CITED_EVIDENCE_NOTE if kind in autonomy_final_review.CITED_EVIDENCE_KINDS else "")
         )
 
 
