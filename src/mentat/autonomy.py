@@ -656,6 +656,8 @@ class Coordinator:
                                 result = future.result()
                             except (OSError, ValueError, GitCommandError, subprocess.SubprocessError) as exc:
                                 result = {"status": "failed", "error": str(exc)}
+                                if job["payload"]["kind"] == "generate_spec" and isinstance(exc, ValueError):
+                                    result["validation_feedback"] = True
                             if self.stop.is_set() or self.clock() >= deadline:
                                 continue
                             if (
@@ -1324,6 +1326,8 @@ class Coordinator:
             raise ValueError("agent cannot produce controller capacity outcomes")
         if "citation_feedback" in result:
             raise ValueError("agent cannot produce controller citation feedback")
+        if "validation_feedback" in result:
+            raise ValueError("agent cannot produce controller validation feedback")
         if result.get("status") != "succeeded":
             return result
         if kind == "review_final_source":
@@ -1541,13 +1545,12 @@ class Coordinator:
                 except (OSError, ValueError, UnicodeError):
                     return False
 
-            if any(
-                surface["status"] == "mapped"
-                and surface["path"] not in included_paths
-                and not inherited_mapping_unchanged(surface)
-                for surface in fas["surfaces"]
-            ):
-                raise ValueError("unexamined source cannot be marked mapped")
+            offending = next((surface for surface in fas["surfaces"]
+                              if surface["status"] == "mapped"
+                              and surface["path"] not in included_paths
+                              and not inherited_mapping_unchanged(surface)), None)
+            if offending is not None:
+                raise ValueError(autonomy_spec_scope.unexamined_mapping_error(offending, prior, fas))
             old_claims = {claim["id"]: claim for claim in (prior or {}).get("claims", [])}
             for claim in fas["claims"]:
                 contract = claim.get("formal_contract")
@@ -2943,10 +2946,11 @@ class Coordinator:
             except (ValueError, RecursionError):
                 previous = None
             if (job.get("attempt", 0) > 1 and isinstance(previous, dict)
-                    and set(previous) == {"status", "error", "citation_feedback"}
-                    and previous.get("status") == "failed" and previous.get("citation_feedback") is True
-                    and isinstance(previous.get("error"), str)):
-                common += "Previous generation attempt feedback: " + previous["error"] + "\n"
+                    and previous.get("status") == "failed" and isinstance(previous.get("error"), str)):
+                if set(previous) == {"status", "error", "citation_feedback"} and previous["citation_feedback"] is True:
+                    common += "Previous generation attempt feedback: " + previous["error"] + "\n"
+                elif set(previous) == {"status", "error", "validation_feedback"} and previous["validation_feedback"] is True:
+                    common += "Previous generation attempt feedback: " + json.dumps(previous["error"][:500], ensure_ascii=True) + "\n"
             instructions = autonomy_spec_scope.GENERATION_INSTRUCTIONS
             if autonomy_audit.enabled(self, job["payload"]):
                 instructions += autonomy_audit.AUTHOR_SOURCE_CONTRACT
