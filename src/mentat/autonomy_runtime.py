@@ -530,8 +530,12 @@ class _Cancellable:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                child.wait()
                 self._children.discard(child)
+            # Reaping outside the lock: a child that will not exit must not block other calls or cancel_all.
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
             for stream in output:
                 stream.close()
 
@@ -948,6 +952,18 @@ class LocalWorker(_Cancellable):
         except (OSError, TimeoutError, ValueError, TypeError) as exc:
             raise RuntimeError("worker VM shutdown could not be confirmed") from exc
 
+    def _fence_call(self, unit: str) -> bool:
+        """Stop one guest unit whose runner exited by itself; True only if the host sees it inactive."""
+        try:
+            _run(["limactl", "shell", self.name, "sudo", "systemctl", "stop", unit], timeout=10)
+        except Exception:  # The host query below decides; a failed stop is not trusted either way.
+            pass
+        try:
+            state = _run(["limactl", "shell", self.name, "systemctl", "show", "-p", "ActiveState", "--value", unit], timeout=10)
+        except Exception:  # Unconfirmed in any form: the caller stops the whole VM instead.
+            return False
+        return state.strip() in ("inactive", "failed")
+
     def diagnostics(self) -> dict:
         if not shutil.which("limactl"):
             return {"status": "incomplete", "reason": "limactl is unavailable"}
@@ -1119,7 +1135,8 @@ fi
                 except _CommandFailed as exc:
                     marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
                     if marker not in exc.stderr.splitlines():
-                        self.cancel_all()
+                        if exc.code == 255 or not self._fence_call(unit):
+                            self.cancel_all()
                         raise
                     if f"MENTAT_BOOTSTRAP_FAILED:{unit}" in exc.stderr.splitlines():
                         return {"status": "incomplete", "reason": "candidate package setup failed", "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
@@ -1173,7 +1190,8 @@ fi
                 except _CommandFailed as exc:
                     marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
                     if marker not in exc.stderr.splitlines():
-                        self.cancel_all()
+                        if exc.code == 255 or not self._fence_call(unit):
+                            self.cancel_all()
                         raise
                     return {**metadata, "status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip()}
                 except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
@@ -1227,6 +1245,20 @@ fi
             return {**common, "violated": True, "method": "protected-runtime-reproduction"}
         except (KeyError, TypeError, ValueError, OSError) as exc:
             return {"status": "incomplete", "reason": str(exc)}
+
+
+def timed_worker_run(controller: Any, job: dict, head: str, argv: list[str], *, timeout_seconds: int, **options: Any) -> dict:
+    """Run one verification command on the controller's worker, ledgering informational start and end events."""
+    fields = {"job": job["id"], "command": argv, "head": head}
+    started = time.monotonic()
+    controller.store.append_event(controller.session_id, "worker_call_started", {**fields, "at": time.time()})
+    status = "error"
+    try:
+        result = controller.worker.run(controller.repo, head, argv, timeout_seconds=timeout_seconds, **options)
+        status = result.get("status") if isinstance(result, dict) else None
+        return result
+    finally:
+        controller.store.append_event(controller.session_id, "worker_call_finished", {**fields, "at": time.time(), "status": status, "seconds": round(time.monotonic() - started, 3)})
 
 
 class GitHub:

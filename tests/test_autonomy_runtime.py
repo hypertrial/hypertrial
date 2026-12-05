@@ -243,6 +243,101 @@ def test_cancel_fails_closed_if_guest_shutdown_unconfirmed(monkeypatch) -> None:
         worker.cancel_all()
 
 
+def _guest_worker(monkeypatch, host, guest):
+    monkeypatch.setattr(runtime, "_run", host)
+    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
+    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
+    monkeypatch.setattr(runtime.autonomy_worker, "prepare_bundle", lambda repo, rev: b"bundle")
+    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"app.py": (0o644, b"print('ok')")})
+    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
+    return runtime.LocalWorker()
+
+
+def test_guest_failure_without_marker_fences_only_its_unit(tmp_path: Path, monkeypatch) -> None:
+    calls, units = [], []
+    def host(argv, **kwargs):
+        calls.append(argv)
+        return "inactive\n" if "show" in argv else ""
+    def guest(self, argv, **kwargs):
+        if "sh" in argv:
+            return "tools"
+        if not units:
+            units.append(argv[-2])
+            raise runtime._CommandFailed("failed", 125, "", f"MENTAT_INCOMPLETE:{units[0]}:command did not complete")
+        return "ok"
+    worker = _guest_worker(monkeypatch, host, guest)
+    first = worker.run(tmp_path, "a" * 40, ["scripts/verify"])
+    assert first["status"] == "incomplete"
+    assert ["limactl", "shell", worker.name, "sudo", "systemctl", "stop", units[0]] in calls
+    assert not any("--force" in argv for argv in calls) and not worker._cancelled
+    assert worker.run(tmp_path, "a" * 40, ["scripts/verify"])["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("show, failure", [
+    ("active\n", runtime._CommandFailed("failed", 125, "", "MENTAT_INCOMPLETE:unit:command did not complete")),
+    ("inactive\n", runtime._CommandFailed("failed", 255, "", "")),
+    ("inactive\n", TimeoutError("execution timed out")),
+    ("inactive\n", RuntimeError("execution output exceeded limit")),
+])
+def test_unfenced_guest_failures_still_stop_the_vm(tmp_path: Path, monkeypatch, show, failure) -> None:
+    calls = []
+    def host(argv, **kwargs):
+        calls.append(argv)
+        if "show" in argv:
+            return show
+        return '{"name":"mentat-autonomy","status":"Stopped"}' if argv[1] == "list" else ""
+    def guest(self, argv, **kwargs):
+        if "sh" in argv:
+            return "tools"
+        raise failure
+    worker = _guest_worker(monkeypatch, host, guest)
+    assert worker.run(tmp_path, "a" * 40, ["scripts/verify"])["status"] == "incomplete"
+    assert ["limactl", "stop", "--force", worker.name] in calls and worker._cancelled
+
+
+def test_execute_releases_lock_when_child_cannot_be_reaped(monkeypatch) -> None:
+    import subprocess
+
+    real_popen = subprocess.Popen
+    def popen(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
+        def wait(timeout=None):
+            # Stands in for a child that survives SIGKILL: only the bounded reap is allowed to return.
+            if timeout is None or timeout == 10:
+                raise subprocess.TimeoutExpired("child", timeout)
+            return real_popen.wait(child, timeout)
+        child.wait = wait
+        return child
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+    worker = runtime.LocalWorker()
+    assert worker._execute(["sh", "-c", "echo ok"], timeout=30) == "ok\n"
+    assert worker._lock.acquire(timeout=1)
+    worker._lock.release()
+    assert not worker._children
+
+
+def test_timed_worker_run_ledgers_call_even_when_worker_raises() -> None:
+    from types import SimpleNamespace
+
+    events = []
+    class Store:
+        def append_event(self, session_id, kind, payload):
+            events.append((kind, payload))
+    class Worker:
+        def run(self, repo, head, argv, *, timeout_seconds, **options):
+            if argv == ["boom"]:
+                raise RuntimeError("worker down")
+            return {"status": "succeeded", "returncode": 0}
+    controller = SimpleNamespace(store=Store(), session_id="s", repo=Path("/repo"), worker=Worker())
+    job = {"id": "job-1"}
+    assert runtime.timed_worker_run(controller, job, "a" * 40, ["ok"], timeout_seconds=5)["status"] == "succeeded"
+    with pytest.raises(RuntimeError, match="worker down"):
+        runtime.timed_worker_run(controller, job, "a" * 40, ["boom"], timeout_seconds=5)
+    assert [kind for kind, _ in events] == ["worker_call_started", "worker_call_finished"] * 2
+    assert events[1][1]["status"] == "succeeded" and events[3][1]["status"] == "error"
+    assert events[3][1]["job"] == "job-1" and events[3][1]["command"] == ["boom"] and events[3][1]["seconds"] >= 0
+
+
 def test_verified_tree_does_not_apply_export_attributes(tmp_path: Path) -> None:
     import subprocess
 

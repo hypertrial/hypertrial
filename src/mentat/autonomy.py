@@ -38,7 +38,7 @@ from .autonomy_policy import (
     prepare_local_trial_config,
     workspace_state_path,
 )
-from .autonomy_runtime import GitCommandError, git
+from .autonomy_runtime import GitCommandError, git, timed_worker_run
 from .autonomy_runtime import git_paths as _git_paths
 from .autonomy_snapshot import project_snapshot
 from .autonomy_state import (
@@ -1159,13 +1159,7 @@ class Coordinator:
                 trusted = argv == ["scripts/verify-worker"] and argv in self.mandatory_worker_checks
                 options = {"trusted_checker": True} if trusted else {}
                 try:
-                    result = self.worker.run(
-                        self.repo,
-                        head,
-                        argv,
-                        timeout_seconds=min(600, max(1, int(deadline - self.clock()))),
-                        **options,
-                    )
+                    result = timed_worker_run(self, job, head, argv, timeout_seconds=min(600, max(1, int(deadline - self.clock()))), **options)
                 except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
                     if not audit_checks:
                         raise
