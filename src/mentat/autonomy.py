@@ -2585,6 +2585,7 @@ class Coordinator:
                 common += ("Identify missing claim proof coverage as a gap and proceed with verification generation; "
                            "formal contracts remain owned by specification generation and its reviewers. "
                            "Unresolved intent, suspected defects, or missing capabilities needed for verification may still require deferral. ")
+                common += autonomy_audit.NOMINATION
             return (
                 common
                 + autonomy_final_review.VERIFICATION_GENERATION_PROMPT
@@ -3175,6 +3176,8 @@ class Coordinator:
                     )
                     if kind == "generate_spec":
                         self._stop_mapping(job, "generation deferred without bounded progress")
+                    elif kind == "generate_verification":
+                        autonomy_audit.nominate_generated(self, job, outcome)
                 return
             review_kind = {
                 "generate_spec": "review_spec",

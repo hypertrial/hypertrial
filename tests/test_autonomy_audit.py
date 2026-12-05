@@ -230,6 +230,163 @@ def test_source_reproduction_requires_an_established_requirement_and_no_changes(
         preparation({**result, 'summary': json.dumps({**descriptor, 'contract': {**contract, 'argv': ['sh']}})}, scope)
 
 
+class DeferringGenerator(AuditAgent):
+    """Verification generation defers; defect is 'native' (a checkpoint requirement), 'unknown' or 'none'."""
+
+    def __init__(self, defect):
+        super().__init__('native')
+        self.defect = defect
+        self.generator_id = None
+
+    def run(self, repo, job, output, *, timeout_seconds):
+        if job['payload']['kind'] != 'generate_verification':
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+        self.calls.append(('generate_verification', job['payload']))
+        self.generator_id = job['id']
+        requirement = str(uuid.uuid4()) if self.defect == 'unknown' else self.requirement_id
+        defects = [] if self.defect == 'none' else [{'id': 'suspected', 'requirement_id': requirement,
+            'evidence_id': '', 'location': 'boarding.py:2', 'summary': 'One rider should wait, but is released.'}]
+        result = {'decision': 'defer', 'summary': 'First rider may be released', 'findings': [], 'requirements': [],
+                  'claims': [], 'defects': defects, 'changes': [],
+                  'verification_requests': [{'argv': ['never-run-generator-command'], 'claim_ids': [], 'method': 'test'}]}
+        return {'status': 'succeeded', 'session_id': job['id'], 'result': result}
+
+
+def _audit_repo(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    (repo / 'boarding.py').write_text('def released(count):\n    return count >= 1\n')
+    (repo / 'test_existing.py').write_text('import unittest\nclass TestExisting(unittest.TestCase):\n'
+        '    def test_two_riders(self):\n        self.assertTrue(__import__("boarding").released(2))\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'source only')
+    return repo, git(repo, 'rev-parse', 'HEAD')
+
+
+@pytest.mark.parametrize('defect', ['native', 'unknown', 'none'])
+def test_deferred_generation_nominates_one_reproduction_for_a_checkpoint_defect(tmp_path, monkeypatch, defect):
+    from mentat import source_verify
+
+    repo, base = _audit_repo(tmp_path)
+    store = Store(tmp_path / 'state/state.db')
+    identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()}
+    policy = {'schema_version': 2, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+              'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
+              'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
+              'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
+    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
+    monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
+    agent, worker = DeferringGenerator(defect), NativeWorker()
+    agent.store = store
+    coordinator = Coordinator(repo, store, agent, worker, NoRemote(), local_trial=identity)
+    snapshot = coordinator.run()
+    kinds = [kind for kind, _ in agent.calls]
+    assert kinds.count('generate_verification') == 1, snapshot
+    generator = next(j for j in snapshot['jobs'] if j['payload']['kind'] == 'generate_verification')
+    assert generator['outcome']['result']['decision'] == 'defer'
+    assert any(f['status'] == 'inconclusive' and f['summary'] == 'First rider may be released'
+               for f in snapshot['findings'])
+    assert git(repo, 'rev-parse', 'HEAD') == base and not (repo / '.mentat').exists()
+    if defect != 'native':
+        assert 'generate_audit_reproduction' not in kinds and 'review_audit_reproduction' not in kinds
+        assert not [e for e in snapshot['events'] if e['kind'] == 'domain_adjudicated']
+        return
+    prepared = [j for j in snapshot['jobs'] if j['payload']['kind'] == 'generate_audit_reproduction']
+    assert len(prepared) == 1 and prepared[0]['status'] == 'succeeded'
+    assert prepared[0]['payload']['prior_authors'] == [generator['outcome']['author_id']]
+    assert prepared[0]['outcome']['author_id'] != generator['outcome']['author_id']
+    assert kinds.count('review_audit_reproduction') == 2
+    runs = [j for j in snapshot['jobs'] if j['payload']['kind'] == 'reproduce_audit_defect']
+    adjudications = [e for e in snapshot['events'] if e['kind'] == 'domain_adjudicated']
+    assert len(runs) == 1 and len(adjudications) == kinds.count('review_audit_defect') == 1
+    assert adjudications[0]['payload']['reviewer_id'] != generator['outcome']['author_id']
+    evidence = next(e for e in snapshot['evidence'] if e.get('method') == 'local-audit-reproduction')
+    assert evidence['status'] == 'violation' and evidence['requirement_id'] == agent.requirement_id
+    assert adjudications[0]['payload']['defect']['evidence_id'] == evidence['id']
+    from mentat.local_report import build
+
+    report = build(snapshot, snapshot, toplevel=repo, head=base, uncommitted=False, checkout=repo,
+                   snapshot=base, stop=None, cost={}, gaps=[], answers={}, messages={}, hosts=[])
+    assert [b['requirement_id'] for b in report['bugs']] == [agent.requirement_id]
+    # Replaying the generator's transition queues no second nomination.
+    before = store.snapshot(coordinator.session_id)
+    coordinator._advance(generator, generator['outcome'])
+    after = store.snapshot(coordinator.session_id)
+    assert after['jobs'] == before['jobs']
+    assert not [e for e in after['events'][len(before['events']):] if e['kind'] == 'job_enqueued']
+
+
+def test_generator_cannot_author_its_own_reproduction(tmp_path, monkeypatch):
+    from mentat import source_verify
+
+    class SelfAuthoringGenerator(DeferringGenerator):
+        def run(self, repo, job, output, *, timeout_seconds):
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job['payload']['kind'] == 'generate_audit_reproduction':
+                return {**result, 'session_id': self.generator_id}
+            return result
+
+    repo, base = _audit_repo(tmp_path)
+    store = Store(tmp_path / 'state/state.db')
+    identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()}
+    policy = {'schema_version': 2, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+              'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
+              'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
+              'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
+    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
+    monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
+    agent = SelfAuthoringGenerator('native')
+    agent.store = store
+    coordinator = Coordinator(repo, store, agent, NativeWorker(), NoRemote(), local_trial=identity)
+    snapshot = coordinator.run()
+    kinds = [kind for kind, _ in agent.calls]
+    assert kinds.count('generate_audit_reproduction') == 1
+    assert kinds.count('review_audit_reproduction') == 0 and kinds.count('reproduce_audit_defect') == 0
+    assert any(f['status'] == 'inconclusive' and f['summary'] == 'Audit reproduction was prepared by a prior author'
+               for f in snapshot['findings'])
+    assert not [e for e in snapshot['events'] if e['kind'] == 'domain_adjudicated']
+
+
+@pytest.mark.parametrize('case', ['hosted', 'no_checkpoint'])
+def test_generator_nomination_needs_an_enabled_audit_and_a_checkpoint(tmp_path, case):
+    from mentat import autonomy_audit
+
+    repo, base = _audit_repo(tmp_path)
+    store = Store(tmp_path / 'state/state.db')
+    identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()} if case == 'no_checkpoint' else None
+    coordinator = Coordinator(repo, store, object(), object(), NoRemote(), local_trial=identity)
+    coordinator.config = default_config(repo)
+    now = time.time()
+    coordinator.session_id = store.new_session(str(repo), base, base, coordinator.config, now, now + 60)
+    job = {'id': 'generation', 'item_id': 'verification.inventory', 'loop': 'ivl',
+           'payload': {'kind': 'generate_verification', 'target_head': base}}
+    outcome = {'head': base, 'author_id': 'generator', 'result': {'decision': 'defer', 'summary': 'gap',
+        'defects': [{'requirement_id': 'accepted', 'summary': 'The rider is released.', 'location': 'boarding.py:1'}],
+        'verification_requests': []}}
+    autonomy_audit.nominate_generated(coordinator, job, outcome)
+    assert store.snapshot(coordinator.session_id)['jobs'] == []
+
+
+@pytest.mark.parametrize('audit', [True, False])
+def test_generation_prompt_nominates_a_defect_only_in_an_enabled_audit(tmp_path, audit):
+    from mentat import autonomy_audit
+
+    repo, base = _audit_repo(tmp_path)
+    store = Store(tmp_path / 'state/state.db')
+    identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()} if audit else None
+    coordinator = Coordinator(repo, store, object(), object(), NoRemote(), local_trial=identity)
+    job = {'id': 'generation', 'item_id': 'verification.inventory', 'loop': 'ivl',
+           'payload': {'kind': 'generate_verification', 'target_head': base, 'prior_authors': [],
+                       'source_checks': [], 'repair': None}}
+    prompt = coordinator._prompt(job, {'head': base, 'base': base})
+    assert (autonomy_audit.NOMINATION.strip() in prompt) is audit
+
+
 @pytest.mark.parametrize('worker_mode', ['pass', 'failure', 'wrong-revision', 'unavailable'])
 def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_path, monkeypatch, worker_mode):
     suite_passes = worker_mode != 'failure'
