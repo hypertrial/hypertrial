@@ -242,6 +242,11 @@ CAS context and unchanged linked obligations; changed or incomparable context
 remains explicitly inconclusive and needs fresh assessment. Correction retries
 retain the already repaired head. Protected checks and independent reviews bind
 the resulting candidate, and later accepted work is checked again before publishing.
+A check record is `failed` when the worker reports a nonzero exit code for a completed command, and `incomplete`
+when it could not run or its result is unusable; either blocks the proposal. The pre-review, final and configured
+Audit findings name each non-passing check, its command, whether it is configured or was added by the generator, and
+its outcome. A failed pre-review round is retried only when the session time left covers the worker calls that round
+took; otherwise the finding is `inconclusive` and says so.
 
 Review context prioritizes the complete sources needed to assess changed FAS
 mappings and source contracts, alongside mandatory specifications and the full

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -134,9 +135,10 @@ class GitHub:
         return {"status": "succeeded"}
 
 
-def run(repo, tmp_path, agent=None, worker=None, concurrency=3):
+def run(repo, tmp_path, agent=None, worker=None, concurrency=3, clock=None):
     worker = worker or Worker()
     github = GitHub()
+    clock_kwargs = {} if clock is None else {"clock": clock}
     store = Store(tmp_path / "state/state.db")
     policy = {
         "schema_version": 1,
@@ -151,7 +153,7 @@ def run(repo, tmp_path, agent=None, worker=None, concurrency=3):
         "max_attempts": 3,
     }
     (store.path.parent / "policy.json").write_text(json.dumps(policy))
-    coordinator = Coordinator(repo, store, agent or Agent(), worker, github)
+    coordinator = Coordinator(repo, store, agent or Agent(), worker, github, **clock_kwargs)
     return coordinator.run(), worker, github
 
 
@@ -176,7 +178,7 @@ def test_incomplete_worker_blocks_publication(repo, tmp_path):
         j["payload"]["kind"] in {"review_verification", "review_final"} for j in snapshot["jobs"]
     )
     assert any(
-        f.get("summary") == "Protected checks did not pass on the proposed commit"
+        str(f.get("summary")).startswith("Protected checks did not pass on the proposed commit")
         for f in snapshot["findings"]
     )
 
@@ -1596,6 +1598,7 @@ def test_verification_prompt_distinguishes_managed_and_additional_checks(repo, t
     assert "never invent an empty argv" in prompt.lower()
     assert "formal_contract" in prompt
     assert "unsupported" in prompt and "defer" in prompt
+    assert "Files you add are run through the repository's configured checks, including any linter those checks run." in prompt
     review_prompt = coordinator._prompt(reviewer, session)
     assert "actual protected completion-gate and source-contract evidence" in review_prompt
     assert "Do not request those same checks again" in review_prompt
@@ -1725,7 +1728,7 @@ def test_failed_prechecks_return_bounded_feedback_to_original_generator(repo, tm
         )
         assert any(
             f["status"] == "inconclusive"
-            and f["summary"] == "Protected checks did not pass on the proposed commit"
+            and f["summary"].startswith("Protected checks did not pass on the proposed commit")
             for f in snapshot["findings"]
         )
 
@@ -1746,6 +1749,121 @@ def test_managed_gate_instructions_cover_all_generators(repo, tmp_path):
     assert "correction or removal of your invalid additional verification requests" in repair_prompt
     assert "keep mandatory plans unchanged" in repair_prompt
     assert "accept with changes=[]" in repair_prompt
+
+
+class CheckWorker(Worker):
+    """Every check reports the given status; a failed command exits with code 1."""
+
+    def run(self, repo, rev, argv, *, timeout_seconds):
+        self.revisions.append(rev)
+        self.commands.append(argv)
+        failed = self.status == "failed"
+        return {"status": self.status, "returncode": 1 if failed else 0, "revision": rev, "tools": {"python": "test"}}
+
+
+class RequestingAgent(Agent):
+    """Requests one generator-added command in the first verification round; later rounds accept without edits."""
+
+    def run(self, repo, job, output, *, timeout_seconds):
+        payload = job["payload"]
+        if payload["kind"] == "generate_verification" and payload.get("round", 0) > 0:
+            return {"status": "succeeded", "session_id": job["id"], "result": {
+                "decision": "accept", "summary": "revised requests", "findings": [], "verification_requests": [],
+            }}
+        result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+        if payload["kind"] == "generate_verification":
+            result["result"]["verification_requests"] = [
+                {"argv": ["bad-command"], "claim_ids": [], "method": "test"}
+            ]
+        return result
+
+
+CHECKS_FAILED = "Protected checks did not pass on the proposed commit"
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [("failed", "failed with exit code 1"), ("incomplete", "could not run")],
+)
+def test_failed_check_finding_names_command_origin_and_outcome(repo, tmp_path, status, outcome):
+    snapshot, _, _ = run(repo, tmp_path, agent=RequestingAgent(), worker=CheckWorker(status))
+    statuses = {
+        tuple(check["command"]): check["status"]
+        for record in snapshot["evidence"]
+        if record.get("check_key")
+        for check in record["checks"]
+    }
+    assert statuses == {("check",): status, ("bad-command",): status}, snapshot["evidence"]
+    expected = (
+        f"{CHECKS_FAILED}. Failing checks: check (configured) {outcome};"
+        f" bad-command (added by the generator) {outcome}."
+    )
+    assert any(finding["summary"] == expected for finding in snapshot["findings"]), snapshot["findings"]
+
+
+@pytest.mark.parametrize(
+    ("round_seconds", "timed", "retried"),
+    [(7100, True, False), (10, True, True), (7100, False, True)],
+)
+def test_verification_retry_needs_session_time_for_the_failed_round(
+    repo, tmp_path, monkeypatch, round_seconds, timed, retried
+):
+    from mentat import autonomy_runtime
+
+    now = [0.0]
+
+    class ClockedTime:
+        """The time module as autonomy_runtime sees it: monotonic time follows the test clock."""
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return now[0]
+
+    class SlowWorker(Worker):
+        def run(self, repo, rev, argv, *, timeout_seconds):
+            self.revisions.append(rev)
+            self.commands.append(argv)
+            if argv != ["bad-command"]:
+                return {"status": "succeeded", "returncode": 0, "revision": rev, "tools": {"python": "test"}}
+            now[0] += round_seconds
+            return {"status": "failed", "returncode": 127, "revision": rev, "tools": {"python": "test"}}
+
+    monkeypatch.setattr(autonomy_runtime, "time", ClockedTime())
+    if not timed:
+        monkeypatch.setattr(autonomy_runtime, "_ledger", lambda *args, **kwargs: None)
+    snapshot, _, github = run(
+        repo, tmp_path, agent=RequestingAgent(), worker=SlowWorker(), clock=lambda: now[0]
+    )
+    generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    if retried:
+        assert len(generations) == 2, snapshot["findings"]
+        assert github.published, snapshot["findings"]
+        assert not any("No time is left" in f["summary"] for f in snapshot["findings"])
+    else:
+        assert len(generations) == 1, snapshot["findings"]
+        assert not github.published
+        expected = (
+            f"{CHECKS_FAILED}. Failing checks: bad-command (added by the generator) failed with exit code 127."
+            " No time is left in the session for another round."
+        )
+        assert any(f["status"] == "inconclusive" and f["summary"] == expected for f in snapshot["findings"])
+
+
+def test_failed_check_note_is_bounded_and_ascii_safe():
+    from mentat import autonomy_final_review
+
+    checks = [
+        {"command": ["tool", str(index), "é" + "x" * 300, "a\nb"], "status": "failed", "returncode": 2}
+        for index in range(7)
+    ]
+    note = autonomy_final_review.failed_checks_note({"checks": checks}, [["tool", "0", "é" + "x" * 300, "a\nb"]])
+    assert note.isascii() and "\n" not in note and len(note) <= 1000
+    assert note.count("(added by the generator) failed with exit code 2") == 4
+    assert note.count("(configured) failed with exit code 2") == 1
+    assert note.endswith("2 more not listed.")
+    assert autonomy_final_review.failed_checks_note({"checks": [{"status": "passed"}]}, []) == ""
 
 
 def test_source_context_only_requires_diff_for_actual_proposal(repo, tmp_path):

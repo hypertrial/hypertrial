@@ -1149,6 +1149,11 @@ class Coordinator:
                         and isinstance(result.get("tools"), dict)
                         and bool(result.get("tools"))
                         and type(result.get("returncode")) is int
+                        else "failed"
+                        if result.get("status") == "failed"
+                        and result.get("revision") == head
+                        and type(result.get("returncode")) is int
+                        and result["returncode"] != 0
                         else "incomplete",
                         "worker_result": result,
                         "tools": result.get("tools"),
@@ -2605,6 +2610,15 @@ class Coordinator:
         )
 
 
+    def _round_fits_session(self, job: dict, session: dict) -> bool:
+        """A failed check round is followed by another only if the session time left covers that round's worker calls."""
+        spent = [
+            event["payload"].get("seconds", 0)
+            for event in self.store.snapshot(self.session_id)["events"]
+            if event["kind"] == "worker_call_finished" and event["payload"].get("job") == job["id"]
+        ]
+        return not spent or session["deadline"] - self.clock() >= sum(spent)
+
     def _mapping_share_spent(self, session: dict) -> bool:
         """Mapping queues no further batch once half the cost cap or half the session time is spent."""
         if self.mapping_share_spent is not None and self.mapping_share_spent():
@@ -2746,7 +2760,8 @@ class Coordinator:
                 if evidence.get("status") != "passed":
                     self.store.put_record(self.session_id, "finding", {
                         "id": record_id("audit-configured-gap"), "status": "inconclusive", "loop": job["loop"],
-                        "summary": "Configured Audit checks did not pass on the accepted specification commit",
+                        "summary": "Configured Audit checks did not pass on the accepted specification commit"
+                        + autonomy_final_review.failed_checks_note(evidence, self._check_plan([])),
                         "evidence_id": evidence["id"],
                     })
                 return
@@ -2812,6 +2827,11 @@ class Coordinator:
                         and type(round_number) is int
                         and round_number + 1 < self._review_rounds()
                     )
+                    note = autonomy_final_review.failed_checks_note(evidence, self._check_plan([]))
+                    summary = "Protected checks did not pass on the proposed commit" + note
+                    if retry and not self._round_fits_session(job, session):
+                        retry = False
+                        summary += (" " if note else ". ") + "No time is left in the session for another round."
                     self.store.put_record(
                         self.session_id,
                         "finding",
@@ -2819,7 +2839,7 @@ class Coordinator:
                             "id": record_id("pre-review-gap"),
                             "status": "revision-requested" if retry else "inconclusive",
                             "loop": job["loop"],
-                            "summary": "Protected checks did not pass on the proposed commit",
+                            "summary": summary,
                             "evidence_id": evidence["id"],
                         },
                     )
@@ -2963,7 +2983,8 @@ class Coordinator:
                         "id": record_id("record.4"),
                         "status": "inconclusive",
                         "loop": "ivl",
-                        "summary": "Final checks did not pass on the proposed commit",
+                        "summary": "Final checks did not pass on the proposed commit"
+                        + autonomy_final_review.failed_checks_note(evidence, self._check_plan([])),
                         "evidence_id": evidence["id"],
                     },
                 )
