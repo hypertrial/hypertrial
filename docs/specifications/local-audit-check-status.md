@@ -1,0 +1,78 @@
+# Failed checks are named, and verification retries fit the session
+
+Status: specified 2026-12-05. Implements owner decision 6 in
+[`standalone-convergence.md`](standalone-convergence.md). Model-free; no paid run.
+
+## Problem
+
+In the self-audit on engine d125aef a generated check failed the repository's own lint inside a
+configured command. The controller recorded the check as `incomplete`, the same status as an
+unavailable worker, and the finding said only "Protected checks did not pass on the proposed
+commit". A second proposal's checks were then started with too little session time left and
+never finished.
+
+## Decision (owner, 2026-12-05)
+
+A check the generator adds stays a gate for its own proposal. The finding names the failing
+command, whether it was configured or generator-added, and whether it failed or could not run.
+No controller-side linter.
+
+## Intended behavior
+
+1. **Check status `failed`.** A check record gets status `failed` when the worker result has
+   status `failed`, an integer non-zero return code and the checked revision. It stays `passed`
+   under today's rule and `incomplete` in every other case. Evidence status is unchanged
+   (`passed` only when every check passed), so every gate decides as before.
+2. **Findings name the cause.** The three findings "Protected checks did not pass on the proposed
+   commit", "Final checks did not pass on the proposed commit" and "Configured Audit checks did
+   not pass on the accepted specification commit" keep that sentence and append, for each
+   non-passing check, the command, its origin (`configured` when it is in the session's configured
+   local or worker checks, otherwise `added by the generator`) and `failed with exit code N` or
+   `could not run`. At most five checks are listed and the text is bounded. When the cause is not
+   a check (source evidence, source case, repair check) the sentence is unchanged.
+3. **Retries fit the session.** Before queuing a verification retry after failed pre-review
+   checks, the controller compares the session time left with the time the failed round's worker
+   calls took (the `seconds` of that job's `worker_call_finished` events). When the time left is
+   smaller, no retry is queued and the finding is `inconclusive` with the added sentence "No time
+   is left in the session for another round." When no timing events exist for the job the retry
+   is queued as today.
+4. **Generator is told.** The verification generation prompt states that files it adds are run
+   through the repository's configured checks, including any linter those checks run.
+
+## Invariants
+
+- No gate becomes weaker: a proposal with any non-passing check is still not reviewed or
+  published.
+- `failed` is produced only from a worker result that carries a completion marker (the worker
+  returns `failed` only then).
+- Text added to findings comes from the controller's own records (command argv, return code),
+  never from check output.
+- Check keys, the pre-review cache and stored evidence shape are unchanged apart from the new
+  status value.
+- `autonomy.py` stays within its 240,000-byte limit; text building lives in
+  `autonomy_final_review.py`.
+
+## Regression surfaces
+
+Every reader of a check's `status` (`autonomy_final_review.check_summary`, cited-evidence
+summaries, projections, `local_report.py`), tests that assert the exact finding sentences, the
+verification prompt snapshot tests, and the retry tests in `tests/test_autonomy.py` and
+`tests/test_autonomy_feedback_continuity.py`.
+
+## Verification
+
+Model-free tests that fail before the change:
+
+- a worker `failed` result yields check status `failed` and a finding naming the command, its
+  origin and the exit code; an unavailable worker yields `incomplete` and "could not run";
+- a generator-added command is labelled as such and a configured one as configured;
+- a retry is not queued, and the finding is inconclusive with the added sentence, when the time
+  left is shorter than the failed round; it is queued when the time suffices or no timing exists;
+- the generation prompt contains the new sentence.
+
+Then `tests/test_static_checks.py`, `tests/test_boundaries.py`, `scripts/verify` on macOS and
+`scripts/verify-worker` on the Linux worker with no skips, on the exact revision.
+
+## Implementation evidence
+
+To be recorded.
