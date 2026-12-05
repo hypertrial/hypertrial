@@ -96,16 +96,29 @@ the Linux worker with no skips, on the exact revision.
 
 ## Implementation evidence
 
-Implementation: commits 4ef262d, 05fb1ee and the commit after 05fb1ee (guest status lines on their
-own line, retried VM stop, EPERM test).
+Implementation: commits 4ef262d, 05fb1ee and eb4c382. Verified revision: eb4c382.
 
-Fail-before for the last commit, against 05fb1ee: `test_runner_status_lines_start_on_their_own_line`
-and `test_unconfirmed_vm_stop_is_retried_by_a_later_cancel` fail. The EPERM test passes there because
-the EPERM branch landed in 05fb1ee; it guards that branch.
+Fail-before: against c86f8ff the fenced-call, reap and ledger tests fail; against 4ef262d the three
+rows the first condition wrongly fenced and the ledger-suppression case fail; against 05fb1ee
+`test_runner_status_lines_start_on_their_own_line` and
+`test_unconfirmed_vm_stop_is_retried_by_a_later_cancel` fail. The EPERM test guards a branch that
+landed in 05fb1ee.
 
-Commands (macOS, `uv run --locked --no-sync`):
+Gates on eb4c382, 2026-12-05:
 
-- `ruff check .`: passed; `git diff --check`: clean.
-- `pytest -q -p no:cacheprovider -n 0 tests/test_static_checks.py tests/test_autonomy_final_sources.py tests/test_autonomy_runtime.py tests/test_autonomy_integration.py tests/test_autonomy.py tests/test_autonomy_audit.py tests/test_local_command.py`: 521 passed.
+- macOS, `scripts/verify` (offline, six workers, `--dist=worksteal`): 3,303 passed, 53 skipped
+  (Linux-only proof-checker and worker cases) in 993.07 s.
+- Linux worker `mentat-autonomy`, `scripts/verify-worker` on `git archive eb4c382`: 45 passed,
+  no skips, 340.61 s.
 
-Not run here: `scripts/verify` and `scripts/verify-worker` on the Linux worker. The maintainer records those gate results.
+Live check on the worker VM at eb4c382, model-free, three `LocalWorker.run` calls in one process:
+a command that writes unterminated text to stderr and exits 3 returned `failed` with return code 3;
+a command that writes unterminated text and exceeds a 20-second limit returned `incomplete` after
+21.9 s with the cancelled flag clear; the next command succeeded and the VM was still `Running`.
+
+Review: two rounds by an independent reviewer. Round one found that an exit code alone did not
+prove the guest runner had exited (fixed in 05fb1ee). Round two found the unterminated-line case,
+the unconfirmed VM stop that was never retried and the unit-snapshot race (fixed in eb4c382). The
+three fixes in eb4c382 were prescribed by the reviewer and were not reviewed a third time.
+
+Logs: `reports/verify-logs/2026-12-05-worker-isolation/eb4c382/`.
