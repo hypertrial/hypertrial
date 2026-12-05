@@ -199,6 +199,7 @@ class Coordinator:
         self.tool_identity: dict = {}
         self.mandatory_worker_checks: list[list[str]] = []
         self._pending_tasks = []
+        self._agent_returned: set[tuple[str, int]] = set()
 
     def control(self, action: str, payload: dict) -> dict:
         if self.session_id is None:
@@ -652,11 +653,15 @@ class Coordinator:
                         )
                         for future in done:
                             job = active.pop(future)
+                            attempt = (job["id"], job["attempt"])
+                            returned = attempt in self._agent_returned
+                            self._agent_returned.discard(attempt)
                             try:
                                 result = future.result()
                             except (OSError, ValueError, GitCommandError, subprocess.SubprocessError) as exc:
                                 result = {"status": "failed", "error": str(exc)}
-                                if job["payload"]["kind"] == "generate_spec" and isinstance(exc, ValueError):
+                                if (returned and job["payload"]["kind"] == "generate_spec"
+                                        and isinstance(exc, ValueError) and not isinstance(exc, ReviewContextCapacity)):
                                     result["validation_feedback"] = True
                             if self.stop.is_set() or self.clock() >= deadline:
                                 continue
@@ -1322,6 +1327,7 @@ class Coordinator:
             output,
             timeout_seconds=min(MAX_AGENT_SECONDS, max(1, int(deadline - self.clock()))),
         )
+        self._agent_returned.add((job["id"], job["attempt"]))
         if "spec_context_capacity" in result:
             raise ValueError("agent cannot produce controller capacity outcomes")
         if "citation_feedback" in result:

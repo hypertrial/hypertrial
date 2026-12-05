@@ -2395,6 +2395,69 @@ def test_only_controller_validation_feedback_is_forwarded_to_generation_retry(re
         assert "Previous generation attempt feedback: " not in prompts[0]
 
 
+@pytest.mark.parametrize("capacity", [False, True])
+def test_failure_before_agent_runs_is_not_fed_back_to_generation_retry(repo, tmp_path, monkeypatch, capacity):
+    from mentat.autonomy import ReviewContextCapacity
+
+    original = Coordinator._source_context
+
+    def failing(self, revision, job):
+        if job["payload"]["kind"] == "generate_spec" and job["attempt"] == 1:
+            if capacity:
+                raise ReviewContextCapacity("forced capacity", set())
+            raise ValueError("forced source read failure")
+        return original(self, revision, job)
+
+    monkeypatch.setattr(Coordinator, "_source_context", failing)
+    prompts = []
+
+    class RecordingAgent(Agent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job["payload"]["kind"] == "generate_spec":
+                prompts.append(job["payload"]["prompt"])
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    snapshot, _, _ = run(repo, tmp_path, agent=RecordingAgent())
+    assert prompts, snapshot["jobs"]
+    assert "Previous generation attempt feedback: " not in prompts[0]
+
+
+def test_generation_feedback_is_forwarded_as_one_bounded_line(repo, tmp_path):
+    outcome = {"status": "failed", "error": "first line\n" + "z" * 600, "validation_feedback": True}
+    coordinator = Coordinator(repo, Store(tmp_path / "state/state.db"), Agent(), Worker(), GitHub())
+    job = {"id": "job", "loop": "scl", "attempt": 2, "outcome": json.dumps(outcome),
+           "payload": {"kind": "generate_spec", "surfaces": []}}
+    prompt = coordinator._prompt(job, {"head": "h", "base": "b"})
+    lines = [line for line in prompt.splitlines() if line.startswith("Previous generation attempt feedback: ")]
+    assert lines == ["Previous generation attempt feedback: " + json.dumps(outcome["error"][:500])]
+
+
+def test_mapping_error_names_only_changed_existing_linked_records():
+    from mentat.autonomy_spec_scope import unexamined_mapping_error
+
+    surface = {"path": "src/a.py", "status": "mapped", "requirement_ids": ["r1", "r2"]}
+    prior = {
+        "requirements": [{"id": "r1", "statement": "a"}],
+        "claims": [{"id": "c1", "requirement_ids": ["r1"], "statement": "a"}]
+        + [{"id": f"x{i}", "requirement_ids": ["r1"], "statement": "a"} for i in range(5)],
+    }
+    fas = {
+        "requirements": [{"id": "r1", "statement": "b"}, {"id": "r2", "statement": "new"}],
+        "claims": [{"id": "c1", "requirement_ids": ["r1"], "statement": "b"},
+                   {"id": "c2", "requirement_ids": ["r2"], "statement": "new"}]
+        + [{"id": f"x{i}", "requirement_ids": ["r1"], "statement": "b"} for i in range(5)],
+    }
+    message = unexamined_mapping_error(surface, prior, fas)
+    assert message.startswith(
+        'unexamined source cannot be marked mapped: surface "src/a.py"; leave the changed linked records unchanged'
+    )
+    assert message.endswith('requirements ["r1"]; claims ["c1", "x0", "x1", "x2", "x3"] and 1 more'), message
+    assert unexamined_mapping_error(surface, None, fas) == (
+        'unexamined source cannot be marked mapped: surface "src/a.py"; do not link new records to this surface '
+        "unless it is examined in this batch or marked gap"
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "first", "second"),
     [

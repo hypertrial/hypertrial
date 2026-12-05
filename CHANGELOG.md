@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A specification generation attempt rejected by a controller validation error now passes that error to the retry, as citation feedback already did, so the retry is no longer identical. A linked-obligation rejection names the mapped surface and the linked requirements or claims that changed. The `autonomy` and `autonomy_spec_scope` modules are verifier modules, so the verifier digest and execution identity change, and in-flight autonomy sessions bound to the old identity must be restarted.
+- A specification generation attempt that the controller rejects after the generator returned now passes that rejection to the retry, as citation feedback already did, so the retry is no longer identical; failures before the generator runs are not forwarded. A linked-obligation rejection names the mapped surface and the linked requirements or claims that changed. The `autonomy` and `autonomy_spec_scope` modules are verifier modules, so the verifier digest and execution identity change, and in-flight autonomy sessions bound to the old identity must be restarted.
 
 - Specification generation adopts tracked paths that the committed `.mentat/fas.json` never listed as `unexamined` inventory rows instead of failing with `surface inventory omits tracked paths`, and a requested revision or capacity retry can run over such a base; a path the committed FAS lists is still rejected when dropped, and `--spec-surface` runs do not adopt. The `autonomy_spec_scope` and `autonomy` modules are verifier modules, so the verifier digest and execution identity change, and in-flight autonomy sessions bound to the old identity must be restarted.
 
