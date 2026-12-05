@@ -1269,11 +1269,15 @@ class Store:
                 LIMIT 1""", (session_id, job_id)).fetchone() is not None
 
     def verification_queued(self, session_id: str, head: str) -> bool:
-        """Check whether verification generation already targets this specification checkpoint."""
+        """Check for live verification generation on this checkpoint: queued, running, or succeeded without
+        exhaustion and not staled by a revision. Stale and failed jobs do not count."""
         with self._connect() as db:
             self._session(db, session_id)
-            return db.execute("""SELECT 1 FROM jobs WHERE session_id=?
-                AND json_extract(payload,'$.kind')='generate_verification' AND json_extract(payload,'$.target_head')=?
+            return db.execute("""SELECT 1 FROM jobs j LEFT JOIN stale_transitions s ON s.job_id=j.id
+                WHERE j.session_id=? AND s.job_id IS NULL
+                  AND json_extract(j.payload,'$.kind')='generate_verification' AND json_extract(j.payload,'$.target_head')=?
+                  AND (j.status IN ('queued','running') OR
+                       (j.status='succeeded' AND coalesce(json_extract(j.outcome,'$.exhausted'),0)=0))
                 LIMIT 1""", (session_id, head)).fetchone() is not None
 
     def pending_transitions(self, session_id: str) -> list[dict]:

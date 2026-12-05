@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -775,7 +776,6 @@ def test_early_stop_waits_for_other_specification_work_then_verifies_the_final_h
     assert [j['payload']['target_head'] for j in checks] == checkpoints[-1:]
     assert [j['payload']['target_head'] for j in verification] == checkpoints[-1:]
     assert stops == []
-    assert not [e for e in snapshot['events'] if e['kind'] == 'mapping_stopped']
 
 
 def test_final_batch_after_an_early_stop_is_still_verified_on_its_head(tmp_path, monkeypatch):
@@ -834,7 +834,73 @@ def test_composition_mismatch_records_that_the_checkpoint_was_not_validated(tmp_
     checkpoints, checks, verification, stops = _mapping_facts(snapshot)
     assert len(checkpoints) == 1
     assert checks == [] and verification == []
-    assert not [e for e in snapshot['events'] if e['kind'] == 'mapping_stopped']
     unvalidated = [f for f in snapshot['findings'] if 'could not be validated' in f['summary']]
     assert len(unvalidated) == 1 and unvalidated[0]['status'] == 'inconclusive'
-    assert 'ended early' in unvalidated[0]['summary']
+    # Exhaustion and the catch-all both reach this checkpoint; the second write must not fail as immutable.
+    assert not [f for f in snapshot['findings'] if f['summary'] == 'records are immutable']
+
+
+def test_owner_feedback_during_the_last_batch_defers_the_early_stop(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    holder = {}
+    deferring = MappingAgent(defer='later')
+
+    class FeedbackAgent(MappingAgent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job['payload'].get('targetfiles') and 'fed' not in holder:
+                holder['fed'] = True
+                holder['coordinator'].control('feedback', {'message': 'Keep the boarding rule as written.'})
+                return deferring.run(repo, job, output, timeout_seconds=timeout_seconds)
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, FeedbackAgent())
+    holder['coordinator'] = coordinator
+    snapshot = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(snapshot)
+    assert len(checkpoints) > 1  # the feedback chain accepts a later checkpoint and maps to its end
+    assert [j['payload']['target_head'] for j in verification] == checkpoints[-1:]
+    assert [j['payload']['target_head'] for j in checks] == checkpoints[-1:]
+    assert stops == []
+
+
+def test_feedback_checkpoint_after_an_early_stop_is_recorded_as_unvalidated(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    agent = MappingAgent(fail='later')
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, agent)
+    first = coordinator.run()
+    early_checkpoint = _mapping_facts(first)[0][-1]
+
+    # Owner feedback restarts from the session base, so its checkpoint is a sibling of the early one.
+    coordinator.control('feedback', {'message': 'Keep the boarding rule as written.'})
+    second = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(second)
+    assert checkpoints[0] == early_checkpoint and checkpoints[-1] != early_checkpoint
+    assert [j['payload']['target_head'] for j in verification] == [early_checkpoint]
+    assert [j['payload']['target_head'] for j in checks] == [early_checkpoint]
+    assert len(stops) == 1 and 'exhausted' in stops[0]['summary']  # the early checkpoint's gap stands
+    unvalidated = [f for f in second['findings'] if 'could not be validated' in f['summary']]
+    assert len(unvalidated) == 1 and unvalidated[0]['status'] == 'inconclusive'
+    assert 'requires reconciliation' in unvalidated[0]['summary']
+    assert second['session']['status'] == 'blocked'
+
+
+def test_stale_early_stop_verification_is_requeued_at_the_next_stop(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    coordinator, store = _local_audit(tmp_path, monkeypatch, repo, MappingAgent(fail='later'))
+    snapshot = coordinator.run()
+    _, _, verification, stops = _mapping_facts(snapshot)
+    exhausted = next(j for j in snapshot['jobs'] if j['payload']['kind'] == 'generate_spec'
+                     and j['payload'].get('targetfiles'))
+    # A later revision stales the queued verification, as revise_record does to queued jobs.
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE jobs SET status='stale' WHERE json_extract(payload,'$.kind')='generate_verification'")
+
+    coordinator._stop_mapping({**exhausted, 'id': 'next-stop'}, 'again')  # a later stopping job
+    resumed = coordinator.run()
+    _, _, verification_again, stops_again = _mapping_facts(resumed)
+    assert len(verification_again) == len(verification) + 1
+    statuses = [j['status'] for j in verification_again]  # rowid order: the requeued job is last
+    assert statuses[:-1] == ['stale'] * len(verification) and statuses[-1] != 'stale'
+    assert len(stops_again) == len(stops) == 1  # the first stop's gap stands; the head is not re-recorded

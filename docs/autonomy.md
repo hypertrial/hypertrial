@@ -32,9 +32,10 @@ Malformed answers remain failed runs without artifacts.
 In read-only local Audit, the controller queues the pinned native checks and verification on the latest accepted
 specification checkpoint when mapping ends with the final batch. If mapping stops early, because a generation attempt
 is exhausted, context limits or a lack of bounded progress stop the batches, or half the cost cap or half the session
-time is spent, the controller queues the same work once per session and records an `inconclusive` gap that states the
-reason and the number of tracked paths not mapped; the session then ends blocked. An early stop waits while other
-specification work is queued or running, and a final batch accepted later is verified as usual. The checks run on
+time is spent, the controller queues the same work once per accepted checkpoint and records an `inconclusive` gap that
+states the reason and the number of tracked paths not mapped; the session then ends blocked. An early stop waits while
+other specification work or owner feedback is queued, running or pending, and a final batch accepted later is verified as
+usual. A checkpoint that cannot be validated gets an `inconclusive` finding and no checks or verification. The checks run on
 that accepted commit even when verification generation defers. Their results appear as
 `local-audit-configured-checks` evidence in the retained session, and an unsuccessful run leaves a gap. Candidate checks still run on the proposed commit.
 The Audit generator reports missing claim proofs and can propose additional executable checks.
