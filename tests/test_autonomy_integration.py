@@ -80,7 +80,8 @@ def scenario(tmp_path, monkeypatch):
     coordinator.session_id = session
     coordinator.config = config
     coordinator.tool_identity = current_tool_identity()
-    evidence = coordinator._execute({"payload": {"kind": "final_checks", "target_head": head}}, 1000)["evidence"]
+    evidence = coordinator._execute({"id": "final-checks-job", "payload": {"kind": "final_checks", "target_head": head}}, 1000)["evidence"]
+    assert {"worker_call_started", "worker_call_finished"} <= {event["kind"] for event in store.snapshot(session)["events"]}
     proposal = {"head": head, "worktree": str(repo), "diff_digest": diff_digest}
     evidence["id"] = "final-checks"
     evidence["check_key"] = coordinator._check_key(head, [], [], None)

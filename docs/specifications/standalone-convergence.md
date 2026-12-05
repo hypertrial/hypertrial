@@ -267,6 +267,13 @@ Latent defects found by reading the worker code, not observed in this run:
 - Every claimed job's lease runs to the session deadline, so a hung job holds
   its slot until the session ends.
 
+The first two are fixed, and each worker call is now timed in the ledger, in
+[worker call timing and failure isolation](worker-call-timing-and-failure-isolation.md).
+Reading the code for that fix showed the trigger was wider than a timeout: any
+check that ended without its completion marker, including one that exceeded
+its own time limit, force-stopped the whole worker VM. Whether that caused
+this run's silence is not established.
+
 ### What these runs show
 
 - Decision 2 is implemented and does what it was decided to do. A repository
@@ -280,7 +287,8 @@ Latent defects found by reading the worker code, not observed in this run:
 
 ## Open decisions
 
-Decisions 2 and 3 were settled on 2026-12-05. Decisions 1 and 4 need the owner.
+Decisions 2, 3, 5 and 6 were settled on 2026-12-05. Decisions 1 and 4 need the owner;
+neither has blocked a run.
 
 1. **Unsupported claims and item 4.** Decide whether a claim the controller
    cannot formalize should stop convergence. As written, convergence on the
@@ -295,17 +303,25 @@ Decisions 2 and 3 were settled on 2026-12-05. Decisions 1 and 4 need the owner.
 4. **Local report ownership.** Answer the self-audit's question about
    `report.html` and the headless-engine decision.
 
-5. **Generator deferral over a suspected defect.** Decide whether a
-   verification generator deferral that names a suspected defect should be
-   nominated for reproduction, as a reviewer deferral is.
-6. **Bounding generated verification.** The stall is diagnosed only in part,
-   above. Proposed order: log each worker call with timestamps; stop a worker
-   timeout from cancelling the whole session and bound the cleanup wait; then
-   decide whether to lint generated files before proposing them, whether a
-   generator-named command may become a mandatory gate, and whether a failed
-   command should be reported apart from an unavailable worker.
+5. **Generator deferral over a suspected defect.** Decided: a verification
+   generator deferral that names a defect on an accepted requirement is
+   nominated for reproduction, as a reviewer deferral is. Not yet implemented.
+6. **Bounding generated verification.** Worker-call timing and failure
+   isolation are done (see the diagnosis above). Decided for the rest: a check
+   the generator adds stays a gate for its own proposal; the finding names the
+   failing command, whether it was configured or generator-added, and whether
+   it failed or could not run; a retry is not started when the remaining
+   session time cannot hold another round; the generator is told its files
+   meet the repository's own checks. No controller-side linter. Not yet
+   implemented.
 
-Both paid runs approved on 2026-12-05 are used. No further run is approved.
+The order of work is: move code out of `autonomy.py` (it is within 200 bytes
+of its limit), implement decision 6, implement decision 5, then re-qualify.
+
+Both paid runs approved earlier on 2026-12-05 are used. The owner then approved
+one more application run and one more self-audit on the engine with decisions
+5 and 6 implemented, each capped at $2, with the $48 stop kept. A failed run
+is diagnosed and not retried without a new approval.
 
 ## Handoff
 

@@ -4,6 +4,7 @@ Adapter failures are returned as incomplete evidence, never as successful verifi
 """
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -525,15 +526,24 @@ class _Cancellable:
                 raise _CommandFailed(f"{argv[0]} failed ({code}): {detail}", code, output[child.stdout].decode("utf-8", "replace"), output[child.stderr].decode("utf-8", "replace"))
             return output[child.stdout].decode("utf-8", "strict")
         finally:
-            with self._lock:
+            try:
+                with self._lock:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        child.kill()  # macOS reports EPERM for an exited but unreaped group leader.
+                    finally:
+                        self._children.discard(child)
+                # Reaping outside the lock: a child that will not exit must not block other calls or cancel_all.
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
                     pass
-                child.wait()
-                self._children.discard(child)
-            for stream in output:
-                stream.close()
+            finally:
+                for stream in output:
+                    stream.close()
 
 
 def _retain_rejected_result(output_dir: Path, answer: str) -> None:
@@ -687,12 +697,12 @@ def completion_status(marker, unit, service_returncode):
         assert completion["unit"] == unit and type(completion["returncode"]) is int
         command_returncode = completion["returncode"]
     except (OSError, ValueError, AssertionError):
-        print("MENTAT_INCOMPLETE:"+unit+":command did not complete", file=sys.stderr, flush=True)
+        print("\nMENTAT_INCOMPLETE:"+unit+":command did not complete", file=sys.stderr, flush=True)
         return 125
     if command_returncode < 0 or command_returncode > 255 or service_returncode != command_returncode:
-        print("MENTAT_INCOMPLETE:"+unit+":service status mismatch", file=sys.stderr, flush=True)
+        print("\nMENTAT_INCOMPLETE:"+unit+":service status mismatch", file=sys.stderr, flush=True)
         return 125
-    print("MENTAT_FINISHED:"+unit+":"+str(command_returncode), file=sys.stderr, flush=True)
+    print("\nMENTAT_FINISHED:"+unit+":"+str(command_returncode), file=sys.stderr, flush=True)
     return command_returncode
 """
 
@@ -766,7 +776,7 @@ try:
         cmd += ["--ro-bind", "/opt/lean-4.35.0", "/opt/lean-4.35.0"]
     if os.path.isdir("/lib64"):
         cmd += ["--ro-bind", "/lib64", "/lib64"]
-    bootstrap = 'if [ -f pyproject.toml ]; then if [ -e /tmp/mentat-package ]; then printf "%s\\n" "$1" >&2; exit 125; fi; uv pip install --target /tmp/mentat-package --no-deps --no-build-isolation --offline /work || { printf "%s\\n" "$1" >&2; exit 125; }; fi; shift; exec "$@"'
+    bootstrap = 'if [ -f pyproject.toml ]; then if [ -e /tmp/mentat-package ]; then printf "\\n%s\\n" "$1" >&2; exit 125; fi; uv pip install --target /tmp/mentat-package --no-deps --no-build-isolation --offline /work || { printf "\\n%s\\n" "$1" >&2; exit 125; }; fi; shift; exec "$@"'
     cmd += ["--", "/bin/sh", "-c", bootstrap, "mentat-bootstrap", "MENTAT_BOOTSTRAP_FAILED:"+unit] + args
     result = subprocess.run(cmd, timeout=seconds+20, check=False)
     sys.exit(completion_status(marker, unit, result.returncode))
@@ -911,6 +921,7 @@ class LocalWorker(_Cancellable):
     def __init__(self, trusted_repo: Path | None = None, expected_profile: dict | None = None) -> None:
         super().__init__()
         self._units: set[str] = set()
+        self._vm_unconfirmed = False
         self.trusted_repo = (trusted_repo or Path(__file__).resolve().parents[2]).resolve()
         self._packaged_profile = trusted_repo is None and not (
             (self.trusted_repo / "pyproject.toml").is_file() and (self.trusted_repo / "uv.lock").is_file()
@@ -927,13 +938,15 @@ class LocalWorker(_Cancellable):
         return actual
 
     def cancel_all(self) -> None:
+        # Set the cancelled flag first, so a unit registered by a racing run() is in the snapshot.
+        super().cancel_all()
         with self._lock:
             units = list(self._units)
-        super().cancel_all()
-        if not units:
+        if not units and not self._vm_unconfirmed:
             return
         # Stopping the entire dedicated VM also fences a unit whose remote start
         # races the cancellation request. Confirm shutdown before returning.
+        self._vm_unconfirmed = True
         try:
             for unit in units:
                 try:
@@ -947,6 +960,21 @@ class LocalWorker(_Cancellable):
                 raise RuntimeError("worker VM shutdown could not be confirmed")
         except (OSError, TimeoutError, ValueError, TypeError) as exc:
             raise RuntimeError("worker VM shutdown could not be confirmed") from exc
+        self._vm_unconfirmed = False
+
+    def _fence_call(self, unit: str, exc: _CommandFailed) -> bool:
+        """Stop one guest unit only after its trusted runner reported its own exit; True only if the host sees it inactive."""
+        if exc.code != 125 or not any(line.startswith(f"MENTAT_INCOMPLETE:{unit}:") for line in exc.stderr.splitlines()):
+            return False
+        try:
+            _run(["limactl", "shell", self.name, "sudo", "systemctl", "stop", unit], timeout=10)
+        except Exception:  # The host query below decides; a failed stop is not trusted either way.
+            pass
+        try:
+            state = _run(["limactl", "shell", self.name, "systemctl", "show", "-p", "ActiveState", "--value", unit], timeout=10)
+        except Exception:  # Unconfirmed in any form: the caller stops the whole VM instead.
+            return False
+        return state.strip() in ("inactive", "failed")
 
     def diagnostics(self) -> dict:
         if not shutil.which("limactl"):
@@ -1119,7 +1147,8 @@ fi
                 except _CommandFailed as exc:
                     marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
                     if marker not in exc.stderr.splitlines():
-                        self.cancel_all()
+                        if not self._fence_call(unit, exc):
+                            self.cancel_all()
                         raise
                     if f"MENTAT_BOOTSTRAP_FAILED:{unit}" in exc.stderr.splitlines():
                         return {"status": "incomplete", "reason": "candidate package setup failed", "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
@@ -1173,7 +1202,8 @@ fi
                 except _CommandFailed as exc:
                     marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
                     if marker not in exc.stderr.splitlines():
-                        self.cancel_all()
+                        if not self._fence_call(unit, exc):
+                            self.cancel_all()
                         raise
                     return {**metadata, "status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip()}
                 except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
@@ -1227,6 +1257,26 @@ fi
             return {**common, "violated": True, "method": "protected-runtime-reproduction"}
         except (KeyError, TypeError, ValueError, OSError) as exc:
             return {"status": "incomplete", "reason": str(exc)}
+
+
+def _ledger(controller: Any, kind: str, payload: dict) -> None:
+    # Timing events are informational: a ledger error must not change the call's result or error.
+    with contextlib.suppress(Exception):
+        controller.store.append_event(controller.session_id, kind, payload)
+
+
+def timed_worker_run(controller: Any, job: dict, head: str, argv: list[str], *, timeout_seconds: int, **options: Any) -> dict:
+    """Run one verification command on the controller's worker, ledgering informational start and end events."""
+    fields = {"job": job["id"], "command": argv, "head": head}
+    started = time.monotonic()
+    _ledger(controller, "worker_call_started", {**fields, "at": time.time()})
+    status = "error"
+    try:
+        result = controller.worker.run(controller.repo, head, argv, timeout_seconds=timeout_seconds, **options)
+        status = result.get("status") if isinstance(result, dict) else None
+        return result
+    finally:
+        _ledger(controller, "worker_call_finished", {**fields, "at": time.time(), "status": status, "seconds": round(time.monotonic() - started, 3)})
 
 
 class GitHub:
