@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move the specification review composition (`_review_records`, `_review_blob`, `_check_sibling_specification`, `_review_composition` and `_review_cohort`) from the controller to `autonomy_review_composition`, with no behavior change; `Coordinator` keeps the same methods as one-line delegates, and `autonomy.py` still exports the `inventory` and `_diff` helpers that the moved code now shares. The new module is a verifier module and trusted execution source, so the verifier digest and the execution identity change. Approvals, proof manifests and in-flight autonomy sessions bound to the old identity are invalidated and must be renewed or restarted.
+
 - Guest runner status lines now start on their own line, so unterminated candidate stderr cannot hide the completion marker, and an unconfirmed worker VM stop is retried by later cancellation instead of being skipped.
 
 - Verification worker calls now record `worker_call_started` and `worker_call_finished` ledger events (informational only), and a check that exceeds its own time limit (the guest runner reports `MENTAT_INCOMPLETE` and exits 125) stops only its own worker unit once the host confirms it inactive. Previously any call ending without its completion marker force-stopped the worker VM and cancelled every later worker call in the session. Host timeouts, output overflow, other exit codes and unconfirmed stops still stop the VM, and a child that cannot be reaped within 10 seconds no longer holds the worker lock. `autonomy_runtime` and `autonomy` are verifier modules, so the verifier digest and execution identity change, and in-flight autonomy sessions bound to the old identity must be restarted.
