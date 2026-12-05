@@ -26,8 +26,9 @@ No controller-side linter.
 2. **Findings name the cause.** The three findings "Protected checks did not pass on the proposed
    commit", "Final checks did not pass on the proposed commit" and "Configured Audit checks did
    not pass on the accepted specification commit" keep that sentence and append, for each
-   of up to five non-passing checks, the command (as JSON, or "a command not shown" when it matches
-   the projection's secret or host-path rule), its origin (`configured` when it is in the session's configured
+   of up to five non-passing checks, the command (as JSON; "a command not shown" when it matches
+   the projection's secret or host-path rule; "a long command not shown" when its JSON exceeds 120
+   characters; generator text is never cut), its origin (`configured` when it is in the session's configured
    local or worker checks, otherwise `added by the generator`) and `failed with exit code N` or
    `could not run`. At most five checks are listed and the text is bounded. When the cause is not
    a check (source evidence, source case, repair check) the sentence is unchanged.
@@ -77,7 +78,7 @@ Then `tests/test_static_checks.py`, `tests/test_boundaries.py`, `scripts/verify`
 
 ## Known limitations
 
-- Generator and source-check time are not counted by the retry rule. A retry can therefore start
+- Generator, source-check and repair-witness replay (`verify_repair`) time are not counted by the retry rule. A retry can therefore start
   with too little session time, and the deadline then ends that round partial: the session ends
   without a verdict for it.
 - After a crash between recording the pre-review finding and finishing its transition, a replay

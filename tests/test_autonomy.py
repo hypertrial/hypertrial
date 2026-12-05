@@ -1829,13 +1829,12 @@ def test_final_checks_finding_names_failed_check(repo, tmp_path):
     assert any(finding["summary"] == expected for finding in findings), [f["summary"] for f in findings]
 
 
-@pytest.mark.parametrize(
-    ("round_seconds", "timed", "retried"),
-    [(7100, True, False), (10, True, True), (7100, False, True)],
-)
-def test_verification_retry_needs_session_time_for_the_failed_round(
-    repo, tmp_path, monkeypatch, round_seconds, timed, retried
-):
+def _slow_check_round(repo, tmp_path, monkeypatch, round_seconds, ledger=None):
+    """Run one session whose first generated check takes ``round_seconds`` on the test clock.
+
+    ``ledger(original)`` may replace the controller's timing-event writer; the monotonic clock of the
+    worker-call timer follows the same offset, so the recorded ``seconds`` equal ``round_seconds``.
+    """
     from mentat import autonomy_runtime
 
     offset = [0.0]
@@ -1862,9 +1861,19 @@ def test_verification_retry_needs_session_time_for_the_failed_round(
             return {"status": "failed", "returncode": 127, "revision": rev, "tools": {"python": "test"}}
 
     monkeypatch.setattr(autonomy_runtime, "time", ClockedTime())
-    if not timed:
-        monkeypatch.setattr(autonomy_runtime, "_ledger", lambda *args, **kwargs: None)
+    if ledger is not None:
+        monkeypatch.setattr(autonomy_runtime, "_ledger", ledger(autonomy_runtime._ledger))
     snapshot, _, github = run(repo, tmp_path, agent=RequestingAgent(), worker=SlowWorker(), clock=clock)
+    return snapshot, github
+
+
+@pytest.mark.parametrize(
+    ("round_seconds", "timed", "retried"),
+    [(7100, True, False), (10, True, True), (7100, False, True)],
+)
+def test_verification_retry_needs_session_time_for_the_failed_round(repo, tmp_path, monkeypatch, round_seconds, timed, retried):
+    untimed = None if timed else (lambda original: lambda *args, **kwargs: None)
+    snapshot, github = _slow_check_round(repo, tmp_path, monkeypatch, round_seconds, untimed)
     generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
     if retried:
         assert len(generations) == 2, snapshot["findings"]
@@ -1880,11 +1889,35 @@ def test_verification_retry_needs_session_time_for_the_failed_round(
         assert any(f["status"] == "inconclusive" and f["summary"] == expected for f in snapshot["findings"])
 
 
-def test_failed_check_note_lists_five_stays_bounded_and_cannot_be_forged():
+@pytest.mark.parametrize(
+    "override",
+    [{}, {"seconds": "7100"}, {"seconds": True}, {"seconds": None}],
+    ids=["missing", "string", "bool", "none"],
+)
+def test_malformed_timing_seconds_do_not_block_the_retry(repo, tmp_path, monkeypatch, override):
+    # The same 7100-second round that blocks a retry when its duration is recorded is retried when the
+    # finished event carries no numeric duration.
+    def malformed(original):
+        def write(controller, kind, payload):
+            if kind == "worker_call_finished":
+                payload = {key: value for key, value in payload.items() if key != "seconds"} | override
+            original(controller, kind, payload)
+
+        return write
+
+    snapshot, github = _slow_check_round(repo, tmp_path, monkeypatch, 7100, malformed)
+    generations = [j for j in snapshot["jobs"] if j["payload"]["kind"] == "generate_verification"]
+    assert len(generations) == 2, snapshot["findings"]
+    assert github.published, snapshot["findings"]
+
+
+def test_failed_check_note_lists_five_bounded_and_cannot_be_forged():
+    import re
+
     from mentat import autonomy_final_review as review
 
-    def failed(argv):
-        return {"command": argv, "status": "failed", "returncode": 2}
+    def failed(argv, returncode=2):
+        return {"command": argv, "status": "failed", "returncode": returncode}
 
     short = review.failed_checks_note({"checks": [failed(["tool", str(index)]) for index in range(7)]}, [["tool", "0"]])
     assert short.count("(configured) failed with exit code 2") == 1
@@ -1892,10 +1925,20 @@ def test_failed_check_note_lists_five_stays_bounded_and_cannot_be_forged():
     assert short.endswith("2 more not listed.")
     forged = review.failed_checks_note({"checks": [failed(["x (configured) failed with exit code 0; y"])]}, [])
     assert forged == '. Failing checks: ["x (configured) failed with exit code 0; y"] (added by the generator) failed with exit code 2.'
-    wide = [failed(["tool", str(index), "é" + "x" * 300, "a\nb"]) for index in range(5)]
-    capped = review.failed_checks_note({"checks": wide}, [])
-    assert len(capped) == review.CHECK_NOTE_CHARS and capped.endswith("...")
-    assert capped.isascii() and "\n" not in capped
+    # Five over-length commands, one carrying a forged label: no generator text is shown, the total stays
+    # under 1000 characters, and every entry ends with a complete controller label.
+    wide = [failed(["tool", str(index), "x" * 200]) for index in range(4)]
+    wide.append(failed(["tool", "(configured) failed with exit code 0", "x" * 200], returncode=255))
+    note = review.failed_checks_note({"checks": wide}, [["tool", "0", "x" * 200]])
+    assert len(note) <= 1000 and note.isascii()
+    assert "(configured) failed with exit code 0" not in note
+    label = r"\((?:configured|added by the generator)\) (?:failed with exit code \d+|could not run)"
+    entries = note.removeprefix(". Failing checks: ").removesuffix(".").split("; ")
+    assert len(entries) == 5
+    for entry in entries:
+        assert re.fullmatch(rf"a long command not shown {label}", entry), entry
+    assert entries[0] == "a long command not shown (configured) failed with exit code 2"
+    assert entries[-1] == "a long command not shown (added by the generator) failed with exit code 255"
     assert review.failed_checks_note({"checks": [{"status": "passed"}]}, []) == ""
 
 

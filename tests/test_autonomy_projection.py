@@ -202,3 +202,10 @@ def test_secret_like_check_command_keeps_finding_summary(argv):
         "Protected checks did not pass on the proposed commit. Failing checks: "
         "a command not shown (added by the generator) failed with exit code 1.")
     assert "summary" not in projected["unavailable_fields"]
+
+
+def test_clean_still_omits_raw_secret_like_summary():
+    from mentat.autonomy_projection import _clean
+
+    with pytest.raises(ValueError, match="private or oversized text omitted"):
+        _clean("Protected checks did not pass: token=abc", [])
