@@ -662,7 +662,7 @@ class Coordinator:
                                 result = {"status": "failed", "error": str(exc)}
                                 if (returned and job["payload"]["kind"] == "generate_spec"
                                         and isinstance(exc, ValueError) and not isinstance(exc, ReviewContextCapacity)):
-                                    result["validation_feedback"] = True
+                                    result = {**result, "validation_feedback": True}
                             if self.stop.is_set() or self.clock() >= deadline:
                                 continue
                             if (
