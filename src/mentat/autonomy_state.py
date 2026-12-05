@@ -1256,6 +1256,18 @@ class Store:
                   AND j.loop='scl' AND json_type(j.payload,'$.repair')='object'
                 LIMIT 1""", (session_id,)).fetchone() is not None
 
+    def specification_work_active(self, session_id: str, job_id: str) -> bool:
+        """Check specification jobs other than job_id that are queued, running, or not yet advanced."""
+        with self._connect() as db:
+            self._session(db, session_id)
+            return db.execute("""SELECT 1 FROM jobs j
+                LEFT JOIN transitions t ON t.job_id=j.id
+                LEFT JOIN stale_transitions s ON s.job_id=j.id
+                WHERE j.session_id=? AND j.id<>? AND s.job_id IS NULL
+                  AND json_extract(j.payload,'$.kind') IN ('generate_spec','review_spec')
+                  AND (j.status IN ('queued','running') OR (j.status='succeeded' AND t.status='pending'))
+                LIMIT 1""", (session_id, job_id)).fetchone() is not None
+
     def pending_transitions(self, session_id: str) -> list[dict]:
         """Return successful jobs whose advancement has not been acknowledged."""
         with self._connect() as db:

@@ -502,10 +502,12 @@ class FakeClock:
 
 
 class MappingAgent(NoRemote):
-    """Maps every surface as a gap. fail='first' or 'later' makes generation fail for that batch class."""
+    """Maps src/file0.py and gaps the other surfaces. fail='first' or 'later' makes generation fail for
+    that batch class; defer='later' makes later batches defer without changes."""
 
-    def __init__(self, fail=None):
+    def __init__(self, fail=None, defer=None):
         self.fail = fail
+        self.defer = defer
         self.calls = []
 
     def run(self, repo, job, output, *, timeout_seconds):
@@ -518,13 +520,16 @@ class MappingAgent(NoRemote):
             raise OSError('model unavailable')
         result = {'decision': 'accept', 'summary': 'accepted', 'findings': [], 'requirements': [],
                   'claims': [], 'defects': [], 'changes': [], 'verification_requests': []}
+        if kind == 'generate_spec' and self.defer == 'later' and batch_later:
+            return {'status': 'succeeded', 'session_id': job['id'],
+                    'result': {**result, 'decision': 'defer', 'summary': 'needs more context'}}
         if kind == 'generate_spec':
             path = repo / '.mentat/fas.json'
             if path.exists():  # later batches keep the requirements and add their surfaces as gaps
                 fas = json.loads(path.read_text())
                 known = {s['path'] for s in fas['surfaces']}
                 fas['surfaces'] += [{'path': s['path'], 'status': 'gap', 'requirement_ids': []}
-                                    for s in payload['surfaces'] if s['path'] not in known]
+                                    for s in payload.get('surfaces', []) if s['path'] not in known]
             else:
                 spec = repo / 'openspec/specs/application/spec.md'
                 spec.parent.mkdir(parents=True, exist_ok=True)
@@ -534,9 +539,14 @@ class MappingAgent(NoRemote):
                     for area in AREAS
                 ]
                 spec.write_text('\n'.join(r['id'] + ' ' + r['statement'] for r in requirements))
-                fas = {'schema_version': 1, 'requirements': requirements, 'claims': [],
-                       'surfaces': [{'path': s['path'], 'status': 'gap', 'requirement_ids': []}
-                                    for s in payload['surfaces']]}
+                # Owner feedback carries no surface list, so the fake maps the committed tree itself.
+                tracked = payload['surfaces'] if 'surfaces' in payload else [
+                    {'path': p} for p in git(repo, 'ls-files').splitlines()]
+                surfaces = [{'path': s['path'], 'status': 'gap', 'requirement_ids': []} for s in tracked]
+                if any(s['path'] == 'src/file0.py' for s in surfaces):
+                    surfaces[[s['path'] for s in surfaces].index('src/file0.py')] = {
+                        'path': 'src/file0.py', 'status': 'mapped', 'requirement_ids': [requirements[0]['id']]}
+                fas = {'schema_version': 1, 'requirements': requirements, 'claims': [], 'surfaces': surfaces}
             (repo / '.mentat').mkdir(exist_ok=True)
             path.write_text(json.dumps(fas))
         elif kind == 'generate_verification':
@@ -620,8 +630,9 @@ def test_exhausted_mapping_after_accepted_batch_verifies_that_checkpoint(tmp_pat
     assert checks[0]['status'] == 'succeeded'
     assert [j['payload']['target_head'] for j in verification] == checkpoints
     assert len(stops) == 1 and stops[0]['status'] == 'inconclusive'
-    tracked = len(git(repo, 'ls-tree', '-r', '--name-only', checkpoints[0]).splitlines())
-    assert f'{tracked} tracked paths are not mapped' in stops[0]['summary']
+    # 10 source files, the workspace config, the FAS and the spec; one source file is mapped.
+    assert len(git(repo, 'ls-tree', '-r', '--name-only', checkpoints[0]).splitlines()) == 13
+    assert '12 tracked paths are not mapped' in stops[0]['summary']
     assert 'exhausted' in stops[0]['summary']
     assert 'src/file' not in stops[0]['summary']
     checkpoint_event = next(e for e in snapshot['events'] if e['kind'] == 'session_checkpoint')
@@ -719,3 +730,89 @@ def test_mapping_inside_the_share_verifies_once_without_an_early_stop(tmp_path, 
     assert [j['payload']['target_head'] for j in checks] == checkpoints
     assert [j['payload']['target_head'] for j in verification] == checkpoints
     assert stops == []
+
+
+def test_early_stop_waits_for_other_specification_work_then_verifies_the_final_head(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    holder = {}
+
+    class ProbingAgent(MappingAgent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job['payload'].get('targetfiles'):
+                # A feedback generation ends while the next batch is still in flight: the stop must be declined.
+                holder['coordinator']._stop_mapping({'id': 'feedback-probe', 'loop': 'scl', 'payload': {
+                    'kind': 'generate_spec', 'human_feedback': 'probe'}}, 'feedback generation exhausted')
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, ProbingAgent())
+    holder['coordinator'] = coordinator
+    snapshot = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(snapshot)
+    assert len(checkpoints) == 2
+    assert [j['payload']['target_head'] for j in checks] == checkpoints[-1:]
+    assert [j['payload']['target_head'] for j in verification] == checkpoints[-1:]
+    assert stops == []
+    assert not [e for e in snapshot['events'] if e['kind'] == 'mapping_stopped']
+
+
+def test_final_batch_after_an_early_stop_is_still_verified_on_its_head(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    agent = MappingAgent(fail='later')
+    coordinator, store = _local_audit(tmp_path, monkeypatch, repo, agent)
+    first = coordinator.run()
+    early_checkpoint = _mapping_facts(first)[0][-1]
+    assert len(_mapping_facts(first)[3]) == 1
+
+    # Owner feedback starts a new generation; the controller now accepts every batch.
+    agent.fail = None
+    coordinator.control('feedback', {'message': 'Keep the boarding rule as written.'})
+    second = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(second)
+    assert len(checkpoints) > 1 and checkpoints[0] == early_checkpoint
+    assert [j['payload']['target_head'] for j in verification] == [early_checkpoint, checkpoints[-1]]
+    assert [j['payload']['target_head'] for j in checks] == [early_checkpoint, checkpoints[-1]]
+    assert len(stops) == 1
+
+
+@pytest.mark.parametrize('trigger', ['share', 'no_progress'])
+def test_deferral_continuation_stops_on_the_latest_checkpoint(tmp_path, monkeypatch, trigger):
+    repo = _mapping_repo(tmp_path, files=17 if trigger == 'share' else 10, size=44990)
+    spent = {'value': False}
+
+    class Agent(MappingAgent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            if job['payload'].get('targetfiles'):
+                spent['value'] = True  # the share is spent while the deferred batch is in flight
+            return super().run(repo, job, output, timeout_seconds=timeout_seconds)
+
+    agent = Agent(defer='later')
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, agent,
+                                  mapping_share_spent=(lambda: spent['value']) if trigger == 'share' else None)
+    snapshot = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(snapshot)
+    assert len(checkpoints) == 1
+    batches = [payload for kind, payload in agent.calls if kind == 'generate_spec' and payload.get('targetfiles')]
+    assert len(batches) == 1  # the deferred batch; no next chunk is queued
+    assert [j['payload']['target_head'] for j in checks] == checkpoints
+    assert [j['payload']['target_head'] for j in verification] == checkpoints
+    assert len(stops) == 1
+    assert ('mapping share' if trigger == 'share' else 'without bounded progress') in stops[0]['summary']
+
+
+def test_composition_mismatch_records_that_the_checkpoint_was_not_validated(tmp_path, monkeypatch):
+    repo = _mapping_repo(tmp_path, files=10, size=44990)
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, MappingAgent(fail='later'))
+    base = git(repo, 'rev-parse', 'HEAD')
+    coordinator._review_composition = lambda head: {'checkpoint': base}
+    snapshot = coordinator.run()
+
+    checkpoints, checks, verification, stops = _mapping_facts(snapshot)
+    assert len(checkpoints) == 1
+    assert checks == [] and verification == []
+    assert not [e for e in snapshot['events'] if e['kind'] == 'mapping_stopped']
+    unvalidated = [f for f in snapshot['findings'] if 'could not be validated' in f['summary']]
+    assert len(unvalidated) == 1 and unvalidated[0]['status'] == 'inconclusive'
+    assert 'ended early' in unvalidated[0]['summary']
