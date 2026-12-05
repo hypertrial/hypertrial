@@ -169,6 +169,72 @@ proved claim still reads `unattempted`. "Configured check" means the local and
 worker checks in `.mentat/workspace.json`, not a source check. An exhausted job
 is stored as succeeded and is caught by `gap_findings`, not as a failed job.
 
+## Re-qualification with checkpoint verification
+
+Engine `d125aef49491d9de7a686d41d66107310b23d925`, the merge of PR #116. Its
+source is identical to `18aa76e`, the revision both completion gates passed on.
+It includes [generation retry feedback](local-audit-generation-retry-feedback.md)
+and [checkpoint verification](local-audit-checkpoint-verification.md). Both
+runs used fresh state and are the two paid runs approved on 2026-12-05.
+
+| Run | Accepted spec | Configured checks | Claims | Findings | End state | Cost, time | Converged |
+|---|---|---|---|---|---|---|---|
+| Titanic v24 `a2ac44a` | `5423646`, second draft, 15 requirements | 63 passed, 24 in Chromium | 3, none established | 0 confirmed bugs, 3 questions, 3 gaps | `blocked`: `deferred_decisions`, `gap_findings`, `unresolved_claims` | $0.768179, 389 s | No, items 4 and 5 |
+| Mentat `d125aef`, diagnostic | `b514a24`, three batches, 27 requirements | all three passed on `b514a24` | 9, none established | 0 confirmed bugs, 8 questions, 2 gaps | time limit, exit 3, report `partial` | $1.906069, 3,600 s | No, item 1 |
+
+### Titanic
+
+Items 1, 2, 3 and 6 hold. Mapping finished in one batch after one requested
+revision, so no early stop fired and the run took the unchanged final-batch
+path. The verification generator wrote a check and then deferred, stating that
+the source suggests a violation that needs execution in the worker to confirm.
+A generator deferral ends verification: no reviewer saw the proposal, nothing
+was reproduced, and all three claims stayed unresolved. Item 4 fails on
+`unresolved_claims`. Item 5 fails because a deferral that names a suspected
+defect led to no reproduction. On the earlier engines the generator accepted
+and the reviewers deferred, which is the only path that nominates a defect for
+reproduction. The model-free preflight of the application's own suite failed
+one browser test once in three runs with a detached-page error and passed
+twice. The check passed inside the paid run.
+
+### Mentat self-audit
+
+Checkpoint verification worked end to end. Three batches were accepted, the
+third after both reviewers requested a revision. At 480 seconds the cost half
+of the mapping share was spent. The controller stopped mapping, recorded the
+gap `353 tracked paths are not mapped`, and queued checks and verification on
+the third checkpoint. `scripts/verify`, `scripts/check-autonomy-package` and
+`scripts/verify-worker` all passed on that checkpoint in the worker. This is
+the first self-audit to produce check evidence.
+
+The run then ended on the time limit during verification:
+
+- The first verification proposal was generated at 558 seconds. Its
+  pre-review checks finished at 892 seconds with `scripts/verify` recorded
+  `incomplete`, return code 1, on the proposed commit. The controller
+  requested a revision.
+- The second proposal was generated at 927 seconds. Its pre-review checks
+  were still running when the session reached 3,600 seconds. Each configured
+  check has a 600-second limit and the worker runs one job at a time, so the
+  configured-checks job did not finish until 1,236 seconds. Why the second
+  pre-review run did not finish in the remaining 2,364 seconds is not
+  diagnosed.
+- No verification proposal was reviewed, so no claim was attempted.
+
+Spend was $1.906069 across 14 calls, with no cancelled, failed or unmetered
+call. Mapping used about half and two verification generations used the rest.
+
+### What these runs show
+
+- Decision 2 is implemented and does what it was decided to do. A repository
+  of 379 files now reaches its configured checks inside a $2 session.
+- The remaining barriers are in verification. Generated verification that
+  fails or stalls the repository's own suite consumes the session, and a
+  generator deferral over a suspected defect has no path to reproduction.
+- No independent verifier re-derived these two verdicts. Both are negative
+  and each rests on one recorded fact: `unresolved_claims` in the checkpoint
+  for the application, and exit code 3 for the self-audit.
+
 ## Open decisions
 
 Decisions 2 and 3 were settled on 2026-12-05. Decisions 1 and 4 need the owner.
@@ -186,8 +252,14 @@ Decisions 2 and 3 were settled on 2026-12-05. Decisions 1 and 4 need the owner.
 4. **Local report ownership.** Answer the self-audit's question about
    `report.html` and the headless-engine decision.
 
-The owner approved two further paid runs on 2026-12-05, one for the
-application and one for the self-audit, under the same $48 stop.
+5. **Generator deferral over a suspected defect.** Decide whether a
+   verification generator deferral that names a suspected defect should be
+   nominated for reproduction, as a reviewer deferral is.
+6. **Verification that fails the repository's own checks.** Diagnose the
+   stalled pre-review run in the self-audit before any further paid run, then
+   decide how a session bounds the time spent on generated verification.
+
+Both paid runs approved on 2026-12-05 are used. No further run is approved.
 
 ## Handoff
 
@@ -200,7 +272,10 @@ run, copy the folder's scripts into a fresh directory, freeze the engine with
 `git archive`, run the model-free `preflight.py`, then `launch.sh`. The Linux
 worker is the Lima instance `mentat-autonomy`.
 
-Estimated cumulative trial spend after these runs is about $40.5 against a stop
-at $48. The estimate adds the seven runs of 2026-12-04 and 2026-12-05 to the
-$34.5 recorded on 2026-12-01. Cancelled requests and connection resets can be billed without
+Retained evidence for the runs on `d125aef` is under
+`reports/verify-logs/2026-12-05-checkpoint-verification/requal-d125aef/`.
+
+Estimated cumulative trial spend is about $43.2 against a stop at $48. The
+estimate adds the nine runs of 2026-12-04 and 2026-12-05 to the $34.5 recorded
+on 2026-12-01. Cancelled requests and connection resets can be billed without
 being metered, so the true figure can be higher.
