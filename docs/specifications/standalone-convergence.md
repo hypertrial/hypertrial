@@ -455,7 +455,7 @@ Re-read on 2026-12-06 from the recorded facts above; no run was repeated.
 | `d125aef`, Titanic v24 | no (items 4, 5) | no (item 5) |
 | `05038b9`, Titanic v24 | no (item 2) | no (item 2) |
 | `b427e0c`, Titanic v24 | no (items 4, 5) | no (item 5) |
-| every Mentat self-audit | no | no: each fails item 1, 2 or 3 |
+| every Mentat self-audit up to `b427e0c` | no | no: each fails item 1, 2 or 3 |
 
 The application has converged on two engines, `64361ea` and, under the amended
 item, `d59ce63`. It
@@ -562,6 +562,92 @@ report change (list every open ledger finding as a gap), an owner reading of
 item 3 when a check fails to launch in one round and passes in another, and a
 repeat of both runs on the changed engine.
 
+## Repeat on the Codex backend with the report change
+
+Engine `fa83851` (code identical to the gated `704bc66`,
+[`local-report-open-findings.md`](local-report-open-findings.md): the report
+lists every open ledger finding). Both runs on 2026-12-06, Codex backend,
+Codex CLI 0.174.0, every model call recorded as `gpt-6.1-terra` on `codex`.
+
+### Titanic
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: gap findings |
+| Accepted specification | one revision, two distinct reviewers |
+| Configured checks | passed in the worker on the accepted revision, in both rounds (63 tests, 24 browser tests) |
+| Verification | no deferral |
+| Verdict in the report | 0 confirmed bugs, 0 questions, 1 gap |
+| Usage, time | 912,859 tokens in 10 calls, none failed or unmetered, 221 s |
+
+All six items pass: **converged**. The one ledger finding is now the one
+report gap. The caveat of the previous run stands: ten calls, no deferral, no
+reproduction, and the bug confirmed on engine `64361ea` was not found.
+
+### Mentat self-audit
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: deferred decisions, gap findings |
+| Accepted specification | two checkpoints; the latest accepted by two distinct reviewers; a third candidate got one accept and one deferral |
+| Mapping | ended early; 376 tracked paths not mapped |
+| Configured checks on the latest checkpoint | the pre-review round passed all three; in the Audit's own round `scripts/verify` did not complete (worker launch code 125 after 348 s) and that evidence is `incomplete` |
+| Verification | three deferrals (one specification review, two final-source reviews), none naming a defect |
+| Verdict in the report | 0 confirmed bugs, 3 questions, 5 gaps |
+| Usage, time | 2,201,040 tokens in 14 calls, none failed or unmetered, 901 s |
+
+| Item | Result |
+|---|---|
+| 1 | pass |
+| 2 | pass |
+| 3 | open: each check passed on the accepted revision in one round; the Audit's own configured-checks evidence is `incomplete` |
+| 4 | pass |
+| 5 | open: no defect was nominated; the specification-review deferral is a report question, the two final-source deferrals appear only as the gap "review deferred" |
+| 6 | pass: every open ledger finding is in the report |
+
+**Not converged** on the strict reading of items 3 and 5. It converges only
+if item 3 is read per check across rounds and item 5 accepts a generic gap in
+place of a question. This run was much shorter than the previous self-audit
+(14 calls against 45) and mapped less.
+
+### The check that does not complete
+
+In both self-audits on this backend the same thing happened. The
+configured-checks job and the pre-review job each started `scripts/verify` in
+the worker on the same revision within 15 s of each other. The first copy
+ended after about 345 s with "limactl failed (125) ... command did not
+complete"; the second passed. The job is recorded `succeeded`, the check is
+not retried, and the finding says the check "could not run". The ledger does
+not establish why the first copy ended. Two copies of the full suite in one
+four-CPU, 6 GiB worker is the likely cause, but that is not shown.
+
+### Independent verification
+
+A verifier that saw only the criterion and the two run folders derived the
+verdicts above from the ledgers. Further findings from its read, none fixed
+here:
+
+- The report drops a deferral whose statement is a JSON object from the
+  questions (`local_report.build`), so the unresolved points of the two
+  final-source deferrals are not in the report.
+- The configured-checks job is `succeeded` while its evidence is `incomplete`,
+  so the failed-job rule of item 4 cannot see it.
+- The raw claim and requirement statuses stay `unattempted`; only the
+  projection shows the claim as established.
+- The session head stays at the session base in both runs.
+- The self-audit report holds two near-identical intent questions.
+
+### Where the exit test stands
+
+The application converges on the current engine on the Codex backend. The
+self-audit exits 0 with a complete report and fails no item outright; it is
+held back by the check that does not complete when it runs twice at once, and
+by the two deferrals that are not listed as questions. Passing needs either
+those two engine fixes and one more self-audit, or an owner reading of items 3
+and 5 that accepts this run.
+
 ## Open decisions
 
 Decisions 2, 3, 5 and 6 were settled on 2026-12-05, decisions 1 and 7 on
@@ -646,3 +732,6 @@ Retained evidence for the Codex-backend runs on `b146379` is under
 `reports/verify-logs/2026-12-06-codex-b146379/` (`titanic` and `self-audit`).
 The Lima worker needs `LIMA_HOME="/Volumes/Mac SSD/.lima"`; the launch scripts
 there export it. No further API run is approved: the API budget is spent.
+
+Retained evidence for the repeat on `fa83851` is under
+`reports/verify-logs/2026-12-06-codex-fa83851/` (`titanic` and `self-audit`).
