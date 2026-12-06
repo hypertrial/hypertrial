@@ -31,6 +31,15 @@ and the report and exit code treat `blocked` and `completed` alike. The owner
 approved this reading on 2026-12-04. It replaces "completed verification" in
 [the reproduction-revision specification](local-audit-reproduction-revision.md).
 
+The owner confirmed three readings on 2026-12-06:
+
+- Item 2 is met by a revision that both reviewers accepted, even when a later
+  candidate in the same run was not accepted.
+- In item 4 a failed job is a job whose final status is `failed`; a rejected
+  attempt of a job that then succeeds does not count.
+- In item 4 the unresolved claims are those the engine reports (`blocked_by`
+  and the formal-gaps event), not the raw claim rows.
+
 ## Run parameters
 
 - Engine: one frozen revision, held in a separate clean checkout on `PYTHONPATH`.
@@ -702,7 +711,9 @@ questions, and the ten open ledger findings to the four report gaps.
 **Both runs converged** under the criterion as it has been applied to every
 run recorded above. This is the first converged self-audit, and with the
 application run on the same engine it meets the standalone exit test on the
-Codex backend, subject to the owner confirming the three readings below.
+Codex backend. The owner confirmed the three readings below on 2026-12-06, so
+**the standalone exit test has passed on the Codex backend** on engine
+`8c6593b`. It has not been shown on the Responses backend.
 
 ### Independent verification
 
