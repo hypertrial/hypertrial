@@ -105,7 +105,7 @@ Known limitations of the Codex backend:
 - A failed Codex call reports no tokens, so the total can be understated.
 - Whether `reasoning_output_tokens` is included in `output_tokens` is not established; the total counts `input_tokens + output_tokens` only.
 - Parallel Codex processes share `~/.codex`.
-- Hosted autonomy on Codex pins a model that ChatGPT accounts refuse. This is a separate finding and is not changed here.
+- Codex CLI 0.153.4 refuses the pinned model for ChatGPT accounts and 0.174.0 accepts it, for local and hosted Codex alike.
 
 ## Inspect prerequisites
 

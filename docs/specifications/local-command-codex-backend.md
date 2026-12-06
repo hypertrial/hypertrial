@@ -30,7 +30,9 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
   `Using Codex CLI with ChatGPT sign-in`. Each Codex call then repeats its own
   sign-in and isolation probes, as the hosted path does; a hosted failure keeps
   its original text.
-- Local Codex calls pass no `--model`. The recorded model is `codex-default`.
+- Local Codex calls pass `--model gpt-6.1-terra` at high reasoning effort, as
+  hosted Codex calls do; the recorded model is `gpt-6.1-terra` (amended
+  2026-12-06, see the amendment below; first shipped with the account default).
 - Usage: per succeeded call, tokens are `input_tokens + output_tokens` summed
   over its `turn.completed` events. A succeeded call with no `turn.completed`
   usage, or a malformed one, stops the run as unmetered (exit 2), as on
@@ -71,27 +73,27 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
   by them. The Responses backend has no such exposure.
 - A ChatGPT login status that mentions an API key anywhere is refused: the
   login check matches "api key" first, so it fails closed.
-- The model is the account default and is not echoed, so it is recorded as
-  `codex-default`. Results are not comparable with Responses runs.
+- The model Codex used is not echoed, so the recorded model is the requested
+  one.
+- Whether a repository's own `.codex` files or an inherited environment
+  variable can override the `--model` and effort flags is not established.
 - Plan-limit detection matches error text; other wording ends through the
   ordinary failure path (exit 2).
 - A failed Codex call reports no tokens, so the total can be understated.
 - Whether `reasoning_output_tokens` is included in `output_tokens` is not
   established; the total counts `input_tokens + output_tokens` only.
 - Parallel Codex processes share `~/.codex`.
-- Hosted autonomy on Codex pins a model that ChatGPT accounts refuse. Separate
-  finding, not changed here.
-- The snapshot's workspace config and the session policy name the Responses
-  model on a Codex run, while `report.json` records `codex-default`.
+- Codex CLI 0.153.4 refuses the pinned model for ChatGPT accounts; 0.174.0
+  accepts it. No version is enforced, so an older CLI fails every call, for
+  local and hosted Codex alike.
 
 ## Tests (model-free)
 
 Option parsing and placement; Codex with `--cost-cap` refused; preflight
 refusals before any snapshot and without reading a key; token metering with the
 probed usage shape; missing usage ends exit 2; cancelled counted as cancelled;
-plan limit ends exit 3 with the gap; `pricing.tokens` fail-closed cases; no
-`--model` in the local Codex argv and the pinned model still passed for hosted
-use; `backend` and `model` in the report on both backends; existing
+plan limit ends exit 3 with the gap; `pricing.tokens` fail-closed cases; the
+pinned model and high effort in the local and hosted Codex argv; `backend` and `model` in the report on both backends; existing
 local-command tests unchanged apart from the two fields.
 
 ## Verification
@@ -151,4 +153,23 @@ Changed behavior, replacing the statements above about the account default:
   the requested model.
 
 Evidence for the amendment:
+
+Revision `2d3965e` (2026-12-06). Logs:
+`reports/verify-logs/2026-12-06-local-codex/2d3965e/`.
+
+- Probe, Codex CLI 0.174.0 after `brew upgrade codex`, ChatGPT sign-in:
+  `codex --ask-for-approval never exec --ignore-user-config ... --model gpt-6.1-terra -c model_reasoning_effort="high" --sandbox read-only --json "Reply with the single word: ok"`
+  exited 0 with one `turn.completed` event (24,586 input tokens, 5 output
+  tokens). The same command on 0.153.4 exited 1 with
+  `model_not_in_accessible_catalog`.
+- Tests first: 9 tests failed before the code change, including the new check
+  that a local run's argv has exactly one `--model gpt-6.1-terra`.
+- Linux gate, `scripts/verify-worker`: 45 passed, 0 skipped, 180.51 s.
+- macOS gate, `scripts/verify` with four workers: 3,414 passed, 53 skipped,
+  1,199.66 s.
+- Independent review of `2d3965e`: no blocking finding; one `codex exec` argv
+  exists and pins model and effort unconditionally. Its documentation findings
+  are fixed in the commit after `2d3965e`. Not done: tightening two argv tests
+  to count the effort flag, and removing the `model` parameter of the report
+  builder (no caller passes another value).
 
