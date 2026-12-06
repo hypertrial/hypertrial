@@ -93,22 +93,19 @@ names a plan usage or rate limit stops new calls: the report is partial with a g
 usage or rate limit, and the exit code is 3. An unmetered call (exit 2) takes precedence over a plan limit (exit 3).
 Codex failure text is redacted before it is shown in the terminal, written to the report or returned to the coordinator (keys, bearer tokens, JWTs and the values of JSON fields named as tokens, secrets or passwords; the private `codex-events.jsonl` still holds the raw event stream) and cut to 300 characters. The stop reason is "ChatGPT plan usage or rate limit reached".
 The terminal summary and `report.html` show tokens used instead of the spend.
-`report.json` records `backend` and `model`; Codex runs record `codex-default`, because local Codex calls
-pass no `--model` (the pinned Responses model is refused for ChatGPT accounts). The snapshot's workspace
-config and the session policy still name the Responses model on a Codex run, so `report.json` and the
-snapshot's config disagree about the model; `report.json` is the record of what ran.
+`report.json` records `backend` and `model`; Codex runs record `gpt-6.1-terra`, because local Codex calls
+pass `--model gpt-6.1-terra` at high reasoning effort, as hosted Codex calls do.
 
 Known limitations of the Codex backend:
 
 - Codex reads `AGENTS.md` and `.codex` files in the snapshot and may be steered by them. The Responses backend has no such exposure.
-- The model is the account default and is not echoed, so it is recorded as `codex-default`. Results are not comparable with Responses runs.
+- The Codex event stream does not echo the model, so `report.json` records the requested model, `gpt-6.1-terra`.
 - Plan-limit detection matches error text; other wording ends through the ordinary failure path (exit 2).
 - A ChatGPT login status that mentions an API key anywhere is refused: the login check matches "api key" first, so it fails closed.
 - A failed Codex call reports no tokens, so the total can be understated.
 - Whether `reasoning_output_tokens` is included in `output_tokens` is not established; the total counts `input_tokens + output_tokens` only.
 - Parallel Codex processes share `~/.codex`.
-- Hosted autonomy on Codex pins a model that ChatGPT accounts refuse. This is a separate finding and is not changed here.
-- The workspace config and session policy name the Responses model on a Codex run, while `report.json` says `codex-default`.
+- Codex CLI 0.153.4 refuses the pinned model for ChatGPT accounts and 0.174.0 accepts it, for local and hosted Codex alike.
 
 ## Inspect prerequisites
 
@@ -117,7 +114,7 @@ uv run --locked mentat worker doctor --repo /absolute/path/to/application
 uv run --locked mentat worker provision
 ```
 
-No Codex CLI version is enforced. Mentat probes the isolation switches it needs (`codex exec --help` and `codex features list`); the Codex backend was tested with Codex CLI 0.153.4.
+Codex CLI 0.153.4 refuses `gpt-6.1-terra` for ChatGPT accounts, 0.174.0 accepts it, and no version is enforced: an older CLI fails each call. Mentat probes the isolation switches it needs (`codex exec --help` and `codex features list`).
 `worker doctor` reports the selected backend and its prerequisites without making network calls.
 See the [Codex model instructions](https://learn.chatgpt.com/docs/models#choose-a-model-2).
 

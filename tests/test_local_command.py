@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
+from mentat import autonomy_runtime as runtime
 from mentat import local_command, local_report, report_html
 from mentat.autonomy_cli import private_store
 from mentat.autonomy_config import MODEL, default_config, validate_config
@@ -138,11 +139,11 @@ def codex_succeeded(*usages):
     events = [{"type": "thread.started", "thread_id": "thread"}, {"type": "turn.started"}]
     events += [{"type": "turn.completed", "usage": usage} for usage in usages]
     return {"status": "succeeded", "result": {"decision": "accept"}, "events": events, "session_id": "thread",
-            "model": "codex-default", "backend": "codex"}
+            "model": MODEL, "backend": "codex"}
 
 
 def codex_failed(error):
-    return {"status": "failed", "error": error, "events": [], "session_id": None, "model": "codex-default",
+    return {"status": "failed", "error": error, "events": [], "session_id": None, "model": MODEL,
             "backend": "codex"}
 
 
@@ -155,15 +156,9 @@ def codex_meter_with(behave, stopping=lambda: False):
 
 def use_codex(monkeypatch, behave):
     agent = FakeAgent(behave)
-    created = []
-
-    def build(model):
-        created.append(model)
-        return agent
-
-    monkeypatch.setattr(local_command, "CodexAgent", build)
+    monkeypatch.setattr(local_command, "CodexAgent", lambda: agent)
     monkeypatch.setattr(local_command, "codex_ready", lambda: None)
-    return agent, created
+    return agent
 
 
 # Codex metering: tokens from turn.completed events, no dollar cap, plan limits end the run
@@ -219,7 +214,7 @@ def test_codex_plan_limit_stops_new_calls_and_exits_three(error):
     assert stops == [True] and meter.plan_limited
     refused = call(meter)
     assert refused == {"status": "failed", "error": "ChatGPT plan usage or rate limit reached", "events": [],
-                       "session_id": None, "model": "codex-default", "backend": "codex"}
+                       "session_id": None, "model": MODEL, "backend": "codex"}
     assert agent.calls == 1
     assert local_command._verdict("blocked", meter, interrupted=False, timed_out=False) == (3, None)
 
@@ -310,19 +305,46 @@ def test_codex_failure_text_is_redacted_and_bounded_before_it_is_shown():
 
 def test_codex_run_meters_tokens_and_prints_them_instead_of_dollars(project, home, tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("OPENAI_API_KEY")  # the Codex backend needs no API key
-    agent, created = use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
+    agent = use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
     state = tmp_path.resolve() / "state"
 
     code = local_command.run(state, cost_cap=None, seconds=1800, backend="codex")
 
     out, err = capsys.readouterr()
     assert code == 0, out + err
-    assert created == [None] and agent.calls > 0
+    assert agent.calls > 0
     assert "Using Codex CLI with ChatGPT sign-in" in out and "OPENAI_API_KEY" not in out
     assert "Spent" not in out and f"Used {CODEX_TOKENS * agent.calls} tokens" in out
     report = json.loads((project / ".mentat" / "report.json").read_text())
-    assert (report["backend"], report["model"]) == ("codex", "codex-default")
+    assert (report["backend"], report["model"]) == ("codex", MODEL)
     assert report["cost"]["cap"] is None and report["cost"]["tokens"] == CODEX_TOKENS * agent.calls
+
+
+def test_codex_local_run_calls_the_pinned_model_at_high_effort_and_cannot_omit_it(project, home, tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    calls = []
+
+    def execute(self, argv, **kwargs):
+        calls.append(argv)
+        raise RuntimeError("stopped by the test before any model answer")
+
+    features = "\n".join(f"{f} stable true" for f in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host"))
+    monkeypatch.setattr(local_command, "codex_ready", lambda: None)
+    monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: "chatgpt")
+    real_run = runtime._run
+
+    def fake_run(argv, **kwargs):  # the Codex probes only; git runs for real
+        if argv[0] != "codex":
+            return real_run(argv, **kwargs)
+        return "--ignore-user-config --disable" if "--help" in argv else features
+
+    monkeypatch.setattr(runtime, "_run", fake_run)
+    monkeypatch.setattr(runtime.CodexAgent, "_execute", execute)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
+
+    argv = calls[0]
+    assert argv[argv.index("--model") + 1] == MODEL and argv.count("--model") == 1
+    assert argv[argv.index("-c", argv.index("--model")) + 1] == 'model_reasoning_effort="high"'
 
 
 def test_codex_plan_limit_run_exits_three_with_a_partial_report_and_a_gap(project, home, tmp_path, monkeypatch, capsys):

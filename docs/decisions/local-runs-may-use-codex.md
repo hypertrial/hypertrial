@@ -15,7 +15,7 @@ fallback in either direction.
 | Dollar cap | None on Codex; a plan is not billed per token. Only `--time` bounds the run. |
 | `--cost-cap` with Codex | Usage error, exit 2, before any snapshot. |
 | Usage | Total tokens are reported and recorded. A succeeded call with no usage stops the run, exit 2. |
-| Model | The Codex account default: local Codex runs pass no `--model`. The pinned Responses model is refused for ChatGPT accounts (`model_not_in_accessible_catalog`, probed 2026-12-06). |
+| Model | `gpt-6.1-terra` at high reasoning effort only, the same pinned model as Responses and hosted Codex (owner, 2026-12-06, replacing the account default chosen earlier that day). Codex CLI 0.153.4 refused this model for ChatGPT accounts (`model_not_in_accessible_catalog`); 0.174.0 accepts it. An older CLI therefore fails each call; there is no fallback to another model. |
 | Recording | `report.json` gains `backend` and `model`; schema version stays 1. |
 | Repository instruction files | Codex reads `AGENTS.md` and `.codex` in the snapshot. Documented, not blocked. |
 | Parallel calls | Three, as on Responses. |
