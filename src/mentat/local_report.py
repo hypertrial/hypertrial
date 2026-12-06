@@ -21,7 +21,7 @@ _BLOCKING_FINDINGS = frozenset({"inconclusive", "unsupported", "gap"})
 _OPEN_FINDINGS = _BLOCKING_FINDINGS | {"awaiting-context", "revision-requested"}
 INTENT_LIMIT = 64 * 1024
 MESSAGE_LIMIT = 8192
-_SECRET_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")
+_SECRET_TOKEN = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")
 _BODY = r"[^\s'\"`,;()\[\]]*"
 # host paths never reach the report; a path may continue over one space into a token that contains a slash
 _ABSOLUTE = re.compile(rf"(?:^|(?<=[\s'\"`(\[<=,])|(?<=:)(?!//))(?:~[\w.-]*)?/{_BODY}(?: (?=[^\s'\"`,;()\[\]]*/){_BODY})*")

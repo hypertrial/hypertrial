@@ -39,6 +39,14 @@ unfixed. The owner asked for them to be fixed. One specification, one change.
    the trusted checker path waits for the same lock; a host path inside the
    `findings` of a structured deferral is redacted in the question.
 
+8. **Report and Codex-error redaction.** Added on the owner's request after
+   the re-review. `local_report._SECRET_TOKEN` and the `sk-` and JWT
+   alternatives of `local_command._CODEX_SECRET` use the same boundary as
+   item 1: a key or token is redacted unless it directly follows a letter or
+   digit. Before, one that followed `_` or `-` (`KEY_sk-…`) reached
+   `report.json`, `report.html` or the terminal unredacted. Minimum lengths
+   are unchanged, so "disk-sk-x" and "risk-management" stay as written.
+
 ## Invariants
 
 - Report schema version stays 1.
@@ -69,8 +77,8 @@ unfixed. The owner asked for them to be fixed. One specification, one change.
 
 ## Tests
 
-One test per item 1 to 6 and the three of item 7, in the existing test files
-of each module.
+One test per item 1 to 6, the three of item 7 and two for item 8, in the
+existing test files of each module.
 
 ## Evidence
 

@@ -269,6 +269,12 @@ def test_deeply_nested_deferral_text_is_asked_as_written(checkout):
     assert [(q["source"], q["question"]) for q in report["questions"]] == [("deferral", nested)]
 
 
+def test_a_key_after_an_underscore_or_hyphen_is_redacted():
+    key = "sk-" + "a" * 20
+    assert local_report._text(f"KEY_{key} x-{key} task-level disk{key}", ()) == (
+        f"KEY_<omitted> x-<omitted> task-level disk{key}")
+
+
 def test_every_open_ledger_finding_is_a_gap(checkout):
     unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped"}
     projection = {"findings": [
