@@ -34,7 +34,7 @@ said "0 gaps". Both Codex-backend runs on `b146379` failed item 6 of
 
 ## Known limitations
 
-- In a `blocked` or `paused` session the report can list an intermediate
+- In a session that is not `completed` (blocked, paused, failed, stopped) the report can list an intermediate
   finding that a later batch or revision superseded. Its source names the
   status, so a reader can tell it from a blocking gap.
 - The number of paths a finding carries is not shown: the session projection
@@ -54,6 +54,18 @@ session (now excluded there), a possible crash on a non-string status (fixed),
 the status set copied by hand (pinned by a test), and a stale sentence in the
 decision record (updated).
 
+The re-review of `704bc66` found each finding resolved and no new defect. It
+noted that the intermediate statuses are suppressed only in a `completed`
+session; that is the first known limitation above.
+
 ## Evidence
 
-Recorded below when the gates have run.
+Revision `704bc66` (the later commit changes only this document), 2026-12-06.
+Logs: `reports/verify-logs/2026-12-06-report-open-findings/704bc66/`.
+
+- Linux worker (`mentat-autonomy`), `scripts/verify-worker` on a `git archive`
+  of the revision: 45 passed, no skips, 257.27 s.
+- macOS, `scripts/verify` with `PYTEST_XDIST_AUTO_NUM_WORKERS=4`, offline:
+  3,415 passed, 53 skipped, 1,221.89 s.
+- Not yet shown on a real run: the repeat of both Codex-backend audits is
+  recorded in [`standalone-convergence.md`](standalone-convergence.md).
