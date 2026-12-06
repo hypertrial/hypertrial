@@ -831,6 +831,28 @@ def test_document_citations_to_several_revisions_report_the_one_that_changed(his
     assert rows == {old: 'changed', later: 'unchanged'}
 
 
+def test_unknown_revision_stays_unverified_beside_a_verified_revision_of_the_same_path(history, tmp_path):
+    repo, _, old, _ = history
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py', 'revision': 'd' * 40})
+    rows = {row['cited_revision']: row['status']
+            for row in context(repo, tmp_path, head, _eligible(old, old))['cited_source_continuity']
+            if row['path'] == 'src.py'}
+    assert rows == {old: 'unchanged', 'd' * 40: 'unverified'}
+
+
+def test_document_revision_beside_a_fas_revision_of_the_same_path_is_judged_on_its_own(history, tmp_path):
+    repo, fas, old, _ = history
+    fas['requirements'].append({'id': str(uuid.uuid4()), 'citations': [{'path': 'src.py', 'revision': old}]})
+    write_fas(repo, fas)
+    (repo / 'src.py').write_text('def value(): return 2\n')
+    later = commit(repo, 'source changed and FAS cites the old revision')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': later})
+    rows = {row['cited_revision']: row['status']
+            for row in context(repo, tmp_path, head, review_payload(old, old))['cited_source_continuity']
+            if row['path'] == 'src.py'}
+    assert rows == {old: 'changed', later: 'unchanged'}
+
+
 def test_document_source_conflicting_with_revision_is_ambiguous(history, tmp_path):
     repo, _, old, _ = history
     (repo / 'other.txt').write_text('other\n')

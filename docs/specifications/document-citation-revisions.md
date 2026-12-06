@@ -56,8 +56,23 @@ above covers it. `continuity_by_path` already holds a list of rows per path.
   before a source change and one after, the rows are `changed` and
   `unchanged`. These replace the two tests that pinned the collapse.
 - `tests/test_autonomy_spec_scope.py`: `document_references` returns both keys.
-- All four fail without the change and pass with it.
+- An unknown revision stays `unverified` beside a verified revision of the
+  same path; a document revision beside a specification-record revision of the
+  same path is judged on its own (added after review).
+- The first four fail without the change and pass with it.
 - Both gates on the exact revision; independent review.
+
+## Separate findings (pre-existing, not changed here)
+
+From the independent review of `6b6daa9`:
+
+- When two documents cite the same `(path, revision)`, only the first owns the
+  key, so a budget drop reports a gap for the first document only.
+- If even the per-document gap rows do not fit the context, document rows are
+  dropped with no gap row at all.
+- `document_references` catches `ValueError`, which includes
+  `ReviewContextCapacity`; unreachable while the limit guard runs before each
+  registration.
 
 ## Evidence
 
