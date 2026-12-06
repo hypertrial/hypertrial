@@ -31,7 +31,7 @@ and the report and exit code treat `blocked` and `completed` alike. The owner
 approved this reading on 2026-12-04. It replaces "completed verification" in
 [the reproduction-revision specification](local-audit-reproduction-revision.md).
 
-The owner confirmed three readings on 2026-12-06:
+The owner confirmed four readings on 2026-12-06:
 
 - Item 2 is met by a revision that both reviewers accepted, even when a later
   candidate in the same run was not accepted.
@@ -39,6 +39,9 @@ The owner confirmed three readings on 2026-12-06:
   attempt of a job that then succeeds does not count.
 - In item 4 the unresolved claims are those the engine reports (`blocked_by`
   and the formal-gaps event), not the raw claim rows.
+- Item 3 covers the configured commands. A configured source check is run by
+  the controller's trusted source verifier, not in the worker, and counts when
+  its evidence is `proved` on the accepted revision.
 
 ## Run parameters
 
@@ -807,8 +810,8 @@ of item 3 that the criterion does not state:
 
 The same is true of every earlier self-audit, including the one on `8c6593b`
 recorded as converged above; the verifier of the first Codex runs noted it and
-the earlier readings did not count source checks as worker checks. The owner's
-confirmation of that reading is recorded in the criterion if given.
+the earlier readings did not count source checks as worker checks. The owner
+confirmed that reading; it is recorded in the criterion.
 
 Other observations: the self-audit's cost block shows 43 calls against 42
 model outcomes and no failed call, the difference being the rejected attempt;
@@ -816,9 +819,11 @@ the raw claim row is `unattempted` while the projection shows it established.
 
 ### Where the exit test stands
 
-On engine `0092741` the application run converged and the self-audit
-converges if item 3 covers the configured commands only, as it has been read
-so far.
+The owner confirmed on 2026-12-06 that item 3 covers the configured commands
+(fourth reading in the criterion). On engine `0092741` both runs therefore
+converged, and **the standalone exit test holds on the Codex backend on the
+current engine**, as it did on `8c6593b`. It has not been shown on the
+Responses backend.
 
 ## Open decisions
 
