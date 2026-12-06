@@ -172,4 +172,3 @@ Revision `2d3965e` (2026-12-06). Logs:
   are fixed in the commit after `2d3965e`. Not done: tightening two argv tests
   to count the effort flag, and removing the `model` parameter of the report
   builder (no caller passes another value).
-
