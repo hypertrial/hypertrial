@@ -107,11 +107,15 @@ def _question_id(requirement_id: str | None, question: str) -> str:
     return "Q-" + hashlib.sha256(f"{requirement_id or ''}\n{_norm(question)}".encode()).hexdigest()[:10]
 
 
-def _json_object(text: str) -> bool:
+def _deferral_text(text: str) -> str:
+    """A reviewer's deferral in plain words: the text itself, or the `findings` prose of a structured one."""
     try:
-        return isinstance(json.loads(text), dict)
+        value = json.loads(text)
     except ValueError:
-        return False
+        return text
+    if not isinstance(value, dict):
+        return text
+    return value["findings"] if isinstance(value.get("findings"), str) else ""
 
 
 def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: str, uncommitted: bool,
@@ -195,8 +199,8 @@ def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: st
     for decision in projection.get("decisions", []):
         if isinstance(decision, dict) and decision.get("decision") == "defer":
             plain = decision.get("statement") or decision.get("summary")
-            if isinstance(plain, str) and plain.strip() and not _json_object(plain):
-                ask("deferral", plain, None)
+            if isinstance(plain, str):
+                ask("deferral", _deferral_text(plain), None)
     for job in (raw or {}).get("jobs", []):
         outcome = job.get("outcome") if isinstance(job, dict) else None
         result = outcome.get("result") if isinstance(outcome, dict) else None
