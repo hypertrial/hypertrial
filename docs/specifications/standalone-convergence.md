@@ -466,6 +466,102 @@ reviewers did not approve. The self-audit has not converged on any engine; on
 passed. What remains is a self-audit that finishes inside its limits and an
 application run on the current engine whose nominated defect is adjudicated.
 
+## Runs on the Codex backend
+
+Engine `b146379` (code identical to the gated `2d3965e`,
+[`local-command-codex-backend.md`](local-command-codex-backend.md)). The owner
+moved the audits to `--agent-backend codex` on 2026-12-06 because the API
+budget is used up. Both runs on 2026-12-06, Codex CLI 0.174.0, ChatGPT sign-in,
+every model call recorded as `gpt-6.1-terra` on `codex` at high reasoning
+effort. There is no dollar cap on this backend; only `--time` bounds a run.
+These runs are not comparable with the API runs above: the backend, its
+per-call overhead and its limits differ.
+
+### Titanic
+
+`--time 1800`, same source, scope and check overlay as before.
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: gap findings |
+| Accepted specification | one revision, both reviewers, first draft |
+| Configured checks | passed in the worker on the accepted revision, twice (63 tests, 24 browser tests) |
+| Verification | accepted by both reviewers; no deferral |
+| Verdict in the report | 0 confirmed bugs, 0 questions, 0 gaps |
+| Usage, time | 1,133,203 tokens in 10 calls, none failed or unmetered, 265 s |
+
+| Item | Result |
+|---|---|
+| 1 | pass |
+| 2 | pass |
+| 3 | pass |
+| 4 | pass |
+| 5 | pass, with no deferral to adjudicate |
+| 6 | fail: the ledger holds one finding with status `gap` (tracked paths left unmapped) and the session is blocked by it, while the report says "0 gaps" |
+
+Not converged, on item 6 alone. The run is also much shallower than the API
+runs on the same source: ten calls, no deferral, no reproduction, and the bug
+confirmed on engine `64361ea` was not found.
+
+### Mentat self-audit
+
+`--time 3600` on a clean checkout of `b146379`.
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: deferred decisions, gap findings |
+| Accepted specification | nine checkpoints; the latest accepted by two distinct reviewers |
+| Mapping | ended early on the mapping share; 344 tracked paths not mapped |
+| Configured checks on the latest checkpoint | the pre-review round passed `scripts/verify`, `scripts/check-autonomy-package` and `scripts/verify-worker`; in the Audit's own configured-checks round `scripts/verify` could not run (the worker launch failed with code 125 after 344 s) and that evidence is `incomplete` |
+| Verification | accepted by both reviewers; nine deferrals (one specification review, eight final-source reviews), none naming a defect |
+| Verdict in the report | 0 confirmed bugs, 4 questions, 4 gaps |
+| Usage, time | 7,204,334 tokens in 45 calls, none failed or unmetered, 1,370 s |
+
+| Item | Result |
+|---|---|
+| 1 | pass, for the first time in a self-audit |
+| 2 | pass |
+| 3 | open: every check passed on the accepted revision in one round, but the Audit's own configured-checks evidence is `incomplete` |
+| 4 | pass |
+| 5 | no defect was nominated; the report lists one question for nine deferrals |
+| 6 | fail: the report lists the four `inconclusive` findings as gaps and omits eleven other open ledger findings (nine `awaiting-context`, two `revision-requested`) |
+
+Not converged. The two `scripts/verify` calls overlapped in time; the ledger
+does not establish why the worker launch failed. The run used 1,370 s of
+3,600 s and did not retry the failed check.
+
+### Independent verification
+
+A verifier that saw only the criterion and the two run folders derived these
+verdicts from the ledgers. The operator had first read both runs as converged with caveats; its
+reading of item 6 is the correct one and is recorded here. The cause is in
+`local_report.build`: of the ledger findings only those with status
+`inconclusive` become gaps. Earlier runs passed item 6 without a
+finding-by-finding comparison, so the same omission may be present in them.
+
+Separate findings, none fixed here:
+
+- The report omits ledger findings whose status is `gap`, `awaiting-context`
+  or `revision-requested`, so a session blocked by `gap_findings` can report
+  "0 gaps".
+- The configured-checks job is `succeeded` while its evidence is `incomplete`,
+  and the failed check was not retried although attempts and time remained.
+- In both runs one claim is `unattempted` although its source-proof evidence
+  is `proved`.
+- In both runs the session head stays at the session base and never advances
+  to the accepted revision.
+- Two `revision-requested` findings of the self-audit cite revisions that
+  appear in no decision record; both say the required review source exceeds
+  capacity.
+- Job-level finding severities cannot be traced to ledger finding statuses.
+
+The exit test has not passed on the Codex backend either. What remains is one
+report change (list every open ledger finding as a gap), an owner reading of
+item 3 when a check fails to launch in one round and passes in another, and a
+repeat of both runs on the changed engine.
+
 ## Open decisions
 
 Decisions 2, 3, 5 and 6 were settled on 2026-12-05, decisions 1 and 7 on
@@ -545,3 +641,8 @@ Estimated cumulative trial spend is about $47.5 against a stop at $48. The
 estimate adds the twelve runs of 2026-12-04 to 2026-12-06 to the $34.5 recorded
 on 2026-12-01. Cancelled requests and connection resets can be billed without
 being metered, so the true figure can be higher.
+
+Retained evidence for the Codex-backend runs on `b146379` is under
+`reports/verify-logs/2026-12-06-codex-b146379/` (`titanic` and `self-audit`).
+The Lima worker needs `LIMA_HOME="/Volumes/Mac SSD/.lima"`; the launch scripts
+there export it. No further API run is approved: the API budget is spent.
