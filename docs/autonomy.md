@@ -84,15 +84,19 @@ Bare `mentat` and `mentat check` analyze the current Git repository in one bound
 The default backend is Responses with an API key, under a dollar cap (`--cost-cap`, default 2.00).
 
 With `--agent-backend codex` (or `MENTAT_AGENT_BACKEND=codex`) the run uses the Codex CLI under its
-ChatGPT sign-in, and no API key is read. Before the snapshot, Mentat checks once that the CLI is present,
+ChatGPT sign-in, and no API key is read. Before the snapshot, Mentat runs this local preflight once: it checks that the CLI is present,
 that its isolation switches exist and that `codex login status` reports a ChatGPT sign-in; any failure is one
-line and exit 2. On Codex, `--cost-cap` is a usage error (exit 2), there is no dollar cap, and only
-`--time` bounds the run. Tokens are the input plus output tokens of each succeeded call's `turn.completed`
+line and exit 2. Each Codex call then repeats its own sign-in and isolation probes, as the hosted path does.
+On Codex, `--cost-cap` is a usage error (exit 2), there is no dollar cap, and only `--time` bounds the run. Tokens are the input plus output tokens of each succeeded call's `turn.completed`
 events. A succeeded call with no usage stops the run as unmetered (exit 2). A failed call whose error text
 names a plan usage or rate limit stops new calls: the report is partial with a gap naming the ChatGPT plan
-limit, and the exit code is 3. The terminal summary and `report.html` show tokens used instead of the spend.
+usage or rate limit, and the exit code is 3. An unmetered call (exit 2) takes precedence over a plan limit (exit 3).
+Failure text shown in the terminal is redacted for keys and bearer tokens and cut to 300 characters.
+The terminal summary and `report.html` show tokens used instead of the spend.
 `report.json` records `backend` and `model`; Codex runs record `codex-default`, because local Codex calls
-pass no `--model` (the pinned Responses model is refused for ChatGPT accounts).
+pass no `--model` (the pinned Responses model is refused for ChatGPT accounts). The snapshot's workspace
+config and the session policy still name the Responses model on a Codex run, so `report.json` and the
+snapshot's config disagree about the model; `report.json` is the record of what ran.
 
 Known limitations of the Codex backend:
 
@@ -103,6 +107,7 @@ Known limitations of the Codex backend:
 - Whether `reasoning_output_tokens` is included in `output_tokens` is not established; the total counts `input_tokens + output_tokens` only.
 - Parallel Codex processes share `~/.codex`.
 - Hosted autonomy on Codex pins a model that ChatGPT accounts refuse. This is a separate finding and is not changed here.
+- The workspace config and session policy name the Responses model on a Codex run, while `report.json` says `codex-default`.
 
 ## Inspect prerequisites
 
@@ -111,7 +116,7 @@ uv run --locked mentat worker doctor --repo /absolute/path/to/application
 uv run --locked mentat worker provision
 ```
 
-The Codex backend (`--agent-backend codex`) requires Codex CLI 0.159.0 or later.
+No Codex CLI version is enforced. Mentat probes the isolation switches it needs (`codex exec --help` and `codex features list`); the Codex backend was tested with Codex CLI 0.153.4.
 `worker doctor` reports the selected backend and its prerequisites without making network calls.
 See the [Codex model instructions](https://learn.chatgpt.com/docs/models#choose-a-model-2).
 

@@ -636,28 +636,45 @@ def _codex_login_mode(env: dict[str, str]) -> str:
     if code:
         return "none"
     text = (out + err).decode("utf-8", "replace").lower()
+    if "api key" in text:  # checked first: a status that names an API key is never a ChatGPT sign-in
+        return "api key"
     if "chatgpt" in text and "not logged in" not in text:
         return "chatgpt"
-    if "api key" in text:
-        return "api key"
     return "none"
 
 
+_CODEX_NOT_FOUND = "Codex CLI not found; install the codex command and put it on PATH"
+_CODEX_UNCHECKED = "Codex CLI could not be checked; make sure `codex login status` and `codex exec --help` run"
+
+
+def _codex_isolated(help_text: str, features_text: str) -> bool:
+    return ("--ignore-user-config" in help_text and "--disable" in help_text
+            and all(re.search(r"^" + feature + r"\s", features_text, re.M) for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")))
+
+
+def _codex_preflight_error(exc: BaseException) -> RuntimeError:
+    # A probe's own text can carry stderr, so the local preflight shows only a fixed line.
+    return RuntimeError(_CODEX_NOT_FOUND if isinstance(exc, FileNotFoundError) else _CODEX_UNCHECKED)
+
+
 def codex_ready() -> None:
-    """Check once that the Codex CLI is present, isolated and signed in with ChatGPT; otherwise raise RuntimeError."""
+    """The local preflight, run once before a local snapshot: Codex CLI present, isolated and signed in with ChatGPT.
+
+    Raises RuntimeError with one line. The hosted path runs its own probes in CodexAgent.run.
+    """
     env = _codex_env()
     try:
         mode = _codex_login_mode(env)
-    except FileNotFoundError as exc:
-        raise RuntimeError("Codex CLI not found; install the codex command and put it on PATH") from exc
+    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
+        raise _codex_preflight_error(exc) from exc
     if mode != "chatgpt":
         raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
     try:
         help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
         features_text = _run(["codex", "features", "list"], timeout=10, env=env)
-    except (OSError, RuntimeError, TimeoutError) as exc:
-        raise RuntimeError("Codex CLI could not report its execution isolation controls") from exc
-    if "--ignore-user-config" not in help_text or "--disable" not in help_text or any(not re.search(r"^" + feature + r"\s", features_text, re.M) for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")):
+    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
+        raise _codex_preflight_error(exc) from exc
+    if not _codex_isolated(help_text, features_text):
         raise RuntimeError("Codex execution isolation controls unavailable")
 
 
@@ -678,7 +695,12 @@ class CodexAgent(_Cancellable):
             argv = ["codex", "--ask-for-approval", "never", "exec", "--ignore-user-config", *[flag for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host") for flag in ("--disable", feature)], "-c", "mcp_servers={}", "-c", 'web_search="disabled"', *(["--model", self._model] if self._model is not None else []), "-c", 'model_reasoning_effort="high"', "--sandbox", sandbox, "--json", "--output-schema", str(schema_path), "--output-last-message", str(answer_path), payload["prompt"]]
             env = _codex_env()
             try:
-                codex_ready()
+                if _codex_login_mode(env) != "chatgpt":
+                    raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
+                help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
+                features_text = _run(["codex", "features", "list"], timeout=10, env=env)
+                if not _codex_isolated(help_text, features_text):
+                    raise RuntimeError("Codex execution isolation controls unavailable")
                 output = self._execute(argv, cwd=repo, timeout=timeout_seconds, env=env)
                 if answer_path.stat().st_size > OUTPUT_LIMIT:
                     raise ValueError("agent response exceeds size limit")

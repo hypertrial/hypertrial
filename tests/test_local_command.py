@@ -237,6 +237,16 @@ def test_cancelled_codex_call_is_counted_as_cancelled_not_failed():
     assert meter.report()["cancelled"] == 1 and meter.report()["failed"] == 0
 
 
+def test_codex_failure_text_is_redacted_and_bounded_before_it_is_shown():
+    secret = "sk-proj-abcdef1234567890"
+    error = f"turn failed with {secret} and Bearer abc.def.ghi " + "detail " * 100
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    call(meter)
+    assert secret not in meter.first_error and "abc.def.ghi" not in meter.first_error
+    assert meter.first_error.startswith("turn failed with [redacted] and [redacted]")
+    assert len(meter.first_error) <= 300
+
+
 # Codex end to end, with the CLI preflight and agent faked
 
 def test_codex_run_meters_tokens_and_prints_them_instead_of_dollars(project, home, tmp_path, monkeypatch, capsys):
@@ -264,7 +274,29 @@ def test_codex_plan_limit_run_exits_three_with_a_partial_report_and_a_gap(projec
     assert "Stopped: ChatGPT plan usage limit reached" in out
     report = json.loads((project / ".mentat" / "report.json").read_text())
     assert report["status"] == "partial" and report["stop"] == "ChatGPT plan usage limit reached"
-    assert any("ChatGPT plan usage limit" in gap["summary"] for gap in report["gaps"])
+    assert {"source": "spend", "summary": "ChatGPT plan usage or rate limit reached; no further model calls were made"} in report["gaps"]
+
+
+def test_codex_preflight_never_reads_the_api_key(project, home, tmp_path, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the Codex backend must not read the API key")
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)  # present, yet the Codex path must not look at it
+    monkeypatch.setattr(local_command, "_auth_line", forbidden)
+    monkeypatch.setattr(local_command, "key_status", forbidden)
+    monkeypatch.setattr("mentat.autonomy_responses._api_key", forbidden)
+    use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 0, out + err
+    assert KEY not in out + err
+
+
+def test_codex_succeeded_call_without_usage_ends_the_run_with_exit_two(project, home, tmp_path, monkeypatch, capsys):
+    use_codex(monkeypatch, lambda: codex_succeeded())
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 2, out + err
+    assert "could not be metered (usage not reported)" in err
 
 
 def test_responses_report_names_its_backend_and_model(project, home, tmp_path, monkeypatch, capsys):
@@ -1245,6 +1277,21 @@ def test_agent_backend_selects_the_run_backend(home, recorded, monkeypatch, args
     backend, cap = expected
     assert recorded[-1][4] == backend
     assert recorded[-1][1] == cap
+
+
+def test_unknown_agent_backend_from_the_environment_fails_before_any_snapshot(project, home, tmp_path, monkeypatch):
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "gpt")
+    state = tmp_path.resolve() / "state"
+    result = runner.invoke(app, ["--state", str(state), "check"])
+    assert result.exit_code == 2 and "unknown agent backend: gpt" in result.output
+    assert not state.exists()
+
+
+def test_codex_from_the_environment_refuses_an_explicit_cost_cap(home, recorded, monkeypatch):
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "codex")
+    result = runner.invoke(app, ["check", "--cost-cap", "3"])
+    assert result.exit_code == 2 and "--cost-cap does not apply to --agent-backend codex" in result.output
+    assert recorded == []
 
 
 def test_unknown_agent_backend_is_a_usage_error(home, recorded):

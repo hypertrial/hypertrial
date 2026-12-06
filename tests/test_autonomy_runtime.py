@@ -1106,6 +1106,7 @@ def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path,
     (b"", b"Logged in using ChatGPT", "chatgpt"),
     (b"Logged in using an API key - sk-...***", b"", "api key"),
     (b"Not logged in", b"", "none"),
+    (b"Logged in using ChatGPT and an API key", b"", "api key"),
 ])
 def test_codex_login_mode_classifies_status_output(monkeypatch, stdout, stderr, mode) -> None:
     monkeypatch.setattr(runtime.process, "run", lambda argv, **kwargs: (0, stdout, stderr))
@@ -1172,18 +1173,43 @@ def test_codex_ready_refuses_without_chatgpt_sign_in(monkeypatch) -> None:
         runtime.codex_ready()
 
 
+@pytest.mark.parametrize("failure", [TimeoutError("execution timed out"), RuntimeError("execution output exceeded limit")])
+def test_codex_ready_names_a_probe_that_hangs_or_overflows_in_one_line(monkeypatch, failure) -> None:
+    monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: "chatgpt")
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: (_ for _ in ()).throw(failure))
+    with pytest.raises(RuntimeError, match="could not be checked") as caught:
+        runtime.codex_ready()
+    assert "\n" not in str(caught.value)
+
+
 def test_codex_ready_refuses_missing_isolation_switches(monkeypatch) -> None:
     codex_probes(monkeypatch, help_text="--disable")
     with pytest.raises(RuntimeError, match="isolation controls unavailable"):
         runtime.codex_ready()
 
 
-def test_codex_agent_reports_a_missing_binary_as_a_clear_failure(tmp_path: Path, monkeypatch) -> None:
-    def missing(env):
-        raise FileNotFoundError(2, "No such file or directory", "codex")
-    monkeypatch.setattr(runtime, "_codex_login_mode", missing)
+@pytest.mark.parametrize(("login", "help_error", "features", "expected"), [
+    (FileNotFoundError(2, "No such file or directory", "codex"), None, None, "[Errno 2] No such file or directory: 'codex'"),
+    ("none", None, None, "Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)"),
+    ("chatgpt", RuntimeError("codex failed (2): sandbox denied"), None, "codex failed (2): sandbox denied"),
+    ("chatgpt", None, "", "Codex execution isolation controls unavailable"),
+])
+def test_hosted_codex_keeps_its_original_probe_errors(tmp_path: Path, monkeypatch, login, help_error, features, expected) -> None:
+    # The hosted path keeps its own probes, so its failure text is unchanged by the local preflight.
+    def fake_login(env):
+        if isinstance(login, BaseException):
+            raise login
+        return login
+    def fake_run(argv, **kwargs):
+        if "--help" in argv:
+            if help_error is not None:
+                raise help_error
+            return "--ignore-user-config --disable"
+        return features if features is not None else CODEX_FEATURES
+    monkeypatch.setattr(runtime, "_codex_login_mode", fake_login)
+    monkeypatch.setattr(runtime, "_run", fake_run)
     result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
-    assert result["status"] == "failed" and result["error"].startswith("Codex CLI not found")
+    assert result["status"] == "failed" and result["error"] == expected
     assert "cancelled" not in result
 
 

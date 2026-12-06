@@ -43,6 +43,7 @@ _SECRET_EXEMPT = re.compile(r"\.(example|sample|template)(\.json)?$")
 _PLAN_LIMIT = "ChatGPT plan usage limit reached"
 # shortcut: a Codex failure counts as a plan limit when its error text says so, so other wording ends the run as an ordinary failure (exit 2); upgrade when Codex reports the limit as a structured error.
 _PLAN_LIMIT_TEXT = re.compile(r"usage limit|rate limit", re.IGNORECASE)
+_CODEX_SECRET = re.compile(r"sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+", re.IGNORECASE)  # Codex error text is shown; keys and tokens are not
 
 
 def _git(cwd: Path, *args: str, env: dict[str, str]) -> bytes:
@@ -347,7 +348,10 @@ class _CostCap:
             elif reason is not None or result is None or result.get("status") != "succeeded":
                 self.failed += 1
                 if self.first_error is None:
-                    self.first_error = " ".join(str((result or {}).get("error") or reason or "model call failed").split())
+                    error = " ".join(str((result or {}).get("error") or reason or "model call failed").split())
+                    if self._codex:
+                        error = _CODEX_SECRET.sub("[redacted]", error)[:300]
+                    self.first_error = error
             else:
                 self.succeeded += 1
             if reason is not None:
@@ -498,7 +502,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     hosts = (toplevel, root, run, repo, Path.home())
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
-        limit = [("spend", f"{_PLAN_LIMIT}; no further model calls were made")] if meter.plan_limited else []
+        limit = [("spend", "ChatGPT plan usage or rate limit reached; no further model calls were made")] if meter.plan_limited else []
         with local_retention.locked(cache):
             return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
                                  head=snapshot["head"], uncommitted=snapshot["uncommitted"],

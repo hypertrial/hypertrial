@@ -27,15 +27,19 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
   `codex features list` show the isolation switches, and `codex login status`
   reports a ChatGPT sign-in. Any failure prints one clear line and exits 2. No
   API key is read or required. The auth line is
-  `Using Codex CLI with ChatGPT sign-in`.
+  `Using Codex CLI with ChatGPT sign-in`. Each Codex call then repeats its own
+  sign-in and isolation probes, as the hosted path does; a hosted failure keeps
+  its original text.
 - Local Codex calls pass no `--model`. The recorded model is `codex-default`.
 - Usage: per succeeded call, tokens are `input_tokens + output_tokens` summed
   over its `turn.completed` events. A succeeded call with no `turn.completed`
   usage, or a malformed one, stops the run as unmetered (exit 2), as on
   Responses.
 - A failed call whose error text names a plan usage limit or rate limit stops
-  new calls; the report is partial with a gap naming the ChatGPT plan limit;
-  exit 3.
+  new calls; the report is partial with a gap naming the ChatGPT plan usage or
+  rate limit; exit 3. An unmetered call (exit 2) takes precedence over a plan
+  limit. Failure text shown in the terminal is redacted for keys and bearer
+  tokens and cut to 300 characters.
 - A call cut short by stop or Ctrl-C carries `cancelled: true` and is counted as
   cancelled, not failed.
 - Output: the terminal summary and `report.html` show tokens used instead of
@@ -71,6 +75,8 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
 - Parallel Codex processes share `~/.codex`.
 - Hosted autonomy on Codex pins a model that ChatGPT accounts refuse. Separate
   finding, not changed here.
+- The snapshot's workspace config and the session policy name the Responses
+  model on a Codex run, while `report.json` records `codex-default`.
 
 ## Tests (model-free)
 
