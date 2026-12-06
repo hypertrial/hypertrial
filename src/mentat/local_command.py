@@ -26,7 +26,7 @@ from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent, key_file, key_status
-from .autonomy_runtime import GitHub, LocalWorker
+from .autonomy_runtime import CODEX_ACCOUNT_MODEL, CodexAgent, GitHub, LocalWorker, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
 
@@ -40,6 +40,23 @@ _MAX_CAPTURE_ENTRIES = 16_384
 _SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
                  "credentials*.json*", ".npmrc", ".pypirc", ".netrc", "*.p12", "*.pfx")
 _SECRET_EXEMPT = re.compile(r"\.(example|sample|template)(\.json)?$")
+_PLAN_LIMIT = "ChatGPT plan usage or rate limit reached"
+# shortcut: a Codex failure counts as a plan limit when its error text says so, so other wording ends the run as an ordinary failure (exit 2); upgrade when Codex reports the limit as a structured error.
+_PLAN_LIMIT_TEXT = re.compile(r"usage limit|rate limit", re.IGNORECASE)
+# Codex error text is shown and stored; keys, bearer tokens and token fields are not. Only the value of a JSON field is redacted.
+_CODEX_SECRET = re.compile(
+    r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    # CodexAgent has already replaced the word after "Authorization:", which leaves the credential behind it.
+    r"|(?<=authorization: \[redacted\] )[A-Za-z0-9._~+/=-]+"
+    r"|(?P<key>\"(?:access_token|refresh_token|id_token|api_key|authorization|token|secret|client_secret|password)\")"
+    r"\s*:\s*\"(?:[^\"\\]|\\.)*\"", re.IGNORECASE)
+
+
+def _shown(text: object) -> str:
+    """Codex failure text as it may be shown or stored: secrets redacted, at most 300 characters."""
+    return _CODEX_SECRET.sub(lambda m: f'{m["key"]}: "[redacted]"' if m["key"] else "[redacted]", str(text))[:300]
 
 
 def _git(cwd: Path, *args: str, env: dict[str, str]) -> bytes:
@@ -281,14 +298,17 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
 
 
 class _CostCap:
-    """Meters each agent call against the dollar cap; any stop is reported by its reason."""
+    """Meters each agent call against the dollar cap on Responses, or counts its tokens on Codex, which has no cap.
+    Any stop is reported by its reason."""
 
-    def __init__(self, agent: ResponsesAgent, cap: float, stop: Callable[[], object],
-                 stopping: Callable[[], bool]) -> None:
-        self._agent, self._cap, self._stop, self._stopping = agent, cap, stop, stopping
-        self._cap_units = Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
+    def __init__(self, agent: ResponsesAgent | CodexAgent, cap: float | None, stop: Callable[[], object],
+                 stopping: Callable[[], bool], backend: str = "responses") -> None:
+        self._agent, self._stop, self._stopping, self.backend = agent, stop, stopping, backend
+        self._codex = backend == "codex"
+        self._cap = None if self._codex else cap
+        self._cap_units = None if self._codex else Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
-        self._spent_units = 0
+        self._spent_units = 0  # billing units on Responses; total tokens on Codex
         self.calls = 0
         self.succeeded = 0
         self.failed = 0
@@ -299,11 +319,20 @@ class _CostCap:
         self.first_error: str | None = None
         self.reason: str | None = None  # why new calls stop
         self.capped = False  # True only when the cost cap is spent
+        self.plan_limited = False  # True when a Codex call hit the ChatGPT plan limit
+
+    def _exhausted(self) -> bool:
+        """Whether the dollar cap is spent; Codex has no cap. Called with the lock held."""
+        return self._cap_units is not None and self._spent_units >= self._cap_units
+
+    def _refused(self, error: str) -> dict:
+        return {"status": "failed", "error": error, "events": [], "session_id": None,
+                "model": _model_of(self.backend), "backend": self.backend}
 
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         with self._idle:
-            if self.reason is not None or self._spent_units >= self._cap_units:
-                return _refused(self.reason or "cost cap reached")
+            if self.reason is not None or self._exhausted():
+                return self._refused(self.reason or "cost cap reached")
             self.calls += 1
             self.in_flight += 1
         try:
@@ -315,11 +344,15 @@ class _CostCap:
             cost, reason = 0, "usage unknown"
         else:
             try:
-                cost, reason = _billed(result), None
+                cost, reason = (_tokens(result) if self._codex else _billed(result)), None
             except ValueError:
                 cost, reason = 0, "usage not reported"
         self._settle(cost, reason, result)
-        return result if reason is None else _refused(reason)
+        if reason is not None:
+            return self._refused(reason)
+        if self._codex and result.get("status") != "succeeded":  # the coordinator stores this error as a finding
+            return {**result, "error": _shown(result.get("error", ""))}
+        return result
 
     def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
         with self._idle:
@@ -332,25 +365,32 @@ class _CostCap:
             elif reason is not None or result is None or result.get("status") != "succeeded":
                 self.failed += 1
                 if self.first_error is None:
-                    self.first_error = " ".join(str((result or {}).get("error") or reason or "model call failed").split())
+                    error = " ".join(str((result or {}).get("error") or reason or "model call failed").split())
+                    self.first_error = _shown(error) if self._codex else error
             else:
                 self.succeeded += 1
             if reason is not None:
                 self.unmetered += 1
                 self.unmetered_reason = self.unmetered_reason or reason
+            limited = (self._codex and reason is None and not cancelled and result is not None
+                       and result.get("status") != "succeeded"
+                       and _PLAN_LIMIT_TEXT.search(str(result.get("error") or "")) is not None)
+            self.plan_limited = self.plan_limited or limited
             newly_stopped = False
-            if self.reason is None and (reason is not None or self._spent_units >= self._cap_units):
-                self.reason = reason or "cost cap reached"
-                self.capped = self.reason == "cost cap reached"
+            stop = reason or (_PLAN_LIMIT if limited else None) or ("cost cap reached" if self._exhausted() else None)
+            if self.reason is None and stop is not None:
+                self.reason = stop
+                self.capped = stop == "cost cap reached"
                 newly_stopped = True
             self._idle.notify_all()
         if newly_stopped:
             self._stop()
 
     def mapping_share_spent(self) -> bool:
-        """Whether settled spend has reached half the cap, the share the coordinator reserves for checks and verification."""
+        """Whether settled spend has reached half the cap, the share the coordinator reserves for checks and verification.
+        Codex has no cap, so with no cap only the session-time share limits mapping."""
         with self._idle:
-            return self._spent_units * 2 >= self._cap_units
+            return self._cap_units is not None and self._spent_units * 2 >= self._cap_units
 
     def drain(self, seconds: float) -> None:
         """Wait up to seconds for in-flight calls, so that their spend is counted."""
@@ -363,15 +403,25 @@ class _CostCap:
 
     def report(self) -> dict:
         with self._idle:
-            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "calls": self.calls,
-                    "unmetered": self.unmetered, "cancelled": self.cancelled, "failed": self.failed,
-                    "in_flight": self.in_flight,
-                    "capped": self.capped, "reason": self.reason}
+            counts = {"calls": self.calls, "unmetered": self.unmetered, "cancelled": self.cancelled,
+                      "failed": self.failed, "in_flight": self.in_flight, "capped": self.capped, "reason": self.reason}
+            if self._codex:
+                return {"cap": None, "tokens": self._spent_units, **counts}
+            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), **counts}
 
 
-def _refused(error: str) -> dict:
-    return {"status": "failed", "error": error, "events": [], "session_id": None,
-            "model": MODEL, "backend": "responses"}
+def _model_of(backend: str) -> str:
+    return CODEX_ACCOUNT_MODEL if backend == "codex" else MODEL
+
+
+def _tokens(result: dict) -> int:
+    """Tokens of a succeeded Codex call, summed over its turn.completed events; a call without usage raises ValueError."""
+    if result.get("status") != "succeeded":
+        return 0  # a failed Codex call reports no usage
+    usages = [event.get("usage") for event in result.get("events", []) if event.get("type") == "turn.completed"]
+    if not usages:
+        raise ValueError("usage is missing or malformed")
+    return sum(pricing.tokens(usage) for usage in usages)
 
 
 def _billed(result: dict) -> int:
@@ -395,6 +445,8 @@ def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: boo
     if meter.unmetered:
         return 2, (f"mentat: {meter.unmetered} model call(s) could not be metered "
                    f"({meter.unmetered_reason}); spend may be understated")
+    if meter.plan_limited:
+        return 3, None
     if meter.failed and not meter.succeeded:
         return 2, f"mentat: no model call succeeded; first error: {meter.first_error}"
     if meter.capped or timed_out:
@@ -419,14 +471,22 @@ def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) 
         return False
 
 
-def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep_snapshot: bool = False) -> int:
+def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
+             backend: str = "responses") -> int:
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
         ancestor.exists() and os.path.samefile(ancestor, toplevel) for ancestor in (root, *root.parents)
     ):
         raise ValueError(f"--state must be outside the repository; choose a directory outside {toplevel}")
-    typer.echo(_auth_line())
+    if backend == "codex":  # the one check before the snapshot; the API key is neither read nor required
+        try:
+            codex_ready()
+        except RuntimeError as exc:  # our own one-line message; _describe shows other errors by class only
+            raise ValueError(str(exc)) from exc
+        typer.echo("Using Codex CLI with ChatGPT sign-in")
+    else:
+        typer.echo(_auth_line())
     project = hashlib.sha256(str(toplevel).encode()).hexdigest()[:16]
     request_id = f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -444,7 +504,8 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep
         raise
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
-    meter = _CostCap(ResponsesAgent(), cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set())
+    agent = CodexAgent(model=None) if backend == "codex" else ResponsesAgent()
+    meter = _CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
     timed_out = threading.Event()
     interrupted = threading.Event()
     done = threading.Event()
@@ -456,11 +517,12 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep
     hosts = (toplevel, root, run, repo, Path.home())
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
+        limit = [("spend", "ChatGPT plan usage or rate limit reached; no further model calls were made")] if meter.plan_limited else []
         with local_retention.locked(cache):
             return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
                                  head=snapshot["head"], uncommitted=snapshot["uncommitted"],
-                                 meter=meter, stop=stop, gaps=gaps, answers=answers, messages=messages, hosts=hosts,
-                                 retained_questions=retained_questions)
+                                 meter=meter, stop=stop, gaps=[*gaps, *limit], answers=answers, messages=messages,
+                                 hosts=hosts, retained_questions=retained_questions, backend=backend)
 
     def expire() -> None:
         timed_out.set()
@@ -520,7 +582,10 @@ def _analyze(state: Path, cost_cap: float, seconds: int, open_report: bool, keep
     typer.echo(f"Session {status}")
     typer.echo(f"{len(result['requirements'])} requirements; {len(result['claims'])} claims; "
                f"{len(result['jobs'])} jobs")
-    typer.echo(f"Spent ${report['spent']:.2f} of ${cost_cap:.2f} cap")
+    if backend == "codex":
+        typer.echo(f"Used {report['tokens']} tokens")
+    else:
+        typer.echo(f"Spent ${report['spent']:.2f} of ${cost_cap:.2f} cap")
     if report["reason"]:
         typer.echo(f"Stopped: {report['reason']}")
     typer.echo(f"Checks: {snapshot['checks']}")
@@ -593,7 +658,7 @@ def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading
 def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: _CostCap,
                   stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
                   messages: dict[str, str], hosts: tuple[Path, ...], head: str, uncommitted: bool,
-                  retained_questions: list[dict]) -> tuple[bool, bool]:
+                  retained_questions: list[dict], backend: str) -> tuple[bool, bool]:
     """Write this run's report; returns (report.json written, report.html written). A failure prints one warning
     and never changes the exit code."""
     try:
@@ -607,7 +672,7 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
         report = local_report.build(
             raw, projection, toplevel=toplevel, head=head, uncommitted=uncommitted,
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
-            messages=messages, hosts=hosts)
+            messages=messages, hosts=hosts, backend=backend, model=_model_of(backend))
         local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None,
                            retained_questions=retained_questions)
         return True, True
@@ -628,12 +693,13 @@ def _describe(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def run(state: Path, *, cost_cap: float, seconds: int, open_report: bool = False, keep_snapshot: bool = False) -> int:
-    """Analyze the current repository and return the process exit code."""
+def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
+        backend: str = "responses") -> int:
+    """Analyze the current repository and return the process exit code. Codex runs have no cost cap."""
     try:
         if keep_snapshot:
-            return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=True)
-        return _analyze(state, cost_cap, seconds, open_report)
+            return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=True, backend=backend)
+        return _analyze(state, cost_cap, seconds, open_report, backend=backend)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

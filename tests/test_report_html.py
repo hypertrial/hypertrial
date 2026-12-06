@@ -224,3 +224,13 @@ def test_the_copy_script_is_inline_and_reads_the_pre_next_to_its_button():
     assert "<script>" in page and "navigator.clipboard.writeText" in page
     assert "b.parentNode.querySelector('pre')" in page
     assert "<pre>## Q-0123456789" in page
+
+
+def test_codex_report_shows_tokens_instead_of_spend_against_a_cap():
+    report = {"backend": "codex", "status": "partial", "stop": "ChatGPT plan usage or rate limit reached",
+              "generated_at": "2026-12-06T00:00:00+00:00", "repo": {"name": "project", "head": "0123456789abcdef"},
+              "cost": {"cap": None, "tokens": 36840}, "verdict": {"summary": "0 confirmed bugs"}}
+    page = report_html.render(report)
+
+    assert '<p class="meta">Used 36840 tokens</p>' in page
+    assert "Spent" not in page and "cap</p>" not in page

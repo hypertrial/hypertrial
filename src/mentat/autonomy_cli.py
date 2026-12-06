@@ -32,10 +32,10 @@ def _failure(exc: Exception) -> NoReturn:
     raise typer.Exit(2)
 
 
-AgentBackend = Annotated[str | None, typer.Option(help="Agent backend: responses (default, API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]
+AgentBackend = Annotated[str | None, typer.Option("--agent-backend", help="Agent backend: responses (default, API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]
 
 
-def _backend(value: str | None) -> str:
+def agent_backend(value: str | None) -> str:
     chosen = value or os.environ.get("MENTAT_AGENT_BACKEND") or "responses"
     if chosen not in ("responses", "codex"):
         raise ValueError(f"unknown agent backend: {chosen}; use responses or codex")
@@ -98,14 +98,14 @@ def register(app: typer.Typer) -> None:
 
     def execute(ctx: typer.Context, repo: Path, resume: str | None, integration_file: Path | None,
                 allow_origin: list[str], spec_surface: str | None = None, *, local_trial: dict | None = None,
-                agent_backend: str | None = None) -> None:
+                backend: str | None = None) -> None:
         adapter = None
         closed_trial = False
         try:
             repo = repo.resolve()
             store = _trial_store(ctx, repo) if local_trial else _store(ctx, repo)
             options = {"local_trial": local_trial} if local_trial is not None else {}
-            coordinator = Coordinator(repo, store, _agent(_backend(agent_backend)), LocalWorker(), GitHub(), **options)
+            coordinator = Coordinator(repo, store, _agent(agent_backend(backend)), LocalWorker(), GitHub(), **options)
             if local_trial is not None:
                 from .autonomy_policy import pin_local_trial_policy
 
@@ -160,17 +160,17 @@ def register(app: typer.Typer) -> None:
     def run_workspace(ctx: typer.Context, repo: Repo, integration_file: Path | None = None,
                       allow_origin: Annotated[list[str] | None, typer.Option()] = None,
                       spec_surface: Annotated[str | None, typer.Option(help="Review one committed FAS surface without agent file edits.")] = None,
-                      agent_backend: AgentBackend = None) -> None:
+                      backend: AgentBackend = None) -> None:
         """Run autonomous SCL, IVL and IIL within one bounded coding session."""
-        execute(ctx, repo, None, integration_file, allow_origin or [], spec_surface, agent_backend=agent_backend)
+        execute(ctx, repo, None, integration_file, allow_origin or [], spec_surface, backend=backend)
 
     @app.command("trial-run")
     def run_local_trial(ctx: typer.Context, repo: Repo, base: Annotated[str, typer.Option()],
                         request_id: Annotated[str, typer.Option()], integration_file: Path | None = None,
                         repair_path: Annotated[list[str] | None, typer.Option()] = None,
-                        agent_backend: AgentBackend = None) -> None:
+                        backend: AgentBackend = None) -> None:
         """Analyze an isolated local checkout under a bounded, durable trial request."""
-        execute(ctx, repo, None, integration_file, [], agent_backend=agent_backend, local_trial={
+        execute(ctx, repo, None, integration_file, [], backend=backend, local_trial={
             "base": base, "request_id": request_id, "repair_paths": tuple(repair_path or ()),
         })
 
@@ -178,13 +178,13 @@ def register(app: typer.Typer) -> None:
     def resume_workspace(ctx: typer.Context, repo: Repo, session: str | None = None,
                          integration_file: Path | None = None,
                          allow_origin: Annotated[list[str] | None, typer.Option()] = None,
-                         agent_backend: AgentBackend = None) -> None:
+                         backend: AgentBackend = None) -> None:
         """Resume durable work without discarding prior attempts or findings."""
         try:
             session_id = session or _store(ctx, repo).snapshot()["session"]["id"]
         except _ERRORS as exc:
             _failure(exc)
-        execute(ctx, repo, session_id, integration_file, allow_origin or [], agent_backend=agent_backend)
+        execute(ctx, repo, session_id, integration_file, allow_origin or [], backend=backend)
 
     @app.command("status")
     def workspace_status(ctx: typer.Context, repo: Repo, session: str | None = None,
@@ -243,10 +243,10 @@ def register(app: typer.Typer) -> None:
         raise typer.Exit({"proved": 0, "counterexample": 1, "incomplete": 2}[result["status"]])
 
     @worker_app.command("doctor")
-    def worker_doctor(repo: Repo, agent_backend: AgentBackend = None) -> None:
+    def worker_doctor(repo: Repo, backend: AgentBackend = None) -> None:
         """Inspect the selected agent backend, GitHub and local worker prerequisites."""
         try:
-            _emit({"schema_version": 1, "runtime": diagnostics(repo, _backend(agent_backend)), "worker": LocalWorker().diagnostics()})
+            _emit({"schema_version": 1, "runtime": diagnostics(repo, agent_backend(backend)), "worker": LocalWorker().diagnostics()})
         except _ERRORS as exc:
             _failure(exc)
 

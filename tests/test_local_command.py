@@ -129,6 +129,257 @@ def scripted(*results):
     return lambda: queue.pop(0)
 
 
+CODEX_USAGE = {"input_tokens": 18415, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+               "output_tokens": 5, "reasoning_output_tokens": 0}
+CODEX_TOKENS = 18420  # input_tokens + output_tokens of CODEX_USAGE
+
+
+def codex_succeeded(*usages):
+    events = [{"type": "thread.started", "thread_id": "thread"}, {"type": "turn.started"}]
+    events += [{"type": "turn.completed", "usage": usage} for usage in usages]
+    return {"status": "succeeded", "result": {"decision": "accept"}, "events": events, "session_id": "thread",
+            "model": "codex-default", "backend": "codex"}
+
+
+def codex_failed(error):
+    return {"status": "failed", "error": error, "events": [], "session_id": None, "model": "codex-default",
+            "backend": "codex"}
+
+
+def codex_meter_with(behave, stopping=lambda: False):
+    agent = FakeAgent(behave)
+    stops = []
+    meter = local_command._CostCap(agent, None, lambda: stops.append(True), stopping, backend="codex")
+    return meter, agent, stops
+
+
+def use_codex(monkeypatch, behave):
+    agent = FakeAgent(behave)
+    created = []
+
+    def build(model):
+        created.append(model)
+        return agent
+
+    monkeypatch.setattr(local_command, "CodexAgent", build)
+    monkeypatch.setattr(local_command, "codex_ready", lambda: None)
+    return agent, created
+
+
+# Codex metering: tokens from turn.completed events, no dollar cap, plan limits end the run
+
+def test_codex_tokens_come_from_turn_completed_events_only():
+    def behave():
+        return {**codex_succeeded(CODEX_USAGE), "events": [
+            {"type": "turn.started", "usage": CODEX_USAGE}, {"type": "turn.completed", "usage": CODEX_USAGE}]}
+    meter, _, stops = codex_meter_with(behave)
+    assert call(meter)["status"] == "succeeded"
+    assert meter.report() == {"cap": None, "tokens": CODEX_TOKENS, "calls": 1, "unmetered": 0, "cancelled": 0,
+                              "failed": 0, "in_flight": 0, "capped": False, "reason": None}
+    assert stops == []
+
+
+def test_codex_has_no_cost_cap_so_no_call_is_refused_or_counts_toward_mapping_share():
+    huge = {**CODEX_USAGE, "input_tokens": 10**12}
+    meter, agent, stops = codex_meter_with(lambda: codex_succeeded(huge))
+    for _ in range(3):
+        assert call(meter)["status"] == "succeeded"
+    assert agent.calls == 3 and stops == []
+    assert not meter.mapping_share_spent()
+
+
+@pytest.mark.parametrize("behave", [
+    lambda: {**codex_succeeded(), "events": [{"type": "turn.started"}]},
+    lambda: codex_succeeded(None),
+    lambda: codex_succeeded({"input_tokens": "many", "output_tokens": 1}),
+])
+def test_codex_succeeded_call_without_usage_is_unmetered_and_stops_the_run(behave):
+    meter, _, stops = codex_meter_with(behave)
+    result = call(meter)
+    assert result["status"] == "failed" and result["error"] == "usage not reported"
+    assert meter.report()["reason"] == "usage not reported" and meter.report()["unmetered"] == 1
+    assert stops == [True]
+    assert local_command._verdict("completed", meter, interrupted=False, timed_out=False)[0] == 2
+
+
+def test_codex_failed_call_reports_no_tokens_and_counts_as_failed():
+    meter, _, stops = codex_meter_with(lambda: codex_failed("boom"))
+    call(meter)
+    assert meter.report()["failed"] == 1 and meter.report()["tokens"] == 0 and stops == []
+
+
+@pytest.mark.parametrize("error", [
+    "You've hit your usage limit. Upgrade to Plus.",
+    "Rate limit reached for this plan",
+    "RATE LIMIT exceeded",
+])
+def test_codex_plan_limit_stops_new_calls_and_exits_three(error):
+    meter, agent, stops = codex_meter_with(scripted(codex_failed(error), codex_succeeded(CODEX_USAGE)))
+    assert call(meter)["status"] == "failed"
+    assert stops == [True] and meter.plan_limited
+    refused = call(meter)
+    assert refused == {"status": "failed", "error": "ChatGPT plan usage or rate limit reached", "events": [],
+                       "session_id": None, "model": "codex-default", "backend": "codex"}
+    assert agent.calls == 1
+    assert local_command._verdict("blocked", meter, interrupted=False, timed_out=False) == (3, None)
+
+
+def test_a_failure_without_a_limit_message_is_not_a_plan_limit():
+    meter, _, stops = codex_meter_with(lambda: codex_failed("model exploded"))
+    call(meter)
+    assert not meter.plan_limited and stops == []
+
+
+def test_cancelled_codex_call_is_counted_as_cancelled_not_failed():
+    meter, _, _ = codex_meter_with(lambda: {**codex_failed("operation cancelled"), "cancelled": True},
+                                   stopping=lambda: True)
+    call(meter)
+    assert meter.report()["cancelled"] == 1 and meter.report()["failed"] == 0
+
+
+def test_codex_result_returned_to_the_coordinator_carries_no_secret_and_is_bounded():
+    error = "Authorization: Bearer abc.def.ghi failed with key sk-abc12345 " + "detail " * 100
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    returned = call(meter)
+    assert returned["status"] == "failed" and returned["backend"] == "codex"
+    assert "abc.def.ghi" not in returned["error"] and "sk-abc12345" not in returned["error"]
+    assert len(returned["error"]) <= 300
+
+
+def test_codex_redaction_respects_a_word_boundary():
+    text = "risk-management and disk-sk-x are unchanged"
+    meter, _, _ = codex_meter_with(lambda: codex_failed(text))
+    assert call(meter)["error"] == text and meter.first_error == text
+
+
+def test_codex_redacts_jwt_and_json_quoted_secrets_and_keeps_their_keys():
+    error = 'token eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl and {"access_token": "tok_12345", "model": "gpt"}'
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    returned = call(meter)["error"]
+    assert "eyJhbGciOiJI" not in returned and "tok_12345" not in returned
+    assert '"access_token": "[redacted]"' in returned and '"model": "gpt"' in returned
+
+
+@pytest.mark.parametrize("error, leaked", [
+    ("Authorization: [redacted] abc123opaque rejected", "abc123opaque"),  # as CodexAgent's own redaction leaves it
+    ('{"access_token": "abc\\"def-tail"}', "def-tail"),
+    ('{"client_secret": "s3cretvalue", "password": "hunter22"}', "s3cretvalue"),
+    ('{"client_secret": "s3cretvalue", "password": "hunter22"}', "hunter22"),
+])
+def test_codex_redaction_covers_pre_redacted_headers_and_escaped_or_other_json_secrets(error, leaked):
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    assert leaked not in call(meter)["error"] and leaked not in meter.first_error
+
+
+def test_codex_redaction_leaves_ordinary_bearer_prose_and_json_delimiters():
+    meter, _, _ = codex_meter_with(lambda: codex_failed('the bearer of this note {"msg":"Bearer abcdefgh1234"}'))
+    assert call(meter)["error"] == 'the bearer of this note {"msg":"[redacted]"}'
+
+
+def test_codex_plan_limit_is_detected_beyond_the_shown_length():
+    meter, _, _ = codex_meter_with(lambda: codex_failed("x" * 400 + " usage limit"))
+    call(meter)
+    assert meter.plan_limited is True
+
+
+def test_codex_failure_text_stays_out_of_the_terminal_report_and_state(project, home, tmp_path, monkeypatch, capsys):
+    secrets = ("abc.def.ghi", "sk-abc12345")
+    use_codex(monkeypatch, lambda: codex_failed("Authorization: Bearer abc.def.ghi and sk-abc12345 rejected"))
+    state = tmp_path.resolve() / "state"
+    code = local_command.run(state, cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 2, out + err
+    for path in [*(project / ".mentat").iterdir(), *state.rglob("*")]:
+        if path.is_file():
+            content = path.read_bytes()
+            assert not any(secret.encode() in content for secret in secrets), path.name
+    assert not any(secret in out + err for secret in secrets)
+
+
+def test_codex_failure_text_is_redacted_and_bounded_before_it_is_shown():
+    secret = "sk-proj-abcdef1234567890"
+    error = f"turn failed with {secret} and Bearer abc.def.ghi " + "detail " * 100
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    call(meter)
+    assert secret not in meter.first_error and "abc.def.ghi" not in meter.first_error
+    assert meter.first_error.startswith("turn failed with [redacted] and [redacted]")
+    assert len(meter.first_error) <= 300
+
+
+# Codex end to end, with the CLI preflight and agent faked
+
+def test_codex_run_meters_tokens_and_prints_them_instead_of_dollars(project, home, tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("OPENAI_API_KEY")  # the Codex backend needs no API key
+    agent, created = use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
+    state = tmp_path.resolve() / "state"
+
+    code = local_command.run(state, cost_cap=None, seconds=1800, backend="codex")
+
+    out, err = capsys.readouterr()
+    assert code == 0, out + err
+    assert created == [None] and agent.calls > 0
+    assert "Using Codex CLI with ChatGPT sign-in" in out and "OPENAI_API_KEY" not in out
+    assert "Spent" not in out and f"Used {CODEX_TOKENS * agent.calls} tokens" in out
+    report = json.loads((project / ".mentat" / "report.json").read_text())
+    assert (report["backend"], report["model"]) == ("codex", "codex-default")
+    assert report["cost"]["cap"] is None and report["cost"]["tokens"] == CODEX_TOKENS * agent.calls
+
+
+def test_codex_plan_limit_run_exits_three_with_a_partial_report_and_a_gap(project, home, tmp_path, monkeypatch, capsys):
+    use_codex(monkeypatch, lambda: codex_failed("You've hit your usage limit"))
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 3, out + err
+    assert "Stopped: ChatGPT plan usage or rate limit reached" in out
+    report = json.loads((project / ".mentat" / "report.json").read_text())
+    assert report["status"] == "partial" and report["stop"] == "ChatGPT plan usage or rate limit reached"
+    assert {"source": "spend", "summary": "ChatGPT plan usage or rate limit reached; no further model calls were made"} in report["gaps"]
+
+
+def test_codex_preflight_never_reads_the_api_key(project, home, tmp_path, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the Codex backend must not read the API key")
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)  # present, yet the Codex path must not look at it
+    monkeypatch.setattr(local_command, "_auth_line", forbidden)
+    monkeypatch.setattr(local_command, "key_status", forbidden)
+    monkeypatch.setattr("mentat.autonomy_responses._api_key", forbidden)
+    use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 0, out + err
+    assert KEY not in out + err
+
+
+def test_codex_succeeded_call_without_usage_ends_the_run_with_exit_two(project, home, tmp_path, monkeypatch, capsys):
+    use_codex(monkeypatch, lambda: codex_succeeded())
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 2, out + err
+    assert "could not be metered (usage not reported)" in err
+
+
+def test_responses_report_names_its_backend_and_model(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == 0
+    report = json.loads((project / ".mentat" / "report.json").read_text())
+    assert (report["backend"], report["model"], report["cost"]["cap"]) == ("responses", MODEL, 2.0)
+    assert "Spent $0.00 of $2.00 cap" in capsys.readouterr().out
+
+
+def test_codex_preflight_failure_is_one_line_before_any_snapshot(project, home, tmp_path, monkeypatch, capsys):
+    def not_ready():
+        raise RuntimeError("Codex CLI not found; install the codex command and put it on PATH")
+    monkeypatch.setattr(local_command, "codex_ready", not_ready)
+    state = tmp_path.resolve() / "state"
+
+    code = local_command.run(state, cost_cap=None, seconds=1800, backend="codex")
+
+    out, err = capsys.readouterr()
+    assert code == 2 and out == ""
+    assert err.strip() == "mentat: Codex CLI not found; install the codex command and put it on PATH"
+    assert not (state / "local").exists()
+
+
 # Authentication source lines and key handling
 
 def test_environment_key_is_named_as_the_source(home):
@@ -1004,8 +1255,8 @@ def test_missing_gitlink_and_replaced_file_are_labelled_gaps(project, tmp_path):
 def recorded(monkeypatch):
     calls = []
 
-    def fake(state, *, cost_cap, seconds, open_report):
-        calls.append((state, cost_cap, seconds, open_report))
+    def fake(state, *, cost_cap, seconds, open_report, backend="responses", **options):
+        calls.append((state, cost_cap, seconds, open_report, backend))
         return 0
 
     monkeypatch.setattr(local_command, "run", fake)
@@ -1015,25 +1266,26 @@ def recorded(monkeypatch):
 def test_bare_mentat_runs_the_analysis_with_defaults(home, recorded):
     result = runner.invoke(app, [])
     assert result.exit_code == 0, result.output
-    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, True)]
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, True, "responses")]
 
 
 def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
     result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "0.5", "--time", "600"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(tmp_path, 0.5, 600, True)]
+    assert recorded == [(tmp_path, 0.5, 600, True, "responses")]
 
 
 def test_root_flags_apply_to_bare_mentat(home, recorded):
     result = runner.invoke(app, ["--cost-cap", "3", "--time", "120"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120, True)]
+    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120, True, "responses")]
 
 
 def test_no_open_turns_the_browser_off_for_bare_mentat_and_check(home, recorded, tmp_path):
     assert runner.invoke(app, ["--no-open"]).exit_code == 0
     assert runner.invoke(app, ["--state", str(tmp_path), "check", "--no-open"]).exit_code == 0
-    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, False), (tmp_path, 2.0, 1800, False)]
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, False, "responses"),
+                        (tmp_path, 2.0, 1800, False, "responses")]
 
 
 def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
@@ -1046,11 +1298,65 @@ def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
     ["--time", "120", "claims", "--help"],
     ["--cost-cap", "3", "spec", "--help"],
     ["--no-open", "spec", "--help"],
+    ["--agent-backend", "codex", "check"],
+    ["--agent-backend", "responses", "claims", "--help"],
 ])
 def test_run_flags_with_a_subcommand_are_rejected(home, recorded, args):
     result = runner.invoke(app, args)
     assert result.exit_code == 2
     assert "pass --cost-cap/--time/--no-open after `check`" in result.output
+    assert recorded == []
+
+
+@pytest.mark.parametrize("args", [
+    ["--agent-backend", "codex", "--cost-cap", "3"],
+    ["check", "--agent-backend", "codex", "--cost-cap", "3"],
+    ["check", "--agent-backend", "codex", "--cost-cap", "2.0"],
+])
+def test_codex_refuses_an_explicit_cost_cap_before_any_analysis(home, recorded, args):
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2
+    assert "--cost-cap does not apply to --agent-backend codex" in result.output
+    assert recorded == []
+
+
+@pytest.mark.parametrize(("args", "env", "expected"), [
+    (["--agent-backend", "codex"], None, ("codex", None)),
+    (["check", "--agent-backend", "codex", "--time", "300"], None, ("codex", None)),
+    ([], "codex", ("codex", None)),
+    (["--agent-backend", "responses"], "codex", ("responses", 2.0)),
+    (["check"], None, ("responses", 2.0)),
+])
+def test_agent_backend_selects_the_run_backend(home, recorded, monkeypatch, args, env, expected):
+    monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
+    if env:
+        monkeypatch.setenv("MENTAT_AGENT_BACKEND", env)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    backend, cap = expected
+    assert recorded[-1][4] == backend
+    assert recorded[-1][1] == cap
+
+
+def test_unknown_agent_backend_from_the_environment_fails_before_any_snapshot(project, home, tmp_path, monkeypatch):
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "gpt")
+    state = tmp_path.resolve() / "state"
+    result = runner.invoke(app, ["--state", str(state), "check"])
+    assert result.exit_code == 2 and "unknown agent backend: gpt" in result.output
+    assert not state.exists()
+
+
+def test_codex_from_the_environment_refuses_an_explicit_cost_cap(home, recorded, monkeypatch):
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "codex")
+    result = runner.invoke(app, ["check", "--cost-cap", "3"])
+    assert result.exit_code == 2 and "--cost-cap does not apply to --agent-backend codex" in result.output
+    assert recorded == []
+
+
+def test_unknown_agent_backend_is_a_usage_error(home, recorded):
+    result = runner.invoke(app, ["--agent-backend", "gpt"])
+    assert result.exit_code == 2
+    assert "unknown agent backend" in result.output
     assert recorded == []
 
 

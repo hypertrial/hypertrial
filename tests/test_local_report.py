@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from mentat import local_command, local_report, report_html
+from mentat.autonomy_config import MODEL
 from mentat.check_discovery import NO_CHECKS
 
 ZERO_COST = {"cap": 2.0, "spent": 0.0, "calls": 0, "unmetered": 0, "cancelled": 0, "failed": 0, "in_flight": 0,
@@ -777,3 +778,14 @@ def test_identical_answers_under_different_ids_get_messages_that_name_their_own_
 
     assert messages["Q-aaaaaaaaaa"] != messages["Q-bbbbbbbbbb"]
     assert "Q-bbbbbbbbbb" not in messages["Q-aaaaaaaaaa"] and "Q-aaaaaaaaaa" in messages["Q-aaaaaaaaaa"]
+
+
+def test_report_names_its_backend_and_model_on_both_backends(checkout):
+    assert build_for(checkout)["backend"] == "responses"
+    assert build_for(checkout)["model"] == MODEL
+    codex = local_report.build(None, None, toplevel=checkout[0], head="f" * 40, uncommitted=False,
+                               checkout=checkout[0], snapshot=checkout[1], stop=None,
+                               cost={"cap": None, "tokens": 0, "calls": 0, "unmetered": 0, "cancelled": 0,
+                                     "failed": 0, "in_flight": 0, "capped": False, "reason": None},
+                               gaps=[], answers={}, messages={}, hosts=(), backend="codex", model="codex-default")
+    assert (codex["backend"], codex["model"], codex["cost"]["cap"]) == ("codex", "codex-default", None)
