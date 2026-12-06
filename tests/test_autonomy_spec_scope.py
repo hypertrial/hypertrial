@@ -1211,8 +1211,30 @@ def test_document_references_register_without_reserving_and_mark_only_new_keys()
     added = document_references(included, references, cite)
     assert reserves == [False, False, False, False]
     # Two revisions of one path are two citations, each judged on its own.
-    assert added == {('b.md', sha, None): spec, ('../x.md', None, 'unsafe citation path'): spec,
-                     ('c.md', sha, None): spec, ('c.md', other, None): spec}
+    assert added == {('b.md', sha, None): (spec,), ('../x.md', None, 'unsafe citation path'): (spec,),
+                     ('c.md', sha, None): (spec,), ('c.md', other, None): (spec,)}
+
+
+def test_a_citation_shared_by_two_documents_is_recorded_for_both_and_a_held_one_is_not(monkeypatch):
+    from mentat import autonomy_spec_scope
+    from mentat.autonomy_spec_scope import attach_document_entries, document_references
+
+    sha = 'c' * 40
+    first, second = 'openspec/specs/a/spec.md', 'openspec/specs/b/spec.md'
+    cites = f'`{{"path": "shared.md", "revision": "{sha}"}}`\n'
+    references = {('held.md', sha, None)}
+
+    def cite(citation, *, reserve=True):
+        references.add((citation['path'], citation['revision'], None))
+
+    added = document_references({first: cites, second: cites + f'`{{"path": "held.md", "revision": "{sha}"}}`\n'},
+                                references, cite)
+    assert added == {('shared.md', sha, None): (first, second)}
+    # The first document's row is too big to keep, so the per-document gap rows are the candidate that fits.
+    monkeypatch.setattr(autonomy_spec_scope, 'CONTEXT_JSON_LIMIT', 700)
+    documents = [{'path': 'shared.md', 'cited_revision': sha, 'status': 'changed', 'reason': 'r' * 800}]
+    rows = json.loads(attach_document_entries({'files': {}}, [], documents, added, sha))['cited_source_continuity']
+    assert [row['path'] for row in rows] == [first, second]
 
 
 def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failures():
@@ -1220,7 +1242,7 @@ def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failure
 
     sha = 'a' * 40
     spec = 'openspec/specs/app/spec.md'
-    keys = {(f'doc{i}.md', sha, None): spec for i in range(10)}
+    keys = {(f'doc{i}.md', sha, None): (spec,) for i in range(10)}
     documents = [{'path': f'doc{i}.md', 'cited_revision': sha, 'status': 'changed'} for i in range(10)]
     small = json.loads(attach_document_entries({'files': {}}, [], documents, keys, sha))
     assert small['cited_source_continuity'] == documents
@@ -1228,6 +1250,20 @@ def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failure
     assert [row['path'] for row in large['cited_source_continuity']] == [spec]
     assert large['cited_source_continuity'][0]['reason'] == 'document citations dropped: context budget'
     assert large['cited_source_continuity'][0]['status'] == 'unverified'
+
+
+def test_overflowing_spec_gap_rows_become_one_row_for_all_documents(monkeypatch):
+    from mentat import autonomy_spec_scope
+    from mentat.autonomy_spec_scope import attach_document_entries
+
+    sha = 'a' * 40
+    keys = {(f'doc{i}.md', sha, None): (f'openspec/specs/app{i}/spec.md',) for i in range(6)}
+    documents = [{'path': f'doc{i}.md', 'cited_revision': sha, 'status': 'changed'} for i in range(6)]
+    # Six document rows and six spec gap rows overflow this limit; the one row for all documents (about 300 bytes) fits.
+    monkeypatch.setattr(autonomy_spec_scope, 'CONTEXT_JSON_LIMIT', 600)
+    rows = json.loads(attach_document_entries({'files': {}}, [], documents, keys, sha))['cited_source_continuity']
+    assert [(row['path'], row['status'], row['reason']) for row in rows] == [
+        ('openspec/specs', 'unverified', 'document citations dropped: context budget')]
 
 
 @pytest.mark.parametrize('missing_id', [None, REQUIREMENT_IDS[-1]])

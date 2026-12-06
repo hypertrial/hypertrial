@@ -21,7 +21,7 @@ _BLOCKING_FINDINGS = frozenset({"inconclusive", "unsupported", "gap"})
 _OPEN_FINDINGS = _BLOCKING_FINDINGS | {"awaiting-context", "revision-requested"}
 INTENT_LIMIT = 64 * 1024
 MESSAGE_LIMIT = 8192
-_SECRET_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")
+_SECRET_TOKEN = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")
 _BODY = r"[^\s'\"`,;()\[\]]*"
 # host paths never reach the report; a path may continue over one space into a token that contains a slash
 _ABSOLUTE = re.compile(rf"(?:^|(?<=[\s'\"`(\[<=,])|(?<=:)(?!//))(?:~[\w.-]*)?/{_BODY}(?: (?=[^\s'\"`,;()\[\]]*/){_BODY})*")
@@ -111,7 +111,7 @@ def _deferral_text(text: str) -> str:
     """A reviewer's deferral in plain words: the text itself, or the `findings` prose of a structured one."""
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return text
     if not isinstance(value, dict):
         return text
@@ -201,6 +201,8 @@ def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: st
             plain = decision.get("statement") or decision.get("summary")
             if isinstance(plain, str):
                 ask("deferral", _deferral_text(plain), None)
+            elif not any(isinstance(decision.get(key), str) for key in ("statement", "summary")):
+                gaps.append(("deferral", "a reviewer deferral could not be shown"))
     for job in (raw or {}).get("jobs", []):
         outcome = job.get("outcome") if isinstance(job, dict) else None
         result = outcome.get("result") if isinstance(outcome, dict) else None
@@ -265,7 +267,7 @@ def previous(cache: Path) -> tuple[dict | None, list[tuple[str, str]]]:
 
 def _message(qid: str, question: str, answer: str) -> str:
     return ("This is the repository owner's answer, from the repository's .mentat/intent.md, to the question "
-            f"{qid} {json.dumps(question)}. Owner answer: {json.dumps(answer)}. Treat it as the owner's answer and "
+            f"{qid} {json.dumps(question, ensure_ascii=False)}. Owner answer: {json.dumps(answer, ensure_ascii=False)}. Treat it as the owner's answer and "
             "record the resulting requirement with origin \"intended\" after normal review.")
 
 

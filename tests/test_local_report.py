@@ -241,6 +241,40 @@ def test_a_structured_deferral_asks_its_findings(checkout):
         ("deferral", "Do five or three review rounds apply?")]
 
 
+def test_a_host_path_in_a_structured_deferral_is_redacted(checkout):
+    repo, _ = checkout
+    structured = json.dumps({"schema_version": 2, "findings": f"Keep {repo}/app.py or {Path.home()}/notes.txt?"})
+
+    report = build_for(checkout, projection={"decisions": [{"decision": "defer", "summary": structured}]})
+
+    assert report["questions"][0]["question"] == "Keep <path>/app.py or <path>/notes.txt?"
+    assert str(repo) not in json.dumps(report) and str(Path.home()) not in json.dumps(report)
+
+
+def test_a_deferral_with_no_text_is_one_gap_however_many_are_withheld(checkout):
+    projection = {"decisions": [{"decision": "defer"}, {"decision": "defer", "statement": 5, "summary": None}]}
+
+    report = build_for(checkout, projection=projection)
+
+    assert report["questions"] == []
+    assert [gap for gap in report["gaps"] if gap["source"] == "deferral"] == [
+        {"summary": "a reviewer deferral could not be shown", "source": "deferral"}]
+
+
+def test_deeply_nested_deferral_text_is_asked_as_written(checkout):
+    nested = "[" * 100_000 + "]" * 100_000 + " Keep the cache?"
+
+    report = build_for(checkout, projection={"decisions": [{"decision": "defer", "summary": nested}]})
+
+    assert [(q["source"], q["question"]) for q in report["questions"]] == [("deferral", nested)]
+
+
+def test_a_key_after_an_underscore_or_hyphen_is_redacted():
+    key = "sk-" + "a" * 20
+    assert local_report._text(f"KEY_{key} x-{key} task-level disk{key}", ()) == (
+        f"KEY_<omitted> x-<omitted> task-level disk{key}")
+
+
 def test_every_open_ledger_finding_is_a_gap(checkout):
     unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped"}
     projection = {"findings": [
@@ -480,6 +514,16 @@ def test_answer_too_long_for_feedback_is_not_sent(tmp_path):
 
     assert (answers, messages) == ({}, {})
     assert gaps == [("intent", f"answer to Q-aaaaaaaaaa is too long to send (limit {local_report.MESSAGE_LIMIT} characters)")]
+
+
+def test_non_latin_question_and_answer_are_measured_by_their_characters(tmp_path):
+    project = new_repo(tmp_path / "project")
+    write_intent(project, "## Q-aaaaaaaaaa\n" + "是" * 1500 + "\n")
+
+    answers, messages, gaps = local_report.owner_answers(project, {"questions": [{"id": "Q-aaaaaaaaaa", "question": "界" * 1500}]})
+
+    assert "Q-aaaaaaaaaa" in answers and gaps == []
+    assert "是" * 1500 in messages["Q-aaaaaaaaaa"]
 
 
 def test_missing_intent_file_has_no_answers_and_no_gap(tmp_path):

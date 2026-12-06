@@ -28,7 +28,7 @@ _FIELDS = {
     "evidence": ("id", "statement", "summary", "status", "freshness", "kind", "claim_ids", "requirement_ids", "claim_id", "method", "assumptions", "source_identity", "contract", "precondition", "violation", "reason", "solver_version", "python_version", "python_implementation", "solver_binding_sha256", "solver_library_sha256", "frontend_sha256", "contract_sha256", "counterexample", "head", "base", "check_key", "input_digest", "policy_digest", "tool_digest", "check_evidence_id"),
 }
 _NESTED = frozenset(("id", "title", "label", "source", "reference", "text", "status", "method", "revision", "assumptions", "claim_assumptions", "qualification", "requires", "ensures", "path", "function", "inputs", "source_sha256", "blob_oid"))
-_SECRET = re.compile(r"(?i)(?:bearer\s+\S+|(?:token|secret|password|credential|api[_-]?key)\s*[:=]\s*\S+|(?:gh[opsu]_[A-Za-z0-9_]+)|(?:sk-[A-Za-z0-9_-]+)|(?:/(?:Users|home|private|tmp|var)/[^\s,;]+))")
+_SECRET = re.compile(r"(?i)(?:bearer\s+\S+|(?:token|secret|password|credential|api[_-]?key)\s*[:=]\s*\S+|(?:gh[opsu]_[A-Za-z0-9_]+)|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]+)|(?:/(?:Users|home|private|tmp|var)/[^\s,;]+))")
 _ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 

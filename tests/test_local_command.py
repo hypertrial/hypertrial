@@ -247,6 +247,13 @@ def test_codex_redaction_respects_a_word_boundary():
     assert call(meter)["error"] == text and meter.first_error == text
 
 
+def test_codex_redacts_a_key_or_jwt_after_an_underscore_or_hyphen():
+    secrets = ("sk-abc12345678", "eyJhbGciOiJ.eyJzdWIi.c2lnbmF0dXJl")
+    meter, _, _ = codex_meter_with(lambda: codex_failed(f"KEY_{secrets[0]} and x-{secrets[1]} rejected"))
+    error = call(meter)["error"]
+    assert not any(secret in error for secret in secrets) and "rejected" in error
+
+
 def test_codex_redacts_jwt_and_json_quoted_secrets_and_keeps_their_keys():
     error = 'token eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl and {"access_token": "tok_12345", "model": "gpt"}'
     meter, _, _ = codex_meter_with(lambda: codex_failed(error))

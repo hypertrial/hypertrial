@@ -2004,7 +2004,8 @@ class Coordinator:
         missing_revision = object()
 
         def cited_reference(path: str, value: object, explicit: object = missing_revision,
-                            *, reserve: bool = True) -> None:
+                            *, reserve: bool = True) -> tuple[str, str | None, str | None] | None:
+            # returns the key it registered, or None when it registers nothing
             # Only this explicit phrase and a citation's revision field carry
             # revision authority. Other hashes in descriptive prose do not.
             revisions: list[str] = []
@@ -2024,25 +2025,29 @@ class Coordinator:
                     else:
                         malformed = True
             unique = set(revisions)
+            key = None
             if malformed or len(unique) > 1:
-                cited_references.add((path, None, "malformed or ambiguous citation revision"))
+                key = (path, None, "malformed or ambiguous citation revision")
+                cited_references.add(key)
             elif unique:
-                cited_references.add((path, next(iter(unique)), None))
+                key = (path, next(iter(unique)), None)
+                cited_references.add(key)
                 if reserve:
                     required_source.add(path)
             if len(cited_references) > 64:
                 raise ReviewContextCapacity("cited source continuity exceeds context capacity", required_source)
+            return key
 
-        def cited_record(citation: object, *, reserve: bool = True) -> None:
+        def cited_record(citation: object, *, reserve: bool = True) -> tuple[str, str | None, str | None] | None:
             if not isinstance(citation, dict):
-                return
+                return None
             path = citation.get("path")
             if not isinstance(path, str) or path.startswith(("http://", "https://")):
-                return
+                return None
             path = autonomy_final_review.citation_path(path, citation_inventory if source_mode else inventory_paths)
             safe_relative_path(path)
-            cited_reference(path, citation.get("source"), citation.get("revision", missing_revision),
-                            reserve=reserve)
+            return cited_reference(path, citation.get("source"), citation.get("revision", missing_revision),
+                                   reserve=reserve)
         if source_base is not None and review_kind in {"review_spec", "generate_spec"}:
             baseline_paths = set(
                 _git_paths(
