@@ -86,4 +86,26 @@ Then `tests/test_static_checks.py`, `tests/test_boundaries.py`, `scripts/verify`
 
 ## Implementation evidence
 
-To be recorded.
+Implementation: a3374a7, 81be37f and 11a234f. Verified revision: 11a234f. `autonomy.py` is
+220,999 bytes.
+
+Gates on 11a234f, 2026-12-06:
+
+- Linux worker `mentat-autonomy`, `scripts/verify-worker` on `git archive 11a234f`: 45 passed, no
+  skips, 170.63 s.
+- macOS, `scripts/verify` (offline, four xdist workers, `--dist=worksteal`): 3,339 passed,
+  53 skipped (Linux-only and optional-toolchain cases) in 1,238.90 s.
+
+Review: two rounds by an independent reviewer. Round one found reviewer nomination unchanged and
+the generator scope authentication sound, and found that correction-round deferrals were never
+nominated (fixed in 81be37f with the ancestry rule). Round two found no blocking production
+defect: the reproduction runs on the session head, never on the generator's commit. It asked for
+a stronger moved-checkpoint test, tests for two refusal branches, one nomination per generator
+job on replay after a checkpoint move, and no error on a fenced session head (11a234f). The
+implementer removed each new guard in turn and saw its test fail. 11a234f was read by the
+maintainer and not reviewed a third time.
+
+Separate finding, not fixed: reviewer nomination with a fenced session head still ends in a
+transition-error finding.
+
+Logs: `reports/verify-logs/2026-12-06-generator-nomination/11a234f/`.
