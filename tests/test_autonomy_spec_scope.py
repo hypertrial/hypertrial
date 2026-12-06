@@ -1210,8 +1210,9 @@ def test_document_references_register_without_reserving_and_mark_only_new_keys()
 
     added = document_references(included, references, cite)
     assert reserves == [False, False, False, False]
+    # Two revisions of one path are two citations, each judged on its own.
     assert added == {('b.md', sha, None): spec, ('../x.md', None, 'unsafe citation path'): spec,
-                     ('c.md', None, 'malformed or ambiguous citation revision'): spec}
+                     ('c.md', sha, None): spec, ('c.md', other, None): spec}
 
 
 def test_document_entries_that_would_overflow_the_prompt_become_gaps_not_failures():

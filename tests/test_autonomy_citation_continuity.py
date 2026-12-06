@@ -806,26 +806,29 @@ def test_document_citation_does_not_change_fas_cited_content(history, tmp_path):
     assert document['status'] == 'unchanged' and 'cited_content' not in document
 
 
-def test_document_citations_with_conflicting_revisions_are_ambiguous(history, tmp_path):
-    repo, _, old, _ = history
+@pytest.mark.parametrize('anchor', ['', ':12'])
+def test_document_citations_to_several_revisions_of_an_unchanged_file_are_each_unchanged(history, tmp_path, anchor):
+    # Regression: a revised specification citing one unchanged file at two proposal revisions was reported as
+    # one unverified row, and reviewers deferred on it.
+    repo, _, old, blob = history
     (repo / 'other.txt').write_text('other\n')
     other = commit(repo, 'other revision')
-    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py', 'revision': other})
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py' + anchor, 'revision': other})
     rows = [row for row in context(repo, tmp_path, head, _eligible(old, old))['cited_source_continuity']
             if row['path'] == 'src.py']
-    assert [row['status'] for row in rows] == ['unverified']
-    assert rows[0]['reason'] == 'malformed or ambiguous citation revision'
+    assert sorted(row['cited_revision'] for row in rows) == sorted([old, other])
+    assert all(row['status'] == 'unchanged' and row['cited_blob'] == row['candidate_blob'] == blob for row in rows)
 
 
-def test_line_anchored_path_with_another_revision_is_ambiguous(history, tmp_path):
+def test_document_citations_to_several_revisions_report_the_one_that_changed(history, tmp_path):
     repo, _, old, _ = history
-    (repo / 'other.txt').write_text('other\n')
-    other = commit(repo, 'other revision')
-    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py:12', 'revision': other})
-    rows = [row for row in context(repo, tmp_path, head, _eligible(old, old))['cited_source_continuity']
-            if row['path'] == 'src.py']
-    assert len(rows) == 1 and rows[0]['status'] == 'unverified'
-    assert rows[0]['reason'] == 'malformed or ambiguous citation revision'
+    (repo / 'src.py').write_text('def value(): return 2\n')
+    later = commit(repo, 'source changed')
+    head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old}, {'path': 'src.py', 'revision': later})
+    rows = {row['cited_revision']: row['status']
+            for row in context(repo, tmp_path, head, _eligible(old, old))['cited_source_continuity']
+            if row['path'] == 'src.py'}
+    assert rows == {old: 'changed', later: 'unchanged'}
 
 
 def test_document_source_conflicting_with_revision_is_ambiguous(history, tmp_path):

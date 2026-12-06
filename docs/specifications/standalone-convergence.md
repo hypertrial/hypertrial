@@ -381,10 +381,13 @@ of its limit), implement decision 6, implement decision 5, then re-qualify.
    change removes the collapse in `document_references` and rewrites the two
    tests that pin it; a citation whose file did change would still be
    reported as changed. This reverses a deliberate rule, so it needs the
-   owner.
+   owner. **Decided 2026-12-06:** check each on its own; see
+   [`document-citation-revisions.md`](document-citation-revisions.md).
 
 The application run approved for the engine with decisions 5 and 6 is used.
-The self-audit approved with it was not run. No further run is approved.
+The self-audit approved with it was not run. On 2026-12-06 the owner approved
+one application run and one self-audit on the engine with decision 7, inside
+the same $48 stop.
 
 ## Handoff
 

@@ -253,8 +253,8 @@ def document_references(included: dict[str, str], references: set, cite: Callabl
 
     cite registers one citation without reserving its file, normalizing its path as cited_record does. Returns
     each key this call added, mapped to the specification that wrote it. A key that FAS or surface citations
-    already hold keeps their continuity rules. Several revisions for one normalized path are ambiguous, so each
-    such path becomes one unverified entry.
+    already hold keeps their continuity rules. Several revisions for one normalized path are each registered and
+    judged on their own, as FAS citations are.
     """
     added: dict[tuple, str] = {}
 
@@ -283,17 +283,6 @@ def document_references(included: dict[str, str], references: set, cite: Callabl
                 except ValueError:
                     mark((citation["path"], None, "unsafe citation path"), spec_path)
                 added.update(dict.fromkeys(references - before, spec_path))
-    by_path: dict[str, list[tuple]] = {}
-    for key in added:
-        if key[1] is not None:
-            by_path.setdefault(key[0], []).append(key)
-    for path, keys in by_path.items():
-        if len(keys) > 1:
-            spec_path = added[keys[0]]
-            for key in keys:
-                references.discard(key)
-                del added[key]
-            mark((path, None, "malformed or ambiguous citation revision"), spec_path)
     return added
 
 
