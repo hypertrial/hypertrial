@@ -340,6 +340,106 @@ is reconstructed because prompts are not stored.
 The self-audit was not run. The plan allowed it only if this failure could not
 affect it, and multi-round specification review is shared by both.
 
+## Re-qualification with decision 7
+
+Engine `b427e0c` (each cited revision of a path checked on its own,
+[`document-citation-revisions.md`](document-citation-revisions.md)). Gates
+were recorded on `a71697f`; the merge adds only documents. Both runs on
+2026-12-06.
+
+### Titanic
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: deferred decisions, gap findings, unresolved claims |
+| Accepted specification | one revision, both reviewers, after one revision round |
+| Configured checks | passed in the worker on the accepted revision (63 tests, 24 browser tests) |
+| Verification | generator deferred with a defect; reproduction generated, revised once, four reviews all asked for revision; never run |
+| Verdict | 0 confirmed bugs, 1 question, 3 gaps |
+| Cost, time | $1.364453 in 14 calls, 676 s |
+
+| Item | Result |
+|---|---|
+| 1 | pass |
+| 2 | pass |
+| 3 | pass |
+| 4 | fail: `unresolved_claims` (open decision 1) |
+| 5 | fail: the nominated defect has no adjudication |
+| 6 | pass |
+
+Not converged. Decision 7 removed the failure of the previous run, and
+decision 5 was exercised for the first time: the generator's deferral was
+nominated and a reproduction was written. The suspected defect is a timing
+race. Both reviewers of the first reproduction, and both reviewers of its one
+allowed revision, judged that the test could pass without exercising the race.
+The gap reads "Independent reviewers did not approve the Audit reproduction".
+This is the reproduction-revision rule working as specified
+([`local-audit-reproduction-revision.md`](local-audit-reproduction-revision.md)),
+not a controller defect.
+
+### Mentat self-audit
+
+`--cost-cap 2 --time 3600` on a clean checkout of `b427e0c` (386 files). The
+multi-phase preflight of earlier self-audits was not repeated; the gates on
+the identical code stand in for it.
+
+| Field | Value |
+|---|---|
+| Exit code, report | 3, `partial`, stopped: cost cap reached |
+| Session status | `paused` |
+| Accepted specification | three checkpoints, each accepted by both reviewers |
+| Mapping | ended early on the mapping share; 357 tracked paths not mapped |
+| Configured checks on the latest checkpoint | `scripts/verify` and `scripts/check-autonomy-package` passed; `scripts/verify-worker` could not run (600 s check limit) |
+| Verification | four generation rounds; the fourth passed every check, one reviewer accepted, one deferred with a defect; its reproduction was being generated when the cap was reached |
+| Verdict | 0 confirmed bugs, 10 questions, 4 gaps |
+| Cost, time | $2.067472 in 16 calls, 2,971 s |
+
+Not converged: item 1 fails. What the ledger shows:
+
+- Worker isolation held. `scripts/verify-worker` exceeded its 600 s limit
+  twice while another check ran beside it (603 s and 602 s). Only that unit was
+  stopped; the nineteen worker calls of the session include thirteen that
+  ran after them, and the same command later passed in 358 s, 211 s and 184 s.
+- Decision 6 held. Two verification rounds failed `scripts/verify` in 2 s on an
+  import-order lint error in the generated check. Each finding named the
+  command, its origin and its exit code, the retry was queued, and the fourth
+  round passed all four checks.
+- The session ran out of money, not time: 2,971 s of 3,600 s, with 1,205 s in
+  the two timed-out checks.
+
+### Independent verification
+
+A verifier that saw only the criterion and the two run folders derived the
+same verdicts from the ledgers: the application run fails items 4 and 5, the
+self-audit fails item 1. It added:
+
+- Self-audit item 3 also fails: `scripts/verify-worker` passed on the fourth
+  verification candidate, a descendant of the accepted revision, but not on
+  the accepted revision itself.
+- The self-audit's one verification deferral reads as an evidence gap, not an
+  application defect, so item 5 holds there on that reading.
+
+Separate findings from its read of the self-audit ledger, none fixed here:
+
+- The reproduction job claimed when the cap was reached is still `running` in
+  the ledger at exit.
+- The final checkpoint's `blocked_by` is empty although the formal gaps list
+  four unresolved claims.
+- One claim with five `proved` source-proof records is still `unattempted`.
+- Spend ended $0.067 over the $2 cap: the cap stops new calls, not a call
+  already running.
+- The configured-checks job is `succeeded` while its evidence is `incomplete`.
+
+### What these runs show
+
+Every engine defect found by the earlier runs is fixed and exercised. Neither
+run converged, for reasons outside those fixes: the application run on a
+reproduction reviewers would not approve and on open decision 1, the
+self-audit on its $2 cap. Passing the exit test now needs owner decisions, not
+another defect fix: decision 1, and whether the self-audit gets a larger cap
+or time for a repository of this size.
+
 ## Open decisions
 
 Decisions 2, 3, 5 and 6 were settled on 2026-12-05. Decisions 1 and 4 need the owner;
@@ -388,6 +488,8 @@ The application run approved for the engine with decisions 5 and 6 is used.
 The self-audit approved with it was not run. On 2026-12-06 the owner approved
 one application run and one self-audit on the engine with decision 7, inside
 the same $48 stop.
+Both are used. No further run is approved, and the remaining budget
+(about $0.5) does not cover one.
 
 ## Handoff
 
@@ -408,7 +510,10 @@ Retained evidence for the run on `05038b9` is under
 working copies there were rebuilt from
 `reports/verify-logs/2026-12-04-standalone/mentat-titanic-audit-checks.P8DFHDlO/`.
 
-Estimated cumulative trial spend is about $44.1 against a stop at $48. The
-estimate adds the ten runs of 2026-12-04 to 2026-12-06 to the $34.5 recorded
+Retained evidence for the runs on `b427e0c` is under
+`reports/verify-logs/2026-12-06-requal-b427e0c/` (`titanic` and `self-audit`).
+
+Estimated cumulative trial spend is about $47.5 against a stop at $48. The
+estimate adds the twelve runs of 2026-12-04 to 2026-12-06 to the $34.5 recorded
 on 2026-12-01. Cancelled requests and connection resets can be billed without
 being metered, so the true figure can be higher.
