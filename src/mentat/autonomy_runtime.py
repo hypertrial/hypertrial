@@ -83,6 +83,8 @@ def execution_identity() -> str:
 
 OUTPUT_LIMIT = 1_000_000
 _MODEL = "gpt-6.1-terra"
+# The Codex account's default model, recorded when a Codex call passes no --model.
+CODEX_ACCOUNT_MODEL = "codex-default"
 _EMBEDDED_CHECKER_INSTALLER = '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'
 _ARRAYS = ("requirements", "claims", "findings", "verification_requests", "defects", "changes")
 _ITEM_FIELDS: dict[str, dict[str, dict[str, Any]]] = {
@@ -641,7 +643,29 @@ def _codex_login_mode(env: dict[str, str]) -> str:
     return "none"
 
 
+def codex_ready() -> None:
+    """Check once that the Codex CLI is present, isolated and signed in with ChatGPT; otherwise raise RuntimeError."""
+    env = _codex_env()
+    try:
+        mode = _codex_login_mode(env)
+    except FileNotFoundError as exc:
+        raise RuntimeError("Codex CLI not found; install the codex command and put it on PATH") from exc
+    if mode != "chatgpt":
+        raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
+    try:
+        help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
+        features_text = _run(["codex", "features", "list"], timeout=10, env=env)
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        raise RuntimeError("Codex CLI could not report its execution isolation controls") from exc
+    if "--ignore-user-config" not in help_text or "--disable" not in help_text or any(not re.search(r"^" + feature + r"\s", features_text, re.M) for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")):
+        raise RuntimeError("Codex execution isolation controls unavailable")
+
+
 class CodexAgent(_Cancellable):
+    def __init__(self, model: str | None = _MODEL) -> None:
+        super().__init__()
+        self._model = model  # None passes no --model, so the Codex account default runs
+
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         payload = validate_job(job, timeout_seconds)
         prepare_output_dir(output_dir)
@@ -651,15 +675,10 @@ class CodexAgent(_Cancellable):
             schema_path.write_text(json.dumps(AGENT_SCHEMA), encoding="utf-8")
             # Model-proposed edits are data; the controller applies them after validation.
             sandbox = "read-only"
-            argv = ["codex", "--ask-for-approval", "never", "exec", "--ignore-user-config", *[flag for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host") for flag in ("--disable", feature)], "-c", "mcp_servers={}", "-c", 'web_search="disabled"', "--model", _MODEL, "-c", 'model_reasoning_effort="high"', "--sandbox", sandbox, "--json", "--output-schema", str(schema_path), "--output-last-message", str(answer_path), payload["prompt"]]
+            argv = ["codex", "--ask-for-approval", "never", "exec", "--ignore-user-config", *[flag for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host") for flag in ("--disable", feature)], "-c", "mcp_servers={}", "-c", 'web_search="disabled"', *(["--model", self._model] if self._model is not None else []), "-c", 'model_reasoning_effort="high"', "--sandbox", sandbox, "--json", "--output-schema", str(schema_path), "--output-last-message", str(answer_path), payload["prompt"]]
             env = _codex_env()
             try:
-                if _codex_login_mode(env) != "chatgpt":
-                    raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
-                help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
-                features_text = _run(["codex", "features", "list"], timeout=10, env=env)
-                if "--ignore-user-config" not in help_text or "--disable" not in help_text or any(not re.search(r"^" + feature + r"\s", features_text, re.M) for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")):
-                    raise RuntimeError("Codex execution isolation controls unavailable")
+                codex_ready()
                 output = self._execute(argv, cwd=repo, timeout=timeout_seconds, env=env)
                 if answer_path.stat().st_size > OUTPUT_LIMIT:
                     raise ValueError("agent response exceeds size limit")
@@ -678,9 +697,12 @@ class CodexAgent(_Cancellable):
                         os.fchmod(stream.fileno(), 0o600)
                         stream.write(data)
                 event_summary = [{key: event[key] for key in ("type", "thread_id", "usage") if key in event} for event in events if event.get("type") in {"thread.started", "turn.started", "turn.completed", "turn.failed", "error"}]
-                return {"status": "succeeded", "result": result, "events": event_summary, "session_id": session_id, "model": _MODEL, "backend": "codex", **audit}
+                return {"status": "succeeded", "result": result, "events": event_summary, "session_id": session_id, "model": self._model or CODEX_ACCOUNT_MODEL, "backend": "codex", **audit}
             except (OSError, RuntimeError, TimeoutError, ValueError, TypeError) as exc:
-                return {"status": "failed", "error": str(exc), "events": [], "session_id": None, "model": _MODEL, "backend": "codex"}
+                failure = {"status": "failed", "error": str(exc), "events": [], "session_id": None, "model": self._model or CODEX_ACCOUNT_MODEL, "backend": "codex"}
+                if self._cancelled:
+                    failure["cancelled"] = True
+                return failure
 
 
 # Both guest services require a completion record from their trusted wrapper.

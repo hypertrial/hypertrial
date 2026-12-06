@@ -133,11 +133,11 @@ def test_worker_doctor_reports_mocked_diagnostics(repo, monkeypatch):
 
 def test_agent_backend_defaults_to_responses_and_rejects_unknown(monkeypatch):
     monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
-    assert autonomy_cli._backend(None) == "responses"
+    assert autonomy_cli.agent_backend(None) == "responses"
     monkeypatch.setenv("MENTAT_AGENT_BACKEND", "codex")
-    assert autonomy_cli._backend(None) == "codex" and autonomy_cli._backend("responses") == "responses"
+    assert autonomy_cli.agent_backend(None) == "codex" and autonomy_cli.agent_backend("responses") == "responses"
     with pytest.raises(ValueError, match="unknown agent backend"):
-        autonomy_cli._backend("gpt")
+        autonomy_cli.agent_backend("gpt")
 
 
 @pytest.mark.parametrize(("args", "env", "expected"), [

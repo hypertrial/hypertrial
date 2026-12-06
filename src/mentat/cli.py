@@ -12,6 +12,8 @@ from typing import Annotated, Literal
 import typer
 
 from . import evidence, local_command, review_decisions, spec_review, verification
+from .autonomy_cli import AgentBackend
+from .autonomy_cli import agent_backend as selected_backend
 from .autonomy_cli import register as register_autonomy
 from .claims import checked_claims, provenance_lines, write_claims
 from .claims_notion import notion_claims
@@ -77,6 +79,20 @@ NoOpen = Annotated[bool, typer.Option("--no-open", help="Do not open the local a
 KeepSnapshot = Annotated[bool, typer.Option("--keep-snapshot", help="Keep this local snapshot.")]
 
 
+def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open: bool, keep_snapshot: bool,
+                  agent_backend: str | None) -> int:
+    """Run the local analysis on the selected backend; Codex is a plan with no dollar cap, so --cost-cap is refused."""
+    try:
+        backend = selected_backend(agent_backend)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if backend == "codex" and _given(ctx, "cost_cap"):
+        raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
+    return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
+                             open_report=not no_open, backend=backend,
+                             **({"keep_snapshot": True} if keep_snapshot else {}))
+
+
 def _version(value: bool) -> None:
     if value:
         typer.echo(f"mentat {version('hypertrial-mentat')}")
@@ -97,6 +113,7 @@ def configure(
     time_limit: TimeLimit = 1800,
     no_open: NoOpen = False,
     keep_snapshot: KeepSnapshot = False,
+    agent_backend: AgentBackend = None,
 ) -> None:
     """Analyze this Git repository when no subcommand is given."""
     xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
@@ -107,10 +124,10 @@ def configure(
         "state_explicit": state is not None,
     }
     if ctx.invoked_subcommand is None:
-        raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit,
-                                           open_report=not no_open, **({"keep_snapshot": True} if keep_snapshot else {})))
-    if _given(ctx, "cost_cap") or _given(ctx, "time_limit") or _given(ctx, "no_open") or _given(ctx, "keep_snapshot"):
-        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand; also pass --keep-snapshot after `check`")
+        raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
+    if (_given(ctx, "cost_cap") or _given(ctx, "time_limit") or _given(ctx, "no_open") or _given(ctx, "keep_snapshot")
+            or _given(ctx, "agent_backend")):
+        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand; also pass --keep-snapshot and --agent-backend after `check`")
 
 
 def _given(ctx: typer.Context, name: str) -> bool:
@@ -120,10 +137,10 @@ def _given(ctx: typer.Context, name: str) -> bool:
 
 @app.command("check")
 def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
-                     no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False) -> None:
+                     no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False,
+                     agent_backend: AgentBackend = None) -> None:
     """Analyze this Git repository, as bare mentat does."""
-    raise typer.Exit(local_command.run(ctx.obj["state"], cost_cap=cost_cap, seconds=time_limit,
-                                       open_report=not no_open, **({"keep_snapshot": True} if keep_snapshot else {})))
+    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:

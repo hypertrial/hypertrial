@@ -66,6 +66,10 @@ def _safe_path(path: str) -> bool:
             and all(part not in ("", ".", "..", ".git") for part in path.split("/")))
 
 
+def _tokens(value: object) -> str:
+    return str(value) if type(value) is int and value >= 0 else "unknown"
+
+
 def _money(value: object) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return "unknown"
@@ -124,7 +128,8 @@ def render(report: dict) -> str:
     bugs, questions = _dicts(report.get("bugs")), _dicts(report.get("questions"))
     gaps = _dicts(report.get("gaps"))
     stop = _s(report.get("stop"))
-    spend = f"{_money(cost.get('spent'))} of {_money(cost.get('cap'))}"
+    codex = _s(report.get("backend")) == "codex"  # a plan has no dollar cap: show the tokens used instead
+    spend = f"{_tokens(cost.get('tokens'))} tokens" if codex else f"{_money(cost.get('spent'))} of {_money(cost.get('cap'))} cap"
     partial = _s(report.get("status")) == "partial"
 
     def empty(text: str) -> str:  # a partial report did not finish, so an empty section is not a clean result
@@ -148,7 +153,7 @@ def render(report: dict) -> str:
         f"<p class=\"meta\">{commit}</p>",
         f"<p>Status: {_e(report.get('status'))}{f' ({_e(stop)})' if stop else ''}</p>",
         f"<p class=\"meta\">Generated {_e(report.get('generated_at'))}</p>",
-        f"<p class=\"meta\">Spent {spend} cap</p>",
+        f"<p class=\"meta\">{'Used' if codex else 'Spent'} {spend}</p>",
         "</header>",
         f"<section><h2>Verdict</h2><p>{_e(verdict.get('summary'))}</p></section>",
         f"<section><h2>Bugs</h2>{bug_html}</section>",

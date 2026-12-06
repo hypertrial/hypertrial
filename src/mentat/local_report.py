@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import gitio, report_html
+from .autonomy_config import MODEL
 
 SCHEMA_VERSION = 1
 INTENT_LIMIT = 64 * 1024
@@ -112,11 +113,12 @@ def _json_object(text: str) -> bool:
 
 def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: str, uncommitted: bool,
           checkout: Path, snapshot: str, stop: str | None, cost: dict, gaps: list[tuple[str, str]],
-          answers: dict[str, tuple[str, str]], messages: dict[str, str], hosts: Iterable[Path]) -> dict:
+          answers: dict[str, tuple[str, str]], messages: dict[str, str], hosts: Iterable[Path],
+          backend: str = "responses", model: str = MODEL) -> dict:
     """Build the report from the stored session (raw), its bounded projection, and the run's facts.
 
     gaps are (source, summary) pairs from the caller. answers maps a question ID to (answer, digest); messages
-    maps the IDs sent in this run to their feedback.
+    maps the IDs sent in this run to their feedback. backend and model name the agent that made the calls.
     """
     roots = tuple(sorted({str(host) for host in hosts if str(host) not in ("", "/")}, key=len, reverse=True))
 
@@ -219,6 +221,8 @@ def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: st
                f"{_plural(len(unique_gaps), 'gap')}")
     report = {
         "schema_version": SCHEMA_VERSION,
+        "backend": backend,
+        "model": model,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "status": "complete" if complete else "partial",
         "stop": stop,

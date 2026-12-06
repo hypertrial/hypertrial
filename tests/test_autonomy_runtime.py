@@ -1142,3 +1142,93 @@ def test_codex_diagnostics_children_never_carry_api_key_variables(tmp_path: Path
     assert result["codex"]["version"] == "codex-cli 0.159.0"
     assert len(envs) == 2
     assert all(env is not None and "PATH" in env and "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env for env in envs)
+
+
+CODEX_FEATURES = "\n".join(f"{f} stable true" for f in (
+    "shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host"))
+
+
+def codex_probes(monkeypatch, help_text="--ignore-user-config --disable", features=CODEX_FEATURES):
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: help_text if "--help" in argv else features)
+
+
+def test_codex_ready_accepts_a_signed_in_isolated_cli(monkeypatch) -> None:
+    codex_probes(monkeypatch)
+    runtime.codex_ready()
+
+
+def test_codex_ready_names_a_missing_binary_in_one_line(monkeypatch) -> None:
+    def missing(env):
+        raise FileNotFoundError(2, "No such file or directory", "codex")
+    monkeypatch.setattr(runtime, "_codex_login_mode", missing)
+    with pytest.raises(RuntimeError, match="Codex CLI not found") as caught:
+        runtime.codex_ready()
+    assert "\n" not in str(caught.value)
+
+
+def test_codex_ready_refuses_without_chatgpt_sign_in(monkeypatch) -> None:
+    monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: "api key")
+    with pytest.raises(RuntimeError, match="requires ChatGPT sign-in"):
+        runtime.codex_ready()
+
+
+def test_codex_ready_refuses_missing_isolation_switches(monkeypatch) -> None:
+    codex_probes(monkeypatch, help_text="--disable")
+    with pytest.raises(RuntimeError, match="isolation controls unavailable"):
+        runtime.codex_ready()
+
+
+def test_codex_agent_reports_a_missing_binary_as_a_clear_failure(tmp_path: Path, monkeypatch) -> None:
+    def missing(env):
+        raise FileNotFoundError(2, "No such file or directory", "codex")
+    monkeypatch.setattr(runtime, "_codex_login_mode", missing)
+    result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    assert result["status"] == "failed" and result["error"].startswith("Codex CLI not found")
+    assert "cancelled" not in result
+
+
+def test_codex_agent_without_model_omits_the_flag_and_records_the_account_default(tmp_path: Path, monkeypatch) -> None:
+    codex_probes(monkeypatch)
+    calls = []
+    def fake_execute(self, argv, **kwargs):
+        calls.append(argv)
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps({
+            "schema_version": 1, "decision": "accept", "summary": "Reviewed", "requirements": [],
+            "claims": [], "findings": [], "verification_requests": [], "defects": [], "changes": []}))
+        return '{"type":"thread.started","thread_id":"thread"}\n'
+    monkeypatch.setattr(runtime.CodexAgent, "_execute", fake_execute)
+    result = runtime.CodexAgent(model=None).run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    assert result["status"] == "succeeded" and result["model"] == "codex-default" and result["backend"] == "codex"
+    assert "--model" not in calls[0]
+
+
+def test_codex_agent_default_model_is_still_the_pinned_one(tmp_path: Path, monkeypatch) -> None:
+    codex_probes(monkeypatch)
+    calls = []
+    def fake_execute(self, argv, **kwargs):
+        calls.append(argv)
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps({
+            "schema_version": 1, "decision": "accept", "summary": "Reviewed", "requirements": [],
+            "claims": [], "findings": [], "verification_requests": [], "defects": [], "changes": []}))
+        return ""
+    monkeypatch.setattr(runtime.CodexAgent, "_execute", fake_execute)
+    result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    assert result["model"] == "gpt-6.1-terra"
+    assert calls[0][calls[0].index("--model") + 1] == "gpt-6.1-terra"
+
+
+def test_codex_agent_failure_after_cancel_is_marked_cancelled(tmp_path: Path, monkeypatch) -> None:
+    codex_probes(monkeypatch)
+    agent = runtime.CodexAgent(model=None)
+    agent.cancel_all()
+    result = agent.run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    assert result["status"] == "failed" and result["cancelled"] is True
+
+
+def test_codex_agent_failure_without_cancel_is_not_marked_cancelled(tmp_path: Path, monkeypatch) -> None:
+    codex_probes(monkeypatch)
+    def broken(self, argv, **kwargs):
+        raise RuntimeError("codex failed (1): boom")
+    monkeypatch.setattr(runtime.CodexAgent, "_execute", broken)
+    result = runtime.CodexAgent(model=None).run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    assert result["status"] == "failed" and "cancelled" not in result

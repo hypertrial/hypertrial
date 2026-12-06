@@ -78,6 +78,32 @@ The Responses request sets no `max_output_tokens`, so output is limited only by 
 own limit and the job deadline. The deadline is enforced per socket operation for reads: a
 response that trickles slowly can run past the nominal `timeout_seconds`.
 
+## Local analysis
+
+Bare `mentat` and `mentat check` analyze the current Git repository in one bounded session.
+The default backend is Responses with an API key, under a dollar cap (`--cost-cap`, default 2.00).
+
+With `--agent-backend codex` (or `MENTAT_AGENT_BACKEND=codex`) the run uses the Codex CLI under its
+ChatGPT sign-in, and no API key is read. Before the snapshot, Mentat checks once that the CLI is present,
+that its isolation switches exist and that `codex login status` reports a ChatGPT sign-in; any failure is one
+line and exit 2. On Codex, `--cost-cap` is a usage error (exit 2), there is no dollar cap, and only
+`--time` bounds the run. Tokens are the input plus output tokens of each succeeded call's `turn.completed`
+events. A succeeded call with no usage stops the run as unmetered (exit 2). A failed call whose error text
+names a plan usage or rate limit stops new calls: the report is partial with a gap naming the ChatGPT plan
+limit, and the exit code is 3. The terminal summary and `report.html` show tokens used instead of the spend.
+`report.json` records `backend` and `model`; Codex runs record `codex-default`, because local Codex calls
+pass no `--model` (the pinned Responses model is refused for ChatGPT accounts).
+
+Known limitations of the Codex backend:
+
+- Codex reads `AGENTS.md` and `.codex` files in the snapshot and may be steered by them. The Responses backend has no such exposure.
+- The model is the account default and is not echoed, so it is recorded as `codex-default`. Results are not comparable with Responses runs.
+- Plan-limit detection matches error text; other wording ends through the ordinary failure path (exit 2).
+- A failed Codex call reports no tokens, so the total can be understated.
+- Whether `reasoning_output_tokens` is included in `output_tokens` is not established; the total counts `input_tokens + output_tokens` only.
+- Parallel Codex processes share `~/.codex`.
+- Hosted autonomy on Codex pins a model that ChatGPT accounts refuse. This is a separate finding and is not changed here.
+
 ## Inspect prerequisites
 
 ```sh
