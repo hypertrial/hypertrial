@@ -1068,6 +1068,155 @@ def _mapping_facts(snapshot):
     return checkpoints, checks, verification, stops
 
 
+def test_scoped_audit_reviews_each_component_before_advancing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    repo = _mapping_repo(tmp_path, 2, 20)
+    agent = MappingAgent()
+    coordinator, store = _local_audit(tmp_path, monkeypatch, repo, agent)
+    coordinator.audit_scope = SimpleNamespace(
+        paths=("src/file0.py", "src/file1.py"),
+        batches=(("src/file0.py",), ("src/file1.py",)),
+        digest="scope", plan_digest="plan", obligations=(),
+    )
+    snapshot = coordinator.run()
+    generation = [payload for kind, payload in agent.calls if kind == "generate_spec"]
+    assert [payload["targetfiles"] for payload in generation] == [
+        ["src/file0.py", "src/file1.py"], ["src/file1.py"]
+    ]
+    checkpoints, checks, _, _ = _mapping_facts(snapshot)
+    assert len(checkpoints) == 2
+    assert [job["payload"]["target_head"] for job in checks] == checkpoints[-1:]
+    assert len([1 for kind, _ in agent.calls if kind == "review_spec"]) == 4
+    coordinator.run()
+    assert store.snapshot() == snapshot
+
+
+def test_scoped_audit_projects_reviewed_components_from_real_ledger(tmp_path, monkeypatch):
+    from mentat.audit_scope import composition_report, load_scope
+
+    requirement_ids = [str(uuid.uuid4()) for _ in range(3)]
+
+    class ComponentAgent(MappingAgent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "generate_spec":
+                path = repo / ".mentat/fas.json"
+                fas = json.loads(path.read_text())
+                if not job["payload"].get("chunk"):
+                    old_ids = [item["id"] for item in fas["requirements"][:3]]
+                    for index, requirement in enumerate(fas["requirements"][:3]):
+                        requirement.update(id=requirement_ids[index], origin="intended",
+                                           citations=[{"path": "src/file0.py", "revision": revision,
+                                                       "source": "registered fixture"}])
+                    for surface in fas["surfaces"]:
+                        if surface["path"] == "src/file0.py":
+                            surface["requirement_ids"] = [requirement_ids[0], requirement_ids[2]]
+                    spec = repo / "openspec/specs/application/spec.md"
+                    text = spec.read_text()
+                    for old, new in zip(old_ids, requirement_ids, strict=True):
+                        text = text.replace(old, new)
+                    spec.write_text(text)
+                else:
+                    for surface in fas["surfaces"]:
+                        if surface["path"] == "src/file1.py":
+                            surface.update(status="mapped", requirement_ids=[requirement_ids[1]])
+                path.write_text(json.dumps(fas))
+            return result
+
+    repo = _mapping_repo(tmp_path, 2, 20)
+    revision = git(repo, "rev-parse", "HEAD")
+    command = ["python3", "-m", "unittest", "discover"]
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "source_revision": revision,
+        "components": [{"id": "first", "paths": ["src/file0.py"]},
+                       {"id": "second", "paths": ["src/file1.py"]}],
+        "obligations": [
+            {"id": "first", "source": "src/file0.py", "requirement_id": requirement_ids[0],
+             "statement": "Riders board.", "components": ["first"],
+             "depends_on": [], "assumptions": [], "checks": [command]},
+            {"id": "second", "source": "src/file0.py", "requirement_id": requirement_ids[1],
+             "statement": "Riders board.", "components": ["second"],
+             "depends_on": [], "assumptions": [], "checks": [command]},
+            {"id": "boundary", "source": "src/file0.py", "requirement_id": requirement_ids[2],
+             "statement": "Riders board.", "components": ["first", "second"],
+             "depends_on": ["first", "second"], "assumptions": [], "checks": [command]},
+        ],
+    }))
+    scope = load_scope(manifest, source=revision,
+                       paths=["src/file0.py", "src/file1.py"], commands=[command])
+    coordinator, store = _local_audit(tmp_path, monkeypatch, repo, ComponentAgent())
+    coordinator.audit_scope = scope
+    coordinator.run()
+    session = store.trial_session_id()
+    snapshot = store.integration_snapshot(session)
+    report = composition_report(scope, snapshot=snapshot, base=revision, session_id=session, repo=repo)
+    assert [item["status"] for item in report["obligations"]] == ["pass", "pass", "pass"]
+    assert all(item["evidence_id"] for item in report["obligations"])
+
+
+def test_scoped_audit_rejects_new_mapping_outside_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    class OutsideMappingAgent(MappingAgent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "generate_spec":
+                path = repo / ".mentat/fas.json"
+                fas = json.loads(path.read_text())
+                for surface in fas["surfaces"]:
+                    if surface["path"] == "src/file2.py":
+                        surface.update(status="mapped", requirement_ids=[fas["requirements"][0]["id"]])
+                path.write_text(json.dumps(fas))
+            return result
+
+    repo = _mapping_repo(tmp_path, 3, 20)
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, OutsideMappingAgent())
+    coordinator.audit_scope = SimpleNamespace(
+        paths=("src/file0.py", "src/file1.py"), batches=(("src/file0.py",), ("src/file1.py",)),
+        digest="scope", plan_digest="plan", obligations=(),
+    )
+    snapshot = coordinator.run()
+    assert not [event for event in snapshot["events"] if event["kind"] == "fas_reviewed"]
+    assert any("scoped Audit cannot map an undeclared source surface" in finding["summary"]
+               for finding in snapshot["findings"])
+
+
+def test_scoped_audit_rejects_changes_to_approved_source_before_running_checks(tmp_path, monkeypatch):
+    from mentat.audit_scope import load_scope
+
+    repo = _mapping_repo(tmp_path, 1, 20)
+    source = "openspec/specs/application/spec.md"
+    approved = repo / source
+    approved.parent.mkdir(parents=True)
+    approved.write_text("Riders board.\n")
+    git(repo, "add", source)
+    git(repo, "commit", "-qm", "approved source")
+    revision = git(repo, "rev-parse", "HEAD")
+    command = ["python3", "-m", "unittest", "discover"]
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "source_revision": revision,
+        "components": [{"id": "app", "paths": ["src/file0.py", source]}],
+        "obligations": [{
+            "id": "boarding", "source": source, "requirement_id": str(uuid.uuid4()),
+            "statement": "Riders board.", "components": ["app"], "checks": [command],
+            "depends_on": [], "assumptions": [],
+        }],
+    }))
+    agent = MappingAgent()  # Its initial draft rewrites the existing OpenSpec document.
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, agent)
+    coordinator.audit_scope = load_scope(manifest, source=revision, paths=["src/file0.py", source],
+                                         commands=[command])
+    snapshot = coordinator.run()
+    checkpoints, checks, _, _ = _mapping_facts(snapshot)
+    assert not checkpoints and not checks
+    assert any("scoped Audit cannot edit an approved obligation source" in finding["summary"]
+               for finding in snapshot["findings"])
+    assert approved.read_text() == "Riders board.\n"
+
+
 def test_exhausted_mapping_after_accepted_batch_verifies_that_checkpoint(tmp_path, monkeypatch):
     repo = _mapping_repo(tmp_path, files=10, size=44990)
     base = git(repo, 'rev-parse', 'HEAD')

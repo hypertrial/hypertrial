@@ -198,7 +198,7 @@ class Store:
             if self._unresolved_private_dispatch(db):
                 raise ValueError("unresolved private merge dispatch blocks a new session")
             db.execute("INSERT INTO sessions VALUES (?, 'running', ?, ?, ?, ?, ?, ?)", (session_id, repo, base, head, now, deadline, policy_json))
-            self._event(db, session_id, "session_started", {"repo": repo, "base": base, "head": head, "started_at": now, "deadline": deadline, "policy": policy, **({"spec_surface": bootstrap["spec_surface"]} if bootstrap and bootstrap.get("spec_surface") is not None else {}), **({"local_trial": bootstrap["local_trial"]} if bootstrap and bootstrap.get("local_trial") is not None else {})})
+            self._event(db, session_id, "session_started", {"repo": repo, "base": base, "head": head, "started_at": now, "deadline": deadline, "policy": policy, **({"spec_surface": bootstrap["spec_surface"]} if bootstrap and bootstrap.get("spec_surface") is not None else {}), **({"local_trial": bootstrap["local_trial"]} if bootstrap and bootstrap.get("local_trial") is not None else {}), **({"audit_scope_digest": bootstrap["audit_scope_digest"], "audit_plan_digest": bootstrap["audit_plan_digest"]} if bootstrap and bootstrap.get("audit_scope_digest") is not None else {})})
             if bootstrap is not None:
                 self._event(db, session_id, "authority_pinned", {"digest": bootstrap["authority_digest"]})
                 self._event(db, session_id, "toolchain_pinned", {"identity": bootstrap["tool_identity"]})

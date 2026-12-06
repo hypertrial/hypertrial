@@ -77,10 +77,11 @@ TimeLimit = Annotated[
 ]
 NoOpen = Annotated[bool, typer.Option("--no-open", help="Do not open the local analysis report in a browser.")]
 KeepSnapshot = Annotated[bool, typer.Option("--keep-snapshot", help="Keep this local snapshot.")]
+AuditScope = Annotated[Path | None, typer.Option("--audit-scope", help="Use a reviewed module scope for local Audit.")]
 
 
 def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open: bool, keep_snapshot: bool,
-                  agent_backend: str | None) -> int:
+                  agent_backend: str | None, audit_scope: Path | None = None) -> int:
     """Run the local analysis on the selected backend; Codex is a plan with no dollar cap, so --cost-cap is refused."""
     try:
         backend = selected_backend(agent_backend)
@@ -89,8 +90,8 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
     return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
-                             open_report=not no_open, backend=backend,
-                             **({"keep_snapshot": True} if keep_snapshot else {}))
+                             open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot,
+                             audit_scope=audit_scope)
 
 
 def _version(value: bool) -> None:
@@ -138,9 +139,9 @@ def _given(ctx: typer.Context, name: str) -> bool:
 @app.command("check")
 def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
                      no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False,
-                     agent_backend: AgentBackend = None) -> None:
+                     agent_backend: AgentBackend = None, audit_scope: AuditScope = None) -> None:
     """Analyze this Git repository, as bare mentat does."""
-    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
+    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend, audit_scope))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:

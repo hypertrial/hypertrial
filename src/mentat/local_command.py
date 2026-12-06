@@ -297,6 +297,34 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
             "head": before[0].decode().strip(), "uncommitted": bool(before[1])}
 
 
+def _scope_inputs(source: Path, checkout: Path, snapshot: dict) -> tuple[list[str], list[list[str]]]:
+    """Use only regular committed source files that survived snapshot capture."""
+    if snapshot["uncommitted"]:
+        raise ValueError("a scoped Audit requires a clean committed source checkout")
+    listing = _git(source, "ls-tree", "-r", "-z", snapshot["head"], env=gitio.git_env())
+    paths = []
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        metadata, raw_path = entry.split(b"\t", 1)
+        mode = metadata.split(b" ", 1)[0]
+        if mode not in (b"100644", b"100755"):
+            continue
+        name = os.fsdecode(raw_path)
+        path = checkout / name
+        if not _symlinked_parent(checkout, name) and not path.is_symlink() and path.is_file():
+            paths.append(name)
+    config = validate_config(json.loads((checkout / _CONFIG).read_text()))
+    commands = []
+    seen = set()
+    for argv in [*config["local_checks"], *config["worker_checks"]]:
+        key = tuple(argv)
+        if key not in seen:
+            seen.add(key)
+            commands.append(argv)
+    return paths, commands
+
+
 class _CostCap:
     """Meters each agent call against the dollar cap on Responses, or counts its tokens on Codex, which has no cap.
     Any stop is reported by its reason."""
@@ -468,7 +496,7 @@ def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) 
 
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
-             backend: str = "responses") -> int:
+             backend: str = "responses", audit_scope: Path | None = None) -> int:
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
@@ -494,6 +522,17 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         store = private_store(run / "state", repo)
         snapshot = _snapshot(toplevel, repo, seconds)
         local_retention.size(repo)  # refuse an oversized staged repository before any model calls
+        scope = None
+        if audit_scope is not None:
+            from .audit_scope import load_scope
+
+            paths, commands = _scope_inputs(toplevel, repo, snapshot)
+            scope = load_scope(audit_scope, source=snapshot["head"], paths=paths, commands=commands)
+            fd = os.open(run / "audit-scope.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(scope.document)
+                stream.flush()
+                os.fsync(stream.fileno())
     except BaseException:
         with local_retention.locked(cache):
             shutil.rmtree(run)
@@ -511,14 +550,34 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     messages: dict[str, str] = {}
     retained_questions: list[dict] = []
     hosts = (toplevel, root, run, repo, Path.home())
+    composition_written = False
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
+        nonlocal composition_written
         limit = [("spend", "ChatGPT plan usage or rate limit reached; no further model calls were made")] if meter.plan_limited else []
         with local_retention.locked(cache):
-            return _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
-                                 head=snapshot["head"], uncommitted=snapshot["uncommitted"],
-                                 meter=meter, stop=stop, gaps=[*gaps, *limit], answers=answers, messages=messages,
-                                 hosts=hosts, retained_questions=retained_questions, backend=backend)
+            written = _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
+                                    head=snapshot["head"], uncommitted=snapshot["uncommitted"],
+                                    meter=meter, stop=stop, gaps=[*gaps, *limit], answers=answers, messages=messages,
+                                    hosts=hosts, retained_questions=retained_questions, backend=backend)
+            if scope is not None:
+                try:
+                    from .audit_scope import write_composition
+
+                    session_id = None
+                    raw = {}
+                    try:
+                        session_id = store.trial_session_id()
+                        if session_id is not None:
+                            raw = store.integration_snapshot(session_id)
+                    except Exception:  # an unavailable ledger cannot establish a composition result
+                        pass
+                    write_composition(run / "composition.json", scope, snapshot=raw,
+                                      base=snapshot["base"], session_id=session_id, repo=repo)
+                    composition_written = True
+                except Exception as exc:
+                    typer.echo(f"mentat: composition evidence not written: {_describe(exc)}", err=True)
+            return written
 
     def expire() -> None:
         timed_out.set()
@@ -540,7 +599,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity,
-                                  mapping_share_spent=meter.mapping_share_spent)
+                                  mapping_share_spent=meter.mapping_share_spent,
+                                  **({"audit_scope": scope} if scope is not None else {}))
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()
@@ -571,6 +631,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         raise
     wrote, page = write_report(_stop_reason(code, session["status"], meter, interrupted=interrupted.is_set(),
                                             timed_out=timed))
+    if scope is not None and not composition_written and code == 0:
+        code = 2
     if wrote and code == 0 and not meter.report()["in_flight"]:
         with local_retention.locked(cache):
             if _retention_settled(store, coordinator, session["id"]):
@@ -588,6 +650,9 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     for gap in snapshot["gaps"]:
         typer.echo(f"Gap: {gap}")
     typer.echo(f"State: {run}")
+    if composition_written:
+        typer.echo(f"Composition evidence: {run / 'composition.json'}")
+        typer.echo(f"Audit scope: {run / 'audit-scope.json'}")
     if wrote:
         typer.echo("Report: .mentat/report.json")
     if page:
@@ -690,12 +755,11 @@ def _describe(exc: BaseException) -> str:
 
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
-        backend: str = "responses") -> int:
+        backend: str = "responses", audit_scope: Path | None = None) -> int:
     """Analyze the current repository and return the process exit code. Codex runs have no cost cap."""
     try:
-        if keep_snapshot:
-            return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=True, backend=backend)
-        return _analyze(state, cost_cap, seconds, open_report, backend=backend)
+        return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
+                        backend=backend, audit_scope=audit_scope)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

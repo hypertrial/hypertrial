@@ -1304,6 +1304,125 @@ def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
     assert recorded == [(tmp_path, 0.5, 600, True, "responses")]
 
 
+def test_check_passes_the_opt_in_scope_to_local_analysis(home, tmp_path, monkeypatch):
+    calls = []
+
+    def fake(state, **options):
+        calls.append((state, options))
+        return 0
+
+    monkeypatch.setattr(local_command, "run", fake)
+    scope = tmp_path / "scope.json"
+    result = runner.invoke(app, ["check", "--audit-scope", str(scope)])
+    assert result.exit_code == 0, result.output
+    assert calls[0][1]["audit_scope"] == scope
+    assert runner.invoke(app, ["--audit-scope", str(scope)]).exit_code != 0
+
+
+def test_scope_inputs_use_captured_regular_committed_files_and_effective_checks(project, tmp_path):
+    (project / "large.bin").write_bytes(b"x" * (local_command._MAX_FILE_BYTES + 1))
+    (project / "link").symlink_to("app.py")
+    git(project, "add", "large.bin", "link")
+    git(project, "commit", "-qm", "tracked secret and symlink")
+    target = tmp_path / "snap"
+    target.mkdir(mode=0o700)
+    snapshot = local_command._snapshot(project, target, 1800)
+    paths, commands = local_command._scope_inputs(project, target, snapshot)
+    assert {"app.py", "Makefile"} <= set(paths)
+    assert "large.bin" not in paths and "link" not in paths
+    assert commands == [["make", "check"]]
+    assert snapshot["head"] == git(project, "rev-parse", "HEAD").strip()
+
+
+def test_scoped_audit_rejects_dirty_checkout_before_agent_calls(project, home, tmp_path, monkeypatch, capsys):
+    (project / "app.py").write_text("print('changed')\n")
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=tmp_path / "scope.json")
+    assert code == 2
+    assert "clean committed source checkout" in capsys.readouterr().err
+
+
+def test_scoped_audit_rejects_wrong_source_before_agent_calls(project, home, tmp_path, monkeypatch, capsys):
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1,
+        "source_revision": "0" * 40,
+        "components": [{"id": "app", "paths": ["app.py"]}],
+        "obligations": [{
+            "id": "behavior", "source": "app.py", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file)
+    assert code == 2
+    assert "source revision does not match" in capsys.readouterr().err
+
+
+def test_scoped_audit_writes_incomplete_composition_when_controller_fails(project, home, tmp_path, monkeypatch):
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1,
+        "source_revision": git(project, "rev-parse", "HEAD").strip(),
+        "components": [{"id": "app", "paths": ["app.py"]}],
+        "obligations": [{
+            "id": "behavior", "source": "app.py", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    scopes = []
+
+    class FailedCoordinator:
+        def __init__(self, repo, store, meter, worker, github, *, audit_scope, **kwargs):
+            self.stop = threading.Event()
+            self.session_id = None
+            scopes.append(audit_scope)
+
+        def run(self):
+            raise ValueError("controller stopped before checkpoint")
+
+    monkeypatch.setattr(local_command, "Coordinator", FailedCoordinator)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = home / "state"
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert scopes[0].source == git(project, "rev-parse", "HEAD").strip()
+    artifacts = list(state.rglob("composition.json"))
+    assert len(artifacts) == 1
+    composition = json.loads(artifacts[0].read_text())
+    assert composition["source_revision"] == scopes[0].source
+    assert composition["session_id"] is None
+    assert composition["obligations"][0]["status"] == "incomplete"
+    retained_scope = artifacts[0].parent / "audit-scope.json"
+    assert retained_scope.read_bytes() == scopes[0].document
+    assert stat.S_IMODE(retained_scope.stat().st_mode) == 0o600
+
+
+def test_scoped_audit_passes_validated_scope_into_real_local_coordinator(project, home, tmp_path, monkeypatch):
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1,
+        "source_revision": git(project, "rev-parse", "HEAD").strip(),
+        "components": [{"id": "app", "paths": ["app.py"]}],
+        "obligations": [{
+            "id": "behavior", "source": "app.py", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = home / "state"
+    local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=scope_file)
+    artifacts = list(state.rglob("composition.json"))
+    assert len(artifacts) == 1
+    result = json.loads(artifacts[0].read_text())
+    assert result["session_id"] is not None
+    assert result["scope_digest"] and result["check_plan_digest"]
+    assert result["source_revision"] == git(project, "rev-parse", "HEAD").strip()
+    assert result["obligations"][0]["status"] == "incomplete"
+
+
 def test_root_flags_apply_to_bare_mentat(home, recorded):
     result = runner.invoke(app, ["--cost-cap", "3", "--time", "120"])
     assert result.exit_code == 0, result.output

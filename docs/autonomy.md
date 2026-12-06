@@ -107,6 +107,18 @@ Known limitations of the Codex backend:
 - Parallel Codex processes share `~/.codex`.
 - Codex CLI 0.153.4 refuses the pinned model for ChatGPT accounts and 0.174.0 accepts it, for local and hosted Codex alike.
 
+## Module-scoped local Audit
+
+Run `mentat check --audit-scope PATH` from a clean Git checkout to use a
+reviewed module scope. The manifest selects source groups and native
+obligations. Mentat still inventories the whole repository and reports
+unexamined paths. The flag is optional.
+
+The private run directory contains `audit-scope.json` and
+`composition.json`. Read the obligations in `composition.json` for
+scoped outcomes. A complete run report can still contain evidence gaps.
+See the [manifest and outcome contract](specifications/local-audit-composition.md).
+
 ## Inspect prerequisites
 
 ```sh
