@@ -305,7 +305,8 @@ neither has blocked a run.
 
 5. **Generator deferral over a suspected defect.** Decided: a verification
    generator deferral that names a defect on an accepted requirement is
-   nominated for reproduction, as a reviewer deferral is. Not yet implemented.
+   nominated for reproduction, as a reviewer deferral is. Implemented in
+   [generator deferral reproduction](local-audit-generator-deferral-reproduction.md).
 6. **Bounding generated verification.** Worker-call timing and failure
    isolation are done (see the diagnosis above). Decided for the rest: a check
    the generator adds stays a gate for its own proposal; the finding names the

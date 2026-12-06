@@ -175,7 +175,12 @@ pytest case on the original application snapshot. Two independent reviewers must
 approve the artifact. If at least one reviewer requests a correction and neither
 defers, Mentat gives the author one more round with both review summaries and
 requires a fresh pair of approvals. A question about intended behavior stays
-open for the owner. Original decisions remain visible. A native test file stays
+open for the owner. Original decisions remain visible. A verification generation
+that defers with a defect on a requirement of the accepted checkpoint is nominated the
+same way, once per generator job, including a retry round that generated from its own
+proposal. Its changes and command requests stay discarded, and a reproduction returned
+under that generator's author id is refused; author ids are per call, so this catches only
+a reused id. A native test file stays
 in a disposable commit, and the
 isolated worker runs the case through a Mentat-owned adapter. A failure from the
 selected test assertion or a standard `unittest` assertion helper can become a
