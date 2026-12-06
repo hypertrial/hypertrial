@@ -648,6 +648,96 @@ by the two deferrals that are not listed as questions. Passing needs either
 those two engine fixes and one more self-audit, or an owner reading of items 3
 and 5 that accepts this run.
 
+## Repeat on the Codex backend with one guest command at a time
+
+Engine `8c6593b` (code identical to the gated `4b6f0e5`,
+[`one-guest-command-and-deferral-questions.md`](one-guest-command-and-deferral-questions.md)).
+Both runs on 2026-12-06, Codex backend, Codex CLI 0.174.0, every model call
+recorded as `gpt-6.1-terra` on `codex`.
+
+### Titanic
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: gap findings |
+| Accepted specification | one revision, two distinct reviewers |
+| Configured checks | passed in the worker on the accepted revision, in both rounds |
+| Verification | no deferral |
+| Jobs | 12 succeeded, none failed; one generation attempt was rejected by output validation and succeeded on its second attempt |
+| Verdict in the report | 0 confirmed bugs, 0 questions, 1 gap |
+| Usage, time | 993,072 tokens in 11 calls, none failed or unmetered, 319 s |
+
+### Mentat self-audit
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: deferred decisions, gap findings |
+| Accepted specification | seven checkpoints, each accepted by two distinct reviewers; a later candidate got one accept and one deferral |
+| Mapping | ended early; 354 tracked paths not mapped |
+| Configured checks on the latest checkpoint | `scripts/verify`, `scripts/check-autonomy-package` and `scripts/verify-worker` passed in both rounds; the Audit's own configured-checks evidence is `passed` |
+| Verification | nine deferrals (one specification review, eight final-source reviews), none naming a defect |
+| Jobs | 42 succeeded, none failed |
+| Verdict in the report | 0 confirmed bugs, 9 questions, 4 gaps |
+| Usage, time | 5,847,539 tokens in 39 calls, none failed or unmetered, 1,225 s |
+
+Both fixes are shown on this run. The worker VM's journal has no memory kill
+for the period, and each guest unit started only after the one before it had
+ended; the two copies of `scripts/verify` peaked at 3.2 GiB and 3.1 GiB one
+after the other. The nine deferrals map one to one to the nine report
+questions, and the ten open ledger findings to the four report gaps.
+
+### Verdicts
+
+| Item | Titanic | Self-audit |
+|---|---|---|
+| 1 | pass | pass |
+| 2 | pass | pass: the latest accepted checkpoint has both reviewers; a later candidate was not accepted |
+| 3 | pass | pass, in both rounds |
+| 4 | pass: `blocked_by` allowed, no failed job | pass: `blocked_by` allowed, no failed job |
+| 5 | pass, with no deferral | pass: no defect named, nine deferrals listed as nine questions |
+| 6 | pass | pass |
+
+**Both runs converged** under the criterion as it has been applied to every
+run recorded above. This is the first converged self-audit, and with the
+application run on the same engine it meets the standalone exit test on the
+Codex backend, subject to the owner confirming the three readings below.
+
+### Independent verification
+
+A verifier that saw only the criterion and the two run folders confirmed
+every fact above from the ledgers. Asked to be strict, it marked three
+readings on which the verdicts depend. Each is the reading used for the
+earlier runs in this file:
+
+1. Item 2 is met by a revision that both reviewers accepted, even when a
+   later candidate in the same run was not accepted. The self-audit's checks
+   and verification ran on the accepted one.
+2. Item 4's "failed job" means a job whose final status is `failed`. In the
+   application run one attempt of a generation job was rejected and the job
+   then succeeded.
+3. Item 4's unresolved claims are those the engine reports (`blocked_by` and
+   the formal-gaps event). The raw claim rows stay `unattempted` while the
+   projection shows the claim established from its `proved` source-proof
+   evidence.
+
+Its other observations, none fixed here: job rows carry no worker id although
+the claim events do; the session head stays at the session base; the raw
+requirement rows stay `unattempted`; `worker_call_started` is logged before a
+call waits for the guest, so logged call intervals overlap although the guest
+commands do not.
+
+### Caveats
+
+- Each configuration ran once. The three self-audits on this backend made 45,
+  14 and 39 calls, so depth varies from run to run.
+- The application run is shallow: no deferral, no reproduction, and the bug
+  confirmed on engine `64361ea` was not found on this backend.
+- The self-audit mapped 36 of 390 tracked paths before mapping ended early.
+- These runs are on the Codex backend. No run on the Responses backend has
+  been made since `b427e0c`; the API budget is spent.
+
 ## Open decisions
 
 Decisions 2, 3, 5 and 6 were settled on 2026-12-05, decisions 1 and 7 on
@@ -735,3 +825,6 @@ there export it. No further API run is approved: the API budget is spent.
 
 Retained evidence for the repeat on `fa83851` is under
 `reports/verify-logs/2026-12-06-codex-fa83851/` (`titanic` and `self-audit`).
+
+Retained evidence for the runs on `8c6593b` is under
+`reports/verify-logs/2026-12-06-codex-8c6593b/` (`titanic` and `self-audit`).
