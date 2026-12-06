@@ -60,9 +60,11 @@ entry. Reviewers reported "no cited content or continuity evidence is supplied f
   recorded as a gap.
 - Paths and revisions. A document citation is registered through `cited_record`, so its path is normalized exactly as
   a FAS citation's path is (`src.py:12` becomes `src.py`). Only the `revision` field and the phrase
-  `task input revision <40-hex>` in `source` carry authority. Two revisions for one normalized path, whether from
-  two citations or a conflicting `source` phrase, make that path one `unverified` entry with
-  `malformed or ambiguous citation revision`.
+  `task input revision <40-hex>` in `source` carry authority. One citation whose `source` phrase names a
+  different revision than its `revision` field is one `unverified` entry with
+  `malformed or ambiguous citation revision`. Two citations of one normalized path at different revisions are each
+  judged on their own (changed 2026-12-06, see `docs/specifications/document-citation-revisions.md`; before that they
+  were collapsed into one such `unverified` entry).
 - Registration loads no file. Document citations are registered with `reserve=False` after FAS and surface citations,
   so FAS always takes the reference budget first. A duplicate (path, revision) is skipped. When the 64-reference limit
   is reached, each remaining specification document gets one gap entry with reason
