@@ -91,7 +91,7 @@ On Codex, `--cost-cap` is a usage error (exit 2), there is no dollar cap, and on
 events. A succeeded call with no usage stops the run as unmetered (exit 2). A failed call whose error text
 names a plan usage or rate limit stops new calls: the report is partial with a gap naming the ChatGPT plan
 usage or rate limit, and the exit code is 3. An unmetered call (exit 2) takes precedence over a plan limit (exit 3).
-Failure text shown in the terminal is redacted for keys and bearer tokens and cut to 300 characters.
+Codex failure text is redacted before it is shown, stored or returned to the coordinator (keys, bearer tokens, JWTs and the values of token JSON fields) and cut to 300 characters. The stop reason is "ChatGPT plan usage or rate limit reached".
 The terminal summary and `report.html` show tokens used instead of the spend.
 `report.json` records `backend` and `model`; Codex runs record `codex-default`, because local Codex calls
 pass no `--model` (the pinned Responses model is refused for ChatGPT accounts). The snapshot's workspace
@@ -103,6 +103,7 @@ Known limitations of the Codex backend:
 - Codex reads `AGENTS.md` and `.codex` files in the snapshot and may be steered by them. The Responses backend has no such exposure.
 - The model is the account default and is not echoed, so it is recorded as `codex-default`. Results are not comparable with Responses runs.
 - Plan-limit detection matches error text; other wording ends through the ordinary failure path (exit 2).
+- A ChatGPT login status that mentions an API key anywhere is refused: the login check matches "api key" first, so it fails closed.
 - A failed Codex call reports no tokens, so the total can be understated.
 - Whether `reasoning_output_tokens` is included in `output_tokens` is not established; the total counts `input_tokens + output_tokens` only.
 - Parallel Codex processes share `~/.codex`.

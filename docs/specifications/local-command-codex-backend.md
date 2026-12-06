@@ -37,9 +37,11 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
   Responses.
 - A failed call whose error text names a plan usage limit or rate limit stops
   new calls; the report is partial with a gap naming the ChatGPT plan usage or
-  rate limit; exit 3. An unmetered call (exit 2) takes precedence over a plan
-  limit. Failure text shown in the terminal is redacted for keys and bearer
-  tokens and cut to 300 characters.
+  rate limit; exit 3. The stop reason is the same words, "ChatGPT plan usage or
+  rate limit reached". An unmetered call (exit 2) takes precedence over a plan
+  limit. Codex failure text is redacted before it is shown, stored or returned
+  to the coordinator (keys, bearer tokens, JWTs and the values of token JSON
+  fields) and cut to 300 characters.
 - A call cut short by stop or Ctrl-C carries `cancelled: true` and is counted as
   cancelled, not failed.
 - Output: the terminal summary and `report.html` show tokens used instead of
@@ -65,6 +67,8 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
 
 - Codex reads `AGENTS.md` and `.codex` files in the snapshot and may be steered
   by them. The Responses backend has no such exposure.
+- A ChatGPT login status that mentions an API key anywhere is refused: the
+  login check matches "api key" first, so it fails closed.
 - The model is the account default and is not echoed, so it is recorded as
   `codex-default`. Results are not comparable with Responses runs.
 - Plan-limit detection matches error text; other wording ends through the

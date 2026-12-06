@@ -40,10 +40,20 @@ _MAX_CAPTURE_ENTRIES = 16_384
 _SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
                  "credentials*.json*", ".npmrc", ".pypirc", ".netrc", "*.p12", "*.pfx")
 _SECRET_EXEMPT = re.compile(r"\.(example|sample|template)(\.json)?$")
-_PLAN_LIMIT = "ChatGPT plan usage limit reached"
+_PLAN_LIMIT = "ChatGPT plan usage or rate limit reached"
 # shortcut: a Codex failure counts as a plan limit when its error text says so, so other wording ends the run as an ordinary failure (exit 2); upgrade when Codex reports the limit as a structured error.
 _PLAN_LIMIT_TEXT = re.compile(r"usage limit|rate limit", re.IGNORECASE)
-_CODEX_SECRET = re.compile(r"sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+", re.IGNORECASE)  # Codex error text is shown; keys and tokens are not
+# Codex error text is shown and stored; keys, bearer tokens and token fields are not. Only the value of a JSON field is redacted.
+_CODEX_SECRET = re.compile(
+    r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|Bearer\s+\S+"
+    r"|(?P<key>\"(?:access_token|refresh_token|id_token|api_key|authorization)\")\s*:\s*\"[^\"]*\"", re.IGNORECASE)
+
+
+def _shown(text: object) -> str:
+    """Codex failure text as it may be shown or stored: secrets redacted, at most 300 characters."""
+    return _CODEX_SECRET.sub(lambda m: f'{m["key"]}: "[redacted]"' if m["key"] else "[redacted]", str(text))[:300]
 
 
 def _git(cwd: Path, *args: str, env: dict[str, str]) -> bytes:
@@ -335,7 +345,11 @@ class _CostCap:
             except ValueError:
                 cost, reason = 0, "usage not reported"
         self._settle(cost, reason, result)
-        return result if reason is None else self._refused(reason)
+        if reason is not None:
+            return self._refused(reason)
+        if self._codex and result.get("status") != "succeeded":  # the coordinator stores this error as a finding
+            return {**result, "error": _shown(result.get("error", ""))}
+        return result
 
     def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
         with self._idle:
@@ -349,9 +363,7 @@ class _CostCap:
                 self.failed += 1
                 if self.first_error is None:
                     error = " ".join(str((result or {}).get("error") or reason or "model call failed").split())
-                    if self._codex:
-                        error = _CODEX_SECRET.sub("[redacted]", error)[:300]
-                    self.first_error = error
+                    self.first_error = _shown(error) if self._codex else error
             else:
                 self.succeeded += 1
             if reason is not None:

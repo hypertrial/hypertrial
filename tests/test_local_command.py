@@ -218,7 +218,7 @@ def test_codex_plan_limit_stops_new_calls_and_exits_three(error):
     assert call(meter)["status"] == "failed"
     assert stops == [True] and meter.plan_limited
     refused = call(meter)
-    assert refused == {"status": "failed", "error": "ChatGPT plan usage limit reached", "events": [],
+    assert refused == {"status": "failed", "error": "ChatGPT plan usage or rate limit reached", "events": [],
                        "session_id": None, "model": "codex-default", "backend": "codex"}
     assert agent.calls == 1
     assert local_command._verdict("blocked", meter, interrupted=False, timed_out=False) == (3, None)
@@ -235,6 +235,43 @@ def test_cancelled_codex_call_is_counted_as_cancelled_not_failed():
                                    stopping=lambda: True)
     call(meter)
     assert meter.report()["cancelled"] == 1 and meter.report()["failed"] == 0
+
+
+def test_codex_result_returned_to_the_coordinator_carries_no_secret_and_is_bounded():
+    error = "Authorization: Bearer abc.def.ghi failed with key sk-abc12345 " + "detail " * 100
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    returned = call(meter)
+    assert returned["status"] == "failed" and returned["backend"] == "codex"
+    assert "abc.def.ghi" not in returned["error"] and "sk-abc12345" not in returned["error"]
+    assert len(returned["error"]) <= 300
+
+
+def test_codex_redaction_respects_a_word_boundary():
+    text = "risk-management and disk-sk-x are unchanged"
+    meter, _, _ = codex_meter_with(lambda: codex_failed(text))
+    assert call(meter)["error"] == text and meter.first_error == text
+
+
+def test_codex_redacts_jwt_and_json_quoted_secrets_and_keeps_their_keys():
+    error = 'token eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl and {"access_token": "tok_12345", "model": "gpt"}'
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    returned = call(meter)["error"]
+    assert "eyJhbGciOiJI" not in returned and "tok_12345" not in returned
+    assert '"access_token": "[redacted]"' in returned and '"model": "gpt"' in returned
+
+
+def test_codex_failure_text_stays_out_of_the_terminal_report_and_state(project, home, tmp_path, monkeypatch, capsys):
+    secrets = ("abc.def.ghi", "sk-abc12345")
+    use_codex(monkeypatch, lambda: codex_failed("Authorization: Bearer abc.def.ghi and sk-abc12345 rejected"))
+    state = tmp_path.resolve() / "state"
+    code = local_command.run(state, cost_cap=None, seconds=1800, backend="codex")
+    out, err = capsys.readouterr()
+    assert code == 2, out + err
+    for path in [*(project / ".mentat").iterdir(), *state.rglob("*")]:
+        if path.is_file():
+            content = path.read_bytes()
+            assert not any(secret.encode() in content for secret in secrets), path.name
+    assert not any(secret in out + err for secret in secrets)
 
 
 def test_codex_failure_text_is_redacted_and_bounded_before_it_is_shown():
@@ -271,9 +308,9 @@ def test_codex_plan_limit_run_exits_three_with_a_partial_report_and_a_gap(projec
     code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
     out, err = capsys.readouterr()
     assert code == 3, out + err
-    assert "Stopped: ChatGPT plan usage limit reached" in out
+    assert "Stopped: ChatGPT plan usage or rate limit reached" in out
     report = json.loads((project / ".mentat" / "report.json").read_text())
-    assert report["status"] == "partial" and report["stop"] == "ChatGPT plan usage limit reached"
+    assert report["status"] == "partial" and report["stop"] == "ChatGPT plan usage or rate limit reached"
     assert {"source": "spend", "summary": "ChatGPT plan usage or rate limit reached; no further model calls were made"} in report["gaps"]
 
 
