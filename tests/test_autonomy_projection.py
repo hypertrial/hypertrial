@@ -216,3 +216,4 @@ def test_sk_prefix_is_a_secret_only_at_a_word_start():
 
     assert not private_text("Review task-level and risk-free changes")
     assert private_text("key sk-ab is in use") and private_text("KEY SK-AB12 is in use")
+    assert private_text("KEY_sk-ab12") and private_text("x-sk-ab12") and private_text("api-key-sk-proj-ab12")

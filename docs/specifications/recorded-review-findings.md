@@ -8,9 +8,9 @@ unfixed. The owner asked for them to be fixed. One specification, one change.
 ## Intended behavior
 
 1. **Projection secret pattern.** In `autonomy_projection._SECRET` the `sk-`
-   alternative matches only when `sk-` is not preceded by a letter, digit,
-   `_` or `-`. "task-level" and "risk-free" no longer make the projection drop
-   a summary; `sk-` followed by key characters at a word start is still
+   alternative matches only when `sk-` is not preceded by a letter or digit.
+   "task-level" and "risk-free" no longer make the projection drop a summary;
+   `sk-` at a word start or after `_` or `-` (`KEY_sk-…`, `x-sk-…`) is still
    dropped, whatever its length. The other alternatives are unchanged.
 2. **A deferral that cannot be shown.** In `local_report.build`, a `defer`
    decision with no `statement` and no `summary` string (the projection
@@ -25,7 +25,10 @@ unfixed. The owner asked for them to be fixed. One specification, one change.
 5. **Two documents citing the same file revision.** `document_references`
    records every specification document that wrote a citation key, not only
    the first. When document citations are dropped for the context budget,
-   each of those documents gets its gap row.
+   each of those documents gets its gap row. The controller's citation
+   registration returns the key it targeted, so a later document is credited
+   even when it writes the citation differently (a line anchor, a malformed
+   revision).
 6. **No silent drop.** When neither the document entries nor the
    per-document gap rows fit the context limit, `attach_document_entries`
    tries one gap row for all documents together (path `openspec/specs`,

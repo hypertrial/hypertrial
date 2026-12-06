@@ -248,13 +248,15 @@ def staged_citation_feedback(repo: Path, staged: list[str]) -> str | None:
     return None
 
 
-def document_references(included: dict[str, str], references: set, cite: Callable[..., None]) -> dict[tuple, tuple[str, ...]]:
+def document_references(included: dict[str, str], references: set,
+                        cite: Callable[..., tuple[str, str | None, str | None] | None]) -> dict[tuple, tuple[str, ...]]:
     """Register citations written in included OpenSpec specifications without loading any file.
 
-    cite registers one citation without reserving its file, normalizing its path as cited_record does. Returns
-    each key this call added, mapped to every specification that wrote it, in the order they were read. A key
-    that FAS or surface citations already hold keeps their continuity rules and is not returned. Several revisions
-    for one normalized path are each registered and judged on their own, as FAS citations are.
+    cite registers one citation without reserving its file, normalizing its path as cited_record does, and returns
+    the key it registered (None when it registered nothing; the keys it newly added are then attributed instead).
+    Returns each key this call added, mapped to every specification that wrote it, in the order they were read. A
+    key that FAS or surface citations already hold keeps their continuity rules and is not returned. Several
+    revisions for one normalized path are each registered and judged on their own, as FAS citations are.
     """
     added: dict[tuple, tuple[str, ...]] = {}
 
@@ -279,19 +281,26 @@ def document_references(included: dict[str, str], references: set, cite: Callabl
             for reason in dict.fromkeys(gaps):
                 mark((spec_path, None, reason), spec_path)
             for citation in citations:
-                key = (citation["path"], citation["revision"], None)
-                if key in references:
-                    cite_again(key, spec_path)
+                raw = (citation["path"], citation["revision"], None)
+                if raw in references:  # held as written, so no normalization is needed
+                    cite_again(raw, spec_path)
                     continue
                 if len(references) >= CITED_REFERENCE_LIMIT:
                     mark((citation["path"], None, "document citations beyond the reference limit are not evaluated"), spec_path)
                     continue
                 before = set(references)
+                key = None
                 try:
-                    cite(citation, reserve=False)
+                    key = cite(citation, reserve=False)
                 except ValueError:
                     mark((citation["path"], None, "unsafe citation path"), spec_path)
-                added.update({new: (spec_path,) for new in references - before})
+                fresh = references - before
+                # a normalized key may already be held: the same file, or the same malformed revision, cited again
+                for new in ({key} if key is not None else fresh):
+                    if new in fresh:
+                        added[new] = (spec_path,)
+                    else:
+                        cite_again(new, spec_path)
     return added
 
 

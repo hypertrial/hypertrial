@@ -925,6 +925,39 @@ def test_overflowing_document_rows_become_one_gap_in_a_real_context(history, tmp
         'document citations dropped: context budget']
 
 
+def _write_spec(repo, name, citations):
+    spec = repo / 'openspec/specs' / name / 'spec.md'
+    spec.parent.mkdir(parents=True, exist_ok=True)
+    spec.write_text('Observed behaviour.\n' + ''.join(f'- `{json.dumps(c)}`\n' for c in citations))
+
+
+@pytest.mark.parametrize('first_path, first_rev, second_path, second_rev', [
+    ('src.py', 'full', 'src.py#L1', 'full'),  # an anchored path normalizes to the key the first document registered
+    ('src.py', 'short', 'src.py', 'shorter'),  # two malformed revisions normalize to one key
+])
+def test_a_later_document_citing_a_registered_key_gets_its_gap_row(history, tmp_path, monkeypatch,
+                                                                   first_path, first_rev, second_path, second_rev):
+    from mentat import autonomy_spec_scope
+
+    repo, _, old, _ = history
+    revisions = {'full': old, 'short': old[:12], 'shorter': old[:10]}
+    payload = _eligible(old, old)
+    _write_spec(repo, 'app', [{'path': f'missing{i}.md', 'revision': old} for i in range(4)]
+                + [{'path': first_path, 'revision': revisions[first_rev]}])
+    _write_spec(repo, 'other', [{'path': second_path, 'revision': revisions[second_rev]}])
+    head = commit(repo, 'two specifications cite one file')
+    with monkeypatch.context() as patched:
+        patched.setattr(autonomy_spec_scope, 'document_references', lambda *args, **kwargs: {})
+        without = context(repo, tmp_path, head, payload)
+    base_size = len(json.dumps({key: value for key, value in without.items() if key != 'cited_source_continuity'},
+                               ensure_ascii=True))
+    # The five document rows (about 340 bytes each) overflow this limit; the two per-document gap rows (about 320 bytes each) fit.
+    monkeypatch.setattr(autonomy_spec_scope, 'CONTEXT_JSON_LIMIT', base_size + 900)
+    rows = context(repo, tmp_path, head, payload)['cited_source_continuity']
+    assert [row['path'] for row in rows if row['path'].startswith('openspec/specs/')] == [
+        'openspec/specs/app/spec.md', 'openspec/specs/other/spec.md']
+
+
 def test_document_citations_are_checked_only_for_review_spec(history, tmp_path):
     repo, _, old, _ = history
     head = _cite_in_spec(repo, {'path': 'src.py', 'revision': old})

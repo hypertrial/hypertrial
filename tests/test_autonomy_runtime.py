@@ -291,12 +291,14 @@ def test_a_run_waiting_for_the_guest_is_incomplete_when_cancelled(tmp_path: Path
     worker = _guest_worker(monkeypatch, lambda argv, **kwargs: "", guest)
     worker._guest.acquire()
     results = []
-    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, "a" * 40, ["scripts/verify"])))
+    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, "a" * 40, ["scripts/verify"])), daemon=True)
     thread.start()
-    assert tools.wait(10)
-    worker.cancel_all()
-    worker._guest.release()
-    thread.join(10)
+    try:
+        assert tools.wait(10)
+        worker.cancel_all()
+    finally:
+        worker._guest.release()
+        thread.join(10)
     assert not thread.is_alive() and results[0]["status"] == "incomplete" and commands == []
 
 
@@ -318,13 +320,15 @@ def test_the_trusted_checker_waits_for_the_guest_lock(tmp_path: Path, monkeypatc
     monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
     worker._guest.acquire()
     results = []
-    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)))
+    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)), daemon=True)
     thread.start()
-    assert tools.wait(10)
-    time.sleep(0.2)
-    assert thread.is_alive() and commands == []
-    worker._guest.release()
-    thread.join(10)
+    try:
+        assert tools.wait(10)
+        time.sleep(0.2)
+        assert thread.is_alive() and commands == []
+    finally:
+        worker._guest.release()
+        thread.join(10)
     assert results[0]["status"] == "succeeded" and len(commands) == 1
 
 
