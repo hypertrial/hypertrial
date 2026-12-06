@@ -91,7 +91,7 @@ On Codex, `--cost-cap` is a usage error (exit 2), there is no dollar cap, and on
 events. A succeeded call with no usage stops the run as unmetered (exit 2). A failed call whose error text
 names a plan usage or rate limit stops new calls: the report is partial with a gap naming the ChatGPT plan
 usage or rate limit, and the exit code is 3. An unmetered call (exit 2) takes precedence over a plan limit (exit 3).
-Codex failure text is redacted before it is shown, stored or returned to the coordinator (keys, bearer tokens, JWTs and the values of token JSON fields) and cut to 300 characters. The stop reason is "ChatGPT plan usage or rate limit reached".
+Codex failure text is redacted before it is shown in the terminal, written to the report or returned to the coordinator (keys, bearer tokens, JWTs and the values of JSON fields named as tokens, secrets or passwords; the private `codex-events.jsonl` still holds the raw event stream) and cut to 300 characters. The stop reason is "ChatGPT plan usage or rate limit reached".
 The terminal summary and `report.html` show tokens used instead of the spend.
 `report.json` records `backend` and `model`; Codex runs record `codex-default`, because local Codex calls
 pass no `--model` (the pinned Responses model is refused for ChatGPT accounts). The snapshot's workspace

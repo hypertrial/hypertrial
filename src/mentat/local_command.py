@@ -47,8 +47,11 @@ _PLAN_LIMIT_TEXT = re.compile(r"usage limit|rate limit", re.IGNORECASE)
 _CODEX_SECRET = re.compile(
     r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-    r"|Bearer\s+\S+"
-    r"|(?P<key>\"(?:access_token|refresh_token|id_token|api_key|authorization)\")\s*:\s*\"[^\"]*\"", re.IGNORECASE)
+    r"|Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    # CodexAgent has already replaced the word after "Authorization:", which leaves the credential behind it.
+    r"|(?<=authorization: \[redacted\] )[A-Za-z0-9._~+/=-]+"
+    r"|(?P<key>\"(?:access_token|refresh_token|id_token|api_key|authorization|token|secret|client_secret|password)\")"
+    r"\s*:\s*\"(?:[^\"\\]|\\.)*\"", re.IGNORECASE)
 
 
 def _shown(text: object) -> str:

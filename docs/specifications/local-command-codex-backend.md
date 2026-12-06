@@ -39,9 +39,11 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
   new calls; the report is partial with a gap naming the ChatGPT plan usage or
   rate limit; exit 3. The stop reason is the same words, "ChatGPT plan usage or
   rate limit reached". An unmetered call (exit 2) takes precedence over a plan
-  limit. Codex failure text is redacted before it is shown, stored or returned
-  to the coordinator (keys, bearer tokens, JWTs and the values of token JSON
-  fields) and cut to 300 characters.
+  limit. Codex failure text is redacted before it is shown in the terminal,
+  written to the report or returned to the coordinator (keys, bearer tokens,
+  JWTs and the values of JSON fields named as tokens, secrets or passwords)
+  and cut to 300 characters. The private `codex-events.jsonl` still holds the
+  raw event stream.
 - A call cut short by stop or Ctrl-C carries `cancelled: true` and is counted as
   cancelled, not failed.
 - Output: the terminal summary and `report.html` show tokens used instead of

@@ -260,6 +260,28 @@ def test_codex_redacts_jwt_and_json_quoted_secrets_and_keeps_their_keys():
     assert '"access_token": "[redacted]"' in returned and '"model": "gpt"' in returned
 
 
+@pytest.mark.parametrize("error, leaked", [
+    ("Authorization: [redacted] abc123opaque rejected", "abc123opaque"),  # as CodexAgent's own redaction leaves it
+    ('{"access_token": "abc\\"def-tail"}', "def-tail"),
+    ('{"client_secret": "s3cretvalue", "password": "hunter22"}', "s3cretvalue"),
+    ('{"client_secret": "s3cretvalue", "password": "hunter22"}', "hunter22"),
+])
+def test_codex_redaction_covers_pre_redacted_headers_and_escaped_or_other_json_secrets(error, leaked):
+    meter, _, _ = codex_meter_with(lambda: codex_failed(error))
+    assert leaked not in call(meter)["error"] and leaked not in meter.first_error
+
+
+def test_codex_redaction_leaves_ordinary_bearer_prose_and_json_delimiters():
+    meter, _, _ = codex_meter_with(lambda: codex_failed('the bearer of this note {"msg":"Bearer abcdefgh1234"}'))
+    assert call(meter)["error"] == 'the bearer of this note {"msg":"[redacted]"}'
+
+
+def test_codex_plan_limit_is_detected_beyond_the_shown_length():
+    meter, _, _ = codex_meter_with(lambda: codex_failed("x" * 400 + " usage limit"))
+    call(meter)
+    assert meter.plan_limited is True
+
+
 def test_codex_failure_text_stays_out_of_the_terminal_report_and_state(project, home, tmp_path, monkeypatch, capsys):
     secrets = ("abc.def.ghi", "sk-abc12345")
     use_codex(monkeypatch, lambda: codex_failed("Authorization: Bearer abc.def.ghi and sk-abc12345 rejected"))
