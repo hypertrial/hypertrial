@@ -76,3 +76,19 @@ From the independent review of `6b6daa9`:
 
 ## Evidence
 
+
+Revision `a71697f` (2026-12-06). Logs:
+`reports/verify-logs/2026-12-06-citation-revisions/a71697f/`.
+
+- Fail before, pass after: with the source change stashed,
+  `pytest -n0 tests/test_autonomy_citation_continuity.py tests/test_autonomy_spec_scope.py -k "several_revisions or register_without_reserving"`
+  gave 4 failed; with it, all pass.
+- Linux gate, `scripts/verify-worker` in the `mentat-autonomy` worker on a
+  `git archive` of the revision: 45 passed, 0 skipped, 184.46 s.
+- macOS gate, `scripts/verify` with four xdist workers: 3,342 passed,
+  53 skipped (Linux-only and Lean prerequisites), 1,242.00 s.
+- Independent review of `6b6daa9`: no blocking finding. It confirmed that no
+  consumer assumes one document key per path, that no new error can be raised,
+  and that a changed file cannot be reported unchanged. Its request for two
+  more tests was met in `a71697f`; its three pre-existing findings are listed
+  above. The first Linux run on `6b6daa9` also passed (45 passed, 184.46 s).
