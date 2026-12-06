@@ -1,6 +1,6 @@
 # Codex backend for the local command
 
-Status: specified; implementation and evidence pending.
+Status: implemented; evidence below.
 Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.md).
 
 ## Probed facts (2026-12-06, Codex CLI 0.153.4, ChatGPT sign-in)
@@ -103,3 +103,30 @@ repository.
 
 ## Evidence
 
+Revision `adf3923` (2026-12-06). Logs:
+`reports/verify-logs/2026-12-06-local-codex/adf3923/`.
+
+- Linux gate, `scripts/verify-worker` in the `mentat-autonomy` worker on a
+  `git archive` of the revision: 45 passed, 0 skipped, 184.55 s.
+- macOS gate, `scripts/verify` with four xdist workers: 3,413 passed,
+  53 skipped (Linux-only and Lean prerequisites), 1,713.92 s.
+- Tests first: 45 of the new tests failed before the implementation; the
+  tests added in each review round failed before their fixes, except four that
+  pin behavior already present.
+- Independent review, three rounds. Round 1 (`2a5e08d`): one blocking finding,
+  hosted probe error text had changed; restored. Round 2 (`50db383`): Codex
+  failure text could reach the report unredacted; fixed. Round 3 (`ad513de`):
+  no blocking finding; remaining redaction gaps closed in `adf3923` as the
+  reviewer specified. `adf3923` itself was not reviewed again.
+- Real run on `adf3923`, Codex CLI 0.153.4, ChatGPT sign-in, no API key in the
+  environment and the key file path pointed at a missing file:
+  `mentat check --agent-backend codex --time 300 --no-open` on a throwaway
+  repository of three files. Exit 0 in 211 s; "Using Codex CLI with ChatGPT
+  sign-in"; session `blocked` with report `complete`; 5 calls, 0 failed,
+  0 unmetered, 151,314 tokens; `report.json` has `backend: "codex"`,
+  `model: "codex-default"`, `cap: null`; `git status` in the repository empty
+  afterwards.
+- Not exercised by the real run: a plan limit, a cancelled call, and whether
+  calls actually overlapped (the session allows three at once; overlap was not
+  measured). About 30,000 tokens per call on a 184-byte repository is Codex's
+  own instruction overhead.
