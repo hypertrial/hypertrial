@@ -114,9 +114,16 @@ reviewed module scope. The manifest selects source groups and native
 obligations. Mentat still inventories the whole repository and reports
 unexamined paths. The flag is optional.
 
+Set the manifest's `notes_path` to an OpenSpec capability document when
+generation needs to record observations separately from a pinned contract.
+The approved source is read-only throughout the run. Mentat checks the
+configured destination and pinned source contents before starting the audit.
+Use `--whole-repo` with the same manifest to keep its contracts, notes,
+and checks while using standard repository-wide source selection.
+
 The private run directory contains `audit-scope.json` and
 `composition.json`. Read the obligations in `composition.json` for
-scoped outcomes. A complete run report can still contain evidence gaps.
+registered outcomes. A complete run report can still contain evidence gaps.
 See the [manifest and outcome contract](specifications/local-audit-composition.md).
 
 ## Inspect prerequisites

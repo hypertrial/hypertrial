@@ -51,10 +51,14 @@ REVIEW_SOURCE_CONTRACT = (
 )
 
 
-def enabled(controller: Any, payload: dict) -> bool:
+def configured_checks_enabled(controller: Any, payload: dict) -> bool:
     trial = controller.local_trial
     return (trial is not None and not trial["repair_paths"] and controller.spec_surface is None
-            and not payload.get("repair") and not payload.get("source_cycle_id"))
+            and not payload.get("repair"))
+
+
+def enabled(controller: Any, payload: dict) -> bool:
+    return configured_checks_enabled(controller, payload) and not payload.get("source_cycle_id")
 
 
 def latest_checkpoint(snapshot: dict) -> dict | None:

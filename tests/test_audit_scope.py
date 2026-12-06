@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -65,7 +66,7 @@ def test_manifest_must_be_a_regular_file():
         audit_scope.load_scope(Path("/dev/null"), source=SOURCE, paths=FILES, commands=COMMANDS)
 
 
-@pytest.mark.parametrize("source", [".mentat/fas.json", ".mentat/workspace.json"])
+@pytest.mark.parametrize("source", [".mentat/fas.json", ".mentat/workspace.json", ".mentat/WORKSPACE.JSON"])
 def test_obligation_source_cannot_be_mutable_audit_state(manifest, source):
     path, data = manifest
     data["components"][0]["paths"].append(source)
@@ -188,3 +189,135 @@ def test_unrelated_maps_and_reworded_requirements_do_not_verify_scope(ledger, mo
     obligations = report(ledger, tmp_path)["obligations"]
     assert [item["status"] for item in obligations] == ["incomplete"] * 3
     assert {"unestablished_requirement": unrelated["id"]} in obligations[2]["gaps"]
+
+
+def test_registered_notes_destination_must_be_separate_from_contract(manifest):
+    path, data = manifest
+    notes = "openspec/specs/composition-pilot/spec.md"
+    data["components"][1]["paths"].append(notes)
+    data["obligations"][0]["source"] = notes
+    data["notes_path"] = notes
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="(?i)(source|contract|notes)"):
+        audit_scope.load_scope(path, source=SOURCE, paths=[*FILES, notes], commands=COMMANDS)
+
+
+@pytest.mark.parametrize("source", ["openspec/specs/composition-pilot/spec.md",
+                                    "openspec/specs/composition-pilot",
+                                    "openspec/specs/composition-pilot/spec.md/contract.md"])
+def test_notes_destination_cannot_overlap_approved_source(manifest, source):
+    path, data = manifest
+    data["components"][1]["paths"].append(source)
+    data["obligations"][0]["source"] = source
+    data["notes_path"] = "openspec/specs/COMPOSITION-PILOT/spec.md"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="(?i)(source|contract|notes)"):
+        audit_scope.load_scope(path, source=SOURCE, paths=[*FILES, source], commands=COMMANDS)
+
+
+def test_registered_selection_must_match_the_reviewed_session(ledger, tmp_path):
+    scope, snapshot = ledger
+    snapshot["events"][0]["payload"]["audit_selection"] = "whole-repo"
+    whole = audit_scope.composition_report(scope, snapshot=snapshot, base=BASE, session_id="audit",
+                                           repo=tmp_path, registered_selection="whole-repo")
+    scoped = audit_scope.composition_report(scope, snapshot=snapshot, base=BASE, session_id="audit",
+                                            repo=tmp_path, registered_selection="scoped")
+    assert whole["selection"] == "whole-repo"
+    assert [item["status"] for item in whole["obligations"]] == ["pass"] * 3
+    assert [item["status"] for item in scoped["obligations"]] == ["incomplete"] * 3
+    assert [item["status"] for item in report(ledger, tmp_path)["obligations"]] == ["incomplete"] * 3
+
+
+def test_notes_manifest_cannot_use_unregistered_baseline(ledger, tmp_path):
+    from dataclasses import replace
+
+    scope, snapshot = ledger
+    snapshot["events"][0]["payload"].clear()
+    updated = replace(scope, notes_path="openspec/specs/pilot/spec.md")
+    data = audit_scope.composition_report(updated, snapshot=snapshot, base=BASE, repo=tmp_path,
+                                         session_id="audit", require_pinned_scope=False)
+    assert all(item["status"] == "incomplete" for item in data["obligations"])
+
+
+@pytest.mark.parametrize("notes", ["../spec.md", "docs/notes.md", "openspec/specs/../spec.md"])
+def test_registered_notes_destination_must_be_a_safe_openspec_path(manifest, notes):
+    manifest[1]["notes_path"] = notes
+    with pytest.raises(ValueError):
+        load(manifest)
+
+
+@pytest.mark.parametrize("change", ["notes", "contract", "violation", "missing"])
+def test_contract_integrity_and_expression_controls_on_git_checkpoints(tmp_path, change):
+    """Use real committed blobs so notes and contract edits take distinct paths."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    notes = "openspec/specs/composition-pilot/spec.md"
+    for path, content in [(FILES[0], "optimizer\n"), (FILES[1], "evaluator\n"),
+                          (FILES[2], "Approved expression rules\n"), (notes, "Reviewed notes\n")]:
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    requirements = [dict(item, spec_path=notes) for item in REQUIREMENTS]
+    fas = {"requirements": requirements, "surfaces": [
+        {"path": FILES[0], "status": "mapped", "requirement_ids": [requirements[0]["id"]]},
+        {"path": FILES[1], "status": "mapped", "requirement_ids": [requirements[1]["id"]]},
+        {"path": FILES[2], "status": "mapped", "requirement_ids": [requirements[1]["id"], requirements[2]["id"]]},
+    ]}
+    (repo / ".mentat").mkdir()
+    (repo / ".mentat/fas.json").write_text(json.dumps(fas))
+    git("add", ".")
+    git("commit", "-qm", "approved contract")
+    base = git("rev-parse", "HEAD")
+    scope_path = tmp_path / "scope.json"
+    data = {
+        "version": 1, "source_revision": base, "notes_path": notes,
+        "components": [{"id": "optimizer", "paths": [FILES[0]]},
+                       {"id": "evaluator", "paths": [FILES[1], FILES[2]]}],
+        "obligations": [
+            {"id": name, "source": FILES[2], "components": owners, "requirement_id": item["id"],
+             "statement": item["statement"], "depends_on": deps, "assumptions": [], "checks": [command],
+             **({"witness": {"command": command, "exit_code": 19, "stdout_line": WITNESS}}
+                if name == "boundary" else {})}
+            for name, owners, deps, command, item in zip(
+                ["opt", "eval", "boundary"], [["optimizer"], ["evaluator"], ["optimizer", "evaluator"]],
+                [[], [], ["opt", "eval"]], COMMANDS, requirements, strict=True)
+        ],
+    }
+    scope_path.write_text(json.dumps(data))
+    scope = audit_scope.load_scope(scope_path, source=base, paths=[*FILES, notes], commands=COMMANDS)
+
+    (repo / notes).write_text("Reviewed notes\nNew generated observations\n")
+    if change == "contract":
+        (repo / FILES[2]).write_bytes(b"Approved expression rules\nChanged\n")
+    git("add", ".")
+    git("commit", "-qm", "candidate observations")
+    head = git("rev-parse", "HEAD")
+    checks = [{"command": command, "base": base, "head": head, "status": "passed", "returncode": 0,
+               "worker_result": {"revision": head, "status": "succeeded", "returncode": 0,
+                                 "tools": {"rust": "pinned"}}} for command in COMMANDS]
+    if change == "violation":
+        checks[2].update(status="failed", returncode=19)
+        checks[2]["worker_result"].update(status="failed", returncode=19, stdout=WITNESS)
+    if change == "missing":
+        checks[2]["worker_result"] = {}
+    snapshot = {
+        "session": {"id": "audit", "base": base, "status": "blocked"},
+        "events": [{"kind": "session_started", "payload": {"audit_scope_digest": scope.digest,
+                                                            "audit_plan_digest": scope.plan_digest}},
+                   {"kind": "fas_reviewed", "payload": {"head": head, "decision_ids": ["a", "b"],
+                                                        "requirements": {item["id"]: specification_digest(item)
+                                                                         for item in requirements}}}],
+        "evidence": [{"id": "worker-evidence", "method": "local-audit-configured-checks", "base": base,
+                      "head": head, "checks": checks}],
+    }
+    result = audit_scope.composition_report(scope, snapshot=snapshot, base=base, session_id="audit", repo=repo)
+    expected = {"notes": ["pass", "pass", "pass"], "contract": ["incomplete"] * 3,
+                "violation": ["pass", "pass", "violation"], "missing": ["pass", "pass", "incomplete"]}
+    assert [item["status"] for item in result["obligations"]] == expected[change]

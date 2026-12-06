@@ -496,13 +496,15 @@ def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) 
 
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
-             backend: str = "responses", audit_scope: Path | None = None) -> int:
+             backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
         ancestor.exists() and os.path.samefile(ancestor, toplevel) for ancestor in (root, *root.parents)
     ):
         raise ValueError(f"--state must be outside the repository; choose a directory outside {toplevel}")
+    if whole_repo and audit_scope is None:
+        raise ValueError("--whole-repo requires --audit-scope")
     if backend == "codex":  # the one check before the snapshot; the API key is neither read nor required
         try:
             codex_ready()
@@ -528,6 +530,22 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
 
             paths, commands = _scope_inputs(toplevel, repo, snapshot)
             scope = load_scope(audit_scope, source=snapshot["head"], paths=paths, commands=commands)
+            sources = sorted({item.source for item in scope.obligations})
+            approved = dict(gitio.read_files(toplevel, snapshot["head"], sources))
+            captured = dict(gitio.read_files(repo, snapshot["base"], sources))
+            if any(not isinstance(approved.get(path), bytes) or approved[path] != captured.get(path) for path in sources):
+                raise ValueError("approved obligation source differs from the pinned Git revision")
+            if scope.notes_path is not None:
+                target = repo
+                parts = scope.notes_path.split("/")
+                for index, part in enumerate(parts):
+                    target = target / part
+                    try:
+                        mode = target.lstat().st_mode
+                    except FileNotFoundError:
+                        break
+                    if not (stat.S_ISDIR(mode) if index < len(parts) - 1 else stat.S_ISREG(mode)):
+                        raise ValueError("Audit notes_path must have real directories and a regular file")
             fd = os.open(run / "audit-scope.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(scope.document)
@@ -573,7 +591,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                     except Exception:  # an unavailable ledger cannot establish a composition result
                         pass
                     write_composition(run / "composition.json", scope, snapshot=raw,
-                                      base=snapshot["base"], session_id=session_id, repo=repo)
+                                      base=snapshot["base"], session_id=session_id, repo=repo,
+                                      selection="whole-repo" if whole_repo else "scoped")
                     composition_written = True
                 except Exception as exc:
                     typer.echo(f"mentat: composition evidence not written: {_describe(exc)}", err=True)
@@ -600,7 +619,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity,
                                   mapping_share_spent=meter.mapping_share_spent,
-                                  **({"audit_scope": scope} if scope is not None else {}))
+                                  **({"audit_scope": scope, "audit_selection": "whole-repo" if whole_repo else "scoped"}
+                                     if scope is not None else {}))
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()
@@ -755,11 +775,11 @@ def _describe(exc: BaseException) -> str:
 
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
-        backend: str = "responses", audit_scope: Path | None = None) -> int:
+        backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
     """Analyze the current repository and return the process exit code. Codex runs have no cost cap."""
     try:
         return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
-                        backend=backend, audit_scope=audit_scope)
+                        backend=backend, audit_scope=audit_scope, whole_repo=whole_repo)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

@@ -104,8 +104,13 @@ def register(app: typer.Typer) -> None:
         try:
             repo = repo.resolve()
             store = _trial_store(ctx, repo) if local_trial else _store(ctx, repo)
-            options = {"local_trial": local_trial} if local_trial is not None else {}
-            coordinator = Coordinator(repo, store, _agent(agent_backend(backend)), LocalWorker(), GitHub(), **options)
+            agent = _agent(agent_backend(backend))
+            worker = LocalWorker()
+            github = GitHub()
+            if local_trial is None:
+                coordinator = Coordinator(repo, store, agent, worker, github)
+            else:
+                coordinator = Coordinator(repo, store, agent, worker, github, local_trial=local_trial)
             if local_trial is not None:
                 from .autonomy_policy import pin_local_trial_policy
 

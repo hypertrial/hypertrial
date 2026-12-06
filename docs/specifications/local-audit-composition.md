@@ -28,18 +28,57 @@ each participating component and depends on a single-component obligation for
 each of them. A registered `witness` is optional and contains a `command`,
 `exit_code`, and exact `stdout_line`.
 
-Scoped specification jobs preserve the approved source files. Feedback and
+Audit proposals preserve the approved source files. Scoped feedback and
 revision jobs use the same component scope as the original generation.
 
 The format records scoped evidence about registered behavior. These outcomes
 do not grant acceptance or publish authority. The ordinary Audit report remains
 the record of repository inventory and all other gaps.
 
+When a source correction establishes a new accepted FAS checkpoint, queue
+its configured Audit checks on that exact head. Earlier evidence stays bound
+to its own head. Corrections do not enable new Audit investigations, and an
+unaccepted or fenced revision remains ineligible for native credit.
+
+## Approved contract and generated notes
+
+Set `notes_path` to the writable `openspec/specs/<capability>/spec.md`
+for generated specification observations. An obligation names its approved
+contract in `source`. When its FAS requirement lives in OpenSpec, that
+requirement cites the approved source and preserves the registered statement.
+An existing destination must be a regular file. Existing parent directories
+must be real directories, and the destination must be separate from each
+approved source. Before contacting the model, Mentat validates the destination
+and verifies the snapshot contains the pinned approved Git bytes. Proposals
+preserve those files, and Mentat compares the approved bytes again at the
+accepted checkpoint before granting credit.
+
+Use the same manifest with `--whole-repo` to register the same obligations,
+notes destination and check plan while retaining standard source selection.
+Record the selection mode with the run so it remains distinguishable during
+resume and comparison. Existing manifests and unregistered Audit runs keep
+their default behavior.
+
+The `expression` pilot pins `docs/contract.md` and checks three concrete cases
+drawn from R2, Evaluation and EXPR-002. In isolated checkouts verify that adding
+notes preserves credit, changing the approved contract blocks credit, the
+registered optimizer regression earns a native violation, and missing evidence
+leaves the affected obligation incomplete. Record the live scoped gate and the
+matched whole-repo and scoped results separately from token savings.
+
 ## Compare retained runs
 
-Pass `--keep-snapshot` to both runs and compare their private run directories.
-Run the comparator with the same Mentat build and the manifest used for the
-scoped run. Supply `--controls-passed` after the registered controls pass.
+Run the arms in separate clean checkouts of the same revision. Pass the same
+manifest and `--keep-snapshot` to both. Use `mentat check --audit-scope PATH
+--whole-repo --keep-snapshot` for the whole-repository arm and `mentat check
+--audit-scope PATH --keep-snapshot` for the scoped arm. Keep the Mentat build,
+backend, model, check plan, and time limit matched.
+
+Use the comparator on the retained private run directories. Supply
+`--controls-passed` after the registered controls pass. Comparisons with a
+notes destination require both arms to have registered the manifest before
+execution. For historical manifests without `notes_path`, the comparator can
+still grade a baseline that ran before whole-repo registration was available.
 
 ```sh
 uv run --locked --no-sync python scripts/compare-audit-composition SCOPE BASELINE_RUN SCOPED_RUN --controls-passed
@@ -52,11 +91,14 @@ uv run --locked --no-sync python scripts/compare-audit-composition SCOPE BASELIN
 - Transfer the same mechanism to the optimizer/evaluator boundary in `expression` on a private copy. Compare clean behavior and the registered division-by-zero regression with the repository's native tests. Treat the solver's model checks as separate evidence.
 - Run a matched clean Codex pair on Mentat with one arm per source selection mode, equal resources, and a fixed set of obligations. Run the clean pair on `expression` only if all controls hold, no baseline verified obligations are lost, and Mentat improves verified obligations per token by at least 20%.
 
-## Working-tree review evidence
+## Rollout evidence
 
-The review on base `035c59d` covered immutable approval sources, scoped
-generation on follow-up jobs, and execution identity changes. The default
-`scripts/test-dev` suite passed 372 tests. A targeted `scripts/test-dev` run
-passed 52 projection, scheduler, comparison, and execution fingerprint tests.
-The host completion suite and the dedicated Linux gate remain pending for
-these working-tree fixes.
+The sealed rollout build `82efd749cbad1968fe6bc0fdd026685b9ffc7478` passed
+`scripts/verify` with 3,505 tests passed and 53 skipped, and passed all 45
+`scripts/verify-worker` fixtures on dedicated Linux with zero skips.
+
+Both matched `expression` runs preserved the approved contract and verified
+the three registered example obligations. The whole-repository arm used
+829,930 tokens and the scoped arm used 613,947. These results cover the
+registered cases on the pinned revision. Broader proof and review gaps
+remain in the Audit reports.

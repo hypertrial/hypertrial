@@ -1319,6 +1319,27 @@ def test_check_passes_the_opt_in_scope_to_local_analysis(home, tmp_path, monkeyp
     assert runner.invoke(app, ["--audit-scope", str(scope)]).exit_code != 0
 
 
+def test_whole_repo_selection_requires_scope_and_reaches_local_analysis(home, tmp_path, monkeypatch):
+    calls = []
+
+    def fake(state, **options):
+        calls.append(options)
+        return 0
+
+    monkeypatch.setattr(local_command, "run", fake)
+    scope = tmp_path / "scope.json"
+    result = runner.invoke(app, ["check", "--audit-scope", str(scope), "--whole-repo"])
+    assert result.exit_code == 0, result.output
+    assert calls[0]["audit_scope"] == scope
+    assert calls[0]["whole_repo"] is True
+
+
+def test_whole_repo_selection_without_scope_is_rejected_before_agent_calls(project, home, monkeypatch, capsys):
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, whole_repo=True) == 2
+    assert "requires --audit-scope" in capsys.readouterr().err
+
+
 def test_scope_inputs_use_captured_regular_committed_files_and_effective_checks(project, tmp_path):
     (project / "large.bin").write_bytes(b"x" * (local_command._MAX_FILE_BYTES + 1))
     (project / "link").symlink_to("app.py")
@@ -1358,6 +1379,84 @@ def test_scoped_audit_rejects_wrong_source_before_agent_calls(project, home, tmp
     code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file)
     assert code == 2
     assert "source revision does not match" in capsys.readouterr().err
+
+
+def test_contract_notes_collision_is_rejected_before_agent_calls(project, home, tmp_path, monkeypatch, capsys):
+    notes = "openspec/specs/application/spec.md"
+    (project / notes).parent.mkdir(parents=True)
+    (project / notes).write_text("Approved contract\n")
+    git(project, "add", notes)
+    git(project, "commit", "-qm", "approved contract")
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1, "source_revision": git(project, "rev-parse", "HEAD").strip(), "notes_path": notes,
+        "components": [{"id": "app", "paths": ["app.py", notes]}],
+        "obligations": [{
+            "id": "behavior", "source": notes, "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert "notes" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.parametrize("obstruction", ["file_symlink", "parent_symlink", "parent_file", "directory"])
+def test_unusable_notes_destination_is_rejected_before_agent_calls(project, home, tmp_path, monkeypatch, capsys, obstruction):
+    notes = "openspec/specs/application/spec.md"
+    destination = project / notes
+    (project / "openspec/specs").mkdir(parents=True)
+    if obstruction == "parent_symlink":
+        (project / "openspec/specs/application").symlink_to(project, target_is_directory=True)
+    elif obstruction == "parent_file":
+        (project / "openspec/specs/application").write_text("not a directory")
+    else:
+        destination.parent.mkdir()
+        if obstruction == "file_symlink":
+            destination.symlink_to(project / "app.py")
+        else:
+            destination.mkdir()
+            (destination / "tracked").write_text("tracked file")
+    git(project, "add", "openspec")
+    git(project, "commit", "-qm", "obstruct notes destination")
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1, "source_revision": git(project, "rev-parse", "HEAD").strip(), "notes_path": notes,
+        "components": [{"id": "app", "paths": ["app.py"]}],
+        "obligations": [{
+            "id": "behavior", "source": "app.py", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert "notes_path" in capsys.readouterr().err
+
+
+def test_scoped_audit_rejects_contract_changed_by_checkout_filter(project, home, tmp_path, monkeypatch, capsys):
+    contract = project / "contract.md"
+    git(project, "config", "filter.fixture.clean", "tr -d X")
+    (project / ".gitattributes").write_text("contract.md filter=fixture\n")
+    contract.write_bytes(b"Approved Xcontract\n")
+    git(project, "add", ".gitattributes", "contract.md")
+    git(project, "commit", "-qm", "add contract with checkout conversion")
+    assert git(project, "status", "--porcelain") == ""
+    assert contract.read_bytes() != subprocess.check_output(["git", "-C", str(project), "show", "HEAD:contract.md"])
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1, "source_revision": git(project, "rev-parse", "HEAD").strip(),
+        "components": [{"id": "app", "paths": ["contract.md"]}],
+        "obligations": [{
+            "id": "behavior", "source": "contract.md", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Approved contract",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert "differs from the pinned Git revision" in capsys.readouterr().err
 
 
 def test_scoped_audit_writes_incomplete_composition_when_controller_fails(project, home, tmp_path, monkeypatch):

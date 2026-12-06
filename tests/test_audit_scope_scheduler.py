@@ -92,3 +92,50 @@ def test_unavailable_first_component_does_not_skip_to_later_batch(tmp_path):
     job = {"payload": {"kind": "generate_spec", "targetfiles": ["a.py", "b.py"]}}
     with pytest.raises(ValueError, match="targeted source context cannot make progress"):
         coordinator._source_context(revision, job)
+
+
+def test_whole_repo_selection_includes_unscoped_source_and_records_mode(tmp_path):
+    from mentat.autonomy import inventory
+
+    repo, revision, coordinator = scoped_repo(tmp_path)
+    coordinator.audit_selection = "whole-repo"
+    coordinator.config = {"source_checks": []}
+    surfaces = inventory(repo, revision)
+    jobs = coordinator._initial_jobs(revision, revision, surfaces)
+    assert "targetfiles" not in jobs[0]["payload"]
+    _, _, included, pending = coordinator._source_context(revision, jobs[0])
+    assert "other.py" in included
+    assert not pending
+    session = coordinator.store.new_session(
+        str(repo), revision, revision, coordinator.config, 1, 61,
+        bootstrap={"authority_digest": "", "tool_identity": {}, "records": [],
+                   "surfaces": surfaces, "jobs": jobs, "local_trial": coordinator.local_trial,
+                   "audit_scope_digest": "scope", "audit_plan_digest": "plan", "audit_selection": "whole-repo"},
+    )
+    snapshot = coordinator.store.snapshot(session)
+    start = next(event["payload"] for event in snapshot["events"] if event["kind"] == "session_started")
+    assert start["audit_selection"] == "whole-repo"
+    coordinator._validate_initial_jobs(snapshot)
+    coordinator.audit_selection = "scoped"
+    with pytest.raises(ValueError, match="audit selection changed"):
+        coordinator._validate_initial_jobs(snapshot)
+
+
+def test_generation_context_keeps_approved_contract_outside_first_component(tmp_path):
+    _, revision, coordinator = scoped_repo(tmp_path)
+    coordinator.audit_scope = SimpleNamespace(
+        paths=("a.py", "b.py", "other.py"), batches=(("a.py",), ("b.py", "other.py")),
+        digest="scope", plan_digest="plan", notes_path="openspec/specs/application/spec.md",
+        components=(SimpleNamespace(id="first", paths=("a.py",)),
+                    SimpleNamespace(id="second", paths=("b.py", "other.py"))),
+        obligations=(SimpleNamespace(id="rule", source="other.py", requirement_id="requirement", statement="Rule",
+                                     components=("first",), dependencies=(), assumptions=(), checks=(("true",),)),),
+    )
+    job = {"payload": {"kind": "generate_spec", "targetfiles": ["a.py", "b.py", "other.py"]}}
+    context, _, included, pending = coordinator._source_context(revision, job)
+    assert "other.py" in included
+    assert "b.py" not in included
+    assert "b.py" in pending
+    source = json.loads(context.split("SOURCE_CONTEXT_JSON:\n", 1)[1])
+    assert source["files"]["other.py"] == "# other.py\n"
+    assert source["audit_scope"]["notes_path"] == "openspec/specs/application/spec.md"

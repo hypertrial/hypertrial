@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mentat.audit_scope import composition_report, load_scope
+from mentat.audit_scope import composition_report, load_scope, matches_selection
 from mentat.autonomy import inventory
 from mentat.autonomy_state import Store
 
@@ -65,8 +65,14 @@ def read_run(path, manifest, *, scoped):
     commands = _check_plan(config)
     scope = load_scope(Path(manifest), source=source,
                        paths=[item["path"] for item in inventory(repo, base)], commands=commands)
+    selection = "scoped" if scoped else "whole-repo"
+    starts = [event["payload"] for event in snapshot["events"] if event["kind"] == "session_started"]
+    if len(starts) == 1 and not scoped and matches_selection(scope, starts[0], "baseline"):
+        selection = "baseline"
+    if len(starts) != 1 or not matches_selection(scope, starts[0], selection):
+        raise ValueError(f"{selection} run did not register the same scope and selection")
     projection = composition_report(scope, snapshot=snapshot, base=base, session_id=session_id,
-                                    repo=repo, require_pinned_scope=scoped)
+                                    repo=repo, registered_selection=selection)
     identities = [event["payload"]["identity"] for event in snapshot["events"]
                   if event["kind"] == "toolchain_pinned"]
     if len(identities) != 1:

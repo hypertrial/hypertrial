@@ -81,7 +81,7 @@ AuditScope = Annotated[Path | None, typer.Option("--audit-scope", help="Use a re
 
 
 def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open: bool, keep_snapshot: bool,
-                  agent_backend: str | None, audit_scope: Path | None = None) -> int:
+                  agent_backend: str | None, audit_scope: Path | None = None, whole_repo: bool = False) -> int:
     """Run the local analysis on the selected backend; Codex is a plan with no dollar cap, so --cost-cap is refused."""
     try:
         backend = selected_backend(agent_backend)
@@ -91,7 +91,7 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
     return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
                              open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot,
-                             audit_scope=audit_scope)
+                             audit_scope=audit_scope, whole_repo=whole_repo)
 
 
 def _version(value: bool) -> None:
@@ -139,9 +139,10 @@ def _given(ctx: typer.Context, name: str) -> bool:
 @app.command("check")
 def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
                      no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False,
-                     agent_backend: AgentBackend = None, audit_scope: AuditScope = None) -> None:
+                     agent_backend: AgentBackend = None, audit_scope: AuditScope = None,
+                     whole_repo: Annotated[bool, typer.Option("--whole-repo", help="Use whole-repository selection with the registered Audit scope.")] = False) -> None:
     """Analyze this Git repository, as bare mentat does."""
-    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend, audit_scope))
+    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend, audit_scope, whole_repo))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:

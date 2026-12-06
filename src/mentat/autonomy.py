@@ -157,14 +157,17 @@ class Coordinator:
     """One active controller owns a workspace; adapters are injectable for acceptance tests."""
 
     def __init__(self, repo: Path, store: Store, agents, worker, github, *, clock=time.time, local_trial: dict | None = None,
-                 mapping_share_spent=None, audit_scope=None):
+                 mapping_share_spent=None, audit_scope=None, audit_selection="scoped"):
         self.repo = repo.resolve()
         self.store, self.agents, self.worker, self.github = store, agents, worker, github
         self.clock = clock
         self.local_trial = normalize_local_trial(local_trial) if local_trial is not None else None
         if audit_scope is not None and self.local_trial is None:
             raise ValueError("audit scope is available only for local Audit")
+        if audit_selection not in {"scoped", "whole-repo"} or (audit_selection == "whole-repo" and audit_scope is None):
+            raise ValueError("whole-repo selection requires an Audit scope")
         self.audit_scope = audit_scope
+        self.audit_selection = audit_selection
         self.mapping_share_spent = mapping_share_spent  # whether metered spend has reached the mapping share
         self.stop = threading.Event()
         self.session_id: str | None = None
@@ -211,7 +214,7 @@ class Coordinator:
             "kind": "generate_spec", "surfaces": surfaces, "accepted_spec_base": head,
             **({"target_head": head, "review_base": base} if head != base else {}),
             **({"targetfiles": [self.spec_surface]} if self.spec_surface is not None else {}),
-            **({"targetfiles": list(self.audit_scope.paths)} if self.audit_scope is not None else {}),
+            **({"targetfiles": list(self.audit_scope.paths)} if self.audit_scope is not None and self.audit_selection == "scoped" else {}),
         })]
         items.extend(("ivl", "verifier", f"source.{index}", {"kind": "source_check", "check": check})
                      for index, check in enumerate(self.config["source_checks"]))
@@ -233,6 +236,8 @@ class Coordinator:
         plan_digest = self.audit_scope.plan_digest if self.audit_scope is not None else None
         if (start.get("audit_scope_digest"), start.get("audit_plan_digest")) != (scope_digest, plan_digest):
             raise ValueError("audit scope changed; prior evidence is stale, start a new session")
+        if self.audit_scope is not None and start.get("audit_selection", "scoped") != self.audit_selection:
+            raise ValueError("audit selection changed; prior evidence is stale, start a new session")
         self.spec_surface = start.get("spec_surface")
         if self.spec_surface is not None:
             autonomy_spec_scope.validate_seeded_surface(self, start["base"], start["head"], self.spec_surface, inventory, git)
@@ -613,7 +618,8 @@ class Coordinator:
                                "surfaces": surfaces, "jobs": jobs, "spec_surface": self.spec_surface,
                                "local_trial": self.local_trial,
                                "audit_scope_digest": self.audit_scope.digest if self.audit_scope is not None else None,
-                               "audit_plan_digest": self.audit_scope.plan_digest if self.audit_scope is not None else None},
+                               "audit_plan_digest": self.audit_scope.plan_digest if self.audit_scope is not None else None,
+                               "audit_selection": self.audit_selection if self.audit_scope is not None else None},
                 )
             assert self.session_id
             deadline = self.store.session(self.session_id)["deadline"]
@@ -1353,6 +1359,11 @@ class Coordinator:
                 raise ValueError("reviewers cannot propose file changes")
             if result["result"].get("decision") == "defer":
                 raise ValueError("deferred proposals cannot change files")
+            if self.audit_scope is not None and any(
+                isinstance(change, dict) and change.get("path") == item.source
+                for change in proposed_changes for item in self.audit_scope.obligations
+            ):
+                raise ValueError("scoped Audit cannot edit an approved obligation source")
             from .autonomy_runtime import apply_changes
 
             protected = {
@@ -1360,6 +1371,8 @@ class Coordinator:
                 for argv in self.config["local_checks"] + self.config["worker_checks"]
                 for arg in argv
             }
+            if self.audit_scope is not None:
+                protected.update(item.source for item in self.audit_scope.obligations)
             if kind == "investigate_defect":
                 protected.update(
                     _git_paths(
@@ -1457,10 +1470,15 @@ class Coordinator:
         )
         if self.spec_surface is not None and staged:
             raise ValueError("selected surface qualification is read-only")
-        if self.audit_scope is not None and kind == "generate_spec" and any(
+        if self.audit_scope is not None and any(
             item.source in staged for item in self.audit_scope.obligations
         ):
             raise ValueError("scoped Audit cannot edit an approved obligation source")
+        notes_path = getattr(self.audit_scope, "notes_path", None)
+        if kind == "generate_spec" and notes_path is not None and any(
+            path.startswith("openspec/specs/") and path != notes_path for path in staged
+        ):
+            raise ValueError("specification proposal exceeds the configured notes_path")
         if any(not _allowed_path(kind, path) for path in staged) or (
             not staged and kind == "investigate_defect" and not job["payload"].get("round")
         ):
@@ -1501,7 +1519,7 @@ class Coordinator:
                     raise ValueError("correction input has no FAS")
                 autonomy_spec_scope.validate_delta(correction_scope, prior or {"requirements": [], "claims": [], "surfaces": []}, fas, staged)
             old_surfaces = {item["path"]: item for item in (prior or {}).get("surfaces", [])}
-            if self.audit_scope is not None:
+            if self.audit_scope is not None and self.audit_selection == "scoped":
                 allowed_paths = set(self.audit_scope.paths)
                 for surface in fas["surfaces"]:
                     if (surface["path"] not in allowed_paths and surface["status"] == "mapped"
@@ -1861,7 +1879,7 @@ class Coordinator:
                                           for meta, path in [row.split(b"\t", 1)]
                                           if meta.split(b" ")[1] != b"tree")
         targets = job["payload"].get("targetfiles")
-        if self.audit_scope is not None and review_kind == "generate_spec" and targets is None:
+        if self.audit_scope is not None and self.audit_selection == "scoped" and review_kind == "generate_spec" and targets is None:
             targets = list(self.audit_scope.paths)
         deferred_scope: set[str] = set()
         if targets is not None:
@@ -1869,7 +1887,7 @@ class Coordinator:
                 raise ValueError("invalid source context targets")
             requested_targets = set(targets) & set(paths)
             target_set = set(targets) | (set() if source_mode else changed)
-            if self.audit_scope is not None and review_kind == "generate_spec" and requested_targets:
+            if self.audit_scope is not None and self.audit_selection == "scoped" and review_kind == "generate_spec" and requested_targets:
                 # Only one component is sent per generation. Later components stay
                 # pending so the existing reviewed-batch continuation handles them.
                 batch = next((set(group) & requested_targets for group in self.audit_scope.batches
@@ -1972,6 +1990,11 @@ class Coordinator:
         mandatory = [
             path for path in paths if path == CONFIG_PATH or path.startswith("openspec/specs/")
         ]
+        if (self.audit_scope is not None and getattr(self.audit_scope, "notes_path", None) is not None
+                and review_kind in {"generate_spec", "review_spec"}):
+            mandatory.extend(path for path in sorted({item.source for item in self.audit_scope.obligations})
+                             if path not in mandatory)
+            omitted = [item for item in omitted if item["path"] not in mandatory]
         for path in mandatory:
             try:
                 safe_relative_path(path)
@@ -2444,6 +2467,7 @@ class Coordinator:
             context["audit_scope"] = {
                 "digest": self.audit_scope.digest,
                 "plan_digest": self.audit_scope.plan_digest,
+                "notes_path": getattr(self.audit_scope, "notes_path", None),
                 "components": [{"id": component.id, "paths": list(component.paths)}
                                for component in getattr(self.audit_scope, "components", ())],
                 "obligations": [{"id": obligation.id, "source": obligation.source,
@@ -2606,6 +2630,11 @@ class Coordinator:
             if self.audit_scope is not None:
                 common += ("The obligation source paths in SOURCE_CONTEXT_JSON.audit_scope are read-only. "
                            "Record new observations in a separate editable OpenSpec document.\n")
+                if getattr(self.audit_scope, "notes_path", None) is not None:
+                    common += (f"Write all OpenSpec observations only to {self.audit_scope.notes_path}. "
+                               "Keep other OpenSpec documents unchanged. On successful mapping batches, "
+                               "append useful grounded observations to that file. Preserve existing registered "
+                               "requirement IDs, exact statements, and their approved-source citations.\n")
             prior = job.get("outcome")
             try:
                 previous = json.loads(prior) if isinstance(prior, str) else None
@@ -2741,7 +2770,7 @@ class Coordinator:
     def _queue_verification(self, job: dict, head: str, fas: dict, authors: list[str], suffix: str = "") -> None:
         """Queue Audit checks and verification on one accepted checkpoint; the final batch and early stops share this."""
         assert self.session_id
-        if autonomy_audit.enabled(self, job["payload"]) and self._check_plan([]):
+        if autonomy_audit.configured_checks_enabled(self, job["payload"]) and self._check_plan([]):
             audit_payload = {"kind": "audit_configured_checks", "target_head": head}
             self._enqueue("ivl", "verifier", "audit.configured." + head + suffix, audit_payload)
         human = job["payload"].get("human_feedback")

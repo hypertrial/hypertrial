@@ -4,6 +4,7 @@ import os
 import re
 import stat
 import tempfile
+import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ _LIMIT = 65_536
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _MUTABLE_AUDIT_FILES = frozenset({".mentat/fas.json", ".mentat/workspace.json"})
+_REGISTRATION_KEYS = frozenset({"audit_scope_digest", "audit_plan_digest", "audit_selection"})
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class AuditScope:
     document: bytes
     digest: str
     plan_digest: str
+    notes_path: str | None = None
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -109,6 +112,10 @@ def _witness(value: Any, checks: tuple[tuple[str, ...], ...]) -> Witness:
     return Witness(command, code, line)
 
 
+def _path_key(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
 def load_scope(
     path: Path, *, source: str, paths: Iterable[str], commands: Sequence[Sequence[str]],
 ) -> AuditScope:
@@ -118,7 +125,8 @@ def load_scope(
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Audit scope manifest must be a regular file")
         raw = _object(canonical.decode_json(stream.read(_LIMIT + 1), limit=_LIMIT),
-                      {"version", "source_revision", "components", "obligations"})
+                      {"version", "source_revision", "components", "obligations"},
+                      optional=frozenset({"notes_path"}))
     if type(raw["version"]) is not int or raw["version"] != 1:
         raise ValueError("unsupported Audit scope version")
     if not _SHA.fullmatch(source) or raw["source_revision"] != source:
@@ -153,7 +161,7 @@ def load_scope(
         spec_path = entry["source"]
         if not isinstance(spec_path, str) or spec_path not in declared_paths:
             raise ValueError("obligation source must be a declared component path")
-        if spec_path in _MUTABLE_AUDIT_FILES:
+        if _path_key(spec_path) in _MUTABLE_AUDIT_FILES:
             raise ValueError("obligation source must be separate from mutable Audit state")
         owners = _unique(_strings(entry["components"], "obligation components"), "obligation components")
         dependencies = _unique(_strings(entry["depends_on"], "depends_on", empty=True), "depends_on")
@@ -175,9 +183,20 @@ def load_scope(
         obligations[name] = Obligation(name, rid, statement, spec_path, owners, dependencies, assumptions, checks, witness)
         registered_ids.add(rid)
 
+    notes_path = raw.get("notes_path")
+    if "notes_path" in raw:
+        if (not isinstance(notes_path, str) or safe_relative_path(notes_path) != notes_path
+                or not re.fullmatch(r"openspec/specs/[^/]+/spec\.md", notes_path)):
+            raise ValueError("notes_path must be an OpenSpec capability spec.md")
+        normalized = _path_key(notes_path)
+        sources = {_path_key(item.source) for item in obligations.values()}
+        if any(source == normalized or source.startswith(normalized + "/") or normalized.startswith(source + "/")
+               for source in sources):
+            raise ValueError("notes_path must be separate from every approved obligation source")
+
     document = canonical.json_bytes(raw)
     return AuditScope(source, tuple(components.values()), tuple(obligations.values()), plan, document,
-                      canonical.digest(document), canonical.digest(canonical.json_bytes(plan)))
+                      canonical.digest(document), canonical.digest(canonical.json_bytes(plan)), notes_path)
 
 
 def _check_rows(scope: AuditScope, records: list, base: str, head: str, session_id: str) -> tuple[str, dict]:
@@ -218,22 +237,31 @@ def _native_result(
     return "incomplete"
 
 
+def matches_selection(scope: AuditScope, start: dict, selection: str) -> bool:
+    """Check session registration, including the historical unregistered baseline."""
+    if selection == "baseline":
+        return scope.notes_path is None and not _REGISTRATION_KEYS.intersection(start)
+    if selection not in {"scoped", "whole-repo"}:
+        raise ValueError("invalid Audit selection")
+    return (start.get("audit_scope_digest") == scope.digest
+            and start.get("audit_plan_digest") == scope.plan_digest
+            and start.get("audit_selection", "scoped") == selection)
+
+
 def composition_report(
     scope: AuditScope, *, snapshot: dict, base: str, session_id: str | None,
-    repo: Path | None = None, require_pinned_scope: bool = True,
+    repo: Path | None = None, require_pinned_scope: bool = True, registered_selection: str | None = None,
 ) -> dict:
     """Project exact-checkpoint native results from the durable Audit ledger."""
     events = snapshot.get("events", [])
     checkpoint = next((event["payload"] for event in reversed(events) if event["kind"] == "fas_reviewed"), {})
     head = checkpoint.get("head")
     session = snapshot.get("session", {})
-    start = next((event["payload"] for event in events if event["kind"] == "session_started"), {})
+    starts = [event["payload"] for event in events if event["kind"] == "session_started"]
     fenced = any(decision.get("head") == head and decision.get("decision") == "revise"
                  and decision.get("source_batch_id") for decision in snapshot.get("decisions", []))
-    if require_pinned_scope:
-        pinned = start.get("audit_scope_digest") == scope.digest and start.get("audit_plan_digest") == scope.plan_digest
-    else:
-        pinned = "audit_scope_digest" not in start
+    selection = registered_selection if registered_selection is not None else ("scoped" if require_pinned_scope else "baseline")
+    pinned = len(starts) == 1 and matches_selection(scope, starts[0], selection)
     mapped: dict[str, set[str]] = {}
     grounded: dict[str, dict] = {}
     fixed_sources: set[str] = set()
@@ -297,16 +325,17 @@ def composition_report(
                             "evidence_id": evidence_id or None, "status": status, "gaps": gaps})
     return {"version": 1, "source_revision": scope.source, "snapshot_revision": base, "checkpoint": head,
             "session_id": session_id, "scope_digest": scope.digest, "check_plan_digest": scope.plan_digest,
-            "selection": "scoped" if require_pinned_scope else "baseline",
+            "selection": selection,
             "components": [{"id": item.id, "paths": item.paths} for item in scope.components],
             "obligations": obligations}
 
 
 def write_composition(
     path: Path, scope: AuditScope, *, snapshot: dict, base: str, session_id: str | None,
-    repo: Path | None = None,
+    repo: Path | None = None, selection: str = "scoped",
 ) -> None:
-    report = composition_report(scope, snapshot=snapshot, base=base, session_id=session_id, repo=repo)
+    report = composition_report(scope, snapshot=snapshot, base=base, session_id=session_id, repo=repo,
+                                registered_selection=selection)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)
         try:

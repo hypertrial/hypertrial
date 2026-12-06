@@ -801,6 +801,53 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
     assert git(repo, 'rev-parse', 'HEAD') == base and git(repo, 'status', '--porcelain') == ''
 
 
+@pytest.mark.parametrize('checkpoint_state', ['accepted', 'unaccepted', 'fenced'])
+def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head(
+    tmp_path, monkeypatch, checkpoint_state
+):
+    from mentat import autonomy_audit
+
+    repo, base, old_head, store, coordinator = _seeded_audit(tmp_path)
+    command = ['python3', '-c', 'import boarding; assert boarding.released(1)']
+    coordinator.config.update(local_checks=[command], worker_checks=[])
+    coordinator.worker = NativeWorker()
+    corrected = git(repo, 'commit-tree', git(repo, 'rev-parse', f'{old_head}^{{tree}}'),
+                    '-p', old_head, '-m', 'corrected specification')
+    if checkpoint_state != 'unaccepted':
+        _checkpoint(store, coordinator.session_id, corrected)
+    if checkpoint_state == 'fenced':
+        monkeypatch.setattr(store, 'source_head_fenced', lambda session_id, head: head == corrected)
+    monkeypatch.setattr(coordinator, '_review_composition', lambda head: {'checkpoint': head})
+
+    correction = {'id': 'correction', 'loop': 'scl', 'item_id': 'correction', 'payload': {
+        'kind': 'generate_spec', 'source_cycle_id': 'cycle', 'source_cycle_round': 1}}
+    coordinator._queue_verification(correction, corrected, {'claims': []}, ['author'])
+    snapshot = store.snapshot(coordinator.session_id)
+    jobs = [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
+    assert len(jobs) == 1
+    assert jobs[0]['payload'] == {'kind': 'audit_configured_checks', 'target_head': corrected}
+    generation, nomination = _direct_generation(corrected)
+    generation['payload']['source_cycle_id'] = 'cycle'
+    autonomy_audit.nominate_generated(coordinator, generation, nomination)
+    assert not [job for job in store.snapshot(coordinator.session_id)['jobs']
+                if job['payload']['kind'] == PREPARE_KIND]
+
+    if checkpoint_state == 'accepted':
+        outcome = coordinator._execute(jobs[0], time.time() + 60)
+        coordinator._advance(jobs[0], outcome)
+        evidence = next(row for row in store.snapshot(coordinator.session_id)['evidence']
+                        if row.get('method') == 'local-audit-configured-checks')
+        assert evidence['base'] == base and evidence['head'] == corrected
+        assert evidence['status'] == 'passed'
+        assert evidence['checks'][0]['worker_result']['revision'] == corrected
+        assert coordinator.worker.calls == [(corrected, command)]
+    else:
+        with pytest.raises(ValueError, match='accepted specification head|invalid configured Audit check scope'):
+            coordinator._execute(jobs[0], time.time() + 60)
+        assert not coordinator.worker.calls
+        assert not store.snapshot(coordinator.session_id)['evidence']
+
+
 @pytest.mark.parametrize('mode', ['revise', 'revise_pass', 'revise_again', 'owner_defer'])
 def test_audit_reproduction_revision_is_bounded_and_reviewed(tmp_path, monkeypatch, mode):
     from mentat import autonomy_audit, source_verify
@@ -1215,6 +1262,88 @@ def test_scoped_audit_rejects_changes_to_approved_source_before_running_checks(t
     assert any("scoped Audit cannot edit an approved obligation source" in finding["summary"]
                for finding in snapshot["findings"])
     assert approved.read_text() == "Riders board.\n"
+
+
+@pytest.mark.parametrize("mutation", ["proposal", "direct"])
+def test_scoped_audit_protects_approved_source_during_verification_generation(tmp_path, monkeypatch, mutation):
+    from mentat.audit_scope import load_scope
+
+    source = "verification/approved.md"
+
+    class VerificationAgent(MappingAgent):
+        def run(self, repo, job, output, *, timeout_seconds):
+            result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
+            if job["payload"]["kind"] == "generate_verification":
+                result["result"].update(decision="accept", summary="generated verification")
+                if mutation == "proposal":
+                    result["result"]["changes"] = [{"path": source, "operation": "write", "content": "changed"}]
+                else:
+                    (repo / source).write_text("changed")
+            return result
+
+    repo = _mapping_repo(tmp_path, 1, 20)
+    approved = repo / source
+    approved.parent.mkdir(parents=True)
+    approved.write_text("Riders board.\n")
+    git(repo, "add", source)
+    git(repo, "commit", "-qm", "approved verification source")
+    revision = git(repo, "rev-parse", "HEAD")
+    command = ["python3", "-m", "unittest", "discover"]
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "source_revision": revision,
+        "components": [{"id": "app", "paths": ["src/file0.py", source]}],
+        "obligations": [{
+            "id": "boarding", "source": source, "requirement_id": str(uuid.uuid4()),
+            "statement": "Riders board.", "components": ["app"], "checks": [command],
+            "depends_on": [], "assumptions": [],
+        }],
+    }))
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, VerificationAgent())
+    coordinator.audit_scope = load_scope(manifest, source=revision, paths=["src/file0.py", source], commands=[command])
+    snapshot = coordinator.run()
+    assert any("approved obligation source" in finding["summary"] or "file outside permitted job scope" in finding["summary"]
+               for finding in snapshot["findings"])
+    assert approved.read_text() == "Riders board.\n"
+
+
+@pytest.mark.parametrize("selection", ["scoped", "whole-repo"])
+@pytest.mark.parametrize("allowed_notes", [True, False])
+def test_registered_audit_enforces_notes_destination_for_generation(tmp_path, monkeypatch, selection, allowed_notes):
+    from mentat.audit_scope import load_scope
+
+    repo = _mapping_repo(tmp_path, 1, 20)
+    source = "docs/contract.md"
+    approved = repo / source
+    approved.parent.mkdir(parents=True)
+    approved.write_text("Riders board.\n")
+    git(repo, "add", source)
+    git(repo, "commit", "-qm", "approved contract")
+    revision = git(repo, "rev-parse", "HEAD")
+    command = ["python3", "-m", "unittest", "discover"]
+    notes = f"openspec/specs/{'application' if allowed_notes else 'different'}/spec.md"
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "source_revision": revision, "notes_path": notes,
+        "components": [{"id": "app", "paths": ["src/file0.py", source]}],
+        "obligations": [{
+            "id": "boarding", "source": source, "requirement_id": str(uuid.uuid4()),
+            "statement": "Riders board.", "components": ["app"], "checks": [command],
+            "depends_on": [], "assumptions": [],
+        }],
+    }))
+    coordinator, _ = _local_audit(tmp_path, monkeypatch, repo, MappingAgent())
+    coordinator.audit_scope = load_scope(manifest, source=revision, paths=["src/file0.py", source], commands=[command])
+    coordinator.audit_selection = selection
+    snapshot = coordinator.run()
+    checkpoints, _, _, _ = _mapping_facts(snapshot)
+    assert approved.read_text() == "Riders board.\n"
+    if allowed_notes:
+        assert checkpoints
+        assert git(repo, "show", f"{checkpoints[-1]}:{notes}")
+    else:
+        assert not checkpoints
+        assert any("notes_path" in finding["summary"] for finding in snapshot["findings"])
 
 
 def test_exhausted_mapping_after_accepted_batch_verifies_that_checkpoint(tmp_path, monkeypatch):
