@@ -285,6 +285,61 @@ this run's silence is not established.
   and each rests on one recorded fact: `unresolved_claims` in the checkpoint
   for the application, and exit code 3 for the self-audit.
 
+## Re-qualification with decisions 5 and 6
+
+Engine `05038b9` (worker isolation and timing, review composition moved out of
+the controller, failed-check reporting and bounded retries, generator
+deferrals nominated). Gates were recorded on `11a234f`; the merge adds only
+documents. Run on 2026-12-06.
+
+### Titanic
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: deferred decisions, gap findings, unresolved claims |
+| Accepted specification | none |
+| Configured checks, verification | not reached |
+| Verdict | 0 confirmed bugs, 7 questions, 3 gaps |
+| Cost, time | $0.884480 in 9 calls, 407 s |
+
+Not converged: item 2 fails, and items 3 to 5 were never reached. The changes
+for decisions 5 and 6 were not exercised.
+
+The specification went through three rounds. Rounds 0 and 1 were sent back
+for revision. In round 2 both reviewers found the draft supported by the
+current source and deferred only because continuity for citations to one
+source file was reported as unverified. A deferral ends the round chain, so
+the session stopped with two of its five review rounds unused.
+
+### Diagnosis of the unverified citations
+
+Model-free, from the ledger and the kept snapshot. Confidence is high on the
+mechanism and that it predates this session's changes; the exact prompt text
+is reconstructed because prompts are not stored.
+
+- The generator is told to cite the revision it is given and to preserve
+  existing citations. After two revisions the specification document cited
+  one unchanged source file at two different proposal revisions (seven
+  citations at the round-0 commit, one at the round-1 commit) besides the
+  base.
+- `autonomy_spec_scope.document_references` collapses several
+  document-only revisions of one path into a single row marked unverified
+  ("malformed or ambiguous citation revision"). The rule is deliberate
+  (commit 50722b5) and pinned by tests. It applies even when every cited
+  revision is an ancestor and the file is byte-identical at all of them, as
+  it was here.
+- The review prompt tells reviewers to treat unverified entries as gaps and
+  to defer when equivalence cannot be established. Both did.
+- The same two citations are evaluated one by one, and found unchanged, when
+  the specification record already holds one of them. Earlier runs converged
+  in fewer rounds and never had two document-only revisions for one path.
+- No recent change touches this path; the code is identical in the `d125aef`
+  engine.
+
+The self-audit was not run. The plan allowed it only if this failure could not
+affect it, and multi-round specification review is shared by both.
+
 ## Open decisions
 
 Decisions 2, 3, 5 and 6 were settled on 2026-12-05. Decisions 1 and 4 need the owner;
@@ -319,10 +374,17 @@ neither has blocked a run.
 The order of work is: move code out of `autonomy.py` (it is within 200 bytes
 of its limit), implement decision 6, implement decision 5, then re-qualify.
 
-Both paid runs approved earlier on 2026-12-05 are used. The owner then approved
-one more application run and one more self-audit on the engine with decisions
-5 and 6 implemented, each capped at $2, with the $48 stop kept. A failed run
-is diagnosed and not retried without a new approval.
+7. **Several cited revisions of one unchanged file.** Decide whether
+   document-only citations to more than one revision of a path should each be
+   checked on their own, as they are when the specification record holds one
+   of them, instead of being collapsed into one unverified row. The smallest
+   change removes the collapse in `document_references` and rewrites the two
+   tests that pin it; a citation whose file did change would still be
+   reported as changed. This reverses a deliberate rule, so it needs the
+   owner.
+
+The application run approved for the engine with decisions 5 and 6 is used.
+The self-audit approved with it was not run. No further run is approved.
 
 ## Handoff
 
@@ -338,7 +400,12 @@ worker is the Lima instance `mentat-autonomy`.
 Retained evidence for the runs on `d125aef` is under
 `reports/verify-logs/2026-12-05-checkpoint-verification/requal-d125aef/`.
 
-Estimated cumulative trial spend is about $43.2 against a stop at $48. The
-estimate adds the nine runs of 2026-12-04 and 2026-12-05 to the $34.5 recorded
+Retained evidence for the run on `05038b9` is under
+`reports/verify-logs/2026-12-06-requal-05038b9/titanic/`; the application
+working copies there were rebuilt from
+`reports/verify-logs/2026-12-04-standalone/mentat-titanic-audit-checks.P8DFHDlO/`.
+
+Estimated cumulative trial spend is about $44.1 against a stop at $48. The
+estimate adds the ten runs of 2026-12-04 to 2026-12-06 to the $34.5 recorded
 on 2026-12-01. Cancelled requests and connection resets can be billed without
 being metered, so the true figure can be higher.
