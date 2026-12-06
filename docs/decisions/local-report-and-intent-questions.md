@@ -30,7 +30,7 @@ The report holds no prompts, commands or argv. Every display string is scrubbed 
 
 - A bug is a `domain_adjudicated` event. That event follows a trusted reproduction, so reproduction is never skipped.
 - A `defect_adjudicated` event with no `domain_adjudicated` for the same `evidence_id` is a gap: "suspected bug, not confirmed: <summary>".
-- An inconclusive finding is a gap, with its own summary.
+- A ledger finding with status `inconclusive`, `unsupported` or `gap` is a gap, with its own summary; so is one with status `awaiting-context` or `revision-requested` unless the session completed ([`local-report-open-findings.md`](../specifications/local-report-open-findings.md)).
 - A failed model call is a gap ("N of M model calls failed") and makes the report partial.
 
 ## Stable IDs

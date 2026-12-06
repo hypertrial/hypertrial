@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mentat import local_command, local_report, report_html
+from mentat import autonomy_final_review, local_command, local_report, report_html
 from mentat.autonomy_config import MODEL
 from mentat.check_discovery import NO_CHECKS
 
@@ -227,6 +227,38 @@ def test_json_summaries_are_not_deferral_questions(checkout):
     report = build_for(checkout, projection=projection)
 
     assert [question["question"] for question in report["questions"]] == ["Should retries be capped?"]
+
+
+def test_every_open_ledger_finding_is_a_gap(checkout):
+    unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped"}
+    projection = {"findings": [
+        unmapped, unmapped,
+        {"status": "unsupported", "statement": "No checker covers this claim"},
+        {"status": "awaiting-context", "summary": "Some requirements remain uncertain"},
+        {"status": "revision-requested", "summary": "required context exceeds capacity"},
+        {"status": "inconclusive", "summary": "review deferred"},
+        {"status": "resolved", "summary": "not listed"},
+        {"status": ["gap"], "summary": "not listed"},
+    ]}
+    blocking = [
+        ("gap_finding", "Some tracked surfaces remain unmapped"),
+        ("unsupported_finding", "No checker covers this claim"),
+        ("inconclusive_finding", "review deferred"),
+    ]
+    intermediate = [
+        ("awaiting_context_finding", "Some requirements remain uncertain"),
+        ("revision_requested_finding", "required context exceeds capacity"),
+    ]
+
+    def listed(status):
+        report = build_for(checkout, projection=projection, status=status)
+        assert report["verdict"]["gaps"] == len(report["gaps"])
+        return sorted((gap["source"], gap["summary"]) for gap in report["gaps"])
+
+    assert listed("blocked") == sorted(blocking + intermediate)
+    # a completed session left nothing open, so its intermediate findings are stale
+    assert listed("completed") == sorted(blocking)
+    assert autonomy_final_review.GAP_FINDING_STATUSES == local_report._BLOCKING_FINDINGS
 
 
 def test_gaps_name_their_sources_and_repeat_once(checkout):
