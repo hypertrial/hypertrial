@@ -130,3 +130,25 @@ Revision `adf3923` (2026-12-06). Logs:
   calls actually overlapped (the session allows three at once; overlap was not
   measured). About 30,000 tokens per call on a 184-byte repository is Codex's
   own instruction overhead.
+
+## Amendment: Terra at high effort only (2026-12-06)
+
+Owner instruction: Codex runs use `gpt-6.1-terra` at high reasoning effort
+only. Probed the same day on Codex CLI 0.174.0 with a ChatGPT sign-in:
+`--model gpt-6.1-terra -c model_reasoning_effort="high"` succeeds with the
+same usage shape; on 0.153.4 it was refused.
+
+Changed behavior, replacing the statements above about the account default:
+
+- Local Codex calls pass `--model gpt-6.1-terra` and high effort, exactly as
+  hosted Codex calls do. The recorded model is `gpt-6.1-terra` on both
+  backends.
+- The option to pass no model and the `codex-default` name are removed, so no
+  code path runs another model.
+- A CLI that refuses the model fails each call; the run ends through the
+  ordinary failure path (exit 2). There is no fallback.
+- The model Codex used is still not echoed in its event stream; the record is
+  the requested model.
+
+Evidence for the amendment:
+
