@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mentat import local_command, local_report, report_html
+from mentat import autonomy_final_review, local_command, local_report, report_html
 from mentat.autonomy_config import MODEL
 from mentat.check_discovery import NO_CHECKS
 
@@ -230,7 +230,7 @@ def test_json_summaries_are_not_deferral_questions(checkout):
 
 
 def test_every_open_ledger_finding_is_a_gap(checkout):
-    unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped", "paths": ["a.py", "b.py"]}
+    unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped"}
     projection = {"findings": [
         unmapped, unmapped,
         {"status": "unsupported", "statement": "No checker covers this claim"},
@@ -238,18 +238,27 @@ def test_every_open_ledger_finding_is_a_gap(checkout):
         {"status": "revision-requested", "summary": "required context exceeds capacity"},
         {"status": "inconclusive", "summary": "review deferred"},
         {"status": "resolved", "summary": "not listed"},
+        {"status": ["gap"], "summary": "not listed"},
     ]}
-
-    report = build_for(checkout, projection=projection)
-
-    assert [(gap["source"], gap["summary"]) for gap in report["gaps"]] == [
-        ("gap_finding", "Some tracked surfaces remain unmapped (2 paths)"),
+    blocking = [
+        ("gap_finding", "Some tracked surfaces remain unmapped"),
         ("unsupported_finding", "No checker covers this claim"),
-        ("awaiting_context_finding", "Some requirements remain uncertain"),
-        ("revision_requested_finding", "required context exceeds capacity"),
         ("inconclusive_finding", "review deferred"),
     ]
-    assert report["verdict"]["gaps"] == 5
+    intermediate = [
+        ("awaiting_context_finding", "Some requirements remain uncertain"),
+        ("revision_requested_finding", "required context exceeds capacity"),
+    ]
+
+    def listed(status):
+        report = build_for(checkout, projection=projection, status=status)
+        assert report["verdict"]["gaps"] == len(report["gaps"])
+        return sorted((gap["source"], gap["summary"]) for gap in report["gaps"])
+
+    assert listed("blocked") == sorted(blocking + intermediate)
+    # a completed session left nothing open, so its intermediate findings are stale
+    assert listed("completed") == sorted(blocking)
+    assert autonomy_final_review.GAP_FINDING_STATUSES == local_report._BLOCKING_FINDINGS
 
 
 def test_gaps_name_their_sources_and_repeat_once(checkout):
