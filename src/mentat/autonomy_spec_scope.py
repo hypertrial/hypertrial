@@ -248,22 +248,29 @@ def staged_citation_feedback(repo: Path, staged: list[str]) -> str | None:
     return None
 
 
-def document_references(included: dict[str, str], references: set, cite: Callable[..., None]) -> dict[tuple, str]:
+def document_references(included: dict[str, str], references: set, cite: Callable[..., None]) -> dict[tuple, tuple[str, ...]]:
     """Register citations written in included OpenSpec specifications without loading any file.
 
     cite registers one citation without reserving its file, normalizing its path as cited_record does. Returns
-    each key this call added, mapped to the specification that wrote it. A key that FAS or surface citations
-    already hold keeps their continuity rules. Several revisions for one normalized path are each registered and
-    judged on their own, as FAS citations are.
+    each key this call added, mapped to every specification that wrote it, in the order they were read. A key
+    that FAS or surface citations already hold keeps their continuity rules and is not returned. Several revisions
+    for one normalized path are each registered and judged on their own, as FAS citations are.
     """
-    added: dict[tuple, str] = {}
+    added: dict[tuple, tuple[str, ...]] = {}
+
+    def cite_again(key: tuple, spec_path: str) -> None:
+        # a later document that cites a key this call added is owed that key too
+        if key in added and spec_path not in added[key]:
+            added[key] = (*added[key], spec_path)
 
     def mark(key: tuple, spec_path: str) -> None:
         if len(references) >= CITED_REFERENCE_LIMIT:
             key = (spec_path, None, "document citations beyond the reference limit are not evaluated")
-        if key not in references:
+        if key in references:
+            cite_again(key, spec_path)
+        else:
             references.add(key)
-            added[key] = spec_path
+            added[key] = (spec_path,)
 
     for spec_path in sorted(included):
         if spec_path.startswith("openspec/specs/") and spec_path.endswith("/spec.md"):
@@ -272,7 +279,9 @@ def document_references(included: dict[str, str], references: set, cite: Callabl
             for reason in dict.fromkeys(gaps):
                 mark((spec_path, None, reason), spec_path)
             for citation in citations:
-                if (citation["path"], citation["revision"], None) in references:
+                key = (citation["path"], citation["revision"], None)
+                if key in references:
+                    cite_again(key, spec_path)
                     continue
                 if len(references) >= CITED_REFERENCE_LIMIT:
                     mark((citation["path"], None, "document citations beyond the reference limit are not evaluated"), spec_path)
@@ -282,27 +291,33 @@ def document_references(included: dict[str, str], references: set, cite: Callabl
                     cite(citation, reserve=False)
                 except ValueError:
                     mark((citation["path"], None, "unsafe citation path"), spec_path)
-                added.update(dict.fromkeys(references - before, spec_path))
+                added.update({new: (spec_path,) for new in references - before})
     return added
 
 
-def attach_document_entries(context: dict, continuity: list[dict], documents: list[dict], keys: dict[tuple, str],
-                            revision: str) -> str:
+def attach_document_entries(context: dict, continuity: list[dict], documents: list[dict],
+                            keys: dict[tuple, tuple[str, ...]], revision: str) -> str:
     """Append document-only continuity entries and return the encoded context.
 
-    Runs after the final file selection. Identical endpoints are unchanged only if the candidate file is in the
-    final context; otherwise they are unverified. They are never charged against the budget of the other context,
-    so they are the last to be admitted: if they would exceed the context limit, they are replaced by one
-    unverified gap per specification document.
+    keys maps each dropped document citation to the specifications that wrote it. Runs after the final file
+    selection. Identical endpoints are unchanged only if the candidate file is in the final context; otherwise
+    they are unverified. They are never charged against the budget of the other context, so they are the last to
+    be admitted: if they would exceed the context limit, they are replaced by one unverified gap per specification
+    document; failing that, by one gap for all documents (path openspec/specs); failing that, by the continuity
+    entries alone.
     """
     for item in documents:
         if item["status"] == "unchanged" and item["path"] not in context["files"]:
             item.update(status="unverified", reason="endpoints identical; candidate content not included")
-    gaps = [{"path": spec, "cited_revision": None, "candidate_revision": revision, "status": "unverified",
-             "cited_blob": None, "candidate_blob": None, "cited_mode": None, "candidate_mode": None,
-             "ancestor": None, "reason": "document citations dropped: context budget"}
-            for spec in sorted(set(keys.values()))]
-    entries = next((candidate for candidate in ([*continuity, *documents], [*continuity, *gaps], continuity)
+
+    def gap(path: str) -> dict:
+        return {"path": path, "cited_revision": None, "candidate_revision": revision, "status": "unverified",
+                "cited_blob": None, "candidate_blob": None, "cited_mode": None, "candidate_mode": None,
+                "ancestor": None, "reason": "document citations dropped: context budget"}
+
+    gaps = [gap(spec) for spec in sorted({spec for specs in keys.values() for spec in specs})]
+    entries = next((candidate for candidate in ([*continuity, *documents], [*continuity, *gaps],
+                                                [*continuity, gap("openspec/specs")], continuity)
                     if len(json.dumps({**context, "cited_source_continuity": candidate},
                                       ensure_ascii=True)) <= CONTEXT_JSON_LIMIT), continuity)
     if entries:

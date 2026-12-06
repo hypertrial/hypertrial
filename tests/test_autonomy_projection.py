@@ -209,3 +209,10 @@ def test_clean_still_omits_raw_secret_like_summary():
 
     with pytest.raises(ValueError, match="private or oversized text omitted"):
         _clean("Protected checks did not pass: token=abc", [])
+
+
+def test_sk_prefix_is_a_secret_only_at_a_word_start():
+    from mentat.autonomy_projection import private_text
+
+    assert not private_text("Review task-level and risk-free changes")
+    assert private_text("key sk-ab is in use") and private_text("KEY SK-AB12 is in use")

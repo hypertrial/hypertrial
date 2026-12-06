@@ -280,6 +280,54 @@ def test_guest_commands_run_one_at_a_time(tmp_path: Path, monkeypatch) -> None:
     assert [result["status"] for result in results] == ["succeeded"] * 3 and most[0] == 1
 
 
+def test_a_run_waiting_for_the_guest_is_incomplete_when_cancelled(tmp_path: Path, monkeypatch) -> None:
+    commands, tools = [], threading.Event()
+    def guest(self, argv, **kwargs):
+        if "sh" in argv:
+            tools.set()
+            return "tools"
+        commands.append(argv)
+        return "ok"
+    worker = _guest_worker(monkeypatch, lambda argv, **kwargs: "", guest)
+    worker._guest.acquire()
+    results = []
+    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, "a" * 40, ["scripts/verify"])))
+    thread.start()
+    assert tools.wait(10)
+    worker.cancel_all()
+    worker._guest.release()
+    thread.join(10)
+    assert not thread.is_alive() and results[0]["status"] == "incomplete" and commands == []
+
+
+def test_the_trusted_checker_waits_for_the_guest_lock(tmp_path: Path, monkeypatch) -> None:
+    base, head = "a" * 40, "b" * 40
+    commands, tools = [], threading.Event()
+    def guest(self, argv, **kwargs):
+        if "sh" in argv:
+            tools.set()
+            return "python3.12, uv, node"
+        commands.append(argv)
+        return "1 passed"
+    worker = runtime.LocalWorker(trusted_repo=tmp_path, expected_profile={"source_revision": base})
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "")
+    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
+    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
+    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: path.encode())
+    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"tests/test_proof_checker.py": (0o644, b"test")})
+    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
+    worker._guest.acquire()
+    results = []
+    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)))
+    thread.start()
+    assert tools.wait(10)
+    time.sleep(0.2)
+    assert thread.is_alive() and commands == []
+    worker._guest.release()
+    thread.join(10)
+    assert results[0]["status"] == "succeeded" and len(commands) == 1
+
+
 def test_guest_failure_without_marker_fences_only_its_unit(tmp_path: Path, monkeypatch) -> None:
     calls, units = [], []
     def host(argv, **kwargs):
