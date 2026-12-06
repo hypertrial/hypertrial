@@ -40,6 +40,10 @@ unchanged.
   still run two commands at once.
 - Checks that used to overlap now run in sequence, so a session with several
   check jobs takes longer.
+- The controller fixes a check's time budget from the session deadline before
+  the call waits (`autonomy.py`, `autonomy_audit.py`). A check that waits
+  behind another near the deadline can be cut off and end `incomplete` where
+  the two used to run side by side.
 
 ## 2. A structured deferral was not listed as a question
 
@@ -61,7 +65,8 @@ de-duplication of questions are unchanged.
 ### Invariants
 
 - Report schema version stays 1.
-- No JSON syntax reaches a question.
+- A deferral whose text is a JSON object asks its `findings`; any other text
+  is asked as written, as before.
 
 ## Tests
 
@@ -69,6 +74,38 @@ de-duplication of questions are unchanged.
   three concurrent `run` calls never overlap in the guest and all succeed.
 - `tests/test_local_report.py::test_a_structured_deferral_asks_its_findings`.
 
+## Review
+
+Independent review of `4b6f0e5` found no deadlock and confirmed the
+cancellation and time-limit invariants. Its findings on this change were
+corrected in the documents (changelog scope, the deadline limitation, the
+JSON invariant). Recorded and not fixed here, all older than this change or
+outside its scope:
+
+- `autonomy_projection._SECRET` matches `sk-` without a left boundary
+  ("task-level", "risk-free"), so the projection drops the whole summary of a
+  decision, finding or requirement that contains such a word; a deferral
+  dropped this way yields no question and no gap.
+- `_deferral_text` catches `ValueError` only, as `_json_object` did; deeply
+  nested text raises `RecursionError` and the report is not written.
+- A question has no length bound of its own; a long non-ASCII question can
+  exceed the answer message limit.
+- A reviewer's suspected defect, deferred as unresolved, is now put to the
+  owner as a question.
+- Tests do not cover a waiter that is cancelled, the trusted checker path of
+  the lock, or redaction inside a structured deferral.
+
 ## Evidence
 
-Recorded below when the gates have run.
+Revision `4b6f0e5` (the later commit changes only documents), 2026-12-06.
+Logs: `reports/verify-logs/2026-12-06-guest-lock/4b6f0e5/`.
+
+- Linux worker (`mentat-autonomy`), `scripts/verify-worker` on a `git archive`
+  of the revision: 45 passed, no skips, 262.48 s.
+- macOS, `scripts/verify` with `PYTEST_XDIST_AUTO_NUM_WORKERS=4`, offline:
+  3,417 passed, 53 skipped, 1,175.97 s.
+- Root cause: the worker VM's journal for 2026-12-06 15:43 names unit
+  `mentat-job-328200c044ac47f5bd7aa9b63a23dcd0` "Failed with result
+  'oom-kill'", the unit the self-audit ledger records as not completed.
+- Not yet shown on a real run: the repeat of the self-audit is recorded in
+  [`standalone-convergence.md`](standalone-convergence.md).
