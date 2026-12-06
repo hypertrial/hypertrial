@@ -16,6 +16,8 @@ from . import gitio, report_html
 from .autonomy_config import MODEL
 
 SCHEMA_VERSION = 1
+# the three that block a session (autonomy_final_review.GAP_FINDING_STATUSES) and the two intermediate ones
+_OPEN_FINDINGS = frozenset({"inconclusive", "unsupported", "gap", "awaiting-context", "revision-requested"})
 INTENT_LIMIT = 64 * 1024
 MESSAGE_LIMIT = 8192
 _SECRET_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")
@@ -203,8 +205,11 @@ def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: st
                 ask("agent", finding.get("summary"), ids[0] if isinstance(ids, list) and ids and isinstance(ids[0], str) else None)
 
     for finding in projection.get("findings", []):
-        if isinstance(finding, dict) and finding.get("status") == "inconclusive":
-            gaps.append(("inconclusive_finding", text(finding.get("summary")) or text(finding.get("statement"))))
+        if isinstance(finding, dict) and finding.get("status") in _OPEN_FINDINGS:
+            paths = finding.get("paths")
+            count = f" ({_plural(len(paths), 'path')})" if isinstance(paths, list) and paths else ""
+            gaps.append((f"{finding['status'].replace('-', '_')}_finding",
+                         (text(finding.get("summary")) or text(finding.get("statement"))) + count))
     if cost.get("unmetered"):
         gaps.append(("spend", f"{_plural(cost['unmetered'], 'model call')} could not be metered; spend may be understated"))
     if cost.get("cancelled"):

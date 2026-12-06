@@ -229,6 +229,29 @@ def test_json_summaries_are_not_deferral_questions(checkout):
     assert [question["question"] for question in report["questions"]] == ["Should retries be capped?"]
 
 
+def test_every_open_ledger_finding_is_a_gap(checkout):
+    unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped", "paths": ["a.py", "b.py"]}
+    projection = {"findings": [
+        unmapped, unmapped,
+        {"status": "unsupported", "statement": "No checker covers this claim"},
+        {"status": "awaiting-context", "summary": "Some requirements remain uncertain"},
+        {"status": "revision-requested", "summary": "required context exceeds capacity"},
+        {"status": "inconclusive", "summary": "review deferred"},
+        {"status": "resolved", "summary": "not listed"},
+    ]}
+
+    report = build_for(checkout, projection=projection)
+
+    assert [(gap["source"], gap["summary"]) for gap in report["gaps"]] == [
+        ("gap_finding", "Some tracked surfaces remain unmapped (2 paths)"),
+        ("unsupported_finding", "No checker covers this claim"),
+        ("awaiting_context_finding", "Some requirements remain uncertain"),
+        ("revision_requested_finding", "required context exceeds capacity"),
+        ("inconclusive_finding", "review deferred"),
+    ]
+    assert report["verdict"]["gaps"] == 5
+
+
 def test_gaps_name_their_sources_and_repeat_once(checkout):
     events = [{"kind": "formal_gaps", "payload": {"reason": "claims remain unresolved", "claim_ids": ["c"]}}] * 2
     projection = {"findings": [{"id": "f", "status": "inconclusive", "summary": "Not reproduced by a trusted worker"}]}
