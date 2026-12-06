@@ -13,8 +13,11 @@ A standalone run has converged when all six hold:
 2. Both specification reviewers accepted one specification revision.
 3. Every configured check ran in the worker on that accepted revision and passed.
 4. The session checkpoint's `blocked_by` is empty or a subset of
-   `deferred_decisions` and `gap_findings`. `unresolved_claims` or a failed job
-   means the run has not converged.
+   `deferred_decisions`, `gap_findings` and `unresolved_claims`, and the report
+   lists the unresolved claims as a gap. A failed job means the run has not
+   converged. (Amended 2026-12-06, decision 1: until then `unresolved_claims`
+   also meant not converged. Verdicts recorded below before that date use the
+   earlier wording; see "Recorded runs under the amended item 4".)
 5. Every verification deferral that names an application defect led to a
    reviewed reproduction and an adjudication, confirmed or rejected. Deferrals
    without a defect are listed here as open questions.
@@ -440,14 +443,39 @@ self-audit on its $2 cap. Passing the exit test now needs owner decisions, not
 another defect fix: decision 1, and whether the self-audit gets a larger cap
 or time for a repository of this size.
 
+## Recorded runs under the amended item 4
+
+Re-read on 2026-12-06 from the recorded facts above; no run was repeated.
+
+| Engine, target | Recorded verdict | Under the amended item 4 |
+|---|---|---|
+| `64361ea`, Titanic v24 | converged | converged |
+| `64361ea`, Titanic repaired | no; `unresolved_claims` is the only blocker recorded | not re-derived: the other items were not recorded one by one |
+| `d59ce63`, Titanic v24 | no (item 4) | converged: item 4 was its only failing item |
+| `d125aef`, Titanic v24 | no (items 4, 5) | no (item 5) |
+| `05038b9`, Titanic v24 | no (item 2) | no (item 2) |
+| `b427e0c`, Titanic v24 | no (items 4, 5) | no (item 5) |
+| every Mentat self-audit | no | no: each fails item 1, 2 or 3 |
+
+The application has converged on two engines, `64361ea` and, under the amended
+item, `d59ce63`. It
+has not converged on the current engine: since generator deferrals are sent to
+reproduction (decision 5), the run on `b427e0c` ends on a reproduction that
+reviewers did not approve. The self-audit has not converged on any engine; on
+`b427e0c` it stopped at its $2 cap. The exit test therefore still has not
+passed. What remains is a self-audit that finishes inside its limits and an
+application run on the current engine whose nominated defect is adjudicated.
+
 ## Open decisions
 
-Decisions 2, 3, 5 and 6 were settled on 2026-12-05. Decisions 1 and 4 need the owner;
-neither has blocked a run.
+Decisions 2, 3, 5 and 6 were settled on 2026-12-05, decisions 1 and 7 on
+2026-12-06. Decision 4 needs the owner; it has not blocked a run.
 
-1. **Unsupported claims and item 4.** Decide whether a claim the controller
-   cannot formalize should stop convergence. As written, convergence on the
-   application depends on how many claims the generator writes.
+1. **Unsupported claims and item 4.** Decided 2026-12-06: a claim the
+   controller cannot establish does not stop convergence. It is recorded as a
+   gap, which the report already does ("formal gap: claims remain
+   unresolved"). Item 4 is amended above. No engine change: the checkpoint
+   still lists `unresolved_claims`, and the session still ends `blocked`.
 2. **When a large repository is verified.** Decided: checks and verification
    run on the latest accepted checkpoint when mapping stops early, and mapping
    may use half the cost cap and half the session time. See
