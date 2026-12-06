@@ -26,7 +26,7 @@ from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent, key_file, key_status
-from .autonomy_runtime import CODEX_ACCOUNT_MODEL, CodexAgent, GitHub, LocalWorker, codex_ready
+from .autonomy_runtime import CodexAgent, GitHub, LocalWorker, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
 
@@ -327,7 +327,7 @@ class _CostCap:
 
     def _refused(self, error: str) -> dict:
         return {"status": "failed", "error": error, "events": [], "session_id": None,
-                "model": _model_of(self.backend), "backend": self.backend}
+                "model": MODEL, "backend": self.backend}
 
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         with self._idle:
@@ -408,10 +408,6 @@ class _CostCap:
             if self._codex:
                 return {"cap": None, "tokens": self._spent_units, **counts}
             return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), **counts}
-
-
-def _model_of(backend: str) -> str:
-    return CODEX_ACCOUNT_MODEL if backend == "codex" else MODEL
 
 
 def _tokens(result: dict) -> int:
@@ -504,7 +500,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         raise
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
-    agent = CodexAgent(model=None) if backend == "codex" else ResponsesAgent()
+    agent = CodexAgent() if backend == "codex" else ResponsesAgent()
     meter = _CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
     timed_out = threading.Event()
     interrupted = threading.Event()
@@ -672,7 +668,7 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
         report = local_report.build(
             raw, projection, toplevel=toplevel, head=head, uncommitted=uncommitted,
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
-            messages=messages, hosts=hosts, backend=backend, model=_model_of(backend))
+            messages=messages, hosts=hosts, backend=backend, model=MODEL)
         local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None,
                            retained_questions=retained_questions)
         return True, True

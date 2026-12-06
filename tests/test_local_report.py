@@ -787,5 +787,5 @@ def test_report_names_its_backend_and_model_on_both_backends(checkout):
                                checkout=checkout[0], snapshot=checkout[1], stop=None,
                                cost={"cap": None, "tokens": 0, "calls": 0, "unmetered": 0, "cancelled": 0,
                                      "failed": 0, "in_flight": 0, "capped": False, "reason": None},
-                               gaps=[], answers={}, messages={}, hosts=(), backend="codex", model="codex-default")
-    assert (codex["backend"], codex["model"], codex["cost"]["cap"]) == ("codex", "codex-default", None)
+                               gaps=[], answers={}, messages={}, hosts=(), backend="codex", model=MODEL)
+    assert (codex["backend"], codex["model"], codex["cost"]["cap"]) == ("codex", MODEL, None)

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from mentat import autonomy_runtime as runtime
+from mentat.autonomy_config import MODEL
 
 # Captured before the autouse fixture below replaces the function with a stub.
 REAL_CODEX_LOGIN_MODE = runtime._codex_login_mode
@@ -1213,7 +1214,7 @@ def test_hosted_codex_keeps_its_original_probe_errors(tmp_path: Path, monkeypatc
     assert "cancelled" not in result
 
 
-def test_codex_agent_without_model_omits_the_flag_and_records_the_account_default(tmp_path: Path, monkeypatch) -> None:
+def test_codex_agent_runs_and_records_the_pinned_model_at_high_effort(tmp_path: Path, monkeypatch) -> None:
     codex_probes(monkeypatch)
     calls = []
     def fake_execute(self, argv, **kwargs):
@@ -1223,29 +1224,19 @@ def test_codex_agent_without_model_omits_the_flag_and_records_the_account_defaul
             "claims": [], "findings": [], "verification_requests": [], "defects": [], "changes": []}))
         return '{"type":"thread.started","thread_id":"thread"}\n'
     monkeypatch.setattr(runtime.CodexAgent, "_execute", fake_execute)
-    result = runtime.CodexAgent(model=None).run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
-    assert result["status"] == "succeeded" and result["model"] == "codex-default" and result["backend"] == "codex"
-    assert "--model" not in calls[0]
-
-
-def test_codex_agent_default_model_is_still_the_pinned_one(tmp_path: Path, monkeypatch) -> None:
-    codex_probes(monkeypatch)
-    calls = []
-    def fake_execute(self, argv, **kwargs):
-        calls.append(argv)
-        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps({
-            "schema_version": 1, "decision": "accept", "summary": "Reviewed", "requirements": [],
-            "claims": [], "findings": [], "verification_requests": [], "defects": [], "changes": []}))
-        return ""
-    monkeypatch.setattr(runtime.CodexAgent, "_execute", fake_execute)
     result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
-    assert result["model"] == "gpt-6.1-terra"
+    assert result["status"] == "succeeded" and result["model"] == "gpt-6.1-terra" and result["backend"] == "codex"
     assert calls[0][calls[0].index("--model") + 1] == "gpt-6.1-terra"
+    assert calls[0][calls[0].index("-c", calls[0].index("--model")) + 1] == 'model_reasoning_effort="high"'
+
+
+def test_codex_argv_and_the_local_record_share_one_pinned_model() -> None:
+    assert runtime._MODEL == MODEL
 
 
 def test_codex_agent_failure_after_cancel_is_marked_cancelled(tmp_path: Path, monkeypatch) -> None:
     codex_probes(monkeypatch)
-    agent = runtime.CodexAgent(model=None)
+    agent = runtime.CodexAgent()
     agent.cancel_all()
     result = agent.run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
     assert result["status"] == "failed" and result["cancelled"] is True
@@ -1256,5 +1247,5 @@ def test_codex_agent_failure_without_cancel_is_not_marked_cancelled(tmp_path: Pa
     def broken(self, argv, **kwargs):
         raise RuntimeError("codex failed (1): boom")
     monkeypatch.setattr(runtime.CodexAgent, "_execute", broken)
-    result = runtime.CodexAgent(model=None).run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
+    result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
     assert result["status"] == "failed" and "cancelled" not in result
