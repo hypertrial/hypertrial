@@ -749,6 +749,77 @@ commands do not.
 - These runs are on the Codex backend. No run on the Responses backend has
   been made since `b427e0c`; the API budget is spent.
 
+## Repeat on the Codex backend after the review-finding fixes
+
+Engine `0092741` (code identical to the gated `ae6bd57`,
+[`recorded-review-findings.md`](recorded-review-findings.md)). Both runs on
+2026-12-06, Codex backend, Codex CLI 0.174.0, every model call recorded as
+`gpt-6.1-terra` on `codex`.
+
+### Titanic
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: gap findings, unresolved claims |
+| Accepted specification | two checkpoints; the latest accepted by two distinct reviewers; one earlier candidate was sent back by both |
+| Configured checks | passed in the worker on each accepted revision |
+| Verification | reviews: 13 accept, 3 revise, no deferral |
+| Jobs | 24 succeeded, none failed |
+| Verdict in the report | 0 confirmed bugs, 0 questions, 4 gaps (one of them the unresolved claim) |
+| Usage, time | 2,079,116 tokens in 21 calls, none failed or unmetered, 434 s |
+
+All six items pass: **converged**. This run went deeper than the two before
+it (21 calls against 10 and 11) and wrote a claim that is unsupported; under
+the amended item 4 it is listed as a formal gap and does not stop convergence.
+
+### Mentat self-audit
+
+| Field | Value |
+|---|---|
+| Exit code, report | 0, `complete` |
+| Session status | `blocked`: deferred decisions, gap findings |
+| Accepted specification | eight checkpoints; the latest accepted by two distinct reviewers; a later candidate was deferred by both |
+| Mapping | ended early; 348 tracked paths not mapped |
+| Configured checks on the latest checkpoint | all three commands passed in the worker in both rounds; the Audit's own configured-checks evidence is `passed` |
+| Verification | twelve deferrals (two specification reviews, ten final-source reviews), none naming a defect |
+| Jobs | 45 succeeded, none failed; one generation attempt was rejected and succeeded on its second attempt |
+| Verdict in the report | 0 confirmed bugs, 15 questions, 5 gaps |
+| Usage, time | 6,710,649 tokens in 43 calls, none failed or unmetered, 1,336 s |
+
+Items 1, 2, 4, 5 and 6 pass as written: the twelve deferrals are twelve
+report questions and the twelve open findings are the five report gaps. Item
+3 passes for the three configured commands.
+
+### Independent verification
+
+A verifier that saw only the criterion section, with the three confirmed
+readings, derived these verdicts from the ledgers: the application run
+converged; the self-audit passes every item as written except for one reading
+of item 3 that the criterion does not state:
+
+- The self-audit's policy also configures one source check (the clamp source
+  proof). It is run by the controller's trusted source verifier, not in the
+  worker, and its evidence is `proved` on the accepted revision. Item 3 says
+  "every configured check ran in the worker". If source checks fall under item
+  3, the self-audit fails it; if item 3 means the configured commands, it
+  passes.
+
+The same is true of every earlier self-audit, including the one on `8c6593b`
+recorded as converged above; the verifier of the first Codex runs noted it and
+the earlier readings did not count source checks as worker checks. The owner's
+confirmation of that reading is recorded in the criterion if given.
+
+Other observations: the self-audit's cost block shows 43 calls against 42
+model outcomes and no failed call, the difference being the rejected attempt;
+the raw claim row is `unattempted` while the projection shows it established.
+
+### Where the exit test stands
+
+On engine `0092741` the application run converged and the self-audit
+converges if item 3 covers the configured commands only, as it has been read
+so far.
+
 ## Open decisions
 
 Decisions 2, 3, 5 and 6 were settled on 2026-12-05, decisions 1 and 7 on
@@ -839,3 +910,6 @@ Retained evidence for the repeat on `fa83851` is under
 
 Retained evidence for the runs on `8c6593b` is under
 `reports/verify-logs/2026-12-06-codex-8c6593b/` (`titanic` and `self-audit`).
+
+Retained evidence for the runs on `0092741` is under
+`reports/verify-logs/2026-12-06-codex-0092741/` (`titanic` and `self-audit`).
