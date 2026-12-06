@@ -229,6 +229,18 @@ def test_json_summaries_are_not_deferral_questions(checkout):
     assert [question["question"] for question in report["questions"]] == ["Should retries be capped?"]
 
 
+def test_a_structured_deferral_asks_its_findings(checkout):
+    structured = json.dumps({"schema_version": 2, "findings": "Do five or three review rounds apply?"})
+    projection = {"decisions": [{"decision": "defer", "summary": structured},
+                                {"decision": "defer", "summary": json.dumps({"schema_version": 2, "findings": ["x"]})},
+                                {"decision": "defer", "summary": json.dumps({"schema_version": 2})}]}
+
+    report = build_for(checkout, projection=projection)
+
+    assert [(q["source"], q["question"]) for q in report["questions"]] == [
+        ("deferral", "Do five or three review rounds apply?")]
+
+
 def test_every_open_ledger_finding_is_a_gap(checkout):
     unmapped = {"status": "gap", "summary": "Some tracked surfaces remain unmapped"}
     projection = {"findings": [

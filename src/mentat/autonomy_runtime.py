@@ -960,6 +960,8 @@ class LocalWorker(_Cancellable):
         super().__init__()
         self._units: set[str] = set()
         self._vm_unconfirmed = False
+        # one guest command at a time: two full test suites at once exhausted the 6 GiB VM and the kernel killed one
+        self._guest = threading.Lock()
         self.trusted_repo = (trusted_repo or Path(__file__).resolve().parents[2]).resolve()
         self._packaged_profile = trusted_repo is None and not (
             (self.trusted_repo / "pyproject.toml").is_file() and (self.trusted_repo / "uv.lock").is_file()
@@ -1176,27 +1178,28 @@ fi
                         envelope.addfile(item, data)
                 archive.seek(0)
                 unit = "mentat-job-" + uuid.uuid4().hex
-                with self._lock:
-                    if self._cancelled:
-                        raise RuntimeError("operation cancelled")
-                    self._units.add(unit)
-                try:
-                    output = self._execute(["limactl", "shell", self.name, "sudo", "python3", "-c", _GUEST_RUNNER, base64.b64encode(json.dumps(argv).encode()).decode(), str(timeout_seconds), unit, rev], stdin=archive, timeout=timeout_seconds + 45)
-                except _CommandFailed as exc:
-                    marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
-                    if marker not in exc.stderr.splitlines():
-                        if not self._fence_call(unit, exc):
-                            self.cancel_all()
-                        raise
-                    if f"MENTAT_BOOTSTRAP_FAILED:{unit}" in exc.stderr.splitlines():
-                        return {"status": "incomplete", "reason": "candidate package setup failed", "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
-                    return {"status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
-                except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
-                    self.cancel_all()
-                    raise
-                finally:
+                with self._guest:
                     with self._lock:
-                        self._units.discard(unit)
+                        if self._cancelled:
+                            raise RuntimeError("operation cancelled")
+                        self._units.add(unit)
+                    try:
+                        output = self._execute(["limactl", "shell", self.name, "sudo", "python3", "-c", _GUEST_RUNNER, base64.b64encode(json.dumps(argv).encode()).decode(), str(timeout_seconds), unit, rev], stdin=archive, timeout=timeout_seconds + 45)
+                    except _CommandFailed as exc:
+                        marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
+                        if marker not in exc.stderr.splitlines():
+                            if not self._fence_call(unit, exc):
+                                self.cancel_all()
+                            raise
+                        if f"MENTAT_BOOTSTRAP_FAILED:{unit}" in exc.stderr.splitlines():
+                            return {"status": "incomplete", "reason": "candidate package setup failed", "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
+                        return {"status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
+                    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
+                        self.cancel_all()
+                        raise
+                    finally:
+                        with self._lock:
+                            self._units.discard(unit)
             return {"status": "succeeded", "returncode": 0, "stdout": output, "stderr": "", "revision": rev, "tools": tools}
         except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:
             return {"status": "incomplete", "reason": str(exc)}
@@ -1231,25 +1234,26 @@ fi
                         bundle.addfile(item, io.BytesIO(content))
                 archive.seek(0)
                 unit = "mentat-checker-" + uuid.uuid4().hex
-                with self._lock:
-                    if self._cancelled:
-                        raise RuntimeError("operation cancelled")
-                    self._units.add(unit)
-                try:
-                    output = self._execute(["limactl", "shell", self.name, "sudo", "python3", "-c", _CHECKER_GUEST_RUNNER, unit, str(timeout_seconds)], stdin=archive, timeout=timeout_seconds + 45)
-                except _CommandFailed as exc:
-                    marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
-                    if marker not in exc.stderr.splitlines():
-                        if not self._fence_call(unit, exc):
-                            self.cancel_all()
-                        raise
-                    return {**metadata, "status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip()}
-                except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
-                    self.cancel_all()
-                    raise
-                finally:
+                with self._guest:
                     with self._lock:
-                        self._units.discard(unit)
+                        if self._cancelled:
+                            raise RuntimeError("operation cancelled")
+                        self._units.add(unit)
+                    try:
+                        output = self._execute(["limactl", "shell", self.name, "sudo", "python3", "-c", _CHECKER_GUEST_RUNNER, unit, str(timeout_seconds)], stdin=archive, timeout=timeout_seconds + 45)
+                    except _CommandFailed as exc:
+                        marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
+                        if marker not in exc.stderr.splitlines():
+                            if not self._fence_call(unit, exc):
+                                self.cancel_all()
+                            raise
+                        return {**metadata, "status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip()}
+                    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
+                        self.cancel_all()
+                        raise
+                    finally:
+                        with self._lock:
+                            self._units.discard(unit)
             if re.search(r"(?m)^SKIPPED\b|\b[1-9][0-9]* skipped\b", output):
                 return {**metadata, "status": "incomplete", "reason": "protected checker fixtures were skipped", "stdout": output}
             if not re.search(r"\b[1-9][0-9]* passed\b", output):

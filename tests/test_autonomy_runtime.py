@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -252,6 +254,30 @@ def _guest_worker(monkeypatch, host, guest):
     monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"app.py": (0o644, b"print('ok')")})
     monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
     return runtime.LocalWorker()
+
+
+def test_guest_commands_run_one_at_a_time(tmp_path: Path, monkeypatch) -> None:
+    # two full suites at once exhausted the 6 GiB worker and the kernel killed one
+    running, most, lock = [0], [0], threading.Lock()
+    def guest(self, argv, **kwargs):
+        if "sh" in argv:
+            return "tools"
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.05)
+        with lock:
+            running[0] -= 1
+        return "ok"
+    worker = _guest_worker(monkeypatch, lambda argv, **kwargs: "", guest)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(worker.run(tmp_path, "a" * 40, ["scripts/verify"])))
+               for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert [result["status"] for result in results] == ["succeeded"] * 3 and most[0] == 1
 
 
 def test_guest_failure_without_marker_fences_only_its_unit(tmp_path: Path, monkeypatch) -> None:
