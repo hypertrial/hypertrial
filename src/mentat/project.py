@@ -36,6 +36,7 @@ PRESENTATION_MODULES = ("claims_notion", "openspec")
 # Every other module directly under src/mentat must be listed here; tests enforce this.
 VERIFIER_MODULES = (
     "__init__",
+    "audit_run",
     "audit_scope",
     "autonomy",
     "autonomy_audit",
@@ -86,7 +87,9 @@ VERIFIER_MODULES = (
     "records",
     "report_html",
     "runner",
+    "scope",
     "worker_docker",
+    "workspace",
     "service",
     "source_verify",
     "spec_review",
