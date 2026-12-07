@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fakes import FAKE_DOCKER_IMAGE
 from helpers import git
 from typer.testing import CliRunner
 
@@ -25,7 +26,7 @@ from mentat.project import load_project, snapshot
 def _approve(state, project):
     """Approve the project scope through the decision journal, as `mentat spec approve` does."""
     request_id = uuid4().hex
-    token = service.prepare(state, project, "contract.approval", request_id=request_id, host_consent=True)["token"]
+    token = service.prepare(state, project, "contract.approval", request_id=request_id)["token"]
     return service.commit(state, token, request_id, actor="cli_tty")["entry"]["subject"]
 
 
@@ -70,7 +71,7 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, 
     checks = repo / ".mentat"
     checks.mkdir()
     contract = {
-        "version": 1, "allow_host": True,
+        "version": 1,
         "claims": [{"id": "claim", "statement": "Synthetic claim"}],
         "formal": [
             {"id": name, "claim": "claim", "engine": "lean-comparator", "source": "proof.lean",
@@ -79,6 +80,7 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, 
         ],
         "behavior": [{"id": "behavior", "claim": "claim",
                       "argv": check_argv or [sys.executable, "{checks}/check.py"]}],
+        "docker_image": FAKE_DOCKER_IMAGE,
     }
     (checks / "contract.json").write_text(json.dumps(contract))
     (checks / "proof.lean").write_text("-- approved synthetic theorem\n")
@@ -87,10 +89,10 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, 
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "base")
     base = git(repo, "rev-parse", "HEAD")
-    project = load_project(repo, base, "host")
+    project = load_project(repo, base)
     candidate = snapshot(repo, base)
     state = evidence.state_directory(root / "state")
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     def invoke(*args):
         return CliRunner().invoke(cli.app, ["--state", str(state), *args])
     patch.setattr(cli, "operator_confirm", lambda _: None)
@@ -325,10 +327,10 @@ def test_recheck_binds_the_manifest_read_under_the_ledger_lock(campaign, tmp_pat
     (forged / ".mentat" / "contract.json").write_text(json.dumps(contract))
     git(forged, "commit", "-qam", "weaken")
     base = git(forged, "rev-parse", "HEAD")
-    scope = ["--repo", str(forged), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(forged), "--base", base]
     digest = json.loads(c.invoke("spec", "check", *scope, "--json").output)["contract_digest"]
     assert c.invoke("spec", "approve", digest, *scope).exit_code == 0
-    project = load_project(forged, base, "host")
+    project = load_project(forged, base)
     approval = decision.approval(c.state, project)
     weak = proof.prepare(c.state, project, snapshot(forged, base), approval, tmp_path / "weak-task",
                          targets=["first"])["campaign_id"]
@@ -477,11 +479,11 @@ def _changed_inputs(c, change):
     (c.repo / ".mentat" / "contract.json").write_text(json.dumps(contract))
     git(c.repo, "commit", "-qam", "revise contract")
     base = git(c.repo, "rev-parse", "HEAD")
-    scope = ["--repo", str(c.repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(c.repo), "--base", base]
     digest = json.loads(c.invoke("spec", "check", *scope, "--json").output)["contract_digest"]
     assert c.invoke("spec", "approve", digest, *scope).exit_code == 0
-    approval = decision.approval(c.state, load_project(c.repo, base, "host"))
-    return load_project(c.repo, base, "host"), snapshot(c.repo, base), approval
+    approval = decision.approval(c.state, load_project(c.repo, base))
+    return load_project(c.repo, base), snapshot(c.repo, base), approval
 
 
 @pytest.mark.parametrize("change", ["target", "snapshot", "contract"])
@@ -798,7 +800,14 @@ def test_cli_prepare_check_and_repeat_campaigns_recheck_formal_gate(tmp_path, mo
 
 @pytest.fixture(scope="module")
 def recorded_source(tmp_path_factory):
+    from fakes import FAKE_CONTEXT, FakeEngine
+
+    from mentat import runner
+
     with pytest.MonkeyPatch.context() as patch:
+        # The autouse fake_runner fixture is function-scoped, so this module-scoped setup installs its own.
+        patch.setattr(runner, "local_context", lambda: FAKE_CONTEXT)
+        patch.setattr(runner, "docker", FakeEngine(tmp_path_factory.mktemp("engine")))
         c = _build_campaign(tmp_path_factory.mktemp("recorded"), patch)
         ident, _ = c.prepare(targets=["first", "second"])
         submission = c.submission("saved-submission", "first", "second")
@@ -916,7 +925,7 @@ def test_legacy_saved_run_without_proof_campaign_remains_readable(campaign):
     c = campaign
     record = {"schema_version": 2, "kind": "project-verification", "run_id": "a" * 32,
               "revision": c.base, "base": c.base, "contract_digest": c.project.fingerprint,
-              "runner": "host", "status": "pass", "claims": [{"id": "claim", "statement": "Old claim"}],
+              "status": "pass", "claims": [{"id": "claim", "statement": "Old claim"}],
               "model_checks": [{"id": "model", "claim": "claim", "kind": "z3", "status": "pass", "detail": "ok"}],
               "cases": [], "behavior_skipped": True, "reproduce": "mentat verify"}
     evidence.save_run(c.state, record, {})

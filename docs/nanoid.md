@@ -33,16 +33,16 @@ BASE=$(git -C "$REPO" rev-parse mentat-nanoid-base)
 BEFORE=$(git -C "$REPO" rev-parse mentat-nanoid-before)
 FIXED=$(git -C "$REPO" rev-parse mentat-nanoid-fixed)
 
-mentat --state "$STATE" doctor --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" doctor --repo "$REPO" --base "$BASE"
 mentat claims check --repo "$REPO" --base "$BASE"
-mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE"
 ```
 
 The setup script accepts a local Nano ID mirror containing the pinned commits as an optional second argument. Review the displayed contract, `"$REPO/.mentat/claims.md"`, the approved test file and the candidate source. Host behavior checks use your local permissions.
 
 ```sh
 DIGEST='paste the contract digest'
-mentat --state "$STATE" spec approve "$DIGEST" --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" spec approve "$DIGEST" --repo "$REPO" --base "$BASE"
 ```
 
 ## Verify and compare
@@ -54,7 +54,7 @@ verify_into() (
     candidate=$3
     result_code=0
     mentat --state "$STATE" verify --repo "$REPO" --base "$BASE" \
-        --rev "$candidate" --runner host --json > "$destination" || result_code=$?
+        --rev "$candidate" --json > "$destination" || result_code=$?
     if [ "$result_code" -ne "$expected" ]; then
         cat "$destination" >&2
         return 1
@@ -107,12 +107,12 @@ STATE="$PILOT/fresh state"
 
 BASE=$(git -C "$REPO" rev-parse mentat-nanoid-base)
 BEFORE=$(git -C "$REPO" rev-parse mentat-nanoid-before)
-mentat --state "$STATE" doctor --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" doctor --repo "$REPO" --base "$BASE"
 mentat claims check --repo "$REPO" --base "$BASE"
-mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE"
 
 DIGEST='paste the new contract digest after reviewing the inputs'
-mentat --state "$STATE" spec approve "$DIGEST" --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" spec approve "$DIGEST" --repo "$REPO" --base "$BASE"
 verify_into 1 "$PILOT/fresh.json" "$BEFORE" &&
 FRESH_RUN=$(run_id "$PILOT/fresh.json") &&
 mentat --state "$STATE" evidence export "$FRESH_RUN" --out "$PILOT/fresh"

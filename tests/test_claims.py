@@ -69,23 +69,23 @@ def test_render_is_deterministic_and_check_detects_drift(project_repo):
 def test_base_check_and_load_ignore_dirty_claims_but_reject_committed_drift(project_repo):
     repo, legacy, _ = project_repo
     # A legacy contract without a committed claims document remains loadable.
-    load_project(repo, legacy, "host")
+    load_project(repo, legacy)
     assert invoke(repo, "check", "--base", legacy).exit_code == 1
     assert invoke(repo, "render").exit_code == 0
     synced = commit(repo, "add generated claims")
-    load_project(repo, synced, "host")
+    load_project(repo, synced)
     (repo / ".mentat/claims.md").write_text("dirty edit\n")
     assert invoke(repo, "check", "--base", synced).exit_code == 0
     assert invoke(repo, "check").exit_code == 1
-    load_project(repo, synced, "host")
+    load_project(repo, synced)
 
     stale = commit(repo, "commit stale claims")
     assert invoke(repo, "check", "--base", stale).exit_code == 1
     with pytest.raises(ValueError):
-        load_project(repo, stale, "host")
+        load_project(repo, stale)
     result = CliRunner().invoke(
         cli.app,
-        ["spec", "check", "--repo", str(repo), "--base", stale, "--runner", "host", "--json"],
+        ["spec", "check", "--repo", str(repo), "--base", stale, "--json"],
     )
     assert result.exit_code != 0, result.output
 
@@ -105,23 +105,6 @@ def test_invalid_inputs_fail_without_overwriting_claims(project_repo):
         result = invoke(repo, "check", "--base", invalid, "--json")
         assert result.exit_code == 2, result.output
         json.loads(result.output)
-
-
-def test_host_only_contract_and_docker_requirement(project_repo):
-    repo, _, manifest = project_repo
-    del manifest["docker_image"]
-    write_contract(repo, manifest)
-    host_only = commit(repo, "host only")
-    load_project(repo, host_only, "host")
-    with pytest.raises(ValueError):
-        load_project(repo, host_only, "docker")
-    assert invoke(repo, "render").exit_code == 0
-    manifest["allow_host"] = False
-    write_contract(repo, manifest)
-    invalid = commit(repo, "no available runner")
-    with pytest.raises(ValueError):
-        load_project(repo, invalid, "host")
-    assert invoke(repo, "render").exit_code == 2
 
 
 def test_render_preserves_claim_text_assumptions_and_check_associations(project_repo):
@@ -479,14 +462,14 @@ def test_grouped_render_order_coverage_literals_and_history(project_repo):
     assert invoke(repo, "render").exit_code == 0
     assert path.read_bytes() == original
     base = commit(repo, "grouped claims")
-    load_project(repo, base, "host")
+    load_project(repo, base)
     manifest["review"]["groups"].reverse()
     write_contract(repo, manifest)
     assert invoke(repo, "check").exit_code == 1
     assert invoke(repo, "check", "--base", base).exit_code == 0
     assert invoke(repo, "render").exit_code == 0
     assert path.read_bytes() != original
-    load_project(repo, base, "host")
+    load_project(repo, base)
 
 
 @pytest.mark.parametrize(

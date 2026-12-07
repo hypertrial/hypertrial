@@ -8,12 +8,12 @@ Use an Apple Silicon Mac with uv, the Docker CLI, Colima, and Lean 4.31.0 with L
 
 ```sh
 uv sync --locked --extra polaris
-colima start mentat --runtime docker --vm-type vz --mount none --cpu 4 --memory 6 --disk 20
+uv run --locked mentat runner start
 uv run --locked --extra polaris mentat showcase polaris doctor --prepare
 uv run --locked --extra polaris mentat showcase polaris spec check
 ```
 
-The dedicated `colima-mentat` context runs two disposable Polaris 1.8.0 ARM64 containers per case. Image preparation can download dependencies. Candidate execution uses private Docker networks, synthetic credentials, and a committed snapshot of `client/python/apache_polaris/cli`. Snapshot limits are 4,096 files, 512 characters per relative path, 2 MiB per file, and 16 MiB total. The server, generated SDK, and runner stay pinned. Run only operator-reviewed local candidates in this prototype.
+The dedicated `colima-mentat-runner` context runs two disposable Polaris 1.8.0 ARM64 containers per case. Image preparation can download dependencies. Candidate execution uses private Docker networks, synthetic credentials, and a committed snapshot of `client/python/apache_polaris/cli`. Snapshot limits are 4,096 files, 512 characters per relative path, 2 MiB per file, and 16 MiB total. The server, generated SDK, and runner stay pinned. Run only operator-reviewed local candidates in this prototype.
 
 ## Check and repair a Polaris change
 
@@ -74,7 +74,7 @@ Use the prepared Colima profile and images from the setup above. Put the install
 
 ```sh
 uv run --locked --extra polaris python scripts/smoke_runtime.py \
-  --repo "$POLARIS" --docker-context colima-mentat
+  --repo "$POLARIS"
 ```
 
 The smoke command exits nonzero if prerequisites, expected results, or resource cleanup checks fail. Its native pytest expectation is sound because it runs the pinned upstream revisions, not a candidate. It uses temporary runtime resources and leaves operator approvals and evidence alone.
@@ -83,4 +83,4 @@ The smoke command exits nonzero if prerequisites, expected results, or resource 
 
 The public release exposes the Polaris workflow under `mentat showcase polaris`. Run `spec check` and approve the new fingerprint before replaying. Export existing run IDs with the shared `mentat evidence export` command.
 
-On interruption, the replay cleans up its disposable resources. After a hard kill, inspect `docker --context colima-mentat ps -a --filter label=org.hypertrial.mentat.run` and `docker --context colima-mentat network ls --filter label=org.hypertrial.mentat.run` and remove only the orphaned run's resources.
+On interruption, the replay cleans up its disposable resources. After a hard kill, inspect `docker --context colima-mentat-runner ps -a --filter label=org.hypertrial.mentat.run` and `docker --context colima-mentat-runner network ls --filter label=org.hypertrial.mentat.run` and remove only the orphaned run's resources.

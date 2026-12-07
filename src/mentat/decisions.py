@@ -26,7 +26,7 @@ JOURNAL = "journal.jsonl"
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _FULL_COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
-_SCOPE_KEYS = ("repo", "base", "runner", "contract_digest")
+_SCOPE_KEYS = ("repo", "base", "contract_digest")
 _EVALUATION_KEYS = {"runId", "manifest", "revision", "scope", "approval"}
 _BASE_KEYS = {"seq", "prev", "at", "kind", "subject", "subjectDigest", "choice", "requestId", "actor", "digest"}
 _REVIEW_STATE = {"reject": "reject", "defer": "defer", "resume": "pending"}
@@ -56,7 +56,6 @@ def _scope_ok(scope) -> bool:
         and set(scope) == set(_SCOPE_KEYS)
         and all(isinstance(value, str) and value for value in scope.values())
         and os.path.isabs(scope["repo"])
-        and scope["runner"] in {"docker", "host"}
         and _FULL_COMMIT.fullmatch(scope["base"]) is not None
         and _SHA256.fullmatch(scope["contract_digest"]) is not None
     )

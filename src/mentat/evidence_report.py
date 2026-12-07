@@ -20,9 +20,7 @@ def review_context(contract) -> dict:
 
 
 def verdict_lines(record: dict) -> list[str]:
-    """Report product and qualification verdicts apart; legacy records have no split."""
-    if "source_qualification_status" not in record:
-        return []
+    """Report product and qualification verdicts apart."""
     product, qualification = record["status"], record["source_qualification_status"]
     lines = [f"Product checks  {product}", f"Source qualification  {qualification}"]
     if not acceptable(record):
@@ -59,16 +57,10 @@ def claim_groups(record: dict) -> list[tuple[str, list[dict]]]:
             claims[check["claim"]]["behavior"].append(
                 {**check, "status": "skipped", "detail": "Formal checks did not pass"}
             )
-    split = "source_qualification_status" in record
     for claim in claims.values():
-        if split:
-            claim["status"] = _verdict(claim["formal"] + claim["behavior"], skipped)
-            if claim["qualification"]:
-                claim["qualification_status"] = qualification_status(claim["qualification"])
-        else:
-            claim["status"] = _verdict(
-                claim["formal"] + claim["behavior"] + claim["qualification"], skipped
-            )
+        claim["status"] = _verdict(claim["formal"] + claim["behavior"], skipped)
+        if claim["qualification"]:
+            claim["qualification_status"] = qualification_status(claim["qualification"])
     groups = record.get("claim_review", {}).get("groups") or [
         {"title": "Claims", "claim_ids": list(claims)}
     ]

@@ -8,7 +8,7 @@ Mentat is a local CLI for reviewers who need evidence about a committed software
 
 - Reviewers supply and review the requirements, formal models, and behavior checks.
 - Whole-program correctness, automatic repair, merging, and deployment are outside Mentat's scope. Acceptance records a local decision.
-- Docker behavior checks use a local, prepared runner. Host behavior checks and Lean source execute with the operator's permissions.
+- Behavior checks run in a local, prepared Docker runner. Lean source executes on the host with the operator's permissions.
 
 ## Examples
 
@@ -47,7 +47,7 @@ Claim `verification.candidate-pinning` · Behavior `check.verification.candidate
 
 ### 5. Apply the selected runner's settings
 
-Docker behavior checks use a prepared, digest-pinned image without networking or host mounts. Host behavior checks require separate approval and run with the operator's permissions. Host preflight reports unavailable executables and declared prerequisites.
+Behavior checks use a prepared, digest-pinned image without networking or host mounts.
 
 Claim `runner.execution` · Behavior `check.runner.execution`
 
@@ -85,7 +85,7 @@ Claim `verification.outcomes` · Behavior `check.outcomes`, `check.qualification
 
 ### 11. Record how to reproduce the run
 
-The evidence records the base and candidate commits, contract and snapshot digests, recorded tools and runner, check results, and a reproduction command. Host evidence also records the effective tool search path, prerequisite results when inspected, and a same-host replay command.
+The evidence records the base and candidate commits, contract and snapshot digests, recorded tools and runner, check results, and a reproduction command.
 
 Claim `evidence.provenance` · Behavior `check.evidence.provenance`
 

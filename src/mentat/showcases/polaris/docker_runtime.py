@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from mentat import evidence, process
-from mentat.colima import validate_colima as _local_context
+from mentat.runner import local_context
 
 _IMAGE = "mentat-trusted-polaris-cli:1.8.0"
 _SERVER = "apache/polaris@sha256:74e6416c75f24563fc62f4ed52699d4fb872741b6a3e0af77fdc551b4ee72fce"
@@ -121,7 +121,7 @@ def _start(context: str, name: str, timeout: int) -> tuple[int, bytes]:
 
 def doctor(context: str) -> dict:
     try:
-        _local_context(context)
+        local_context()
         code, engine = _docker(
             context,
             "info",
@@ -172,7 +172,7 @@ def _recipe() -> str:
 
 def prepare(context: str) -> dict:
     try:
-        _local_context(context)
+        local_context()
         code, _ = _docker(context, "pull", _SERVER, timeout=600)
         if code:
             return {"ok": False, "context": context}

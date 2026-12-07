@@ -28,7 +28,7 @@ def quickstart(tmp_path):
     base = git(repo, "rev-parse", "mentat-demo-base")
     revision = git(repo, "rev-parse", "HEAD")
     state = tmp_path / "state"
-    return repo, state, {"repo": str(repo), "base": base, "runner": "host"}, revision
+    return repo, state, {"repo": str(repo), "base": base}, revision
 
 
 def test_protocol_envelopes_and_unsupported(tmp_path):
@@ -62,24 +62,22 @@ def commit_decision(bridge, prepared):
 def verify_run(repo, state, scope, revision):
     """Verify a candidate through the CLI, as an operator would, and return its run ID."""
     result = CliRunner().invoke(cli.app, ["--state", str(state), "verify", "--repo", str(repo),
-        "--base", scope["base"], "--runner", "host", "--rev", revision, "--json"])
+        "--base", scope["base"], "--rev", revision, "--json"])
     assert result.exit_code == 0, result.output
     return json.loads(result.output)["run_id"]
 
 
 def approve(bridge, scope):
     """Approve the project scope through the decision protocol, as Cockpit does."""
-    return commit_decision(bridge, prepare(bridge, "contract.approval", {**scope, "hostConsent": True}))
+    return commit_decision(bridge, prepare(bridge, "contract.approval", {**scope}))
 
 
 def test_approval_scope_consent_replay_and_stale_head(quickstart):
     repo, state, scope, _ = quickstart
     bridge = Bridge(state)
     assert bridge.call("project.inspect", scope)["status"] == "needs-approval"
-    with pytest.raises(ValueError, match="consent"):
-        bridge.call("decision.prepare", {**scope, "kind": "contract.approval", "requestId": "no-consent"})
     stale = bridge.call("decision.prepare", {**scope, "kind": "contract.approval",
-                                             "requestId": "stale-approval", "hostConsent": True})
+                                             "requestId": "stale-approval"})
     (repo / "new").write_text("new")
     commit(repo)
     with pytest.raises(decisions.DecisionError, match="changed") as changed:
@@ -98,7 +96,7 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     bridge = Bridge(state)
     approve(bridge, scope)
     args = ["--state", str(state), "verify", "--repo", str(repo), "--base", scope["base"],
-            "--runner", "host", "--rev", revision, "--json"]
+             "--rev", revision, "--json"]
     result = CliRunner().invoke(cli.app, args)
     assert result.exit_code == 0, result.output
     run_id = json.loads(result.output)["run_id"]
@@ -122,11 +120,11 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     assert no_revision["freshness"] == "unknown" and not no_revision["eligible"]
     stale = bridge.call("runs.get", {"runId": run_id, "revision": scope["base"]})["assurance"]
     assert stale["freshness"] == "historical" and not stale["eligible"]
-    for mismatch in ({"revision": scope["base"]}, {"base": revision}, {"runner": "docker"}):
+    for mismatch in ({"revision": scope["base"]}, {"base": revision}):
         with pytest.raises(ValueError):
             prepare(bridge, "acceptance", {**scope, "runId": run_id,
-                        "revision": revision, "hostConsent": True, **mismatch})
-    params = {**scope, "runId": run_id, "revision": revision, "hostConsent": True}
+                        "revision": revision, **mismatch})
+    params = {**scope, "runId": run_id, "revision": revision}
     stale_review = prepare(bridge, "acceptance", params)
     (repo / "later-change").write_text("new commit")
     commit(repo)
@@ -151,14 +149,14 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     assert reads == [run_id, run_id]
     record = loaded["record"]
     ref = {"runId": run_id, "base": scope["base"], "revision": revision,
-           "runner": scope["runner"], "contractDigest": record["contract_digest"]}
+           "contractDigest": record["contract_digest"]}
     projection = bridge.call("evidence.inspect", {"repo": str(repo), **ref})
     assert projection["run"]["manifestDigest"] == (state / "receipts" / run_id).read_text()
     assert projection["claims"][0]["assumptions"] == record["claims"][0].get("assumptions", [])
     assert {check["id"] for check in projection["claims"][0]["checks"]} == {"clamp-model", "clamp-cli"}
     assert str(state) not in json.dumps(projection)
     for key, value in (("base", revision), ("revision", scope["base"]),
-                       ("runner", "docker"), ("contractDigest", "0" * 64)):
+                       ("contractDigest", "0" * 64)):
         with pytest.raises(ValueError, match="pinned"):
             bridge.call("evidence.inspect", {"repo": str(repo), **ref, key: value})
     foreign = tmp_path / "foreign"
@@ -216,8 +214,8 @@ def test_decision_rejects_stale_verifier_and_unknown_parameters(quickstart, monk
     bridge = Bridge(state)
     with pytest.raises(ValueError, match="Unexpected"):
         bridge.call("decision.prepare", {**scope, "kind": "contract.approval", "requestId": "state-1",
-                                         "state": str(state), "hostConsent": True})
-    review = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+                                         "state": str(state)})
+    review = prepare(bridge, "contract.approval", {**scope})
     real_load = service.load_project
     monkeypatch.setattr(service, "load_project", lambda *a: replace(real_load(*a), verifier_digest="changed"))
     with pytest.raises(ValueError, match="changed"):
@@ -231,14 +229,13 @@ def test_second_approval_of_the_same_scope_is_refused(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     with pytest.raises(decisions.DecisionError, match="already approved") as refused:
-        prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+        prepare(bridge, "contract.approval", {**scope})
     assert refused.value.code == "conflict"
     run_id = verify_run(repo, state, scope, revision)
-    accepting = prepare(bridge, "acceptance", {**scope, "revision": revision, "runId": run_id,
-                                               "hostConsent": True})
+    accepting = prepare(bridge, "acceptance", {**scope, "revision": revision, "runId": run_id})
     entry = commit_decision(bridge, accepting)
     assert entry["kind"] == "acceptance"
-    replay = {**scope, "revision": revision, "runId": run_id, "hostConsent": True,
+    replay = {**scope, "revision": revision, "runId": run_id,
               "kind": "acceptance", "requestId": accepting["requestId"]}
     assert bridge.call("decision.prepare", replay) == {"entry": entry}
 
@@ -249,11 +246,11 @@ def test_acceptance_of_pinned_candidate_when_canonical_head_is_base(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     result = CliRunner().invoke(cli.app, ["--state", str(state), "verify", "--repo", str(repo),
-        "--base", scope["base"], "--runner", "host", "--rev", revision, "--json"])
+        "--base", scope["base"], "--rev", revision, "--json"])
     assert result.exit_code == 0, result.output
     run_id = json.loads(result.output)["run_id"]
     review = prepare(bridge, "acceptance", {**scope, "revision": revision,
-                          "runId": run_id, "hostConsent": True})
+                          "runId": run_id})
     assert commit_decision(bridge, review)["kind"] == "acceptance"
 
 
@@ -292,7 +289,7 @@ def test_async_real_verification_and_idempotence(quickstart, monkeypatch):
     monkeypatch.setattr(bridge_module, "run_behavior", observe_behavior)
     bridge = Bridge(state, notify=notifications.append)
     approve(bridge, scope)
-    args = {**scope, "revision": revision, "operationId": "real-job", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "real-job"}
     assert bridge.call("verification.start", args) == {"operationId": "real-job"}
     assert bridge.call("verification.start", args) == {"operationId": "real-job"}
     result = wait_operation(bridge, "real-job")
@@ -348,7 +345,7 @@ def test_cancel_waits_for_unstoppable_worker_and_does_not_replay(quickstart, mon
     monkeypatch.setattr(module.verification, "verify", blocking_verify)
     bridge = Bridge(state)
     approve(bridge, scope)
-    args = {**scope, "revision": revision, "operationId": "cancel-job", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "cancel-job"}
     bridge.call("verification.start", args)
     assert entered.wait(5)
     assert bridge.call("verification.cancel", {"operationId": "cancel-job"})["status"] == "cancel_requested"
@@ -378,7 +375,7 @@ def test_recovery_marks_orphan_interrupted_without_replay(quickstart, monkeypatc
     monkeypatch.setattr(module.verification, "verify", blocking_verify)
     bridge = Bridge(state)
     approve(bridge, scope)
-    args = {**scope, "revision": revision, "operationId": "orphan-job", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "orphan-job"}
     bridge.call("verification.start", args)
     assert entered.wait(5)
     bridge.close()
@@ -388,6 +385,7 @@ def test_recovery_marks_orphan_interrupted_without_replay(quickstart, monkeypatc
     assert Bridge(state).call("operation.get", {"operationId": "orphan-job"})["status"] == "incomplete"
 
 
+@pytest.mark.docker
 def test_stdio_verification_acknowledged_before_notification(quickstart):
     import select
 
@@ -399,7 +397,7 @@ def test_stdio_verification_acknowledged_before_notification(quickstart):
                             bufsize=0)
     try:
         request = {"id": 17, "method": "verification.start", "params": {
-            **scope, "revision": revision, "operationId": "stdio-job", "hostConsent": True}}
+            **scope, "revision": revision, "operationId": "stdio-job"}}
         proc.stdin.write((json.dumps(request) + "\n").encode())
         proc.stdin.flush()
         assert select.select([proc.stdout], [], [], 15)[0], "missing start response"
@@ -423,7 +421,7 @@ def test_worker_launch_failure_reserves_id_and_close_is_safe(quickstart, monkeyp
     _, state, scope, revision = quickstart
     bridge = Bridge(state)
     approve(bridge, scope)
-    args = {**scope, "revision": revision, "operationId": "launch-failed", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "launch-failed"}
 
     def fail_start(self):
         raise RuntimeError("no thread")
@@ -445,13 +443,12 @@ def test_approval_review_contains_all_exact_committed_files(quickstart):
     base = commit(repo)
     scope = {**scope, "base": base}
     bridge = Bridge(state)
-    review = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    review = prepare(bridge, "contract.approval", {**scope})
     artifacts = {item["path"]: item["content"] for item in review["artifacts"]}
     assert artifacts[".mentat/contract.json"] == git(repo, "show", f"{base}:.mentat/contract.json")
     assert artifacts[".mentat/check.sh"] == git(repo, "show", f"{base}:.mentat/check.sh") + "\n"
     assert artifacts["review-input.txt"] == "review this base file\n"
     summary = json.loads(artifacts["Execution summary (derived)"])
-    assert summary["runner"] == "host"
     assert summary["claims_and_checks"][0]["behavior"][0]["effective_argv"]
 
 
@@ -462,7 +459,7 @@ def test_approval_refuses_unreviewable_contract_contents(quickstart, contents, r
     scope = {**scope, "base": commit(repo)}
     bridge = Bridge(state)
     with pytest.raises(ValueError, match=reason):
-        prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+        prepare(bridge, "contract.approval", {**scope})
     assert not list((state / "decisions" / "pending").glob("*.json"))
 
 
@@ -480,7 +477,7 @@ def test_abandoned_reservation_is_interrupted_and_never_replayed(quickstart, mon
     monkeypatch.setattr(module.verification, "verify", lambda *a, **k: pytest.fail("must not replay"))
     with pytest.raises(ValueError, match="unknown"):
         bridge.call("verification.start", {**scope, "revision": revision,
-                    "operationId": "reserved", "hostConsent": True})
+                    "operationId": "reserved"})
     assert bridge.call("operation.get", {"operationId": "reserved"})["status"] == "interrupted"
 
 
@@ -496,7 +493,7 @@ def test_live_reservation_creator_is_not_replayed(quickstart, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     original_mkdir = Path.mkdir
     calls, replies = [], []
-    args = {**scope, "revision": revision, "operationId": "paused", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "paused"}
 
     def pause_after_mkdir(path, *args, **kwargs):
         result = original_mkdir(path, *args, **kwargs)
@@ -533,7 +530,7 @@ def test_review_keeps_mentat_base_directory_path(quickstart):
     (repo / ".mentat/base").mkdir()
     (repo / ".mentat/base/notes.txt").write_text("committed notes\n")
     scope = {**scope, "base": commit(repo)}
-    review = prepare(Bridge(state), "contract.approval", {**scope, "hostConsent": True})
+    review = prepare(Bridge(state), "contract.approval", {**scope})
     artifacts = {item["path"]: item["content"] for item in review["artifacts"]}
     assert artifacts[".mentat/base/notes.txt"] == "committed notes\n"
 
@@ -547,11 +544,11 @@ def test_freshness_tracks_verifier_scope_and_preserves_historical_acceptance(qui
     bridge = Bridge(state)
     approve(bridge, scope)
     result = CliRunner().invoke(cli.app, ["--state", str(state), "verify", "--repo", str(repo),
-        "--base", scope["base"], "--runner", "host", "--rev", revision, "--json"])
+        "--base", scope["base"], "--rev", revision, "--json"])
     assert result.exit_code == 0, result.output
     run_id = json.loads(result.output)["run_id"]
     review = prepare(bridge, "acceptance", {**scope, "revision": revision,
-                          "runId": run_id, "hostConsent": True})
+                          "runId": run_id})
     commit_decision(bridge, review)
     current = bridge.call("runs.get", {"runId": run_id, "revision": revision})["assurance"]
     assert current["freshness"] == "current" and current["accepted"] and not current["eligible"]
@@ -615,14 +612,14 @@ def test_pending_cap_refuses_the_next_prepare(quickstart):
     for n in range(decision_store.MAX_PENDING):
         decision_store.store_pending(state, f"token-{n}", {"expiresAt": expires})
     with pytest.raises(decisions.DecisionError, match="Too many pending") as full:
-        prepare(Bridge(state), "contract.approval", {**scope, "hostConsent": True})
+        prepare(Bridge(state), "contract.approval", {**scope})
     assert full.value.code == "conflict"
 
 
 def test_token_is_never_written_to_the_state_directory(quickstart):
     _, state, scope, _ = quickstart
     bridge = Bridge(state)
-    prepared = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    prepared = prepare(bridge, "contract.approval", {**scope})
     token = prepared["token"].encode()
     assert not any(token in path.read_bytes() for path in state.rglob("*") if path.is_file())
     commit_decision(bridge, prepared)
@@ -634,14 +631,14 @@ def test_pending_decisions_expire_are_single_use_and_survive_restart(quickstart)
 
     _, state, scope, _ = quickstart
     bridge = Bridge(state)
-    expired = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    expired = prepare(bridge, "contract.approval", {**scope})
     token_file = next((state / "decisions" / "pending").glob("*.json"))
     record = evidence.read_json(token_file)
     evidence.write_record(token_file, evidence.json_bytes({**record, "expiresAt": "2000-01-01T00:00:00+00:00"}))
     for _ in range(2):
         with pytest.raises(ValueError, match="invalid, expired, or already used"):
             commit_decision(bridge, expired)
-    live = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    live = prepare(bridge, "contract.approval", {**scope})
     entry = commit_decision(Bridge(state), live)
     assert entry["kind"] == "contract.approval"
     assert commit_decision(Bridge(state), live) == entry
@@ -651,7 +648,7 @@ def test_completed_operation_revalidates_assurance_after_restart(quickstart):
     _, state, scope, revision = quickstart
     bridge = Bridge(state)
     approve(bridge, scope)
-    params = {**scope, "revision": revision, "operationId": "durable", "hostConsent": True}
+    params = {**scope, "revision": revision, "operationId": "durable"}
     bridge.call("verification.start", params)
     finished = wait_operation(bridge, "durable")
     assert finished["status"] == "completed"
@@ -692,7 +689,7 @@ def test_runs_list_skips_non_project_records_in_shared_state(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     result = CliRunner().invoke(cli.app, ["--state", str(state), "verify", "--repo", str(repo),
-        "--base", scope["base"], "--runner", "host", "--rev", revision, "--json"])
+        "--base", scope["base"], "--rev", revision, "--json"])
     assert result.exit_code == 0, result.output
     project_run = json.loads(result.output)["run_id"]
     for run_id, kind in (("a" * 32, "verification"), ("b" * 32, "evaluation")):
@@ -723,7 +720,7 @@ def test_evidence_projection_historical_scope_and_legacy_bundle(quickstart):
     (old / "manifest.json").write_bytes(raw)
     (state / "receipts" / first).write_text(evidence.digest(raw))
     before = {"runId": first, "base": scope["base"], "revision": revision,
-              "runner": "host", "contractDigest": "c" * 64}
+              "contractDigest": "c" * 64}
     after = {**before, "runId": second, "base": "f" * 40, "contractDigest": "e" * 64}
     bridge = Bridge(state)
     result = bridge.call("evidence.inspect", {"repo": str(repo), **before})
@@ -745,8 +742,8 @@ def test_evidence_projection_historical_scope_and_legacy_bundle(quickstart):
         bridge.call("evidence.compareScoped", params)
     result = bridge.call("evidence.compareScoped", {**params, "acrossContracts": True})
     assert result["scopeDifferences"] == ["base", "contract_digest"]
-    assert result["claims"][0]["definition"] == "unavailable"
-    assert "unavailable" in result["inputChanges"].values()
+    assert result["claims"][0]["definition"] == "unchanged"
+    assert set(result["inputChanges"].values()) == {"unchanged"}
     assert str(state) not in json.dumps(result)
 
 
@@ -756,7 +753,7 @@ def test_review_blocks_acceptance_until_resumed(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     run_id = verify_run(repo, state, scope, revision)
-    candidate = {**scope, "revision": revision, "runId": run_id, "hostConsent": True}
+    candidate = {**scope, "revision": revision, "runId": run_id}
     deferred = commit_decision(bridge, prepare(bridge, "review", {**candidate, "action": "defer",
                                                                   "reason": "Needs a second look"}))
     assert deferred["choice"] == "defer" and deferred["actor"] == "cockpit_local_operator"
@@ -780,7 +777,7 @@ def test_lost_commit_reply_reconciles_by_request_id(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     run_id = verify_run(repo, state, scope, revision)
-    params = {**scope, "revision": revision, "runId": run_id, "hostConsent": True,
+    params = {**scope, "revision": revision, "runId": run_id,
               "action": "reject", "reason": "Not this change", "requestId": "lost-reply"}
     review = prepare(bridge, "review", params)
     entry = commit_decision(bridge, review)  # the reply to this commit is lost in transit
@@ -800,7 +797,7 @@ def test_malformed_journal_blocks_decisions_and_acceptance(quickstart):
     journal = state / "decisions" / "journal.jsonl"
     journal.write_bytes(journal.read_bytes() + b"not a journal entry\n")
     with pytest.raises(ValueError, match="journal is invalid"):
-        prepare(bridge, "acceptance", {**scope, "revision": revision, "runId": run_id, "hostConsent": True})
+        prepare(bridge, "acceptance", {**scope, "revision": revision, "runId": run_id})
     with pytest.raises(ValueError, match="journal is invalid"):
         bridge.call("runs.get", {"runId": run_id, "revision": revision})
     with pytest.raises(ValueError, match="journal is invalid"):
@@ -813,7 +810,7 @@ def test_rejection_is_final_and_requires_a_reason(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     run_id = verify_run(repo, state, scope, revision)
-    candidate = {**scope, "revision": revision, "runId": run_id, "hostConsent": True}
+    candidate = {**scope, "revision": revision, "runId": run_id}
     with pytest.raises(ValueError, match="reason"):
         prepare(bridge, "review", {**candidate, "action": "reject", "reason": "   "})
     commit_decision(bridge, prepare(bridge, "review", {**candidate, "action": "reject", "reason": "No"}))
@@ -833,7 +830,7 @@ def test_tampered_journal_entries_fail_closed(quickstart):
     bridge = Bridge(state)
     approve(bridge, scope)
     run_id = verify_run(repo, state, scope, revision)
-    candidate = {**scope, "revision": revision, "runId": run_id, "hostConsent": True}
+    candidate = {**scope, "revision": revision, "runId": run_id}
     commit_decision(bridge, prepare(bridge, "review", {**candidate, "action": "defer", "reason": "Wait"}))
     journal = state / "decisions" / "journal.jsonl"
     original = journal.read_bytes()
@@ -890,7 +887,7 @@ def test_failed_reservation_sync_never_dispatches(quickstart, monkeypatch):
         sync(path)
 
     monkeypatch.setattr(evidence, "sync_directory", fail_reservation)
-    args = {**scope, "revision": revision, "operationId": "sync-job", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "sync-job"}
     with pytest.raises(OSError, match="reservation sync failed"):
         bridge.call("verification.start", args)
     monkeypatch.setattr(evidence, "sync_directory", sync)
@@ -917,7 +914,7 @@ def test_cancel_sync_failure_is_not_acknowledged(quickstart, monkeypatch):
     monkeypatch.setattr(module.verification, "verify", blocking_verify)
     bridge = Bridge(state, notify=notifications.append)
     approve(bridge, scope)
-    args = {**scope, "revision": revision, "operationId": "cancel-sync", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "cancel-sync"}
     bridge.call("verification.start", args)
     assert entered.wait(5)
     sync = evidence.sync_directory
@@ -959,7 +956,7 @@ def test_failed_receipt_sync_retry_never_dispatches(quickstart, monkeypatch):
         sync(path)
 
     monkeypatch.setattr(evidence, "sync_directory", fail_receipt)
-    args = {**scope, "revision": revision, "operationId": "receipt-sync", "hostConsent": True}
+    args = {**scope, "revision": revision, "operationId": "receipt-sync"}
     with pytest.raises(OSError, match="receipt sync failed"):
         bridge.call("verification.start", args)
     with pytest.raises(OSError, match="receipt sync failed"):
@@ -1005,7 +1002,7 @@ def test_scoped_compare_rechecks_manifests_after_both_snapshots(quickstart, monk
     for run_id in ids:
         save(state, run_id, repo=str(repo), revision=revision, base=scope["base"])
         refs.append({"runId": run_id, "base": scope["base"], "revision": revision,
-                     "runner": "host", "contractDigest": "c" * 64})
+                     "contractDigest": "c" * 64})
     original_read = evidence.read_run_snapshot
     reads = []
     artifact_reads = []
@@ -1043,19 +1040,19 @@ def test_scoped_compare_rechecks_manifests_after_both_snapshots(quickstart, monk
 
 
 def test_replayed_approval_returns_its_entry_after_the_clock_moves(quickstart):
-    _, state, scope, _ = quickstart
+    _, state, scope, revision = quickstart
     bridge = Bridge(state)
-    prepared = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    prepared = prepare(bridge, "contract.approval", {**scope})
     with pytest.raises(decisions.DecisionError) as wrong:
         bridge.call("decision.commit", {"token": prepared["token"], "requestId": uuid4().hex})
     assert wrong.value.code == "conflict"
     entry = commit_decision(bridge, prepared)
     time.sleep(1.1)  # approved_at has one-second resolution; the replay must not depend on it
-    replay = {**scope, "hostConsent": True, "kind": "contract.approval", "requestId": prepared["requestId"]}
+    replay = {**scope, "kind": "contract.approval", "requestId": prepared["requestId"]}
     assert bridge.call("decision.prepare", replay) == {"entry": entry}
-    other_runner = {**scope, "runner": "docker"}
+    other_base = {**scope, "base": revision}
     with pytest.raises(decisions.DecisionError) as reused:
-        prepare(bridge, "contract.approval", {**other_runner, "requestId": prepared["requestId"]})
+        prepare(bridge, "contract.approval", {**other_base, "requestId": prepared["requestId"]})
     assert reused.value.code == "conflict"
     assert decisions.read(state) == [entry]
 
@@ -1063,7 +1060,7 @@ def test_replayed_approval_returns_its_entry_after_the_clock_moves(quickstart):
 def test_transient_revalidation_failure_keeps_the_token_for_a_retry(quickstart, monkeypatch):
     _, state, scope, _ = quickstart
     bridge = Bridge(state)
-    prepared = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    prepared = prepare(bridge, "contract.approval", {**scope})
     monkeypatch.setattr(service, "load_project", lambda *args: (_ for _ in ()).throw(OSError("transient read failure")))
     with pytest.raises(decisions.DecisionError, match="nothing was written") as transient:
         commit_decision(bridge, prepared)
@@ -1086,7 +1083,7 @@ def test_commit_replay_conflicts_only_with_a_live_token_for_another_decision(qui
         return {"kind": "contract.approval", "subject": subject, "subjectDigest": "0" * 64, "choice": "approve",
                 "requestId": requested, "expiresAt": expires, "revalidate": {}}
 
-    other_runner = {**entry["subject"], "runner": "docker"}
+    other_runner = {**entry["subject"], "base": "1" * 40}
     same_identity = {**entry["subject"], "approved_at": "2026-01-01T00:00:00+00:00"}
     refused = {
         "live token for another decision": token_record(other_runner, request_id, future),
@@ -1107,7 +1104,7 @@ def test_commit_replay_conflicts_only_with_a_live_token_for_another_decision(qui
 def test_error_after_the_append_burns_the_token_and_reports_unknown(quickstart, monkeypatch):
     _, state, scope, _ = quickstart
     bridge = Bridge(state)
-    prepared = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    prepared = prepare(bridge, "contract.approval", {**scope})
     real_locked = decision_store.locked
 
     @contextmanager
@@ -1128,7 +1125,7 @@ def test_error_after_the_append_burns_the_token_and_reports_unknown(quickstart, 
 def test_failed_removal_of_a_claimed_token_does_not_change_the_commit(quickstart, monkeypatch, caplog):
     _, state, scope, _ = quickstart
     bridge = Bridge(state)
-    prepared = prepare(bridge, "contract.approval", {**scope, "hostConsent": True})
+    prepared = prepare(bridge, "contract.approval", {**scope})
     real_unlink = Path.unlink
 
     def unlink(self, missing_ok=False):
@@ -1147,9 +1144,9 @@ def test_assurance_that_cannot_fit_the_budget_is_an_error_not_a_snapshot(quickst
     _, state, scope, revision = quickstart
     bridge = Bridge(state)
     approve(bridge, scope)
-    bridge.call("verification.start", {**scope, "revision": revision, "operationId": "oversized",
-                                       "hostConsent": True})
+    bridge.call("verification.start", {**scope, "revision": revision, "operationId": "oversized"})
     assert wait_operation(bridge, "oversized")["status"] == "completed"
+    bridge.close()  # joins the worker, whose notify also builds the assurance; it must not outlive the monkeypatch
     monkeypatch.setattr(service, "assurance", lambda *args: {"padding": "x" * 600_000})
     with pytest.raises(ValueError, match="Assurance exceeds the message limit"):
         bridge.call("operation.get", {"operationId": "oversized"})
@@ -1162,13 +1159,13 @@ def test_cli_and_bridge_write_the_same_approval(quickstart, monkeypatch, tmp_pat
     cli_state = tmp_path / "cli-state"
     monkeypatch.setattr(cli, "uuid4", lambda: SimpleNamespace(hex="approve-id"))
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
-    scope_args = ["--repo", scope["repo"], "--base", scope["base"], "--runner", "host"]
+    scope_args = ["--repo", scope["repo"], "--base", scope["base"]]
     digest = json.loads(CliRunner().invoke(cli.app, ["--state", str(cli_state), "spec", "check", *scope_args,
                                                      "--json"]).output)["contract_digest"]
     assert CliRunner().invoke(cli.app, ["--state", str(cli_state), "spec", "approve", digest,
                                         *scope_args]).exit_code == 0
     commit_decision(Bridge(state), prepare(Bridge(state), "contract.approval", {
-        **scope, "hostConsent": True, "requestId": "approve-id"}))
+        **scope, "requestId": "approve-id"}))
 
     def comparable(entry):
         # Time fields differ between two real clocks; the rest of the entry must match.
@@ -1192,12 +1189,12 @@ def test_cli_and_bridge_write_identical_entries_for_every_kind(quickstart, monke
     request_ids = iter(["reject-id", "accept-id"])  # the CLI prepares in this order
     monkeypatch.setattr(cli, "uuid4", lambda: SimpleNamespace(hex=next(request_ids)))
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
-    scope_args = ["--repo", scope["repo"], "--base", scope["base"], "--runner", "host"]
+    scope_args = ["--repo", scope["repo"], "--base", scope["base"]]
     commit_decision(bridge, prepare(bridge, "review", {
-        **scope, "revision": revision, "runId": rejected_run, "hostConsent": True, "action": "reject",
+        **scope, "revision": revision, "runId": rejected_run, "action": "reject",
         "reason": "Not this change", "requestId": "reject-id"}))
     commit_decision(bridge, prepare(bridge, "acceptance", {
-        **scope, "revision": revision, "runId": accepted_run, "hostConsent": True, "requestId": "accept-id"}))
+        **scope, "revision": revision, "runId": accepted_run, "requestId": "accept-id"}))
     for args in (["review", "reject", rejected_run, *scope_args, "--reason", "Not this change"],
                  ["accept", accepted_run, *scope_args]):
         result = CliRunner().invoke(cli.app, ["--state", str(cli_state), *args])

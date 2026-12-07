@@ -13,10 +13,8 @@ Create `.mentat/contract.json` and commit it along with the approved models and 
 | `review` | Optional reviewer-facing overview, scope limits, example links, and capability groups. Requires a short `title` on each claim. |
 | `formal` | Entries with `id`, `claim`, `engine`, and the relative `source` file. |
 | `behavior` | Entries with `id`, `claim`, and `argv`. Optional `timeout_seconds` defaults to 60 and supports 1–600. Optional `violation_exit_codes` defaults to `[1]` and supports 1–124. Optional `artifacts` lists flat output filenames. Optional `selectors` is a list of arguments expanded at a standalone `{selectors}` element in `argv`. See [named cases and negative controls](#named-cases-and-negative-controls) for the optional evidence settings. |
-| `docker_image` | Prepared OCI image reference in the form `repository@sha256:<digest>`. Omit for a host-only contract with `allow_host: true`. |
-| `allow_host` | Boolean. Defaults to `false`. |
+| `docker_image` | Runner image reference in the form `repository@sha256:<digest>`. `verify` requires it. |
 | `base_files` | Optional list of tracked file paths outside `.mentat/` to load from the base commit. |
-| `host_requirements` | Optional host prerequisites: `executables`, `python_distributions`, and `loopback`. |
 | `source_mutations` | Optional approved `.mentat/` path for a source mutation qualification manifest. |
 
 Every claim needs a behavior check. At least one claim needs both a formal and a behavior check. Use IDs made from letters, digits, dots, underscores, and hyphens, starting with a letter, digit, or underscore. Claim and check IDs are unique across the manifest.
@@ -52,11 +50,7 @@ List exact tracked paths in `base_files` to stage their base-commit contents und
 
 A behavior check may declare `selectors` and a single standalone `{selectors}` argument in `argv`. Mentat expands the list in place, preserving argument boundaries. The example passes pytest node IDs. Its isolated Python launcher disables third-party plugin autoload and restricts config and conftest discovery to the settings and files it explicitly selects. Pytest exit `1` is a violation. Collection errors, no tests collected, and other nonzero exit codes are incomplete by default.
 
-For a host behavior check, `host_environment` optionally lists up to 128 distinct POSIX environment variable names whose nonempty values the operator explicitly supplies. Names cannot be `PATH`, `HOME`, or start with `MENTAT_` (case-insensitive). Values belong in the operator's scoped configuration, not the contract. Mentat snapshots declared values at the start of behavior execution and passes each check only its own declared names, including for negative controls. Missing or empty values make that check incomplete. Doctor and evidence report names and availability, not values. Host execution runs trusted code with the operator's permissions; that code and captured child output can disclose values. A contract declaring this field must allow host execution; Docker cannot run a contract with nonempty declarations.
-
-For host checks, `host_requirements` can list executable names or absolute paths in `executables` and installed Python distribution names in `python_distributions`. Set `loopback` to `true` when a check needs to bind an IPv4 loopback listener. `mentat verify` names missing declared prerequisites in the incomplete check detail and skips behavior execution. Run `mentat doctor` for setup hints. Mentat inspects Python distribution metadata with the `python3` found on the runner's effective `PATH`.
-
-Compare two contracts that support the selected runner with `--base "$NEW_BASE" --against "$OLD_BASE"` on `spec check` and `spec approve`. The displayed Git diff command reads the original commit objects, matching the inputs Mentat reviewed. Review the comparison and the new contract before approving its digest. Both the local and Notion Claims Specs display declared behavior selectors and approved host environment names. The grouped layout lists them in a verification appendix.
+Compare two contracts with `--base "$NEW_BASE" --against "$OLD_BASE"` on `spec check` and `spec approve`. The displayed Git diff command reads the original commit objects, matching the inputs Mentat reviewed. Review the comparison and the new contract before approving its digest. Both the local and Notion Claims Specs display declared behavior selectors. The grouped layout lists them in a verification appendix.
 
 Human-readable evidence comparisons display control characters in claim text
 as visible escapes. JSON output and saved evidence preserve the original text.
@@ -149,42 +143,31 @@ Publish writes only the managed Claims Spec section and records its source commi
 
 ### Verify Mentat itself
 
-From a commit containing the root [Claims Spec](../.mentat/claims.md), run Mentat with `uv run --locked mentat` and select `--runner host` for `spec check`, `spec approve`, and `verify`. The approved checks validate the staged console entry point and use Python and Git to exercise the candidate with isolated repositories and state. Use the host runner with trusted Mentat source.
+Mentat's own Claims Spec does not pin a runner image, so `mentat verify` does not run on it. Its self-checks run under `scripts/verify` through `tests/test_selfcheck.py`, which drives the candidate CLI against isolated Git fixtures. Container behavior is covered by `scripts/verify-docker`.
 
 ## Runners
 
-**Docker on Apple Silicon macOS.** Start the dedicated Colima VM and pull your contract’s image into it.
+Behavior checks run only in the dedicated Docker runner, a Colima VM on Apple silicon macOS. Start it, then pull or build the image your contract pins by digest.
 
 ```sh
-colima start mentat --runtime docker --vm-type vz --mount none --cpu 4 --memory 6 --disk 20
-docker --context colima-mentat pull 'repository@sha256:<digest>'
+mentat runner start
+docker --context colima-mentat-runner pull 'repository@sha256:<digest>'
 mentat doctor --repo "$REPO" --base "$BASE"
 ```
 
-**Docker on Linux x86-64 or ARM64.** The locked Z3 wheel requires glibc 2.27 or later on x86-64 and glibc 2.38 or later on ARM64. Select a named context with a local Unix socket. The following commands use the standard Docker socket.
-
-```sh
-docker context create mentat --docker 'host=unix:///var/run/docker.sock'
-docker --context mentat pull 'repository@sha256:<digest>'
-export MENTAT_DOCKER_CONTEXT=mentat
-mentat doctor --repo "$REPO" --base "$BASE"
-```
-
-Use `--docker-context NAME` before the command to override the environment. Supply tools and dependencies in the image before verifying. Docker runs one non-root container per behavior check, with its network disabled and without host mounts. Use reviewed images without secrets or declared volumes. Containers share the engine’s kernel and use its storage for writes. Use a dedicated VM with bounded disk capacity for untrusted candidates.
-
-**Host mode.** Set `allow_host` in the reviewed contract and add `--runner host` to `doctor`, `spec check`, `spec approve`, `verify`, and `accept`. Approve this mode separately. Each check gets a fresh temporary copy, but it can use the operator’s filesystem permissions and local network. Use it with code and tools you trust.
+Supply tools and dependencies in the image before verifying. Docker runs one non-root container per behavior check, with its network disabled and without host mounts. Use reviewed images without secrets or declared volumes. Containers share the engine's kernel and use its storage for writes. The runner VM has no host mounts and bounded resources; `mentat runner status` reports whether it is running and unshared.
 
 Mentat accepts regular Git blobs with executable bits preserved. Candidate snapshots also preserve relative symlinks that resolve entirely within the selected tree to a tracked regular file. Link targets and all intermediate directories are validated against the committed tree before staging; absolute, escaping, chained, missing, directory, or excluded `.mentat` targets are rejected. Case and Unicode aliases that could redirect a staged path are rejected. Approved contract inputs and `base_files` must remain regular files. Unsupported symlinks, submodules, and unresolved Git LFS pointers yield incomplete results. Limits per loaded tree are 4,096 files, 1 MB per file, and 32 MB total. The candidate snapshot skips the root `.mentat` entry before traversal, so its contents do not count toward these limits. Selected paths retain their spelling from the Git tree. The snapshot excludes Git metadata and uncommitted files.
 
 The candidate and approved-input Git listings each have a 32 MiB metadata
 limit and may contain at most 8,192 listed trees.
 
-Lean source compilation still executes reviewed code with host permissions. The toolchain's kernel checker then replays every declaration of the compiled model, so a declaration the kernel rejects cannot pass. The axiom audit runs a separate trusted driver, loads the compiled model without its environment extensions, and inspects the checked theorem and its transitive axiom dependencies. Model-defined commands cannot replace that audit. Existing approvals must be renewed when the verifier fingerprint changes. Restart running Mentat processes after updating the verifier.
+Lean source compilation still executes reviewed code with host permissions, because it does not run in the runner. The toolchain's kernel checker then replays every declaration of the compiled model, so a declaration the kernel rejects cannot pass. The axiom audit runs a separate trusted driver, loads the compiled model without its environment extensions, and inspects the checked theorem and its transitive axiom dependencies. Model-defined commands cannot replace that audit. Existing approvals must be renewed when the verifier fingerprint changes. Restart running Mentat processes after updating the verifier.
 
 ## Review, verify, and accept
 
 1. Run `mentat spec check --repo "$REPO" --base "$BASE"`. Review the manifest and supporting files at that commit, then approve the displayed digest with `mentat spec approve DIGEST --repo "$REPO" --base "$BASE"`.
-2. Run `mentat verify --repo "$REPO" --base "$BASE" --rev "$CANDIDATE" --json`. Formal checks run first. Behavior checks run after they pass. Use a new approval when the base, verifier, repository path, or runner mode changes. Notion publication and OpenSpec import remain canonical-specification adapters outside the verifier digest; they are not acceptance gates. The headless integration and evidence migration change verifier identity, so renew affected approvals.
+2. Run `mentat verify --repo "$REPO" --base "$BASE" --rev "$CANDIDATE" --json`. Formal checks run first. Behavior checks run after they pass. Use a new approval when the base, verifier, or repository path changes. Notion publication and OpenSpec import remain canonical-specification adapters outside the verifier digest; they are not acceptance gates. The headless integration and evidence migration change verifier identity, so renew affected approvals.
 3. Export with `mentat evidence export RUN_ID --out NEW_DIRECTORY`. New bundles use `bundle_format: 2` and contain a machine-readable `manifest.json` with exact commit/contract/tool identities, results, assumptions, artifact hashes and reproduction metadata. No Markdown or HTML report is generated. Historical bundles retain their original reports and manifest/receipt checks. Use the recorded `host_reproduce` or `reproduce` field only after reviewing it; it runs with the selected host or runner's permissions. Raw bundles contain private logs, paths, commands and artifacts: inspect them before sharing. The local HTTP integration exposes only its documented allowlist, not raw bundles.
 4. Run `mentat accept RUN_ID --repo "$REPO" --base "$BASE"` to accept a complete passing run under the matching approval. A run whose `source_qualification_status` is not `pass` cannot be accepted. `mentat review reject|defer|resume RUN_ID --repo "$REPO" --base "$BASE" --reason TEXT` records a reject, defer or resume decision; a deferred run cannot be accepted until it is resumed, and a rejected run is final. Approval, acceptance and review each require an interactive terminal and are recorded in the decision journal as `cli_tty` entries. `mentat decisions list` shows the journal and `mentat decisions verify` checks its chain. All scope and evidence checks still apply.
 
@@ -208,7 +191,7 @@ mentat --state "$STATE" evidence compare "$BEFORE_RUN" "$AFTER_RUN"
 mentat --state "$STATE" evidence compare "$BEFORE_RUN" "$AFTER_RUN" --json
 ```
 
-Comparison reads two intact project verification runs from the same state directory. Both runs must have the same repository path, base, runner, and approved contract digest. It shows check outcomes by claim, points to the saved manifests and artifacts, and flags differences in recorded tools or runner metadata. Behavior checks skipped by the formal gate appear as skipped. Older runs without a recorded check list can show the skip for the whole run.
+Comparison reads two intact project verification runs from the same state directory. Both runs must have the same repository path, base, and approved contract digest. It shows check outcomes by claim, points to the saved manifests and artifacts, and flags differences in recorded tools or runner metadata. Behavior checks skipped by the formal gate appear as skipped. Older runs without a recorded check list can show the skip for the whole run.
 
 Exit `0` means both runs completed and could be compared. Each revision’s outcome is shown separately. Exit `2` means an incomplete run, incompatible scope, or missing or invalid evidence. Compatible incomplete runs still display available results. Add `--json` for structured output. A checkout at a different path needs its own approval and runs. See the [Nano ID walkthrough](nanoid.md#replay-the-failure) for comparing witnesses across checkouts.
 
@@ -219,7 +202,7 @@ mentat --state "$STATE" evidence compare "$BEFORE_RUN" "$AFTER_RUN" --across-con
 ```
 
 Use this mode to align claim IDs when the recorded base or approval digest differs.
-Both runs must come from the same local state, recorded repository path, and runner mode.
+Both runs must come from the same local state and recorded repository path.
 The output keeps the original verdicts and both check inventories. It identifies added,
 removed, changed, and unchanged claim definitions. For older runs that lack fingerprints,
 it labels the definition unavailable. A definition covers the statement, assumptions,

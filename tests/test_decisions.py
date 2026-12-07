@@ -17,7 +17,7 @@ from mentat import cli, decision_store, decisions, evidence, service
 from mentat.canonical import decode_json, digest, json_bytes
 from mentat.decisions import DecisionError
 
-SCOPE = {"repo": "/work/repo", "base": "a" * 40, "runner": "host", "contract_digest": "b" * 64}
+SCOPE = {"repo": "/work/repo", "base": "a" * 40, "contract_digest": "b" * 64}
 GENESIS = "0" * 64
 TIME = "2026-01-01T00:00:00+00:00"
 

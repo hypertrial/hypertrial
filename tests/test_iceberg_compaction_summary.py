@@ -58,11 +58,11 @@ def save_pair(tmp_path, mutate=None):
                   for name, kind in (("row-preservation-z3", "z3"), ("row-preservation-lean", "lean"))]
         record = {"schema_version": 2, "kind": "project-verification", "run_id": run_id,
                   "revision": BEFORE if old else FIXED, "repo": "/repo", "base": "c" * 40,
-                  "runner": "host", "contract_digest": "d" * 64, "status": outcome,
+                  "contract_digest": "d" * 64, "status": outcome,
                   "claims": [{"id": "compaction.rows", "statement": "Preserve rows"}],
                   "model_checks": models, "behavior_checks": [{"id": "compaction-rows", "claim": "compaction.rows"}],
                   "cases": [{"case_id": "compaction-rows", "status": outcome, "checks": [check]}],
-                  "behavior_skipped": False, "runtime": {"runner": "host"}, "tools": {}, "reproduce": "mentat verify"}
+                  "behavior_skipped": False, "runtime": {}, "tools": {}, "reproduce": "mentat verify"}
         raw_cases = {}
         for name, item in witness["cases"].items():
             raw_cases[name] = {"initial_rows": row_dicts(ROWS), "committed_rows": [row_dicts(rows) for rows in item["committed_rows"]],

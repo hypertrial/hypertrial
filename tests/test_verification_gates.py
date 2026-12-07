@@ -62,7 +62,7 @@ def test_development_command_selects_mode_and_preserves_exit(tmp_path, selectors
         ]
 
 
-def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None):
+def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None, runner_status=None):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copy(ROOT / "scripts" / gate, scripts / gate)
@@ -76,9 +76,13 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None)
     )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    runner = "" if runner_status is None else (
+        '[ "$*" = "run --locked --no-sync mentat runner status" ] && '
+        f"{{ printf '%s' {shlex.quote(runner_status)}; exit 0; }}\n"
+    )
     executable(
         bin_dir / "uv",
-        "#!/bin/sh\n"
+        "#!/bin/sh\n" + runner +
         "while [ \"$#\" -gt 0 ]; do\n"
         "  if [ \"$1\" = pytest ]; then\n"
         "    shift\n"
@@ -159,3 +163,24 @@ def test_gate_rejects_missing_or_invalid_junit(tmp_path, report):
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 1
     assert "Cannot verify pytest result" in result.stderr
+
+
+def test_docker_gate_refuses_when_runner_is_down(tmp_path):
+    result = run_gate(tmp_path, "verify-docker", "def test_fixture():\n    assert True\n", "",
+                      runner_status='{"state": "stopped"}')
+    assert result.returncode == 2
+    assert "Runner not running: mentat runner start" in result.stderr
+
+
+def test_docker_gate_runs_docker_tests_and_rejects_their_skips(tmp_path):
+    up = '{"state": "running"}'
+    (tmp_path / "passing").mkdir()
+    (tmp_path / "skipped").mkdir()
+    passing = run_gate(tmp_path / "passing", "verify-docker",
+                       "@pytest.mark.docker\ndef test_fixture():\n    assert True\n", "",
+                       runner_status=up)
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    skipped = run_gate(tmp_path / "skipped", "verify-docker",
+                       "@pytest.mark.docker\ndef test_fixture():\n    pytest.skip('fixture')\n", "",
+                       runner_status=up)
+    assert skipped.returncode == 1 and "A required Docker test was skipped" in skipped.stderr

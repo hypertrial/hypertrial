@@ -14,8 +14,7 @@ cat > "$repo/.mentat/contract.json" <<'JSON'
   "formal": [{"id": "clamp-model", "claim": "clamp", "engine": "z3", "source": "clamp.smt2", "expected": "unsat", "counterexample": "counterexample.smt2"}],
   "behavior": [{"id": "clamp-tests", "claim": "clamp", "argv": ["python3", "-I", "{checks}/check.py", "{selectors}"], "selectors": ["test_clamp.py::test_clamp"]}],
   "base_files": ["tests/conftest.py", "tests/test_clamp.py", "tests/fixtures/cases.json"],
-  "host_requirements": {"executables": ["python3"], "python_distributions": ["pytest"], "loopback": false},
-  "allow_host": true
+  "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412"
 }
 JSON
 cat > "$repo/.mentat/clamp.smt2" <<'SMT'

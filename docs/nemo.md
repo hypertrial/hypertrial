@@ -7,8 +7,7 @@ Nemo’s CLI can silently drop the float subtotal when `#sum` combines integers 
 Use Apple Silicon macOS with Git, Python 3, Colima, Docker, and an installed Mentat CLI. Run setup from the Mentat checkout. The target directory must be new. The optional second argument is a local Nemo clone containing the pinned commits, including a checkout created by an earlier run of setup.
 
 ```sh
-colima start mentat-nemo --runtime docker --vm-type vz --mount none --cpu 4 --memory 6 --disk 30 --activate=false
-export MENTAT_DOCKER_CONTEXT=colima-mentat-nemo
+mentat runner start
 NEMO_DEMO="$(mktemp -d)/nemo-example"
 ./examples/nemo/setup.sh "$NEMO_DEMO"
 
@@ -19,7 +18,7 @@ NEMO_BEFORE=c8396e9ad20ced0252816772223a2b23c227368d
 NEMO_FIXED=93f219c31f227f04fbde3a1ec272343a69c4c967
 
 nemo_mentat() {
-    mentat --state "$NEMO_STATE" --docker-context "$MENTAT_DOCKER_CONTEXT" "$@"
+    mentat --state "$NEMO_STATE" "$@"
 }
 ```
 
@@ -75,7 +74,7 @@ for name in ("replay.py", "cases.json"):
     (stage / name).write_bytes((bundle / artifacts[name]).read_bytes())
 PY
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$stage" nemo replay.py cases.json |
-        docker --context "$MENTAT_DOCKER_CONTEXT" run --rm -i --pull never \
+        docker --context colima-mentat-runner run --rm -i --pull never \
             --network none --user 65534:65534 --cpus 1 --memory 1g --pids-limit 128 \
             -w /tmp "$NEMO_IMAGE" /bin/sh -ec \
             'tar -xf - && cd nemo && exec /usr/bin/python3 -I ../replay.py --cases ../cases.json'

@@ -17,7 +17,6 @@ COMMIT = "a" * 40
 APPROVAL = {
     "repo": "/repo",
     "base": COMMIT,
-    "runner": "host",
     "contract_digest": DIGEST,
     "approved_at": "2026-01-02T03:04:05+00:00",
 }

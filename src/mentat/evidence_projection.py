@@ -10,7 +10,7 @@ from .project import ClaimProvenance
 from .records import Assurance
 
 OMISSIONS = ["local paths withheld", "commands withheld", "logs withheld", "unrecorded information unavailable"]
-REF_KEYS = {"runId", "base", "revision", "runner", "contractDigest"}
+REF_KEYS = {"runId", "base", "revision", "contractDigest"}
 
 
 def _root(repo):
@@ -34,8 +34,7 @@ def _read(state, root, ref):
     if record.get("kind") != "project-verification":
         raise ValueError("Unsupported saved verification record")
     expected = {"repo": str(root), "run_id": ref["runId"], "base": ref["base"],
-                "revision": ref["revision"], "runner": ref["runner"],
-                "contract_digest": ref["contractDigest"]}
+                "revision": ref["revision"], "contract_digest": ref["contractDigest"]}
     if any(record.get(key) != value for key, value in expected.items()):
         raise ValueError("Run does not match pinned project reference")
     return bundle, record, manifest
@@ -43,7 +42,7 @@ def _read(state, root, ref):
 
 def _run(record, manifest):
     result = {"runId": record["run_id"], "base": record["base"], "revision": record["revision"],
-              "runner": record["runner"], "contractDigest": record["contract_digest"],
+              "contractDigest": record["contract_digest"],
               "manifestDigest": manifest, "status": record["status"]}
     if "source_qualification_status" in record:
         result["qualificationStatus"] = record["source_qualification_status"]
@@ -94,7 +93,7 @@ def _environment(record):
             info = tools.get(name)
             if isinstance(info, dict) and isinstance(info.get("version"), str):
                 versions[name] = info["version"]
-    result = {"runner": record["runner"], "tools": versions}
+    result = {"runner": "docker", "tools": versions}
     runtime = record.get("runtime")
     if isinstance(runtime, dict):
         for key in ("platform", "image", "image_id"):
@@ -148,7 +147,7 @@ def compare(state, repo, before_ref, after_ref, across_contracts):
     result = {"mode": "across-contracts" if across_contracts else "same-scope",
               "status": comparison["status"], "before": _run(before, before_manifest),
               "after": _run(after, after_manifest),
-              "scopeDifferences": [key for key in ("base", "runner", "contract_digest")
+              "scopeDifferences": [key for key in ("base", "contract_digest")
                                    if before[key] != after[key]],
               "environmentChanged": comparison["environment_changed"], "claims": claims,
               "omissions": OMISSIONS}

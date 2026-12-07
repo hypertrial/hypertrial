@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import typer
 
-from mentat import evidence, gitio
+from mentat import colima, evidence, gitio
 from mentat.command import emit, error, finish, operator_confirm
 
 from . import docker_runtime, model_evidence
@@ -32,15 +32,12 @@ app.add_typer(spec_app, name="spec")
 def configure(
     ctx: typer.Context,
     spec: Path = typer.Option(PACK / "contract.json", "--spec", envvar="MENTAT_SPEC"),
-    docker_context: str | None = typer.Option(
-        None, "--docker-context", envvar="MENTAT_DOCKER_CONTEXT"
-    ),
 ) -> None:
     inherited = ctx.obj
     ctx.obj = {
         "spec": spec.expanduser().resolve(),
         "state": inherited["state"],
-        "docker": docker_context or inherited["docker"] or "colima-mentat",
+        "docker": colima.CONTEXT,
     }
 
 
@@ -80,7 +77,7 @@ def doctor(
             "model_checks": models,
             "next_action": None
             if ok
-            else "Check the selected Colima context and pinned Lean toolchain. Run doctor --prepare to provision images.",
+            else "Check the pinned Lean toolchain. Run doctor --prepare to provision images.",
         },
         output_json,
     )
@@ -233,8 +230,6 @@ def verify(
                     "polaris",
                     "--spec",
                     str(ctx.obj["spec"]),
-                    "--docker-context",
-                    ctx.obj["docker"],
                     "verify",
                     "--repo",
                     str(repo),
@@ -317,8 +312,6 @@ def evaluate(
                     "polaris",
                     "--spec",
                     str(ctx.obj["spec"]),
-                    "--docker-context",
-                    ctx.obj["docker"],
                     "evaluate",
                     "--repo",
                     str(repo),

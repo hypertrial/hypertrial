@@ -31,6 +31,7 @@ def pack_digest(spec: Spec) -> str:
         "project.py",
         "project_formal.py",
         "records.py",
+        "runner.py",
     ):
         files[f"mentat/{name}"] = file_digest(root.parents[1] / name)
     return digest(json_bytes(inputs))

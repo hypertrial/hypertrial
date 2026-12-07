@@ -58,7 +58,7 @@ The API key is read from, in order:
 
 When no key is found, the job fails and names both sources. Mentat never falls back to
 Codex or another credential. Keys are never printed or written to artifacts, and
-`worker doctor` reports only whether a key is present and its source.
+`mentat doctor` reports only whether a key is present and its source.
 
 The Codex backend (`--agent-backend codex`, or `MENTAT_AGENT_BACKEND=codex`) is optional
 and uses only the ChatGPT sign-in of the Codex CLI (`codex login`). Mentat removes
@@ -68,7 +68,7 @@ and uses only the ChatGPT sign-in of the Codex CLI (`codex login`). Mentat remov
 backend, because it sends no tools.
 
 An unknown backend value is an error. The backend used is recorded in each agent result
-as `backend`, and `worker doctor` reports the selected backend.
+as `backend`, and `mentat doctor` reports the selected backend.
 
 The backend is chosen per process invocation (the flag or `MENTAT_AGENT_BACKEND`), not pinned
 per session. Each job records the backend that ran it in its agent result. Resuming a session
@@ -129,45 +129,20 @@ See the [manifest and outcome contract](specifications/local-audit-composition.m
 ## Inspect prerequisites
 
 ```sh
-uv run --locked mentat worker doctor --repo /absolute/path/to/application
-uv run --locked mentat worker provision
+uv run --locked mentat runner status
+uv run --locked mentat doctor --repo /absolute/path/to/application --base <base>
 ```
 
-Codex CLI 0.153.4 refuses `gpt-6.1-terra` for ChatGPT accounts, 0.174.0 accepts it, and no version is enforced: an older CLI fails each call. Mentat probes the isolation switches it needs (`codex exec --help` and `codex features list`).
-`worker doctor` reports the selected backend and its prerequisites without making network calls.
+`runner status` reports whether the Docker runner is running and unshared, and its `next` field names the action to take. `doctor` reports the selected backend and its prerequisites without making network calls.
+
+Codex CLI 0.153.4 refuses `gpt-6.1-terra` for ChatGPT accounts, 0.174.0 accepts it, and Mentat requires exactly 0.174.0: any other version is refused before a call is made. Mentat probes the isolation switches it needs (`codex exec --help` and `codex features list`).
 See the [Codex model instructions](https://learn.chatgpt.com/docs/models#choose-a-model-2).
 
-Install Lima on the controller before provisioning. The managed Ubuntu ARM64 VM has no host directory mounts or port forwarding. The pinned image digest is published in [Canonical's checksums](https://cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS). Generated verification and application execution belongs inside its bounded guest sandbox. The Lean checker retains its separately pinned toolchain and axiom policies.
+Install Colima on the controller, then start the Docker runner with `uv run --locked mentat runner start`. Candidate commands run only in Docker containers with no network, no capabilities and a non-root user. Worker containers also have a read-only root filesystem. Build-flow containers keep a writable root because `docker cp` cannot stage into a read-only container (spike on the runner: every copy into a `--read-only` container, including tmpfs paths, was refused). The runner has no host directory mounts or port forwarding. Build the runner image with `mentat image build` from the committed `.mentat/Dockerfile` before requiring its checks. The Lean checker keeps its separately pinned toolchain and axiom policies, and runs on the host until M11.
 
-Git operations use the existing SSH remote. PR metadata and protected merges use existing `gh` authentication. Missing CLI authentication, unreadable branch rules in protected mode, stale checks, or unavailable worker tools prevent the corresponding operation; errors never select another enforcement policy or host execution. Provision the application's development dependencies in the trusted worker environment before requiring its checks.
+Changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`) also require the `scripts/verify-docker` gate. It runs the docker-marked tests against the running runner; `scripts/verify` skips them.
 
-For a local Audit that requires `scripts/verify-worker`, run the controller from
-its clean, matching Git source checkout. Mentat pins that checkout's commit
-independently of the application being evaluated. The protected worker validates
-candidate checker inputs against the pinned controller and runs its trusted
-fixtures. An installed package without a verifiable source checkout records the
-protected check as incomplete. Start with fresh local state when introducing or
-changing a source pin.
-
-Writable build caches stay outside the application checkout. Provisioning seeds
-the pinned isolated-build dependency closure before freezing the trusted cache.
-Installed-artifact checks ignore inherited Python import overrides so that they
-validate the installed artifact. A changed worker profile requires explicit trusted
-initialization; an old session is not silently repinned or presented as resumed.
-
-A change to the worker baseline (`pyproject.toml`, `uv.lock` or the bundled
-`worker_assets`, including a version bump) changes the worker profile, so pinned
-state fails closed until it is refreshed:
-
-1. Start new sessions. A session begun before the change cannot resume, and its evidence is stale.
-2. Stop any session that uses the worker, then remove the old baseline in the VM:
-   `limactl shell mentat-autonomy sudo rm -rf /opt/mentat-tools`. Provisioning
-   refuses to replace an existing `/opt/mentat-tools`.
-3. Provision again with `uv run --locked mentat worker provision`, then confirm with
-   `uv run --locked mentat worker doctor --repo /absolute/path/to/application`.
-   A worker still reporting "worker baseline does not match pinned profile" was not refreshed.
-4. Start each local trial with a new private `--state` directory. A `policy.json` already
-   in a state directory is never rewritten, so an old pin in that directory keeps failing.
+Git operations use the existing SSH remote. PR metadata and protected merges use existing `gh` authentication. Missing CLI authentication, unreadable branch rules in protected mode, stale checks, or an unavailable runner prevent the corresponding operation; errors never select another enforcement policy or host execution. Declare the application's development dependencies in its committed Dockerfile before requiring its checks.
 
 ## Run and resume
 

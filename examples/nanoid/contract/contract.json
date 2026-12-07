@@ -88,12 +88,6 @@
       }
     }
   ],
-  "host_requirements": {
-    "executables": [
-      "node"
-    ]
-  },
-  "allow_host": true,
   "base_files": [
     "test/bin.test.js"
   ]

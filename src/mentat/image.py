@@ -1,0 +1,184 @@
+"""Runner images: the committed .mentat/Dockerfile, its build, a user-65534 probe and the workspace pin."""
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import uuid
+from pathlib import Path
+
+from . import gitio
+from .autonomy_config import default_config, validate_config
+from .autonomy_runtime import git, source_tree
+from .image_templates import TEMPLATES
+from .runner import docker, inspect_image, isolation_flags, local_context
+from .worker_docker import LABEL, OWNER_LABEL, source_archive
+
+DOCKERFILE = ".mentat/Dockerfile"
+MAX_DOCKERFILE = 64 * 1024
+BUILD_TIMEOUT = 1800
+_LOG_TAIL = 64 * 1024
+_OUTPUT_LIMIT = 16 * 1024 * 1024
+_DOCKERFILE_LABEL = "org.hypertrial.mentat.dockerfile_sha256"
+_PROBE_LIMITS = {"cpus": 1, "memory_mib": 512, "pids": 64}
+# The worker runs these in every container: python3 with the stdlib REPRODUCE imports, sh for the entry, tar for staging.
+_PROBE = ('for c in python3 sh tar; do command -v "$c" >/dev/null || exit 3; done; '
+          'python3 -I -S -c "import ast, base64, hashlib, json, operator" || exit 3; id -u')
+
+
+def validate_dockerfile(data: bytes) -> None:
+    """Refuse a Dockerfile unless every FROM pins a sha256 digest or names an earlier stage, and every
+    COPY/ADD --from and RUN --mount from= names an earlier stage. Parser directives are refused: they can change how lines parse."""
+    if len(data) > MAX_DOCKERFILE:
+        raise ValueError("Dockerfile exceeds 64 KiB")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Dockerfile must be UTF-8") from exc
+    stages: set[str] = set()
+    froms = 0
+    for line in _logical_lines(text):
+        words = line.split()
+        if not words:
+            continue
+        instruction = words[0].upper()
+        if instruction in ("COPY", "ADD"):
+            for word in words[1:]:
+                if word.lower().startswith("--from="):
+                    if word[len("--from="):].lower() not in stages:
+                        raise ValueError("COPY and ADD --from must name an earlier stage")
+            continue
+        if instruction == "RUN":
+            for word in words[1:]:
+                if not word.startswith("--"):
+                    break
+                if word.lower().startswith("--mount="):
+                    for option in word[len("--mount="):].split(","):
+                        key, _, value = option.partition("=")
+                        if key.lower() == "from" and value.lower() not in stages:
+                            raise ValueError("RUN --mount from must name an earlier stage")
+            continue
+        if instruction != "FROM":
+            continue
+        args = [word for word in words[1:] if not word.startswith("--")]
+        if len(args) == 3 and args[1].upper() == "AS":
+            reference, alias = args[0], args[2]
+        elif len(args) == 1:
+            reference, alias = args[0], None
+        else:
+            raise ValueError("FROM must be `FROM <image> [AS <name>]`")
+        if reference.lower() not in stages and not re.fullmatch(r"[^\s@$]+@sha256:[0-9a-f]{64}", reference):
+            raise ValueError("every FROM must pin an image by sha256 digest or name an earlier stage")
+        if alias:
+            stages.add(alias.lower())
+        froms += 1
+    if not froms:
+        raise ValueError("Dockerfile has no FROM")
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Instructions as Docker reads them: comments dropped, backslash continuations joined."""
+    lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if re.match(r"#\s*(syntax|escape)\s*=", stripped, re.IGNORECASE):
+            raise ValueError("Dockerfile parser directives are not allowed")
+        if stripped.startswith("#") or not stripped:
+            continue
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        lines.append(pending + stripped)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return lines
+
+
+def committed_dockerfile(repo: Path, rev: str) -> bytes:
+    data = gitio.read_file(repo, rev, DOCKERFILE)
+    validate_dockerfile(data)
+    return data
+
+
+def init(repo: Path, template: str) -> Path:
+    """Write a template Dockerfile into the working tree; an existing Dockerfile is never replaced."""
+    if template not in TEMPLATES:
+        raise ValueError("template must be rust, python or node")
+    text = TEMPLATES[template]
+    validate_dockerfile(text.encode())
+    path = repo / DOCKERFILE
+    if path.is_symlink() or path.exists():
+        raise ValueError(f"{DOCKERFILE} already exists")
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def resolve_revision(repo: Path, revision: str | None = None) -> str:
+    """The full commit ID that `revision` (default HEAD) names."""
+    return gitio.verify_revision(repo, git(repo, "rev-parse", "--verify", (revision or "HEAD") + "^{commit}"))
+
+
+def build(repo: Path, rev: str) -> dict:
+    """Build the committed Dockerfile with the committed tree as context; probe it; return its ID."""
+    dockerfile = committed_dockerfile(repo, rev)
+    digest = hashlib.sha256(dockerfile).hexdigest()
+    tar_bytes = source_archive(source_tree(repo, rev))
+    docker_context = local_context()
+    with tempfile.TemporaryDirectory(prefix="mentat-image-") as temp:
+        iidfile = Path(temp) / "image-id"
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(tar_bytes)
+            stdin.seek(0)
+            code, out, err = docker(
+                docker_context,
+                "build",
+                "--builder", docker_context,
+                "--platform", "linux/arm64",
+                "--pull",
+                # Without attestations the image ID is the image manifest itself, so it stays stable while the config and layers are unchanged.
+                "--provenance=false", "--sbom=false",
+                "-f", DOCKERFILE,
+                "--label", f"{_DOCKERFILE_LABEL}={digest}",
+                "--iidfile", str(iidfile),
+                "-",
+                input_file=stdin,
+                timeout=BUILD_TIMEOUT,
+                output_limit=_OUTPUT_LIMIT,
+            )
+        log = (out + err)[-_LOG_TAIL:].decode("utf-8", "replace")
+        if code:
+            raise ValueError(f"image build failed:\n{log}")
+        image_id = iidfile.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("build did not report an image ID")
+    inspect_image(docker_context, image_id)
+    code, out, _ = docker(
+        docker_context,
+        # Labelled like worker containers so stop, cancel and the orphan sweep remove it if the probe times out.
+        "run", "--rm", *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
+        "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",
+        "--env", "HOME=/tmp", "--workdir", "/tmp",
+        "--entrypoint", "/bin/sh", image_id, "-c", _PROBE,
+        timeout=120,
+    )
+    if code or out.strip() != b"65534":
+        raise ValueError("runner image must provide python3 with its stdlib, sh and tar and run as user 65534")
+    return {"imageId": image_id, "dockerfileSha256": digest, "revision": rev, "logTail": log}
+
+
+def pin(repo: Path, image_id: str) -> Path:
+    """Write runner.image into the working tree's workspace.json; the Owner commits the change."""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("pinned image must be a sha256 image ID")
+    path = repo / ".mentat" / "workspace.json"
+    if path.is_symlink():
+        raise ValueError(".mentat/workspace.json must be a regular file")
+    config = validate_config(json.loads(path.read_text())) if path.exists() else default_config(repo)
+    config["runner"]["image"] = image_id
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(validate_config(config), indent=2) + "\n", encoding="utf-8")
+    return path

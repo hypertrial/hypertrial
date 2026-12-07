@@ -37,7 +37,6 @@ def save(state, run_id, outcome="pass", *, formal="pass", **overrides):
         "revision": run_id + "0" * 8,
         "repo": "/repo",
         "base": "b" * 40,
-        "runner": "host",
         "contract_digest": "c" * 64,
         "status": outcome,
         "claims": [{"id": "claim", "statement": "Example behavior"}],
@@ -47,9 +46,19 @@ def save(state, run_id, outcome="pass", *, formal="pass", **overrides):
         if skipped
         else [{"case_id": "behavior", "status": outcome, "checks": [behavior]}],
         "behavior_skipped": skipped,
-        "runtime": {"runner": "host"},
+        "runtime": {},
+        "claim_review": {"titles": {"claim": "Example behavior"}},
+        "comparison_inputs": {
+            "claims": {"claim": "definition"},
+            "supporting_files": "same",
+            "runner_settings": "same",
+            "verifier": "same",
+        },
         "tools": {"z3": {"version": "example"}},
         "reproduce": "mentat verify",
+        "source_mutation_checks": [],
+        "source_qualifications": [],
+        "source_qualification_status": "pass",
         **overrides,
     }
     return evidence.save_run(state, record, {} if skipped else {"example.witness.json": b"{}"})
@@ -83,7 +92,7 @@ def test_compare_preserves_run_order_and_references_verified_files(compare):
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("repo", "/other"), ("base", "a" * 40), ("runner", "docker"), ("contract_digest", "d" * 64)],
+    [("repo", "/other"), ("base", "a" * 40), ("contract_digest", "d" * 64)],
 )
 def test_compare_rejects_different_scope(compare, field, value):
     state, run = compare
@@ -152,6 +161,7 @@ def test_across_contracts_preserves_original_verdicts_and_side_specific_checks(c
         before_id,
         "violation",
         claims=[shared, {"id": "removed", "statement": "Previous claim"}],
+        claim_review={"titles": {"claim": "Example behavior", "removed": "Previous claim"}},
         comparison_inputs={
             "claims": {"claim": "one", "removed": "two"},
             "supporting_files": "old",
@@ -166,6 +176,7 @@ def test_across_contracts_preserves_original_verdicts_and_side_specific_checks(c
         base="c" * 40,
         contract_digest="d" * 64,
         claims=[shared, {"id": "added", "statement": "Current claim"}],
+        claim_review={"titles": {"claim": "Example behavior", "added": "Current claim"}},
         comparison_inputs={
             "claims": {"claim": "changed", "added": "two"},
             "supporting_files": "new",
@@ -225,25 +236,25 @@ def test_across_contracts_preserves_original_verdicts_and_side_specific_checks(c
     assert damaged.exit_code == 2 and "integrity check" in damaged.output
 
 
-def test_across_contracts_labels_legacy_definitions_unavailable(compare):
+def test_across_contracts_labels_missing_input_unavailable(compare):
     state, run = compare
     save(state, "a" * 32)
-    save(state, "b" * 32, contract_digest="d" * 64, comparison_inputs={"claims": {"claim": "new"}})
+    inputs = {"claims": {"claim": "definition"}, "supporting_files": "same", "runner_settings": "same"}
+    save(state, "b" * 32, contract_digest="d" * 64, comparison_inputs=inputs)
     result = run("a" * 32, "b" * 32, "--across-contracts", "--json")
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
-    assert report["claims"][0]["definition"] == "unavailable"
+    assert report["claims"][0]["definition"] == "unchanged"
     assert report["input_changes"]["verifier"] == "unavailable"
 
 
-@pytest.mark.parametrize(("field", "value"), [("repo", "/other"), ("runner", "docker")])
-def test_across_contracts_requires_same_recorded_repo_and_runner(compare, field, value):
+def test_across_contracts_requires_same_recorded_repo(compare):
     state, run = compare
     save(state, "a" * 32)
-    save(state, "b" * 32, **{field: value})
+    save(state, "b" * 32, repo="/other")
     result = run("a" * 32, "b" * 32, "--across-contracts", "--json")
     assert result.exit_code == 2
-    assert f"differs in {field}" in json.loads(result.output)["detail"]
+    assert "differs in repo" in json.loads(result.output)["detail"]
 
 
 def test_same_contract_comparison_escapes_controls_in_terminal_but_not_json(compare):
@@ -285,7 +296,7 @@ def _save_two_claims(state, run_id, status):
     record = _two_claim_record(status)
     record.update(schema_version=2, kind="project-verification", run_id=run_id,
                   revision=run_id + "0" * 8, repo="/private/secret-repo", base="b" * 40,
-                  runner="host", contract_digest="c" * 64, status=status,
+                  contract_digest="c" * 64, status=status,
                   behavior_skipped=False, reproduce="PRIVATE_COMMAND", tools={})
     return evidence.save_run(state, record, {"private.log": b"PRIVATE_RAW_LOG"})
 

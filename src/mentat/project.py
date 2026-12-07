@@ -54,7 +54,6 @@ VERIFIER_MODULES = (
     "autonomy_state",
     "autonomy_integration",
     "autonomy_projection",
-    "autonomy_worker",
     "autonomy_config",
     "autonomy_snapshot",
     "bridge",
@@ -71,6 +70,8 @@ VERIFIER_MODULES = (
     "evidence_projection",
     "evidence_report",
     "gitio",
+    "image",
+    "image_templates",
     "local_command",
     "local_report",
     "local_retention",
@@ -85,6 +86,7 @@ VERIFIER_MODULES = (
     "records",
     "report_html",
     "runner",
+    "worker_docker",
     "service",
     "source_verify",
     "spec_review",
@@ -386,10 +388,6 @@ class Behavior(_Model):
     )
     artifacts: list[str] = Field(default_factory=list, max_length=128)
     selectors: list[str] | None = Field(default=None, max_length=128)
-    # Omit when empty so claim fingerprints match contracts written before this field.
-    host_environment: list[str] = Field(
-        default_factory=list, max_length=128, exclude_if=lambda value: not value
-    )
     case_report: CaseReport | None = None
     negative_control: NegativeControl | None = None
 
@@ -428,18 +426,6 @@ class Behavior(_Model):
             for value in (self.selectors if arg == "{selectors}" else [arg])
         ]
 
-    @field_validator("host_environment")
-    @classmethod
-    def environment_names(cls, value):
-        if len(set(value)) != len(value) or any(
-            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-            or name.upper() in ("PATH", "HOME")
-            or name.upper().startswith("MENTAT_")
-            for name in value
-        ):
-            raise ValueError("invalid, reserved, or duplicate host environment name")
-        return value
-
     @field_validator("violation_exit_codes")
     @classmethod
     def codes(cls, value):
@@ -455,53 +441,14 @@ class Behavior(_Model):
         return value
 
 
-class HostRequirements(_Model):
-    executables: list[str] = Field(default_factory=list, max_length=128)
-    python_distributions: list[str] = Field(default_factory=list, max_length=128)
-    loopback: bool = False
-
-    @field_validator("executables")
-    @classmethod
-    def executable_names(cls, value):
-        if len(set(value)) != len(value) or any(
-            name in ("", ".", "..", "/")
-            or len(name) > MAX_PATH
-            or any(unicodedata.category(c) == "Cc" for c in name)
-            or (
-                "/" in name
-                and (
-                    not name.startswith("/")
-                    or str(PurePosixPath(name)) != name
-                    or any(part in (".", "..") for part in name.split("/"))
-                )
-            )
-            or "\\" in name
-            for name in value
-        ):
-            raise ValueError("executables must be bare names or absolute paths")
-        return value
-
-    @field_validator("python_distributions")
-    @classmethod
-    def distribution_names(cls, value):
-        if len(set(value)) != len(value) or any(
-            not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?", name)
-            for name in value
-        ):
-            raise ValueError("invalid Python distribution name")
-        return value
-
-
 class Contract(_Model):
     version: Literal[1]
     claims: list[Claim] = Field(min_length=1, max_length=128)
     formal: list[Formal] = Field(min_length=1, max_length=128)
     behavior: list[Behavior] = Field(min_length=1, max_length=128)
     docker_image: str | None = None
-    allow_host: bool = False
     review: Review | None = None
     base_files: list[str] = Field(default_factory=list, max_length=MAX_FILES)
-    host_requirements: HostRequirements | None = None
     source_mutations: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("base_files")
@@ -526,16 +473,9 @@ class Contract(_Model):
 
     @model_validator(mode="after")
     def relationships(self):
-        if not self.allow_host and any(
-            "host_environment" in check.model_fields_set for check in self.behavior
-        ):
-            raise ValueError("host_environment requires allow_host")
         if self.review is not None and any(claim.title is None for claim in self.claims):
             raise ValueError("every claim requires a title when review is present")
-        if self.docker_image is None:
-            if not self.allow_host or "docker_image" in self.model_fields_set:
-                raise ValueError("docker_image is required unless allow_host is true")
-        elif not _IMAGE.fullmatch(self.docker_image):
+        if self.docker_image is not None and not _IMAGE.fullmatch(self.docker_image):
             raise ValueError("docker image must be pinned by sha256 digest")
         ids = [item.id for group in (self.claims, self.formal, self.behavior) for item in group]
         if any(not NAME_PATTERN.fullmatch(i) for i in ids) or len(set(ids)) != len(ids):
@@ -608,7 +548,6 @@ class Snapshot:
 class Project:
     root: Path
     base: str
-    runner: str
     contract: Contract
     files: dict[str, bytes]
     fingerprint: str
@@ -889,18 +828,12 @@ def contract_inputs(repo: Path, base: str) -> tuple[Path, str, Contract, dict[st
     return root, revision, contract, files
 
 
-def load_project(repo: Path, base: str, runner: str) -> Project:
+def load_project(repo: Path, base: str) -> Project:
     from .claims import render_claims
 
     root, revision, contract, files = contract_inputs(repo, base)
     if "claims.md" in files and files["claims.md"] != render_claims(contract):
         raise ValueError("stale .mentat/claims.md; run mentat claims render and commit it")
-    if runner == "docker" and contract.docker_image is None:
-        raise ValueError("contract allows only host execution; select --runner host")
-    if runner == "docker" and any(check.host_environment for check in contract.behavior):
-        raise ValueError("host_environment is not supported by the docker runner")
-    if runner not in ("docker", "host") or (runner == "host" and not contract.allow_host):
-        raise ValueError("runner is not allowed by contract")
     for check in contract.formal:
         for name in (check.source, check.counterexample):
             if name is not None and safe_relative_path(name) not in files:
@@ -930,11 +863,10 @@ def load_project(repo: Path, base: str, runner: str) -> Project:
     for value in (
         str(root),
         revision,
-        runner,
         tree_digest({p: (0o644, v) for p, v in files.items()}),
         verifier_digest,
     ):
         data = value.encode()
         binding.update(len(data).to_bytes(8, "big"))
         binding.update(data)
-    return Project(root, revision, runner, contract, files, binding.hexdigest(), verifier_digest)
+    return Project(root, revision, contract, files, binding.hexdigest(), verifier_digest)

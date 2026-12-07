@@ -4,6 +4,7 @@ import hashlib
 import json
 
 import pytest
+from fakes import pinned
 from test_autonomy import Agent, _review_capacity_repo, git, run
 from test_autonomy import repo as repo
 
@@ -218,7 +219,7 @@ def test_capacity_recovery_defer_preserves_scope_in_smaller_frontier(repo, tmp_p
     head = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'continuation' / 'state.db')
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     coordinator.session_id = store.new_session(str(repo), head, head, coordinator.config, now=1, deadline=7200)
     before = {'requirements': [], 'claims': [], 'surfaces': [
         {'path': 'src.py', 'status': 'gap', 'requirement_ids': []}]}
@@ -498,7 +499,7 @@ def test_oversized_mandatory_scope_stops_before_agent_call(repo, tmp_path, monke
     head = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'overflow/state.db')
     coordinator = Coordinator(repo, store, MustNotRun(), Worker(), GitHub())
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     coordinator.session_id = store.new_session(str(repo), head, head, coordinator.config,
                                                now=time.time(), deadline=time.time() + 100)
     scope = {'id': 'scope-id', 'binding': {'accepted': head},

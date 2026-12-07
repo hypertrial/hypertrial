@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from fakes import pinned
 from test_autonomy import Agent, _valid_publication_spec, git, run
 from test_autonomy import repo as repo
 from test_autonomy import repo as repo_fixture
@@ -1159,7 +1160,7 @@ def test_authorized_correction_hands_off_frontier(tmp_path, retry_kind):
     git(repo, 'commit', '-qam', 'unreviewed partial correction')
     candidate = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'handoff/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     session = store.new_session(str(repo), head, head, config, 1, 1000)
     store.register_source_pass(session, 'cycle', 'logical-final-item', head, head,
                                'plan', 'check', ['batch'], continuing=False)

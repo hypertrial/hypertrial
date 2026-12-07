@@ -75,10 +75,10 @@ mentat --state "$STATE" verify --repo "$REPO" --base "$BASE" \
   --rev "$CANDIDATE" --proof-campaign "$CAMPAIGN" --json
 ```
 
-Use the default Docker runner for untrusted candidates. Host-runner behavior
-checks run candidate code as the operator account. That code, or a process it
-leaves running, can rewrite approvals, campaigns, ledgers and saved runs in the
-operator state.
+Behavior checks run only in the Docker runner, which is the place for untrusted
+candidates. Lean runs on the host as the operator account. Reviewed Lean code, or a
+process it leaves running, can rewrite approvals, campaigns, ledgers and saved runs in
+the operator state.
 
 Preparation freezes every declared target and creates a new task directory outside
 the repository and operator state. Repeat `--target FORMAL_ID` to select a subset

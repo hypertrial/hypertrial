@@ -126,7 +126,7 @@ def test_iceberg_fresh_checkout_replay(tmp_path, monkeypatch):
         return repo, command("git", "-C", str(repo), "rev-parse", "HEAD")
 
     def scope(repo, base):
-        return ["--repo", str(repo), "--base", base, "--runner", "host"]
+        return ["--repo", str(repo), "--base", base]
 
     def approve(repo, base, state):
         args = scope(repo, base)

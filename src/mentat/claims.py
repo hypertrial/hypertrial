@@ -71,14 +71,8 @@ def _append_selectors(lines: list[str], contract: Contract, claim_id: str) -> No
         if check.claim == claim_id
         for selector in (check.selectors or [])
     ]
-    environment = [
-        f"- Check `{check.id}` inherits host environment {code_span(name)}"
-        for check in contract.behavior
-        if check.claim == claim_id
-        for name in check.host_environment
-    ]
-    if selectors or environment:
-        lines.extend(("", *selectors, *environment))
+    if selectors:
+        lines.extend(("", *selectors))
 
 
 def _assurance_lines(claim: Claim, contract: Contract) -> list[str]:
@@ -222,13 +216,10 @@ def _grouped_claims(contract: Contract) -> bytes:
     lines.extend(("", "### Behavior checks"))
     for check in contract.behavior:
         row = f"Check {code_span(check.id)} · Claim {code_span(check.claim)}"
-        if not (
-            check.selectors or check.host_environment or check.case_report or check.negative_control
-        ):
+        if not (check.selectors or check.case_report or check.negative_control):
             row += " · Standalone check"
         lines.extend(("", row))
         details = [f"- Selector {code_span(selector)}" for selector in check.selectors or []]
-        details.extend(f"- Host environment {code_span(name)}" for name in check.host_environment)
         if check.case_report:
             details.extend(
                 f"- Required case {code_span(case)}" for case in check.case_report.required_cases

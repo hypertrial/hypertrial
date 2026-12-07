@@ -35,9 +35,9 @@ name, remove that tool with `uv tool uninstall mentat` first. Verify the new
 contract digest and reapprove it when the verifier fingerprint changes.
 
 The v0.1.2 release checks target Linux x86-64 and Apple Silicon macOS. Docker is
-the default runner. The clamp quickstart uses the opt-in host runner with Git
-and a POSIX shell. Host behavior checks and Lean run with your local
-permissions. Use trusted code and see the [runner setup](docs/contracts.md#runners).
+the only behavior-check runner, so start it with `mentat runner start` first. The
+clamp quickstart also needs Git and a POSIX shell. Lean runs on the host with your
+local permissions. Use trusted code and see the [runner setup](docs/contracts.md#runners).
 
 ## Try it on a Git repo
 
@@ -52,16 +52,16 @@ STATE=$(dirname "$DEMO")/state
 BASE=$(git -C "$DEMO" rev-parse mentat-demo-base)
 FIXED=$(git -C "$DEMO" rev-parse mentat-demo-fixed)
 
-mentat --state "$STATE" doctor --repo "$DEMO" --base "$BASE" --runner host
-mentat --state "$STATE" spec check --repo "$DEMO" --base "$BASE" --runner host
+mentat --state "$STATE" doctor --repo "$DEMO" --base "$BASE"
+mentat --state "$STATE" spec check --repo "$DEMO" --base "$BASE"
 ```
 
 Review the files in `"$DEMO/.mentat"`. Copy the displayed contract digest and approve it at the terminal.
 
 ```sh
 DIGEST='paste the contract digest'
-mentat --state "$STATE" spec approve "$DIGEST" --repo "$DEMO" --base "$BASE" --runner host
-mentat --state "$STATE" verify --repo "$DEMO" --base "$BASE" --rev "$BASE" --runner host --json
+mentat --state "$STATE" spec approve "$DIGEST" --repo "$DEMO" --base "$BASE"
+mentat --state "$STATE" verify --repo "$DEMO" --base "$BASE" --rev "$BASE" --json
 ```
 
 The Z3 model passes. The behavior check returns exit `1` because the buggy CLI prints `-1` for a negative input. Copy its run ID to export the counterexample and reproduction command.
@@ -69,10 +69,10 @@ The Z3 model passes. The behavior check returns exit `1` because the buggy CLI p
 ```sh
 FAILED_RUN='paste the failing run ID'
 mentat --state "$STATE" evidence export "$FAILED_RUN" --out "$DEMO/../evidence"
-mentat --state "$STATE" verify --repo "$DEMO" --base "$BASE" --rev "$FIXED" --runner host --json
+mentat --state "$STATE" verify --repo "$DEMO" --base "$BASE" --rev "$FIXED" --json
 
 PASSING_RUN='paste the passing run ID'
-mentat --state "$STATE" accept "$PASSING_RUN" --repo "$DEMO" --base "$BASE" --runner host
+mentat --state "$STATE" accept "$PASSING_RUN" --repo "$DEMO" --base "$BASE"
 ```
 
 Development checkouts use machine-readable evidence and the [headless integration contract](docs/integration-v1.md). The former HTML/UI/report commands have been removed; historical evidence stays intact. These development interfaces are not part of the v0.1.2 tag used above.
@@ -95,20 +95,20 @@ DEMO="$(mktemp -d)/python-src"
 ./examples/python-src/create.sh "$DEMO"
 BASE=$(git -C "$DEMO" rev-parse mentat-demo-base)
 BAD=$(git -C "$DEMO" rev-parse mentat-demo-bad)
-mentat doctor --repo "$DEMO" --base "$BASE" --runner host
-mentat spec check --repo "$DEMO" --base "$BASE" --runner host
+mentat doctor --repo "$DEMO" --base "$BASE"
+mentat spec check --repo "$DEMO" --base "$BASE"
 ```
 
 Review the contract and selected base files, then approve the displayed digest. The bad revision returns exit `1`; the base returns exit `0`.
 
 ```sh
 DIGEST='paste the contract digest'
-mentat spec approve "$DIGEST" --repo "$DEMO" --base "$BASE" --runner host
-mentat verify --repo "$DEMO" --base "$BASE" --rev "$BAD" --runner host --json
-mentat verify --repo "$DEMO" --base "$BASE" --rev "$BASE" --runner host --json
+mentat spec approve "$DIGEST" --repo "$DEMO" --base "$BASE"
+mentat verify --repo "$DEMO" --base "$BASE" --rev "$BAD" --json
+mentat verify --repo "$DEMO" --base "$BASE" --rev "$BASE" --json
 ```
 
-See [approved base files and selectors](docs/contracts.md#approved-base-files-and-selectors) for the launcher, host prerequisites, and evidence reproduction details.
+See [approved base files and selectors](docs/contracts.md#approved-base-files-and-selectors) for the launcher and evidence reproduction details.
 
 ## Replay a real bug
 

@@ -6,6 +6,7 @@ import sys
 from dataclasses import replace
 
 import pytest
+from fakes import FAKE_CONTEXT, FAKE_IMAGE_ID
 
 from mentat import runner
 from mentat.evidence import json_bytes
@@ -54,7 +55,7 @@ def project(tmp_path, mutants=None, **behavior_changes):
              "case_report": {"artifact": "cases.json", "required_cases": ["first", "second"]},
              **behavior_changes}
     contract = Contract.model_validate({
-        "version": 1, "allow_host": True, "source_mutations": "mutants.json",
+        "version": 1, "source_mutations": "mutants.json",
         "claims": [{"id": "claim", "statement": "candidate is valid"}],
         "formal": [{"id": "proof", "claim": "claim", "engine": "z3", "source": "proof.smt2", "expected": "sat"}],
         "behavior": [check],
@@ -63,15 +64,15 @@ def project(tmp_path, mutants=None, **behavior_changes):
     files = {"check.py": SCRIPT.encode(), "mutants.json": manifest}
     candidate_files = {"source.py": (0o644, b"baseline")}
     candidate = Snapshot(revision="a" * 40, digest=tree_digest(candidate_files), files=candidate_files)
-    return Project(root=tmp_path, base="b" * 40, runner="host", contract=contract, files=files,
+    return Project(root=tmp_path, base="b" * 40,  contract=contract, files=files,
                    fingerprint="c" * 64, verifier_digest="d" * 64), candidate
 
 
 def execute(project, candidate, baseline=None, info=None):
-    info = info or {"runner": "host", "path": os.environ.get("PATH", ""), "executables": {}}
+    info = info or {"runner": "docker", "context": FAKE_CONTEXT, "path": os.environ.get("PATH", ""), "image_id": FAKE_IMAGE_ID}
     if baseline is None:
-        baseline, _ = runner.run_behavior(project, candidate, None, info, "run-identifier")
-    return run_source_mutations(project, candidate, None, info, "run-identifier", baseline)
+        baseline, _ = runner.run_behavior(project, candidate, info, "run-identifier")
+    return run_source_mutations(project, candidate, info, "run-identifier", baseline)
 
 
 @pytest.mark.parametrize(("mode", "expected_status", "expected_outcome", "failed"), [
@@ -86,14 +87,14 @@ def execute(project, candidate, baseline=None, info=None):
     ("bad-json", "incomplete", "error", False),
     ("timeout", "incomplete", "error", None),
 ])
-def test_real_host_qualification_requires_the_named_failure(tmp_path, mode, expected_status, expected_outcome, failed):
+def test_qualification_requires_the_named_failure(tmp_path, mode, expected_status, expected_outcome, failed):
     # Only the timeout case needs a short limit; the rest must not race a loaded machine.
     # Its baseline must still start within the limit, so allow 2 of the 3 seconds it sleeps.
     limit = {"timeout_seconds": 2} if mode == "timeout" else {}
     project_value, candidate = project(tmp_path, {"example": mutation(after=mode)}, **limit)
     before = copy.deepcopy(candidate.files)
-    info = {"runner": "host", "path": os.environ.get("PATH", ""), "executables": {}}
-    baseline, _ = runner.run_behavior(project_value, candidate, None, info, "run-identifier")
+    info = {"runner": "docker", "context": FAKE_CONTEXT, "path": os.environ.get("PATH", ""), "image_id": FAKE_IMAGE_ID}
+    baseline, _ = runner.run_behavior(project_value, candidate, info, "run-identifier")
     assert baseline[0]["status"] == "pass"
     results, files = execute(project_value, candidate, baseline, info)
     assert len(results) == 1
@@ -112,7 +113,7 @@ def test_real_host_qualification_requires_the_named_failure(tmp_path, mode, expe
     assert bindings["approved_manifest_sha256"] == hashlib.sha256(project_value.files["mutants.json"]).hexdigest()
     assert bindings["source_before_sha256"] == hashlib.sha256(b"baseline").hexdigest()
     assert bindings["source_after_sha256"] == hashlib.sha256(mode.encode()).hexdigest()
-    assert bindings["runtime"]["runner"] == "host"
+    assert bindings["runtime"]["runner"] == "docker"
     assert bindings["runtime"]["sha256"] == hashlib.sha256(json_bytes(info)).hexdigest()
     assert all(name.startswith("mutation-001.") for name in files)
     if mode in {"killed", "both", "survived", "other"}:
@@ -200,8 +201,8 @@ def test_mutant_artifact_names_and_references_remain_distinct(tmp_path):
 def test_mutation_does_not_change_or_run_existing_argument_negative_control(tmp_path):
     control = {"args": ["--control"], "violation_exit_code": 10, "failing_case": "first"}
     project_value, candidate = project(tmp_path, negative_control=control)
-    info = {"runner": "host", "path": os.environ.get("PATH", ""), "executables": {}}
-    baseline, _ = runner.run_behavior(project_value, candidate, None, info, "run-identifier")
+    info = {"runner": "docker", "context": FAKE_CONTEXT, "path": os.environ.get("PATH", ""), "image_id": FAKE_IMAGE_ID}
+    baseline, _ = runner.run_behavior(project_value, candidate, info, "run-identifier")
     assert baseline[0]["status"] == "pass"
     assert baseline[0]["negative_control"]["qualified"] is True
     results, _ = execute(project_value, candidate, baseline, info)
@@ -255,13 +256,13 @@ def test_rejects_invalid_mutation_entries(tmp_path, changes):
 def test_qualification_budget_prioritizes_required_report_over_optional_log(tmp_path, monkeypatch, budget_offset):
     project_value, candidate = project(tmp_path)
     monkeypatch.setattr(runner, "MAX_RUN_OUTPUT", 2048)
-    info = {"runner": "host", "path": os.environ.get("PATH", ""), "executables": {}}
-    baseline, baseline_artifacts = runner.run_behavior(project_value, candidate, None, info, "run-identifier")
+    info = {"runner": "docker", "context": FAKE_CONTEXT, "path": os.environ.get("PATH", ""), "image_id": FAKE_IMAGE_ID}
+    baseline, baseline_artifacts = runner.run_behavior(project_value, candidate, info, "run-identifier")
     assert baseline[0]["status"] == "pass"
     report_size = len(baseline_artifacts[baseline[0]["artifacts"]["cases.json"]])
     budget = report_size + budget_offset
     results, artifacts = run_source_mutations(
-        project_value, candidate, None, info, "run-identifier", baseline, output_budget=budget
+        project_value, candidate, info, "run-identifier", baseline, output_budget=budget
     )
     result = results[0]
     assert sum(map(len, artifacts.values())) <= budget
@@ -282,7 +283,7 @@ def test_qualification_budget_prioritizes_required_report_over_optional_log(tmp_
 def test_rejects_invalid_qualification_output_budget(tmp_path, monkeypatch, budget):
     project_value, candidate = project(tmp_path)
     monkeypatch.setattr(runner, "MAX_RUN_OUTPUT", 2048)
-    info = {"runner": "host", "path": os.environ.get("PATH", ""), "executables": {}}
-    baseline, _ = runner.run_behavior(project_value, candidate, None, info, "run-identifier")
+    info = {"runner": "docker", "context": FAKE_CONTEXT, "path": os.environ.get("PATH", ""), "image_id": FAKE_IMAGE_ID}
+    baseline, _ = runner.run_behavior(project_value, candidate, info, "run-identifier")
     with pytest.raises(ValueError):
-        run_source_mutations(project_value, candidate, None, info, "run-identifier", baseline, output_budget=budget)
+        run_source_mutations(project_value, candidate, info, "run-identifier", baseline, output_budget=budget)

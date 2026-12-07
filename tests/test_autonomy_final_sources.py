@@ -140,6 +140,7 @@ def test_current_source_batches_precede_aggregate_and_publication(tmp_path, monk
     features = ('shell_tool', 'unified_exec', 'apps', 'browser_use', 'computer_use',
                 'multi_agent', 'code_mode', 'code_mode_host')
     monkeypatch.setattr(autonomy_runtime, '_run', lambda argv, **kwargs:
+                        f'codex-cli {autonomy_runtime.CODEX_VERSION}' if '--version' in argv else
                         '--ignore-user-config --disable' if '--help' in argv else
                         '\n'.join(f'{feature} stable true' for feature in features))
 

@@ -19,7 +19,6 @@ MENTAT = Path(mentat.__file__).parent
 SRC = MENTAT.parent
 CONTRACT = {
     "version": 1,
-    "allow_host": True,
     "claims": [{"id": "alpha", "statement": "Primary claim"}],
     "formal": [
         {"id": "proof", "claim": "alpha", "engine": "z3", "source": "model.smt2", "expected": "sat"}
@@ -126,7 +125,7 @@ def verifier(tmp_path, monkeypatch):
 
 def _load(checked):
     repo, base = checked
-    return project.load_project(repo, base, "host")
+    return project.load_project(repo, base)
 
 
 @pytest.mark.parametrize("name", PRESENTATION_MODULES)

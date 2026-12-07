@@ -4,6 +4,7 @@ import uuid
 from copy import deepcopy
 
 import pytest
+from fakes import pinned
 
 from mentat.autonomy import Coordinator, current_tool_identity, default_config
 from mentat.autonomy_state import Store
@@ -27,7 +28,7 @@ def proof_repo(tmp_path):
     git(repo, 'config', 'user.name', 'Test')
     git(repo, 'config', 'user.email', 'test@example.com')
     (repo / '.mentat').mkdir()
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     requirement, claim, other = (str(uuid.uuid4()) for _ in range(3))
     contract = {'path': 'subject.py', 'function': 'clamp', 'inputs': {'x': 'int'},
                 'requires': 'True', 'ensures': '0 <= result <= 10'}

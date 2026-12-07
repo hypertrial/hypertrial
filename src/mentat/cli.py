@@ -11,10 +11,11 @@ from uuid import uuid4
 
 import typer
 
-from . import decisions, evidence, local_command, service, spec_review, verification
+from . import colima, decisions, evidence, image, local_command, service, spec_review, verification
 from .autonomy_cli import AgentBackend
 from .autonomy_cli import agent_backend as selected_backend
 from .autonomy_cli import register as register_autonomy
+from .autonomy_runtime import codex_status
 from .canonical import json_bytes
 from .claims import checked_claims, provenance_lines, write_claims
 from .claims_notion import notion_claims
@@ -24,7 +25,7 @@ from .decision import saved_run as _saved_run
 from .decision import scope as _scope
 from .project import Project, load_project, snapshot
 from .project_formal import run_formal, tool_info
-from .runner import host_diagnostics, run_behavior, runner_info
+from .runner import run_behavior, runner_info
 from .showcases.polaris.cli import app as polaris_app
 
 app = typer.Typer(pretty_exceptions_enable=False)
@@ -43,14 +44,17 @@ app.add_typer(evidence_app, name="evidence", help="Inspect and export run eviden
 app.add_typer(decisions_app, name="decisions", help="List and verify the decision journal.")
 app.add_typer(proof_app, name="proof", help="Prepare and check approved Lean proof tasks.")
 app.add_typer(showcase_app, name="showcase", help="Try Mentat on a real project.")
+system_app = typer.Typer(no_args_is_help=True)
+runner_app = typer.Typer(no_args_is_help=True)
+image_app = typer.Typer(no_args_is_help=True)
+app.add_typer(system_app, name="system", help="Check Codex, the runner VM and Mentat's identity.")
+app.add_typer(runner_app, name="runner", help="Manage the dedicated Docker runner VM.")
+app.add_typer(image_app, name="image", help="Create, build and pin a repository's runner image.")
 showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris configuration bug.")
 
 Repo = Annotated[Path, typer.Option(exists=True, file_okay=False, help="Local Git repository.")]
 Base = Annotated[str, typer.Option(help="Full commit ID containing the approved contract.")]
 Against = Annotated[str | None, typer.Option(help="Full commit ID to compare with the base.")]
-Runner = Annotated[
-    Literal["docker", "host"], typer.Option(help="Execution mode to approve or use.")
-]
 JsonOutput = Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")]
 Reason = Annotated[str | None, typer.Option(help="Why. Required for reject and defer.")]
 _USER_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
@@ -104,9 +108,6 @@ def configure(
         bool, typer.Option("--json", help="With --version, print the Mentat identity as JSON.")
     ] = False,
     state: Annotated[Path | None, typer.Option("--state", envvar="MENTAT_STATE")] = None,
-    docker_context: Annotated[
-        str | None, typer.Option("--docker-context", envvar="MENTAT_DOCKER_CONTEXT")
-    ] = None,
     cost_cap: CostCap = 2.0,
     time_limit: TimeLimit = 1800,
     no_open: NoOpen = False,
@@ -126,7 +127,6 @@ def configure(
     ctx.obj = {
         "state": state
         or (xdg_state if xdg_state.is_absolute() else Path.home() / ".local/state") / "mentat",
-        "docker": docker_context,
     }
     if ctx.invoked_subcommand is None:
         raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
@@ -154,17 +154,14 @@ def _state(ctx: typer.Context, project: Project) -> Path:
 
 
 def _confirm(message: str, project: Project) -> None:
-    """The terminal prompt comes first: it is the TTY gate, and host consent is given only through it."""
-    if project.runner == "host":
-        message += "; the host runner executes reviewed code on this host"
+    """The terminal prompt is the TTY gate for every decision."""
     operator_confirm(f"{message}?")
 
 
 def _prepare(state: Path, project: Project, kind: str, **params) -> tuple[str, dict]:
     """Prepare one confirmed operator decision; the request ID stays with the caller for the commit."""
     request = uuid4().hex
-    return request, service.prepare(state, project, kind, request_id=request,
-                                    host_consent=project.runner == "host", **params)
+    return request, service.prepare(state, project, kind, request_id=request, **params)
 
 
 def _error(exc: Exception, output_json: bool) -> None:
@@ -179,7 +176,7 @@ def _summary(project: Project, against: str | None = None) -> dict:
         **spec_review.summary(project),
     }
     if against is not None:
-        previous = load_project(project.root, against, project.runner)
+        previous = load_project(project.root, against)
         result["delta"] = spec_review.compare(project, result, previous)
     return result
 
@@ -248,7 +245,7 @@ def bridge_command(ctx: typer.Context, stdio: bool = typer.Option(False, "--stdi
         raise typer.BadParameter("--stdio is required")
     from .bridge import serve
 
-    serve(ctx.obj["state"], docker_context=ctx.obj["docker"])
+    serve(ctx.obj["state"])
 
 
 @app.command()
@@ -256,14 +253,13 @@ def doctor(
     ctx: typer.Context,
     repo: Repo,
     base: Base,
-    runner: Runner = "docker",
     output_json: JsonOutput = False,
 ) -> None:
     """Check the selected runtime and model tools."""
     try:
-        project = load_project(repo, base, runner)
-        runtime = runner_info(project, ctx.obj["docker"])
-        problems = host_diagnostics(runtime) if runner == "host" else []
+        project = load_project(repo, base)
+        runtime = runner_info(project)
+        problems = []
         try:
             tools = tool_info(project)
         except _USER_ERRORS as exc:
@@ -290,13 +286,12 @@ def doctor(
 def check_spec(
     repo: Repo,
     base: Base,
-    runner: Runner = "docker",
     output_json: JsonOutput = False,
     against: Against = None,
 ) -> None:
     """Show the committed contract and the digest to approve."""
     try:
-        project = load_project(repo, base, runner)
+        project = load_project(repo, base)
         result = _summary(project, against)
         if not output_json:
             spec_review.show(result)
@@ -338,18 +333,17 @@ def approve_spec(
     digest: str,
     repo: Repo,
     base: Base,
-    runner: Runner = "docker",
     against: Against = None,
 ) -> None:
     """Approve the exact contract reviewed in the terminal."""
     try:
-        project = load_project(repo, base, runner)
+        project = load_project(repo, base)
         if digest != project.fingerprint:
             raise ValueError("Approval must name the digest displayed by spec check")
         state = _state(ctx, project)
         summary = _summary(project, against)
         spec_review.show(summary)
-        decision = f"Approve contract {digest} for {runner} candidate execution"
+        decision = f"Approve contract {digest} for candidate execution in the Docker runner"
         if summary["lean_runs_on_host"]:
             decision += " and allow the reviewed Lean source to execute on this host"
         _confirm(decision, project)
@@ -367,7 +361,6 @@ def prepare_proof(
     base: Base,
     rev: Annotated[str, typer.Option(help="Full candidate commit ID.")],
     output: Annotated[Path, typer.Option("--out", help="New editable task directory.")],
-    runner: Runner = "docker",
     target: Annotated[
         list[str] | None,
         typer.Option(help="Selected formal check ID; repeat for multiple targets."),
@@ -378,7 +371,7 @@ def prepare_proof(
     from . import proof
 
     try:
-        project = load_project(repo, base, runner)
+        project = load_project(repo, base)
         state = _state(ctx, project)
         result = proof.prepare(
             state,
@@ -416,7 +409,6 @@ def verify(
     repo: Repo,
     base: Base,
     rev: Annotated[str, typer.Option(help="Full candidate commit ID.")],
-    runner: Runner = "docker",
     proof_campaign: Annotated[
         list[str] | None,
         typer.Option(help="Recheck a matching proof campaign; repeat for disjoint targets."),
@@ -429,10 +421,8 @@ def verify(
             repo,
             base,
             rev,
-            runner,
             proof_campaign,
             state_root=ctx.obj["state"],
-            docker_context=ctx.obj["docker"],
             read_approval=_approval,
             scope=_scope,
             tool_info=tool_info,
@@ -548,10 +538,10 @@ def compare_evidence(
 
 
 @app.command()
-def accept(ctx: typer.Context, run_id: str, repo: Repo, base: Base, runner: Runner = "docker") -> None:
+def accept(ctx: typer.Context, run_id: str, repo: Repo, base: Base) -> None:
     """Accept a complete passing run under the current approval."""
     try:
-        project = load_project(repo, base, runner)
+        project = load_project(repo, base)
         state = _state(ctx, project)
         _, record = _saved_run(state, run_id)
         _confirm(f"Accept candidate {record['revision']} from run {run_id}", project)
@@ -569,12 +559,11 @@ def review(
     run_id: str,
     repo: Repo,
     base: Base,
-    runner: Runner = "docker",
     reason: Reason = None,
 ) -> None:
     """Reject, defer or resume the review of a saved run under the current approval."""
     try:
-        project = load_project(repo, base, runner)
+        project = load_project(repo, base)
         state = _state(ctx, project)
         _, record = _saved_run(state, run_id)
         _confirm(f"{action.title()} candidate {record['revision']} from run {run_id}", project)
@@ -619,3 +608,75 @@ def verify_decisions(ctx: typer.Context, output_json: JsonOutput = False) -> Non
         finish({"status": "violation", "detail": str(exc)}, output_json)
         return
     finish({"status": "pass", "entries": count}, output_json)
+
+
+def _print(result: dict) -> None:
+    typer.echo(json_bytes(result).decode().rstrip())
+
+
+@system_app.command("status")
+def system_status() -> None:
+    """Show the Codex preflight, the runner VM and Mentat's pinned identity."""
+    _print({"mentat": service.identity(), "codex": codex_status(), "runner": colima.status()})
+
+
+@runner_app.command("status")
+def runner_status() -> None:
+    """Report the runner VM's state, resources, host mounts and tool versions."""
+    _print(colima.status())
+
+
+@runner_app.command("start")
+def runner_start(
+    ctx: typer.Context,
+    recreate: Annotated[bool, typer.Option("--recreate", help="Delete the runner VM and all its images first.")] = False,
+) -> None:
+    """Start the runner VM. A drifted VM is refused unless --recreate is given."""
+    from .bridge import Bridge
+
+    try:
+        with Bridge(ctx.obj["state"]).runner_change():
+            _print(colima.start(recreate=recreate))
+    except _USER_ERRORS as exc:
+        _error(exc, True)
+
+
+@runner_app.command("stop")
+def runner_stop(ctx: typer.Context) -> None:
+    """Remove Mentat's containers and stop the runner VM."""
+    from .bridge import Bridge
+
+    try:
+        with Bridge(ctx.obj["state"]).runner_change():
+            _print(colima.stop())
+    except _USER_ERRORS as exc:
+        _error(exc, True)
+
+
+@image_app.command("init")
+def image_init(
+    template: Annotated[str, typer.Option(help="Template: rust, python or node.")],
+    repo: Annotated[Path, typer.Option(help="Local Git repository.")] = Path("."),
+) -> None:
+    """Write .mentat/Dockerfile from a template; commit it, then run mentat image build."""
+    try:
+        _print({"status": "pass", "path": str(image.init(repo.resolve(), template))})
+    except _USER_ERRORS as exc:
+        _error(exc, True)
+
+
+@image_app.command("build")
+def image_build(
+    repo: Annotated[Path, typer.Option(help="Local Git repository.")] = Path("."),
+    revision: Annotated[str | None, typer.Option(help="Full commit ID; default HEAD.")] = None,
+    pin: Annotated[bool, typer.Option("--pin", help="Write runner.image into .mentat/workspace.json.")] = False,
+) -> None:
+    """Build the committed Dockerfile, verify it runs as user 65534, and print the image ID."""
+    try:
+        root = repo.resolve()
+        result = image.build(root, image.resolve_revision(root, revision))
+        if pin:
+            result["pinned"] = str(image.pin(root, result["imageId"]))
+        _print({"status": "pass", **result})
+    except _USER_ERRORS as exc:
+        _error(exc, True)

@@ -9,6 +9,7 @@ import tomllib
 import traceback
 from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     source = Path(os.environ["MENTAT_CANDIDATE_DIR"]).resolve() / "src"
@@ -28,7 +29,9 @@ try:
     )
     from typer.testing import CliRunner
 
-    from mentat import cli, decisions
+    from mentat import cli, decisions, runner
+    sys.path.insert(1, str(source.parent / "tests"))
+    from fakes import FAKE_CONTEXT, FAKE_DOCKER_IMAGE, FakeEngine
 except AssertionError:
     traceback.print_exc()
     sys.exit(1)
@@ -41,12 +44,25 @@ def acceptances(f):
     return [entry for entry in decisions.read(f.state) if entry["kind"] == "acceptance"]
 
 
+_PATCHES = []
+
+
+def _install_engine():
+    if not _PATCHES:
+        root = Path(tempfile.mkdtemp(prefix="selfcheck-containers-"))
+        _PATCHES.append(patch.object(runner, "local_context", return_value=FAKE_CONTEXT))
+        _PATCHES.append(patch.object(runner, "docker", FakeEngine(root)))
+        for patcher in _PATCHES:
+            patcher.start()
+
+
 class Fixture:
     def __init__(self, root, exits=(0,)):
         self.repo = root / "repo"
         self.repo.mkdir()
         self.state = root / "state"
         self.runner = CliRunner()
+        _install_engine()
         self.git("init", "-q")
         self.git("config", "user.name", "Mentat selfcheck")
         self.git("config", "user.email", "selfcheck@example.invalid")
@@ -65,7 +81,7 @@ class Fixture:
                 }
             ],
             "behavior": [],
-            "allow_host": True,
+            "docker_image": FAKE_DOCKER_IMAGE,
         }
         (checks / "model.smt2").write_text("(assert true)\n")
         for i, code in enumerate(exits):
@@ -107,7 +123,7 @@ class Fixture:
         return result
 
     def scope(self, base=None):
-        return ["--repo", str(self.repo), "--base", base or self.base, "--runner", "host"]
+        return ["--repo", str(self.repo), "--base", base or self.base]
 
     def approve(self, base=None):
         scope = self.scope(base)
@@ -287,7 +303,6 @@ def integrity(root):
         "contract_digest",
         "snapshot_digest",
         "reproduce",
-        "host_reproduce",
     ):
         assert manifest[key] == record[key], (key, manifest)
     assert {p.name: p.read_bytes() for p in destination.iterdir()} == {
@@ -514,8 +529,6 @@ def approval_scope(root):
         str(clone),
         "--base",
         f.base,
-        "--runner",
-        "host",
         "--rev",
         f.base,
         "--json",
@@ -532,21 +545,6 @@ def approval_scope(root):
     assert delta["settings"]["docker_image"]["after"] == manifest["docker_image"]
     assert f.verify(f.base, next_base)[0].exit_code == 2
     f.approve(next_base)
-    with patch.object(cli, "runner_info") as runtime:
-        result = f.invoke(
-            "verify",
-            "--repo",
-            str(f.repo),
-            "--base",
-            next_base,
-            "--runner",
-            "docker",
-            "--rev",
-            f.base,
-            "--json",
-        )
-    assert result.exit_code == 2 and "approve" in result.output.lower(), result.output
-    runtime.assert_not_called()
     original = project.tree_digest
     with patch.object(
         project,
@@ -563,7 +561,7 @@ def z3_vacuity(root):
     from mentat.project_formal import run_formal, tool_info
 
     f = Fixture(root)
-    project = load_project(f.repo, f.base, "host")
+    project = load_project(f.repo, f.base)
     tools = tool_info(project)
     for source, counter, expected, status in [
         ("(assert true)", None, "sat", "pass"),
@@ -597,7 +595,7 @@ def lean_audit(root):
     from mentat.project import load_project
 
     f = Fixture(root)
-    project = load_project(f.repo, f.base, "host")
+    project = load_project(f.repo, f.base)
     check = project.contract.formal[0].model_copy(
         update={
             "engine": "lean",
@@ -665,7 +663,7 @@ def lean_audit(root):
     (f.repo / ".mentat/contract.json").write_text(json.dumps(manifest))
     (f.repo / ".mentat/Model.lean").write_text("theorem verified : True := trivial")
     base = f.commit("lean contract")
-    scope = ["--repo", str(f.repo), "--base", base, "--runner", "docker"]
+    scope = f.scope(base)
     checked = f.invoke("spec", "check", *scope, "--json")
     assert json.loads(checked.output)["lean_runs_on_host"] is True
     prompts = []
@@ -682,37 +680,23 @@ def runner_execution(root):
 
     f = Fixture(root)
     manifest = json.loads((f.repo / ".mentat/contract.json").read_text())
-    manifest["docker_image"] = "example/test@sha256:" + "a" * 64
     manifest["base_files"] = ["candidate.txt"]
     manifest["behavior"][0]["argv"].append("{selectors}")
     manifest["behavior"][0]["selectors"] = ["{checks}/base/candidate.txt"]
     (f.repo / ".mentat/contract.json").write_text(json.dumps(manifest))
     base = f.commit("docker enabled")
-    project = load_project(f.repo, base, "docker")
+    project = load_project(f.repo, base)
     calls = []
+
+    engine = runner.docker
 
     def docker(context, *args, **kwargs):
         calls.append(args)
-        if args[:2] == ("image", "inspect"):
-            return 0, json.dumps([{"Id": "sha256:" + "b" * 64, "Config": {}}]).encode(), b""
-        if args[0] == "info":
-            return 0, b"linux/amd64 1 true true true", b""
-        if args[0] == "inspect":
-            return 0, b'{"Status":"exited","ExitCode":0}', b""
-        if args[0] == "cp" and "input_file" in kwargs:
-            import tarfile
+        return engine(context, *args, **kwargs)
 
-            with tarfile.open(fileobj=kwargs["input_file"]) as archive:
-                assert archive.extractfile("mentat/checks/base/candidate.txt").read() == b"base"
-        return 0, b"", b""
-
-    with (
-        patch.object(runner, "_local_context") as local,
-        patch.object(runner, "_docker", side_effect=docker),
-    ):
-        info = runner.runner_info(project, "local")
-        checks, _ = runner.run_behavior(project, snapshot(f.repo, base), "local", info, "test")
-    local.assert_called_once_with("local")
+    with patch.object(runner, "docker", side_effect=docker):
+        info = runner.runner_info(project)
+        checks, _ = runner.run_behavior(project, snapshot(f.repo, base), info, "test")
     create = next(c for c in calls if c[0] == "create")
     assert checks[0]["status"] == "pass", checks
     assert "/mentat/checks/base/candidate.txt" in create
@@ -721,13 +705,7 @@ def runner_execution(root):
     assert info["image_id"] in create and not any(
         x in create for x in ("--mount", "--volume", "-v")
     )
-    assert any(c[:2] == ("image", "inspect") and c[2] == manifest["docker_image"] for c in calls)
-    manifest["host_requirements"] = {"executables": ["mentat-nonexistent-test-command"]}
-    (f.repo / ".mentat/contract.json").write_text(json.dumps(manifest))
-    host_base = f.commit("host prerequisites")
-    inspected = f.invoke("doctor", *f.scope(host_base), "--json")
-    assert inspected.exit_code == 2, inspected.output
-    assert "mentat-nonexistent-test-command" in inspected.output
+    assert any(c[:2] == ("image", "inspect") and manifest["docker_image"] in c for c in calls)
     for response in (
         (1, b"", b"missing"),
         (
@@ -738,27 +716,13 @@ def runner_execution(root):
             b"",
         ),
     ):
-        with (
-            patch.object(runner, "_local_context"),
-            patch.object(runner, "_docker", return_value=response),
-        ):
+        with patch.object(runner, "docker", return_value=response):
             try:
-                runner.runner_info(project, "local")
+                runner.runner_info(project)
             except ValueError:
                 pass
             else:
                 raise AssertionError("unavailable image or image volumes must be rejected")
-    for context in (None, "default", "remote/context"):
-        try:
-            runner._local_context(context)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("unsafe Docker context accepted")
-    manifest["allow_host"] = False
-    (f.repo / ".mentat/contract.json").write_text(json.dumps(manifest))
-    restricted = f.commit("host disabled")
-    assert f.invoke("spec", "check", *f.scope(restricted), "--json").exit_code == 2
 
 
 def formal_gate(root):
@@ -806,12 +770,8 @@ def provenance(root):
     assert record["repo"] == str(f.repo.resolve()) and record["base"] == f.base
     assert record["revision"] == revision and record["contract_digest"] == digest
     assert record["snapshot_digest"] == snapshot(f.repo, revision).digest
-    assert record["runtime"]["runner"] == "host" and record["runtime"]["platform"]
-    assert record["runtime"]["path"] and record["runtime"]["mentat_python"]
-    host_replay = shlex.split(record["host_reproduce"])
-    assert host_replay[:3] == ["cd", record["runtime"]["invocation_directory"], "&&"]
-    assert host_replay[3] == "PATH=" + record["runtime"]["invocation_path"]
-    assert host_replay[4] == record["runtime"]["mentat_python"]
+    assert record["runtime"]["runner"] == "docker" and record["runtime"]["platform"]
+    assert record["runtime"]["path"] and record["runtime"]["image_id"]
     assert record["tools"]["z3"]["version"]
     assert [(model["id"], model["status"]) for model in record["model_checks"]] == [
         ("model", "pass")

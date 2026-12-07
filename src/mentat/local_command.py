@@ -26,9 +26,10 @@ from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent, key_file, key_status
-from .autonomy_runtime import CodexAgent, GitHub, LocalWorker, codex_ready
+from .autonomy_runtime import CodexAgent, GitHub, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
+from .worker_docker import DockerWorker, runner_ready
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _CONFIG = ".mentat/workspace.json"
@@ -495,6 +496,16 @@ def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) 
         return False
 
 
+def _working_config(toplevel: Path) -> dict:
+    """The workspace config the snapshot will copy, read from the working tree before any copy."""
+    path = toplevel / _CONFIG
+    if not os.path.lexists(path):
+        return default_config(toplevel)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{_CONFIG} must be a regular file")
+    return validate_config(json.loads(path.read_text()))
+
+
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
              backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
     toplevel = _toplevel()
@@ -513,6 +524,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         typer.echo("Using Codex CLI with ChatGPT sign-in")
     else:
         typer.echo(_auth_line())
+    # Before the snapshot, so a missing runner or image spends nothing on model calls. RunnerError is a ValueError.
+    runner_ready(_working_config(toplevel))
     project = hashlib.sha256(str(toplevel).encode()).hexdigest()[:16]
     request_id = f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -617,7 +630,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                                    and isinstance(q.get("question"), str) and q["id"] in answers}.values())
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
-        coordinator = Coordinator(repo, store, meter, LocalWorker(), GitHub(), local_trial=identity,
+        coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
                                   mapping_share_spent=meter.mapping_share_spent,
                                   **({"audit_scope": scope, "audit_selection": "whole-repo" if whole_repo else "scoped"}
                                      if scope is not None else {}))

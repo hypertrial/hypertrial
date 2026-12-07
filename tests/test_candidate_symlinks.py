@@ -1,14 +1,13 @@
 import hashlib
 import io
 import json
-import os
 import subprocess
 import tarfile
 
 import pytest
 
 from mentat.project import load_project, snapshot
-from mentat.runner import _stage, _stage_archive
+from mentat.runner import _stage_archive
 
 
 # Kept local: needs stdin data, bytes output, and core.precomposeUnicode=false.
@@ -55,11 +54,6 @@ def test_snapshot_raw_link_digest_host_and_archive(make_revision, tmp_path):
     expected = {"data/target": (0o644, b"original\n"), "data/nested/link": (0o120000, b"../target")}
     assert captured.files == expected
     assert captured.digest == expected_digest(expected)
-    host = tmp_path / "host"
-    _stage(host, captured.files)
-    assert (host / "data/nested/link").is_symlink()
-    assert os.readlink(host / "data/nested/link") == "../target"
-    assert (host / "data/nested/link").read_bytes() == b"original\n"
     archive = io.BytesIO()
     _stage_archive(archive, captured.files, {})
     extracted = tmp_path / "extracted"
@@ -106,8 +100,6 @@ def test_snapshot_rejects_chained_cyclic_and_traversed_links(make_revision, link
 ])
 def test_staging_rejects_prefix_and_portability_aliases(tmp_path, paths):
     with pytest.raises((ValueError, OSError)):
-        _stage(tmp_path / "host", paths)
-    with pytest.raises((ValueError, OSError)):
         _stage_archive(io.BytesIO(), paths, {})
 
 
@@ -116,7 +108,7 @@ def test_approved_contract_and_base_files_still_reject_symlinks(make_revision, e
     manifest = {"version": 1, "claims": [{"id": "claim", "statement": "valid"}],
                 "formal": [{"id": "proof", "claim": "claim", "engine": "z3", "source": "proof.smt2", "expected": "sat"}],
                 "behavior": [{"id": "behavior", "claim": "claim", "argv": ["python3", "{checks}/check.py"]}],
-                "base_files": ["base.txt"], "allow_host": True}
+                "base_files": ["base.txt"]}
     entries = {".mentat/contract.json": ("100644", json.dumps(manifest).encode()),
                ".mentat/proof.smt2": ("100644", b"(assert true)"),
                ".mentat/check.py": ("100644", b"pass"), "base.txt": ("100644", b"base"),
@@ -131,7 +123,7 @@ def test_approved_contract_and_base_files_still_reject_symlinks(make_revision, e
         entries["base.txt"] = ("120000", b"base-target.txt")
     repo, revision = make_revision(entries)
     with pytest.raises(ValueError):
-        load_project(repo, revision, "host")
+        load_project(repo, revision)
 
 
 @pytest.mark.parametrize("paths", [
@@ -148,7 +140,5 @@ def test_snapshot_with_symlink_rejects_implicit_parent_aliases(make_revision, pa
 @pytest.mark.parametrize("target", [b"/etc/passwd", b"../outside", b"missing/../target", b"other"])
 def test_staging_rejects_unsafe_candidate_links(tmp_path, target):
     files = {"link": (0o120000, target), "target": (0o644, b"safe"), "other": (0o120000, b"target")}
-    with pytest.raises(ValueError):
-        _stage(tmp_path / "stage", files)
     with pytest.raises(ValueError):
         _stage_archive(io.BytesIO(), files, {})

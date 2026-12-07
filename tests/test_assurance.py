@@ -11,7 +11,6 @@ CITATION = {"commit": "a" * 40, "blob": "b" * 40, "path": "src/example.py", "sta
 def contract():
     return {
         "version": 1,
-        "allow_host": True,
         "claims": [
             {"id": "alpha", "statement": "Primary claim", "assumptions": ["trusted input"],
              "provenance": {"origin": "declared", "citations": [CITATION]}},
@@ -162,14 +161,14 @@ def test_future_approval_fingerprint_includes_qualification_verifier(tmp_path):
     verifier.mkdir()
     for path in Path(project_module.__file__).parent.glob("*.py"):
         shutil.copyfile(path, verifier / path.name)
-    before = project_module.load_project(repo, base, "host")
+    before = project_module.load_project(repo, base)
     path = verifier / "qualification.py"
     path.write_bytes(path.read_bytes() + b"\n# verifier version change\n")
     after_digest, after_fingerprint = subprocess.check_output(
         [sys.executable, "-I", "-c",
          "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
          "from mentat.project import load_project; "
-         "p = load_project(Path(sys.argv[2]), sys.argv[3], 'host'); "
+         "p = load_project(Path(sys.argv[2]), sys.argv[3]); "
          "print(p.verifier_digest, p.fingerprint)",
          str(tmp_path), str(repo), base],
         text=True,

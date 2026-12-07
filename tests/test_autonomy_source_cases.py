@@ -8,6 +8,7 @@ import uuid
 from copy import deepcopy
 
 import pytest
+from fakes import pinned, stored_policy
 
 from mentat.autonomy import Coordinator, default_config, state_path, validate_config
 from mentat.autonomy_policy import check_policy, load_policy_path, pin_policy
@@ -29,7 +30,7 @@ def descriptor():
 def case_config(tmp_path):
     repo = tmp_path / 'repo'
     repo.mkdir()
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config['source_checks'] = [descriptor()]
     return repo, config
 
@@ -76,10 +77,10 @@ def test_v1_policy_rejects_new_cases_without_rewriting_authority(case_config, tm
     repo, case_config_value = case_config
     plain = deepcopy(case_config_value)
     plain['source_checks'][0].pop('counterexample_cases')
-    legacy = {'schema_version': 1, 'repo': str(repo.resolve()),
+    legacy = stored_policy({'schema_version': 1, 'repo': str(repo.resolve()),
               'mandatory_local_checks': [], 'mandatory_worker_checks': [],
               'model': plain['model'], 'reasoning_effort': plain['reasoning_effort'],
-              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3}
+              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3})
     policy_path = state_path(repo, tmp_path / 'state').parent / 'policy.json'
     policy_path.parent.mkdir(parents=True, exist_ok=True)
     policy_path.write_text(json.dumps(legacy))
@@ -166,7 +167,7 @@ def checked_case_repo(tmp_path):
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'source cases')
     head = git(repo, 'rev-parse', 'HEAD')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config['local_checks'] = [['check']]
     config['source_checks'] = [{'path': 'subject.py', 'function': 'clamp',
         'inputs': {'x': 'int'}, 'requires': 'x == 0', 'ensures': '0 <= result <= 10',
@@ -325,7 +326,7 @@ def run_case_workflow(repo, config, tmp_path, worker, agent_class=RecordingAgent
               'mandatory_source_checks': deepcopy(config['source_checks']),
               'model': config['model'], 'reasoning_effort': config['reasoning_effort'],
               'auto_merge': True, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3}
-    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     agent, github = agent_class(worker), RecordingGitHub()
     coordinator = Coordinator(repo, store, agent, worker, github)
     return coordinator.run(), agent, github
@@ -428,7 +429,7 @@ def test_new_policy_enforces_mentat_minimum_and_bounds_before_creation(tmp_path)
     (repo / 'scripts').mkdir()
     (repo / 'src/mentat/proof_checker.py').touch()
     (repo / 'scripts/verify').touch()
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     minimum = deepcopy(config['source_checks'])
     assert minimum and minimum[0]['counterexample_cases']
     policy = pin_policy(repo, tmp_path / 'state', config)
@@ -454,7 +455,7 @@ def test_new_policy_enforces_mentat_minimum_and_bounds_before_creation(tmp_path)
 
     other = tmp_path / 'other'
     other.mkdir()
-    huge = default_config(other)
+    huge = pinned(default_config(other))
     huge['source_checks'] = [
         {'path': 'subject.py', 'function': f'f{i}', 'inputs': {}, 'requires': 'True',
          'ensures': 'x' * 4000} for i in range(20)]
@@ -660,10 +661,10 @@ def test_v1_no_case_source_checks_allow_distinct_contracts_on_same_function(chec
     second = {**deepcopy(first), 'claim_id': 'claim-two', 'requires': 'x == 1', 'ensures': 'result == 1'}
     config['source_checks'] = [first, second, deepcopy(first)]
     validate_config(config)
-    legacy = {'schema_version': 1, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+    legacy = stored_policy({'schema_version': 1, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
               'mandatory_worker_checks': [], 'model': config['model'],
               'reasoning_effort': config['reasoning_effort'], 'auto_merge': False,
-              'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3}
+              'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3})
     check_policy(config, legacy)
     _, evidence = execute_check(repo, head, config, tmp_path, ReplayWorker())
     assert evidence['status'] == 'passed'
@@ -680,9 +681,9 @@ def test_legacy_no_case_timeout_is_forwarded_without_changing_logical_contract(c
     config['source_checks'][0]['timeout_ms'] = 750
     config['source_checks'][0]['claim_id'] = 'claim-one'
     validate_config(config)
-    legacy = {'schema_version': 1, 'mandatory_local_checks': [], 'mandatory_worker_checks': [],
+    legacy = stored_policy({'schema_version': 1, 'mandatory_local_checks': [], 'mandatory_worker_checks': [],
               'model': config['model'], 'reasoning_effort': config['reasoning_effort'],
-              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3}
+              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3})
     check_policy(config, legacy)
     verify = source_verify.verify_source
     calls = []
@@ -776,7 +777,7 @@ def test_timeout_is_pinned_but_not_part_of_mentat_semantic_minimum(tmp_path):
     (repo / 'scripts').mkdir()
     (repo / 'src/mentat/proof_checker.py').touch()
     (repo / 'scripts/verify').touch()
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config['source_checks'][0]['timeout_ms'] = 750
     policy = pin_policy(repo, tmp_path / 'state', config)
     assert policy['mandatory_source_checks'][0]['timeout_ms'] == 750
@@ -803,8 +804,9 @@ def test_public_replay_program_matches_worker_execution_and_review_context(check
     import hashlib
     import sys
 
-    from mentat.autonomy_runtime import LocalWorker, reproduction_program
+    from mentat.autonomy_runtime import reproduction_program
     from mentat.source_verify import verify_source
+    from mentat.worker_docker import DockerWorker
 
     repo, head, config = checked_case_repo
     contract = config['source_checks'][0]
@@ -812,7 +814,7 @@ def test_public_replay_program_matches_worker_execution_and_review_context(check
                              contract['requires'], contract['ensures'])
     assert negative['status'] == 'counterexample'
     negative['id'] = 'case-evidence'
-    worker = LocalWorker()
+    worker = DockerWorker()
     commands = []
 
     def guest(repo, rev, argv, *, timeout_seconds):

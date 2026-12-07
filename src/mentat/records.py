@@ -41,11 +41,10 @@ def check(model: type[BaseModel], value: object) -> None:
 
 
 class Approval(_Record):
-    """An operator's approval of one contract for one repository, base and runner."""
+    """An operator's approval of one contract for one repository and base."""
 
     repo: StrictStr
     base: StrictStr
-    runner: StrictStr
     contract_digest: StrictStr
     approved_at: StrictStr
 
@@ -284,7 +283,6 @@ class RunRecord(_Record):
     revision: StrictStr
     base: StrictStr
     contract_digest: StrictStr
-    runner: StrictStr
     status: StrictStr
     artifacts: dict[Any, Any]
     claims: list[Any]
@@ -323,7 +321,6 @@ class QualificationRun(_Record):
     snapshot_digest: Any
     base: Any
     contract_digest: Any
-    runner: Any
     runtime: dict[Any, Any]
     comparison_inputs: dict[Any, Any]
     source_mutation_manifest_sha256: StrictStr
@@ -339,7 +336,6 @@ class ProofManifest(_Record):
 
     repo: StrictStr
     base: StrictStr
-    runner: StrictStr
     revision: StrictStr
     contract_digest: StrictStr
     verifier_digest: StrictStr

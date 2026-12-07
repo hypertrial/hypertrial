@@ -57,9 +57,32 @@ def validate_source_checks(checks: object) -> None:
         raise ValueError("too many counterexample cases")
 
 
+RUNNER_BOUNDS = {"cpus": (1, 4), "memory_mib": (512, 7168), "pids": (64, 4096)}
+
+
+def validate_runner(value: Any) -> dict:
+    if not isinstance(value, dict) or set(value) != {"image", *RUNNER_BOUNDS, "work_mib", "tmp_mib"}:
+        raise ValueError("invalid runner configuration")
+    image = value["image"]
+    if image is not None and not (isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image)):
+        raise ValueError("invalid runner image")
+    for key, (low, high) in RUNNER_BOUNDS.items():
+        if type(value[key]) is not int or not low <= value[key] <= high:
+            raise ValueError(f"invalid runner {key}")
+    for key in ("work_mib", "tmp_mib"):
+        if type(value[key]) is not int or value[key] < 1:
+            raise ValueError(f"invalid runner {key}")
+    # tmpfs pages are charged to the container's memory limit.
+    if value["work_mib"] + value["tmp_mib"] > value["memory_mib"] - 512:
+        raise ValueError("runner tmpfs sizes exceed the memory limit minus 512 MiB")
+    return copy.deepcopy(value)
+
+
 def validate_config(value: Any) -> dict:
+    if isinstance(value, dict) and value.get("schema_version") == 1:
+        raise ValueError("workspace.json schema 1 uses the removed Lima worker; add runner and run mentat image build --pin")
     expected = set(default_config(Path("/nonexistent")))
-    if not isinstance(value, dict) or set(value) != expected or value.get("schema_version") != 1:
+    if not isinstance(value, dict) or set(value) != expected or value.get("schema_version") != 2:
         raise ValueError("unsupported workspace configuration")
     if value["model"] != MODEL or value["reasoning_effort"] != "high":
         raise ValueError("loop agents must use GPT-6.1 Terra at high effort")
@@ -68,7 +91,7 @@ def validate_config(value: Any) -> dict:
             raise ValueError(f"invalid {key}")
     if type(value["auto_merge"]) is not bool:
         raise ValueError("auto_merge must be boolean")
-    for key in ("remote", "base_branch", "worker"):
+    for key in ("remote", "base_branch"):
         if (
             not isinstance(value[key], str)
             or not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", value[key])
@@ -86,6 +109,7 @@ def validate_config(value: Any) -> dict:
             ):
                 raise ValueError("checks must be argument arrays")
     validate_source_checks(value["source_checks"])
+    validate_runner(value["runner"])
     if not isinstance(value["scope"], str) or not value["scope"].strip():
         raise ValueError("a reviewed scope is required")
     return copy.deepcopy(value)

@@ -21,21 +21,52 @@
       "Z3 and Lean check the same bounded multiplicity specification, not the Go source. Native observations determine whether each implementation preserves rows."
     ],
     "groups": [
-      {"title": "Row preservation", "claim_ids": ["compaction.rows"]}
+      {
+        "title": "Row preservation",
+        "claim_ids": [
+          "compaction.rows"
+        ]
+      }
     ]
   },
   "formal": [
-    {"id": "row-preservation-z3", "claim": "compaction.rows", "engine": "z3", "source": "ideal.smt2", "expected": "unsat", "counterexample": "ideal-counterexample.smt2"},
-    {"id": "row-preservation-lean", "claim": "compaction.rows", "engine": "lean", "source": "Model.lean", "theorem": "IcebergCompaction.committed_prefixes_preserved"}
+    {
+      "id": "row-preservation-z3",
+      "claim": "compaction.rows",
+      "engine": "z3",
+      "source": "ideal.smt2",
+      "expected": "unsat",
+      "counterexample": "ideal-counterexample.smt2"
+    },
+    {
+      "id": "row-preservation-lean",
+      "claim": "compaction.rows",
+      "engine": "lean",
+      "source": "Model.lean",
+      "theorem": "IcebergCompaction.committed_prefixes_preserved"
+    }
   ],
   "behavior": [
     {
       "id": "compaction-rows",
       "claim": "compaction.rows",
-      "argv": ["python3", "{checks}/check.py", "--mod-cache", "__MOD_CACHE__", "--build-cache", "__BUILD_CACHE__"],
+      "argv": [
+        "python3",
+        "{checks}/check.py",
+        "--mod-cache",
+        "__MOD_CACHE__",
+        "--build-cache",
+        "__BUILD_CACHE__"
+      ],
       "timeout_seconds": 600,
-      "violation_exit_codes": [10],
-      "artifacts": ["case-report.json", "witness.json", "native-observations.json"],
+      "violation_exit_codes": [
+        10
+      ],
+      "artifacts": [
+        "case-report.json",
+        "witness.json",
+        "native-observations.json"
+      ],
       "case_report": {
         "artifact": "case-report.json",
         "required_cases": [
@@ -50,12 +81,12 @@
         ]
       },
       "negative_control": {
-        "args": ["--negative-control"],
+        "args": [
+          "--negative-control"
+        ],
         "violation_exit_code": 10,
         "failing_case": "split=true/partial=true/filtered=false"
       }
     }
-  ],
-  "host_requirements": {"executables": ["python3", "go"]},
-  "allow_host": true
+  ]
 }
