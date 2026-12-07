@@ -40,6 +40,18 @@ def fakes(monkeypatch):
 
 
 @pytest.fixture
+def operator(monkeypatch):
+    """A terminal operator who confirms every prompt: the TTY gate and the prompt both pass."""
+    monkeypatch.setattr(cli, "_require_terminal", lambda: None)
+    monkeypatch.setattr(cli, "operator_confirm", lambda message: None)
+
+
+def pending_tokens(state: Path) -> list[Path]:
+    directory = decisions.directory(state) / "pending"
+    return sorted(directory.iterdir()) if directory.exists() else []
+
+
+@pytest.fixture
 def stub_child(monkeypatch, tmp_path):
     """Make audit start run the stub child in the given mode, in place of mentat.audit_run."""
     real = service.audit_start
@@ -147,11 +159,11 @@ def test_scope_approve_needs_a_terminal_and_records_nothing(saved):
 
     assert result.exit_code == 2 and "interactive terminal" in result.output
     assert decisions.read(state) == []
+    assert pending_tokens(state) == []
 
 
-def test_scope_approve_prints_the_review_and_records_the_terminal_actor(saved, monkeypatch):
+def test_scope_approve_prints_the_review_and_records_the_terminal_actor(saved, operator):
     state, wid = saved
-    monkeypatch.setattr(cli, "operator_confirm", lambda message: None)
 
     result = invoke(state, "scope", "approve", wid)
 
@@ -257,11 +269,11 @@ def test_rule_decide_needs_a_terminal_and_records_nothing(completed):
 
     assert result.exit_code == 2 and "interactive terminal" in result.output
     assert [entry["kind"] for entry in decisions.read(state)] == [decisions.SCOPE_APPROVAL]
+    assert pending_tokens(state) == []
 
 
-def test_rule_decide_records_the_terminal_actor(completed, monkeypatch):
+def test_rule_decide_records_the_terminal_actor(completed, operator):
     state, _, aid = completed
-    monkeypatch.setattr(cli, "operator_confirm", lambda message: None)
 
     result = invoke(state, "rule", "decide", aid, CHOICE_TARGET, "suggest", "--reason", "Tighten the cancel rule")
 
@@ -274,18 +286,16 @@ def test_rule_decide_records_the_terminal_actor(completed, monkeypatch):
     assert decided["status"] == "suggest"
 
 
-def test_rule_decide_refuses_a_suggestion_without_a_reason(completed, monkeypatch):
+def test_rule_decide_refuses_a_suggestion_without_a_reason(completed, operator):
     state, _, aid = completed
-    monkeypatch.setattr(cli, "operator_confirm", lambda message: None)
 
     result = invoke(state, "rule", "decide", aid, CHOICE_TARGET, "suggest")
 
     assert result.exit_code == 2 and "Invalid rule decision reason" in result.output
 
 
-def test_rule_decide_refuses_an_obligation_outside_the_audit(completed, monkeypatch):
+def test_rule_decide_refuses_an_obligation_outside_the_audit(completed, operator):
     state, _, aid = completed
-    monkeypatch.setattr(cli, "operator_confirm", lambda message: None)
 
     result = invoke(state, "rule", "decide", aid, "XCHG-001", "approve")
 

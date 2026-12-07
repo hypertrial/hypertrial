@@ -4,6 +4,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from importlib.metadata import version
@@ -788,6 +789,7 @@ def scope_show(ctx: typer.Context, wid: str, output_json: JsonOutput = False) ->
 def scope_approve(ctx: typer.Context, wid: str) -> None:
     """Approve a workspace's saved scope at Gate A, after its reviewed files are printed. Needs a terminal."""
     try:
+        _require_terminal()
         state = _mentat_state(ctx)
         request = uuid4().hex
         review = service.prepare(state, None, decisions.SCOPE_APPROVAL, request_id=request,
@@ -801,6 +803,12 @@ def scope_approve(ctx: typer.Context, wid: str) -> None:
         _error(exc, False)
         return
     finish({"status": "pass", "detail": f"Scope approved for workspace {wid}"}, False)
+
+
+def _require_terminal() -> None:
+    """The operator gate, checked before a decision is prepared. Same check as command.operator_confirm."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Operator approval or acceptance requires an interactive terminal")
 
 
 def _wait(state: Path, aid: str, output_json: bool) -> int:
@@ -887,6 +895,7 @@ def rule_decide(
 ) -> None:
     """Record approve, suggest or unresolved for one rule of a completed audit. Needs a terminal."""
     try:
+        _require_terminal()
         state = _mentat_state(ctx)
         request = uuid4().hex
         review = service.prepare(state, None, decisions.RULE_DECISION, request_id=request, action=choice,

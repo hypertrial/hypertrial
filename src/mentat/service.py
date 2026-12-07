@@ -45,7 +45,8 @@ PACKAGE = Path(__file__).resolve().parent
 CHILD = (sys.executable, "-I", "-m", "mentat.audit_run")
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId")}
-_CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG")
+_CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME", "DOCKER_CONFIG", "DOCKER_HOST")
+_CHILD_ENV_PREFIX = "XDG_"  # the XDG base directories, which Codex reads
 _DETAIL = {
     APPROVAL: "Approve the reviewed contract and execution scope",
     ACCEPTANCE: "Accept the reviewed saved verification run",
@@ -207,14 +208,22 @@ def _rule_subject(state: Path, target: dict) -> dict:
     return {"auditId": aid, "obligationId": target["obligationId"], "compositionDigest": found["compositionDigest"]}
 
 
+def _require_project(project: Project | None) -> Project:
+    """The project a contract or review decision reviews. Only the workspace and audit kinds run without one."""
+    if project is None:
+        raise ValueError("This decision kind needs the project")
+    return project
+
+
 def _build(state: Path, project: Project | None, kind: str, entries: list[dict], *,
            run_id: str | None = None, revision: str | None = None,
            approved_at: str | None = None, target: dict | None = None) -> dict:
     """Derive the subject a decision reviews from the committed state, and what to recheck at commit."""
-    if kind == SCOPE_APPROVAL:
-        return {"subject": scope.approval_subject(state, target["workspaceId"]), "revalidate": {}}
-    if kind == RULE_DECISION:
+    if target is not None:
+        if kind == SCOPE_APPROVAL:
+            return {"subject": scope.approval_subject(state, target["workspaceId"]), "revalidate": {}}
         return {"subject": _rule_subject(state, target), "revalidate": {}}
+    project = _require_project(project)
     revalidate = {"head": _head(project.root), "base": project.base,
                   "fingerprint": project.fingerprint, "verifier": project.verifier_digest}
     if kind == APPROVAL:
@@ -277,7 +286,7 @@ def _check_under_lock(entries: list[dict], project: Project | None, kind: str, s
         if last is not None and last["choice"] != "unresolved":
             raise DecisionError("conflict", "Rule already has a decision")
         return
-    standing_approval = decision.current_approval(entries, project)
+    standing_approval = decision.current_approval(entries, _require_project(project))
     if kind == APPROVAL:
         if standing_approval is not None:
             raise DecisionError("conflict", "Contract is already approved")
@@ -290,7 +299,7 @@ def _check_under_lock(entries: list[dict], project: Project | None, kind: str, s
 
 def _artifacts(state: Path, kind: str, project: Project | None, subject: dict) -> list[dict]:
     if kind == APPROVAL:
-        return _approval_artifacts(project)
+        return _approval_artifacts(_require_project(project))
     return _scope_artifacts(state, subject) if kind == SCOPE_APPROVAL else []
 
 
@@ -307,7 +316,7 @@ def prepare(state: Path, project: Project | None, kind: str, *, request_id: str,
     if target is not None:
         wanted = decisions.request_identity(kind, target, None, choice, reason)
     else:
-        wanted = decisions.request_identity(kind, decision.scope(project), run_id, choice, reason)
+        wanted = decisions.request_identity(kind, decision.scope(_require_project(project)), run_id, choice, reason)
     entries = decisions.read(state)
     prior = decisions.find(entries, request_id)
     if prior is not None:
@@ -404,12 +413,12 @@ def commit(state: Path, token: str, request_id: str, *, actor: str) -> dict:
         return {"entry": prior}
     try:
         project, current = _revalidate(state, pending, entries)
-    except (OSError, subprocess.SubprocessError) as exc:
-        decision_store.release(claimed)
-        raise DecisionError("internal", decision_store.RETRY) from exc
-    except ValueError as exc:
+    except ValueError as exc:  # a refusal of the reviewed subject
         decision_store.discard(claimed)
         raise DecisionError("stale", _STALE) from exc
+    except Exception as exc:  # transient or unexpected, such as OSError or a git failure: nothing was written
+        decision_store.release(claimed)
+        raise DecisionError("internal", decision_store.RETRY) from exc
     try:
         result = _write(state, project, pending, current, request_id, actor)
     except OSError as exc:  # raised before the append starts, so nothing was written
@@ -640,7 +649,8 @@ def _spawn_failed(receipt: dict) -> None:
 def _spawn(state: Path, aid: str, copy: str, owner: int, child) -> None:
     """Start the audit child in its own session, holding owner.lock, and record its process group."""
     path = state / "audits" / aid
-    env = {key: os.environ[key] for key in _CHILD_ENV if key in os.environ}
+    env = {key: value for key, value in os.environ.items()
+           if key in _CHILD_ENV or key.startswith(_CHILD_ENV_PREFIX)}
     try:
         with (path / "run.log").open("ab") as log:
             proc = subprocess.Popen(
@@ -686,6 +696,9 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *,
         with _locked(audits / ".lock"):
             if _replays(state, aid, wid, seconds):
                 return audit_run.get(state, aid)
+            # A retry under a new auditId, after a timeout or error, must not start a second audit for this copy.
+            if any(audit["status"] in audit_run.ACTIVE for audit in audit_run.list(state, wid)):
+                raise workspace.WorkspaceError("conflict", "An audit is already active for this copy")
             owner = _reserve(audits / aid, {
                 "version": 1, "auditId": aid, "workspaceId": wid, "copy": info["copy"], "seconds": seconds,
                 "backend": "codex", "createdAt": evidence.now(),

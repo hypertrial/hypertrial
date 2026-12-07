@@ -6,6 +6,9 @@ check the child makes is the real one.
 """
 
 import contextlib
+import json
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -13,9 +16,19 @@ from pathlib import Path
 
 import pytest
 
-from mentat import audit_run, colima, evidence, image, scope, service, worker_docker, workspace
+from mentat import (
+    audit_run,
+    colima,
+    decision_store,
+    evidence,
+    image,
+    scope,
+    service,
+    worker_docker,
+    workspace,
+)
 from mentat.canonical import digest, json_bytes
-from mentat.decisions import RULE_DECISION, SCOPE_APPROVAL, DecisionError
+from mentat.decisions import APPROVAL, RULE_DECISION, SCOPE_APPROVAL, DecisionError
 
 AID = "9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b"
 OTHER = "0123456789abcdef0123456789abcdef"
@@ -368,3 +381,76 @@ def test_audit_wrappers_read_the_audit(completed):
     assert service.audit_events(state, AID, 0, 1)["next"] == 1
     assert service.workspace_get(state, wid)["workspaceId"] == wid
     assert [record["workspaceId"] for record in service.workspace_list(state)] == [wid]
+
+
+def test_audit_start_refuses_a_second_audit_while_one_is_active(tmp_path):
+    state, wid, _, _ = approved(tmp_path)
+    start(state, wid, AID, tmp_path, mode="hang")
+
+    with pytest.raises(workspace.WorkspaceError, match="already active for this copy") as active:
+        start(state, wid, OTHER, tmp_path)
+    assert active.value.code == "conflict"
+    assert not (state / "audits" / OTHER).exists()
+    assert service.audit_start(state, AID, wid, runner_guard=contextlib.nullcontext)["auditId"] == AID
+
+    service.audit_cancel(state, AID)
+    assert wait_terminal(state, AID)["status"] in ("canceled", "interrupted")
+    start(state, wid, OTHER, tmp_path)
+    assert wait_terminal(state, OTHER)["status"] == "completed"
+
+
+def test_a_crashed_audit_no_longer_blocks_a_new_one(tmp_path):
+    state, wid, _, _ = approved(tmp_path)
+    start(state, wid, AID, tmp_path, mode="hang")
+    os.killpg(evidence.read_json(state / "audits" / AID / "receipt.json")["pgid"], signal.SIGKILL)
+    assert wait_terminal(state, AID)["status"] == "interrupted"
+
+    start(state, wid, OTHER, tmp_path)
+    assert wait_terminal(state, OTHER)["status"] == "completed"
+
+
+def test_commit_returns_the_token_after_an_unexpected_revalidation_failure(tmp_path, monkeypatch):
+    state, wid, _ = saved(tmp_path)
+    review = service.prepare(state, None, SCOPE_APPROVAL, request_id="gate-a", target={"workspaceId": wid})
+    real = scope.approval_subject
+
+    def broken(state, wid):
+        raise RuntimeError("git failed")
+
+    monkeypatch.setattr(scope, "approval_subject", broken)
+    with pytest.raises(DecisionError) as failed:
+        service.commit(state, review["token"], "gate-a", actor=ACTOR)
+    assert failed.value.code == "internal" and isinstance(failed.value.__cause__, RuntimeError)
+    assert decision_store.pending_record(state, review["token"]) is not None
+
+    monkeypatch.setattr(scope, "approval_subject", real)
+    assert service.commit(state, review["token"], "gate-a", actor=ACTOR)["entry"]["requestId"] == "gate-a"
+
+
+def test_contract_decisions_need_a_project(tmp_path):
+    state, _, _ = saved(tmp_path)
+
+    with pytest.raises(ValueError, match="needs the project"):
+        service.prepare(state, None, APPROVAL, request_id="gate-c")
+
+
+def test_audit_child_gets_the_codex_and_docker_settings_but_no_secrets(tmp_path, monkeypatch):
+    for key, value in {"CODEX_HOME": "/codex", "XDG_CONFIG_HOME": "/xdg", "DOCKER_HOST": "unix:///docker.sock",
+                       "OPENAI_API_KEY": "secret", "GITHUB_TOKEN": "secret"}.items():
+        monkeypatch.setenv(key, value)
+    state, wid, _, _ = approved(tmp_path)
+    dump = tmp_path / "env.json"
+    code = (f"import json, os; path = {str(dump)!r}\n"
+            "open(path + '.part', 'w').write(json.dumps(dict(os.environ)))\nos.replace(path + '.part', path)")
+
+    service.audit_start(state, AID, wid, runner_guard=contextlib.nullcontext,
+                        child=[sys.executable, "-I", "-c", code])
+    deadline = time.monotonic() + 60
+    while not dump.exists():
+        assert time.monotonic() < deadline, "the child did not run"
+        time.sleep(0.05)
+
+    env = json.loads(dump.read_text())
+    assert env["CODEX_HOME"] == "/codex" and env["XDG_CONFIG_HOME"] == "/xdg"
+    assert env["DOCKER_HOST"] == "unix:///docker.sock" and "PATH" in env
+    assert "OPENAI_API_KEY" not in env and "GITHUB_TOKEN" not in env
