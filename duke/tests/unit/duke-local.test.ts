@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -62,7 +62,7 @@ test('setup commits only successful installs and up rejects changed source', () 
     git(mentat, 'add', '.'); git(mentat, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'add launch fixture');
     const m = JSON.parse(readFileSync(manifest, 'utf8')); m.duke.commit = git(mentat, 'rev-parse', 'HEAD'); m.duke.tree = git(mentat, 'rev-parse', 'HEAD^{tree}'); m.mentat.sourceCommit = m.duke.commit; m.mentat.sourceTree = m.duke.tree; writeFileSync(manifest, JSON.stringify(m));
     const run = (argv: string[], extra: Record<string, string> = {}) => spawnSync(process.execPath, [join(duke, 'scripts/duke-local.mjs'), ...argv], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_PYTHON: join(bin, 'python'), FAKE_MENTAT: fakeMentat, ...extra } });
-    const setup = ['setup', '--manifest', manifest, '--wheel', wheel, '--mentat-source', mentat, '--repo', repo, '--profile', profile];
+    const setup = ['setup', '--manifest', manifest, '--wheel', wheel, '--repo', repo, '--profile', profile];
     const first = run(setup); assert.equal(first.status, 0, first.stderr);
     const saved = readFileSync(join(profile, 'profile.json'), 'utf8');
     const up = run(['up', '--profile', profile]); assert.equal(up.status, 0, up.stderr); assert.match(up.stdout, /127\.0\.0\.1:4310$/m); assert.ok(up.stdout.includes(JSON.stringify(identity)), 'up passes the release identity');
@@ -101,5 +101,26 @@ test('setup commits only successful installs and up rejects changed source', () 
     writeFileSync(manifest, JSON.stringify(m));
     writeFileSync(join(mentat, 'uv.lock'), 'changed');
     const changed = run(['up', '--profile', profile]); assert.notEqual(changed.status, 0); assert.match(changed.stderr, /identity or cleanliness mismatch/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the launcher builds only the checkout that holds its script', () => {
+  const root = mkdtempSync(join(tmpdir(), 'duke-local-outside-'));
+  try {
+    // The script's Mentat root is a directory inside another repository, so it is not a checkout root.
+    const outer = join(root, 'outer'), nested = join(outer, 'nested');
+    mkdirSync(join(nested, 'duke/scripts'), { recursive: true });
+    copyFileSync(resolve('scripts/duke-local.mjs'), join(nested, 'duke/scripts/duke-local.mjs'));
+    const git = (dir: string, ...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git(outer, 'init', '-q');
+    const repo = join(root, 'repo'); mkdirSync(repo); git(repo, 'init', '-q');
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture');
+    const wheel = join(root, 'test-1.0-py3-none-any.whl'); writeFileSync(wheel, 'wheel');
+    const manifest = join(root, 'manifest.json');
+    writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, status: 'private-prerelease', duke: { commit: 'a'.repeat(40), tree: 'a'.repeat(40), pnpmLockSha256: sha('lock') }, mentat: { sourceCommit: 'a'.repeat(40), sourceTree: 'a'.repeat(40), uvLockSha256: sha('uv'), wheel: 'test-1.0-py3-none-any.whl', wheelSha256: sha('wheel'), identity: { version: '0.1.0', packageDigest: sha('package'), codex } }, runtime: { node: process.versions.node, pnpm: '10.29.3', python: '3.12.14', codex } }));
+    const result = spawnSync(process.execPath, [join(nested, 'duke/scripts/duke-local.mjs'), 'setup', '--manifest', manifest, '--wheel', wheel, '--repo', repo, '--profile', join(root, 'profile')], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Source identity or cleanliness mismatch/);
+    assert.equal(existsSync(join(root, 'profile')), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -96,12 +96,16 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None,
         executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
     platform = platform or ("Linux" if gate == "verify-worker" else "Darwin")
     executable(bin_dir / "uname", f"#!/bin/sh\necho {platform}\n")
+    # Duke steps run `pnpm` in duke/; the fake records cwd, DUKE_DOCKER_TESTS and args.
+    (tmp_path / "duke").mkdir()
+    executable(bin_dir / "pnpm", '#!/bin/sh\nprintf "%s|%s|%s\\n" "$(pwd)" "${DUKE_DOCKER_TESTS:-}" "$*" >> "$FAKE_PNPM_LOG"\n')
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "PYTEST_ADDOPTS": addopts,
         "MENTAT_NANOID_SOURCE": str(tmp_path),
         "MENTAT_ICEBERG_GO_SOURCE": str(tmp_path),
+        "FAKE_PNPM_LOG": str(tmp_path / "pnpm.log"),
     }
     if timings is not None:
         env["MENTAT_TEST_TIMINGS"] = str(timings)
@@ -180,7 +184,13 @@ def test_docker_gate_runs_docker_tests_and_rejects_their_skips(tmp_path):
                        "@pytest.mark.docker\ndef test_fixture():\n    assert True\n", "",
                        runner_status=up)
     assert passing.returncode == 0, passing.stdout + passing.stderr
+    duke = (tmp_path / "passing" / "duke").resolve()
+    assert (tmp_path / "passing" / "pnpm.log").read_text().splitlines() == [
+        f"{duke}|{os.environ.get('DUKE_DOCKER_TESTS', '')}|install --frozen-lockfile",
+        f"{duke}|1|exec vitest run tests/unit/mentat-integration.test.ts",
+    ]
     skipped = run_gate(tmp_path / "skipped", "verify-docker",
                        "@pytest.mark.docker\ndef test_fixture():\n    pytest.skip('fixture')\n", "",
                        runner_status=up)
     assert skipped.returncode == 1 and "A required Docker test was skipped" in skipped.stderr
+    assert not (tmp_path / "skipped" / "pnpm.log").exists()

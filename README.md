@@ -12,7 +12,7 @@ Mentat verifies a Git commit against a contract you review and approve. Define w
 
 ## Repository
 
-This repository holds Mentat at the root and Duke, the presentation app, in [`duke/`](duke/README.md). Duke is a separate pnpm workspace with its own [AGENTS.md](duke/AGENTS.md). Duke always runs against the Mentat built from this checkout; there is no committed Mentat pin.
+This repository holds Mentat at the root and Duke, the presentation app, in [`duke/`](duke/README.md). Duke is a separate pnpm workspace with its own [AGENTS.md](duke/AGENTS.md). In a source checkout, Duke runs against the Mentat built from this checkout; there is no committed Mentat pin. A release records the Mentat identity in its manifest.
 
 - `scripts/verify-fast`: Mentat lint and claims check, then Duke typecheck and unit tests.
 - `scripts/verify`: Mentat lint, claims check and test suite, then `duke/scripts/verify` (Duke typecheck, tests, build and Playwright).

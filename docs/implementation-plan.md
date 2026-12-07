@@ -28,7 +28,7 @@ This is the ready implementation specification approved on 2026-11-23. Product a
 4. Specification convergence with persistent identities and lineage.
 5. Granular implementation verification and a narrow audited Python-to-Z3 backend.
 6. Independently reviewed implementation improvements and guarded GitHub operations.
-7. Headless versioned local integration, independent duke presentation, and optional asynchronous feedback.
+7. Headless versioned local integration, independent Duke presentation, and optional asynchronous feedback.
 8. Compatibility, local completion checks, lean CI, fixture workflows, and Mentat self-run.
 9. Only after readiness: Titanic CAS/FAS/sidecar, existing coverage gate, first scoped direct source proof, and full-loop demonstration.
 

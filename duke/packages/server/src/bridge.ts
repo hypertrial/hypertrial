@@ -9,13 +9,19 @@ export const inTreeMentat = fileURLToPath(new URL('../../../../.venv/bin/mentat'
 
 // The identity an executable reports for itself with `mentat --version --json`.
 export function mentatIdentity(bin: string): MentatPin {
-  const report = JSON.parse(execFileSync(bin, ['--version', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  let output: string;
+  try {
+    output = execFileSync(bin, ['--version', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') throw new Error(`${bin} did not report its identity within 20 seconds.`);
+    throw error;
+  }
+  const report = JSON.parse(output);
   const pin = mentatPinSchema.safeParse({ version: report.version, packageDigest: report.packageDigest, codex: report.codex });
   if (!pin.success) throw new Error(`${bin} did not report a Mentat version, a SHA-256 packageDigest and a Codex version.`);
   return pin.data;
 }
 
-const treePins = new Map<string, MentatPin>();
 const sameIdentity = (a: MentatPin, b: MentatPin) => a.version === b.version && a.packageDigest === b.packageDigest && a.codex === b.codex;
 // A source checkout always expects its in-tree build. The release identity (DUKE_MENTAT_IDENTITY, set by duke-local.mjs)
 // applies only where there is no in-tree build, and must agree with it where both exist.
@@ -33,10 +39,15 @@ export function expectedMentatPin(tree = inTreeMentat): MentatPin {
     if (releasedPin) return releasedPin;
     throw new Error('The in-tree Mentat build is missing at .venv/bin/mentat. Run `uv sync --locked` at the repository root.');
   }
-  let pin = treePins.get(tree);
-  if (!pin) { pin = mentatIdentity(tree); treePins.set(tree, pin); }
+  // Read on every call, so a rebuilt in-tree build is seen without restarting Duke.
+  const pin = mentatIdentity(tree);
   if (releasedPin && !sameIdentity(releasedPin, pin)) throw new Error(`DUKE_MENTAT_IDENTITY (Mentat ${releasedPin.version} ${releasedPin.packageDigest}, Codex ${releasedPin.codex}) does not match the in-tree Mentat build (Mentat ${pin.version} ${pin.packageDigest}, Codex ${pin.codex}) in this checkout. Unset DUKE_MENTAT_IDENTITY or run uv sync --locked at the repository root.`);
   return pin;
+}
+// Checks a Mentat executable before Duke runs it directly. The bridge checks its identity during initialize instead.
+export function assertPairedMentat(bin: string): void {
+  const expected = expectedMentatPin(), actual = mentatIdentity(bin);
+  if (!sameIdentity(actual, expected)) throw new Error(`${bin} is not the paired Mentat build. It reports Mentat ${actual.version} (${actual.packageDigest}) with Codex ${actual.codex}, but Duke expects Mentat ${expected.version} (${expected.packageDigest}) with Codex ${expected.codex}.`);
 }
 /** A definite Mentat refusal. Its code distinguishes it from a lost reply. */
 // A runner or image `conflict` names the operation already in progress.

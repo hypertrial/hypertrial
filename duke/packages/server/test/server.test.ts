@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
-import { MentatError } from '../src/bridge';
+import { MentatError, expectedMentatPin } from '../src/bridge';
 import { CodexClient } from '../src/codex';
 import { DukeService } from '../src/service';
 import { EventEmitter } from 'node:events';
@@ -12,6 +12,8 @@ import { EventEmitter } from 'node:events';
 const directories:string[]=[];
 // Readiness reports only a paired Mentat build, so these tests stand in for a bridge that answers initialize with the pinned identity.
 const pairedBridge=(service:DukeService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'}};});
+// Readiness runs a Mentat binary only after it reports the expected identity, so each fake answers that probe with the expected build (uv sync --locked).
+const identityProbe=()=>`if [ "$1" = --version ]; then printf '%s' '${JSON.stringify(expectedMentatPin())}'; exit 0; fi\n`;
 function temp(){const path=mkdtempSync(join(tmpdir(),'duke-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
 function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat',launchToken:'test-launch-token'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
@@ -26,7 +28,7 @@ describe('local API',()=>{
       vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project); pairedBridge(server.service);
       expect((await req('/api/v1/projects/p/readiness')).status).toBe(401);
       const {cookie,csrf}=await login(req);
-      expect(await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json()).toMatchObject({status:'unknown',base,digest});
+      expect(await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json()).toMatchObject({status:'blocked',base,digest});
       const baseline=(body:string)=>req('/api/v1/projects/p/baseline',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf},body});
       expect((await baseline(' \n ')).status).toBe(400);
       const response=await baseline(JSON.stringify({base,digest:'c'.repeat(64)}));
@@ -48,7 +50,7 @@ describe('local API',()=>{
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
     const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     // The fake records its argv and refuses any flag the doctor does not accept.
-    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\nprintf '%s\\n' "$@" > '${args}'\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
+    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\n${identityProbe()}printf '%s\\n' "$@" > '${args}'\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const report={schema_version:2,status:'pass',repo,base,contract_digest:digest,runtime:{},tools:{}};
@@ -58,9 +60,9 @@ describe('local API',()=>{
       output({...report,contract_digest:'c'.repeat(64)});expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
       output({...report,status:'incomplete',detail:'Install Docker\nthen retry'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'blocked',detail:'Install Docker then retry'});
       output({schema_version:2,status:'incomplete',detail:'Docker unavailable'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown',detail:'Mentat returned an invalid or stale readiness result.'});
-      writeFileSync(bin,'#!/bin/sh\necho "unrecognized arguments: --runner" >&2\nexit 2\n');chmodSync(bin,0o700);
+      writeFileSync(bin,`#!/bin/sh\n${identityProbe()}echo "unrecognized arguments: --runner" >&2\nexit 2\n`);chmodSync(bin,0o700);
       expect(await service.projectReadiness('p')).toMatchObject({status:'unknown',detail:'unrecognized arguments: --runner'});
-      writeFileSync(bin,'#!/bin/sh\nprintf broken\n');chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
+      writeFileSync(bin,`#!/bin/sh\n${identityProbe()}printf broken\n`);chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
     } finally {service.close();}
   });
   it('lets the active Mentat doctor clean up when Duke stops',async()=>{
@@ -69,6 +71,7 @@ describe('local API',()=>{
     writeFileSync(bin,`#!/usr/bin/env node
 const { writeFileSync } = require('node:fs');
 const marker = ${JSON.stringify(marker)};
+if (process.argv.includes('--version')) { console.log(${JSON.stringify(JSON.stringify(expectedMentatPin()))}); process.exit(0); }
 process.on('SIGINT', () => { writeFileSync(marker, 'interrupted'); process.exit(130); });
 writeFileSync(marker, 'started');
 setInterval(() => {}, 1000);
@@ -81,6 +84,18 @@ setInterval(() => {}, 1000);
       service.close();
       await expect(readiness).resolves.toMatchObject({status:'unknown'});
       await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('interrupted'));
+    } finally {service.close();}
+  });
+  it('does not run the doctor from a binary that is not the paired build',async()=>{
+    const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), repo=temp();
+    const project={id:'p',path:repo,baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
+    const other={...expectedMentatPin(),packageDigest:'c'.repeat(64)};
+    writeFileSync(bin,`#!/bin/sh\nif [ "$1" = --version ]; then printf '%s' '${JSON.stringify(other)}'; exit 0; fi\nprintf run > '${args}'\nprintf '{}'\n`);chmodSync(bin,0o700);
+    const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
+    try {
+      service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
+      expect(await service.projectReadiness('p')).toMatchObject({status:'blocked',detail:expect.stringContaining('is not the paired Mentat build')});
+      expect(existsSync(args)).toBe(false);
     } finally {service.close();}
   });
   it('returns the same in-flight baseline for simultaneous requests for the same scope',async()=>{

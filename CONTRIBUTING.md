@@ -7,7 +7,7 @@ uv sync --locked --extra polaris
 scripts/verify
 ```
 
-`make help` lists the Make targets that wrap these commands. Mentat is at the root; Duke is in `duke/` with its own [AGENTS.md](duke/AGENTS.md). Duke always runs against the Mentat built from this checkout, so there is no committed Mentat pin to update.
+`make help` lists the Make targets that wrap these commands. Mentat is at the root; Duke is in `duke/` with its own [AGENTS.md](duke/AGENTS.md). In a source checkout Duke runs against the Mentat built from this checkout, so there is no committed Mentat pin to update; a release records the Mentat identity in its manifest.
 
 Changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`) also require the real
 protected Linux checker gate on the dedicated local worker. Those changes are
@@ -35,7 +35,7 @@ If a worker or prerequisite is unavailable, record the check as incomplete and
 leave the PR unmerged. Include both local gate results and their exact revision
 in the PR. The full no-skip upstream replay matrix remains a pre-release gate.
 
-`scripts/verify` runs ruff, the claims check, the Mentat test suite, then `duke/scripts/verify` (Duke typecheck, vitest, build and Playwright). Mentat tests run in parallel by default (`addopts` in `pyproject.toml`); add `-n 0` to a `pytest` command for a serial run. `scripts/verify-fast` runs the Mentat lint and claims check, then Duke's typecheck and vitest. `scripts/verify-docker` stays Mentat-only.
+`scripts/verify` runs ruff, the claims check, the Mentat test suite, then `duke/scripts/verify` (Duke typecheck, vitest, build and Playwright). Mentat tests run in parallel by default (`addopts` in `pyproject.toml`); add `-n 0` to a `pytest` command for a serial run. `scripts/verify-fast` runs the Mentat lint and claims check, then Duke's typecheck and vitest. `scripts/verify-docker` runs the Mentat Docker-runner tests and Duke's Docker integration test, as described above.
 
 The gate also lints with ruff's bugbear (`B`) and pyupgrade (`UP`) groups and type-checks `src/mentat` with pyright in basic mode (`showcases/` is excluded for now). `tests/test_static_checks.py` runs pyright once; pyright and its Node engine come from the `dev` group (`pyright[nodejs]`), so the check runs offline after `uv sync`. Keep `# noqa` and `# pyright: ignore[rule]` comments narrow, naming the rule, with a short reason. Pyright reports stale ignores as errors.
 

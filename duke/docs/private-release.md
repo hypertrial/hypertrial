@@ -1,15 +1,15 @@
 # Private source prerelease
 
-This packet identifies the current `main` pair as the release candidate for private evaluation; it is not a promotion or a qualification result. The Mentat values come from Mentat PR #91 (merged as `f981c6f`; build record in the operator's reports, reproduced byte for byte with `uv build --no-sources --offline`) and are the `MENTAT_*` constants in `scripts/release-pair.mjs`. Record the Duke commit when the packet is generated.
+This packet identifies the current `main` pair as the release candidate for private evaluation; it is not a promotion or a qualification result. The Mentat wheel is built from the Duke commit with `uv build --wheel --no-sources --offline`. `scripts/release-pair.mjs` computes the wheel and `uv.lock` SHA-256 values at release time and records them in the manifest, so the repository pins no Mentat values. Record the Duke commit when the packet is generated.
 
 | Release candidate input | Value |
 | --- | --- |
 | Duke | This PR's merge commit, as recorded in the generated manifest |
 | Mentat source commit | This Duke commit. The monorepo holds both, so the manifest's `mentat.sourceCommit` and `sourceTree` equal `duke.commit` and `duke.tree`. |
-| Mentat `uv.lock` SHA-256 | `327bf76a700e5ca5d09bdd3f008ba5a99c86fff129ad7c8f0be82513233c5fd2` |
-| Mentat wheel | `hypertrial_mentat-0.1.3.dev0-py3-none-any.whl` |
-| Mentat wheel SHA-256 | `fceba2cc83be958f6903858e33d57fb08d58daffbf017219f4471580d316adee` |
-| Codex CLI | 0.174.0 (`mentat.identity.codex`, read from the wheel) |
+| Mentat `uv.lock` SHA-256 | Computed at release time into `mentat.uvLockSha256` |
+| Mentat wheel | Filename recorded in `mentat.wheel`; its identity must equal the in-tree build of this checkout |
+| Mentat wheel SHA-256 | Computed at release time into `mentat.wheelSha256` |
+| Codex CLI | `mentat.identity.codex`, read from the wheel |
 
 Until the owner completes the checks below and explicitly approves cutover, continue recommending the **Qualified (internal)** pair in [mentat-pairing.md](mentat-pairing.md): Duke `b76973438f3afe73e61fe037280c0a3c99f8b683` with Mentat `d7931bfa425163f78f3541dedb9430318799251d`. That record is historical. Preserve it and its evidence.
 
@@ -30,26 +30,28 @@ The RC2 Duke commit is not recorded in this repository. `setup` and `up` now req
 1. After `uv sync --locked` at the repository root, read the Codex version from `.venv/bin/mentat --version --json`, put that Codex CLI on `PATH`, and confirm `codex --version` prints `codex-cli <that version>`.
 2. Check out the release commit cleanly, with no untracked files.
 3. Generate a new manifest outside the checkout: `node scripts/release-pair.mjs <full-duke-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json`.
-4. Run `node scripts/duke-local.mjs setup --manifest /private/path/release-pair.json --wheel "$MENTAT_WHEEL" --mentat-source "$MENTAT_SOURCE" --repo "$REPO" --profile /private/path/new-profile`, using a new profile path.
+4. Run `node scripts/duke-local.mjs setup --manifest /private/path/release-pair.json --wheel "$MENTAT_WHEEL" --repo "$REPO" --profile /private/path/new-profile`, using a new profile path. The launcher builds the Duke checkout that contains it, so run it from that checkout.
 5. Run `node scripts/duke-local.mjs up --profile /private/path/new-profile`.
 
 Keep the old profile as a recovery archive. Do not copy saved state into the new profile.
 
 ## Prepare the packet
 
-After committing the candidate, check out its exact full commit with a clean tracked and untracked tree. Obtain the pinned Mentat wheel from approved private assets. Generate the manifest outside the checkout (redirecting into the checkout would make it dirty):
+After committing the candidate, check out its exact full commit with a clean tracked and untracked tree. Obtain the Mentat wheel built from this commit from approved private assets. Generate the manifest outside the checkout (redirecting into the checkout would make it dirty):
 
 ```sh
 node scripts/release-pair.mjs <full-duke-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json
 ```
 
-The generator requires the full current HEAD, a clean checkout, and the pinned wheel checksum. It records the commit, tree, lockfile hashes, the Mentat identity read from the wheel, and the runtime and image pins, without embedding the wheel path or secrets. A failure produces no manifest on stdout; remove any empty redirected file. Independently review the manifest and publish the source tag, manifest and wheel only through approved private prerelease assets. A manifest is identification, not a signature or proof of qualification. Do not include local state, logs, launch tokens, credentials, approvals, or evidence bundles in release assets.
+The generator requires the full current HEAD, a clean checkout, and a wheel whose identity equals the in-tree build of that checkout. Run `uv sync --locked` at the repository root and build the wheel from this commit with `uv build --wheel --no-sources --offline` first. It records the commit, tree, the `uv.lock` and wheel SHA-256 values computed now, the Mentat identity the wheel reports, and the runtime and image pins, without embedding the wheel path or secrets. A failure produces no manifest on stdout; remove any empty redirected file. Independently review the manifest and publish the source tag, manifest and wheel only through approved private prerelease assets. A manifest is identification, not a signature or proof of qualification. Do not include local state, logs, launch tokens, credentials, approvals, or evidence bundles in release assets.
 
-For this release candidate, confirm the manifest's commit is on public `main` and the wheel was built from that exact clean revision. Use the manifest checksum to identify the candidate wheel.
+Confirm the manifest's commit is on public `main` and the wheel was built from that exact clean revision. Use `mentat.wheelSha256` in the manifest to identify the candidate wheel.
 
 ## Install and isolate
 
 Use the launcher. `setup` checks source and wheel identity, installs Duke from its frozen lockfile, and stages the locked Mentat environment and web build together. A failed setup keeps the last completed profile selected. Each release manifest has a separate private workspace. `up` rechecks the installation and starts Duke in the foreground. Use the same profile for `setup` and `up`. [RC2 launcher commands](../README.md#private-rc2-launcher)
+
+Cockpit-era state is not read or migrated: `cockpit.sqlite`, `refs/cockpit/tasks`, `cockpit/<id>` branches, and journal entries with actor `cockpit_local_operator` are ignored. Start fresh with a new, empty state directory (a new profile, or a new `DUKE_DATA_DIR` for a manual install) and leave the Cockpit data where it is.
 
 ### Manual install
 

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { imageBuildResultSchema, validateBridgeResult } from '@hypertrial/contracts';
 import type { BaselineScope } from '@hypertrial/contracts';
-import { MentatBridge, MentatError, MentatNotSent } from './bridge.js';
+import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
@@ -411,8 +411,8 @@ export class DukeService {
     try { project = await this.refreshProject(project, true); } catch { return result('unknown', 'Unable to refresh the project scope.'); }
     if (this.closed) return result('unknown', 'The local service is stopping.');
     if (!project.contract.digest || !['approved', 'needs-approval'].includes(project.contract.status)) return result('unknown', 'Readiness requires a committed verification contract.');
-    // Readiness is reported only by the paired build, so its identity is checked before the doctor probe.
-    try { await this.bridge.call('initialize'); } catch (error) { return result('blocked', (error as Error).message); }
+    // Readiness is reported only by the paired build: the bridge's identity and the doctor binary's identity are both checked before the probe.
+    try { await this.bridge.call('initialize'); assertPairedMentat(this.mentatBin); } catch (error) { return result('blocked', (error as Error).message); }
     const scope = { repo: project.path, base: project.baseRevision, contract_digest: project.contract.digest };
     let stdout: string, exit = 0;
     const check = execReadiness(this.mentatBin, ['--state', join(this.dataDir, 'assurance'), 'doctor', '--repo', project.path, '--base', project.baseRevision, '--json'], {

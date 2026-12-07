@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MentatBridge, expectedMentatPin, inTreeMentat, mentatIdentity } from '../../packages/server/src/bridge';
+import { MentatBridge, assertPairedMentat, expectedMentatPin, inTreeMentat, mentatIdentity } from '../../packages/server/src/bridge';
 
 const dirs: string[] = [], bridges: MentatBridge[] = [];
 const identity = { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.174.0' };
@@ -52,6 +52,10 @@ describe('Mentat identity', () => {
   it.skipIf(!hasTree)('refuses a release identity that differs from the in-tree build', () => {
     process.env.DUKE_MENTAT_IDENTITY = JSON.stringify({ ...mentatIdentity(inTreeMentat), packageDigest: 'b'.repeat(64) });
     expect(() => expectedMentatPin()).toThrow(/does not match the in-tree Mentat build/);
+  });
+  it.skipIf(!hasTree)('checks a Mentat executable against the expected build before Duke runs it', () => {
+    expect(() => assertPairedMentat(inTreeMentat)).not.toThrow();
+    expect(() => assertPairedMentat(fakeMentat(JSON.stringify(identity)))).toThrow(/is not the paired Mentat build/);
   });
   it.skipIf(!hasTree)('refuses a MENTAT_BIN override that reports a different identity', async () => {
     const bin = join(tempDir(), 'override');

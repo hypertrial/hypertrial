@@ -7,6 +7,8 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const duke = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'));
+// Duke is a subdirectory of the Mentat checkout, so the launcher builds the checkout that holds this script.
+const mentat = dirname(duke);
 const defaultProfile = join(homedir(), 'Library/Application Support/Hypertrial Duke RC2');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const run = (cmd, args, cwd, env = {}) => execFileSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -35,7 +37,6 @@ function validateManifest(m) {
   if (m.runtime.codex !== identity.codex) fail(`Release Codex ${m.runtime.codex} does not match the Mentat identity Codex ${identity.codex}`);
 }
 function identities(m, mentat) {
-  // Duke is a subdirectory of the Mentat repository, so both sources are checked in one checkout.
   source(mentat, m.duke.commit, m.duke.tree, 'duke/pnpm-lock.yaml', m.duke.pnpmLockSha256);
   source(mentat, m.mentat.sourceCommit, m.mentat.sourceTree, 'uv.lock', m.mentat.uvLockSha256);
   if (process.versions.node !== m.runtime.node || run('pnpm', ['--version'], duke) !== m.runtime.pnpm || run('codex', ['--version'], duke) !== `codex-cli ${m.runtime.codex}`) fail('Node, pnpm or Codex version mismatch');
@@ -68,7 +69,6 @@ function buildHash(path) {
 function setup(options) {
   const manifestBytes = readFileSync(canonical(options['--manifest'], 'Manifest'));
   const m = JSON.parse(manifestBytes); validateManifest(m);
-  const mentat = canonical(options['--mentat-source'], 'Mentat source');
   const wheel = canonical(options['--wheel'], 'Wheel');
   const repo = repoPath(options['--repo']);
   const requestedProfile = absolute(options['--profile'] || defaultProfile, 'Profile');
@@ -122,7 +122,7 @@ function up(options) {
   if (hash(bytes) !== p.manifestSha256) fail('Profile manifest digest mismatch');
   p.manifest = JSON.parse(bytes.toString('utf8'));
   validateManifest(p.manifest);
-  if (p.schemaVersion !== 1 || p.duke !== duke || dirname(p.env) !== join(profile, 'environments') || !new RegExp(`^${p.manifestSha256}-[0-9a-f]{16}$`).test(basename(p.env)) || p.state !== join(profile, 'state', p.manifestSha256) || !/^[1-9]\d*$/.test(p.port) || Number(p.port) > 65535) fail('Invalid profile');
+  if (p.schemaVersion !== 1 || p.duke !== duke || p.mentat !== mentat || dirname(p.env) !== join(profile, 'environments') || !new RegExp(`^${p.manifestSha256}-[0-9a-f]{16}$`).test(basename(p.env)) || p.state !== join(profile, 'state', p.manifestSha256) || !/^[1-9]\d*$/.test(p.port) || Number(p.port) > 65535) fail('Invalid profile');
   privateDir(join(profile, 'state')); privateDir(p.state); privateDir(join(profile, 'environments')); privateDir(p.env);
   if (repoPath(p.repo) !== p.repo || canonical(p.mentat, 'Mentat source') !== p.mentat) fail('Profile path changed');
   identities(p.manifest, p.mentat);
@@ -137,7 +137,7 @@ function up(options) {
 }
 try {
   const [command, ...argv] = process.argv.slice(2);
-  if (command === 'setup') setup(args(argv, ['--manifest', '--wheel', '--mentat-source', '--repo', '--profile', '--port']));
+  if (command === 'setup') setup(args(argv, ['--manifest', '--wheel', '--repo', '--profile', '--port']));
   else if (command === 'up') up(args(argv, ['--profile']));
-  else fail('Usage: duke-local.mjs setup --manifest <path> --wheel <path> --mentat-source <path> --repo <path> [--profile <path>] [--port <port>] | up [--profile <path>]');
+  else fail('Usage: duke-local.mjs setup --manifest <path> --wheel <path> --repo <path> [--profile <path>] [--port <port>] | up [--profile <path>]');
 } catch (error) { console.error(`duke-local: ${error.message}${error.stderr ? `\n${error.stderr}` : ''}`); process.exitCode = 1; }

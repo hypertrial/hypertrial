@@ -11,11 +11,13 @@ For a private source prerelease, use the [release packet and evaluation runbook]
 For an isolated private RC2 checkout and its verified release assets, the launcher installs the pinned pair and opens a selected Git checkout with a committed HEAD. It requires the exact Node, pnpm, Python and Codex versions in the manifest, plus Git and uv. Install the pinned Python version before setup.
 
 ```sh
-node scripts/duke-local.mjs setup --manifest /absolute/path/release-pair.json --wheel /absolute/path/mentat.whl --mentat-source /absolute/path/mentat --repo /absolute/path/project
+node scripts/duke-local.mjs setup --manifest /absolute/path/release-pair.json --wheel /absolute/path/mentat.whl --repo /absolute/path/project
 node scripts/duke-local.mjs up
 ```
 
-Use the manifest's exact wheel filename. `setup` accepts `--profile /absolute/private/path` and `--port PORT` (default `4310`). Pass the same `--profile` to `up`. The default profile is `~/Library/Application Support/Hypertrial Duke RC2`, with separate state for each release manifest. `up` opens the registered project's Contract in your browser. If the browser command fails, open the single-use link printed in the terminal. Keep the terminal running and press Ctrl+C to stop Duke. Follow the runbook to prepare Docker and record the first baseline verdict. [Private release runbook](docs/private-release.md)
+The launcher builds the Duke checkout that contains it and the Mentat checkout around that. Use the manifest's exact wheel filename. `setup` accepts `--profile /absolute/private/path` and `--port PORT` (default `4310`). Pass the same `--profile` to `up`. The default profile is `~/Library/Application Support/Hypertrial Duke RC2`, with separate state for each release manifest. `up` opens the registered project's Contract in your browser. If the browser command fails, open the single-use link printed in the terminal. Keep the terminal running and press Ctrl+C to stop Duke. Follow the runbook to prepare Docker and record the first baseline verdict. [Private release runbook](docs/private-release.md)
+
+Cockpit-era state is not read: `cockpit.sqlite`, `refs/cockpit/tasks`, `cockpit/<id>` branches and journal entries with actor `cockpit_local_operator` are ignored. Start fresh with a new, empty state directory.
 
 ## Open an installed profile
 
@@ -144,3 +146,6 @@ In the Duke terminal, set `DUKE_MENTAT_SESSION_FILE` to the printed absolute
 path before running `pnpm start`, then open **Mentat Session**. See the
 [interface guide](docs/interfaces.md#mentat-session-monitoring) for file permissions
 and snapshot behavior.
+
+Duke does not check the identity of this operator-started process. Monitoring is
+read-only, and this path is replaced in M9.

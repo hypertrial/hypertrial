@@ -3,7 +3,7 @@
 .PHONY: help setup build dev run typecheck test test-e2e check verify ci smoke clean mentat
 
 help:
-	@echo 'Hypertrial Duke targets. Run from the repository root. Targets wrap the existing pnpm scripts and scripts/verify.'
+	@echo 'Hypertrial Duke targets. Run from duke/, where this Makefile lives. Targets wrap the existing pnpm scripts and scripts/verify.'
 	@echo ''
 	@echo 'Setup and build'
 	@echo '  setup        pnpm install --frozen-lockfile. Idempotent. Writes node_modules/.'
