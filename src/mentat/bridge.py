@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import (
+    audit_run,
     colima,
     decision,
     decisions,
@@ -21,10 +22,13 @@ from . import (
     image,
     service,
     verification,
+    worker_docker,
+    workspace,
 )
-from .autonomy_runtime import codex_status
+from .autonomy_runtime import GitCommandError, codex_status, git
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
+from .image_templates import TEMPLATES
 from .project import load_project
 from .project_formal import run_formal, tool_info
 from .runner import run_behavior, runner_info
@@ -34,6 +38,7 @@ PROTOCOL = 2
 ACTOR = "duke_local_operator"
 _SCOPE = {"repo", "base"}
 _CANDIDATE = _SCOPE | {"revision"}
+_TARGET_KEYS = {"workspaceId", "auditId", "obligationId"}
 _ALLOWED = {
     "initialize": {"protocol"},
     "system.status": set(),
@@ -47,10 +52,21 @@ _ALLOWED = {
     "evidence.compare": _SCOPE | {"before", "after"},
     "evidence.inspect": _SCOPE | {"runId", "revision", "contractDigest"},
     "evidence.compareScoped": {"repo", "before", "after", "acrossContracts"},
-    "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId"},
+    "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId"} | _TARGET_KEYS,
     "decision.commit": {"token", "requestId"},
     "decision.get": {"requestId"},
     "decision.list": {"kind", "subjectDigest", "limit"},
+    "workspace.create": {"operationId", "repo", "template"},
+    "workspace.get": {"workspaceId"}, "workspace.list": {"repo"},
+    "scope.get": {"workspaceId"}, "scope.save": {"workspaceId", "summary", "plan", "manifest"},
+    "audit.start": {"auditId", "workspaceId", "seconds"}, "audit.get": {"auditId"},
+    "audit.events": {"auditId", "after", "limit"}, "audit.cancel": {"auditId"},
+    "audit.result": {"auditId"}, "audit.list": {"workspaceId"},
+}
+# The keys of each S1 decision kind. reason is the only optional key.
+_S1_DECISION_KEYS = {
+    decisions.SCOPE_APPROVAL: {"kind", "workspaceId", "requestId"},
+    decisions.RULE_DECISION: {"kind", "auditId", "obligationId", "action", "reason", "requestId"},
 }
 METHODS = tuple(_ALLOWED)
 
@@ -104,7 +120,16 @@ def _export(bundle, record, manifest, out):
             stream.write(data)
 
 
-_RUNNER_KINDS = ("runner.start", "runner.image.build")
+_RUNNER_KINDS = ("runner.start", "runner.image.build", "workspace.create")
+
+
+class AuditActive(ValueError):
+    """A runner change refused while an audit is queued, running or cancel_requested. No operation is named."""
+
+    code = "conflict"
+
+    def __init__(self) -> None:
+        super().__init__("An audit is active; cancel it or wait for it to finish before changing the runner")
 
 
 class BridgeConflict(ValueError):
@@ -133,6 +158,32 @@ def _operation_transition(directory):
     with (directory / "transition.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+@contextmanager
+def _reserved(state):
+    """The reservation lock that serialises runner changes, image builds, workspace creation and audit.start."""
+    (state / "bridge-operations").mkdir(parents=True, exist_ok=True)
+    with (state / "bridge-operations" / ".reservation.lock").open("a+b") as reservation:
+        fcntl.flock(reservation, fcntl.LOCK_EX)
+        yield
+
+
+def _workspace_source(params, state):
+    """The repo and template of a workspace.create. Refuses what workspace.create refuses, before its operation exists."""
+    repo, template = _path(params, "repo").resolve(), _string(params, "template", maximum=16)
+    if template not in TEMPLATES:
+        raise ValueError("template must be rust, python or node")
+    copies = workspace.copies_root(state)
+    if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in ((repo, state), (repo, copies))):
+        raise ValueError("repo must not be inside or contain Mentat state or its copies")
+    try:
+        if Path(git(repo, "rev-parse", "--show-toplevel")).resolve() != repo:
+            raise ValueError("repo must be the root of a Git repository")
+        image.resolve_revision(repo)
+    except GitCommandError as exc:
+        raise ValueError("repo must be a Git repository with commits") from exc
+    return repo, template
 
 
 class Bridge:
@@ -166,9 +217,22 @@ class Bridge:
         return state, bundle, record, manifest
 
     def decision_prepare(self, params):
+        kind = _string(params, "kind", maximum=32)
+        if kind in _S1_DECISION_KEYS:
+            keys = _S1_DECISION_KEYS[kind]
+            if set(params) - keys or keys - {"reason"} - set(params):
+                raise ValueError("Unexpected method parameters")
+            if kind == decisions.SCOPE_APPROVAL:
+                target = {"workspaceId": _string(params, "workspaceId", maximum=64)}
+            else:
+                target = {"auditId": _string(params, "auditId", maximum=64),
+                          "obligationId": _string(params, "obligationId", maximum=256)}
+            return service.prepare(self.state_directory(), None, kind, request_id=params.get("requestId"),
+                                   action=params.get("action"), reason=params.get("reason"), target=target)
+        if _TARGET_KEYS & set(params):
+            raise ValueError("Unexpected method parameters")
         project = self.project(params)
         state = self.state_directory(project)
-        kind = _string(params, "kind", maximum=32)
         if kind in (decisions.ACCEPTANCE, decisions.REVIEW) and "revision" not in params:
             raise ValueError("revision is required for this decision kind")
         return service.prepare(
@@ -278,15 +342,35 @@ class Bridge:
                 raise BridgeConflict(f"Verification {receipt['operationId']} is in progress; "
                                      "cancel it or wait before changing the runner", receipt["operationId"])
 
+    def ensure_no_audit(self, state):
+        """Refuse a runner change while an audit is queued, running or cancel_requested. audit_run.get reconciles each one."""
+        for receipt in (state / "audits").glob("*/receipt.json"):
+            if audit_run.get(state, receipt.parent.name)["status"] in audit_run.ACTIVE:
+                raise AuditActive()
+
     @contextmanager
     def runner_change(self):
         """The one guard for every runner change, from the bridge and the CLI: holds the reservation while it runs."""
         state = self.state_directory()
-        (state / "bridge-operations").mkdir(parents=True, exist_ok=True)
-        with (state / "bridge-operations" / ".reservation.lock").open("a+b") as reservation:
-            fcntl.flock(reservation, fcntl.LOCK_EX)
+        with _reserved(state):
             self.ensure_no_runner_operation(state)
             self.ensure_no_verification(state)
+            self.ensure_no_audit(state)
+            yield
+
+    @contextmanager
+    def audit_guard(self):
+        """Entered by audit.start for its preflight and reservation: refuses while a runner-kind operation runs.
+
+        Lock order: bridge-operations/.reservation.lock, then audits/.lock, then a receipt.lock; never in reverse.
+        """
+        state = self.state_directory()
+        with _reserved(state):
+            for receipt in self.active_operations(state):
+                if receipt.get("kind") is None:
+                    raise _unreadable(receipt)
+                if receipt["kind"] in _RUNNER_KINDS:
+                    raise BridgeConflict("Wait for the runner operation to finish", receipt["operationId"])
             yield
 
     def runner_stop(self):
@@ -315,6 +399,9 @@ class Bridge:
             if type(params.get("recreate", False)) is not bool:
                 raise ValueError("recreate must be boolean")
             return None, {"kind": kind, "state": str(state), "recreate": params.get("recreate", False)}
+        if kind == "workspace.create":
+            repo, template = _workspace_source(params, state)
+            return None, {"kind": kind, "state": str(state), "repo": str(repo), "template": template}
         repo = _path(params, "repo")
         revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
         return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
@@ -329,6 +416,7 @@ class Bridge:
                 self.ensure_no_runner_operation(state)
                 if kind in _RUNNER_KINDS:
                     self.ensure_no_verification(state)
+                    self.ensure_no_audit(state)
             try:
                 directory.mkdir(mode=0o700)
                 evidence.sync_directory(directory.parent)
@@ -398,6 +486,10 @@ class Bridge:
                 outcome = {"status": "completed", "result": colima.start(recreate=scope["recreate"])}
             elif scope["kind"] == "runner.image.build":
                 outcome = {"status": "completed", "result": image.build(Path(scope["repo"]), scope["revision"])}
+            elif scope["kind"] == "workspace.create":
+                worker_docker.runner_unshared()
+                result = service.workspace_create(state, Path(scope["repo"]), scope["template"])
+                outcome = {"status": "completed", "result": result}
             else:
                 record = verification.verify(
                     Path(scope["repo"]), scope["base"], scope["revision"], None,
@@ -499,8 +591,38 @@ class Bridge:
                     "operations": self.runner_operations(self.state_directory())}
         if method == "runner.stop":
             return self.runner_stop()
-        if method in ("verification.start", "runner.start", "runner.image.build"):
+        if method in ("verification.start", "runner.start", "runner.image.build", "workspace.create"):
             return self.operation_start(params, {"verification.start": "verification"}.get(method, method))
+        if method == "workspace.get":
+            return service.workspace_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
+        if method == "workspace.list":
+            state = self.state_directory()
+            repo = _path(params, "repo") if "repo" in params else None
+            creating = [{"operationId": receipt["operationId"], "repo": receipt["scope"]["repo"]}
+                        for receipt in self.active_operations(state)
+                        if receipt.get("kind") == "workspace.create"
+                        and (repo is None or receipt["scope"]["repo"] == str(repo.resolve()))]
+            return {"workspaces": service.workspace_list(state, repo), "creating": creating}
+        if method == "scope.get":
+            return service.scope_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
+        if method == "scope.save":
+            return service.scope_save(self.state_directory(), _string(params, "workspaceId", maximum=64),
+                                      params.get("summary"), params.get("plan"), params.get("manifest"))
+        if method == "audit.start":
+            return service.audit_start(self.state_directory(), _string(params, "auditId", maximum=64),
+                                       _string(params, "workspaceId", maximum=64), params.get("seconds", 1800),
+                                       runner_guard=self.audit_guard)
+        if method == "audit.list":
+            return {"audits": service.audit_list(self.state_directory(), _string(params, "workspaceId", maximum=64))}
+        if method == "audit.get":
+            return service.audit_get(self.state_directory(), _string(params, "auditId", maximum=64))
+        if method == "audit.events":
+            return service.audit_events(self.state_directory(), _string(params, "auditId", maximum=64),
+                                        params.get("after", 0), params.get("limit", 1000))
+        if method == "audit.cancel":
+            return service.audit_cancel(self.state_directory(), _string(params, "auditId", maximum=64))
+        if method == "audit.result":
+            return service.audit_result(self.state_directory(), _string(params, "auditId", maximum=64))
         if method == "verification.cancel":
             return self.operation_cancel(params)
         if method == "operation.get":
