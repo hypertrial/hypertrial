@@ -27,7 +27,7 @@ function example(index: number) {
  const reviewNeeded = index === 0 || index === 8;
  const project: Project = {
   id: 'archive', name: 'Archive Qualification', branch: 'fixture', baseRevision: base, path: '/preview/archive', createdAt: stamp,
-  contract: {status: reviewNeeded ? 'needs-approval' : 'approved', runner:'docker', digest, claims: checks},
+  contract: {status: reviewNeeded ? 'needs-approval' : 'approved', digest, claims: checks},
  };
  const checkStatus = index === 4 ? 'incomplete' : index === 3 ? 'running' : index < 3 ? 'pending' : 'pass';
  const haveRun = index >= 4;
@@ -56,7 +56,7 @@ function example(index: number) {
  if (index === 15) attention.push({id:'integrity', projectId:project.id, taskId:task.id, kind:'incomplete', severity:'high', title:'Evidence Integrity Invalid', detail:'The fixture artifact failed its integrity check.', createdAt:stamp});
  const data: Snapshot = {
   version:1, mode:'fixture', revision:index, observation:{generation:'design-fixture', observedAt:stamp},
-  projects:[project], tasks:[task], attention, readiness:[], models:[], settings:{theme:'dark', model:'', effort:'', concurrency:1, runner:'docker'},
+  projects:[project], tasks:[task], attention, readiness:[], models:[], settings:{theme:'dark', model:'', effort:'', concurrency:1},
  };
  const detail: TaskDetail = {
   task, diff:'--- a/archive\n+++ b/archive\n- select newest record\n+ apply the first matching rule',

@@ -195,9 +195,9 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
  const navigate = useNavigate();
  const contract = project.contract;
  const scope = '/projects/' + encodeURIComponent(project.id);
- const dockerScope = !fixture && contract.runner === 'docker' && ['approved', 'needs-approval'].includes(contract.status);
+ const dockerScope = !fixture && ['approved', 'needs-approval'].includes(contract.status);
  const readiness = useQuery({
-  queryKey: ['project-readiness', project.id, project.baseRevision, contract.digest, contract.runner],
+  queryKey: ['project-readiness', project.id, project.baseRevision, contract.digest],
   queryFn: () => request<unknown>(scope + '/readiness'),
   enabled: dockerScope && !!contract.digest && !readOnly,
   retry: false,
@@ -208,7 +208,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
  const result = readiness.data;
  const valid = !!result && typeof result === 'object' && 'status' in result && ['ready', 'blocked', 'unknown'].includes(String(result.status))
   && 'base' in result && result.base === project.baseRevision && 'digest' in result && result.digest === contract.digest
-  && 'runner' in result && result.runner === contract.runner && 'detail' in result && typeof result.detail === 'string';
+  && 'detail' in result && typeof result.detail === 'string';
  const current = valid ? result as {status: 'ready' | 'blocked' | 'unknown'; detail: string} : undefined;
  const ready = dockerScope && !readOnly && !readiness.isFetching && !readiness.isError && current?.status === 'ready';
  const readinessStatus = readOnly || readiness.isError ? 'unknown' : readiness.isFetching ? 'checking' : current?.status ?? 'unknown';
@@ -218,33 +218,30 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
   : readiness.isFetching ? 'Checking the current contract scope…'
   : current?.detail ?? 'Readiness did not match the current contract scope. Check again.';
  const inFlight = tasks.find(item => item.baselineScope?.base === project.baseRevision && item.baselineScope?.digest === contract.digest
-  && item.baselineScope?.runner === contract.runner && ['queued', 'starting', 'verifying'].includes(item.status));
+  && ['queued', 'starting', 'verifying'].includes(item.status));
  const liveScope = useRef({project, readOnly}); liveScope.current = {project, readOnly};
  const reviewCurrent = () => {
   const {project: live, readOnly: offline} = liveScope.current;
   if (!review || offline) return false;
   const subject = review.subject as DecisionScope;
-  return live.path === subject.repo && live.baseRevision === subject.base && live.contract.digest === subject.contract_digest && live.contract.runner === subject.runner;
+  return live.path === subject.repo && live.baseRevision === subject.base && live.contract.digest === subject.contract_digest;
  };
  const unknown = project.unknownDecision;
  // The request leaves the dialog once Mentat is unsure whether it was recorded; Check Decision then reads the journal.
  useEffect(() => { if (review && unknown?.requestId === review.requestId) setReview(undefined); }, [review, unknown?.requestId]);
- // A host contract is checked on this host, so the consent dialog captures the base it names and Continue refuses once that changes.
- const [hostApproval, setHostApproval] = useState<string>();
- const hostApprovalStale = hostApproval !== undefined && (hostApproval !== project.baseRevision || contract.runner !== 'host');
- const prepareApproval = async (hostConsent = false, revision = project.baseRevision) => {
-  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'contract.approval', projectId: project.id, ...(hostConsent ? {hostConsent, revision} : {})});
-  if (result) { setHostApproval(undefined); setReview(result); }
+ const prepareApproval = async () => {
+  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'contract.approval', projectId: project.id});
+  if (result) setReview(result);
  };
  const reviewAction = contract.status === 'needs-approval' && <button className="button primary" disabled={busy || readOnly || !!unknown} onClick={async event => {
     opener.current = event.currentTarget;
-    if (contract.runner === 'host') setHostApproval(project.baseRevision); else await prepareApproval();
+    await prepareApproval();
    }}>Review Contract</button>;
  const baselineAction = inFlight && dockerScope ? <Link className="button primary" to={projectHref(project.id, 'assurance', inFlight.id)}>View Baseline Verification</Link>
   : (dockerScope || project.demo || !selectedTask && contract.status === 'approved') && <button
    className={'button ' + (dockerScope && contract.status === 'approved' ? 'primary' : 'secondary')}
    disabled={busy || readOnly || contract.status !== 'approved' || (dockerScope && !ready)} onClick={async () => {
-    const result = await act<{id: string}>(scope + '/baseline', dockerScope ? {base: project.baseRevision, digest: contract.digest, runner: contract.runner} : undefined);
+    const result = await act<{id: string}>(scope + '/baseline', dockerScope ? {base: project.baseRevision, digest: contract.digest} : undefined);
     if (result) navigate(projectHref(project.id, 'assurance', result.id));
    }}>Verify Baseline</button>;
  return <>
@@ -269,7 +266,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
     }}>Check Again</button>
    </div>
   </section> : <div className="console-contract-actions">
-   <span>{contract.runner === 'docker' ? 'Docker' : 'Host'}</span>
+   <span>Docker</span>
    {reviewAction}
    {baselineAction}
   </div>}
@@ -289,7 +286,6 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
     {contract.approvedSource && <div><dt>Approved By</dt><dd>{contract.approvedSource}</dd></div>}
    </dl>
   </details>
-  {hostApproval !== undefined && <Dialog title="Review on This Host?" close={() => setHostApproval(undefined)}><p className="dialog-copy">Mentat checks this contract on this host with your local account’s permissions. This consent applies to base <code>{hostApproval}</code> only.</p><ErrorNotice error={hostApprovalStale ? 'The base or runner changed. Review the contract again.' : error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setHostApproval(undefined)}>Cancel</button><button className="button primary" disabled={busy || readOnly || hostApprovalStale} onClick={() => prepareApproval(true, hostApproval)}>Continue on This Host</button></div></Dialog>}
   {review && <DecisionDialog review={review} error={error} returnFocus={opener.current} close={() => setReview(undefined)}
    unavailable={reviewCurrent() ? undefined : 'This review no longer matches the current scope. Close it and review again.'}
    confirm={async () => {

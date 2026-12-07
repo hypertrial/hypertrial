@@ -18,7 +18,7 @@ help:
 	@echo '  check        typecheck, then test. Routine gate. Needs setup.'
 	@echo '  verify       test-e2e: browser acceptance claims. With build and check, covers the scripts/verify completion gate.'
 	@echo '  ci           build, check, verify, each once. Writes packages/web/dist and runs a browser. Needs setup.'
-	@echo '  smoke        pnpm smoke: runs the mentat binary (MENTAT_BIN or mentat on PATH) against a disposable demo project with the host runner. No Codex request. Needs setup. Not part of ci.'
+	@echo '  smoke        pnpm smoke: runs the mentat binary (MENTAT_BIN or mentat on PATH) against a disposable demo project with the Docker runner. No Codex request. Needs setup. Not part of ci.'
 	@echo '  clean        Removes test-results/, playwright-report/ and packages/*/dist. Keeps output/ (retained evidence), source, node_modules, .env and state.'
 	@echo ''
 	@echo 'Omitted'

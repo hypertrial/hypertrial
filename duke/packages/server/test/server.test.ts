@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
+import { MentatError } from '../src/bridge';
 import { CodexClient } from '../src/codex';
 import { CockpitService } from '../src/service';
 import { EventEmitter } from 'node:events';
 
 const directories:string[]=[];
 // Readiness reports only a paired Mentat build, so these tests stand in for a bridge that answers initialize with the pinned identity.
-const pairedBridge=(service:CockpitService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64)}};});
+const pairedBridge=(service:CockpitService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'}};});
 function temp(){const path=mkdtempSync(join(tmpdir(),'cockpit-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
 function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat',launchToken:'test-launch-token'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
@@ -20,7 +21,7 @@ describe('local API',()=>{
   it('registers a real repository and refuses task execution without a verified sandbox',async()=>{const repo=temp();const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'});git('init');git('config','user.name','Test');git('config','user.email','test@example.com');writeFileSync(join(repo,'file'),'fixture');git('add','file');git('commit','-m','initial');const {server,req}=setup();try{const {cookie,csrf}=await login(req);const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};const response=await req('/api/v1/projects',{method:'POST',headers,body:JSON.stringify({path:repo})});expect(response.status).toBe(201);const project=await response.json() as {id:string};const task=await req('/api/v1/tasks',{method:'POST',headers,body:JSON.stringify({projectId:project.id,title:'Example',goal:'Do work'})});expect(task.status).toBe(503);expect((await task.json() as {error:string}).error).toBeTruthy();expect(server.service.all('task')).toEqual([]);expect(git('status','--porcelain').toString()).toBe('');}finally{server.close();}});
   it('authenticates readiness and rejects invalid or stale baseline scopes without saving a task',async()=>{
     const {server,req}=setup(); try {
-      const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',runner:'docker',digest,claims:[]}};
+      const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',digest,claims:[]}};
       server.service.put('project','p',project);
       vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project); pairedBridge(server.service);
       expect((await req('/api/v1/projects/p/readiness')).status).toBe(401);
@@ -28,13 +29,13 @@ describe('local API',()=>{
       expect(await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json()).toMatchObject({status:'unknown',base,digest});
       const baseline=(body:string)=>req('/api/v1/projects/p/baseline',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf},body});
       expect((await baseline(' \n ')).status).toBe(400);
-      const response=await baseline(JSON.stringify({base,digest:'c'.repeat(64),runner:'docker'}));
+      const response=await baseline(JSON.stringify({base,digest:'c'.repeat(64)}));
       expect(response.status).toBe(409);expect(server.service.all('task')).toEqual([]);
     } finally {server.close();}
   });
   it('does not report Mentat ready when the bridge is not the paired build',async()=>{
     const {server,req}=setup(); try {
-      const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',runner:'docker',digest,claims:[]}};
+      const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',digest,claims:[]}};
       server.service.put('project','p',project); vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project);
       vi.spyOn((server.service as any).bridge,'call').mockRejectedValue(new Error('Mentat bridge is not the paired build.'));
       const {cookie}=await login(req);
@@ -43,30 +44,28 @@ describe('local API',()=>{
     } finally {server.close();}
   });
   it('accepts only scoped doctor results and handles failed or malformed output',async()=>{
-    const dir=temp(), bin=join(dir,'mentat'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
-    const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',runner:'docker',digest,claims:[]}};
+    const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
+    const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
     const service=new CockpitService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
-    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
+    // The fake records its argv and refuses any flag the doctor does not accept.
+    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\nprintf '%s\\n' "$@" > '${args}'\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
-      const report={schema_version:2,status:'pass',repo,base,runner:'docker',contract_digest:digest,runtime:{},tools:{}};
+      const report={schema_version:2,status:'pass',repo,base,contract_digest:digest,runtime:{},tools:{}};
       output(report);expect(await service.projectReadiness('p')).toMatchObject({status:'ready'});
+      expect(readFileSync(args,'utf8').trim().split('\n')).toEqual(['--state',expect.stringContaining('assurance'),'doctor','--repo',repo,'--base',base,'--json']);
       output({...report,tools:{z3:{error:'missing'}}});expect(await service.projectReadiness('p')).toMatchObject({status:'blocked'});
       output({...report,contract_digest:'c'.repeat(64)});expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
       output({...report,status:'incomplete',detail:'Install Docker\nthen retry'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'blocked',detail:'Install Docker then retry'});
-      output({schema_version:2,status:'incomplete',detail:'Docker unavailable'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown', detail:expect.stringContaining('pinned verifier image')});
-      output({schema_version:2,status:'incomplete',detail:'Mentat requires a dedicated local Unix-socket Docker context'},2);
-      expect(await service.projectReadiness('p')).toMatchObject({status:'unknown',detail:expect.stringContaining('Start the dedicated Colima profile')});
-      output({schema_version:2,status:'incomplete',detail:'Pinned Docker image is unavailable. Run docker --context colima-mentat pull example.invalid/private-image'},2);
-      const imageResult=await service.projectReadiness('p');
-      expect(imageResult).toMatchObject({status:'unknown',detail:expect.stringContaining('Make the pinned verifier image available')});
-      expect(imageResult.detail).not.toContain('example.invalid');
+      output({schema_version:2,status:'incomplete',detail:'Docker unavailable'},2);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown',detail:'Mentat returned an invalid or stale readiness result.'});
+      writeFileSync(bin,'#!/bin/sh\necho "unrecognized arguments: --runner" >&2\nexit 2\n');chmodSync(bin,0o700);
+      expect(await service.projectReadiness('p')).toMatchObject({status:'unknown',detail:'unrecognized arguments: --runner'});
       writeFileSync(bin,'#!/bin/sh\nprintf broken\n');chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
     } finally {service.close();}
   });
   it('lets the active Mentat doctor clean up when Cockpit stops',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), marker=join(dir,'signal');
-    const project={id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'needs-approval',runner:'docker',digest:'b'.repeat(64),claims:[]}};
+    const project={id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     writeFileSync(bin,`#!/usr/bin/env node
 const { writeFileSync } = require('node:fs');
 const marker = ${JSON.stringify(marker)};
@@ -86,8 +85,8 @@ setInterval(() => {}, 1000);
   });
   it('returns the same in-flight baseline for simultaneous requests for the same scope',async()=>{
     const {server}=setup();
-    const service=server.service, base='a'.repeat(40), digest='b'.repeat(64), runner='docker' as const;
-    const project={id:'p',name:'Fixture',path:temp(),baseRevision:base,contract:{status:'approved',runner,digest,claims:[]}};
+    const service=server.service, base='a'.repeat(40), digest='b'.repeat(64);
+    const project={id:'p',name:'Fixture',path:temp(),baseRevision:base,contract:{status:'approved',digest,claims:[]}};
     try {
       service.put('project','p',project);
       vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
@@ -97,7 +96,7 @@ setInterval(() => {}, 1000);
         if(method==='verification.start') return {};
         throw new Error(`Unexpected ${method}`);
       });
-      const scope={base,digest,runner};
+      const scope={base,digest};
       const [first, second]=await Promise.all([service.baseline('p',scope),service.baseline('p',scope)]);
       expect(first.id).toBe(second.id);
       expect(bridge.mock.calls.filter(([method])=>method==='verification.start')).toHaveLength(1);
@@ -124,7 +123,7 @@ setInterval(() => {}, 1000);
     const mapping={schema_version:1,path:'.mentat/contract.json',claims:[{id:'active',statement:'Active',requirement_ids:['r'],gap:'Partial overlap only.',expected_outcome:{malformed:true},assumptions:'invalid'}]};
     writeFileSync(join(repo,'.mentat/project-contract-links.json'),JSON.stringify(mapping));
     writeFileSync(join(repo,'.mentat/fas.json'),JSON.stringify(fas)); git('add','.'); git('commit','-m','initial'); const base=git('rev-parse','HEAD');
-    const {server,req}=setup(); try { const {cookie}=await login(req); server.service.put('project','p',{id:'p',path:repo,baseRevision:base,contract:{runner:'host',claims:[{id:'active',statement:'Active',assumptions:[]}]}});
+    const {server,req}=setup(); try { const {cookie}=await login(req); server.service.put('project','p',{id:'p',path:repo,baseRevision:base,contract:{claims:[{id:'active',statement:'Active',assumptions:[]}]}});
       writeFileSync(join(repo,'.mentat/fas.json'),'uncommitted');
       writeFileSync(join(repo,'.mentat/project-contract-links.json'),'uncommitted');
       const response=await req(`/api/v1/projects/p/requirements?base=${base}`,{headers:{cookie}}); expect(response.status).toBe(200);
@@ -134,11 +133,11 @@ setInterval(() => {}, 1000);
   });
   it('rejects a stale acceptance when the run changes on the same candidate',async()=>{
     const {server}=setup(); try { const service=server.service; const revision='a'.repeat(40), runId='a'.repeat(32), digest='d'.repeat(64); const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId,revision,contractDigest:digest};
-      service.put('project','p',{id:'p',path:'/repo',baseRevision:revision,contract:{runner:'host',digest,claims:[]}});
+      service.put('project','p',{id:'p',path:'/repo',baseRevision:revision,contract:{digest,claims:[]}});
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance});
-      const subject={runId,manifest:'4'.repeat(64),revision,scope:{repo:'/repo',base:revision,runner:'host',contract_digest:digest},approval:{repo:'/repo',base:revision,runner:'host',contract_digest:digest,approved_at:'2026-11-26T00:00:00Z'}};
+      const subject={runId,manifest:'4'.repeat(64),revision,scope:{repo:'/repo',base:revision,contract_digest:digest},approval:{repo:'/repo',base:revision,contract_digest:digest,approved_at:'2026-11-26T00:00:00Z'}};
       const call=vi.spyOn(service.bridge,'call').mockResolvedValue({token:'token-123456789012345',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',detail:'review',expiresAt:'2999-01-01T00:00:00Z'});
-      const review=await service.prepareDecision({kind:'acceptance',taskId:'t',hostConsent:true,revision}); const task=service.get<any>('task','t'); task.assurance.runId='b'.repeat(32); service.put('task','t',task);
+      const review=await service.prepareDecision({kind:'acceptance',taskId:'t'}); const task=service.get<any>('task','t'); task.assurance.runId='b'.repeat(32); service.put('task','t',task);
       await expect(service.commitDecision(review.requestId,review.token)).rejects.toThrow('scope changed'); expect(call).toHaveBeenCalledTimes(1);
     } finally {server.close();}
   });
@@ -155,7 +154,7 @@ setInterval(() => {}, 1000);
     const {server}=setup();
     try {
       const service=server.service, revision='a'.repeat(40);
-      service.put('project','p',{id:'p',path:temp(),contract:{runner:'host'}});
+      service.put('project','p',{id:'p',path:temp(),contract:{}});
       service.put('settings','settings',{concurrency:1});
       service.put('task','occupied',{id:'occupied',status:'running'});
       const task={id:'queued',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision};
@@ -173,22 +172,22 @@ setInterval(() => {}, 1000);
     } finally {server.close();}
   });
 
-  it.each(['review', 'accepted'] as const)('restores a %s candidate after canceling queued host verification', async status => {
+  it.each(['review', 'accepted'] as const)('restores a %s candidate after canceling queued verification', async status => {
     const {server}=setup();
     try {
       const service=server.service, revision='a'.repeat(40);
-      service.put('project','p',{id:'p',path:temp(),contract:{runner:'host'}});
+      service.put('project','p',{id:'p',path:temp(),contract:{}});
       service.put('settings','settings',{concurrency:1});
       service.put('task','occupied',{id:'occupied',status:'running'});
       service.put('task','t',{id:'t',projectId:'p',status,baseRevision:revision,candidateRevision:revision});
-      await service.verify('t',true,revision);
+      await service.verify('t');
       const target=(await service.detail('t')).controlTarget!;
-      expect(service.get('verifyIntent','t')).toMatchObject({hostConsent:true,revision});
+      expect(service.get('verifyIntent','t')).toMatchObject({priorStatus:status});
       expect(await service.interrupt('t',{requestId:'cancel',expectedIdentity:target.identity})).toMatchObject({outcome:'confirmed'});
       expect(service.get('verifyIntent','t')).toBeUndefined();
       expect(service.get('task','t')).toMatchObject({status,candidateRevision:revision});
       await expect(service.verify('t')).resolves.toMatchObject({status:'queued',candidateRevision:revision});
-      expect(service.get('verifyIntent','t')).toMatchObject({hostConsent:false,revision});
+      expect(service.get('verifyIntent','t')).toMatchObject({priorStatus:status});
     } finally {server.close();}
   });
 
@@ -204,11 +203,11 @@ setInterval(() => {}, 1000);
       async start(){return {threadId:'thread',turnId:'turn'};}
       close(){}
     }
-    class FixtureBridge extends EventEmitter {async call(){return {status:'unconfigured',runner:'docker',claims:[]};} close(){}}
+    class FixtureBridge extends EventEmitter {async call(){return {status:'unconfigured',claims:[]};} close(){}}
     const service=new CockpitService({dataDir,mentatBin:'/missing/mentat',codex:FixtureCodex as any,bridge:new FixtureBridge() as any});
     try {
-      service.put('project','p',{id:'p',name:'fixture',path:repo,branch:git('branch','--show-current'),baseRevision:revision,contract:{status:'approved',runner:'docker',claims:[]}});
-      service.put('settings','settings',{model:'fixture',effort:'medium',concurrency:1,runner:'docker'});
+      service.put('project','p',{id:'p',name:'fixture',path:repo,branch:git('branch','--show-current'),baseRevision:revision,contract:{status:'approved',claims:[]}});
+      service.put('settings','settings',{model:'fixture',effort:'medium',concurrency:1});
       service.put('task','occupied',{id:'occupied',status:'running'});
       const task=await service.createTask({projectId:'p',title:'Fixture',goal:'First turn'});
       const old=(await service.detail(task.id)).controlTarget!;
@@ -243,18 +242,18 @@ setInterval(() => {}, 1000);
     try {
       const service=server.service, revision='a'.repeat(40), repo=temp(), runId='c'.repeat(32), digest='d'.repeat(64);
       const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId,revision,base:revision,contractDigest:digest,review:{status:'pending'}};
-      service.put('project','p',{id:'p',path:repo,baseRevision:revision,contract:{runner:'host',digest,claims:[]}});
+      service.put('project','p',{id:'p',path:repo,baseRevision:revision,contract:{digest,claims:[]}});
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance});
-      const scope={repo,base:revision,runner:'host',contract_digest:digest}, approval={...scope,approved_at:'2026-11-26T00:00:00Z'};
+      const scope={repo,base:revision,contract_digest:digest}, approval={...scope,approved_at:'2026-11-26T00:00:00Z'};
       const subject={runId,manifest:'4'.repeat(64),revision,scope,approval};
-      const record={kind:'project-verification',run_id:runId,revision,repo,base:revision,runner:'host',contract_digest:digest,approval};
+      const record={kind:'project-verification',run_id:runId,revision,repo,base:revision,contract_digest:digest,approval};
       vi.spyOn(service.bridge,'call').mockImplementation(async (method, params) => {
         if(method==='decision.prepare') return {token:'token-123456789012345',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',detail:'review',expiresAt:'2999-01-01T00:00:00Z'};
         if(method==='decision.commit') return {entry:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00Z',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:params?.requestId,actor:'cockpit_local_operator'}};
         if(method==='runs.get') return {assurance:{...assurance,accepted:true,acceptance:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00+00:00',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:'accepted-1',actor:'cockpit_local_operator'}},record};
         throw new Error(`Unexpected ${method}`);
       });
-      const prepared=await service.prepareDecision({kind:'acceptance',taskId:'t',hostConsent:true,revision});
+      const prepared=await service.prepareDecision({kind:'acceptance',taskId:'t'});
       await service.commitDecision(prepared.requestId,prepared.token);
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance:{...assurance,runId:'later-run',status:'fail'}});
       expect((await service.detail('t')).runHistory).toMatchObject([{runId,revision,accepted:true,acceptance:{actor:'cockpit_local_operator'}}]);
@@ -264,12 +263,160 @@ setInterval(() => {}, 1000);
   it('binds projected evidence to the exact run, candidate and project',async()=>{
     const {server}=setup(); try { const service=server.service; const revision='a'.repeat(40), base='b'.repeat(40); const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId:'run',revision};
       service.put('project','p',{id:'p',path:'/repo'}); service.put('task','t',{id:'t',projectId:'p',baseRevision:base,candidateRevision:revision,assurance});
-      const record={kind:'project-verification',run_id:'run',revision,base,repo:'/repo',status:'pass',runner:'host',artifacts:{'report.md':'digest'},tools:{z3:{version:'1',executable:'/private'}},secret:'private'};
+      const record={kind:'project-verification',run_id:'run',revision,base,repo:'/repo',status:'pass',runner:'docker',artifacts:{'report.md':'digest'},tools:{z3:{version:'1',executable:'/private'}},secret:'private'};
       const call=vi.spyOn(service.bridge,'call').mockResolvedValue({assurance,record});
-      const value=await service.evidence('t'); expect(value).toMatchObject({status:'available',record:{runner:'host',artifactNames:['report.md'],toolVersions:[{name:'z3',version:'1'}]}}); expect(JSON.stringify(value)).not.toContain('/private');
+      const value=await service.evidence('t'); expect(value).toMatchObject({status:'available',record:{runner:'docker',artifactNames:['report.md'],toolVersions:[{name:'z3',version:'1'}]}}); expect(JSON.stringify(value)).not.toContain('/private');
       call.mockResolvedValue({assurance,record:{...record,run_id:'other'}}); expect(await service.evidence('t')).toMatchObject({status:'invalid'});
       call.mockRejectedValue(new Error('unavailable')); expect(await service.evidence('t')).toMatchObject({status:'unavailable'});
     } finally {server.close();}
   });
 
+});
+
+// Setup routes stand in for the paired bridge: each test answers the methods it exercises and fails on any other.
+const bridgeAnswers=(service:CockpitService,answer:(method:string,params:any)=>unknown)=>vi.spyOn((service as any).bridge as {call(method:string,params:any):unknown},'call').mockImplementation(async(method:string,params:any)=>answer(method,params));
+const runnerStatus={state:'running',mounts:'unshared',resources:{cpu:4,memory:8,disk:60},versions:{colima:'0.10.3',docker:'29.5.2',buildx:'0.36.1'},detail:'Runner is running.',next:'none'};
+const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:true,ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus};
+describe('Setup routes',()=>{
+  it('serves system status behind the session and probes the bridge at most once per five seconds',async()=>{
+    const {server,req}=setup(); try {
+      const answer=bridgeAnswers(server.service,method=>{if(method==='system.status')return systemStatus;throw new Error(`Unexpected ${method}`);});
+      expect((await req('/api/v1/system')).status).toBe(401);
+      const {cookie}=await login(req);
+      expect(await (await req('/api/v1/system',{headers:{cookie}})).json()).toEqual(systemStatus);
+      expect(await (await req('/api/v1/system',{headers:{cookie}})).json()).toEqual(systemStatus);
+      expect(answer.mock.calls.filter(([method])=>method==='system.status')).toHaveLength(1);
+    } finally {server.close();}
+  });
+  it('starts, recreates and stops the runner through bridge operations',async()=>{
+    const {server,req}=setup(); try {
+      const calls:[string,any][]=[];
+      bridgeAnswers(server.service,(method,params)=>{calls.push([method,params]);if(method==='runner.start')return {operationId:params.operationId};if(method==='runner.stop')return runnerStatus;if(method==='operation.get')return {operationId:params.operationId,kind:'runner.start',status:'completed'};throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};
+      expect((await req('/api/v1/runner/start',{method:'POST',headers,body:JSON.stringify({recreate:'yes'})})).status).toBe(400);
+      const started=await req('/api/v1/runner/start',{method:'POST',headers,body:JSON.stringify({recreate:true})});
+      expect(started.status).toBe(202);
+      const {operationId}=await started.json() as {operationId:string};
+      expect(calls[0]).toEqual(['runner.start',{operationId,recreate:true}]);
+      expect(await (await req('/api/v1/runner/stop',{method:'POST',headers})).json()).toEqual(runnerStatus);
+      expect(calls.at(-1)?.[0]).toBe('runner.stop');
+    } finally {server.close();}
+  });
+  it('builds a project image at its base and returns a complete receipt',async()=>{
+    const {server,req}=setup(); try {
+      const base='a'.repeat(40), path=temp(), imageId=`sha256:${'c'.repeat(64)}`;
+      server.service.put('project','p',{id:'p',path,baseRevision:base,contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
+      const calls:[string,any][]=[];
+      bridgeAnswers(server.service,(method,params)=>{calls.push([method,params]);if(method==='runner.image.build')return {operationId:params.operationId};if(method==='operation.get')return {operationId:params.operationId,kind:'runner.image.build',status:'completed',result:{imageId,dockerfileSha256:'d'.repeat(64),revision:base,logTail:'Successfully built'}};throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(req);
+      const started=await req('/api/v1/projects/p/image',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf}});
+      expect(started.status).toBe(202);
+      const {operationId}=await started.json() as {operationId:string};
+      expect(calls[0]).toEqual(['runner.image.build',{operationId,repo:path,revision:base}]);
+      expect(await (await req(`/api/v1/operations/${operationId}`,{headers:{cookie}})).json()).toMatchObject({status:'completed',result:{imageId,logTail:'Successfully built'}});
+      expect((await req('/api/v1/operations/not-an-operation',{headers:{cookie}})).status).toBe(400);
+    } finally {server.close();}
+  });
+  it('reports the runner and the pinned Codex version in readiness',async()=>{
+    const {server}=setup(); try {
+      vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,sandboxSupported:true,version:'codex-cli 0.174.0',detail:'verified'});
+      bridgeAnswers(server.service,(method)=>{if(method==='initialize')return {protocol:2,instanceId:'test',mentat:systemStatus.mentat};if(method==='system.status')return {...systemStatus,runner:{...runnerStatus,state:'stopped',detail:'The runner VM is stopped.',next:'start_runner'}};throw new Error(`Unexpected ${method}`);});
+      const snapshot=await server.service.snapshot();
+      expect(snapshot.readiness).toEqual(expect.arrayContaining([
+        {id:'codex',label:'Codex',status:'ready',detail:'Signed in · pinned Codex 0.174.0',next:'none'},
+        {id:'runner',label:'Runner',status:'missing',detail:'The runner VM is stopped.',next:'start_runner'},
+      ]));
+    } finally {server.close();}
+  });
+  it('reports the runner as unknown while the bridge cannot answer',async()=>{
+    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture.'});
+    const {server}=setup(); try {
+      bridgeAnswers(server.service,(method)=>{if(method==='initialize')throw new Error('Mentat bridge is disconnected.');if(method==='system.status')throw new Error('Mentat bridge is disconnected.');throw new Error(`Unexpected ${method}`);});
+      const snapshot=await server.service.snapshot();
+      expect(snapshot.readiness.find(check=>check.id==='runner')).toEqual({id:'runner',label:'Runner',status:'unknown',detail:'Runner status is unavailable. Mentat bridge is disconnected.'});
+    } finally {server.close();}
+  });
+  it('expires the system status after five seconds and after a runner change',async()=>{
+    const {server}=setup(); try {
+      const now=vi.spyOn(Date,'now').mockReturnValue(1000);
+      const answer=bridgeAnswers(server.service,method=>{if(method==='system.status')return systemStatus;if(method==='runner.stop')return runnerStatus;throw new Error(`Unexpected ${method}`);});
+      const reads=()=>answer.mock.calls.filter(([method])=>method==='system.status').length;
+      await server.service.system(); await server.service.system();expect(reads()).toBe(1);
+      now.mockReturnValue(6000);await server.service.system();expect(reads()).toBe(2);
+      await server.service.stopRunner();await server.service.system();expect(reads()).toBe(3);
+    } finally {server.close();}
+  });
+  it('refuses Setup mutations without the CSRF token or from another origin',async()=>{
+    const {server,req}=setup(); try {
+      const answer=bridgeAnswers(server.service,()=>{throw new Error('Mentat must not be reached.');});
+      const {cookie,csrf}=await login(req);
+      for(const path of ['/api/v1/runner/start','/api/v1/runner/stop','/api/v1/projects/p/image']) {
+        expect((await req(path,{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310'}})).status).toBe(403);
+        expect((await req(path,{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf}})).status).toBe(403);
+      }
+      expect(answer).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('reports an invalid receipt as incomplete and answers only runner or image operations',async()=>{
+    const {server,req}=setup(); try {
+      const bad='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
+      bridgeAnswers(server.service,(method,params)=>{if(method==='operation.get'&&params.operationId===bad)return {operationId:bad,kind:'runner.start',status:'banana'};if(method==='operation.get'&&params.operationId===other)return {operationId:other,kind:'verification.start',status:'running'};throw new Error(`Unexpected ${method}`);});
+      const {cookie}=await login(req);
+      const incomplete=await (await req(`/api/v1/operations/${bad}`,{headers:{cookie}})).json() as {status:string;error:string};
+      expect(incomplete).toMatchObject({operationId:bad,status:'incomplete'});expect(incomplete.error).toContain('invalid operation receipt');
+      expect((await req(`/api/v1/operations/${other}`,{headers:{cookie}})).status).toBe(404);
+    } finally {server.close();}
+  });
+  it('keeps following a runner operation after a failed read',async()=>{
+    const {server}=setup(); try {
+      const listener=vi.fn(); server.service.subscribe(listener); listener.mockClear();
+      let reads=0;
+      bridgeAnswers(server.service,(method,params)=>{if(method==='runner.start')return {operationId:params.operationId};if(method==='operation.get'){reads++;if(reads===1)throw new Error('Mentat bridge restarting.');return {operationId:params.operationId,kind:'runner.start',status:'completed'};}throw new Error(`Unexpected ${method}`);});
+      await server.service.startRunner(false);
+      await vi.waitFor(()=>expect(reads).toBeGreaterThanOrEqual(2),{timeout:5000});
+      await vi.waitFor(()=>expect(listener.mock.calls.length).toBeGreaterThan(0),{timeout:2000});
+    } finally {server.close();}
+  });
+  it('attaches to the operation Mentat names when a runner start conflicts',async()=>{
+    const {server}=setup(); try {
+      const running='44444444-4444-4444-8444-444444444444';
+      const reads:string[]=[];
+      bridgeAnswers(server.service,(method,params)=>{if(method==='runner.start')throw new MentatError('A runner operation is already running.','conflict',running);if(method==='operation.get'){reads.push(params.operationId);return {operationId:running,kind:'runner.start',status:'completed'};}throw new Error(`Unexpected ${method}`);});
+      expect(await server.service.startRunner(true)).toEqual({operationId:running});
+      await vi.waitFor(()=>expect(reads).toContain(running),{timeout:3000});
+    } finally {server.close();}
+  });
+  it('does not wait on a hung runner status read and serves the last known status',async()=>{
+    const {server}=setup(); try {
+      const now=vi.spyOn(Date,'now').mockReturnValue(1000);
+      let hang=false;
+      bridgeAnswers(server.service,(method)=>{if(method==='initialize')return {protocol:2,instanceId:'test',mentat:systemStatus.mentat};if(method==='system.status'){if(hang)return new Promise(()=>{});return systemStatus;}throw new Error(`Unexpected ${method}`);});
+      const first=await server.service.snapshot();
+      expect(first.readiness.find(check=>check.id==='runner')).toMatchObject({status:'ready',next:'none'});
+      now.mockReturnValue(7000);hang=true;
+      const started=Date.now();const second=await server.service.snapshot();
+      expect(Date.now()-started).toBeLessThan(2000);
+      expect(second.readiness.find(check=>check.id==='runner')).toMatchObject({status:'ready'});
+      now.mockRestore();
+    } finally {server.close();}
+  });
+  it('stores and reads only the current settings keys',async()=>{
+    const {server,req}=setup(); try {
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};
+      expect((await req('/api/v1/settings',{method:'PATCH',headers,body:JSON.stringify({runner:'host'})})).status).toBe(400);
+      expect((await req('/api/v1/settings',{method:'PATCH',headers,body:JSON.stringify({theme:'dark'})})).status).toBe(200);
+      server.service.put('settings','settings',{theme:'light',runner:'host',model:'',effort:'',concurrency:2});
+      expect(server.service.settings()).toEqual({theme:'light',model:'',effort:'',concurrency:2});
+    } finally {server.close();}
+  });
+  it('publishes runner operation progress as revisions',async()=>{
+    const {server}=setup(); try {
+      const listener=vi.fn(); server.service.subscribe(listener); listener.mockClear();
+      bridgeAnswers(server.service,(method,params)=>{if(method==='runner.start')return {operationId:params.operationId};if(method==='operation.get')return {operationId:params.operationId,kind:'runner.start',status:'completed'};throw new Error(`Unexpected ${method}`);});
+      await server.service.startRunner(false);
+      await vi.waitFor(()=>expect(listener).toHaveBeenCalled(),{timeout:4000});
+    } finally {server.close();}
+  });
 });

@@ -9,13 +9,13 @@ This packet identifies the current `main` pair as the release candidate for priv
 | Mentat `uv.lock` SHA-256 | `327bf76a700e5ca5d09bdd3f008ba5a99c86fff129ad7c8f0be82513233c5fd2` |
 | Mentat wheel | `hypertrial_mentat-0.1.3.dev0-py3-none-any.whl` |
 | Mentat wheel SHA-256 | `fceba2cc83be958f6903858e33d57fb08d58daffbf017219f4471580d316adee` |
-| Codex CLI | 0.159.0 |
+| Codex CLI | 0.174.0 (the `codex` field of `mentat-pair.json`) |
 
 Until the owner completes the checks below and explicitly approves cutover, continue recommending the **Qualified (internal)** pair in [mentat-pairing.md](mentat-pairing.md): Cockpit `b76973438f3afe73e61fe037280c0a3c99f8b683` with Mentat `d7931bfa425163f78f3541dedb9430318799251d`. That record is historical. Preserve it and its evidence.
 
 ## Superseded: RC2 pair (2026-11-28)
 
-The RC2 pair is superseded by this release candidate. The owner decided to unify Codex on 0.159.0 for every profile and to re-pin normal mode. The RC2 values, as they stood in `scripts/release-pair.mjs` before the re-pin, are:
+The RC2 pair is superseded by this release candidate. The owner decided to unify Codex on the version pinned in `mentat-pair.json` for every profile and to re-pin normal mode. The RC2 values, as they stood in `scripts/release-pair.mjs` before the re-pin, are:
 
 | RC2 input | Value |
 | --- | --- |
@@ -25,9 +25,9 @@ The RC2 pair is superseded by this release candidate. The owner decided to unify
 | `hypertrial_mentat-0.1.2-py3-none-any.whl` SHA-256 | `a378542a2eb55b7666a3f1ff52854f27bec837e97382ce86d0c0cbdaa5f5c3fb` |
 | Codex CLI | 0.153.4 |
 
-The RC2 Cockpit commit is not recorded in this repository. `setup` and `up` now reject any manifest whose Codex pin is not 0.159.0, so an existing RC2 or 0.153.4 profile fails with `Codex must be 0.159.0 for every profile`. Do not edit its `profile.json`. Rebuild instead:
+The RC2 Cockpit commit is not recorded in this repository. `setup` and `up` now reject any manifest whose Codex pin differs from `mentat-pair.json`, so an existing RC2 or 0.153.4 profile fails with `Codex must be <pinned version> for every profile`. Do not edit its `profile.json`. Rebuild instead:
 
-1. Put Codex 0.159.0 on `PATH` and confirm `codex --version` prints `codex-cli 0.159.0`.
+1. Put the Codex version pinned in `mentat-pair.json` on `PATH` and confirm `codex --version` prints `codex-cli <pinned version>`.
 2. Check out the release commit cleanly, with no untracked files.
 3. Generate a new manifest outside the checkout: `node scripts/release-pair.mjs <full-cockpit-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json`.
 4. Run `node scripts/cockpit-local.mjs setup --manifest /private/path/release-pair.json --wheel "$MENTAT_WHEEL" --mentat-source "$MENTAT_SOURCE" --repo "$REPO" --profile /private/path/new-profile`, using a new profile path.
@@ -54,16 +54,15 @@ Use the launcher. `setup` checks source and wheel identity, installs Cockpit fro
 ### Manual install
 
 1. Obtain the source tag, manifest, and wheel from the approved private prerelease. Verify the tag against the trusted release channel and check `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` against the manifest. Check the checkout is clean and verify `shasum -a 256 pnpm-lock.yaml` against `cockpit.pnpmLockSha256`.
-2. Verify the wheel with `shasum -a 256 "$MENTAT_WHEEL"` against `mentat.wheelSha256` before installing it. Use the pinned Mentat source commit and lockfile from the manifest to install dependencies as in the [source setup](../README.md#source-setup); check its `uv.lock` SHA-256 first. Use Node 26.10.0, pnpm 10.29.3, Python 3.12.14 and Codex CLI 0.159.0. Install Cockpit with `pnpm install --frozen-lockfile` and `pnpm build`.
+2. Verify the wheel with `shasum -a 256 "$MENTAT_WHEEL"` against `mentat.wheelSha256` before installing it. Use the pinned Mentat source commit and lockfile from the manifest to install dependencies as in the [source setup](../README.md#source-setup); check its `uv.lock` SHA-256 first. Use Node 26.10.0, pnpm 10.29.3, Python 3.12.14 and the Codex CLI pinned in `mentat-pair.json`. Install Cockpit with `pnpm install --frozen-lockfile` and `pnpm build`.
 3. Set `MENTAT_BIN` to the installed wheel executable and set `COCKPIT_DATA_DIR` to a **new, empty, private directory**. Use a separate loopback `PORT` when another instance is running. Start `pnpm start` and use its single-use launch link. Use disposable projects for evaluation. Never point the prerelease at real saved state, approvals or evidence; do not overwrite or replace them.
 ### Prepare Docker
 
-Use a dedicated Colima profile with host mounts disabled, such as `colima start mentat --runtime docker --vm-type vz --mount none --cpu 4 --memory 6 --disk 20`. Verify that the guest has no host mounts. Pass the context name to `setup --docker-context` if it differs from `colima-mentat`. For a manual start, set `MENTAT_DOCKER_CONTEXT` in the service's environment. Prepare the images in that same context because Mentat runs with `--pull never`.
+Start the runner in **Setup**. Mentat's `runner start` creates the dedicated Colima profile `mentat-runner` with host mounts disabled, uses its Docker context `colima-mentat-runner`, and checks that the guest has no host mounts. Build each project image in **Setup**. Mentat runs with `--pull never`, so the images must already exist in that context. To prepare the demo image by hand:
 
 ```sh
-export MENTAT_DOCKER_CONTEXT=colima-mentat
-docker --context "$MENTAT_DOCKER_CONTEXT" pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
-docker --context "$MENTAT_DOCKER_CONTEXT" image inspect alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
+docker --context colima-mentat-runner pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
+docker --context colima-mentat-runner image inspect alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
 ```
 
 Confirm each inspected image matches its manifest digest.

@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+const probeDirs=vi.hoisted(()=>[] as string[]);
+vi.mock('node:fs/promises',async importOriginal=>{const original=await importOriginal<typeof import('node:fs/promises')>();return {...original,mkdtemp:(prefix:string,...rest:any[])=>{if(!prefix.includes('cockpit-sandbox-'))return (original.mkdtemp as any)(prefix,...rest);probeDirs.push(prefix);return Promise.reject(new Error('probe stopped'));}};});
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -24,20 +26,20 @@ describe('CodexClient',()=>{
     let finish!:(value:Awaited<ReturnType<typeof CodexClient.inspect>>)=>void;
     vi.spyOn(CodexClient,'inspect').mockReturnValue(new Promise(resolve=>{finish=resolve;}));
     const client=new CodexClient(opts()), starting=client.start('hello'); client.close();
-    finish({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});
+    finish({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});
     await expect(starting).rejects.toThrow(/closed/i); expect(fake.args).toEqual([]); expect(fake.sent).toEqual([]);
   });
   it.each([undefined, 'prior-thread'])('reports validated thread identity before starting a turn (resume: %s)',async threadId=>{
-    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});
+    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});
     const observed:any[]=[]; const onIdentity=vi.fn((identity:unknown)=>observed.push({identity,turnAlreadyStarted:fake.sent.some(m=>m.method==='turn/start')}));
     const client=new CodexClient({...opts(),threadId,onIdentity} as any); await client.start('hello');
     expect(onIdentity).toHaveBeenCalledTimes(1); expect(observed).toEqual([{identity:{threadId:threadId || 'thread'},turnAlreadyStarted:false}]);
     expect(fake.sent.some(m=>m.method==='turn/start')).toBe(true); client.close();
   });
-  it('fails closed when the native sandbox probe fails',async()=>{vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:false,detail:'sandbox denied'});const client=new CodexClient(opts());await expect(client.start('hello')).rejects.toThrow('sandbox denied');expect(fake.sent).toEqual([]);});
-  it('uses the native protocol, maps events, and never grants sandbox escalation',async()=>{vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});const options=opts(),client=new CodexClient(options);expect(await client.start('hello')).toEqual({threadId:'thread',turnId:'turn'});expect(fake.sent.find(m=>m.method==='thread/start').params.permissions).toBe('cockpit');expect(fake.sent.find(m=>m.method==='turn/start').params.effort).toBe('high');fake.child.stdout.write(JSON.stringify({method:'item/agentMessage/delta',params:{delta:'hello'}})+'\n');fake.child.stdout.write(JSON.stringify({id:77,method:'item/commandExecution/requestApproval',params:{command:'echo hi'}})+'\n');expect(options.onMessage).toHaveBeenCalledWith({role:'assistant',text:'hello'});expect(options.onRequest).toHaveBeenCalledWith(expect.objectContaining({id:'77',kind:'command'}));await expect(client.respond('77','approved')).rejects.toThrow('sandbox escalation');await client.respond('77','declined');expect(fake.sent).toContainEqual({id:77,result:{decision:'decline'}});await client.send('steer');expect(fake.sent.find(m=>m.method==='turn/steer').params.expectedTurnId).toBe('turn');fake.child.stdout.write(JSON.stringify({method:'turn/completed',params:{turn:{id:'turn',status:'completed'}}})+'\n');expect(options.onCompleted).toHaveBeenCalledWith(expect.objectContaining({status:'completed'}));client.close();});
+  it('fails closed when the native sandbox probe fails',async()=>{vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:false,detail:'sandbox denied'});const client=new CodexClient(opts());await expect(client.start('hello')).rejects.toThrow('sandbox denied');expect(fake.sent).toEqual([]);});
+  it('uses the native protocol, maps events, and never grants sandbox escalation',async()=>{vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});const options=opts(),client=new CodexClient(options);expect(await client.start('hello')).toEqual({threadId:'thread',turnId:'turn'});expect(fake.sent.find(m=>m.method==='thread/start').params.permissions).toBe('cockpit');expect(fake.sent.find(m=>m.method==='turn/start').params.effort).toBe('high');fake.child.stdout.write(JSON.stringify({method:'item/agentMessage/delta',params:{delta:'hello'}})+'\n');fake.child.stdout.write(JSON.stringify({id:77,method:'item/commandExecution/requestApproval',params:{command:'echo hi'}})+'\n');expect(options.onMessage).toHaveBeenCalledWith({role:'assistant',text:'hello'});expect(options.onRequest).toHaveBeenCalledWith(expect.objectContaining({id:'77',kind:'command'}));await expect(client.respond('77','approved')).rejects.toThrow('sandbox escalation');await client.respond('77','declined');expect(fake.sent).toContainEqual({id:77,result:{decision:'decline'}});await client.send('steer');expect(fake.sent.find(m=>m.method==='turn/steer').params.expectedTurnId).toBe('turn');fake.child.stdout.write(JSON.stringify({method:'turn/completed',params:{turn:{id:'turn',status:'completed'}}})+'\n');expect(options.onCompleted).toHaveBeenCalledWith(expect.objectContaining({status:'completed'}));client.close();});
   it('disables discovered merged configuration and verifies the launched process',async()=>{
-    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});
+    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});
     fake.initial={mcp_servers:{'server-name':{enabled:true}},plugins:{'plugin@origin':{enabled:true}}};
     fake.effective={mcp_servers:{'server-name':{enabled:false}},plugins:{'plugin@origin':{enabled:false}}};
     const client=new CodexClient(opts());await client.start('hello');
@@ -48,13 +50,13 @@ describe('CodexClient',()=>{
     client.close();
   });
   it('fails closed when a configured tool remains enabled or unknown',async()=>{
-    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});
+    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});
     fake.initial={mcp_servers:{unsafe:{enabled:true}}};fake.effective={mcp_servers:{unsafe:{}}};
     const client=new CodexClient(opts());await expect(client.start('hello')).rejects.toThrow('Could not disable');
     expect(fake.sent.some(m=>m.method==='thread/start')).toBe(false);
   });
   it('resumes the existing thread and starts a turn with explicit effort',async()=>{
-    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});
+    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});
     const client=new CodexClient({...opts(),threadId:'prior-thread'});
     expect(await client.start('follow up')).toEqual({threadId:'prior-thread',turnId:'turn'});
     expect(fake.sent.find(m=>m.method==='thread/resume').params).toMatchObject({threadId:'prior-thread',permissions:'cockpit'});
@@ -63,16 +65,16 @@ describe('CodexClient',()=>{
   });
 
   it('rejects names that cannot be represented safely by Codex dotted overrides',async()=>{
-    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.159.0',sandboxSupported:true,detail:'verified'});
+    vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:true,version:'codex-cli 0.174.0',sandboxSupported:true,detail:'verified'});
     fake.initial={mcp_servers:{'server.with.dot':{enabled:true}}};
     const client=new CodexClient(opts());await expect(client.start('hello')).rejects.toThrow('Cannot safely isolate');
     expect(fake.sent.some(m=>m.method==='thread/start')).toBe(false);
   });
 
 });
-// Layout mirrors @openai/codex@0.159.0: the bin shim lives under @openai/codex, and the
+// Layout mirrors @openai/codex@0.174.0: the bin shim lives under @openai/codex, and the
 // darwin platform package is installed under its npm alias. Vendor paths come from
-// `npm pack @openai/codex@0.159.0-darwin-<arch>` (package/vendor/<triple>/bin/codex).
+// `npm pack @openai/codex@0.174.0-darwin-<arch>` (package/vendor/<triple>/bin/codex).
 describe('findRuntime', () => {
   it.each([
     ['arm64', 'aarch64-apple-darwin'],
@@ -87,7 +89,7 @@ describe('findRuntime', () => {
     mkdirSync(join(platformRoot, 'vendor', triple, 'bin'), { recursive: true });
     mkdirSync(join(root, 'bin'));
     writeFileSync(shim, '#!/usr/bin/env node\n', { mode: 0o755 });
-    writeFileSync(join(platformRoot, 'package.json'), JSON.stringify({ name: '@openai/codex', version: `0.159.0-darwin-${arch}`, os: ['darwin'], cpu: [arch === 'arm64' ? 'arm64' : 'x64'], files: ['vendor'] }));
+    writeFileSync(join(platformRoot, 'package.json'), JSON.stringify({ name: '@openai/codex', version: `0.174.0-darwin-${arch}`, os: ['darwin'], cpu: [arch === 'arm64' ? 'arm64' : 'x64'], files: ['vendor'] }));
     writeFileSync(vendorBin, '#!/bin/sh\n', { mode: 0o755 });
     symlinkSync(shim, join(root, 'bin/codex'));
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, processArch = Object.getOwnPropertyDescriptor(process, 'arch')!, path = process.env.PATH;
@@ -107,9 +109,24 @@ describe('CodexClient version pin', () => {
     try {
       const inspection = await CodexClient.inspect();
       expect(inspection).toMatchObject({ version: 'codex-cli 0.153.4', authenticated: false, sandboxSupported: false, models: [] });
-      expect(inspection.detail).toBe('Unsupported Codex version; expected 0.159.0.');
+      expect(inspection.detail).toBe('Unsupported Codex version; expected 0.174.0.');
     } finally {
       process.env.PATH = path; Reflect.set(CodexClient, 'inspection', undefined);
+    }
+  });
+  it('runs the sandbox probe from the OS temp dir rather than /private/tmp', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-pin-')); dirs.push(root);
+    mkdirSync(join(root, 'bin'));
+    writeFileSync(join(root, 'bin/codex'), '#!/bin/sh\necho "codex-cli 0.174.0"\n', { mode: 0o755 });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, path = process.env.PATH;
+    Object.defineProperty(process, 'platform', { value: 'darwin' }); process.env.PATH = join(root, 'bin');
+    Reflect.set(CodexClient, 'inspection', undefined); probeDirs.length = 0;
+    try {
+      const inspection = await CodexClient.inspect();
+      expect(inspection.detail).toBe('probe stopped');
+      expect(probeDirs).toEqual([join(tmpdir(), 'cockpit-sandbox-')]);
+    } finally {
+      Object.defineProperty(process, 'platform', platform); process.env.PATH = path; Reflect.set(CodexClient, 'inspection', undefined);
     }
   });
 });

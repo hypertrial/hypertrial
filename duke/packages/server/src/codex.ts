@@ -7,6 +7,7 @@ import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import type { Model } from '@hypertrial/contracts';
+import { readMentatPin } from './bridge.js';
 
 const exec = promisify(execFile);
 const MAX_OUTPUT = 12_000;
@@ -42,6 +43,7 @@ function profile(cwd:string, roots:string[],runtime:Runtime) {
 }
 async function sandboxProbe(runtime:Runtime):Promise<{ok:boolean;detail:string}> {
   if(process.platform!=='darwin') return {ok:false,detail:'Restricted native sandbox is supported only on macOS.'};
+  // Keep the OS temp dir: under /private/tmp the :minimal profile can read the probe's secret (exit 11).
   const root=await mkdtemp(join(tmpdir(),'cockpit-sandbox-'));const work=join(root,'work');const secret=join(root,'secret');const git=join(work,'.git');
   const listener=createServer(socket=>socket.destroy());
   try {
@@ -103,7 +105,7 @@ export class CodexClient {
   constructor(private options:Options) {}
   private static inspection?: {expires:number; value:Promise<CodexInspection>};
   static inspect(): Promise<CodexInspection> {
-    if (!this.inspection || this.inspection.expires <= Date.now()) this.inspection = {expires: Date.now() + 30_000, value: this.inspectUncached('0.159.0')};
+    if (!this.inspection || this.inspection.expires <= Date.now()) this.inspection = {expires: Date.now() + 30_000, value: this.inspectUncached(readMentatPin().codex)};
     return this.inspection.value;
   }
   private static async inspectUncached(expectedVersion: string): Promise<CodexInspection> {

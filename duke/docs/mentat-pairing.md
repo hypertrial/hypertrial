@@ -2,9 +2,13 @@
 
 ## Current pin
 
-Cockpit pins one Mentat build in the committed `mentat-pair.json` as `{version, packageDigest}`. Run `MENTAT_BIN=<mentat executable> node scripts/pair-mentat.mjs` to write it from `mentat --version --json`. Cockpit compares the pin with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The committed file holds `UNPINNED` values until a build is paired, so the bridge refuses to start.
+Cockpit pins one Mentat build in the committed `mentat-pair.json` as `{version, packageDigest, codex}`. Run `MENTAT_BIN=<mentat executable> node scripts/pair-mentat.mjs` to write it from `mentat --version --json`. Cockpit compares the pin with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The committed file holds `UNPINNED` values until a build is paired, so the bridge refuses to start.
 
-> Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. Codex 0.159.0 is now the single pin for every profile (see the [README](../README.md#source-setup)). The records below are unchanged.
+During development, `pnpm smoke` and the `MENTAT_BIN` integration test pair with the build at `MENTAT_BIN` in memory and never write `mentat-pair.json`. The shipped server reads only the committed pin.
+
+Re-pin once, as the last step before a PR: run `MENTAT_BIN=<build> node scripts/pair-mentat.mjs`, commit `mentat-pair.json`, then run `MENTAT_BIN=<build> node scripts/pair-mentat.mjs --check --pr-body <file>`. The PR body must name the build's `packageDigest`. `scripts/verify` runs the check without `--pr-body` when `MENTAT_BIN` is set, and fails until the committed pin matches that build.
+
+> Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. The Codex version in `mentat-pair.json` is now the single pin for every profile (see the [README](../README.md#source-setup)). The records below are unchanged.
 
 **Qualified for internal use** on 2026-11-25. Cockpit work and decisions are tracked in Pad WORK-32.
 
@@ -24,7 +28,7 @@ The artifacts are retained under `dist/mentat-qualification/d7931bfa425163f78f35
 
 ## Clamp evidence
 
-Run `pnpm exec tsx scripts/smoke.mts --live-codex --docker` in Cockpit with `MENTAT_BIN` pointing at the installed wheel and `MENTAT_DOCKER_CONTEXT=colima-mentat`. The live repair used `gpt-5.6-terra` at medium effort. The scope used contract digest `f00b8041aa8afbb39d9cef6ef3081d5a73f1d477c51145152f875645900627cc`. The demo contract does not declare source-mutation qualification.
+Run `pnpm exec tsx scripts/smoke.mts --live-codex` in Cockpit with `MENTAT_BIN` pointing at the installed wheel. The live repair used `gpt-5.6-terra` at medium effort. The scope used contract digest `f00b8041aa8afbb39d9cef6ef3081d5a73f1d477c51145152f875645900627cc`. The demo contract does not declare source-mutation qualification.
 
 | Evidence | Git revision | Run | Result at verification |
 | --- | --- | --- | --- |

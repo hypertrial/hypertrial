@@ -10,21 +10,21 @@ import { MentatError, MentatNotSent, type MentatBridge } from '../../packages/se
 const dirs: string[] = [], services: CockpitService[] = [];
 afterEach(() => { services.splice(0).forEach(s => s.close()); dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })); });
 const digest = 'd'.repeat(64), runId = 'c'.repeat(32), manifest = 'e'.repeat(64);
-const hello = { protocol: 2, instanceId: 'instance', mentat: { version: '0.2.0', packageDigest: 'a'.repeat(64) } };
+const hello = { protocol: 2, instanceId: 'instance', mentat: { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.174.0' } };
 type Kind = 'contract.approval' | 'acceptance' | 'review';
 
 // A stand-in bridge that keeps a journal, so a lost commit reply can still have written its entry.
 class Bridge extends EventEmitter {
   calls: string[] = []; journal: any[] = []; prepared = new Map<string, any>(); lost = false; refuse = false; notSent = false; wrongEntry = false; hold?: Promise<void>;
   // Mentat's single-use tokens: a token is issued for one request and spent by the first commit.
-  tokens = new Map<string, { requestId: string; used: boolean }>(); runner = 'docker'; failCode?: string; failPrepare?: string;
+  tokens = new Map<string, { requestId: string; used: boolean }>(); failCode?: string; failPrepare?: string;
   async call(method: string, params: any = {}) {
     this.calls.push(method);
     if (method === 'initialize') return hello;
-    if (method === 'project.inspect') return { status: 'approved', runner: this.runner, digest, claims: [] };
+    if (method === 'project.inspect') return { status: 'approved', digest, claims: [] };
     if (method === 'decision.prepare') {
       if (this.failPrepare) throw new MentatError(this.failPrepare, 'conflict');
-      const scope = { repo: params.repo, base: params.base, runner: params.runner, contract_digest: digest };
+      const scope = { repo: params.repo, base: params.base, contract_digest: digest };
       const subject = params.kind === 'contract.approval' ? scope : { runId: params.runId, manifest, revision: params.revision, scope, approval: { ...scope, approved_at: '2026-11-26T00:00:00Z' } };
       const choice = params.kind === 'contract.approval' ? 'approve' : params.kind === 'acceptance' ? 'accept' : params.action;
       this.prepared.set(params.requestId, { kind: params.kind, subject, subjectDigest: 'f'.repeat(64), choice, ...(params.kind === 'review' ? { reason: params.reason } : {}) });
@@ -55,7 +55,7 @@ class Bridge extends EventEmitter {
       return { entry };
     }
     if (method === 'runs.get') {
-      const scope = { repo: this.repo, base: this.base, runner: this.runner, contract_digest: digest };
+      const scope = { repo: this.repo, base: this.base, contract_digest: digest };
       const review = this.journal.filter(item => item.kind === 'review').at(-1);
       return { assurance: { status: 'pass', eligible: false, accepted: this.journal.some(item => item.kind === 'acceptance'), acceptance: this.journal.find(item => item.kind === 'acceptance'), freshness: 'current', claims: [], runId, revision: this.revision, base: this.base, contractDigest: digest,
         review: { status: review?.choice === 'defer' ? 'defer' : 'pending', ...(review ? { entry: review } : {}) } },
@@ -225,22 +225,14 @@ describe('decision service', () => {
     await expect(s.prepareDecision(inputFor('contract.approval', project.id))).rejects.toMatchObject({ status: 409, message: 'Subject is already approved' });
   });
 
-  it('sends hostConsent only for a host runner, and only with consent to the reviewed revision', async () => {
-    const { s, bridge, project, } = await setup();
+  it('sends each decision subject without consent fields', async () => {
+    const { s, bridge, project } = await setup();
     const spy = vi.spyOn(bridge, 'call');
-    const prepareParams = () => spy.mock.calls.filter(([method]) => method === 'decision.prepare').map(([, params]) => params as any);
     await s.prepareDecision(inputFor('acceptance', project.id));
-    expect(prepareParams().at(-1)).toMatchObject({ hostConsent: false });
-    await expect(s.prepareDecision({ kind: 'acceptance', taskId: 't', hostConsent: true, revision: project.baseRevision })).rejects.toThrow(/only to a host runner/);
-    bridge.runner = 'host';
-    await expect(s.prepareDecision({ kind: 'contract.approval', projectId: project.id })).rejects.toThrow(/consent to this exact revision/);
-    await expect(s.prepareDecision({ kind: 'contract.approval', projectId: project.id, hostConsent: true, revision: 'f'.repeat(40) })).rejects.toThrow(/consent to this exact revision/);
-    expect(prepareParams()).toHaveLength(1);
-    await s.prepareDecision({ kind: 'contract.approval', projectId: project.id, hostConsent: true, revision: project.baseRevision });
-    expect(prepareParams().at(-1)).toMatchObject({ kind: 'contract.approval', hostConsent: true });
-    await expect(s.prepareDecision({ kind: 'acceptance', taskId: 't' })).rejects.toThrow(/consent to this exact revision/);
-    await s.prepareDecision({ kind: 'acceptance', taskId: 't', hostConsent: true, revision: project.baseRevision });
-    expect(prepareParams().at(-1)).toMatchObject({ kind: 'acceptance', hostConsent: true });
+    const prepared = spy.mock.calls.filter(([method]) => method === 'decision.prepare').map(([, params]) => params as any);
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0]).toMatchObject({ kind: 'acceptance' });
+    expect(prepared[0]).not.toHaveProperty('runner');
   });
 
   it('rejects a stale task scope before committing', async () => {

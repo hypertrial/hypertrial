@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useMatch, useNavigate, useOutletContext, useParams } from 'react-router-dom';
-import { Activity, ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
+import { Activity, ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon, Wrench } from 'lucide-react';
 import type { Project, ReadinessCheck, Settings, Snapshot } from '@hypertrial/contracts';
 import { bootstrap, getState, patch, post } from './api';
 import TaskView from './TaskView';
 import MentatSession from './MentatSession';
 import FlightBoard from './FlightBoard';
 import ProjectPanel, { projectHref } from './ProjectPanel';
+import SetupView from './SetupView';
 import { Dialog, Empty, ErrorNotice } from './ui';
 
 type Modal = 'repo' | 'task' | 'command' | null;
@@ -107,6 +108,7 @@ export default function App() {
    <nav className="main-nav" aria-label="Workspace">
     <NavLink to="/" state={{board:true}} end><Home size={17}/> Overview</NavLink>
     <NavLink to="/settings"><SettingsIcon size={17}/> Settings</NavLink>
+    <NavLink to="/setup"><Wrench size={17}/> Setup</NavLink>
     {data.mentatSessionMonitoring && <NavLink to="/mentat-session"><Activity size={17}/> Mentat Session</NavLink>}
    </nav>
    <div className="side-section">
@@ -132,6 +134,7 @@ export default function App() {
         <ChevronRight className="readiness-chevron" size={13} aria-hidden="true"/>
        </summary>
        <p>{check.detail}</p>
+       {check.next && check.next !== 'none' && <Link className="text-button" to="/setup">Open Setup</Link>}
       </details>)}
     </div>
     <div className="top-actions">
@@ -148,6 +151,7 @@ export default function App() {
     <Route path="/projects/:id" element={<ProjectPanel key={projectRoute?.params.id} data={data} act={act} busy={busy} error={error} connected={connected && !state.error} newTask={() => setModal('task')}/>}/>
     <Route path="/mentat-session" element={data.mentatSessionMonitoring ? <MentatSession/> : <Empty title="Page Not Found"><Link to="/">Return to the Board</Link></Empty>}/>
     <Route path="/settings" element={<SettingsPage settings={data.settings} models={data.models}/>}/>
+    <Route path="/setup" element={<SetupView data={data} act={act} busy={busy} error={error}/>}/>
     <Route path="*" element={<Empty title="Page Not Found"><Link to="/">Return to the Board</Link></Empty>}/>
    </Routes>
   </main>
@@ -191,10 +195,8 @@ function SettingsPage({settings,models}:{settings:Settings;models:Snapshot['mode
  const draft={...confirmed,...edits};
  const [error,setError]=useState<unknown>();
  const [saved,setSaved]=useState(false);
- const [consent,setConsent]=useState(false);
  const [saving,setSaving]=useState(false);
  const model=models.find(m=>m.id===draft.model);
- const needsConsent=draft.runner==='host' && confirmed.runner!=='host';
  const edit=(changes:Partial<Settings>)=>{
   setEdits(previous=>{
    const next={...previous,...changes};
@@ -206,7 +208,7 @@ function SettingsPage({settings,models}:{settings:Settings;models:Snapshot['mode
  };
  const save=async(e:React.FormEvent)=>{
   e.preventDefault();
-  if(saving || needsConsent && !consent) return;
+  if(saving) return;
   setSaving(true);
   setSaved(false);
   setError(undefined);
@@ -219,12 +221,11 @@ function SettingsPage({settings,models}:{settings:Settings;models:Snapshot['mode
     observation:savedAt,
    }));
    setEdits({});
-   setConsent(false);
    setSaved(true);
    await client.invalidateQueries({queryKey:['state']});
   } catch(e) { setError(e); }
   finally { setSaving(false); }
  };
- return <div className="page settings-page"><div className="eyebrow"><span className="eyebrow-line"/> Workspace</div><h1>Settings</h1><p className="page-description">Choose how Cockpit looks and runs on this machine.</p><form onSubmit={save} onChange={()=>setSaved(false)} aria-busy={saving}><fieldset className="settings-fields" disabled={saving}><section className="settings-section"><div><h2>Appearance</h2><p>Choose a theme or follow your system.</p></div><label>Theme<select aria-label="Theme" value={draft.theme} onChange={e=>edit({theme:e.target.value as Settings['theme']})}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></section><section className="settings-section"><div><h2>Task Defaults</h2><p>Defaults can be changed for each new task.</p></div><div><label>Model<select aria-label="Model" value={draft.model} onChange={e=>{const modelId=e.target.value;const effort=modelId===confirmed.model ? confirmed.effort : models.find(m=>m.id===modelId)?.defaultEffort || '';edit({model:modelId,effort});}}><option value="">{models.length ? 'Automatic' : 'Unavailable'}</option>{draft.model && !model && <option value={draft.model}>{draft.model} (unavailable)</option>}{models.map(m=><option value={m.id} key={m.id}>{m.name}</option>)}</select></label><label>Effort<select aria-label="Effort" value={draft.effort} onChange={e=>edit({effort:e.target.value})}><option value="">{models.length ? 'Model default' : 'Unavailable'}</option>{draft.effort && !model?.efforts.includes(draft.effort) && <option value={draft.effort}>{draft.effort} (unavailable)</option>}{model?.efforts.map(e=><option key={e}>{e}</option>)}</select></label><label>Concurrent tasks<input type="number" min="1" max="4" value={draft.concurrency} onChange={e=>edit({concurrency:Number(e.target.value)})}/></label></div></section><section className="settings-section"><div><h2>Verification Runner</h2><p>Choose where project checks run.</p></div><div><label>Runner<select aria-label="Runner" value={draft.runner} onChange={e=>{edit({runner:e.target.value as Settings['runner']});setConsent(false);}}><option value="docker">Docker</option><option value="host">Host machine</option></select></label>{needsConsent && <label className="check-label"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I understand verification commands will run on this host machine.</label>}</div></section><ErrorNotice error={error}/><div className="settings-save">{saved && <span role="status">Settings saved</span>}<button className="button primary" disabled={saving || needsConsent && !consent}>{saving ? 'Saving…' : 'Save Settings'}</button></div></fieldset></form></div>;
+ return <div className="page settings-page"><div className="eyebrow"><span className="eyebrow-line"/> Workspace</div><h1>Settings</h1><p className="page-description">Choose how Cockpit looks and runs on this machine.</p><form onSubmit={save} onChange={()=>setSaved(false)} aria-busy={saving}><fieldset className="settings-fields" disabled={saving}><section className="settings-section"><div><h2>Appearance</h2><p>Choose a theme or follow your system.</p></div><label>Theme<select aria-label="Theme" value={draft.theme} onChange={e=>edit({theme:e.target.value as Settings['theme']})}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></section><section className="settings-section"><div><h2>Task Defaults</h2><p>Defaults can be changed for each new task.</p></div><div><label>Model<select aria-label="Model" value={draft.model} onChange={e=>{const modelId=e.target.value;const effort=modelId===confirmed.model ? confirmed.effort : models.find(m=>m.id===modelId)?.defaultEffort || '';edit({model:modelId,effort});}}><option value="">{models.length ? 'Automatic' : 'Unavailable'}</option>{draft.model && !model && <option value={draft.model}>{draft.model} (unavailable)</option>}{models.map(m=><option value={m.id} key={m.id}>{m.name}</option>)}</select></label><label>Effort<select aria-label="Effort" value={draft.effort} onChange={e=>edit({effort:e.target.value})}><option value="">{models.length ? 'Model default' : 'Unavailable'}</option>{draft.effort && !model?.efforts.includes(draft.effort) && <option value={draft.effort}>{draft.effort} (unavailable)</option>}{model?.efforts.map(e=><option key={e}>{e}</option>)}</select></label><label>Concurrent tasks<input type="number" min="1" max="4" value={draft.concurrency} onChange={e=>edit({concurrency:Number(e.target.value)})}/></label></div></section><ErrorNotice error={error}/><div className="settings-save">{saved && <span role="status">Settings saved</span>}<button className="button primary" disabled={saving}>{saving ? 'Saving…' : 'Save Settings'}</button></div></fieldset></form></div>;
 }
 function CommandDialog({data,close,go,action}:{data:Snapshot;close:()=>void;go:(path:string,board?:boolean)=>void;action:(m:Modal)=>void}) { const [query,setQuery]=useState(''); const items=[{label:'Overview',run:()=>go('/',true)},{label:'Settings',run:()=>go('/settings')},{label:'Add Repository',run:()=>action('repo')},...(data.projects.length ? [{label:'New Task',run:()=>action('task')}] : []),...data.projects.map(p=>({label:p.name,run:()=>go('/projects/'+p.id)})),...data.tasks.map(t=>({label:t.title,run:()=>go('/tasks/'+t.id)}))].filter(x=>x.label.toLowerCase().includes(query.toLowerCase())); return <Dialog title="Jump To" close={close}><div className="command-search"><Search size={18}/><input aria-label="Search projects, tasks, and actions" autoFocus data-autofocus value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search projects, tasks, and actions" onKeyDown={e=>{if(e.key==='Enter')items[0]?.run();}}/></div><div className="command-results">{items.map((item,i)=><button key={i} onClick={item.run}>{item.label}<ChevronRight size={15}/></button>)}{!items.length && <p>No matches found.</p>}</div><div className="command-hint">Press Enter to open the first result <kbd>esc</kbd> to close</div></Dialog>; }

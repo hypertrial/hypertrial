@@ -23,10 +23,11 @@ function checkout(dir: string, files: Record<string, string>): string {
   return git(dir, 'rev-parse', 'HEAD');
 }
 
-// A Cockpit-shaped checkout whose release-pair.mjs is the given source.
+// A Cockpit-shaped checkout whose release-pair.mjs is the given source. The Codex version comes from its committed pair.
+const pairBytes = readFileSync(resolve('mentat-pair.json'), 'utf8');
 function cockpitFixture(source: string) {
   const dir = tmp('release-pair-');
-  const commit = checkout(dir, { 'scripts/release-pair.mjs': source, 'pnpm-lock.yaml': lockBytes });
+  const commit = checkout(dir, { 'scripts/release-pair.mjs': source, 'pnpm-lock.yaml': lockBytes, 'mentat-pair.json': pairBytes });
   const run = (...argv: string[]) => spawnSync(process.execPath, [join(dir, 'scripts/release-pair.mjs'), ...argv], { encoding: 'utf8' });
   return { dir, commit, run };
 }
@@ -65,7 +66,7 @@ test.skipIf(!placeholdersPending)('normal mode refuses the placeholder Mentat pi
   assert.match(result.stderr, /Mentat pins are still placeholders \(MENTAT_COMMIT/);
 });
 
-test('normal mode records the pinned Mentat main pair and Codex 0.159.0', () => {
+test('normal mode records the pinned Mentat main pair and the Codex version from mentat-pair.json', () => {
   const wheelBytes = 'pinned wheel';
   const pins: Record<string, string> = {
     MENTAT_COMMIT: 'a'.repeat(40), MENTAT_TREE: 'b'.repeat(40), MENTAT_UV_LOCK_SHA256: sha256('mentat lock'),
@@ -83,7 +84,7 @@ test('normal mode records the pinned Mentat main pair and Codex 0.159.0', () => 
   assert.equal(manifest.cockpit.commit, cockpit.commit);
   assert.equal(manifest.cockpit.pnpmLockSha256, sha256(lockBytes));
   assert.deepEqual(manifest.mentat, { sourceCommit: pins.MENTAT_COMMIT, sourceTree: pins.MENTAT_TREE, uvLockSha256: pins.MENTAT_UV_LOCK_SHA256, wheel: pins.MENTAT_WHEEL, wheelSha256: pins.MENTAT_WHEEL_SHA256 });
-  assert.equal(manifest.runtime.codex, '0.159.0');
+  assert.equal(manifest.runtime.codex, JSON.parse(pairBytes).codex);
   const wrong = cockpit.run(cockpit.commit, wheelFile(pins.MENTAT_WHEEL, 'wrong wheel'));
   assert.notEqual(wrong.status, 0); assert.equal(wrong.stdout, ''); assert.match(wrong.stderr, /SHA-256 mismatch/);
 });

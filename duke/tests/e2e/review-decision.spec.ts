@@ -4,7 +4,7 @@ import { base, project, revision, snapshot, task } from '../fixtures/ui';
 test('requires a reason and displays the exact run before deferring', async ({ page }) => {
  const runId='d'.repeat(32), digest='e'.repeat(64);
  const current={...task, assurance:{...task.assurance, revision, runId, contractDigest:digest, freshness:'current', review:{status:'pending'}}};
- const scope={repo:project.path,base,runner:'docker',contract_digest:digest};
+ const scope={repo:project.path,base,contract_digest:digest};
  let commits=0;
  await page.addInitScript(() => { class Events { onopen?:()=>void; constructor(){setTimeout(()=>this.onopen?.(),0);} close(){} } Object.defineProperty(window,'EventSource',{value:Events}); });
  await page.route('**/api/v1/**', async route => {

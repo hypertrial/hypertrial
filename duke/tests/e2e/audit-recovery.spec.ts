@@ -1,52 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { detail, mock, snapshot } from '../fixtures/ui';
 
-for (const revertRunner of [false, true]) test(`a stale settings tab preserves the host runner when its runner was ${revertRunner ? 'reverted' : 'untouched'}`, async ({ context }) => {
-  const stale = await context.newPage();
-  const other = await context.newPage();
-  let settings = { ...snapshot.settings };
-  const patches: Record<string, unknown>[] = [];
-  const observed: string[] = [];
-  for (const page of [stale, other]) {
-    await page.route('**/api/v1/**', async route => {
-      const path = new URL(route.request().url()).pathname;
-      if (path.endsWith('/events')) return route.abort();
-      if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'fixture' } });
-      if (path.endsWith('/state')) {
-        if (page === stale) observed.push(settings.runner);
-        return route.fulfill({ json: { ...snapshot, settings } });
-      }
-      if (path.endsWith('/settings') && route.request().method() === 'PATCH') {
-        const values = route.request().postDataJSON();
-        patches.push(values);
-        settings = { ...settings, ...values };
-        return route.fulfill({ json: settings });
-      }
-      return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
-    });
-  }
-  await stale.clock.install();
-  await stale.goto('/settings');
-  await stale.getByLabel('Theme').selectOption('light');
-  if (revertRunner) {
-    await stale.getByLabel('Runner').selectOption('host');
-    await stale.getByLabel('Runner').selectOption('docker');
-  }
-  await other.goto('/settings');
-  await other.getByLabel('Runner').selectOption('host');
-  const save = other.getByRole('button', { name: 'Save Settings' });
-  await expect(save).toBeDisabled();
-  await other.getByRole('checkbox').check();
-  await save.click();
-  await expect.poll(() => settings.runner).toBe('host');
-  await stale.clock.runFor(12000);
-  await expect.poll(() => observed).toContain('host');
-  await stale.getByRole('button', { name: 'Save Settings' }).click();
-  await expect.poll(() => patches.length).toBe(2);
-  expect(patches[1]).toEqual({ theme: 'light' });
-  expect(settings.runner).toBe('host');
-});
-
 test('saved settings stay visible after refresh fails and remain out of later patches', async ({ page }) => {
   let settings = { ...snapshot.settings };
   let refreshFailed = false;
@@ -69,21 +23,20 @@ test('saved settings stay visible after refresh fails and remain out of later pa
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
   });
   await page.goto('/settings');
-  await page.getByLabel('Runner').selectOption('host');
-  await page.getByRole('checkbox').check();
+  await page.getByLabel('Theme').selectOption('light');
   const save = page.getByRole('button', { name: 'Save Settings' });
   await save.click();
   await expect(page.getByText('Workspace data may be stale.')).toBeVisible();
   await expect(page.getByText('Settings saved')).toBeVisible();
-  await expect(page.getByLabel('Runner')).toHaveValue('host');
-  await page.getByLabel('Theme').selectOption('light');
+  await expect(page.getByLabel('Theme')).toHaveValue('light');
+  await page.getByLabel('Theme').selectOption('system');
   await save.click();
-  await expect.poll(() => patches).toEqual([{ runner: 'host' }, { theme: 'light' }]);
+  await expect.poll(() => patches).toEqual([{ theme: 'light' }, { theme: 'system' }]);
   await expect(page.getByRole('button', { name: 'Save Settings' })).toBeEnabled();
-  settings.runner = 'docker';
+  settings.theme = 'dark';
   refreshFailed = false;
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-  await expect(page.getByLabel('Runner')).toHaveValue('docker');
+  await expect(page.getByLabel('Theme')).toHaveValue('dark');
 });
 
 test('a refreshed summary keeps later pages pinned to their original snapshot', async ({ page }) => {
