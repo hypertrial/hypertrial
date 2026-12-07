@@ -9,6 +9,8 @@ import { CockpitService } from '../src/service';
 import { EventEmitter } from 'node:events';
 
 const directories:string[]=[];
+// Readiness reports only a paired Mentat build, so these tests stand in for a bridge that answers initialize with the pinned identity.
+const pairedBridge=(service:CockpitService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64)}};});
 function temp(){const path=mkdtempSync(join(tmpdir(),'cockpit-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
 function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat',launchToken:'test-launch-token'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
@@ -20,7 +22,7 @@ describe('local API',()=>{
     const {server,req}=setup(); try {
       const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',runner:'docker',digest,claims:[]}};
       server.service.put('project','p',project);
-      vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project);
+      vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project); pairedBridge(server.service);
       expect((await req('/api/v1/projects/p/readiness')).status).toBe(401);
       const {cookie,csrf}=await login(req);
       expect(await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json()).toMatchObject({status:'unknown',base,digest});
@@ -30,10 +32,20 @@ describe('local API',()=>{
       expect(response.status).toBe(409);expect(server.service.all('task')).toEqual([]);
     } finally {server.close();}
   });
+  it('does not report Mentat ready when the bridge is not the paired build',async()=>{
+    const {server,req}=setup(); try {
+      const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',runner:'docker',digest,claims:[]}};
+      server.service.put('project','p',project); vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project);
+      vi.spyOn((server.service as any).bridge,'call').mockRejectedValue(new Error('Mentat bridge is not the paired build.'));
+      const {cookie}=await login(req);
+      const body=await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json();
+      expect(body.status).toBe('blocked'); expect(body.detail).toMatch(/not the paired build/);
+    } finally {server.close();}
+  });
   it('accepts only scoped doctor results and handles failed or malformed output',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',runner:'docker',digest,claims:[]}};
-    const service=new CockpitService({dataDir:temp(),mentatBin:bin});
+    const service=new CockpitService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
@@ -62,7 +74,7 @@ process.on('SIGINT', () => { writeFileSync(marker, 'interrupted'); process.exit(
 writeFileSync(marker, 'started');
 setInterval(() => {}, 1000);
 `,{mode:0o700});
-    const service=new CockpitService({dataDir:temp(),mentatBin:bin});
+    const service=new CockpitService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const readiness=service.projectReadiness('p');
@@ -81,7 +93,7 @@ setInterval(() => {}, 1000);
       vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const bridge=vi.spyOn(service.bridge,'call').mockImplementation(async method=>{
         if(method==='project.inspect') return project.contract;
-        if(method==='initialize') return {version:1,instanceId:'fixture'};
+        if(method==='initialize') return {protocol:2,instanceId:'fixture',mentat:{version:'test',packageDigest:'a'.repeat(64)}};
         if(method==='verification.start') return {};
         throw new Error(`Unexpected ${method}`);
       });
@@ -120,13 +132,14 @@ setInterval(() => {}, 1000);
       expect((await req(`/api/v1/projects/p/requirements?base=${'b'.repeat(40)}`,{headers:{cookie}})).status).toBe(409);
     } finally {server.close();}
   });
-  it('rejects a stale acceptance token when the run changes on the same candidate',async()=>{
-    const {server}=setup(); try { const service=server.service; const revision='a'.repeat(40); const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId:'run1',revision};
-      service.put('project','p',{id:'p',path:'/repo',baseRevision:revision,contract:{runner:'host',digest:'digest',claims:[]}});
+  it('rejects a stale acceptance when the run changes on the same candidate',async()=>{
+    const {server}=setup(); try { const service=server.service; const revision='a'.repeat(40), runId='a'.repeat(32), digest='d'.repeat(64); const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId,revision,contractDigest:digest};
+      service.put('project','p',{id:'p',path:'/repo',baseRevision:revision,contract:{runner:'host',digest,claims:[]}});
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance});
-      const call=vi.spyOn(service.bridge,'call').mockResolvedValue({token:'token-123456789012345',kind:'acceptance',scope:{repo:'/repo',base:revision,revision,digest:'digest',runner:'host'},detail:'review',expiresAt:'2999-01-01T00:00:00Z'});
-      const review=await service.prepare('acceptance','t'); const task=service.get<any>('task','t'); task.assurance.runId='run2'; service.put('task','t',task);
-      await expect(service.decide('acceptance','t',review.token)).rejects.toThrow('run changed'); expect(call).toHaveBeenCalledTimes(1);
+      const subject={runId,manifest:'4'.repeat(64),revision,scope:{repo:'/repo',base:revision,runner:'host',contract_digest:digest},approval:{repo:'/repo',base:revision,runner:'host',contract_digest:digest,approved_at:'2026-11-26T00:00:00Z'}};
+      const call=vi.spyOn(service.bridge,'call').mockResolvedValue({token:'token-123456789012345',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',detail:'review',expiresAt:'2999-01-01T00:00:00Z'});
+      const review=await service.prepareDecision({kind:'acceptance',taskId:'t',hostConsent:true,revision}); const task=service.get<any>('task','t'); task.assurance.runId='b'.repeat(32); service.put('task','t',task);
+      await expect(service.commitDecision(review.requestId,review.token)).rejects.toThrow('scope changed'); expect(call).toHaveBeenCalledTimes(1);
     } finally {server.close();}
   });
 
@@ -228,16 +241,23 @@ setInterval(() => {}, 1000);
   it('keeps the accepted historical run when a later verification replaces the current result', async()=>{
     const {server}=setup();
     try {
-      const service=server.service, revision='a'.repeat(40), repo=temp();
-      const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId:'original-run',revision};
-      service.put('project','p',{id:'p',path:repo,baseRevision:revision,contract:{runner:'host',digest:'digest',claims:[]}});
+      const service=server.service, revision='a'.repeat(40), repo=temp(), runId='c'.repeat(32), digest='d'.repeat(64);
+      const assurance={status:'pass',eligible:true,accepted:false,freshness:'current',claims:[],runId,revision,base:revision,contractDigest:digest,review:{status:'pending'}};
+      service.put('project','p',{id:'p',path:repo,baseRevision:revision,contract:{runner:'host',digest,claims:[]}});
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance});
-      const review={token:'token-123456789012345',kind:'acceptance',scope:{repo,base:revision,revision,digest:'digest',runner:'host'},detail:'review',expiresAt:'2999-01-01T00:00:00Z'};
-      vi.spyOn(service.bridge,'call').mockResolvedValueOnce(review).mockResolvedValueOnce({accepted:true,assurance:{...assurance,accepted:true,acceptanceSource:'cockpit_local_operator'}});
-      await service.prepare('acceptance','t');
-      await service.decide('acceptance','t',review.token);
+      const scope={repo,base:revision,runner:'host',contract_digest:digest}, approval={...scope,approved_at:'2026-11-26T00:00:00Z'};
+      const subject={runId,manifest:'4'.repeat(64),revision,scope,approval};
+      const record={kind:'project-verification',run_id:runId,revision,repo,base:revision,runner:'host',contract_digest:digest,approval};
+      vi.spyOn(service.bridge,'call').mockImplementation(async (method, params) => {
+        if(method==='decision.prepare') return {token:'token-123456789012345',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',detail:'review',expiresAt:'2999-01-01T00:00:00Z'};
+        if(method==='decision.commit') return {entry:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00Z',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:params?.requestId,actor:'cockpit_local_operator'}};
+        if(method==='runs.get') return {assurance:{...assurance,accepted:true,acceptance:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00+00:00',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:'accepted-1',actor:'cockpit_local_operator'}},record};
+        throw new Error(`Unexpected ${method}`);
+      });
+      const prepared=await service.prepareDecision({kind:'acceptance',taskId:'t',hostConsent:true,revision});
+      await service.commitDecision(prepared.requestId,prepared.token);
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance:{...assurance,runId:'later-run',status:'fail'}});
-      expect((await service.detail('t')).runHistory).toMatchObject([{runId:'original-run',revision,accepted:true,acceptanceSource:'cockpit_local_operator'}]);
+      expect((await service.detail('t')).runHistory).toMatchObject([{runId,revision,accepted:true,acceptance:{actor:'cockpit_local_operator'}}]);
     } finally {server.close();}
   });
 

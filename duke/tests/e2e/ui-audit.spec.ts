@@ -120,7 +120,7 @@ test('all sidebar projects remain reachable with larger text', async ({ page }) 
 
 test('approval errors stay inside the dialog and focus returns to its opener',async({page})=>{
  await mock(page,{...snapshot,projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,status:'needs-approval',digest:'digest'}}]});
- await page.route('**/approval/prepare',r=>r.fulfill({json:{token:'fixture-review',kind:'approval',scope:{repo:'/tmp/clamp',base:'a'.repeat(40),digest:'digest',runner:'docker'},detail:'Review exact inputs',expiresAt:'2099-01-01T00:00:00Z',artifacts:[{path:'contract.json',content:'fixture'}]}}));
+ await page.route('**/decisions/prepare',r=>r.fulfill({json:{token:'fixture-review',requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base: 'a'.repeat(40), runner: 'docker', contract_digest: 'digest' },detail:'Review exact inputs',expiresAt:'2099-01-01T00:00:00Z',artifacts:[{path:'contract.json',content:'fixture'}]}}));
  await page.goto('/projects/p1');const opener=page.getByRole('button',{name:'Review Contract',exact:true});await opener.click();const dialog=page.getByRole('dialog');await dialog.getByText('Verification Inputs (1 file)',{exact:true}).click();await dialog.getByText('contract.json',{exact:true}).click();await expect(dialog.getByText('fixture',{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Approve Contract',exact:true}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.screenshot({path:'output/ui-fix/after-approval-error.png'});await page.keyboard.press('Escape');await expect(opener).toBeFocused();
 });
 
@@ -130,11 +130,10 @@ test('a delayed contract review stays scoped to the project that opened it', asy
   await mock(page, { ...snapshot, projects: [first, second] });
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
-  await page.route('**/projects/p1/approval/prepare', async route => {
+  await page.route('**/decisions/prepare', async route => {
     await pending;
     await route.fulfill({ json: {
-      token: 'fixture-review', kind: 'approval',
-      scope: { repo: first.path, base: first.baseRevision, digest: 'digest', runner: 'docker' },
+      token: 'fixture-review', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: first.path, base: first.baseRevision, runner: 'docker', contract_digest: 'digest' },
       detail: 'Review exact inputs', expiresAt: '2099-01-01T00:00:00Z',
       artifacts: [{ path: 'contract.json', content: 'First project contract' }],
     } });
@@ -151,14 +150,13 @@ test('a delayed contract review stays scoped to the project that opened it', asy
 
 test('a long approval error leaves its details and dismiss action reachable', async ({ page }) => {
   await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest' } }] });
-  await page.route('**/approval/prepare', route => route.fulfill({ json: {
-    token: 'fixture-review', kind: 'approval',
-    scope: { repo: '/tmp/clamp', base: 'a'.repeat(40), digest: 'digest', runner: 'docker' },
+  await page.route('**/decisions/prepare', route => route.fulfill({ json: {
+    token: 'fixture-review', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base: 'a'.repeat(40), runner: 'docker', contract_digest: 'digest' },
     detail: 'Review exact inputs', expiresAt: '2099-01-01T00:00:00Z',
     artifacts: [{ path: 'contract.json', content: 'fixture' }],
   } }));
   const message = 'Could not write the approval record at /tmp/' + 'workspace-directory/'.repeat(47);
-  await page.route('**/approval', route => route.fulfill({ status: 500, json: { error: message } }));
+  await page.route('**/decisions/commit', route => route.fulfill({ status: 500, json: { error: message } }));
   await page.goto('/projects/p1');
   await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
   await page.setViewportSize({ width: 360, height: 540 });
@@ -179,14 +177,14 @@ test('a long approval error leaves its details and dismiss action reachable', as
 
 test('approval keeps the host warning and incomplete-input refusal visible before opening files', async ({ page }) => {
   await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest', runner: 'host' } }] });
-  await page.route('**/approval/prepare', route => route.fulfill({ json: {
-    token: 'fixture-review', kind: 'approval',
-    scope: { repo: '/tmp/clamp', base: 'a'.repeat(40), digest: 'digest', runner: 'host' },
+  await page.route('**/decisions/prepare', route => route.fulfill({ json: {
+    token: 'fixture-review', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base: 'a'.repeat(40), runner: 'host', contract_digest: 'digest' },
     detail: 'Review exact inputs', expiresAt: '2099-01-01T00:00:00Z',
     artifacts: [{ path: 'contract.json', content: 'partial file', truncated: true }],
   } }));
   await page.goto('/projects/p1');
   await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Review on This Host?' }).getByRole('button', { name: 'Continue on This Host' }).click();
   const dialog = page.getByRole('dialog', { name: 'Review Contract' });
   await expect(dialog.getByText(/Host.*local account’s permissions/)).toBeVisible();
   await expect(dialog.getByRole('alert')).toHaveText('Complete verification inputs are required to approve this contract.');
@@ -198,9 +196,8 @@ test('a long input scrolls inside the approval review without moving its actions
   await page.setViewportSize({ width: 1200, height: 620 });
   await mock(page, { ...snapshot, projects: [{ ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, status: 'needs-approval', digest: 'digest' } }] });
   const file = { path: '.mentat/' + 'long-file-name'.repeat(10) + '.py', content: 'verify()\n'.repeat(200) };
-  await page.route('**/approval/prepare', route => route.fulfill({ json: {
-    token: 'fixture-review', kind: 'approval',
-    scope: { repo: '/tmp/clamp', base: 'a'.repeat(40), digest: 'digest', runner: 'docker' },
+  await page.route('**/decisions/prepare', route => route.fulfill({ json: {
+    token: 'fixture-review', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base: 'a'.repeat(40), runner: 'docker', contract_digest: 'digest' },
     detail: 'Review exact inputs', expiresAt: '2099-01-01T00:00:00Z', artifacts: [
       file,
       { path: '.mentat/contract.json', content: '{}' },
@@ -234,9 +231,9 @@ test('recovery confirmation resets on every opening',async({page})=>{
 test('host verification and acceptance failures remain readable inside their reviews',async({page})=>{
  const task={...snapshot.tasks[0],assurance:{...snapshot.tasks[0].assurance,status:'pass',freshness:'current',revision:snapshot.tasks[0].candidateRevision,eligible:true,runId:'d'.repeat(32)}};
  await mock(page,{...snapshot,tasks:[task],projects:[{...snapshot.projects[0],contract:{...snapshot.projects[0].contract,runner:'host',digest:'digest'}}]});await page.route('**/api/v1/tasks/t1?*',r=>r.fulfill({json:{...detail,task}}));
- await page.route('**/accept/prepare',r=>r.fulfill({json:{token:'fixture-review',kind:'acceptance',scope:{repo:'/tmp/clamp',base:task.baseRevision,revision:task.candidateRevision,digest:'digest',runner:'host'},expiresAt:'2099-01-01T00:00:00Z'}}));
+ await page.route('**/decisions/prepare',r=>r.fulfill({json:{token:'fixture-review',requestId:'request-1',kind:'acceptance',choice:'accept',subjectDigest:'acceptance-digest',subject:{runId:task.assurance.runId,manifest:'4'.repeat(64),revision:task.candidateRevision,scope:{repo:'/tmp/clamp',base:task.baseRevision,runner:'host',contract_digest:'digest'},approval:{repo:'/tmp/clamp',base:task.baseRevision,runner:'host',contract_digest:'digest',approved_at:'2099-01-01T00:00:00Z'}},expiresAt:'2099-01-01T00:00:00Z'}}));
  await page.goto('/tasks/t1');await page.getByRole('tab',{name:'Evidence',exact:true}).click();await page.getByRole('button',{name:'Verify Candidate'}).click();let dialog=page.getByRole('dialog');await expect(dialog.getByText(task.candidateRevision,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Run Host Verification'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');await page.keyboard.press('Escape');
- await page.getByRole('button',{name:'Review Acceptance'}).click();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Accept Candidate'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
+ await page.getByRole('button',{name:'Review Acceptance'}).click();await page.getByRole('dialog',{name:'Review on This Host?'}).getByRole('button',{name:'Continue on This Host'}).click();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:'Accept Candidate'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');
 });
 test('workspace cleanup keeps failure feedback and preserved path in the confirmation',async({page})=>{
  const task={...snapshot.tasks[0],archived:true,worktreePath:'/tmp/preserved-worktree'};await mock(page,{...snapshot,tasks:[task]});await page.route('**/api/v1/tasks/t1?*',r=>r.fulfill({json:{...detail,task}}));await page.goto('/tasks/t1');await page.getByText('Details',{exact:true}).click();await page.getByRole('button',{name:'Clean Workspace'}).click();const dialog=page.getByRole('dialog');await expect(dialog.getByText(task.worktreePath,{exact:true})).toBeVisible();await dialog.getByRole('button',{name:'Remove Clean Workspace'}).click();await expect(dialog.getByRole('alert')).toHaveText('Simulated request failure');

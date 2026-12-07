@@ -1,5 +1,9 @@
 # Internal Mentat and Cockpit pairing
 
+## Current pin
+
+Cockpit pins one Mentat build in the committed `mentat-pair.json` as `{version, packageDigest}`. Run `MENTAT_BIN=<mentat executable> node scripts/pair-mentat.mjs` to write it from `mentat --version --json`. Cockpit compares the pin with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The committed file holds `UNPINNED` values until a build is paired, so the bridge refuses to start.
+
 > Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. Codex 0.159.0 is now the single pin for every profile (see the [README](../README.md#source-setup)). The records below are unchanged.
 
 **Qualified for internal use** on 2026-11-25. Cockpit work and decisions are tracked in Pad WORK-32.
@@ -89,31 +93,13 @@ local build and disposable test state.
 | --- | --- |
 | Cockpit full gate | Typecheck, production build, 80 unit and integration tests, and 52 browser tests passed. |
 | Clamp, live Codex and Docker | The baseline reported a violation. Codex repaired the disposable app, Cockpit captured the candidate, and Mentat verified, accepted, and exported it. Accepted run `fb3efcdc753b48348b8e5cf11ebf9406`. |
-| Titanic, Docker | The fixture commit `3c1504343f40eb1201c4bc1297186dc9e4ab937e` aligned requirements to the four active claims without changing the contract file. All 11 Z3 checks, five behavior checks, and ten source qualifications passed. |
-| Titanic acceptance | Run `99e96c22ba5c419facaa463152a394d7` was accepted and exported in the disposable workspace. Contract digest `595330bd0932a89839f6d34fa467006ff7643fd76155582ab8cf0ee8aa53c2e0`. Manifest SHA-256 `e5e90f24e337060329f0f92447d828935e7412a605e621cdbccb54572779ffa4`. |
 | Production browser pilot | Navigated all seven project views at 1440 × 900, 1280 × 800 and 320 CSS px. Inspected the contract at actual 200% Chromium zoom. During a real bridge outage, the inspector retained immutable provenance and withheld current applicability. Restored the bridge and downloaded the accepted evidence. |
-| Saved state | The prior source, redesign and rollback all loaded the same saved Titanic project, run and acceptance from a copied workspace. |
 
-The Titanic digest is scoped to its fixture checkout and review base. The
-operator must review the digest for the real registered checkout after the
-metadata commit advances its branch. The current bridge does not supply
+The current bridge does not supply
 separate formal execution locations. Screen-reader usability and later
 assurance and monitoring phases remain outside this qualification.
 
 ### Review Follow-Up
-
-The review moved the Titanic links to `.mentat/project-contract-links.json`
-and completed the surface inventory using unexamined entries. The installed
-Mentat autonomy validator accepted the inventory, and the active contract
-file was unchanged. A fresh disposable run at
-`c4b017029a7a260f6a27302410c584c5481b423b` passed all 11 formal checks, five
-behavior checks, and ten source qualifications. Run
-`8ede3b541a274c52a3f8ed12a463c7c5` was accepted and exported. Its contract
-digest was `421edd47051e391e7d641902202174eeefb30297eefea9e7cfe36c8f7311ab72`
-and its manifest SHA-256 was
-`ff8b7da1db11ad64b933ac54befca8fee1760b0ba50f7e61522d4ac427b960da`.
-The manifest and receipt are retained locally under
-`output/repo-change-review-qualification/control-panel-sidecar/`.
 
 The final Cockpit completion gate passed typecheck, production build, 80
 unit and integration tests, and 53 browser tests. The reconnect tests cover

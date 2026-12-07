@@ -1,13 +1,25 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { validateBridgeResult } from '@hypertrial/contracts';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { mentatPinSchema, validateBridgeResult, type MentatPin } from '@hypertrial/contracts';
 
-const requiredCapabilities = [
-  'initialize', 'project.inspect', 'approval.prepare', 'approval.commit',
-  'verification.start', 'verification.cancel', 'operation.get', 'runs.get',
-  'evidence.export', 'evidence.compare', 'evidence.inspect', 'evidence.compareScoped',
-  'acceptance.prepare', 'acceptance.commit', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get',
-];
+// scripts/pair-mentat.mjs writes this file. Cockpit and Mentat ship as an exact pair.
+const pairFile = fileURLToPath(new URL('../../../mentat-pair.json', import.meta.url));
+export function readMentatPin(): MentatPin {
+  let value: unknown;
+  try { value = JSON.parse(readFileSync(pairFile, 'utf8')); } catch { throw new Error('mentat-pair.json is missing or unreadable. Pin the paired Mentat build with scripts/pair-mentat.mjs.'); }
+  const pin = mentatPinSchema.safeParse(value);
+  if (!pin.success) throw new Error('mentat-pair.json does not pin a Mentat build. Pin the paired Mentat build with scripts/pair-mentat.mjs.');
+  return pin.data;
+}
+/** A definite Mentat refusal. Its code distinguishes it from a lost reply. */
+export class MentatError extends Error { constructor(message: string, public code: string) { super(message); } }
+/** The request was never written to Mentat, so Mentat cannot have recorded it. */
+export class MentatNotSent extends Error {}
+
+// The spec's frame limit for one newline-delimited message.
+const MAX_FRAME_BYTES = 1024 * 1024;
 
 export class MentatBridge extends EventEmitter {
   private process?: ChildProcessWithoutNullStreams;
@@ -16,27 +28,36 @@ export class MentatBridge extends EventEmitter {
   private timedOut = new Set<number>();
   private ready?: Promise<any>;
   private buffer = '';
-  private capabilities?: Set<string>;
-  constructor(private bin: string, private state: string, private dockerContext?: string) { super(); }
-  supports(...methods: string[]) { return !!this.capabilities && methods.every(method => this.capabilities!.has(method)); }
+  // Bytes of the unfinished frame, counted once per chunk and once per consumed line.
+  private pendingBytes = 0;
+  private closed = false;
+  constructor(private bin: string, private state: string, private dockerContext?: string, private pin: () => MentatPin = readMentatPin) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
-    if (!this.ready) this.ready = this.connect();
-    const hello = await this.ready;
+    if (this.closed) throw new MentatNotSent('Mentat bridge is closed.');
+    if (!this.ready) {
+      const ready = this.connect();
+      this.ready = ready;
+      ready.catch(() => { if (this.ready === ready) this.ready = undefined; });
+    }
+    let hello: any;
+    try { hello = await this.ready; } catch (error) { throw new MentatNotSent((error as Error).message); }
     if (method === 'initialize') return hello;
     return validateBridgeResult(method, await this.send(method, params));
   }
   private async connect() {
+    const pin = this.pin();
     const child = spawn(this.bin, ['--state', this.state, ...(this.dockerContext ? ['--docker-context', this.dockerContext] : []), 'bridge', '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8' } });
-    this.process = child; this.buffer = '';
+    this.process = child; this.buffer = ''; this.pendingBytes = 0;
     child.stdout.setEncoding('utf8'); child.stderr.resume();
     child.stdout.on('data', (chunk: string) => {
       if (this.process !== child) return;
-      this.buffer += chunk;
-      if (Buffer.byteLength(this.buffer) > 8 * 1024 * 1024) { this.fail(new Error('Mentat protocol frame exceeds 8 MiB')); return; }
+      this.buffer += chunk; this.pendingBytes += Buffer.byteLength(chunk);
       let index: number;
       while ((index = this.buffer.indexOf('\n')) >= 0) {
         if (this.process !== child) return;
         const line = this.buffer.slice(0, index); this.buffer = this.buffer.slice(index + 1);
+        const size = Buffer.byteLength(line) + 1; this.pendingBytes -= size;
+        if (size > MAX_FRAME_BYTES) { this.fail(new Error('Mentat protocol frame exceeds 1 MiB')); return; }
         if (!line.trim()) continue;
         try {
           const message = JSON.parse(line);
@@ -51,30 +72,32 @@ export class MentatBridge extends EventEmitter {
           }
           if (!('result' in message) && !message.error) throw new Error('Unexpected Mentat response');
           clearTimeout(pending.timer); this.pending.delete(message.id);
-          if (message.error) pending.reject(new Error(String(message.error.message || 'Mentat request failed'))); else pending.resolve(message.result);
+          if (message.error) pending.reject(new MentatError(String(message.error.message || 'Mentat request failed'), String(message.error.code))); else pending.resolve(message.result);
         } catch { if (this.process === child) this.fail(new Error('Mentat sent malformed or unexpected protocol data')); return; }
       }
+      if (this.pendingBytes > MAX_FRAME_BYTES) this.fail(new Error('Mentat protocol frame exceeds 1 MiB'));
     });
     child.on('error', error => { if (this.process === child) this.fail(error); });
-    child.on('exit', () => { if (this.process === child) this.fail(new Error('Mentat bridge disconnected; pending decisions are invalid')); });
+    // A child that exits mid-write raises EPIPE here; without a listener it would crash the server.
+    child.stdin.on('error', error => { if (this.process === child) this.fail(error); });
+    child.on('exit', () => { if (this.process === child) this.fail(new Error('Mentat bridge disconnected before replying.')); });
     try {
-      let hello: { version: number; capabilities: string[]; instanceId: string };
-      const response = await this.send('initialize', { version: 1 });
+      const response = await this.send('initialize', { protocol: 2 });
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization');
+      let hello: { instanceId: string; mentat: MentatPin };
       try { hello = validateBridgeResult('initialize', response); }
-      catch { throw new Error('Mentat bridge returned an invalid v1 initialize response. Install the bridge-enabled Mentat build.'); }
-      if (!hello.instanceId.trim()) throw new Error('Mentat bridge returned an invalid instanceId. Install the bridge-enabled Mentat build.');
-      const missing = requiredCapabilities.filter(method => !hello.capabilities.includes(method));
-      if (missing.length) throw new Error(`Mentat bridge is missing required capabilities: ${missing.join(', ')}.`);
+      catch { throw new Error('Mentat bridge returned an invalid protocol 2 initialize response. Install the paired Mentat build.'); }
+      if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest) {
+        throw new Error(`Mentat bridge is not the paired build. Cockpit is pinned to Mentat ${pin.version} (${pin.packageDigest}), but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}). Install the paired Mentat build or repin with scripts/pair-mentat.mjs.`);
+      }
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization.');
-      this.capabilities = new Set(hello.capabilities);
       this.emit('connected');
       return hello;
     } catch (error) { if (this.process === child) this.fail(error as Error); throw error; }
   }
   private send(method: string, params: Record<string, unknown>): Promise<any> {
     const child = this.process;
-    if (!child) return Promise.reject(new Error('Mentat bridge is disconnected.'));
+    if (!child) return Promise.reject(new MentatNotSent('Mentat bridge is disconnected.'));
     const id = ++this.next;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -87,11 +110,11 @@ export class MentatBridge extends EventEmitter {
     });
   }
   private fail(error: Error) {
-    const child = this.process; this.process = undefined; this.ready = undefined; this.capabilities = undefined;
+    const child = this.process; this.process = undefined; this.ready = undefined;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear(); this.timedOut.clear();
     this.emit('disconnected', error.message);
     if (child && !child.killed) child.kill('SIGTERM');
   }
-  close() { this.fail(new Error('Mentat bridge closed')); }
+  close() { this.closed = true; this.fail(new Error('Mentat bridge closed')); }
 }

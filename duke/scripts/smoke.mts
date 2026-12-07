@@ -2,7 +2,7 @@ import { mkdtemp, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../packages/server/src/index.js';
-import type { DecisionReview, Project, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
+import type { PreparedDecision, Project, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
 
 const resumeIndex=process.argv.indexOf('--resume-data');
 if (resumeIndex>=0 && !process.argv[resumeIndex+1]) throw new Error('--resume-data requires a preserved smoke directory.');
@@ -23,8 +23,8 @@ try {
   await call('/settings', 'PATCH', { runner });
   const previous = resumeIndex>=0 ? await call<Snapshot>('/state') : undefined;
   const project = previous?.projects.find(project=>project.demo) ?? await call<Project>('/demo', 'POST');
-  const approval = await call<DecisionReview>(`/projects/${project.id}/approval/prepare`, 'POST');
-  await call(`/projects/${project.id}/approval`, 'POST', { token: approval.token });
+  const approval = await call<PreparedDecision>('/decisions/prepare', 'POST', { kind: 'contract.approval', projectId: project.id, ...(runner === 'host' ? { hostConsent: true, revision: project.baseRevision } : {}) });
+  await call('/decisions/commit', 'POST', { requestId: approval.requestId, token: approval.token });
   async function settled(id: string): Promise<TaskDetail> {
     const deadline = Date.now() + 300000;
     while (Date.now() < deadline) { const detail = await call<TaskDetail>(`/tasks/${id}`); if (['review','accepted','failed','interrupted'].includes(detail.task.status) && detail.task.assurance.status !== 'running') return detail; await new Promise(resolve => setTimeout(resolve, 500)); }
@@ -46,7 +46,7 @@ try {
     if (!result.task.candidateRevision) throw new Error(`No candidate: ${result.task.error ?? result.messages.map(message => message.text).join('\n')}`);
     if(previous || runner==='host' || result.task.assurance.freshness!=='current') await call(`/tasks/${task.id}/verify`, 'POST', runner==='host'?{ hostConsent: true, revision: result.task.candidateRevision }:{}); result = await settled(task.id);
     if (result.task.assurance.status !== 'pass' || !result.task.assurance.eligible) throw new Error('Candidate did not satisfy Mentat: ' + JSON.stringify(result.task.assurance));
-    const decision = await call<DecisionReview>(`/tasks/${task.id}/accept/prepare`, 'POST'); await call(`/tasks/${task.id}/accept`, 'POST', { token: decision.token });
+    const decision = await call<PreparedDecision>('/decisions/prepare', 'POST', { kind: 'acceptance', taskId: task.id, ...(runner === 'host' ? { hostConsent: true, revision: result.task.candidateRevision } : {}) }); await call('/decisions/commit', 'POST', { requestId: decision.requestId, token: decision.token });
     result = await settled(task.id); if (!result.task.assurance.accepted) throw new Error('Acceptance receipt not established.');
     await call(`/tasks/${task.id}/export`, 'POST');
     console.log(previous ? `PASS: preserved real Codex candidate reverified with current ${runner} authority, explicitly accepted and exported without another model request.` : 'PASS: real Terra/Codex repair, immutable candidate, Mentat verification, explicit acceptance and export.');

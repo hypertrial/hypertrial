@@ -36,7 +36,8 @@ export function canReviewAcceptance(task: Task) {
     && evidence.status === 'pass'
     && evidenceFreshness(task) === 'current'
     && evidence.eligible
-    && !evidence.accepted;
+    && !evidence.accepted
+    && (!evidence.review || evidence.review.status === 'pending');
 }
 
 export function canVerifyCandidate(task: Task, project?: Project) {

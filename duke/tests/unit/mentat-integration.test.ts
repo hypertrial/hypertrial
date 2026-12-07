@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CockpitService } from '../../packages/server/src/service';
 import type { CodexClient } from '../../packages/server/src/codex';
+import type { DecisionEvaluation } from '@hypertrial/contracts';
 
 class StubCodex {
   static instances: StubCodex[] = [];
@@ -22,10 +23,10 @@ describe.skipIf(!process.env.MENTAT_BIN)('installed Mentat clamp integration', (
     service = new CockpitService({ dataDir: dir, mentatBin: process.env.MENTAT_BIN!, codex: StubCodex as unknown as typeof CodexClient });
     const s = service; s.updateSettings({ runner: 'host' });
     const project = await s.demo();
-    const approval = await s.prepare('approval', project.id);
-    expect(approval.scope).toMatchObject({ base: project.baseRevision, runner: 'host' });
+    const approval = await s.prepareDecision({ kind: 'contract.approval', projectId: project.id, hostConsent: true, revision: project.baseRevision });
+    expect(approval.subject).toMatchObject({ base: project.baseRevision, runner: 'host' });
     expect(approval.artifacts?.some(a => a.path.endsWith('contract.json'))).toBe(true);
-    await s.decide('approval', project.id, approval.token);
+    await s.commitDecision(approval.requestId, approval.token);
 
     const baseline = await s.baseline(project.id);
     expect(baseline.assurance.runId).toBeUndefined();
@@ -58,11 +59,18 @@ describe.skipIf(!process.env.MENTAT_BIN)('installed Mentat clamp integration', (
     const exported = await s.export(task.id); expect(existsSync(join(exported.path, 'manifest.json'))).toBe(true);
 
     s.put('task', task.id, { ...current, candidateRevision: project.baseRevision });
-    await expect(s.prepare('acceptance', task.id)).rejects.toThrow();
+    await expect(s.prepareDecision({ kind: 'acceptance', taskId: task.id })).rejects.toThrow();
     s.put('task', task.id, current);
-    const acceptance = await s.prepare('acceptance', task.id);
-    expect(acceptance.scope.revision).toBe(candidate.candidateRevision);
-    await s.decide('acceptance', task.id, acceptance.token);
+    const deferred = await s.prepareDecision({ kind: 'review', taskId: task.id, action: 'defer', reason: 'Needs a second look', hostConsent: true, revision: candidate.candidateRevision });
+    expect(deferred.subject).toMatchObject({ runId: current.assurance.runId, revision: candidate.candidateRevision });
+    await s.commitDecision(deferred.requestId, deferred.token);
+    expect(s.get<any>('task', task.id).assurance.review).toMatchObject({ status: 'defer', entry: { kind: 'review', choice: 'defer', reason: 'Needs a second look' } });
+    const resumed = await s.prepareDecision({ kind: 'review', taskId: task.id, action: 'resume', hostConsent: true, revision: candidate.candidateRevision });
+    await s.commitDecision(resumed.requestId, resumed.token);
+    expect(s.get<any>('task', task.id).assurance.review).toMatchObject({ status: 'pending' });
+    const acceptance = await s.prepareDecision({ kind: 'acceptance', taskId: task.id, hostConsent: true, revision: candidate.candidateRevision });
+    expect((acceptance.subject as DecisionEvaluation).revision).toBe(candidate.candidateRevision);
+    await s.commitDecision(acceptance.requestId, acceptance.token);
     expect(s.get<any>('task', task.id)).toMatchObject({ status: 'accepted', assurance: { accepted: true, revision: candidate.candidateRevision } });
   }, 150000);
 });

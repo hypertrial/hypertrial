@@ -2,56 +2,61 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MentatBridge } from '../../packages/server/src/bridge';
+import { MentatBridge, MentatError, MentatNotSent } from '../../packages/server/src/bridge';
 
 const dirs: string[] = [], bridges: MentatBridge[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const bridge of bridges.splice(0)) bridge.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-const capabilities = ['initialize', 'specification.get', 'runs.list', 'project.inspect', 'approval.prepare', 'approval.commit', 'verification.start', 'verification.cancel', 'operation.get', 'runs.get', 'acceptance.prepare', 'acceptance.commit', 'evidence.export', 'evidence.compare', 'evidence.inspect', 'evidence.compareScoped', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'];
-function fixture(hello: unknown, response: string) {
+const pin = { version: '0.2.0', packageDigest: 'a'.repeat(64) };
+const hello = { protocol: 2, instanceId: 'fixture', mentat: pin };
+// The fake answers initialize only for protocol 2, so a successful handshake also proves the request protocol.
+function fixture(result: unknown, response: string, pinned: () => typeof pin = () => pin) {
   const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-')); dirs.push(dir);
-  const bin = join(dir, 'bridge');
-  writeFileSync(bin, `#!${process.execPath}\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', line => { const request = JSON.parse(line); if (request.method === 'initialize') console.log(JSON.stringify({id:request.id,result:${JSON.stringify(hello)}})); else ${response} });\n`);
-  chmodSync(bin, 0o755); const bridge = new MentatBridge(bin, join(dir, 'state')); bridges.push(bridge); return bridge;
+  const bin = join(dir, 'bridge'), spawned = join(dir, 'spawned');
+  writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(spawned)}, 'spawned');\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', line => { const request = JSON.parse(line); if (request.method === 'initialize') console.log(JSON.stringify(request.params?.protocol === 2 ? {id:request.id,result:${JSON.stringify(result)}} : {id:request.id,error:{code:'unsupported',message:'Unsupported protocol'}})); else ${response} });\n`);
+  chmodSync(bin, 0o755);
+  const bridge = new MentatBridge(bin, join(dir, 'state'), undefined, pinned); bridges.push(bridge);
+  return { bridge, spawned, dir };
 }
-const validHello = { version: 1, instanceId: 'fixture', capabilities };
+const ok = `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`;
 
 describe('Mentat bridge transport', () => {
-  it('accepts the complete interface and ignores additive capabilities', async () => {
-    const bridge = fixture({ ...validHello, capabilities: [...capabilities, 'future.method'] }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
+  it('speaks protocol 2 and forwards operational calls once the paired identity matches', async () => {
+    const { bridge } = fixture(hello, ok);
     await expect(bridge.call('project.inspect')).resolves.toMatchObject({ status: 'approved', runner: 'host' });
   });
-  it('exposes capabilities only after a valid handshake and clears them on disconnect', async () => {
-    const bridge = fixture(validHello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
-    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
-    await bridge.call('initialize');
-    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(true);
-    bridge.close();
-    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(false);
-    await bridge.call('initialize');
-    expect(bridge.supports('evidence.inspect', 'evidence.compareScoped')).toBe(true);
-  });
-  it('rejects a pre-RC2 wheel before sending operational requests', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-marker-')); dirs.push(dir);
-    const marker = join(dir, 'operational');
-    const rc2 = ['evidence.inspect', 'evidence.compareScoped', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'];
-    const bridge = fixture({ ...validHello, capabilities: capabilities.filter(c => !rc2.includes(c)) }, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called')`);
-    await expect(bridge.call('project.inspect')).rejects.toThrow(/missing required capabilities.*evidence\.inspect/);
+  it('refuses a bridge whose Mentat digest differs from the pin, without calling any method', async () => {
+    const marker = join(mkdtempSync(join(tmpdir(), 'cockpit-transport-marker-')), 'operational'); dirs.push(marker.replace(/\/operational$/, ''));
+    const { bridge, spawned } = fixture({ ...hello, mentat: { ...pin, packageDigest: 'b'.repeat(64) } }, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called')`);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/not the paired build.*pinned to Mentat 0\.2\.0/);
+    expect(existsSync(spawned)).toBe(true);
     expect(existsSync(marker)).toBe(false);
   });
-  it.each(['runs.get', 'evidence.inspect', 'evidence.compareScoped', 'reviewDecision.prepare', 'reviewDecision.commit', 'reviewDecision.get'])('rejects a bridge missing %s', async missing => {
-    const bridge = fixture({ ...validHello, capabilities: capabilities.filter(c => c !== missing) }, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
-    await expect(bridge.call('project.inspect')).rejects.toThrow(`missing required capabilities: ${missing}`);
+  it('refuses a bridge whose Mentat version differs from the pin', async () => {
+    const { bridge } = fixture({ ...hello, mentat: { ...pin, version: '0.3.0' } }, ok);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/not the paired build/);
+  });
+  it('does not start a bridge when mentat-pair.json is unpinned', async () => {
+    const { bridge, spawned } = fixture(hello, ok, () => { throw new Error('mentat-pair.json does not pin a Mentat build.'); });
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/does not pin a Mentat build/);
+    expect(existsSync(spawned)).toBe(false);
   });
   it.each([
-    { version: 2, instanceId: 'fixture', capabilities },
-    { version: 1, instanceId: 'fixture', capabilities: [42] },
-    { version: 1, capabilities },
-  ])('rejects a malformed initialize result: %j', async hello => {
-    const bridge = fixture(hello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[]}}))`);
-    await expect(bridge.call('project.inspect')).rejects.toThrow();
+    { ...hello, protocol: 1 },
+    { protocol: 2, instanceId: 'fixture' },
+    { protocol: 2, instanceId: 'fixture', mentat: { version: '0.2.0' } },
+    { protocol: 2, instanceId: '  ', mentat: pin },
+  ])('rejects a malformed initialize result: %j', async result => {
+    const { bridge } = fixture(result, ok);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/invalid protocol 2 initialize response/);
+  });
+  it('keeps Mentat refusal codes on rejected calls', async () => {
+    const { bridge } = fixture(hello, `console.log(JSON.stringify({id:request.id,error:{code:'stale',message:'Reviewed subject changed'}}))`);
+    const error = await bridge.call('project.inspect').catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(MentatError);
+    expect(error).toMatchObject({ code: 'stale', message: 'Reviewed subject changed' });
   });
   it('ignores a valid late response without disrupting another pending call', async () => {
-    const bridge = fixture(validHello, `{
+    const { bridge } = fixture(hello, `{
       const result={status:'approved',runner:'host',claims:[]};
       if(request.params.hold === 'first') globalThis.first=request.id;
       else if(request.params.hold === 'second') globalThis.second=request.id;
@@ -75,14 +80,33 @@ describe('Mentat bridge transport', () => {
     await expect(release).resolves.toMatchObject({status:'approved'});
   });
   it('fails closed on an unknown response ID while a request is pending', async () => {
-    const bridge=fixture(validHello, `console.log(JSON.stringify({id:request.id+100,result:{status:'approved',runner:'host',claims:[]}}))`);
+    const { bridge } = fixture(hello, `console.log(JSON.stringify({id:request.id+100,result:{status:'approved',runner:'host',claims:[]}}))`);
     await expect(bridge.call('project.inspect')).rejects.toThrow(/malformed|unexpected|protocol/i);
   });
-
+  it('refuses calls after close as not sent', async () => {
+    const { bridge } = fixture(hello, ok);
+    bridge.close();
+    const error = await bridge.call('project.inspect').catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(MentatNotSent);
+    expect(error).toMatchObject({ message: expect.stringMatching(/closed/) });
+  });
+  it('fails the bridge, without crashing, when Mentat exits while a request is being written', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-exit-')); dirs.push(dir);
+    const bin = join(dir, 'bridge');
+    // Answers initialize, then exits on the next chunk, so the large request's write meets a closed pipe.
+    writeFileSync(bin, `#!${process.execPath}\nlet started = false;\nprocess.stdin.on('data', chunk => {\n  if (!started) { started = true; console.log(JSON.stringify({ id: JSON.parse(chunk.toString().split('\\n')[0]).id, result: ${JSON.stringify(hello)} })); return; }\n  process.exit(0);\n});\n`);
+    chmodSync(bin, 0o755);
+    const exiting = new MentatBridge(bin, join(dir, 'state'), undefined, () => pin); bridges.push(exiting);
+    await expect(exiting.call('project.inspect', { padding: 'x'.repeat(8 * 1024 * 1024) })).rejects.toThrow(/EPIPE|disconnected|write/i);
+  });
+  it('fails closed on a frame larger than 1 MiB', async () => {
+    const { bridge } = fixture(hello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host',claims:[],padding:'x'.repeat(1100000)}}))`);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/1 MiB/);
+  });
   it('rejects malformed JSON and invalid operation results', async () => {
-    const malformed = fixture(validHello, `console.log('{not json')`);
-    await expect(malformed.call('project.inspect')).rejects.toThrow(/malformed|protocol/i);
-    const invalid = fixture(validHello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host'}}))`);
-    await expect(invalid.call('project.inspect')).rejects.toThrow();
+    const malformed = fixture(hello, `console.log('{not json')`);
+    await expect(malformed.bridge.call('project.inspect')).rejects.toThrow(/malformed|protocol/i);
+    const invalid = fixture(hello, `console.log(JSON.stringify({id:request.id,result:{status:'approved',runner:'host'}}))`);
+    await expect(invalid.bridge.call('project.inspect')).rejects.toThrow();
   });
 });
