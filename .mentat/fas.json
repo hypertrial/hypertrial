@@ -768,11 +768,6 @@
       "reason": "Awaiting independently reviewed source correspondence."
     },
     {
-      "path": "scripts/provision-autonomy-worker",
-      "status": "gap",
-      "requirement_ids": []
-    },
-    {
       "path": "scripts/smoke_runtime.py",
       "status": "gap",
       "requirement_ids": [],
@@ -885,11 +880,6 @@
       "status": "gap",
       "requirement_ids": [],
       "reason": "Awaiting independently reviewed source correspondence."
-    },
-    {
-      "path": "src/mentat/autonomy_worker.py",
-      "status": "gap",
-      "requirement_ids": []
     },
     {
       "path": "src/mentat/canonical.py",
@@ -1180,21 +1170,6 @@
       "reason": "Awaiting independently reviewed source correspondence."
     },
     {
-      "path": "src/mentat/worker_assets/package-lock.json",
-      "status": "gap",
-      "requirement_ids": []
-    },
-    {
-      "path": "src/mentat/worker_assets/package.json",
-      "status": "gap",
-      "requirement_ids": []
-    },
-    {
-      "path": "src/mentat/worker_assets/requirements-314.txt",
-      "status": "gap",
-      "requirement_ids": []
-    },
-    {
       "path": "tests/conftest.py",
       "status": "gap",
       "requirement_ids": [],
@@ -1332,16 +1307,6 @@
       "status": "gap",
       "requirement_ids": [],
       "reason": "Awaiting independently reviewed source correspondence."
-    },
-    {
-      "path": "tests/test_autonomy_target_environment.py",
-      "status": "gap",
-      "requirement_ids": []
-    },
-    {
-      "path": "tests/test_autonomy_worker.py",
-      "status": "gap",
-      "requirement_ids": []
     },
     {
       "path": "tests/test_behavior_evidence.py",

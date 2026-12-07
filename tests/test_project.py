@@ -1,6 +1,6 @@
 import copy
+import io
 import json
-import os
 import subprocess
 
 import pytest
@@ -39,7 +39,6 @@ def project_repo(tmp_path):
             }
         ],
         "docker_image": "example/test@sha256:" + "a" * 64,
-        "allow_host": True,
     }
     (checks / "contract.json").write_text(json.dumps(manifest))
     (checks / "proof.smt2").write_text("(assert true)\n")
@@ -58,30 +57,29 @@ def test_trusted_base_and_candidate_snapshots_are_committed_and_separate(project
     (repo / "candidate.txt").write_text("dirty\n")
     (repo / ".mentat/check.py").write_text("print('dirty override')\n")
     (repo / "untracked.txt").write_text("untracked\n")
-    approved = load_project(repo, base, "host")
+    approved = load_project(repo, base)
     captured = snapshot(repo, candidate)
     assert approved.files["check.py"] == b"print('ok')\n"
     assert captured.files["candidate.txt"][1] == b"candidate\n"
     assert "untracked.txt" not in captured.files
     assert all(not name.startswith(".mentat/") for name in captured.files)
-    assert load_project(repo, base, "host").fingerprint == approved.fingerprint
+    assert load_project(repo, base).fingerprint == approved.fingerprint
 
 
-def test_approval_fingerprint_binds_repo_base_and_runner(project_repo, tmp_path):
+def test_approval_fingerprint_binds_repo_and_base(project_repo, tmp_path):
     repo, base, _ = project_repo
-    host = load_project(repo, base, "host")
-    assert load_project(repo, base, "docker").fingerprint != host.fingerprint
+    project = load_project(repo, base)
     (repo / "candidate.txt").write_text("next\n")
     other_base = commit(repo, "next base")
-    assert load_project(repo, other_base, "host").fingerprint != host.fingerprint
+    assert load_project(repo, other_base).fingerprint != project.fingerprint
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
-    assert load_project(clone, base, "host").fingerprint != host.fingerprint
+    assert load_project(clone, base).fingerprint != project.fingerprint
     with pytest.raises(ValueError):
         snapshot(repo, base[:12])
     for invalid in (base[:12], "HEAD", base.upper()):
         with pytest.raises(ValueError):
-            load_project(repo, invalid, "host")
+            load_project(repo, invalid)
 
 
 @pytest.mark.parametrize(
@@ -109,21 +107,15 @@ def test_rejects_malformed_contract(project_repo, mutation):
     (repo / ".mentat/contract.json").write_text(json.dumps(manifest))
     bad = commit(repo, "bad manifest")
     with pytest.raises(ValueError):
-        load_project(repo, bad, "host")
+        load_project(repo, bad)
 
 
-def test_duplicate_json_keys_and_host_without_permission_rejected(project_repo):
-    repo, _, manifest = project_repo
-    path = repo / ".mentat/contract.json"
-    path.write_text('{"version": 1, "version": 1}')
+def test_duplicate_json_keys_are_rejected(project_repo):
+    repo, _, _ = project_repo
+    (repo / ".mentat/contract.json").write_text('{"version": 1, "version": 1}')
     bad = commit(repo, "duplicate")
     with pytest.raises(ValueError):
-        load_project(repo, bad, "docker")
-    manifest["allow_host"] = False
-    path.write_text(json.dumps(manifest))
-    restricted = commit(repo, "no host")
-    with pytest.raises(ValueError):
-        load_project(repo, restricted, "host")
+        load_project(repo, bad)
 
 
 def test_snapshot_rejects_unsafe_git_symlink(project_repo):
@@ -132,120 +124,6 @@ def test_snapshot_rejects_unsafe_git_symlink(project_repo):
     revision = commit(repo, "symlink")
     with pytest.raises(ValueError):
         snapshot(repo, revision)
-
-
-@pytest.mark.parametrize(
-    ("source", "status"),
-    [
-        ("raise SystemExit(0)", "pass"),
-        ("raise SystemExit(1)", "violation"),
-        ("raise SystemExit(2)", "incomplete"),
-        ("import time; time.sleep(3)", "incomplete"),
-    ],
-)
-def test_host_exit_and_timeout_semantics(project_repo, source, status):
-    from dataclasses import replace
-
-    from mentat.runner import run_behavior
-
-    repo, base, _ = project_repo
-    project = load_project(repo, base, "host")
-    # Only the sleeping case needs a short limit; the others must not race a loaded machine.
-    limit = 1 if "sleep" in source else 30
-    check = project.contract.behavior[0].model_copy(update={"timeout_seconds": limit})
-    contract = project.contract.model_copy(update={"behavior": [check]})
-    project = replace(
-        project, contract=contract, files={**project.files, "check.py": source.encode()}
-    )
-    checks, _ = run_behavior(project, snapshot(repo, base), None, {"runner": "host"}, "run")
-    assert checks[0]["status"] == status
-
-
-def test_host_artifacts_and_logs_are_bounded_and_symlinks_rejected(project_repo):
-    from dataclasses import replace
-
-    from mentat.runner import run_behavior
-
-    repo, base, _ = project_repo
-    project = load_project(repo, base, "host")
-    source = (
-        "import os\nfrom pathlib import Path\n"
-        "assert (Path(os.environ['MENTAT_CANDIDATE_DIR']) / 'candidate.txt').read_text() == 'base\\n'\n"
-        "print('log data')\n"
-        "(Path(os.environ['MENTAT_ARTIFACTS_DIR']) / 'result.txt').write_text('result')\n"
-    )
-    project = replace(project, files={**project.files, "check.py": source.encode()})
-    checks, artifacts = run_behavior(project, snapshot(repo, base), None, {"runner": "host"}, "run")
-    assert checks[0]["status"] == "pass"
-    assert artifacts[checks[0]["stdout"]] == b"log data\n"
-    assert artifacts[checks[0]["artifacts"]["result.txt"]] == b"result"
-    source = (
-        "import os\nfrom pathlib import Path\n"
-        "(Path(os.environ['MENTAT_ARTIFACTS_DIR']) / 'result.txt').symlink_to('/etc/passwd')\n"
-    )
-    project = replace(project, files={**project.files, "check.py": source.encode()})
-    checks, artifacts = run_behavior(project, snapshot(repo, base), None, {"runner": "host"}, "run")
-    assert checks[0]["status"] == "pass"
-    assert checks[0]["artifact_omissions"] == ["result.txt"]
-    assert not artifacts
-
-
-def test_host_excessive_output_does_not_pass(project_repo):
-    from dataclasses import replace
-
-    from mentat.runner import run_behavior
-
-    repo, base, _ = project_repo
-    project = load_project(repo, base, "host")
-    project = replace(project, files={**project.files, "check.py": b"print('x' * 1100000)"})
-    checks, _ = run_behavior(project, snapshot(repo, base), None, {"runner": "host"}, "run")
-    assert checks[0]["status"] == "incomplete"
-
-
-@pytest.mark.parametrize(
-    ("script", "arguments"),
-    [
-        ("check.py", ["", "{checks}"]),
-        ("tools{checks}/check.py", ["value"]),
-    ],
-)
-def test_host_preserves_literals_and_expands_only_the_checks_prefix(
-    project_repo, script, arguments
-):
-    from mentat.runner import run_behavior
-
-    repo, _, manifest = project_repo
-    check = repo / ".mentat" / script
-    check.parent.mkdir(exist_ok=True)
-    check.write_text(f"import sys\nassert sys.argv[1:] == {arguments!r}\n")
-    manifest["behavior"][0]["argv"] = ["python3", "{checks}/" + script, *arguments]
-    (repo / ".mentat/contract.json").write_text(json.dumps(manifest))
-    base = commit(repo, "literal arguments and approved script path")
-    project = load_project(repo, base, "host")
-    results, _ = run_behavior(project, snapshot(repo, base), None, {}, "run")
-    assert results[0]["status"] == "pass"
-
-
-def test_host_candidate_cannot_shadow_command_through_relative_path(
-    project_repo, tmp_path, monkeypatch
-):
-
-    from mentat.runner import run_behavior
-
-    repo, _, manifest = project_repo
-    executable = "mentat-test-launcher"
-    trusted = tmp_path / "trusted-tools"
-    trusted.mkdir()
-    for path, code in ((trusted / executable, 1), (repo / executable, 0)):
-        path.write_text(f"#!/bin/sh\nexit {code}\n")
-        path.chmod(0o755)
-    manifest["behavior"][0]["argv"] = [executable]
-    (repo / ".mentat/contract.json").write_text(json.dumps(manifest))
-    base = commit(repo, "candidate and trusted launcher use the same name")
-    monkeypatch.setenv("PATH", os.pathsep.join((".", str(trusted), os.environ["PATH"])))
-    project = load_project(repo, base, "host")
-    results, _ = run_behavior(project, snapshot(repo, base), None, {}, "run")
-    assert results[0]["status"] == "violation", results
 
 
 @pytest.mark.parametrize(
@@ -298,7 +176,7 @@ def test_z3_vacuity_and_expected_result(
     from mentat.project_formal import run_formal, tool_info
 
     repo, base, _ = project_repo
-    project = load_project(repo, base, "host")
+    project = load_project(repo, base)
     check = project.contract.formal[0].model_copy(
         update={
             "expected": expected,
@@ -341,7 +219,7 @@ def test_lean_named_theorem_and_axiom_audit(project_repo, source, theorem, statu
     from mentat.project_formal import run_formal, tool_info
 
     repo, base, _ = project_repo
-    project = load_project(repo, base, "host")
+    project = load_project(repo, base)
     check = project.contract.formal[0].model_copy(
         update={
             "engine": "lean",
@@ -364,12 +242,11 @@ def test_lean_named_theorem_and_axiom_audit(project_repo, source, theorem, statu
 
 
 @pytest.mark.parametrize("name", ["../escape", "/absolute", "a/../../escape", "a\\b", "a//b"])
-def test_materialization_rejects_unsafe_paths(tmp_path, name):
-    from mentat.runner import _stage
+def test_materialization_rejects_unsafe_paths(name):
+    from mentat.runner import _stage_archive
 
     with pytest.raises(ValueError):
-        _stage(tmp_path / "stage", {name: (0o644, b"unsafe")})
-    assert not (tmp_path / "escape").exists()
+        _stage_archive(io.BytesIO(), {name: (0o644, b"unsafe")}, {})
 
 
 def test_cli_approval_verification_acceptance_and_scope(project_repo, tmp_path, monkeypatch):
@@ -382,7 +259,7 @@ def test_cli_approval_verification_acceptance_and_scope(project_repo, tmp_path, 
     state.mkdir(mode=0o700)
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
     runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     prefix = ["--state", str(state)]
     checked = runner.invoke(cli.app, prefix + ["spec", "check"] + scope + ["--json"])
     assert checked.exit_code == 0, checked.output
@@ -399,19 +276,14 @@ def test_cli_approval_verification_acceptance_and_scope(project_repo, tmp_path, 
     assert accepted.exit_code == 0, accepted.output
     clone = tmp_path / "clone"
     subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
-    clone_scope = ["--repo", str(clone), "--base", base, "--runner", "host"]
+    clone_scope = ["--repo", str(clone), "--base", base]
     unapproved_clone = runner.invoke(
         cli.app, prefix + ["verify", "--rev", base] + clone_scope + ["--json"]
     )
     assert unapproved_clone.exit_code != 0
-    other_scope = ["--repo", str(repo), "--base", base, "--runner", "docker"]
-    wrong_mode = runner.invoke(
-        cli.app, prefix + ["verify", "--rev", base] + other_scope + ["--json"]
-    )
-    assert wrong_mode.exit_code != 0
     (repo / "candidate.txt").write_text("new base\n")
     newer = commit(repo, "new base")
-    wrong_base = ["--repo", str(repo), "--base", newer, "--runner", "host"]
+    wrong_base = ["--repo", str(repo), "--base", newer]
     rejected = runner.invoke(cli.app, prefix + ["accept", result["run_id"]] + wrong_base)
     assert rejected.exit_code != 0
     bundle = state / "runs" / result["run_id"]
@@ -429,7 +301,7 @@ def test_cli_violation_emits_one_json_record_and_exits_one(project_repo, tmp_pat
     (repo / ".mentat/check.py").write_text("raise SystemExit(1)\n")
     base = commit(repo, "approve a check that finds a violation")
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     prefix = ["--state", str(tmp_path / "state")]
     runner = CliRunner()
     checked = runner.invoke(cli.app, prefix + ["spec", "check", "--json", *scope])
@@ -448,7 +320,7 @@ def test_candidate_mentat_unsafe_entries_cannot_override_approved_checks(project
     check.symlink_to("/etc/passwd")
     (repo / ".mentat/contract.json").write_text("invalid candidate contract")
     candidate = commit(repo, "untrusted checks")
-    assert load_project(repo, base, "host").files["check.py"] == b"print('ok')\n"
+    assert load_project(repo, base).files["check.py"] == b"print('ok')\n"
     assert not any(path.startswith(".mentat/") for path in snapshot(repo, candidate).files)
 
 
@@ -493,7 +365,7 @@ def test_lean_approval_discloses_host_execution_even_for_docker(
     decisions = []
     monkeypatch.setattr(cli, "operator_confirm", decisions.append)
     runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "docker"]
+    scope = ["--repo", str(repo), "--base", base]
     checked = runner.invoke(cli.app, ["spec", "check", *scope, "--json"])
     assert checked.exit_code == 0, checked.output
     summary = json.loads(checked.output)
@@ -588,7 +460,7 @@ def test_snapshot_excludes_only_exact_root_mentat_scope(project_repo):
         "nested/.mentat/file.txt",
         ":(literal)*",
     }
-    assert load_project(repo, rev, "host").files["check.py"] == b"print('ok')\n"
+    assert load_project(repo, rev).files["check.py"] == b"print('ok')\n"
 
 
 def test_snapshot_does_not_descend_into_missing_candidate_checks(project_repo):
@@ -604,7 +476,7 @@ def test_snapshot_does_not_descend_into_missing_candidate_checks(project_repo):
     rev = git(repo, "commit-tree", tree, "-m", "missing candidate checks")
     assert snapshot(repo, rev).files == snapshot(repo, base).files
     with pytest.raises(ValueError, match="ls-tree"):
-        load_project(repo, rev, "host")
+        load_project(repo, rev)
 
 
 def test_snapshot_preserves_committed_unicode_path_spelling(project_repo):
@@ -657,7 +529,7 @@ def test_verify_prioritizes_incomplete_over_violation(project_repo, tmp_path, mo
             },
         ],
     )
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     prefix = ["--state", str(tmp_path / "state")]
     runner = CliRunner()
     checked = runner.invoke(cli.app, prefix + ["spec", "check", "--json", *scope])
@@ -674,26 +546,26 @@ def test_comparison_inputs_track_check_definition_and_mark_shared_changes(projec
     from mentat.spec_review import comparison_inputs
 
     repo, base, manifest = project_repo
-    original = comparison_inputs(load_project(repo, base, "host"))
+    original = comparison_inputs(load_project(repo, base))
     manifest["claims"][0]["title"] = "New title"
     path = repo / ".mentat/contract.json"
     path.write_text(json.dumps(manifest))
     title_only = commit(repo, "Describe the claim")
-    assert comparison_inputs(load_project(repo, title_only, "host")) == original
+    assert comparison_inputs(load_project(repo, title_only)) == original
 
     (repo / ".mentat/fixture.txt").write_text("supporting bytes")
-    shared = comparison_inputs(load_project(repo, commit(repo, "Add fixture"), "host"))
+    shared = comparison_inputs(load_project(repo, commit(repo, "Add fixture")))
     assert shared["claims"] == original["claims"]
     assert shared["supporting_files"] != original["supporting_files"]
 
     manifest["behavior"][0]["negative_control"] = {"args": ["bad"], "violation_exit_code": 1}
     path.write_text(json.dumps(manifest))
-    control = comparison_inputs(load_project(repo, commit(repo, "Require control"), "host"))
+    control = comparison_inputs(load_project(repo, commit(repo, "Require control")))
     assert control["claims"]["claim"] != original["claims"]["claim"]
     assert control["supporting_files"] == shared["supporting_files"]
 
     (repo / ".mentat/check.py").write_text("print('changed')\n")
-    script = comparison_inputs(load_project(repo, commit(repo, "Change script"), "host"))
+    script = comparison_inputs(load_project(repo, commit(repo, "Change script")))
     assert script["claims"]["claim"] != control["claims"]["claim"]
     assert script["supporting_files"] != control["supporting_files"]
 
@@ -708,7 +580,7 @@ def test_tampered_decision_journal_blocks_verify(project_repo, tmp_path, monkeyp
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     prefix = ["--state", str(state)]
     digest = json.loads(runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)[
         "contract_digest"
@@ -731,7 +603,7 @@ def test_decisions_need_a_terminal_and_record_the_cli_actor(project_repo, tmp_pa
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     prefix = ["--state", str(state)]
     checked = runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"])
     digest = json.loads(checked.output)["contract_digest"]
@@ -755,57 +627,3 @@ def test_decisions_need_a_terminal_and_record_the_cli_actor(project_repo, tmp_pa
     assert runner.invoke(cli.app, prefix + ["accept", run_id, *scope]).exit_code == 2
     assert runner.invoke(cli.app, prefix + ["review", "reject", run_id, *scope, "--reason", "Late"]).exit_code == 2
     assert runner.invoke(cli.app, prefix + ["decisions", "verify"]).exit_code == 0
-
-
-def test_host_prompt_names_host_execution_and_is_the_only_consent(project_repo, tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from mentat import cli, decisions
-
-    repo, base, _ = project_repo
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
-    prefix = ["--state", str(state)]
-    digest = json.loads(CliRunner().invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)["contract_digest"]
-    prompts = []
-    monkeypatch.setattr(cli, "operator_confirm", prompts.append)
-    approved = CliRunner().invoke(cli.app, prefix + ["spec", "approve", digest, *scope])
-    assert approved.exit_code == 0, approved.output
-    assert "executes reviewed code on this host" in prompts[0]
-    assert [entry["kind"] for entry in decisions.read(state)] == ["contract.approval"]
-
-
-@pytest.mark.parametrize("answer", ["n\n", ""])
-def test_operator_prompts_decline_without_consent(project_repo, tmp_path, monkeypatch, answer):
-    from types import SimpleNamespace
-
-    from typer.testing import CliRunner
-
-    from mentat import cli, command
-
-    repo, base, _ = project_repo
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
-    prefix = ["--state", str(state)]
-    checked = runner.invoke(cli.app, prefix + ["spec", "check"] + scope + ["--json"])
-    assert checked.exit_code == 0, checked.output
-    digest = json.loads(checked.output)["contract_digest"]
-    # The prompt needs a terminal on both streams; the runner supplies the typed answer.
-    terminal = SimpleNamespace(isatty=lambda: True)
-    monkeypatch.setattr(command, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
-    declined = runner.invoke(cli.app, prefix + ["spec", "approve", digest] + scope, input=answer)
-    assert declined.exit_code == 2, declined.output
-    assert "The operator declined" in declined.output
-    assert not (state / "decisions" / "journal.jsonl").exists()
-    approved = runner.invoke(cli.app, prefix + ["spec", "approve", digest] + scope, input="y\n")
-    assert approved.exit_code == 0, approved.output
-    verified = runner.invoke(cli.app, prefix + ["verify", "--rev", base] + scope + ["--json"])
-    assert verified.exit_code == 0, verified.output
-    run_id = json.loads(verified.output)["run_id"]
-    accepted = runner.invoke(cli.app, prefix + ["accept", run_id] + scope, input=answer)
-    assert accepted.exit_code == 2, accepted.output
-    assert "The operator declined" in accepted.output
-    assert len(json.loads(runner.invoke(cli.app, prefix + ["decisions", "list", "--json"]).output)["entries"]) == 1

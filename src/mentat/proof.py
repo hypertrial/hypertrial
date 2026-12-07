@@ -135,7 +135,7 @@ def _host_lock():
 
 
 def _fresh(state, project, candidate, approval):
-    current = load_project(project.root, project.base, project.runner)
+    current = load_project(project.root, project.base)
     revision = snapshot(current.root, candidate.revision)
     if current.fingerprint != project.fingerprint or revision.digest != candidate.digest:
         raise ValueError("Project or candidate snapshot changed; prepare a new campaign")
@@ -189,7 +189,7 @@ def _campaign(state, campaign_id):
 def _current(state, manifest):
     from . import proof_checker
 
-    project = load_project(Path(manifest["repo"]), manifest["base"], manifest["runner"])
+    project = load_project(Path(manifest["repo"]), manifest["base"])
     candidate = snapshot(project.root, manifest["revision"])
     if (
         project.fingerprint != manifest["contract_digest"]
@@ -456,7 +456,6 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
         "campaign_id": campaign_id,
         "repo": str(project.root),
         "base": project.base,
-        "runner": project.runner,
         "revision": candidate.revision,
         "snapshot_digest": candidate.digest,
         "contract_digest": project.fingerprint,
@@ -730,7 +729,6 @@ def _bound_recheck(state, project, candidate, approval, campaign_id):
         if (
             manifest["repo"] != str(project.root)
             or manifest["base"] != project.base
-            or manifest["runner"] != project.runner
             or manifest["revision"] != candidate.revision
             or manifest["snapshot_digest"] != candidate.digest
             or manifest["contract_digest"] != project.fingerprint

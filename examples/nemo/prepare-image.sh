@@ -4,7 +4,7 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=${1:?Usage: prepare-image.sh NEMO_REPO BUGGY_COMMIT}
 revision=${2:?Specify the full buggy Nemo commit ID}
-context=${MENTAT_DOCKER_CONTEXT:-colima-mentat-nemo}
+context=colima-mentat-runner
 nightly=${NEMO_NIGHTLY:-nightly-2026-08-12}
 registry_image=registry:2
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/mentat-nemo-image.XXXXXX")

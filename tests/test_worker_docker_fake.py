@@ -1,0 +1,274 @@
+"""DockerWorker and runner configuration checks that run without a Docker engine.
+
+The engine calls are stubbed here; real containers are covered by the docker-marked
+test_runner_container.py.
+"""
+
+import os
+from pathlib import Path
+
+import pytest
+from fakes import PINNED_IMAGE, pinned
+from helpers import commit, git
+
+from mentat import colima, image
+from mentat import worker_docker as worker_docker_module
+from mentat.autonomy_config import default_config, validate_config, validate_runner
+from mentat.worker_docker import DockerWorker
+from mentat.worker_docker import runner_unshared as real_runner_unshared
+
+LIMITS = {"cpus": 4, "memory_mib": 6144, "pids": 512, "work_mib": 3072, "tmp_mib": 1024}
+PROFILE = {"runner": "docker", "context": colima.CONTEXT, "image_id": PINNED_IMAGE, "limits": LIMITS}
+DIGEST = "sha256:" + "0" * 64
+
+
+@pytest.fixture
+def repo(tmp_path):
+    path = tmp_path / "repo"
+    path.mkdir()
+    git(path, "init", "-q")
+    (path / "tracked.txt").write_text("tracked\n")
+    commit(path)
+    return path
+
+
+def test_run_refuses_an_image_whose_id_differs_from_the_pinned_one(repo, monkeypatch):
+    rev = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(worker_docker_module, "inspect_image", lambda context, ref: {"image_id": "sha256:" + "f" * 64})
+    result = DockerWorker(PROFILE).run(repo, rev, ["true"])
+    assert result == {"status": "incomplete", "reason": "runner image ID differs from the pinned image"}
+
+
+@pytest.mark.parametrize(
+    ("text", "valid"),
+    [
+        (f"FROM alpine@{DIGEST}\nRUN true\n", True),
+        (f"FROM --platform=linux/arm64 alpine@{DIGEST} AS base\nFROM base AS final\n", True),
+        ("FROM alpine:3.20\n", False),
+        ("FROM alpine\n", False),
+        ("FROM base AS final\n", False),
+        ("RUN true\n", False),
+        ("FROM a b c d\n", False),
+        (f"FROM alpine@{DIGEST}\n" + "# " + "x" * 70_000 + "\n", False),
+    ],
+)
+def test_dockerfile_must_pin_every_from(text, valid):
+    if valid:
+        image.validate_dockerfile(text.encode())
+    else:
+        with pytest.raises(ValueError):
+            image.validate_dockerfile(text.encode())
+
+
+def test_dockerfile_must_be_utf8():
+    with pytest.raises(ValueError, match="UTF-8"):
+        image.validate_dockerfile(b"\xff\xfe FROM x")
+
+
+def test_cancel_removes_only_this_workers_labelled_containers(monkeypatch):
+    worker = DockerWorker(PROFILE)
+    listed = [["c1", "c2"], []]
+    calls = []
+
+    def fake_docker(context, *args, timeout=30, **_):
+        calls.append(args)
+        if args[0] == "ps":
+            return 0, " ".join(listed.pop(0)).encode(), b""
+        return 0, b"", b""
+
+    monkeypatch.setattr(worker_docker_module, "docker", fake_docker)
+    worker.cancel_all()
+    assert calls[0][0] == "ps" and f"label=org.hypertrial.mentat.worker={worker._instance}" in calls[0]
+    assert calls[1] == ("rm", "-f", "-v", "c1", "c2")
+
+
+def test_cancel_raises_when_containers_remain(monkeypatch):
+    def fake_docker(context, *args, timeout=30, **_):
+        return 0, b"c1", b""
+
+    monkeypatch.setattr(worker_docker_module, "docker", fake_docker)
+    with pytest.raises(RuntimeError, match="shutdown could not be confirmed"):
+        DockerWorker(PROFILE).cancel_all()
+
+
+def test_runner_limits_are_bounded():
+    good = pinned(default_config(Path("/nonexistent")))["runner"]
+    assert validate_runner(good) == good
+    for key, value in (("cpus", 0), ("cpus", 5), ("memory_mib", 511), ("pids", 63), ("work_mib", 0)):
+        with pytest.raises(ValueError):
+            validate_runner({**good, key: value})
+    with pytest.raises(ValueError, match="tmpfs"):
+        validate_runner({**good, "memory_mib": 2048, "work_mib": 1024, "tmp_mib": 1024})
+
+
+def test_schema_1_workspace_is_refused_with_the_migration_message():
+    with pytest.raises(ValueError, match="schema 1 uses the removed Lima worker"):
+        validate_config({"schema_version": 1})
+
+
+def test_schema_2_workspace_with_a_pinned_runner_is_accepted():
+    value = pinned(default_config(Path("/nonexistent")))
+    assert validate_config(value)["runner"]["image"] == PINNED_IMAGE
+
+
+@pytest.mark.parametrize("template", ["rust", "python", "node"])
+def test_every_template_installs_the_full_python3_the_worker_runs(template):
+    (install,) = [line for line in image.TEMPLATES[template].splitlines() if "apt-get install" in line]
+    packages = install.replace("\\", " ").split()
+    assert "python3" in packages and "python3-minimal" not in packages
+
+
+def test_image_probe_checks_the_stdlib_the_worker_imports():
+    assert 'python3 -I -S -c "import ast, base64, hashlib, json, operator"' in image._PROBE
+
+
+def test_image_probe_fails_when_a_required_tool_is_missing(tmp_path):
+    import subprocess
+
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("sh", "tar"):
+        (tools / name).symlink_to(subprocess.run(["sh", "-c", f"command -v {name}"], capture_output=True,
+                                                 text=True, check=True).stdout.strip())
+    missing = subprocess.run(["sh", "-c", image._PROBE], env={"PATH": str(tools)}, capture_output=True)
+    assert missing.returncode == 3
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("FROM \\\n  alpine:3.20\n", "every FROM"),
+        ("# syntax=docker/dockerfile:1\n" f"FROM alpine@{DIGEST}\n", "parser directives"),
+        ("# escape=`\n" f"FROM alpine@{DIGEST}\n", "parser directives"),
+        (f"FROM alpine@{DIGEST} AS base\nCOPY --from=other /x /x\n", "earlier stage"),
+        (f"FROM alpine@{DIGEST}\nADD --from=alpine@{DIGEST} /x /x\n", "earlier stage"),
+        (f"FROM alpine@{DIGEST}\nRUN --mount=type=bind,from=alpine@{DIGEST},target=/x true\n", "earlier stage"),
+        (f"FROM alpine@{DIGEST}\nRUN --mount=type=cache,target=/c --mount=type=bind,from=alpine:3.20 true\n", "earlier stage"),
+        (f"FROM alpine@{DIGEST} AS base\nRUN --mount=type=bind,FROM=other,target=/x true\n", "earlier stage"),
+        (f"FROM alpine@{DIGEST}\nRUN --mount=type=bind,target=/x,from=alpine \\\n  true\n", "earlier stage"),
+    ],
+)
+def test_dockerfile_validator_closes_the_known_bypasses(text, message):
+    with pytest.raises(ValueError, match=message):
+        image.validate_dockerfile(text.encode())
+
+
+def test_dockerfile_validator_accepts_continued_pins_and_earlier_stage_copies():
+    image.validate_dockerfile(f"FROM \\\n  alpine@{DIGEST} AS base\nFROM base\nCOPY --from=base /x /x\n".encode())
+    image.validate_dockerfile(f"FROM alpine@{DIGEST} AS base\nRUN --mount=type=bind,from=base,target=/x true\n".encode())
+    image.validate_dockerfile(f"FROM alpine@{DIGEST}\nRUN echo --mount=from=alpine\n".encode())
+
+
+def test_run_reprobes_the_runner_and_stops_before_staging(repo, monkeypatch):
+    monkeypatch.setattr(worker_docker_module, "runner_unshared", real_runner_unshared)
+    monkeypatch.setattr(colima, "status", lambda: {"state": "drift", "mounts": "mounted",
+                                                   "detail": "runner drifted", "next": "recreate_runner"})
+    rev = git(repo, "rev-parse", "HEAD")
+    result = DockerWorker(PROFILE).run(repo, rev, ["true"])
+    assert result == {"status": "incomplete", "reason": "runner drifted"}
+
+
+def test_cancel_still_removes_containers_when_the_kill_fails(monkeypatch):
+    from mentat.autonomy_runtime import Cancellable
+
+    calls = []
+
+    def failing_kill(self):
+        raise OSError("kill refused")
+
+    listed = [b"c1", b""]
+
+    def fake_docker(context, *args, timeout=30, **_):
+        calls.append(args)
+        return (0, listed.pop(0), b"") if args[0] == "ps" else (0, b"", b"")
+
+    worker = DockerWorker(PROFILE)
+    monkeypatch.setattr(Cancellable, "cancel_all", failing_kill)
+    monkeypatch.setattr(worker_docker_module, "docker", fake_docker)
+    with pytest.raises(RuntimeError, match="kill failed"):
+        worker.cancel_all()
+    assert ("rm", "-f", "-v", "c1") in calls
+
+
+def test_container_cleanup_failure_is_not_reported_as_success(monkeypatch):
+    def fake_docker(context, *args, timeout=30, **_):
+        if args[0] == "create":
+            return 0, b"", b""
+        return (1, b"", b"device busy") if args[0] == "rm" else (0, b"", b"")
+
+    monkeypatch.setattr(worker_docker_module, "docker", fake_docker)
+    monkeypatch.setattr(DockerWorker, "_execute", lambda self, argv, **kwargs: "")
+    monkeypatch.setattr(worker_docker_module, "container_state", lambda context, name, code: None)
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        DockerWorker(PROFILE)._container(PROFILE, ["true"], b"", timeout_seconds=5)
+
+
+def test_image_build_omits_attestations_so_the_id_is_the_image_content(repo, monkeypatch):
+    # Provenance and SBOM manifests differ between identical builds; the image ID must not depend on them.
+    (repo / ".mentat").mkdir()
+    (repo / image.DOCKERFILE).write_text(image.TEMPLATES["python"], encoding="utf-8")
+    rev = commit(repo)
+    calls = []
+
+    def stop_after_recording(context, *args, **kwargs):
+        calls.append(args)
+        return 1, b"", b"stopped before the probe"
+
+    monkeypatch.setattr(image, "docker", stop_after_recording)
+    with pytest.raises(ValueError, match="image build failed"):
+        image.build(repo, rev)
+    (build,) = calls
+    assert build[0] == "build"
+    assert "--provenance=false" in build and "--sbom=false" in build
+
+
+def test_worker_create_argv_is_the_isolation_contract(monkeypatch):
+    calls = []
+
+    def fake_docker(context, *args, **kwargs):
+        calls.append(args)
+        return 0, b"", b""
+
+    monkeypatch.setattr(worker_docker_module, "docker", fake_docker)
+    monkeypatch.setattr(DockerWorker, "_execute", lambda self, argv, **kwargs: "")
+    monkeypatch.setattr(worker_docker_module, "container_state", lambda context, name, code: None)
+    worker = DockerWorker(PROFILE)
+    worker._container(PROFILE, ["true"], b"", timeout_seconds=5)
+    (create,) = [args for args in calls if args[0] == "create"]
+    name = create[create.index("--name") + 1]
+    assert list(create) == [
+        "create", "-i", "--name", name,
+        "--network", "none", "--pull", "never", "--no-healthcheck", "--log-driver", "none",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
+        "--cpus", "4", "--memory", "6144m", "--memory-swap", "6144m", "--pids-limit", "512",
+        "--label", f"org.hypertrial.mentat.worker={worker._instance}",
+        "--label", f"org.hypertrial.mentat.owner_pid={os.getpid()}",
+        "--read-only",
+        "--tmpfs", "/work:rw,exec,nosuid,nodev,size=3072m,mode=1777",
+        "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=1024m,mode=1777",
+        "--env", "HOME=/tmp", "--env", "TMPDIR=/tmp", "--workdir", "/work",
+        "--entrypoint", "/bin/sh", PINNED_IMAGE, "-c", worker_docker_module.ENTRY, "mentat-entry", name, "true",
+    ]
+
+
+def test_image_probe_carries_the_worker_labels_so_a_timed_out_probe_is_swept(repo, monkeypatch):
+    (repo / ".mentat").mkdir()
+    (repo / image.DOCKERFILE).write_text(image.TEMPLATES["python"], encoding="utf-8")
+    rev = commit(repo)
+    calls = []
+
+    def fake_docker(context, *args, **kwargs):
+        calls.append(args)
+        if args[0] == "build":
+            Path(args[args.index("--iidfile") + 1]).write_text("sha256:" + "c" * 64)
+            return 0, b"", b""
+        return 0, b"65534\n", b""
+
+    monkeypatch.setattr(image, "docker", fake_docker)
+    monkeypatch.setattr(image, "local_context", lambda: colima.CONTEXT)
+    monkeypatch.setattr(image, "inspect_image", lambda context, reference: {"image_id": reference})
+    image.build(repo, rev)
+    (probe,) = [args for args in calls if args[0] == "run"]
+    labels = [probe[i + 1] for i, arg in enumerate(probe) if arg == "--label"]
+    assert f"org.hypertrial.mentat.owner_pid={os.getpid()}" in labels
+    assert any(label.startswith("org.hypertrial.mentat.worker=") for label in labels)

@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from fakes import DOCKER_PROFILE, pinned
 
 from mentat.autonomy import AREAS, Coordinator, default_config, validate_specification
 from mentat.autonomy_state import Store
@@ -31,7 +32,7 @@ def repo(tmp_path):
     git(root, "config", "user.name", "Test")
     git(root, "config", "user.email", "test@example.com")
     (root / "src.py").write_text("def value(): return 1\n")
-    config = default_config(root)
+    config = pinned(default_config(root))
     config["local_checks"] = [["check"]]
     config["auto_merge"] = True
     (root / ".mentat").mkdir()
@@ -151,6 +152,7 @@ def run(repo, tmp_path, agent=None, worker=None, concurrency=3, clock=None):
         "session_seconds": 7200,
         "concurrency": concurrency,
         "max_attempts": 3,
+        "worker_profile": DOCKER_PROFILE,
     }
     (store.path.parent / "policy.json").write_text(json.dumps(policy))
     coordinator = Coordinator(repo, store, agent or Agent(), worker, github, **clock_kwargs)
@@ -628,6 +630,7 @@ def test_rejects_config_that_removes_pinned_gate(repo, tmp_path):
         "session_seconds": 7200,
         "concurrency": 3,
         "max_attempts": 3,
+        "worker_profile": DOCKER_PROFILE,
     }
     (store.path.parent / "policy.json").write_text(json.dumps(policy))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
@@ -637,7 +640,7 @@ def test_rejects_config_that_removes_pinned_gate(repo, tmp_path):
 
 def test_feedback_is_consumed_once(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     base = git(repo, "rev-parse", "HEAD")
@@ -1005,7 +1008,7 @@ def test_refinement_requires_stable_id_versioned_lineage_and_evidence(repo, tmp_
 
 def test_successful_job_transition_replays_once_after_restart(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), "base", "head", config, 1, 100)
@@ -1196,7 +1199,7 @@ def test_interrupted_merge_reconciles_before_retry(repo, tmp_path, remote_state,
     store = Store(tmp_path / "state/state.db")
     github = ReconcilingGitHub()
     coordinator = Coordinator(repo, store, Agent(), Worker(), github)
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["auto_merge"] = True
     coordinator.config = config
     coordinator.tool_identity = current_tool_identity()
@@ -1281,7 +1284,7 @@ def test_failed_publication_reconciles_existing_pr(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
     github = ReconcilingGitHub()
     coordinator = Coordinator(repo, store, Agent(), Worker(), github)
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["auto_merge"] = True
     coordinator.config = config
     coordinator.tool_identity = current_tool_identity()
@@ -1334,7 +1337,7 @@ def test_ambiguous_remote_outcome_keeps_transition_pending(repo, tmp_path, monke
     from mentat.autonomy import RemoteOutcomeUnknown
 
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), "base", "head", config, 1, 100)
@@ -1385,7 +1388,7 @@ def test_adjudication_prompt_checks_atomic_obligation_and_concrete_witness(repo,
 
 def test_pre_review_cache_requires_exact_head_and_check_plan(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["local_checks"] = [["check"]]
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
@@ -1449,7 +1452,7 @@ def test_interleaved_review_plans_never_share_acceptances_or_rejections(
     repo, tmp_path, monkeypatch
 ):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["local_checks"] = [["check"]]
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
@@ -1568,7 +1571,7 @@ def test_execution_identity_drift_blocks_publication(repo, tmp_path, monkeypatch
     store = Store(tmp_path / "state/state.db")
     github = GitHub()
     coordinator = Coordinator(repo, store, Agent(), Worker(), github)
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     coordinator.tool_identity = current_tool_identity()
     head = git(repo, "rev-parse", "HEAD")
     now = time.time()
@@ -1815,7 +1818,7 @@ def test_generator_request_equal_to_configured_check_is_labelled_configured(repo
 
 def test_final_checks_finding_names_failed_check(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["local_checks"] = [["check"]]
     head = git(repo, "rev-parse", "HEAD")
     coordinator = Coordinator(repo, store, Agent(), CheckWorker("failed"), GitHub(), clock=lambda: 2)
@@ -2147,6 +2150,8 @@ def _stub_codex_answer(monkeypatch, answer):
     def codex_probe(argv, **kwargs):
         if argv[0] != "codex":
             return real_run(argv, **kwargs)
+        if argv[1:] == ["--version"]:
+            return "codex-cli " + autonomy_runtime.CODEX_VERSION
         return "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{feature} stable true" for feature in features)
 
     def fake_execute(self, argv, **kwargs):
@@ -2292,7 +2297,7 @@ def test_deferred_partial_spec_continues_and_revisits_uncommitted_batch(repo, tm
 @pytest.mark.parametrize("pending", [[], ["src.py"]])
 def test_deferred_spec_without_new_context_is_explicitly_inconclusive(repo, tmp_path, pending):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     head = git(repo, "rev-parse", "HEAD")
@@ -2334,7 +2339,7 @@ def test_spec_prompts_allow_reviewed_incremental_batches(repo, tmp_path):
 
 def test_deferred_spec_stops_at_fixed_batch_limit(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     head = git(repo, "rev-parse", "HEAD")
@@ -2664,7 +2669,7 @@ def test_review_batch_scope_changes_never_pool_approvals(
     repo, tmp_path, monkeypatch, field, first, second
 ):
     store = Store(tmp_path / "state/state.db")
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["local_checks"] = [["check"]]
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
@@ -3633,7 +3638,7 @@ def test_capacity_retry_keeps_newer_accepted_specification(repo, tmp_path, trust
     git(repo, 'commit', '-qam', 'oversized unreviewed proposal')
     rejected = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
@@ -3688,7 +3693,7 @@ def test_noop_spec_proposal_uses_observed_accepted_head_as_review_base(repo, tmp
                 'verification_requests': []}}
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, NoOpAgent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
@@ -3794,7 +3799,7 @@ def test_correction_context_capacity_is_controller_only_and_bounded(repo, tmp_pa
             raise AssertionError('provider must not run without required source')
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, ForbiddenAgent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
@@ -3837,7 +3842,7 @@ def test_agent_cannot_forge_controller_capacity_result(repo, tmp_path):
                 'reason': 'fabricated', 'paths': ['src.py']}}
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, ForgingAgent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
@@ -3948,7 +3953,7 @@ def test_verification_inventory_does_not_repair_invalid_prior_fas(repo, tmp_path
                 'verification_requests': []}}
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, ArtifactAgent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), head, head, config, 1, 100)
@@ -3974,7 +3979,7 @@ def test_verification_generator_cannot_write_fas(repo, tmp_path):
                 'verification_requests': []}}
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, UnauthorizedAgent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), head, head, config, 1, 100)
@@ -4006,7 +4011,7 @@ def test_publication_rejects_incomplete_candidate_before_any_github_call(repo, t
             raise AssertionError('merge before inventory validation')
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), NoGitHub())
     coordinator.config = config
     coordinator.tool_identity = current_tool_identity()
@@ -4058,7 +4063,7 @@ def test_noop_verification_uses_input_base_unless_retry_base_is_explicit(repo, t
                 'verification_requests': []}}
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, NoOpAgent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
@@ -4193,7 +4198,7 @@ def test_chained_spec_reviews_reach_noop_verification_and_full_final_review(repo
     github_spy = GitHub()
     coordinator = Coordinator(repo, store, Agent(), Worker(), github_spy)
     coordinator.session_id = snapshot['session']['id']
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     coordinator.tool_identity = current_tool_identity()
     coordinator.authority_digest = next(e['payload']['digest'] for e in snapshot['events']
                                         if e['kind'] == 'authority_pinned')
@@ -4291,7 +4296,7 @@ def test_chained_spec_reviews_reach_noop_verification_and_full_final_review(repo
         changed = git(repo, 'rev-parse', 'HEAD')
         with pytest.raises(ValueError):
             coordinator._review_composition(changed)
-        coordinator.config = default_config(repo)
+        coordinator.config = pinned(default_config(repo))
         with pytest.raises(ValueError):
             coordinator._source_context(changed, {'payload': {'kind': 'review_final',
                 'proposal': {'head': changed, 'parent': snapshot['session']['base']},
@@ -4401,7 +4406,7 @@ def test_standalone_spec_context_has_no_review_authority_and_dispatch_requires_s
     store = Store(tmp_path / 'state/state.db')
     github = GitHub()
     coordinator = Coordinator(repo, store, Agent(), Worker(), github)
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     proposal = {'parent': head, 'head': head, 'diff_digest': 'unused', 'author_id': 'author'}
     job = {'id': 'unbound', 'attempt': 1, 'item_id': 'unbound', 'loop': 'scl',
            'payload': {'kind': 'review_spec', 'proposal': proposal}}
@@ -4511,7 +4516,7 @@ def test_concurrent_review_jobs_serialize_git_registration_but_not_agents(repo, 
     monkeypatch.setattr(autonomy, 'git', observed_git)
     head = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, ConcurrentAgent(), Worker(), GitHub())
     coordinator.config = config
     now = time.time()
@@ -4769,7 +4774,7 @@ def test_initial_feature_specification_is_reviewed_from_remote_base(repo, tmp_pa
     store = Store(tmp_path / 'state/state.db')
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.session_id = snapshot['session']['id']
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     coordinator.tool_identity = current_tool_identity()
     coordinator.authority_digest = next(e['payload']['digest'] for e in snapshot['events']
                                         if e['kind'] == 'authority_pinned')
@@ -4855,7 +4860,7 @@ def test_repair_spec_queued_before_initial_review_keeps_remote_base_through_capa
     git(repo, 'commit', '-qam', 'repair head')
     repair = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, feature, config, 1, 100)
@@ -4946,7 +4951,7 @@ def test_repair_review_precedes_finished_sibling_and_survives_reopen(repo, tmp_p
     git(repo, 'worktree', 'add', '--detach', str(repair_tree), repair)
 
     store = Store(tmp_path / 'state/state.db')
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
     coordinator.config = config
     coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)

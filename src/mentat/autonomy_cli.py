@@ -9,14 +9,15 @@ from typing import Annotated, NoReturn
 
 import typer
 
-from .autonomy import Coordinator, initialize, state_path
+from .autonomy import Coordinator, initialize, load_config, state_path
 from .autonomy_integration import create_adapter
 from .autonomy_policy import pin_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent
-from .autonomy_runtime import CodexAgent, GitHub, LocalWorker, diagnostics
+from .autonomy_runtime import CodexAgent, GitHub, git
 from .autonomy_state import Store
 from .source_verify import verify_source
+from .worker_docker import DockerWorker, runner_ready
 
 Repo = Annotated[Path, typer.Option(exists=True, file_okay=False)]
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -71,8 +72,6 @@ def private_store(state: Path, repo: Path) -> Store:
 
 
 def register(app: typer.Typer) -> None:
-    worker_app = typer.Typer(no_args_is_help=True, help="Manage the isolated local Linux worker.")
-    app.add_typer(worker_app, name="worker")
     integration_app = typer.Typer(no_args_is_help=True, help="Serve the local integration contract.")
     app.add_typer(integration_app, name="integration")
 
@@ -94,9 +93,11 @@ def register(app: typer.Typer) -> None:
         adapter = None
         try:
             repo = repo.resolve()
+            # Preflight once per operation: refuse before any session state is written.
+            runner_ready(load_config(repo, git(repo, "rev-parse", "HEAD")))
             store = _store(ctx, repo)
             agent = _agent(agent_backend(backend))
-            coordinator = Coordinator(repo, store, agent, LocalWorker(), GitHub())
+            coordinator = Coordinator(repo, store, agent, DockerWorker(), GitHub())
             if integration_file is not None:
                 adapter = create_adapter(repo=repo.resolve(), store=store, session_id=lambda: coordinator.session_id,
                                          project=lambda raw, timeout: project(raw, store_path=store.path, timeout=timeout),
@@ -193,22 +194,3 @@ def register(app: typer.Typer) -> None:
             _failure(exc)
         _emit(result)
         raise typer.Exit({"proved": 0, "counterexample": 1, "incomplete": 2}[result["status"]])
-
-    @worker_app.command("doctor")
-    def worker_doctor(repo: Repo, backend: AgentBackend = None) -> None:
-        """Inspect the selected agent backend, GitHub and local worker prerequisites."""
-        try:
-            _emit({"schema_version": 1, "runtime": diagnostics(repo, agent_backend(backend)), "worker": LocalWorker().diagnostics()})
-        except _ERRORS as exc:
-            _failure(exc)
-
-    @worker_app.command("provision")
-    def worker_provision() -> None:
-        """Provision the dedicated local worker without mounting application or home directories."""
-        try:
-            result = LocalWorker().provision()
-        except _ERRORS as exc:
-            _failure(exc)
-        _emit(result)
-        if result.get("status") not in {"ready", "succeeded"}:
-            raise typer.Exit(2)

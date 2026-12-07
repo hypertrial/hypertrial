@@ -4,6 +4,7 @@ import json
 import sys
 
 import pytest
+from fakes import FAKE_DOCKER_IMAGE
 from helpers import git
 from typer.testing import CliRunner
 
@@ -35,7 +36,7 @@ def campaign(tmp_path, monkeypatch, request):
     checks = repo / ".mentat"
     checks.mkdir()
     config = {
-        "version": 1, "allow_host": True, "source_mutations": "mutants.json",
+        "version": 1, "source_mutations": "mutants.json", "docker_image": FAKE_DOCKER_IMAGE,
         "claims": [{"id": "claim", "statement": "Candidate behavior"}],
         "formal": [{"id": "model", "claim": "claim", "engine": "z3", "source": "model.smt2", "expected": "sat"}],
         "behavior": [{"id": "native", "claim": "claim", "argv": [sys.executable, "{checks}/check.py"],
@@ -63,7 +64,7 @@ def campaign(tmp_path, monkeypatch, request):
     state = tmp_path / "state"
     runner = CliRunner()
     prefix = ["--state", str(state)]
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
+    scope = ["--repo", str(repo), "--base", base]
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
 
     def invoke(*args):
@@ -119,7 +120,7 @@ def test_cli_saves_real_mutants_bindings_and_acceptance_rejects_incomplete(quali
         assert binding["base"] == base and binding["contract_digest"] == record["contract_digest"]
         assert binding["verifier_digest"] == record["comparison_inputs"]["verifier"]
         assert binding["approved_manifest_sha256"] == record["source_mutation_manifest_sha256"]
-        assert binding["runtime"] == {"runner": "host", "sha256": evidence.digest(evidence.json_bytes(record["runtime"]))}
+        assert binding["runtime"] == {"runner": "docker", "sha256": evidence.digest(evidence.json_bytes(record["runtime"]))}
     assert (repo / "source.py").read_text() == "VALUE=GOOD\nCOMMENT=one\n"
     assert invoke("accept", record["run_id"], *scope).exit_code != 0
     assert not any(entry['kind'] == 'acceptance' for entry in decisions.read(state))
@@ -204,7 +205,7 @@ def test_lean_comparator_is_incomplete_without_campaign_and_never_dispatches_leg
     from mentat import project_formal
 
     manifest = {
-        "version": 1, "allow_host": True,
+        "version": 1,
         "claims": [{"id": "claim", "statement": "Claim"}],
         "formal": [{"id": "cmp", "claim": "claim", "engine": "lean-comparator", "source": "proof.lean", "theorem": "Proof.ok", "allowed_imports": ["Init"], "permitted_axioms": []}],
         "behavior": [{"id": "native", "claim": "claim", "argv": [sys.executable, "{checks}/check.py"]}],
@@ -390,7 +391,6 @@ def test_saved_split_verdict_must_match_its_evidence(qualified_run, damage, mess
 
 
 @pytest.mark.parametrize(("record", "expected"), [
-    ({"status": "pass"}, True),
     ({"status": "pass", "source_qualification_status": "pass"}, True),
     ({"status": "pass", "source_qualification_status": "skipped"}, False),
     ({"status": "pass", "source_qualification_status": "pass "}, False),
@@ -450,17 +450,6 @@ def test_accept_refuses_a_contract_with_source_mutations_stripped_of_qualificati
     assert not any(entry['kind'] == 'acceptance' for entry in decisions.read(state))
 
 
-@pytest.mark.parametrize("campaign", ["kill-only"], indirect=True)
-def test_legacy_pre_split_pass_with_qualifications_stays_acceptable(campaign):
-    _, _, state, _, scope, invoke, verify = campaign
-    _, payload = verify()
-    _, record = evidence.read_run(state, payload["run_id"])
-    record.pop("source_qualification_status")
-    _save_manifest(state, record)
-    accepted = invoke("accept", record["run_id"], *scope)
-    assert accepted.exit_code == 0, accepted.output
-
-
 @pytest.mark.parametrize("campaign", ["gate"], indirect=True)
 def test_legacy_refusal_keeps_the_existing_message(campaign):
     _, _, state, _, scope, invoke, verify = campaign
@@ -508,7 +497,7 @@ def test_split_report_leads_with_product_counterexample_across_claims(monkeypatc
               "outcome": "survived", "status": "violation", "detail": "Mutation survived",
               "required_cases": ["target"], "case_results": {"target": "pass"}}
     record = {
-        "kind": "project-verification", "base": "a" * 40, "runner": "host", "run_id": "b" * 32,
+        "kind": "project-verification", "base": "a" * 40, "run_id": "b" * 32,
         "status": "violation", "source_qualification_status": "violation", "behavior_skipped": False,
         "claims": [{"id": "first", "statement": "First"}, {"id": "second", "statement": "Second"}],
         "model_checks": [{"id": "model", "claim": "first", "kind": "z3",

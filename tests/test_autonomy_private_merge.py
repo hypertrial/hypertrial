@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fakes import pinned
 
 from mentat import autonomy_git_transaction as transaction
 from mentat import autonomy_private_merge as private
@@ -465,7 +466,7 @@ def test_reconciliation_refuses_changed_binding(remote, change):
 def test_private_policy_is_explicit_and_pinned_without_workspace_schema_change(remote, tmp_path):
     for name in ("verify.py", "titanic.csv"):
         (remote.repo / name).touch()
-    config = default_config(remote.repo)
+    config = pinned(default_config(remote.repo))
     assert validate_config(config) == config and len(config) == 14
     state = tmp_path / "state"
     policy = pin_policy(remote.repo, state, config, merge_policy="controller-private")
@@ -488,7 +489,7 @@ def test_private_policy_is_explicit_and_pinned_without_workspace_schema_change(r
 def test_private_policy_cannot_rewrite_existing_protected_policy(remote, tmp_path):
     (remote.repo / "verify.py").touch()
     (remote.repo / "titanic.csv").touch()
-    config = default_config(remote.repo)
+    config = pinned(default_config(remote.repo))
     policy = pin_policy(remote.repo, tmp_path / "state", config)
     assert policy["schema_version"] == 2 and "merge_policy" not in policy
     with pytest.raises(ValueError, match="merge authority changed"):
@@ -569,12 +570,18 @@ def test_default_mode_does_not_downgrade_on_protection_api_failure(remote, monke
 
 
 def test_cli_init_explicit_private_policy(remote, tmp_path):
+    from fakes import pinned
     from typer.testing import CliRunner
 
+    from mentat.autonomy_config import default_config
     from mentat.cli import app
 
     (remote.repo / "verify.py").touch()
     (remote.repo / "titanic.csv").touch()
+    (remote.repo / ".mentat").mkdir()
+    # `mentat image build --pin` writes the pinned runner image before init; init keeps an existing file.
+    (remote.repo / ".mentat" / "workspace.json").write_text(
+        json.dumps(pinned(default_config(remote.repo)), indent=2) + "\n")
     result = CliRunner().invoke(
         app,
         [

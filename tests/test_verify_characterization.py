@@ -24,7 +24,6 @@ import sys
 import pytest
 from helpers import commit, git
 from test_proof import _build_campaign
-from test_run_behavior_characterization import Docker
 from typer.testing import CliRunner
 
 from mentat import cli, evidence, proof, runner
@@ -44,7 +43,6 @@ FIXED_CONTRACT = {
         }
     ],
     "docker_image": "example/test@sha256:" + "a" * 64,
-    "allow_host": True,
 }
 PASS_CHECK = 'printf ok > "$MENTAT_ARTIFACTS_DIR/result.txt"\n'
 VIOLATION_CHECK = "exit 1\n"
@@ -72,7 +70,6 @@ CASE_CONTRACT = {
     ],
 }
 DOCKER_INFO = {
-    "runner": "docker",
     "context": "test",
     "image": FIXED_CONTRACT["docker_image"],
     "image_id": "image",
@@ -107,12 +104,12 @@ def _repo(tmp_path, contract, check, formal=b"(assert true)\n", extra=None):
     return repo, commit(repo, "base")
 
 
-def _verify(tmp_path, monkeypatch, repo, base, runner_name):
+def _verify(tmp_path, monkeypatch, repo, base):
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
     cli_runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", runner_name]
+    scope = ["--repo", str(repo), "--base", base]
     prefix = ["--state", str(state)]
     checked = cli_runner.invoke(cli.app, prefix + ["spec", "check", "--json", *scope])
     assert checked.exit_code == 0, checked.output
@@ -188,61 +185,13 @@ def _digest(value):
     return hashlib.sha256(evidence.json_bytes(value)).hexdigest()
 
 
-def test_host_pass_record_is_pinned(tmp_path, monkeypatch, fixed_clock):
-    repo, base = _repo(tmp_path, FIXED_CONTRACT, PASS_CHECK)
-    result, state = _verify(tmp_path, monkeypatch, repo, base, "host")
-    assert result.exit_code == 0, result.output
-    record = _normalized(result, state, repo)
-    assert record["status"] == "pass"
-    assert _fingerprint(result, state, repo) == PINNED["host-pass"]
-
-
-def test_host_violation_record_is_pinned(tmp_path, monkeypatch, fixed_clock):
-    repo, base = _repo(tmp_path, FIXED_CONTRACT, VIOLATION_CHECK)
-    result, state = _verify(tmp_path, monkeypatch, repo, base, "host")
-    assert result.exit_code == 1, result.output
-    record = _normalized(result, state, repo)
-    assert record["status"] == "violation"
-    assert _fingerprint(result, state, repo) == PINNED["host-violation"]
-
-
 def test_formal_violation_skips_behavior_and_is_pinned(tmp_path, monkeypatch, fixed_clock):
     repo, base = _repo(tmp_path, FIXED_CONTRACT, PASS_CHECK, formal=b"(assert false)\n")
-    result, state = _verify(tmp_path, monkeypatch, repo, base, "host")
+    result, state = _verify(tmp_path, monkeypatch, repo, base)
     assert result.exit_code == 1, result.output
     record = _normalized(result, state, repo)
     assert record["behavior_skipped"] is True
-    assert _fingerprint(result, state, repo) == PINNED["host-formal-violation"]
-
-
-def test_host_case_report_and_negative_control_record_is_pinned(tmp_path, monkeypatch, fixed_clock):
-    repo, base = _repo(tmp_path, CASE_CONTRACT, CASE_CHECK)
-    result, state = _verify(tmp_path, monkeypatch, repo, base, "host")
-    assert result.exit_code == 0, result.output
-    record = _normalized(result, state, repo)
-    assert record["cases"][0]["status"] == "pass"
-    assert _fingerprint(result, state, repo) == PINNED["host-case-report"]
-
-
-def test_docker_pass_record_is_pinned(tmp_path, monkeypatch, fixed_clock):
-    repo, base = _repo(tmp_path, FIXED_CONTRACT, PASS_CHECK)
-    monkeypatch.setattr(cli, "runner_info", lambda project, context: dict(DOCKER_INFO))
-    stub = Docker(
-        monkeypatch, responses={"start": (0, b"ok\n", b"")}, artifacts={"result.txt": b"ok"}
-    )
-    result, state = _verify(tmp_path, monkeypatch, repo, base, "docker")
-    assert result.exit_code == 0, result.output
-    record = _normalized(result, state, repo)
-    assert record["status"] == "pass"
-    assert [kind for kind, _, _ in stub.calls] == [
-        "create",
-        "cp-in",
-        "start",
-        "inspect",
-        "cp-out",
-        "rm",
-    ]
-    assert _fingerprint(result, state, repo) == PINNED["docker-pass"]
+    assert _fingerprint(result, state, repo) == PINNED["formal-violation"]
 
 
 MUTATION_CHECK = (
@@ -281,19 +230,6 @@ MUTANTS = {
 }
 
 
-def test_host_source_mutation_record_is_pinned(tmp_path, monkeypatch, fixed_clock):
-    extra = {
-        ".mentat/mutants.json": json.dumps(MUTANTS).encode(),
-        "source.py": b"baseline",
-    }
-    repo, base = _repo(tmp_path, MUTATION_CONTRACT, MUTATION_CHECK, extra=extra)
-    result, state = _verify(tmp_path, monkeypatch, repo, base, "host")
-    assert result.exit_code == 0, result.output
-    record = _normalized(result, state, repo)
-    assert record["source_qualification_status"] == "pass"
-    assert _fingerprint(result, state, repo) == PINNED["host-source-mutation"]
-
-
 def test_verify_calls_the_cli_run_formal_seam(tmp_path, monkeypatch, fixed_clock):
     repo, base = _repo(tmp_path, FIXED_CONTRACT, PASS_CHECK)
     calls = []
@@ -303,7 +239,7 @@ def test_verify_calls_the_cli_run_formal_seam(tmp_path, monkeypatch, fixed_clock
         return []
 
     monkeypatch.setattr(cli, "run_formal", short_formal)
-    result, _ = _verify(tmp_path, monkeypatch, repo, base, "host")
+    result, _ = _verify(tmp_path, monkeypatch, repo, base)
     assert result.exit_code == 2, result.output
     assert json.loads(result.output)["detail"] == "Formal runner returned incomplete check results"
     assert len(calls) == 1
@@ -318,7 +254,7 @@ def test_verify_calls_the_cli_run_behavior_seam(tmp_path, monkeypatch, fixed_clo
         return [], {}
 
     monkeypatch.setattr(cli, "run_behavior", short_behavior)
-    result, _ = _verify(tmp_path, monkeypatch, repo, base, "host")
+    result, _ = _verify(tmp_path, monkeypatch, repo, base)
     assert result.exit_code == 2, result.output
     detail = json.loads(result.output)["detail"]
     assert detail == "Behavior runner returned incomplete check results"
@@ -332,7 +268,7 @@ def test_verify_reads_the_cli_tool_info_seam(tmp_path, monkeypatch, fixed_clock)
         raise ValueError("Install Lean 4.31.0")
 
     monkeypatch.setattr(cli, "tool_info", missing_tool)
-    result, _ = _verify(tmp_path, monkeypatch, repo, base, "host")
+    result, _ = _verify(tmp_path, monkeypatch, repo, base)
     assert result.exit_code == 2, result.output
     assert json.loads(result.output)["detail"] == "Install Lean 4.31.0"
 
@@ -362,11 +298,6 @@ def test_proof_campaign_output_budget_record_is_pinned(proof_campaign, monkeypat
 
 
 PINNED = {
-    "host-pass": "e7c8ec0ab17e4c8a3cd90697124cafc4fff0ebdf5fdcf4c979f3f9c911428d36",
-    "host-violation": "85c3b6112d64449b662c81246369586c33fb26c3c487aa9b467db2b394664e3b",
-    "host-formal-violation": "a71da6bc2cf11e5a66e9145d7ec09be412e23d778dffd576438759e26b264f16",
-    "host-case-report": "73e0b06872ca6eff6438ca91dee023e247987e95b956141e043a5b4875d23d99",
-    "docker-pass": "0e5bdcf2d6977049991c79fe80999b49c36314b247b7e36b6911014c9afabfef",
-    "host-source-mutation": "20945ee4c453114582367d1c755af0435fc37d749c403186495561d7229394ab",
-    "proof-campaign-budget": "76125209fd89e77c793fdd431d454bee5f8cabddc454351016648fbedbd710cc",
+    "formal-violation": "0fd7bed218168748a63b8f019dcfe74df2b70a8011e72e799618eeb05d27d0b4",
+    "proof-campaign-budget": "97cb86b75823e37f76e3df6ff15ab9784e6918ce2c298e72c70864b644f6b3b4",
 }

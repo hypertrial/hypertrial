@@ -5,13 +5,24 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import decision, decisions, evidence, evidence_projection, service, verification
+from . import (
+    colima,
+    decision,
+    decisions,
+    evidence,
+    evidence_projection,
+    image,
+    service,
+    verification,
+)
+from .autonomy_runtime import codex_status
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
 from .project import load_project
@@ -21,19 +32,22 @@ from .service import MAX_MESSAGE
 
 PROTOCOL = 2
 ACTOR = "cockpit_local_operator"
-_SCOPE = {"repo", "base", "runner"}
+_SCOPE = {"repo", "base"}
 _CANDIDATE = _SCOPE | {"revision"}
 _ALLOWED = {
     "initialize": {"protocol"},
+    "system.status": set(),
     "project.inspect": _SCOPE, "specification.get": _SCOPE,
-    "verification.start": _CANDIDATE | {"operationId", "hostConsent"},
+    "verification.start": _CANDIDATE | {"operationId"},
     "verification.cancel": {"operationId"}, "operation.get": {"operationId"},
+    "runner.start": {"operationId", "recreate"}, "runner.stop": set(),
+    "runner.image.build": {"operationId", "repo", "revision"},
     "runs.list": _SCOPE, "runs.get": _SCOPE | {"runId", "revision"},
     "evidence.export": _SCOPE | {"runId", "out"},
     "evidence.compare": _SCOPE | {"before", "after"},
     "evidence.inspect": _SCOPE | {"runId", "revision", "contractDigest"},
     "evidence.compareScoped": {"repo", "before", "after", "acrossContracts"},
-    "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId", "hostConsent"},
+    "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId"},
     "decision.commit": {"token", "requestId"},
     "decision.get": {"requestId"},
     "decision.list": {"kind", "subjectDigest", "limit"},
@@ -90,6 +104,30 @@ def _export(bundle, record, manifest, out):
             stream.write(data)
 
 
+_RUNNER_KINDS = ("runner.start", "runner.image.build")
+
+
+class BridgeConflict(ValueError):
+    """A runner change refused while another runner or image operation runs; `operation_id` names it."""
+
+    code = "conflict"
+
+    def __init__(self, message: str, operation_id: str) -> None:
+        super().__init__(message)
+        self.operation_id = operation_id
+
+
+def _unreadable(receipt):
+    return BridgeConflict(f"unreadable operation receipt {receipt['operationId']}; inspect or remove it",
+                          receipt["operationId"])
+
+
+class BridgeInternal(RuntimeError):
+    """A failure of the runner itself; it is not the caller's fault, so it is not an invalid request."""
+
+    code = "internal"
+
+
 @contextmanager
 def _operation_transition(directory):
     with (directory / "transition.lock").open("a+b") as lock:
@@ -98,10 +136,9 @@ def _operation_transition(directory):
 
 
 class Bridge:
-    def __init__(self, state, *, docker_context=None, notify=None, defer_notifications=False):
+    def __init__(self, state, *, notify=None, defer_notifications=False):
         self.state = Path(state)
         self.instance = secrets.token_hex(16)
-        self.docker_context = docker_context
         self.notify = notify or (lambda snapshot: None)
         self.workers = {}
         self.worker_lock = threading.RLock()
@@ -113,8 +150,7 @@ class Bridge:
         return evidence.state_directory(self.state, candidate_root=project.root if project else None)
 
     def project(self, params):
-        repo, base, runner = _path(params, "repo"), _string(params, "base", maximum=64), _string(params, "runner", maximum=16)
-        return load_project(repo, base, runner)
+        return load_project(_path(params, "repo"), _string(params, "base", maximum=64))
 
     def saved(self, params):
         state = self.state_directory()
@@ -122,7 +158,7 @@ class Bridge:
         bundle, record, manifest = decision.saved_run_snapshot(state, run_id)
         if record.get("kind") != "project-verification":
             raise ValueError("Run is not a project verification")
-        if any(key in params for key in ("repo", "base", "runner")):
+        if any(key in params for key in ("repo", "base")):
             project = self.project(params)
             self.state_directory(project)
             if any(record.get(k) != v for k, v in decision.scope(project).items() if k != "contract_digest"):
@@ -137,7 +173,7 @@ class Bridge:
             raise ValueError("revision is required for this decision kind")
         return service.prepare(
             state, project, kind,
-            request_id=params.get("requestId"), host_consent=params.get("hostConsent", False),
+            request_id=params.get("requestId"),
             run_id=_string(params, "runId", maximum=32) if "runId" in params else None,
             revision=_string(params, "revision", maximum=64) if "revision" in params else None,
             action=params.get("action"), reason=params.get("reason"),
@@ -173,7 +209,7 @@ class Bridge:
         if receipt.get("status") not in ("running", "cancel_requested"):
             evidence.sync_directory(directory.parent)
             evidence.sync_directory(directory)
-        snapshot = {key: receipt[key] for key in ("operationId", "status", "runId", "error") if key in receipt}
+        snapshot = {key: receipt[key] for key in ("operationId", "kind", "status", "runId", "error", "next", "result") if key in receipt}
         if receipt.get("status") == "completed" and "runId" in receipt:
             # Errors propagate: a completed operation never reports as complete without its assurance.
             scope = receipt["scope"]
@@ -181,13 +217,85 @@ class Bridge:
             _, record, manifest = decision.saved_run_snapshot(state, receipt["runId"])
             if (record.get("kind") != "project-verification"
                     or any(record.get(key) != scope[key] for key in
-                           ("repo", "base", "runner", "contract_digest", "revision"))):
+                           ("repo", "base", "contract_digest", "revision"))):
                 raise ValueError("Operation evidence does not match its scope")
             assurance = service.assurance(state, record, manifest, scope["revision"])
             if len(json_bytes(assurance)) > MAX_MESSAGE // 2:
                 raise ValueError("Assurance exceeds the message limit")
             snapshot["assurance"] = assurance
         return snapshot
+
+    def active_operations(self, state):
+        """Receipts still in progress, read raw. An unreadable receipt appears with kind None: it counts as busy."""
+        active = []
+        root = state / "bridge-operations"
+        if not root.is_dir():
+            return active
+        for directory in sorted(root.iterdir()):
+            if directory.is_symlink() or not (directory / "receipt.json").is_file():
+                continue
+            try:
+                with self.worker_lock, _operation_transition(directory):
+                    receipt = evidence.read_json(directory / "receipt.json")
+                    if receipt.get("status") in ("running", "cancel_requested"):
+                        # Only live-looking receipts are snapshotted, which marks one whose owner has gone as interrupted.
+                        status = self.operation_snapshot(directory.name, directory)["status"]
+                        receipt = {**receipt, "status": status}
+            except (OSError, ValueError, KeyError):
+                active.append({"operationId": directory.name, "kind": None})
+                continue
+            if receipt.get("status") in ("running", "cancel_requested"):
+                active.append(receipt)
+        return active
+
+    def runner_operations(self, state):
+        """Runner and image operations still in progress, for system.status."""
+        found = {}
+        for receipt in self.active_operations(state):
+            if receipt.get("kind") not in _RUNNER_KINDS:
+                continue
+            if receipt["kind"] == "runner.start":
+                found["runner"] = receipt["operationId"]
+            else:
+                found["image"] = {"operationId": receipt["operationId"], "repo": receipt["scope"]["repo"]}
+        return found
+
+    def ensure_no_runner_operation(self, state):
+        """Refuse while a runner or image operation runs or its receipt is unreadable; the message names it."""
+        for receipt in self.active_operations(state):
+            if receipt.get("kind") is None:
+                raise _unreadable(receipt)
+            if receipt["kind"] in _RUNNER_KINDS:
+                raise BridgeConflict(f"Runner operation {receipt['operationId']} is in progress; "
+                                     "attach to it with operation.get", receipt["operationId"])
+
+    def ensure_no_verification(self, state):
+        """Refuse a runner change while a verification runs, so the VM is not changed under it."""
+        for receipt in self.active_operations(state):
+            if receipt.get("kind") is None:
+                raise _unreadable(receipt)
+            if receipt["kind"] == "verification":
+                raise BridgeConflict(f"Verification {receipt['operationId']} is in progress; "
+                                     "cancel it or wait before changing the runner", receipt["operationId"])
+
+    @contextmanager
+    def runner_change(self):
+        """The one guard for every runner change, from the bridge and the CLI: holds the reservation while it runs."""
+        state = self.state_directory()
+        (state / "bridge-operations").mkdir(parents=True, exist_ok=True)
+        with (state / "bridge-operations" / ".reservation.lock").open("a+b") as reservation:
+            fcntl.flock(reservation, fcntl.LOCK_EX)
+            self.ensure_no_runner_operation(state)
+            self.ensure_no_verification(state)
+            yield
+
+    def runner_stop(self):
+        with self.runner_change():
+            try:
+                return colima.stop()
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                # colima.stop raises plain ValueError; RunnerError is a ValueError too.
+                raise BridgeInternal(str(exc)[:1000] or "runner stop failed") from exc
 
     def operation_get(self, params):
         operation_id, _, directory = self.operation_path(params)
@@ -196,19 +304,31 @@ class Bridge:
             with self.worker_lock, _operation_transition(directory):
                 return self.operation_snapshot(operation_id, directory)
 
-    def operation_start(self, params):
+    def operation_scope(self, kind, params, state):
+        """The project (verification only) and the scope an operation binds at start."""
+        if kind == "verification":
+            project = self.project(params)
+            self.state_directory(project)
+            revision = verify_revision(project.root, _string(params, "revision", maximum=64))
+            return project, {**decision.scope(project), "kind": kind, "revision": revision, "state": str(state)}
+        if kind == "runner.start":
+            if type(params.get("recreate", False)) is not bool:
+                raise ValueError("recreate must be boolean")
+            return None, {"kind": kind, "state": str(state), "recreate": params.get("recreate", False)}
+        repo = _path(params, "repo")
+        revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
+        return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
+
+    def operation_start(self, params, kind):
         operation_id, state, directory = self.operation_path(params)
-        project = self.project(params)
-        self.state_directory(project)
-        revision = verify_revision(project.root, _string(params, "revision", maximum=64))
-        consent = params.get("hostConsent", False)
-        if project.runner == "host" and consent is not True:
-            raise ValueError("Host execution requires explicit consent")
-        binding = {**decision.scope(project), "revision": revision, "state": str(state),
-                   "hostConsent": consent, "dockerContext": self.docker_context}
+        project, binding = self.operation_scope(kind, params, state)
         evidence.durable_directory(directory.parent)
         with (directory.parent / ".reservation.lock").open("a+b") as reservation:
             fcntl.flock(reservation, fcntl.LOCK_EX)
+            if not directory.exists():
+                self.ensure_no_runner_operation(state)
+                if kind in _RUNNER_KINDS:
+                    self.ensure_no_verification(state)
             try:
                 directory.mkdir(mode=0o700)
                 evidence.sync_directory(directory.parent)
@@ -229,8 +349,8 @@ class Bridge:
                 owner = (directory / "owner.lock").open("x+b")
                 fcntl.flock(owner, fcntl.LOCK_EX)
                 try:
-                    approved = decision.approval(state, project)
-                    receipt = {"operationId": operation_id, "scope": binding, "status": "running"}
+                    approved = decision.approval(state, project) if project is not None else None
+                    receipt = {"operationId": operation_id, "kind": kind, "scope": binding, "status": "running"}
                     evidence.write_record(path, json_bytes(receipt))
                     gate = threading.Event()
                     if not self.defer_notifications:
@@ -245,8 +365,8 @@ class Bridge:
                     self.notification_gates.pop((str(state), operation_id), None)
                     try:
                         evidence.write_record(path, json_bytes(
-                            {"operationId": operation_id, "scope": binding, "status": "failed",
-                             "error": "Verification could not be started"}))
+                            {"operationId": operation_id, "kind": kind, "scope": binding, "status": "failed",
+                             "error": "Operation could not be started"}))
                     finally:
                         owner.close()
                     raise
@@ -263,7 +383,7 @@ class Bridge:
         def approval(current_state, project):
             checkpoint()
             current = decision.approval(current_state, project)
-            if decision.scope(project) != {key: scope[key] for key in ("repo", "base", "runner", "contract_digest")} or current != approved:
+            if decision.scope(project) != {key: scope[key] for key in ("repo", "base", "contract_digest")} or current != approved:
                 raise ValueError("Approved verification scope changed")
             return current
 
@@ -274,26 +394,34 @@ class Bridge:
             return invoke
 
         try:
-            record = verification.verify(
-                Path(scope["repo"]), scope["base"], scope["revision"], scope["runner"], None,
-                state_root=state, docker_context=scope["dockerContext"], read_approval=approval,
-                scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
-                runner_info=checked(runner_info), run_behavior=checked(run_behavior),
-                checkpoint=checkpoint,
-            )
-            run_id = record["run_id"]
-            _, verified, _ = decision.saved_run_snapshot(state, run_id)
-            if verified.get("kind") != "project-verification":
-                raise ValueError("Unsupported saved verification record")
-            outcome = {"status": "completed", "runId": run_id}
+            if scope["kind"] == "runner.start":
+                outcome = {"status": "completed", "result": colima.start(recreate=scope["recreate"])}
+            elif scope["kind"] == "runner.image.build":
+                outcome = {"status": "completed", "result": image.build(Path(scope["repo"]), scope["revision"])}
+            else:
+                record = verification.verify(
+                    Path(scope["repo"]), scope["base"], scope["revision"], None,
+                    state_root=state, read_approval=approval,
+                    scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
+                    runner_info=checked(runner_info), run_behavior=checked(run_behavior),
+                    checkpoint=checkpoint,
+                )
+                run_id = record["run_id"]
+                _, verified, _ = decision.saved_run_snapshot(state, run_id)
+                if verified.get("kind") != "project-verification":
+                    raise ValueError("Unsupported saved verification record")
+                outcome = {"status": "completed", "runId": run_id}
         except Exception as exc:
-            outcome = {"status": "failed", "error": (str(exc) or "Verification failed")[:1000]}
+            outcome = {"status": "failed", "error": (str(exc) or "Operation failed")[:1000]}
+            next_action = getattr(exc, "next", None)
+            if next_action in colima.NEXT_ACTIONS:
+                outcome["next"] = next_action
         try:
             with self.worker_lock, _operation_transition(directory):
                 current = evidence.read_json(directory / "receipt.json")
                 if current.get("status") in ("interrupted", "incomplete"):
                     return
-                if (directory / "cancel").exists():
+                if outcome["status"] != "completed" and (directory / "cancel").exists():
                     outcome = {"status": "incomplete", "error": "Cancellation requested; check termination is not established"}
                 current.update(outcome)
                 evidence.write_record(directory / "receipt.json", json_bytes(current))
@@ -314,6 +442,8 @@ class Bridge:
             fcntl.flock(reservation, fcntl.LOCK_EX)
             with self.worker_lock, _operation_transition(directory):
                 snapshot = self.operation_snapshot(operation_id, directory)
+                if snapshot.get("kind") in _RUNNER_KINDS:
+                    raise ValueError("Runner operations cannot be cancelled; wait for them to finish")
                 if snapshot["status"] in ("running", "cancel_requested"):
                     try:
                         fd = os.open(directory / "cancel", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -333,8 +463,15 @@ class Bridge:
             for gate in self.notification_gates.values():
                 gate.set()
             workers = list(self.workers.items())
-        for (_, operation_id), _ in workers:
-            self.operation_cancel({"operationId": operation_id})
+        for (state, operation_id), _ in workers:
+            try:
+                receipt = evidence.read_json(Path(state) / "bridge-operations" / operation_id / "receipt.json")
+                # Runner operations cannot be cancelled; they are joined or abandoned below.
+                if receipt.get("kind") not in _RUNNER_KINDS:
+                    self.operation_cancel({"operationId": operation_id})
+            except (OSError, ValueError, KeyError):
+                # One failed cancel must not stop the others; the abandon step below records it.
+                continue
         deadline = time.monotonic() + 2
         for _, worker in workers:
             worker.join(timeout=max(0, deadline - time.monotonic()))
@@ -345,7 +482,7 @@ class Bridge:
                     with _operation_transition(path.parent):
                         receipt = evidence.read_json(path)
                         if receipt.get("status") in ("running", "cancel_requested"):
-                            receipt.update(status="incomplete", error="Bridge closed before verification stopped")
+                            receipt.update(status="incomplete", error="Bridge closed before the operation stopped")
                             evidence.write_record(path, json_bytes(receipt))
 
     def call(self, method, params):
@@ -353,14 +490,17 @@ class Bridge:
             raise NotImplementedError("Unsupported method")
         if set(params) - _ALLOWED[method]:
             raise ValueError("Unexpected method parameters")
-        if "hostConsent" in params and not isinstance(params["hostConsent"], bool):
-            raise ValueError("Invalid host consent")
         if method == "initialize":
             if type(params.get("protocol")) is not int or params["protocol"] != PROTOCOL:
                 raise ValueError("Unsupported protocol version")
             return {"protocol": PROTOCOL, "instanceId": self.instance, "mentat": service.identity()}
-        if method == "verification.start":
-            return self.operation_start(params)
+        if method == "system.status":
+            return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
+                    "operations": self.runner_operations(self.state_directory())}
+        if method == "runner.stop":
+            return self.runner_stop()
+        if method in ("verification.start", "runner.start", "runner.image.build"):
+            return self.operation_start(params, {"verification.start": "verification"}.get(method, method))
         if method == "verification.cancel":
             return self.operation_cancel(params)
         if method == "operation.get":
@@ -381,14 +521,14 @@ class Bridge:
                 project = self.project(params)
                 return service.inspect(self.state_directory(project), project)
             except (ValueError, OSError) as exc:
-                return {"status": "unconfigured" if str(exc) == "base has no .mentat/contract.json" else "error", "claims": [], "runner": params.get("runner") if params.get("runner") in ("host", "docker") else "docker",
+                return {"status": "unconfigured" if str(exc) == "base has no .mentat/contract.json" else "error", "claims": [],
                         "detail": str(exc)[:1000]}
         if method == "specification.get":
             return service.specification(self.project(params))
         if method == "runs.list":
             state = self.state_directory()
             runs = []
-            project = self.project(params) if any(k in params for k in ("repo", "base", "runner")) else None
+            project = self.project(params) if any(k in params for k in ("repo", "base")) else None
             if project:
                 self.state_directory(project)
             directory = state / "runs"
@@ -401,7 +541,7 @@ class Bridge:
                     if not isinstance(kind, str) or not kind:
                         raise ValueError("Invalid saved evidence scope")
                     if kind == "project-verification":
-                        keys = ("repo", "base", "runner")
+                        keys = ("repo", "base")
                         if any(not isinstance(metadata.get(k), str) or not metadata[k] for k in keys):
                             raise ValueError("Invalid saved evidence scope")
                         if any(metadata[k] != decision.scope(project)[k] for k in keys):
@@ -442,7 +582,7 @@ class Bridge:
         raise NotImplementedError("Unsupported method")
 
 
-def serve(state, stdin=None, stdout=None, *, docker_context=None):
+def serve(state, stdin=None, stdout=None):
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
     output_lock = threading.Lock()
@@ -461,7 +601,7 @@ def serve(state, stdin=None, stdout=None, *, docker_context=None):
         except (OSError, ValueError):
             pass
 
-    bridge = Bridge(state, docker_context=docker_context, notify=notify, defer_notifications=True)
+    bridge = Bridge(state, notify=notify, defer_notifications=True)
     try:
         while True:
             line = stdin.readline(MAX_MESSAGE + 1)
@@ -489,9 +629,18 @@ def serve(state, stdin=None, stdout=None, *, docker_context=None):
                 if len(encoded) > MAX_MESSAGE:
                     raise ValueError("Response exceeds size limit")
             except Exception as exc:
-                code = "unsupported" if isinstance(exc, NotImplementedError) else getattr(exc, "code", "invalid_request")
+                if isinstance(exc, NotImplementedError):
+                    code = "unsupported"
+                else:
+                    code = getattr(exc, "code", None) or ("invalid_request" if isinstance(exc, ValueError) else "internal")
                 message = str(exc)[:1000] or "Request failed"
-                encoded = json_bytes({"id": request_id, "error": {"code": code, "message": message}})
+                error = {"code": code, "message": message}
+                next_action = getattr(exc, "next", None)
+                if next_action in colima.NEXT_ACTIONS:
+                    error["next"] = next_action
+                if isinstance(exc, BridgeConflict):
+                    error["operationId"] = exc.operation_id
+                encoded = json_bytes({"id": request_id, "error": error})
             with output_lock:
                 stdout.write(encoded)
                 stdout.flush()

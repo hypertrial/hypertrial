@@ -7,14 +7,13 @@ from pathlib import Path
 from . import decisions, evidence
 from .project import Project
 
-NOT_APPROVED = "Approve this repository, base commit, and runner with mentat spec approve"
+NOT_APPROVED = "Approve this repository and base commit with mentat spec approve"
 
 
 def scope(project: Project) -> dict:
     return {
         "repo": str(project.root),
         "base": project.base,
-        "runner": project.runner,
         "contract_digest": project.fingerprint,
     }
 
@@ -59,11 +58,11 @@ def acceptable(project: Project, approved: dict, record: dict) -> bool:
     # A contract with source mutations must carry its qualification evidence, not just a verdict.
     return (
         record.get("kind") == "project-verification"
-        and evidence.acceptable(record)
         and not (
             project.contract.source_mutations is not None
             and "source_qualifications" not in record
         )
+        and evidence.acceptable(record)
         and not any(record.get(key) != value for key, value in scope(project).items())
         and record.get("approval") == approved
     )

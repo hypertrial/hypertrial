@@ -1,6 +1,4 @@
 import json
-import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +18,18 @@ def codex_chatgpt_login(monkeypatch):
     monkeypatch.setattr(autonomy_runtime, "_codex_login_mode", lambda env: "chatgpt")
 
 
+CODEX_VERSION_OUTPUT = "codex-cli 0.174.0"
+
+
+def codex_run(help_text, features):
+    """A fake `_run` that answers the Codex probes by argv: version, exec help and feature list."""
+    def run(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return CODEX_VERSION_OUTPUT
+        return help_text if "--help" in argv else features
+    return run
+
+
 def test_agent_uses_pinned_readonly_and_validates_output(tmp_path: Path, monkeypatch) -> None:
     calls = []
     def fake_run(argv, **kwargs):
@@ -30,7 +40,7 @@ def test_agent_uses_pinned_readonly_and_validates_output(tmp_path: Path, monkeyp
         }))
         return '{"type":"thread.started","thread_id":"thread"}\n'
     features = "\n".join(f"{f} stable true" for f in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host"))
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "--ignore-user-config --disable" if "--help" in argv else features)
+    monkeypatch.setattr(runtime, "_run", codex_run("--ignore-user-config --disable", features))
     monkeypatch.setattr(runtime.CodexAgent, "_execute", lambda self, argv, **kwargs: fake_run(argv, **kwargs))
     result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
     assert result["status"] == "succeeded" and result["session_id"] == "thread"
@@ -43,18 +53,10 @@ def test_agent_rejects_unstructured_response(tmp_path: Path, monkeypatch) -> Non
         Path(argv[argv.index("--output-last-message") + 1]).write_text('{"decision":"accept"}')
         return ""
     features = "\n".join(f"{f} stable true" for f in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host"))
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "--ignore-user-config --disable" if "--help" in argv else features)
+    monkeypatch.setattr(runtime, "_run", codex_run("--ignore-user-config --disable", features))
     monkeypatch.setattr(runtime.CodexAgent, "_execute", lambda self, argv, **kwargs: fake_run(argv, **kwargs))
     result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "generator"}}, tmp_path / "out", timeout_seconds=5)
     assert result["status"] == "failed"
-
-
-def test_worker_never_runs_candidate_on_host(tmp_path: Path, monkeypatch) -> None:
-    def forbidden(*args, **kwargs):
-        raise AssertionError("host command must not execute")
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "incomplete"})
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", forbidden)
-    assert runtime.LocalWorker().run(tmp_path, "a" * 40, ["./untrusted"])['status'] == 'incomplete'
 
 
 def test_merge_rejects_inactive_or_changed_base(tmp_path: Path, monkeypatch) -> None:
@@ -117,31 +119,6 @@ def test_merge_valid_and_head_race(tmp_path: Path, monkeypatch) -> None:
     assert not any(args[:2] == ("pr", "merge") for args in calls)
 
 
-def test_ready_worker_passes_candidate_argv_only_to_guest(tmp_path: Path, monkeypatch) -> None:
-    import base64
-
-    calls = []
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.autonomy_worker, "prepare_bundle", lambda repo, rev: b"bundle")
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {".gitattributes": (0o644, b"* export-ignore"), "app.py": (0o644, b"print('ok')")})
-    def fake_guest(self, argv, **kwargs):
-        import tarfile
-        calls.append(argv)
-        if "sh" in argv:
-            return "Python 3.12; Python 3.14; uv; node; chromium; lean"
-        assert json.loads(base64.b64decode(argv[-4])) == ["/bin/echo", "$(touch /tmp/unsafe)"]
-        with tarfile.open(fileobj=kwargs["stdin"], mode="r") as archive:
-            assert archive.getnames() == ["source.tar", "source.bundle"]
-            with tarfile.open(fileobj=archive.extractfile("source.tar"), mode="r") as source:
-                assert source.getnames() == [".gitattributes", "app.py"]
-        return "ok"
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", fake_guest)
-    result = runtime.LocalWorker().run(tmp_path, "a" * 40, ["/bin/echo", "$(touch /tmp/unsafe)"])
-    assert result["status"] == "succeeded"
-    assert calls[0][0] == "limactl" and calls[1][0] == "limactl"
-
-
 def test_missing_gate_and_cancelled_active_refuse_merge(tmp_path: Path, monkeypatch) -> None:
     import hashlib
 
@@ -180,7 +157,7 @@ def test_missing_gate_and_cancelled_active_refuse_merge(tmp_path: Path, monkeypa
 
 def test_agent_disables_execution_features(tmp_path: Path, monkeypatch) -> None:
     features = ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{f} stable true" for f in features))
+    monkeypatch.setattr(runtime, "_run", codex_run("--ignore-user-config --disable", "\n".join(f"{f} stable true" for f in features)))
     def fake_execute(self, argv, **kwargs):
         assert "--ignore-user-config" in argv and "mcp_servers={}" in argv and 'web_search="disabled"' in argv
         assert argv[argv.index("--sandbox") + 1] == "read-only"
@@ -193,277 +170,11 @@ def test_agent_disables_execution_features(tmp_path: Path, monkeypatch) -> None:
     assert result["status"] == "failed" and "command execution" in result["error"]
 
 
-def test_reproduce_counterexample_uses_exact_source_and_witness(tmp_path: Path, monkeypatch) -> None:
-    import hashlib
-    import subprocess
-    import sys
-
-    source = b"def f(x: int) -> int:\n    return x + 1\n"
-    rev = "a" * 40
-    evidence = {"status": "counterexample", "source_identity": {"revision": rev, "path": "app.py", "function": "f", "source_sha256": hashlib.sha256(source).hexdigest()}, "contract": {"inputs": {"x": "int"}, "requires": "x >= 0", "ensures": "result == x"}, "counterexample": {"x": 1}}
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda *args: source)
-    def guest(self, repo, rev, argv, **kwargs):
-        p = subprocess.run([sys.executable, *argv[1:]], capture_output=True, text=True, timeout=5)
-        return {"status": "succeeded" if p.returncode == 0 else "failed", "returncode": p.returncode, "stdout": p.stdout, "tools": {"python": "test"}}
-    monkeypatch.setattr(runtime.LocalWorker, "run", guest)
-    result = runtime.LocalWorker().reproduce(tmp_path, rev, evidence)
-    assert result["status"] == "passed" and result["witness"] == {"x": 1} and result["result"] == 2
-    evidence["contract"]["requires"] = "x < 0"
-    assert runtime.LocalWorker().reproduce(tmp_path, rev, evidence)["status"] == "incomplete"
-    evidence["contract"]["requires"] = "__import__('os').system('true')"
-    assert runtime.LocalWorker().reproduce(tmp_path, rev, evidence)["status"] == "incomplete"
-
-
-def test_cancel_stops_guest_even_if_unit_stop_fails(monkeypatch) -> None:
-    calls = []
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        if argv[1] == "shell":
-            raise RuntimeError("guest unreachable")
-        if argv[1] == "list":
-            return '{"name":"mentat-autonomy","status":"Stopped"}'
-        return ""
-    monkeypatch.setattr(runtime, "_run", fake_run)
-    worker = runtime.LocalWorker()
-    worker._units.add("mentat-job-test")
-    worker.cancel_all()
-    assert any(argv[1:3] == ["stop", "--force"] for argv in calls)
-    assert calls[-1][1:3] == ["list", "--json"]
-
-
-def test_cancel_fails_closed_if_guest_shutdown_unconfirmed(monkeypatch) -> None:
-    import pytest
-
-    def fake_run(argv, **kwargs):
-        if argv[1] == "list":
-            return '{"name":"mentat-autonomy","status":"Running"}'
-        return ""
-    monkeypatch.setattr(runtime, "_run", fake_run)
-    worker = runtime.LocalWorker()
-    worker._units.add("mentat-job-test")
-    with pytest.raises(RuntimeError, match="could not be confirmed"):
-        worker.cancel_all()
-
-
-def _guest_worker(monkeypatch, host, guest):
-    monkeypatch.setattr(runtime, "_run", host)
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.autonomy_worker, "prepare_bundle", lambda repo, rev: b"bundle")
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"app.py": (0o644, b"print('ok')")})
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
-    return runtime.LocalWorker()
-
-
-def test_guest_commands_run_one_at_a_time(tmp_path: Path, monkeypatch) -> None:
-    # two full suites at once exhausted the 6 GiB worker and the kernel killed one
-    running, most, lock = [0], [0], threading.Lock()
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            return "tools"
-        with lock:
-            running[0] += 1
-            most[0] = max(most[0], running[0])
-        time.sleep(0.05)
-        with lock:
-            running[0] -= 1
-        return "ok"
-    worker = _guest_worker(monkeypatch, lambda argv, **kwargs: "", guest)
-    results = []
-    threads = [threading.Thread(target=lambda: results.append(worker.run(tmp_path, "a" * 40, ["scripts/verify"])))
-               for _ in range(3)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(10)
-    assert [result["status"] for result in results] == ["succeeded"] * 3 and most[0] == 1
-
-
-def test_a_run_waiting_for_the_guest_is_incomplete_when_cancelled(tmp_path: Path, monkeypatch) -> None:
-    commands, tools = [], threading.Event()
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            tools.set()
-            return "tools"
-        commands.append(argv)
-        return "ok"
-    worker = _guest_worker(monkeypatch, lambda argv, **kwargs: "", guest)
-    worker._guest.acquire()
-    results = []
-    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, "a" * 40, ["scripts/verify"])), daemon=True)
-    thread.start()
-    try:
-        assert tools.wait(10)
-        worker.cancel_all()
-    finally:
-        worker._guest.release()
-        thread.join(10)
-    assert not thread.is_alive() and results[0]["status"] == "incomplete" and commands == []
-
-
-def test_the_trusted_checker_waits_for_the_guest_lock(tmp_path: Path, monkeypatch) -> None:
-    base, head = "a" * 40, "b" * 40
-    commands, tools = [], threading.Event()
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            tools.set()
-            return "python3.12, uv, node"
-        commands.append(argv)
-        return "1 passed"
-    worker = runtime.LocalWorker(trusted_repo=tmp_path, expected_profile={"source_revision": base})
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "")
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: path.encode())
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"tests/test_proof_checker.py": (0o644, b"test")})
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
-    worker._guest.acquire()
-    results = []
-    thread = threading.Thread(target=lambda: results.append(worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)), daemon=True)
-    thread.start()
-    try:
-        assert tools.wait(10)
-        time.sleep(0.2)
-        assert thread.is_alive() and commands == []
-    finally:
-        worker._guest.release()
-        thread.join(10)
-    assert results[0]["status"] == "succeeded" and len(commands) == 1
-
-
-def test_guest_failure_without_marker_fences_only_its_unit(tmp_path: Path, monkeypatch) -> None:
-    calls, units = [], []
-    def host(argv, **kwargs):
-        calls.append(argv)
-        return "inactive\n" if "show" in argv else ""
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            return "tools"
-        if not units:
-            units.append(argv[-2])
-            raise runtime._CommandFailed("failed", 125, "", f"MENTAT_INCOMPLETE:{units[0]}:command did not complete")
-        return "ok"
-    worker = _guest_worker(monkeypatch, host, guest)
-    first = worker.run(tmp_path, "a" * 40, ["scripts/verify"])
-    assert first["status"] == "incomplete"
-    assert ["limactl", "shell", worker.name, "sudo", "systemctl", "stop", units[0]] in calls
-    assert not any("--force" in argv for argv in calls) and not worker._cancelled
-    assert worker.run(tmp_path, "a" * 40, ["scripts/verify"])["status"] == "succeeded"
-
-
-def test_checker_runner_exit_fences_only_its_unit(tmp_path: Path, monkeypatch) -> None:
-    base, head = "a" * 40, "b" * 40
-    calls, units = [], []
-    def host(argv, **kwargs):
-        calls.append(argv)
-        return "inactive\n" if "show" in argv else ""
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            return "python3.12, python3.14, uv, node, chromium, lean"
-        units.append(argv[-2])
-        raise runtime._CommandFailed("failed", 125, "", f"MENTAT_INCOMPLETE:{units[0]}:command did not complete")
-    worker = runtime.LocalWorker(trusted_repo=tmp_path, expected_profile={"source_revision": base})
-    monkeypatch.setattr(runtime, "_run", host)
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: path.encode())
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"tests/test_proof_checker.py": (0o644, b"test")})
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
-    assert worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)["status"] == "incomplete"
-    assert ["limactl", "shell", worker.name, "sudo", "systemctl", "stop", units[0]] in calls
-    assert not any("--force" in argv for argv in calls) and not worker._cancelled
-
-
 def _exit(code, runner_line=True):
     def failure(unit):
         stderr = f"MENTAT_INCOMPLETE:{unit}:command did not complete" if runner_line else "guest failed"
-        return runtime._CommandFailed("failed", code, "", stderr)
+        return runtime.CommandFailed("failed", code, "", stderr)
     return failure
-
-
-@pytest.mark.parametrize("failure, show", [
-    (_exit(1), "inactive\n"),
-    (_exit(-9), "inactive\n"),
-    (_exit(125, runner_line=False), "inactive\n"),
-    (_exit(125), RuntimeError("guest unreachable")),
-    (_exit(125), "deactivating\n"),
-    (_exit(125), ""),
-    (_exit(255), "inactive\n"),
-    (lambda unit: TimeoutError("execution timed out"), "inactive\n"),
-    (lambda unit: RuntimeError("execution output exceeded limit"), "inactive\n"),
-])
-def test_unfenced_guest_failures_still_stop_the_vm(tmp_path: Path, monkeypatch, failure, show) -> None:
-    calls = []
-    def host(argv, **kwargs):
-        calls.append(argv)
-        if "show" in argv:
-            if isinstance(show, Exception):
-                raise show
-            return show
-        return '{"name":"mentat-autonomy","status":"Stopped"}' if argv[1] == "list" else ""
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            return "tools"
-        raise failure(argv[-2])
-    worker = _guest_worker(monkeypatch, host, guest)
-    assert worker.run(tmp_path, "a" * 40, ["scripts/verify"])["status"] == "incomplete"
-    assert ["limactl", "stop", "--force", worker.name] in calls and worker._cancelled
-
-
-def test_execute_releases_lock_when_child_cannot_be_reaped(monkeypatch) -> None:
-    import subprocess
-
-    worker = runtime.LocalWorker()
-    real_popen = subprocess.Popen
-    def popen(*args, **kwargs):
-        child = real_popen(*args, **kwargs)
-        def wait(timeout=None):
-            # Stands in for a child that survives SIGKILL: only the bounded reap is allowed to return.
-            if timeout == 10:
-                assert not worker._lock.locked()
-                raise subprocess.TimeoutExpired("child", timeout)
-            if timeout is None:
-                raise subprocess.TimeoutExpired("child", timeout)
-            return real_popen.wait(child, timeout)
-        child.wait = wait
-        return child
-    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
-    assert worker._execute(["sh", "-c", "echo ok"], timeout=30) == "ok\n"
-    assert worker._lock.acquire(timeout=1)
-    worker._lock.release()
-    assert not worker._children
-
-
-def test_runner_status_lines_start_on_their_own_line(tmp_path, capsys) -> None:
-    import sys
-
-    # The guest runner shares stderr with the candidate, whose last output may lack a newline.
-    namespace: dict = {}
-    exec(runtime._SERVICE_COMPLETION_HELPERS, namespace)
-    completion = tmp_path / "completion.json"
-    completion.write_text(json.dumps({"unit": "unit", "returncode": 0}))
-    sys.stderr.write("building 3/40")
-    assert namespace["completion_status"](str(completion), "unit", 0) == 0
-    assert namespace["completion_status"](str(tmp_path / "missing.json"), "unit", 0) == 125
-    err = capsys.readouterr().err
-    assert "MENTAT_FINISHED:unit:0" in err.splitlines()
-    assert "MENTAT_INCOMPLETE:unit:command did not complete" in err.splitlines()
-    assert err.replace("MENTAT_FINISHED:unit:0", "").strip().startswith("building 3/40")
-
-
-def test_execute_survives_eperm_group_kill(monkeypatch) -> None:
-    worker = runtime.LocalWorker()
-    def denied(pid, sig):
-        raise PermissionError("operation not permitted")
-    monkeypatch.setattr(runtime.os, "killpg", denied)
-    assert worker._execute(["sh", "-c", "echo ok"], timeout=30) == "ok\n"
-    with pytest.raises(runtime._CommandFailed) as exc:
-        worker._execute(["sh", "-c", "echo failed >&2; exit 3"], timeout=30)
-    assert exc.value.code == 3
-    assert not worker._children
-    assert worker._lock.acquire(timeout=1)
-    worker._lock.release()
 
 
 def test_timed_worker_run_ledgers_call_even_when_worker_raises() -> None:
@@ -495,25 +206,6 @@ def test_timed_worker_run_ledgers_call_even_when_worker_raises() -> None:
         runtime.timed_worker_run(broken, job, "a" * 40, ["boom"], timeout_seconds=5)
 
 
-def test_unconfirmed_vm_stop_is_retried_by_a_later_cancel(monkeypatch) -> None:
-    state = {"status": "Running"}
-    calls = []
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        if argv[1] == "list":
-            return f'{{"name":"mentat-autonomy","status":"{state["status"]}"}}'
-        return ""
-    monkeypatch.setattr(runtime, "_run", fake_run)
-    worker = runtime.LocalWorker()
-    worker._units.add("mentat-job-test")
-    with pytest.raises(RuntimeError, match="could not be confirmed"):
-        worker.cancel_all()
-    worker._units.discard("mentat-job-test")
-    state["status"] = "Stopped"
-    worker.cancel_all()
-    assert sum(argv[1:4] == ["stop", "--force", "mentat-autonomy"] for argv in calls) == 2
-
-
 def test_verified_tree_does_not_apply_export_attributes(tmp_path: Path) -> None:
     import subprocess
 
@@ -530,7 +222,7 @@ def test_verified_tree_does_not_apply_export_attributes(tmp_path: Path) -> None:
     git("add", ".")
     git("commit", "-qm", "test")
     rev = runtime.git(tmp_path, "rev-parse", "HEAD")
-    files = runtime._source_tree(tmp_path, rev)
+    files = runtime.source_tree(tmp_path, rev)
     assert files["hidden"][1] == b"included"
     assert files["marked"][1] == b"$Format:%H$"
     assert files[".mentat/contract.json"][1] == b"{}"
@@ -560,16 +252,6 @@ def test_defect_items_require_a_location_field() -> None:
         runtime._validate_result({**value, "defects": [{k: v for k, v in defect.items() if k != "location"}]})
 
 
-def test_embedded_checker_installer_matches_pinned_source() -> None:
-    import base64
-    import hashlib
-    import zlib
-
-    installer = zlib.decompress(base64.b64decode(runtime._EMBEDDED_CHECKER_INSTALLER))
-    assert hashlib.sha256(installer).hexdigest() == "cd989b4f9c37e42300aef1181e668ba0bac400e38858370cc491c172dca8043c"
-    assert installer == (Path(__file__).resolve().parents[1] / "scripts" / "install-proof-checker").read_bytes()
-
-
 def test_git_rejects_local_filters_before_checkout(tmp_path: Path) -> None:
     import subprocess
 
@@ -591,48 +273,6 @@ def test_git_rejects_local_filters_before_checkout(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Git filters"):
         runtime.git_paths(tmp_path, "ls-files", "-z")
     assert not marker.exists()
-
-
-def test_worker_package_bootstrap_failure_is_incomplete(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.autonomy_worker, "prepare_bundle", lambda repo, rev: b"bundle")
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"pyproject.toml": (0o644, b"[project]")})
-    def fake_execute(self, argv, **kwargs):
-        if "sh" in argv:
-            return "Python; uv; node; chromium; lean"
-        unit = argv[-2]
-        marker = f"MENTAT_BOOTSTRAP_FAILED:{unit}\nMENTAT_FINISHED:{unit}:125\n"
-        raise runtime._CommandFailed("failed", 125, "", marker)
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", fake_execute)
-    result = runtime.LocalWorker().run(tmp_path, "a" * 40, ["scripts/verify"])
-    assert result["status"] == "incomplete" and "package setup" in result["reason"]
-    assert "uv pip install --target /tmp/mentat-package --no-deps --no-build-isolation --offline /work" in runtime._GUEST_RUNNER
-
-
-def test_repair_replays_original_witness_against_fixed_source(tmp_path: Path, monkeypatch) -> None:
-    import hashlib
-    import subprocess
-    import sys
-
-    old, new = "a" * 40, "b" * 40
-    original = b"def f(x):\n    return x + 1\n"
-    fixed = b"def f(x):\n    return x\n"
-    evidence = {"id": "e", "status": "counterexample", "source_identity": {"revision": old, "path": "app.py", "function": "f", "source_sha256": hashlib.sha256(original).hexdigest()}, "contract": {"inputs": {"x": "int"}, "requires": "x >= 0", "ensures": "result == x"}, "counterexample": {"x": 1}}
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: original if rev == old else fixed)
-    def guest(self, repo, rev, argv, **kwargs):
-        result = subprocess.run([sys.executable, *argv[1:]], capture_output=True, text=True, timeout=5)
-        return {"status": "succeeded" if result.returncode == 0 else "failed", "returncode": result.returncode, "stdout": result.stdout, "tools": {"python": "test"}}
-    monkeypatch.setattr(runtime.LocalWorker, "run", guest)
-    result = runtime.LocalWorker().verify_repair(tmp_path, new, evidence)
-    assert result["status"] == "passed" and result["revision"] == new
-    assert result["evidence_id"] == "e" and result["inputs"] == {"x": 1}
-    assert result["precondition"] is True and result["postcondition"] is True
-    assert result["method"] == "protected-runtime-repair"
-    assert runtime.LocalWorker().verify_repair(tmp_path, old, evidence)["status"] == "incomplete"
-    evidence["source_identity"]["source_sha256"] = "invalid"
-    assert runtime.LocalWorker().verify_repair(tmp_path, new, evidence)["status"] == "incomplete"
 
 
 def test_apply_changes_enforces_scope_and_symlink_boundary(tmp_path: Path) -> None:
@@ -671,39 +311,6 @@ def test_apply_changes_validates_all_before_writes(tmp_path: Path) -> None:
     assert (tmp_path / "verification/existing").read_text() == "old"
 
 
-def test_protected_checker_runs_only_for_unchanged_pinned_inputs(tmp_path: Path, monkeypatch) -> None:
-    base, head = "a" * 40, "b" * 40
-    worker = runtime.LocalWorker(trusted_repo=tmp_path, expected_profile={"source_revision": base})
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: path.encode())
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {"tests/test_proof_checker.py": (0o644, b"test")})
-    def guest(self, argv, **kwargs):
-        if "sh" in argv:
-            return "python3.12, python3.14, uv, node, chromium, lean"
-        assert runtime._CHECKER_GUEST_RUNNER in argv
-        return "15 passed in 8.2s\n"
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", guest)
-    result = worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)
-    assert result["status"] == "succeeded" and result["revision"] == head
-    assert result["support_baseline_revision"] == base and len(result["protected_input_digests"]) == 5
-    assert result["gate_scope"] == "protected checker environment and unchanged checker implementation"
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: b"changed" if rev == head else b"original")
-    assert worker.run(tmp_path, head, ["scripts/verify-worker"], trusted_checker=True)["status"] == "incomplete"
-    assert worker.run(tmp_path, head, ["scripts/other"], trusted_checker=True)["status"] == "incomplete"
-
-
-def test_protected_checker_does_not_accept_skips(tmp_path: Path, monkeypatch) -> None:
-    worker = runtime.LocalWorker(trusted_repo=tmp_path, expected_profile={"source_revision": "a" * 40})
-    monkeypatch.setattr(runtime.LocalWorker, "diagnostics", lambda self: {"status": "ready"})
-    monkeypatch.setattr(runtime.gitio, "verify_revision", lambda repo, rev: rev)
-    monkeypatch.setattr(runtime.gitio, "read_file", lambda repo, rev, path: path.encode())
-    monkeypatch.setattr(runtime, "_source_tree", lambda repo, rev: {})
-    monkeypatch.setattr(runtime.LocalWorker, "_execute", lambda self, argv, **kwargs: "versions" if "sh" in argv else "3 passed, 1 skipped in 1s")
-    result = worker.run(tmp_path, "b" * 40, ["scripts/verify-worker"], trusted_checker=True)
-    assert result["status"] == "incomplete" and "skipped" in result["reason"]
-
-
 def test_pr_reconciliation_verifies_pinned_squash_inputs(tmp_path: Path, monkeypatch) -> None:
     head, base, merge, tree = "a" * 40, "b" * 40, "c" * 40, "d" * 40
     pr = {"number": 7, "url": "https://example.test/pr/7", "state": "OPEN", "headRefName": "mentat/work", "headRefOid": head, "baseRefName": "main", "baseRefOid": base, "isCrossRepository": False, "mergeCommit": None}
@@ -731,7 +338,7 @@ def test_discriminator_rejects_changes_and_generator_persists_private_logs(tmp_p
     import stat
 
     features = ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{f} stable true" for f in features))
+    monkeypatch.setattr(runtime, "_run", codex_run("--ignore-user-config --disable", "\n".join(f"{f} stable true" for f in features)))
     def fake_execute(self, argv, **kwargs):
         answer = {"schema_version": 1, "decision": "accept", "summary": "done", "requirements": [], "claims": [], "findings": [], "verification_requests": [], "defects": [], "changes": [{"path": "openspec/specs/a/spec.md", "operation": "write", "content": "spec"}]}
         Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(answer))
@@ -967,61 +574,6 @@ def _exercise_guest_cache_layout(tmp_path, monkeypatch, version, inspect):
     return captured['cmd']
 
 
-def test_guest_cache_is_separate_bound_and_offline_for_both_python_versions(tmp_path, monkeypatch):
-    for version in ('3.12', '3.14'):
-        with monkeypatch.context() as patch:
-            case = tmp_path / version
-            case.mkdir()
-            def inspect(work, cache, expected_version=version):
-                assert (cache / 'cache-marker').read_text() == 'private cache'
-                assert not (work / '.mentat-uv-cache').exists()
-                assert not any(p.name == 'cache-marker' for p in work.rglob('*'))
-                assert (work / 'src/example/__init__.py').read_text() == 'value = 1\n'
-                assert (work / '.python-version').read_text() == expected_version
-            cmd = _exercise_guest_cache_layout(case, patch, version, inspect)
-            assert (case / 'tool-cache/cache-marker').read_text() == 'private cache'
-            assert cmd[cmd.index('--tmpfs') + 1] == '/tmp'
-            bind = cmd.index('/tmp/mentat-uv-cache')
-            assert cmd[bind - 2] == '--bind' and cmd[bind - 1] == str(case / 'guest/uv-cache')
-            assert cmd.index('--tmpfs') < bind
-            assert cmd[cmd.index('UV_CACHE_DIR') + 1] == '/tmp/mentat-uv-cache'
-            assert cmd[cmd.index('UV_OFFLINE') + 1] == '1'
-            assert '--unshare-all' in cmd and '--uid=nobody' in cmd
-            assert '--property=LimitFSIZE=256M' in cmd
-            expected = '/opt/mentat-tools/.venv-3.14' if version == '3.14' else '/opt/mentat-tools/.venv'
-            assert expected in cmd
-
-
-def test_guest_cache_marker_excluded_from_real_build_artifacts(tmp_path, monkeypatch):
-    import subprocess
-    import sys
-    import tarfile
-    import zipfile
-
-    original_run = subprocess.run
-    def inspect(work, cache):
-        assert (cache / 'cache-marker').is_file()
-        dist = tmp_path / 'dist'
-        original_run(['uv', 'build', '--offline', '--no-sources', '--no-python-downloads',
-                      '--python', sys.executable, '--out-dir', str(dist)],
-                     cwd=work, check=True, capture_output=True)
-        with tarfile.open(next(dist.glob('*.tar.gz'))) as artifact:
-            assert not any('cache-marker' in name for name in artifact.getnames())
-        with zipfile.ZipFile(next(dist.glob('*.whl'))) as artifact:
-            assert not any('cache-marker' in name for name in artifact.namelist())
-        assert not (work / '.mentat-uv-cache').exists()
-        old_cache = work / '.mentat-uv-cache'
-        old_cache.mkdir()
-        (old_cache / 'cache-marker').write_text('private cache')
-        control = tmp_path / 'control'
-        original_run(['uv', 'build', '--offline', '--no-sources', '--no-python-downloads',
-                      '--python', sys.executable, '--sdist', '--out-dir', str(control)],
-                     cwd=work, check=True, capture_output=True)
-        with tarfile.open(next(control.glob('*.tar.gz'))) as artifact:
-            assert any('cache-marker' in name for name in artifact.getnames())
-    _exercise_guest_cache_layout(tmp_path, monkeypatch, '3.12', inspect)
-
-
 @pytest.mark.parametrize(('purpose', 'decision', 'status'), [
     ('discriminator', 'revise', 'failed'),
     ('generator', 'defer', 'succeeded'),
@@ -1048,9 +600,7 @@ def test_rejected_changes_are_privately_audited_without_execution(tmp_path, monk
         artifact.symlink_to(outside)
     features = ('shell_tool', 'unified_exec', 'apps', 'browser_use', 'computer_use',
                 'multi_agent', 'code_mode', 'code_mode_host')
-    monkeypatch.setattr(runtime, '_run', lambda argv, **kwargs:
-                        '--ignore-user-config --disable' if '--help' in argv else
-                        '\n'.join(f'{feature} stable true' for feature in features))
+    monkeypatch.setattr(runtime, '_run', codex_run('--ignore-user-config --disable', '\n'.join(f'{feature} stable true' for feature in features)))
 
     def fake_execute(self, argv, **kwargs):
         schema = json.loads(Path(argv[argv.index('--output-schema') + 1]).read_text())
@@ -1089,9 +639,7 @@ def test_oversized_rejected_reviewer_output_is_not_labeled_complete(tmp_path, mo
     output = tmp_path / 'agent-output'
     features = ('shell_tool', 'unified_exec', 'apps', 'browser_use', 'computer_use',
                 'multi_agent', 'code_mode', 'code_mode_host')
-    monkeypatch.setattr(runtime, '_run', lambda argv, **kwargs:
-                        '--ignore-user-config --disable' if '--help' in argv else
-                        '\n'.join(f'{feature} stable true' for feature in features))
+    monkeypatch.setattr(runtime, '_run', codex_run('--ignore-user-config --disable', '\n'.join(f'{feature} stable true' for feature in features)))
 
     def fake_execute(self, argv, **kwargs):
         Path(argv[argv.index('--output-last-message') + 1]).write_bytes(b'x' * 1_000_001)
@@ -1157,9 +705,7 @@ def test_generator_deferral_with_changes_is_recorded_as_plain_deferral(tmp_path,
     artifact = output / f'rejected-result-{hashlib.sha256(raw.encode()).hexdigest()}.json'
     features = ('shell_tool', 'unified_exec', 'apps', 'browser_use', 'computer_use',
                 'multi_agent', 'code_mode', 'code_mode_host')
-    monkeypatch.setattr(runtime, '_run', lambda argv, **kwargs:
-                        '--ignore-user-config --disable' if '--help' in argv else
-                        '\n'.join(f'{feature} stable true' for feature in features))
+    monkeypatch.setattr(runtime, '_run', codex_run('--ignore-user-config --disable', '\n'.join(f'{feature} stable true' for feature in features)))
 
     def fake_execute(self, argv, **kwargs):
         Path(argv[argv.index('--output-last-message') + 1]).write_text(raw)
@@ -1196,7 +742,7 @@ def test_codex_exec_env_never_carries_api_key_variables(tmp_path: Path, monkeypa
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env-1234567890")
     monkeypatch.setenv("CODEX_API_KEY", "codex-env-1234567890")
     features = ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: "--ignore-user-config --disable" if "--help" in argv else "\n".join(f"{f} stable true" for f in features))
+    monkeypatch.setattr(runtime, "_run", codex_run("--ignore-user-config --disable", "\n".join(f"{f} stable true" for f in features)))
     seen = {}
     def fake_execute(self, argv, **kwargs):
         seen.update(kwargs["env"])
@@ -1216,10 +762,10 @@ def test_codex_diagnostics_children_never_carry_api_key_variables(tmp_path: Path
     monkeypatch.setenv("CODEX_API_KEY", "codex-env-1234567890")
     monkeypatch.setattr(runtime.shutil, "which", lambda name: "/usr/bin/" + name if name == "codex" else None)
     envs = []
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: envs.append(kwargs.get("env")) or "codex-cli 0.159.0")
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: envs.append(kwargs.get("env")) or "codex-cli 0.174.0")
     monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: envs.append(env) or "chatgpt")
     result = runtime.diagnostics(tmp_path, "codex")
-    assert result["codex"]["version"] == "codex-cli 0.159.0"
+    assert result["codex"]["version"] == "codex-cli 0.174.0"
     assert len(envs) == 2
     assert all(env is not None and "PATH" in env and "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env for env in envs)
 
@@ -1229,7 +775,7 @@ CODEX_FEATURES = "\n".join(f"{f} stable true" for f in (
 
 
 def codex_probes(monkeypatch, help_text="--ignore-user-config --disable", features=CODEX_FEATURES):
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: help_text if "--help" in argv else features)
+    monkeypatch.setattr(runtime, "_run", codex_run(help_text, features))
 
 
 def test_codex_ready_accepts_a_signed_in_isolated_cli(monkeypatch) -> None:
@@ -1252,6 +798,15 @@ def test_codex_ready_refuses_without_chatgpt_sign_in(monkeypatch) -> None:
         runtime.codex_ready()
 
 
+@pytest.mark.parametrize("version", ["codex-cli 0.159.0", "codex-cli 0.174.1"])
+def test_codex_ready_refuses_any_version_but_the_pinned_one(monkeypatch, version) -> None:
+    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: version)
+    with pytest.raises(runtime.CodexNotReady) as caught:
+        runtime.codex_ready()
+    assert str(caught.value) == f"Codex 0.174.0 required, found {version.removeprefix('codex-cli ')}"
+    assert caught.value.next == "install_codex"
+
+
 @pytest.mark.parametrize("failure", [TimeoutError("execution timed out"), RuntimeError("execution output exceeded limit")])
 def test_codex_ready_names_a_probe_that_hangs_or_overflows_in_one_line(monkeypatch, failure) -> None:
     monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: "chatgpt")
@@ -1268,18 +823,20 @@ def test_codex_ready_refuses_missing_isolation_switches(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(("login", "help_error", "features", "expected"), [
-    (FileNotFoundError(2, "No such file or directory", "codex"), None, None, "[Errno 2] No such file or directory: 'codex'"),
+    (FileNotFoundError(2, "No such file or directory", "codex"), None, None, runtime._CODEX_NOT_FOUND),
     ("none", None, None, "Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)"),
-    ("chatgpt", RuntimeError("codex failed (2): sandbox denied"), None, "codex failed (2): sandbox denied"),
+    ("chatgpt", RuntimeError("codex failed (2): sandbox denied"), None, runtime._CODEX_UNCHECKED),
     ("chatgpt", None, "", "Codex execution isolation controls unavailable"),
 ])
-def test_hosted_codex_keeps_its_original_probe_errors(tmp_path: Path, monkeypatch, login, help_error, features, expected) -> None:
+def test_codex_agent_refuses_a_failed_probe_with_the_shared_message(tmp_path: Path, monkeypatch, login, help_error, features, expected) -> None:
     # The hosted path keeps its own probes, so its failure text is unchanged by the local preflight.
     def fake_login(env):
         if isinstance(login, BaseException):
             raise login
         return login
     def fake_run(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return CODEX_VERSION_OUTPUT
         if "--help" in argv:
             if help_error is not None:
                 raise help_error

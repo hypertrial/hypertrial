@@ -53,7 +53,7 @@ def test_nanoid_fresh_checkout_replay(tmp_path, monkeypatch):
         return repo, base
 
     def scope(repo, base):
-        return ["--repo", str(repo), "--base", base, "--runner", "host"]
+        return ["--repo", str(repo), "--base", base]
 
     def approve(repo, base, state):
         args = scope(repo, base)

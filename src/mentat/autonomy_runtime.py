@@ -3,10 +3,8 @@
 Adapter failures are returned as incomplete evidence, never as successful verification.
 """
 
-import base64
 import contextlib
 import hashlib
-import io
 import json
 import os
 import re
@@ -15,12 +13,10 @@ import shutil
 import signal
 import stat
 import subprocess
-import tarfile
 import tempfile
 import threading
 import time
 import uuid
-import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,7 +25,6 @@ from . import (
     autonomy_git_transaction,
     autonomy_private_merge,
     autonomy_spec_scope,
-    autonomy_worker,
     gitio,
     process,
     project,
@@ -40,7 +35,6 @@ from .autonomy_state import record_digest
 def _execution_sources() -> tuple[bytes, ...]:
     paths = (
         Path(__file__),
-        Path(autonomy_worker.__file__),
         Path(autonomy_private_merge.__file__),
         Path(autonomy_git_transaction.__file__),
         Path(autonomy_spec_scope.__file__),
@@ -51,6 +45,7 @@ def _execution_sources() -> tuple[bytes, ...]:
             "autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_responses.py",
             "autonomy_config.py", "autonomy_snapshot.py", "autonomy_review_composition.py", "local_command.py", "local_report.py", "local_retention.py",
             "report_html.py", "check_discovery.py", "pricing.py",
+            "worker_docker.py", "runner.py", "colima.py", "image.py", "image_templates.py",
         )),
     )
     return tuple(path.read_bytes() for path in paths)
@@ -69,21 +64,15 @@ def _execution_digest(parts: list[bytes]) -> str:
 
 
 def execution_identity() -> str:
-    """Fingerprint the executing worker implementation and its trusted assets."""
+    """Fingerprint the executing worker implementation."""
     sources = _execution_sources()
     if sources != _LOADED_EXECUTION_SOURCES:
         raise ValueError("trusted execution code changed after import; restart required")
-    assets = autonomy_worker.worker_assets()
-    from importlib.resources import files
-
-    baseline = files("mentat").joinpath("worker_assets")
-    return _execution_digest([*sources, *(data for _, _, data in assets),
-                              *(baseline.joinpath("baseline-" + name).read_bytes()
-                                for name in ("pyproject.toml", "uv.lock"))])
+    return _execution_digest(list(sources))
 
 OUTPUT_LIMIT = 1_000_000
 _MODEL = "gpt-6.1-terra"
-_EMBEDDED_CHECKER_INSTALLER = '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'
+CODEX_VERSION = "0.174.0"
 _ARRAYS = ("requirements", "claims", "findings", "verification_requests", "defects", "changes")
 _ITEM_FIELDS: dict[str, dict[str, dict[str, Any]]] = {
     "requirements": {"id": {"type": "string"}, "summary": {"type": "string"}},
@@ -180,14 +169,13 @@ def gh(repo: Path, *args: str) -> str:
 def diagnostics(repo: Path, backend: str = "responses") -> dict:
     """Report the selected agent backend and its prerequisites; no network calls."""
     result: dict[str, Any] = {"backend": backend,
-                              "gh": {"available": bool(shutil.which("gh"))},
-                              "limactl": {"available": bool(shutil.which("limactl"))}}
+                              "gh": {"available": bool(shutil.which("gh"))}}
     if backend == "responses":
         from .autonomy_responses import key_status
 
         result["responses"] = {"model": _MODEL, "reasoning_effort": "high", "api_key": key_status()}
     else:
-        result["codex"] = {"available": bool(shutil.which("codex")), "model": _MODEL, "reasoning_effort": "high"}
+        result["codex"] = {"required": CODEX_VERSION, "available": bool(shutil.which("codex")), "model": _MODEL, "reasoning_effort": "high"}
         if result["codex"]["available"]:
             try:
                 result["codex"]["version"] = _run(["codex", "--version"], timeout=10, env=_codex_env()).strip()
@@ -462,7 +450,7 @@ def apply_changes(repo: Path, changes: list[dict], *, kind: str, protected_paths
     return [change["path"] for change in changes]
 
 
-class _CommandFailed(RuntimeError):
+class CommandFailed(RuntimeError):
     def __init__(self, message: str, code: int, stdout: str, stderr: str) -> None:
         super().__init__(message)
         self.code = code
@@ -470,7 +458,7 @@ class _CommandFailed(RuntimeError):
         self.stderr = stderr
 
 
-class _Cancellable:
+class Cancellable:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._children: set[subprocess.Popen] = set()
@@ -523,7 +511,7 @@ class _Cancellable:
                         details.append(str(event.get("message") or event.get("error") or "agent error"))
                 detail = (stderr + " " + " ".join(details))[-3000:]
                 detail = re.sub(r"(?i)(api[_-]?key|authorization|token|password)([\s:=]+)[^\s,}]+", r"\1\2[redacted]", detail)
-                raise _CommandFailed(f"{argv[0]} failed ({code}): {detail}", code, output[child.stdout].decode("utf-8", "replace"), output[child.stderr].decode("utf-8", "replace"))
+                raise CommandFailed(f"{argv[0]} failed ({code}): {detail}", code, output[child.stdout].decode("utf-8", "replace"), output[child.stderr].decode("utf-8", "replace"))
             return output[child.stdout].decode("utf-8", "strict")
         finally:
             try:
@@ -650,33 +638,70 @@ def _codex_isolated(help_text: str, features_text: str) -> bool:
             and all(re.search(r"^" + feature + r"\s", features_text, re.M) for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host")))
 
 
-def _codex_preflight_error(exc: BaseException) -> RuntimeError:
+class CodexNotReady(RuntimeError):
+    """A failed Codex preflight. `next` names the operator's next action (colima.NEXT_ACTIONS)."""
+
+    def __init__(self, message: str, next_action: str) -> None:
+        super().__init__(message)
+        self.next = next_action
+
+
+def _codex_preflight_error(exc: BaseException) -> CodexNotReady:
     # A probe's own text can carry stderr, so the local preflight shows only a fixed line.
-    return RuntimeError(_CODEX_NOT_FOUND if isinstance(exc, FileNotFoundError) else _CODEX_UNCHECKED)
+    return CodexNotReady(_CODEX_NOT_FOUND if isinstance(exc, FileNotFoundError) else _CODEX_UNCHECKED, "install_codex")
 
 
-def codex_ready() -> None:
-    """The local preflight, run once before a local snapshot: Codex CLI present, isolated and signed in with ChatGPT.
-
-    Raises RuntimeError with one line. The hosted path runs its own probes in CodexAgent.run.
-    """
-    env = _codex_env()
+def _codex_probe(env: dict[str, str]) -> None:
+    """The one Codex check: the pinned CLI version, ChatGPT sign-in and isolation controls. Raises RuntimeError."""
+    try:
+        version = _run(["codex", "--version"], timeout=10, env=env).strip()
+    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
+        raise _codex_preflight_error(exc) from exc
+    found = version.removeprefix("codex-cli ").splitlines()[0] if version else "nothing"
+    if found != CODEX_VERSION:
+        raise CodexNotReady(f"Codex {CODEX_VERSION} required, found {found[:80]}", "install_codex")
     try:
         mode = _codex_login_mode(env)
     except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
         raise _codex_preflight_error(exc) from exc
     if mode != "chatgpt":
-        raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
+        raise CodexNotReady("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)", "sign_in_codex")
     try:
         help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
         features_text = _run(["codex", "features", "list"], timeout=10, env=env)
     except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
         raise _codex_preflight_error(exc) from exc
     if not _codex_isolated(help_text, features_text):
-        raise RuntimeError("Codex execution isolation controls unavailable")
+        raise CodexNotReady("Codex execution isolation controls unavailable", "install_codex")
 
 
-class CodexAgent(_Cancellable):
+def codex_status() -> dict:
+    """The Codex preflight as data for the bridge: never raises, and names the next action."""
+    env = _codex_env()
+    try:
+        version = _run(["codex", "--version"], timeout=10, env=env).strip()
+    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
+        version = ""
+    try:
+        login = _codex_login_mode(env)
+    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
+        login = "none"
+    try:
+        _codex_probe(env)
+        ready, detail, next_action = True, f"Codex {CODEX_VERSION} is ready", "none"
+    except RuntimeError as exc:
+        ready, detail = False, str(exc)
+        next_action = exc.next if isinstance(exc, CodexNotReady) else "install_codex"
+    return {"required": CODEX_VERSION, "found": version.removeprefix("codex-cli ").splitlines()[0] if version else None,
+            "login": login, "ready": ready, "detail": detail, "next": next_action}
+
+
+def codex_ready() -> None:
+    """The local preflight, run once before a local snapshot. Raises RuntimeError with one line."""
+    _codex_probe(_codex_env())
+
+
+class CodexAgent(Cancellable):
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         payload = validate_job(job, timeout_seconds)
         prepare_output_dir(output_dir)
@@ -689,12 +714,7 @@ class CodexAgent(_Cancellable):
             argv = ["codex", "--ask-for-approval", "never", "exec", "--ignore-user-config", *[flag for feature in ("shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host") for flag in ("--disable", feature)], "-c", "mcp_servers={}", "-c", 'web_search="disabled"', "--model", _MODEL, "-c", 'model_reasoning_effort="high"', "--sandbox", sandbox, "--json", "--output-schema", str(schema_path), "--output-last-message", str(answer_path), payload["prompt"]]
             env = _codex_env()
             try:
-                if _codex_login_mode(env) != "chatgpt":
-                    raise RuntimeError("Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)")
-                help_text = _run(["codex", "exec", "--help"], timeout=10, env=env)
-                features_text = _run(["codex", "features", "list"], timeout=10, env=env)
-                if not _codex_isolated(help_text, features_text):
-                    raise RuntimeError("Codex execution isolation controls unavailable")
+                _codex_probe(env)
                 output = self._execute(argv, cwd=repo, timeout=timeout_seconds, env=env)
                 if answer_path.stat().st_size > OUTPUT_LIMIT:
                     raise ValueError("agent response exceeds size limit")
@@ -721,133 +741,7 @@ class CodexAgent(_Cancellable):
                 return failure
 
 
-# Both guest services require a completion record from their trusted wrapper.
-_SERVICE_COMPLETION_HELPERS = r"""
-import json, os, sys
-COMPLETION_WRAPPER = "import json,subprocess,sys; r=subprocess.run(sys.argv[3:]); f=open(sys.argv[1], 'x'); json.dump({'unit':sys.argv[2], 'returncode':r.returncode}, f); f.close(); sys.exit(r.returncode if r.returncode >= 0 else 125)"
-def completion_status(marker, unit, service_returncode):
-    try:
-        with open(marker, "r", encoding="ascii") as status:
-            payload = status.read(1025)
-        assert len(payload) <= 1024
-        completion = json.loads(payload)
-        assert isinstance(completion, dict) and set(completion) == {"unit", "returncode"}
-        assert completion["unit"] == unit and type(completion["returncode"]) is int
-        command_returncode = completion["returncode"]
-    except (OSError, ValueError, AssertionError):
-        print("\nMENTAT_INCOMPLETE:"+unit+":command did not complete", file=sys.stderr, flush=True)
-        return 125
-    if command_returncode < 0 or command_returncode > 255 or service_returncode != command_returncode:
-        print("\nMENTAT_INCOMPLETE:"+unit+":service status mismatch", file=sys.stderr, flush=True)
-        return 125
-    print("\nMENTAT_FINISHED:"+unit+":"+str(command_returncode), file=sys.stderr, flush=True)
-    return command_returncode
-"""
-
-# This script is supplied by the trusted controller, never by a candidate checkout.
-_GUEST_RUNNER = _SERVICE_COMPLETION_HELPERS + r"""
-import base64, json, os, shutil, subprocess, sys, tarfile, tempfile
-args = json.loads(base64.b64decode(sys.argv[1])); seconds = int(sys.argv[2]); unit = sys.argv[3]
-folder = tempfile.mkdtemp(prefix="mentat-job-", dir="/tmp")
-try:
-    os.chmod(folder, 0o755)
-    source_file = os.path.join(folder, "source.tar")
-    bundle_file = os.path.join(folder, "source.bundle")
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as envelope:
-        for member in envelope:
-            assert member.name in ("source.tar", "source.bundle") and member.isfile()
-            target = source_file if member.name == "source.tar" else bundle_file
-            assert not os.path.exists(target)
-            with open(target, "xb") as out:
-                shutil.copyfileobj(envelope.extractfile(member), out)
-    work = os.path.join(folder, "work")
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
-    subprocess.run(["git", "clone", "--no-checkout", "--", bundle_file, work], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    head = subprocess.check_output(["git", "-C", work, "rev-parse", "HEAD"], env=env).decode().strip()
-    assert head == sys.argv[4]
-    with tarfile.open(source_file, mode="r") as archive:
-        for member in archive:
-            assert member.name != ".git" and not member.name.startswith(".git/") and member.name != ".venv" and not member.name.startswith(".venv/")
-        archive.extractall(work, filter="data")
-    version_file = os.path.join(work, ".python-version")
-    if os.path.lexists(version_file):
-        assert os.path.isfile(version_file) and not os.path.islink(version_file)
-        with open(version_file, "rb") as marker:
-            declared = marker.read(32)
-        assert declared in (b"3.12", b"3.12\n", b"3.12\r\n", b"3.14", b"3.14\n", b"3.14\r\n")
-        declared = declared.rstrip(b"\r\n")
-    else:
-        declared = b"3.12"
-    use_py314 = declared == b"3.14"
-    venv = "/opt/mentat-tools/.venv-3.14" if use_py314 else "/opt/mentat-tools/.venv"
-    if use_py314:
-        modules = os.path.join(work, "node_modules")
-        assert not os.path.lexists(modules)
-        os.mkdir(modules)
-    os.mkdir(os.path.join(work, ".venv"))
-    cache = os.path.join(folder, "uv-cache")
-    assert not os.path.lexists(cache)
-    shutil.copytree("/opt/mentat-tools/cache", cache, symlinks=True)
-    for tree in (work, cache):
-        for root, dirs, files in os.walk(tree, followlinks=False):
-            os.chown(root, 65534, 65534, follow_symlinks=False)
-            for name in files + dirs:
-                os.chown(os.path.join(root, name), 65534, 65534, follow_symlinks=False)
-    # The wrapper is outside the sandbox and owns this marker directory; the
-    # candidate only sees a separate /tmp. A systemd SIGTERM can otherwise be
-    # reported as a clean service exit even though the command never finished.
-    marker_dir = os.path.join(folder, "completion")
-    os.mkdir(marker_dir, 0o700)
-    os.chown(marker_dir, 65534, 65534)
-    marker = os.path.join(marker_dir, "status")
-    cmd = ["systemd-run", "--unit="+unit, "--quiet", "--wait", "--pipe", "--collect", "--uid=nobody",
-           "--property=RuntimeMaxSec="+str(seconds), "--property=MemoryMax=4G",
-           "--property=TasksMax=256", "--property=CPUQuota=400%", "--property=LimitFSIZE=256M",
-           "--", "/usr/bin/python3", "-I", "-B", "-c", COMPLETION_WRAPPER, marker, unit, "bwrap", "--die-with-parent", "--unshare-all", "--new-session",
-           "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-           "--symlink", "usr/lib", "/lib", "--proc", "/proc", "--dev", "/dev",
-           "--tmpfs", "/tmp", "--bind", cache, "/tmp/mentat-uv-cache", "--bind", work, "/work", "--ro-bind", "/opt/mentat-tools", "/opt/mentat-tools", "--ro-bind", venv, "/work/.venv", "--chdir", "/work",
-           "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/tmp/mentat-package/bin:/work/.venv/bin:/opt/mentat-tools/bin:/opt/mentat-tools/node/bin:/usr/local/bin:/usr/bin:/bin", "--setenv", "PYTHONPATH", "/work/src:/tmp/mentat-package", "--setenv", "TEST_JOBS", "1", "--setenv", "UV_OFFLINE", "1", "--setenv", "UV_CACHE_DIR", "/tmp/mentat-uv-cache", "--setenv", "PLAYWRIGHT_BROWSERS_PATH", "/opt/mentat-tools/browsers"]
-    if use_py314:
-        cmd += ["--ro-bind", "/opt/mentat-tools/node-tools/node_modules", "/work/node_modules", "--setenv", "NODE_PATH", "/opt/mentat-tools/node-tools/node_modules"]
-    if os.path.isdir("/opt/lean-4.35.0"):
-        cmd += ["--ro-bind", "/opt/lean-4.35.0", "/opt/lean-4.35.0"]
-    if os.path.isdir("/lib64"):
-        cmd += ["--ro-bind", "/lib64", "/lib64"]
-    bootstrap = 'if [ -f pyproject.toml ]; then if [ -e /tmp/mentat-package ]; then printf "\\n%s\\n" "$1" >&2; exit 125; fi; uv pip install --target /tmp/mentat-package --no-deps --no-build-isolation --offline /work || { printf "\\n%s\\n" "$1" >&2; exit 125; }; fi; shift; exec "$@"'
-    cmd += ["--", "/bin/sh", "-c", bootstrap, "mentat-bootstrap", "MENTAT_BOOTSTRAP_FAILED:"+unit] + args
-    result = subprocess.run(cmd, timeout=seconds+20, check=False)
-    sys.exit(completion_status(marker, unit, result.returncode))
-finally:
-    shutil.rmtree(folder, ignore_errors=True)
-"""
-
-
-_CHECKER_GUEST_RUNNER = _SERVICE_COMPLETION_HELPERS + r"""
-import os, shutil, subprocess, sys, tarfile, tempfile
-unit=sys.argv[1]
-folder=tempfile.mkdtemp(prefix='mentat-checker-',dir='/tmp')
-try:
-    with tarfile.open(fileobj=sys.stdin.buffer,mode='r|*') as archive:
-        archive.extractall(folder,filter='data')
-    env=['/usr/bin/env','-i','HOME=/tmp','PATH=/opt/mentat-tools/.venv/bin:/opt/mentat-tools/bin:/usr/bin:/bin','PYTHONPATH='+folder+'/src','MENTAT_REQUIRE_PROOF_CHECKER=1','PYTHONDONTWRITEBYTECODE=1']
-    marker_dir=os.path.join(folder,'completion')
-    os.mkdir(marker_dir,0o700)
-    marker=os.path.join(marker_dir,'status')
-    cmd=['systemd-run','--unit='+unit,'--quiet','--wait','--pipe','--collect','--property=RuntimeMaxSec='+sys.argv[2], '--property=MemoryMax=4G','--property=TasksMax=256','--property=CPUQuota=400%','--property=LimitFSIZE=256M','--property=WorkingDirectory='+folder,'--','/usr/bin/python3','-I','-B','-c',COMPLETION_WRAPPER,marker,unit]+env+['/opt/mentat-tools/.venv/bin/pytest','-q','-rs','-n','0','tests/test_proof_checker.py']
-    result=subprocess.run(cmd,timeout=int(sys.argv[2])+20,check=False)
-    sys.exit(completion_status(marker,unit,result.returncode))
-finally:
-    shutil.rmtree(folder,ignore_errors=True)
-"""
-
-_CHECKER_INPUTS = (
-    "src/mentat/proof_checker.py", "src/mentat/proof_lean.py", "src/mentat/canonical.py",
-    "tests/test_proof_checker.py", "tests/conftest.py",
-)
-
-
-_REPRODUCE = r"""
+REPRODUCE = r"""
 import ast, base64, hashlib, json, operator, sys
 D=json.loads(base64.b64decode(sys.argv[1])); source=base64.b64decode(D['source'])
 assert hashlib.sha256(source).hexdigest()==D['sha256']
@@ -927,378 +821,16 @@ print(json.dumps({'status':'passed','source_sha256':D['sha256'],'witness':witnes
 
 def reproduction_program() -> str:
     """Return the trusted isolated witness-replay program used by the worker."""
-    return _REPRODUCE
+    return REPRODUCE
 
 
-def _source_tree(repo: Path, rev: str) -> dict[str, tuple[int, bytes]]:
+def source_tree(repo: Path, rev: str) -> dict[str, tuple[int, bytes]]:
     deadline = time.monotonic() + 60
     roots = list(gitio.ls_tree(repo, rev, "-z", [], deadline))
     records = list(gitio.ls_tree(repo, rev, "-rtz", [], deadline))
     scopes = {row.split(b"\t", 1)[1] for row in roots}
     gitio.verify_listing(repo, rev, records, scopes, roots)
     return gitio.read_blobs(repo, project.tree_entries(records, allow_links=True))
-
-
-def _target_python(files: dict[str, tuple[int, bytes]]) -> str:
-    """Accept only a supported minor-version declaration in a tracked file."""
-    marker = files.get(".python-version")
-    if marker is None:
-        return "3.12"
-    mode, content = marker
-    supported = (b"3.12", b"3.12\n", b"3.12\r\n", b"3.14", b"3.14\n", b"3.14\r\n")
-    if mode not in (0o644, 0o755) or content not in supported:
-        raise ValueError("unsupported or invalid tracked .python-version")
-    return content.rstrip(b"\r\n").decode("ascii")
-
-
-class LocalWorker(_Cancellable):
-    """Lima guest execution with no candidate host execution or host mounts."""
-
-    name = "mentat-autonomy"
-
-    def __init__(self, trusted_repo: Path | None = None, expected_profile: dict | None = None) -> None:
-        super().__init__()
-        self._units: set[str] = set()
-        self._vm_unconfirmed = False
-        # one guest command at a time: two full test suites at once exhausted the 6 GiB VM and the kernel killed one
-        self._guest = threading.Lock()
-        self.trusted_repo = (trusted_repo or Path(__file__).resolve().parents[2]).resolve()
-        self._packaged_profile = trusted_repo is None and not (
-            (self.trusted_repo / "pyproject.toml").is_file() and (self.trusted_repo / "uv.lock").is_file()
-        )
-        self.expected_profile = dict(expected_profile) if expected_profile is not None else None
-
-    def _profile(self) -> dict:
-        actual = (autonomy_worker.packaged_profile_identity() if self._packaged_profile
-                  else autonomy_worker.profile_identity(self.trusted_repo))
-        if self.expected_profile is not None and any(actual[key] != self.expected_profile.get(key) for key in actual):
-            raise ValueError("trusted worker profile differs from pinned policy")
-        if self.expected_profile is None:
-            self.expected_profile = actual
-        return actual
-
-    def cancel_all(self) -> None:
-        # Set the cancelled flag first, so a unit registered by a racing run() is in the snapshot.
-        super().cancel_all()
-        with self._lock:
-            units = list(self._units)
-        if not units and not self._vm_unconfirmed:
-            return
-        # Stopping the entire dedicated VM also fences a unit whose remote start
-        # races the cancellation request. Confirm shutdown before returning.
-        self._vm_unconfirmed = True
-        try:
-            for unit in units:
-                try:
-                    _run(["limactl", "shell", self.name, "sudo", "systemctl", "stop", unit], timeout=10)
-                except (OSError, RuntimeError, TimeoutError):
-                    pass
-            _run(["limactl", "stop", "--force", self.name], timeout=60)
-            entries = [json.loads(line) for line in _run(["limactl", "list", "--json"], timeout=15).splitlines() if line.strip()]
-            match = next((entry for entry in entries if entry.get("name") == self.name), None)
-            if match is None or match.get("status") != "Stopped":
-                raise RuntimeError("worker VM shutdown could not be confirmed")
-        except (OSError, TimeoutError, ValueError, TypeError) as exc:
-            raise RuntimeError("worker VM shutdown could not be confirmed") from exc
-        self._vm_unconfirmed = False
-
-    def _fence_call(self, unit: str, exc: _CommandFailed) -> bool:
-        """Stop one guest unit only after its trusted runner reported its own exit; True only if the host sees it inactive."""
-        if exc.code != 125 or not any(line.startswith(f"MENTAT_INCOMPLETE:{unit}:") for line in exc.stderr.splitlines()):
-            return False
-        try:
-            _run(["limactl", "shell", self.name, "sudo", "systemctl", "stop", unit], timeout=10)
-        except Exception:  # The host query below decides; a failed stop is not trusted either way.
-            pass
-        try:
-            state = _run(["limactl", "shell", self.name, "systemctl", "show", "-p", "ActiveState", "--value", unit], timeout=10)
-        except Exception:  # Unconfirmed in any form: the caller stops the whole VM instead.
-            return False
-        return state.strip() in ("inactive", "failed")
-
-    def diagnostics(self) -> dict:
-        if not shutil.which("limactl"):
-            return {"status": "incomplete", "reason": "limactl is unavailable"}
-        try:
-            output = _run(["limactl", "list", "--json"], timeout=15)
-            instances = [json.loads(line) for line in output.splitlines() if line.strip()]
-            match = next((item for item in instances if item.get("name") == self.name), None)
-            if not match or match.get("status") != "Running":
-                return {"status": "incomplete", "reason": "managed Lima worker is not running"}
-            config = match.get("config")
-            if not isinstance(config, dict) or config.get("mounts") not in ([], None):
-                return {"status": "incomplete", "reason": "worker host mounts cannot be ruled out"}
-            forwards = config.get("portForwards")
-            if not isinstance(forwards, list) or not forwards or any(not rule.get("ignore") for rule in forwards):
-                return {"status": "incomplete", "reason": "worker port forwarding is not disabled"}
-            check = "test \"$(uname -m)\" = aarch64 && . /etc/os-release && test \"$VERSION_ID\" = 24.04 && command -v bwrap >/dev/null && command -v systemd-run >/dev/null && test -x /opt/lean-4.35.0/bin/lean && test \"$(stat -c %U /opt/lean-4.35.0)\" = root && test ! -w /opt/lean-4.35.0 && test -f /etc/mentat-autonomy-provisioned && test \"$(stat -c %U /etc/mentat-autonomy-provisioned)\" = root && sudo -n -u nobody /usr/bin/bwrap --unshare-user --unshare-net --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib -- /bin/true"
-            _run(["limactl", "shell", self.name, "sh", "-c", check], timeout=20)
-            profile = self._profile()
-            marker = _run(["limactl", "shell", self.name, "sudo", "sh", "-c", "test -z \"$(find /opt/mentat-tools \\( ! -user root -o \\( ! -type l -a -perm /022 \\) \\) -print -quit)\" && cat /opt/mentat-tools/profile.json"], timeout=30)
-            if json.loads(marker) != profile:
-                return {"status": "incomplete", "reason": "worker baseline does not match pinned profile"}
-            return {"status": "ready", "name": self.name, "profile": profile}
-        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError) as exc:
-            return {"status": "incomplete", "reason": str(exc)}
-
-    def provision(self) -> dict:
-        if not shutil.which("limactl"):
-            return {"status": "incomplete", "reason": "limactl is unavailable"}
-        try:
-            existing = _run(["limactl", "list", "--json"], timeout=15)
-            self._profile()
-            entries = [json.loads(line) for line in existing.splitlines() if line.strip()]
-            current = next((item for item in entries if item.get("name") == self.name), None)
-            if current is not None:
-                config = current.get("config")
-                if not isinstance(config, dict) or config.get("mounts") not in ([], None) or not config.get("portForwards") or any(not rule.get("ignore") for rule in config["portForwards"]):
-                    return {"status": "incomplete", "reason": "existing worker isolation cannot be verified"}
-                if current.get("status") == "Stopped":
-                    _run(["limactl", "start", self.name], timeout=1200)
-                elif current.get("status") != "Running":
-                    return {"status": "incomplete", "reason": "existing worker state is unknown"}
-            config = {"arch": "aarch64", "cpus": 4, "memory": "6GiB", "disk": "40GiB", "mounts": [],
-                      "portForwards": [{"guestPortRange": [1, 65535], "ignore": True}],
-                      "images": [{"location": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img", "arch": "aarch64", "digest": "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"}]}
-            if current is None:
-                with tempfile.TemporaryDirectory(prefix="mentat-lima-") as temp:
-                    config_path = Path(temp) / "worker.yaml"
-                    config_path.write_text(json.dumps(config), encoding="utf-8")
-                    _run(["limactl", "start", "--name", self.name, str(config_path)], timeout=1200)
-            installer = Path(__file__).resolve().parents[2] / "scripts" / "install-proof-checker"
-            installer_bytes = installer.read_bytes() if installer.is_file() else zlib.decompress(base64.b64decode(_EMBEDDED_CHECKER_INSTALLER))
-            if hashlib.sha256(installer_bytes).hexdigest() != "cd989b4f9c37e42300aef1181e668ba0bac400e38858370cc491c172dca8043c":
-                return {"status": "incomplete", "reason": "trusted proof checker installer digest mismatch"}
-            try:
-                _run(["limactl", "shell", self.name, "test", "-x", "/opt/lean-4.35.0/bin/lean"], timeout=15)
-            except RuntimeError:
-                with tempfile.TemporaryFile() as source:
-                    source.write(installer_bytes)
-                    source.seek(0)
-                    code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=OUTPUT_LIMIT, timeout=1200)
-                if code:
-                    return {"status": "incomplete", "reason": "proof checker installation failed: " + err.decode("utf-8", "replace")[-2000:]}
-            # Ubuntu can restrict user namespaces through AppArmor. Install the same
-            # digest-pinned bubblewrap profiles used by the protected CI checker.
-            profile_script = r'''set -eu
-if ! runuser -u nobody -- /usr/bin/bwrap --unshare-user --unshare-net --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib -- /bin/true; then
-  test ! -e /etc/apparmor.d/bwrap-userns-restrict
-  command -v apparmor_parser >/dev/null
-  tmp=$(mktemp)
-  trap 'rm -f "$tmp"' EXIT
-  curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://gitlab.com/apparmor/apparmor/-/raw/1979af7710d0f38db6680bd7c19c80902f11f969/profiles/apparmor/profiles/extras/bwrap-userns-restrict' --output "$tmp"
-  printf '%s  %s\n' 634d3d3427c483f123cb5ed53b71ea13040187e07d9f67ca74421d42a6170f0e "$tmp" | sha256sum --check -
-  apparmor_parser --skip-kernel-load --skip-cache "$tmp"
-  install -o root -g root -m 0644 "$tmp" /etc/apparmor.d/bwrap-userns-restrict
-  apparmor_parser --replace /etc/apparmor.d/bwrap-userns-restrict
-  runuser -u nobody -- /usr/bin/bwrap --unshare-user --unshare-net --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib -- /bin/true
-fi
-'''
-            with tempfile.TemporaryFile() as source:
-                source.write(profile_script.encode())
-                source.seek(0)
-                code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=OUTPUT_LIMIT, timeout=180)
-            if code:
-                return {"status": "incomplete", "reason": "bubblewrap setup failed: " + err.decode("utf-8", "replace")[-2000:]}
-            try:
-                _run(["limactl", "shell", self.name, "test", "-f", "/opt/mentat-tools/profile.json"], timeout=15)
-            except RuntimeError:
-                profile_bytes = autonomy_worker.provision_script(self.trusted_repo)
-                profile = self._profile()
-                provisioner = autonomy_worker.PROVISION_SCRIPT
-                if not profile_bytes.endswith(provisioner) or hashlib.sha256(provisioner).hexdigest() != profile["provisioner_sha256"]:
-                    raise ValueError("trusted worker provisioner differs from pinned profile") from None
-                prefix = profile_bytes[:-len(provisioner)]
-                input_keys = [("MENTAT_BASELINE_PROJECT", "pyproject_sha256"),
-                              ("MENTAT_BASELINE_LOCK", "uv_lock_sha256")]
-                input_keys += [(key, profile_key) for key, profile_key, _ in autonomy_worker.worker_assets()]
-                pattern = rb"#!/usr/bin/env bash\n" + b"".join(
-                    rb"export " + key.encode() + rb"='([A-Za-z0-9+/=]+)'\nexport " + key.encode() + rb"_SHA256='([0-9a-f]{64})'\n"
-                    for key, _ in input_keys
-                ) + rb"export MENTAT_PROVISIONER_SHA256='([0-9a-f]{64})'\n"
-                match = re.fullmatch(pattern, prefix)
-                if match is None:
-                    raise ValueError("trusted worker inputs differ from pinned profile") from None
-                for index, (_, profile_key) in enumerate(input_keys):
-                    digest = hashlib.sha256(base64.b64decode(match[2 * index + 1], validate=True)).hexdigest()
-                    if digest != profile[profile_key] or match[2 * index + 2].decode() != digest:
-                        raise ValueError("trusted worker inputs differ from pinned profile") from None
-                if match[2 * len(input_keys) + 1].decode() != profile["provisioner_sha256"]:
-                    raise ValueError("trusted worker inputs differ from pinned profile") from None
-                with tempfile.TemporaryFile() as source:
-                    source.write(profile_bytes)
-                    source.seek(0)
-                    code, _, err = process.run(["limactl", "shell", self.name, "sudo", "bash", "-s"], stdin=source, output_limit=OUTPUT_LIMIT, timeout=1200)
-                if code:
-                    return {"status": "incomplete", "reason": "trusted worker profile setup failed: " + err.decode("utf-8", "replace")[-2000:]}
-            _run(["limactl", "shell", self.name, "sudo", "touch", "/etc/mentat-autonomy-provisioned"], timeout=20)
-            return self.diagnostics()
-        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError) as exc:
-            return {"status": "incomplete", "reason": str(exc)}
-
-    def run(self, repo: Path, rev: str, argv: list[str], *, timeout_seconds: int = 600, trusted_checker: bool = False) -> dict:
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a and "\0" not in a for a in argv):
-            raise ValueError("argv must contain nonempty strings")
-        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 7200:
-            raise ValueError("invalid worker timeout")
-        if not re.fullmatch(r"[0-9a-f]{40,64}", rev):
-            raise ValueError("worker revision must be an immutable commit hash")
-        ready = self.diagnostics()
-        if ready["status"] != "ready":
-            return ready
-        if trusted_checker:
-            if argv != ["scripts/verify-worker"]:
-                return {"status": "incomplete", "reason": "trusted checker requires the exact pinned command"}
-            return self._run_checker(repo, rev, timeout_seconds=timeout_seconds)
-        try:
-            gitio.verify_revision(repo, rev)
-            files = _source_tree(repo, rev)
-            selected = _target_python(files)
-            interpreter = "/opt/mentat-tools/.venv-3.14/bin/python" if selected == "3.14" else "/opt/mentat-tools/.venv/bin/python"
-            tools_output = self._execute(["limactl", "shell", self.name, "sh", "-c", "export PATH=/opt/mentat-tools/bin:/opt/mentat-tools/node/bin:/usr/bin:/bin; " + interpreter + " --version && uv --version && node --version && chromium --version && /opt/lean-4.35.0/bin/lean --version"], timeout=30)
-            tools = {"versions": tools_output.strip(), "test_jobs": "1", "selected_python": interpreter,
-                     "selected_python_version": tools_output.strip().splitlines()[0] if tools_output.strip() else ""}
-            if not tools["versions"]:
-                raise ValueError("worker tool versions unavailable")
-            bundle = autonomy_worker.prepare_bundle(repo, rev)
-            with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as archive:
-                with tarfile.open(fileobj=source, mode="w") as content_archive:
-                    for path, (mode, content) in sorted(files.items()):
-                        if mode not in (0o644, 0o755):
-                            raise ValueError("candidate tree contains unsupported non-regular file")
-                        item = tarfile.TarInfo(path)
-                        item.size, item.mode = len(content), mode
-                        content_archive.addfile(item, io.BytesIO(content))
-                source_size = source.tell()
-                source.seek(0)
-                with tarfile.open(fileobj=archive, mode="w") as envelope:
-                    for name, size, data in (("source.tar", source_size, source), ("source.bundle", len(bundle), io.BytesIO(bundle))):
-                        item = tarfile.TarInfo(name)
-                        item.size = size
-                        envelope.addfile(item, data)
-                archive.seek(0)
-                unit = "mentat-job-" + uuid.uuid4().hex
-                with self._guest:
-                    with self._lock:
-                        if self._cancelled:
-                            raise RuntimeError("operation cancelled")
-                        self._units.add(unit)
-                    try:
-                        output = self._execute(["limactl", "shell", self.name, "sudo", "python3", "-c", _GUEST_RUNNER, base64.b64encode(json.dumps(argv).encode()).decode(), str(timeout_seconds), unit, rev], stdin=archive, timeout=timeout_seconds + 45)
-                    except _CommandFailed as exc:
-                        marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
-                        if marker not in exc.stderr.splitlines():
-                            if not self._fence_call(unit, exc):
-                                self.cancel_all()
-                            raise
-                        if f"MENTAT_BOOTSTRAP_FAILED:{unit}" in exc.stderr.splitlines():
-                            return {"status": "incomplete", "reason": "candidate package setup failed", "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
-                        return {"status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip(), "revision": rev, "tools": tools}
-                    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
-                        self.cancel_all()
-                        raise
-                    finally:
-                        with self._lock:
-                            self._units.discard(unit)
-            return {"status": "succeeded", "returncode": 0, "stdout": output, "stderr": "", "revision": rev, "tools": tools}
-        except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:
-            return {"status": "incomplete", "reason": str(exc)}
-
-    def _run_checker(self, repo: Path, rev: str, *, timeout_seconds: int) -> dict:
-        """Run only the pinned baseline checker fixture on the dedicated VM as root."""
-        baseline = (self.expected_profile or {}).get("source_revision")
-        if not isinstance(baseline, str) or not re.fullmatch(r"[0-9a-f]{40,64}", baseline):
-            return {"status": "incomplete", "reason": "trusted checker baseline is not pinned"}
-        try:
-            gitio.verify_revision(self.trusted_repo, baseline)
-            gitio.verify_revision(repo, rev)
-            inputs = {}
-            for path in _CHECKER_INPUTS:
-                trusted = gitio.read_file(self.trusted_repo, baseline, path)
-                candidate = gitio.read_file(repo, rev, path)
-                if trusted != candidate:
-                    return {"status": "incomplete", "reason": f"protected checker input changed: {path}"}
-                inputs[path] = hashlib.sha256(trusted).hexdigest()
-            files = _source_tree(self.trusted_repo, baseline)
-            tools_output = self._execute(["limactl", "shell", self.name, "sh", "-c", "export PATH=/opt/mentat-tools/bin:/opt/mentat-tools/node/bin:/usr/bin:/bin UV_PYTHON_INSTALL_DIR=/opt/mentat-tools/python; /opt/mentat-tools/.venv/bin/python --version && $(uv python find 3.14) --version && uv --version && node --version && chromium --version && /opt/lean-4.35.0/bin/lean --version"], timeout=30)
-            if not tools_output.strip():
-                raise ValueError("worker tool versions unavailable")
-            metadata = {"revision": rev, "support_baseline_revision": baseline, "protected_input_digests": inputs, "gate_scope": "protected checker environment and unchanged checker implementation", "tools": {"versions": tools_output.strip()}}
-            with tempfile.TemporaryFile() as archive:
-                with tarfile.open(fileobj=archive, mode="w") as bundle:
-                    for path, (mode, content) in sorted(files.items()):
-                        if mode not in (0o644, 0o755):
-                            raise ValueError("trusted baseline contains unsupported non-regular file")
-                        item = tarfile.TarInfo(path)
-                        item.size, item.mode = len(content), mode
-                        bundle.addfile(item, io.BytesIO(content))
-                archive.seek(0)
-                unit = "mentat-checker-" + uuid.uuid4().hex
-                with self._guest:
-                    with self._lock:
-                        if self._cancelled:
-                            raise RuntimeError("operation cancelled")
-                        self._units.add(unit)
-                    try:
-                        output = self._execute(["limactl", "shell", self.name, "sudo", "python3", "-c", _CHECKER_GUEST_RUNNER, unit, str(timeout_seconds)], stdin=archive, timeout=timeout_seconds + 45)
-                    except _CommandFailed as exc:
-                        marker = f"MENTAT_FINISHED:{unit}:{exc.code}"
-                        if marker not in exc.stderr.splitlines():
-                            if not self._fence_call(unit, exc):
-                                self.cancel_all()
-                            raise
-                        return {**metadata, "status": "failed", "returncode": exc.code, "stdout": exc.stdout, "stderr": exc.stderr.replace(marker, "").strip()}
-                    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
-                        self.cancel_all()
-                        raise
-                    finally:
-                        with self._lock:
-                            self._units.discard(unit)
-            if re.search(r"(?m)^SKIPPED\b|\b[1-9][0-9]* skipped\b", output):
-                return {**metadata, "status": "incomplete", "reason": "protected checker fixtures were skipped", "stdout": output}
-            if not re.search(r"\b[1-9][0-9]* passed\b", output):
-                return {**metadata, "status": "incomplete", "reason": "protected checker produced no passing fixture count", "stdout": output}
-            return {**metadata, "status": "succeeded", "returncode": 0, "stdout": output, "stderr": ""}
-        except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as exc:
-            return {"status": "incomplete", "reason": str(exc)}
-
-    def reproduce(self, repo: Path, rev: str, evidence: dict, *, timeout_seconds: int = 600) -> dict:
-        """Reproduce an original source counterexample in isolated CPython."""
-        return self._replay_witness(repo, rev, evidence, repair=False, timeout_seconds=timeout_seconds)
-
-    def verify_repair(self, repo: Path, rev: str, evidence: dict, *, timeout_seconds: int = 600) -> dict:
-        """Replay the original counterexample and check the repaired postcondition."""
-        return self._replay_witness(repo, rev, evidence, repair=True, timeout_seconds=timeout_seconds)
-
-    def _replay_witness(self, repo: Path, rev: str, evidence: dict, *, repair: bool, timeout_seconds: int) -> dict:
-        try:
-            if evidence.get("status") != "counterexample":
-                raise ValueError("source evidence is not a counterexample")
-            identity = evidence["source_identity"]
-            contract = evidence["contract"]
-            original_rev = gitio.verify_revision(repo, identity["revision"])
-            original = gitio.read_file(repo, original_rev, identity["path"])
-            if hashlib.sha256(original).hexdigest() != identity["source_sha256"]:
-                raise ValueError("original counterexample source hash differs")
-            if not repair and original_rev != rev:
-                raise ValueError("counterexample revision differs")
-            gitio.verify_revision(repo, rev)
-            raw = gitio.read_file(repo, rev, identity["path"])
-            digest = hashlib.sha256(raw).hexdigest()
-            data = {"source": base64.b64encode(raw).decode(), "sha256": digest, "function": identity["function"], "inputs": contract["inputs"], "requires": contract["requires"], "ensures": contract["ensures"], "witness": evidence["counterexample"], "expect_post": repair}
-            payload = base64.b64encode(json.dumps(data, allow_nan=False).encode()).decode()
-            result = self.run(repo, rev, ["python3", "-I", "-S", "-c", _REPRODUCE, payload], timeout_seconds=timeout_seconds)
-            if result.get("status") != "succeeded" or result.get("returncode") != 0 or not result.get("tools"):
-                return {"status": "incomplete", "reason": "isolated witness replay did not complete", "worker_result": result}
-            output = json.loads(result["stdout"])
-            if output.get("status") != "passed" or output.get("source_sha256") != digest or output.get("witness") != evidence["counterexample"] or output.get("postcondition") is not repair:
-                raise ValueError("witness replay output mismatch")
-            common = {**output, "revision": rev, "evidence_id": evidence.get("id"), "inputs": evidence["counterexample"], "precondition": True, "tools": result["tools"]}
-            if repair:
-                return {**common, "postcondition": True, "method": "protected-runtime-repair"}
-            return {**common, "violated": True, "method": "protected-runtime-reproduction"}
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            return {"status": "incomplete", "reason": str(exc)}
 
 
 def _ledger(controller: Any, kind: str, payload: dict) -> None:
@@ -1308,14 +840,14 @@ def _ledger(controller: Any, kind: str, payload: dict) -> None:
         controller.store.append_event(controller.session_id, kind, payload)
 
 
-def timed_worker_run(controller: Any, job: dict, head: str, argv: list[str], *, timeout_seconds: int, **options: Any) -> dict:
+def timed_worker_run(controller: Any, job: dict, head: str, argv: list[str], *, timeout_seconds: int) -> dict:
     """Run one verification command on the controller's worker, ledgering its start and end events."""
     fields = {"job": job["id"], "command": argv, "head": head}
     started = time.monotonic()
     _ledger(controller, "worker_call_started", {**fields, "at": time.time()})
     status = "error"
     try:
-        result = controller.worker.run(controller.repo, head, argv, timeout_seconds=timeout_seconds, **options)
+        result = controller.worker.run(controller.repo, head, argv, timeout_seconds=timeout_seconds)
         status = result.get("status") if isinstance(result, dict) else None
         return result
     finally:

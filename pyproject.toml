@@ -41,7 +41,12 @@ exclude = ["/.git"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Parallel by default; add `-n 0` for a serial run.
-addopts = "-n auto"
+addopts = "-n auto -p docker_isolation"
+pythonpath = ["tests"]
+markers = [
+    "docker: needs the real Docker runner; run by scripts/verify-docker",
+    "unfaked_docker: exercises the real runner.docker wrapper with process doubles",
+]
 
 [tool.ruff]
 target-version = "py312"

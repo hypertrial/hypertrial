@@ -1,4 +1,4 @@
-"""Run trusted behavior checks against a fresh candidate snapshot."""
+"""Run trusted behavior checks against a fresh candidate snapshot in the Docker runner."""
 
 from __future__ import annotations
 
@@ -8,17 +8,14 @@ import os
 import platform
 import re
 import secrets
-import shutil
-import socket
 import stat
 import subprocess
 import tarfile
 import tempfile
 from functools import partial
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
-from . import process
-from .colima import validate_colima
+from . import colima, process
 from .evidence import decode_json
 from .project import CHECKS_PREFIX, validate_staged
 
@@ -26,6 +23,8 @@ _MAX_OUTPUT = 1024 * 1024
 _MAX_ARTIFACT = 1024 * 1024
 MAX_RUN_OUTPUT = 16 * 1024 * 1024
 _DOCKER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Limits for Build-flow containers; the worker's limits come from workspace.json.
+_BUILD_LIMITS = {"cpus": 1, "memory_mib": 1024, "pids": 128}
 
 
 def _absolute_search_path(path: str, default: str) -> str:
@@ -53,7 +52,7 @@ def _process(argv, *, cwd=None, env=None, timeout=30, input_file=None, output_li
     )
 
 
-def _docker(context, *args, timeout=30, input_file=None, output_limit=_MAX_OUTPUT):
+def docker(context, *args, timeout=30, input_file=None, output_limit=_MAX_OUTPUT):
     try:
         return _process(
             ["docker", "--context", context, *args],
@@ -65,191 +64,101 @@ def _docker(context, *args, timeout=30, input_file=None, output_limit=_MAX_OUTPU
         raise ValueError(f"Docker command failed: {exc}") from exc
 
 
-def _local_context(context):
-    if not context or context == "default" or not re.fullmatch(r"[A-Za-z0-9_.-]+", context):
-        raise ValueError("select an explicit local Docker context")
-    if platform.system() == "Darwin":
-        validate_colima(context)
-    elif platform.system() == "Linux":
-        code, output, _ = _docker(
-            context,
-            "context",
-            "inspect",
-            context,
-            "--format",
-            '{{(index .Endpoints "docker").Host}}',
-        )
-        if code or not output.strip().startswith(b"unix:///"):
-            raise ValueError("Docker context must use a local Unix socket")
-    else:
-        raise ValueError("Docker runner requires Linux or an unshared Colima VM")
+def local_context() -> str:
+    """The runner VM's Docker context, once its VM is running and unshared."""
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise ValueError("Docker runner requires macOS on Apple silicon")
+    state = colima.status()
+    if state["state"] != "running" or state["mounts"] != "unshared":
+        raise colima.RunnerError(state["detail"], state["next"])
+    return colima.CONTEXT
 
 
-def host_path():
-    return _absolute_search_path(os.environ.get("PATH", os.defpath), os.defpath)
+def engine_info(context: str) -> dict:
+    """The engine must be linux/arm64 and enforce memory, CPU and process limits."""
+    code, output, _ = docker(
+        context,
+        "info",
+        "--format",
+        "{{.OSType}}/{{.Architecture}} {{.ServerVersion}} {{.MemoryLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}",
+        timeout=20,
+    )
+    engine = output.split()
+    if code or len(engine) != 5 or engine[0] not in (b"linux/aarch64", b"linux/arm64"):
+        raise ValueError("Docker engine must run Linux on arm64")
+    if engine[2:] != [b"true", b"true", b"true"]:
+        raise ValueError("Docker engine must enforce memory, CPU, and process limits")
+    return {"platform": engine[0].decode("ascii"), "engine_version": engine[1].decode("ascii")}
 
 
-def host_diagnostics(info):
-    prerequisites = info.get("prerequisites", {})
-    diagnostics = [
-        f"Host prerequisite {group}: {name!r} is unavailable. {hint}"
-        for group, hint in (
-            ("executables", "Check the declared path or the recorded PATH."),
-            ("python_distributions", "Check the python3 environment on the recorded PATH."),
-        )
-        for name, item in prerequisites.get(group, {}).items()
-        if item["status"] != "available"
-    ]
-    for name, item in prerequisites.get("host_environment", {}).items():
-        if item["status"] != "available":
-            diagnostics.append(f"Host environment variable {name!r} is unavailable.")
-    if prerequisites.get("loopback") and prerequisites["loopback"]["status"] != "available":
-        diagnostics.append(
-            "Host prerequisite loopback is unavailable. Check local bind permissions."
-        )
-    for command, item in info.get("executables", {}).items():
-        if item["status"] == "missing" and item.get("checks"):
-            diagnostics.append(
-                f"Host executable {command!r} is unavailable for checks: "
-                + ", ".join(item["checks"])
-            )
-    return diagnostics
-
-
-def _executable(command, path):
-    if not os.path.isabs(command) and ("/" in command or command.startswith("{checks}/")):
-        return {"status": "deferred", "path": None}
-    resolved = shutil.which(command, path=path)
-    return {"status": "available" if resolved else "missing", "path": resolved}
-
-
-def _host_info(project):
-    path = host_path()
-    requirements = getattr(project.contract, "host_requirements", None)
-    declared = requirements.executables if requirements else []
-    commands = [check.effective_argv()[0] for check in project.contract.behavior]
-    executables = {command: _executable(command, path) for command in [*commands, *declared]}
-    for check, command in zip(project.contract.behavior, commands, strict=False):
-        executables[command].setdefault("checks", []).append(check.id)
-    distributions = requirements.python_distributions if requirements else []
-    packages = {name: {"status": "unavailable"} for name in distributions}
-    python = shutil.which("python3", path=path)
-    if python and distributions:
-        script = (
-            "import importlib.metadata as m,json,sys\n"
-            "result={}\n"
-            "for name in sys.argv[1:]:\n"
-            " try: result[name]={'status':'available','version':m.version(name)}\n"
-            " except m.PackageNotFoundError: result[name]={'status':'missing'}\n"
-            "print(json.dumps(result))\n"
-        )
-        try:
-            with tempfile.TemporaryDirectory(prefix="mentat-host-inspect-") as temp:
-                code, output, _ = _process(
-                    [python, "-I", "-c", script, *distributions],
-                    cwd=temp,
-                    env={"PATH": path, "HOME": temp},
-                    timeout=30,
-                )
-            if code == 0:
-                packages = json.loads(output)
-        except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError, ValueError):
-            pass
-    loopback = None
-    if requirements and requirements.loopback:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-                listener.bind(("127.0.0.1", 0))
-                listener.listen(1)
-            loopback = {"status": "available"}
-        except OSError:
-            loopback = {"status": "missing"}
-    environment = {
-        name: {"status": "available" if os.environ.get(name) else "missing"}
-        for check in project.contract.behavior
-        for name in check.host_environment
-    }
-    return {
-        "runner": "host",
-        "platform": f"{platform.system()}/{platform.machine()}",
-        "path": path,
-        "executables": executables,
-        "prerequisites": {
-            "executables": {name: executables[name] for name in declared},
-            "python_distributions": packages,
-            "python_executable": python if distributions else None,
-            "loopback": loopback,
-            **({"host_environment": environment} if environment else {}),
-        },
-    }
-
-
-def runner_info(project, context: str | None) -> dict:
-    if project.runner == "host":
-        return _host_info(project)
-    if project.runner != "docker":
-        raise ValueError("unsupported runner")
-    context = context or ("colima-mentat" if platform.system() == "Darwin" else None)
-    _local_context(context)
-    reference = project.contract.docker_image
-    if not isinstance(reference, str) or not re.fullmatch(
-        r"[^\s@]+@sha256:[0-9a-f]{64}", reference
-    ):
-        raise ValueError("Docker image must be pinned by sha256 digest")
-    code, output, _ = _docker(context, "image", "inspect", reference, timeout=20)
+def inspect_image(context: str, reference: str) -> dict:
+    """Validate a local image by ID or digest: linux/arm64 and no declared volumes."""
+    code, output, _ = docker(
+        context,
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}} {{.Os}}/{{.Architecture}} {{json .Config}}",
+        reference,
+        timeout=20,
+    )
     if code:
-        raise ValueError(
-            f"Pinned Docker image is unavailable. Run docker --context {context} pull {reference}"
-        )
+        raise ValueError(f"Docker image is unavailable: {reference}")
     try:
-        image = json.loads(output)[0]
-        image_id = image["Id"]
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-            raise ValueError("invalid image ID")
-        config = image.get("Config") or {}
-        if config.get("Volumes"):
-            raise ValueError("Docker image must not declare volumes")
-        image_path = next(
-            (
-                value.removeprefix("PATH=")
-                for value in config.get("Env") or []
-                if value.startswith("PATH=")
-            ),
-            _DOCKER_PATH,
-        )
-        code, output, _ = _docker(
-            context,
-            "info",
-            "--format",
-            "{{.OSType}}/{{.Architecture}} {{.ServerVersion}} {{.MemoryLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}",
-            timeout=20,
-        )
-        engine = output.split()
-        if (
-            code
-            or len(engine) != 5
-            or engine[0]
-            not in (
-                b"linux/x86_64",
-                b"linux/amd64",
-                b"linux/aarch64",
-                b"linux/arm64",
-            )
-        ):
-            raise ValueError("Docker engine must run Linux on x86_64 or arm64")
-        if engine[2:] != [b"true", b"true", b"true"]:
-            raise ValueError("Docker engine must enforce memory, CPU, and process limits")
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        image_id, image_platform, config = output.decode("ascii").rstrip("\n").split(" ", 2)
+        config = json.loads(config) or {}
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
         raise ValueError("Could not inspect Docker image") from exc
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("invalid image ID")
+    if image_platform != "linux/arm64":
+        raise ValueError("Docker image must be linux/arm64")
+    # Docker 29 omits an empty Volumes key, so a missing key means no volumes.
+    if config.get("Volumes"):
+        raise ValueError("Docker image must not declare volumes")
+    image_path = next(
+        (value.removeprefix("PATH=") for value in config.get("Env") or [] if value.startswith("PATH=")),
+        _DOCKER_PATH,
+    )
+    return {"image_id": image_id, "platform": image_platform,
+            "path": _absolute_search_path(image_path, _DOCKER_PATH)}
+
+
+def runner_info(project) -> dict:
+    context = local_context()
+    reference = project.contract.docker_image
+    if not isinstance(reference, str) or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", reference):
+        raise ValueError("verification requires a contract docker_image pinned by sha256 digest")
+    image = inspect_image(context, reference)
     return {
         "runner": "docker",
         "context": context,
         "image": reference,
-        "image_id": image_id,
-        "platform": engine[0].decode("ascii"),
-        "engine_version": engine[1].decode("ascii"),
-        "path": _absolute_search_path(image_path, _DOCKER_PATH),
+        "image_id": image["image_id"],
+        "path": image["path"],
+        **engine_info(context),
     }
+
+
+def isolation_flags(limits: dict, labels: dict[str, str]) -> list[str]:
+    """Flags shared by Build-flow containers and worker containers: no network, no privilege, bounded resources."""
+    memory = f"{limits['memory_mib']}m"
+    flags = [
+        "--network", "none",
+        "--pull", "never",
+        "--no-healthcheck",
+        "--log-driver", "none",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--user", "65534:65534",
+        "--cpus", str(limits["cpus"]),
+        "--memory", memory,
+        "--memory-swap", memory,
+        "--pids-limit", str(limits["pids"]),
+    ]
+    for key, value in labels.items():
+        flags += ["--label", f"{key}={value}"]
+    return flags
 
 
 def _relative(name):
@@ -262,28 +171,6 @@ def _relative(name):
     ):
         raise ValueError("invalid staged path")
     return path
-
-
-def _stage(root, files, *, trusted=False):
-    entries, links = validate_staged(files, trusted=trusted)
-    root.mkdir(mode=0o755)
-    for name, (mode, data) in entries.items():
-        if mode == 0o120000:
-            continue
-        relative = _relative(name)
-        path = root.joinpath(*relative.parts)
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        with path.open("xb") as stream:
-            stream.write(data)
-        path.chmod(mode if not trusted else 0o555)
-    for name, target in links.items():
-        path = root.joinpath(*_relative(name).parts)
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        path.symlink_to(target)
-    if trusted:
-        for path in root.rglob("*"):
-            if path.is_dir():
-                path.chmod(0o755)
 
 
 def _stage_archive(archive, candidate_files, trusted_files):
@@ -353,7 +240,7 @@ def _artifact(path):
 
 
 def _docker_artifact(context, name, artifact):
-    code, archive, _ = _docker(
+    code, archive, _ = docker(
         context,
         "cp",
         f"{name}:/mentat/artifacts/{artifact}",
@@ -374,6 +261,19 @@ def _docker_artifact(context, name, artifact):
         return tar.extractfile(members[0]).read(_MAX_ARTIFACT + 1)  # pyright: ignore[reportOptionalMemberAccess]  # isfile() is checked above, so extractfile returns a file
 
 
+def container_state(context: str, name: str, code: int) -> str | None:
+    """Why a finished container did not exit normally with `code`, or None when it did."""
+    inspect_code, output, _ = docker(context, "inspect", "--format", "{{json .State}}", name)
+    state = json.loads(output) if not inspect_code else {}
+    if state.get("OOMKilled"):
+        return "candidate exceeded its memory limit"
+    if state.get("Error"):
+        return "candidate container error: " + str(state["Error"])[:200]
+    if state.get("Status") != "exited" or state.get("ExitCode") != code:
+        return "candidate container did not exit normally"
+    return None
+
+
 _PHASE_ERRORS = (
     OSError,
     ValueError,
@@ -385,9 +285,9 @@ _PHASE_ERRORS = (
 )
 
 
-def _record_status(check, result, code, oom, docker):
+def _record_status(check, result, code, oom):
     result["exit_code"] = code
-    if oom or code < 0 or (docker and code in (125, 126, 127, 137)):
+    if oom or code < 0 or code in (125, 126, 127, 137):
         result["detail"] = "Check terminated abnormally"
     elif code == 0:
         result.update(status="pass", detail="Check passed")
@@ -478,91 +378,12 @@ def _record_outputs(check, result, prefix, stdout, stderr, read_artifact, files,
             _collect_artifact(read_artifact, number, artifact, prefix, result, files, remaining)
 
 
-def _host_precheck(check, result, missing, inherited, info):
-    """Mark a host check that cannot run here; return True when it must not run."""
-    if missing:
-        result["detail"] = (
-            f"Missing host prerequisites: {', '.join(missing)}. Run mentat doctor for details."
-        )
-        return True
-    missing_environment = [name for name in check.host_environment if not inherited[name]]
-    if missing_environment:
-        result["detail"] = (
-            "Missing host environment variables: " + ", ".join(missing_environment) + "."
-        )
-        return True
-    command = check.effective_argv()[0]
-    executable = info["executables"].get(command)
-    if executable and executable["status"] == "missing":
-        result["detail"] = f"Host executable not found: {command!r}"
-        return True
-    return False
-
-
-def _host_phase(project, snapshot, inherited, info, files, remaining, check, result, prefix, args):
-    try:
-        with tempfile.TemporaryDirectory(prefix="mentat-run-") as temp:
-            root = Path(temp)
-            candidate, checks, artifacts = (root / p for p in ("candidate", "checks", "artifacts"))
-            _stage(candidate, snapshot.files)
-            _stage(checks, project.files, trusted=True)
-            artifacts.mkdir(mode=0o777)
-            artifacts.chmod(0o777)
-            home = root / "home"
-            home.mkdir()
-            env = {
-                "PATH": info["path"],
-                "HOME": str(home),
-                "MENTAT_CANDIDATE_DIR": str(candidate),
-                "MENTAT_CHECKS_DIR": str(checks),
-                "MENTAT_ARTIFACTS_DIR": str(artifacts),
-                **{name: inherited[name] for name in check.host_environment},
-            }
-            argv = _arguments([*check.effective_argv(), *args], str(checks))
-            code, stdout, stderr = _process(
-                argv, cwd=candidate, env=env, timeout=check.timeout_seconds
-            )
-            _record_status(check, result, code, False, docker=False)
-            _record_outputs(
-                check,
-                result,
-                prefix,
-                stdout,
-                stderr,
-                lambda artifact: _artifact(artifacts / artifact),
-                files,
-                remaining,
-            )
-    except _PHASE_ERRORS as exc:
-        result.update(status="incomplete", detail=str(exc) or "Check could not complete")
-
-
 def _container_command(name, run_id, info, argv):
     return [
         "create",
         "--name",
         name,
-        "--label",
-        f"org.hypertrial.mentat.run={run_id}",
-        "--network",
-        "none",
-        "--pull",
-        "never",
-        "--no-healthcheck",
-        "--log-driver",
-        "none",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--pids-limit",
-        "128",
-        "--memory",
-        "1g",
-        "--cpus",
-        "1",
-        "--user",
-        "65534:65534",
+        *isolation_flags(_BUILD_LIMITS, {"org.hypertrial.mentat.run": run_id}),
         "--workdir",
         "/mentat/candidate",
         "--env",
@@ -582,61 +403,48 @@ def _container_command(name, run_id, info, argv):
     ]
 
 
-def _docker_phase(
-    project, snapshot, context, run_id, info, files, remaining, check, result, prefix, args
-):
+def _docker_phase(project, snapshot, context, run_id, info, files, remaining, check, result, prefix, args):
     name = "mentat-" + secrets.token_hex(16)
     created = False
     try:
-        with tempfile.TemporaryDirectory(prefix="mentat-run-"):
-            argv = _arguments([*check.effective_argv(), *args], "/mentat/checks")
-            command = _container_command(name, run_id, info, argv)
-            # Track the name even if the CLI is interrupted after Docker creates it.
-            created = True
-            create_code, _, diagnostic = _docker(context, *command)
-            if create_code:
+        argv = _arguments([*check.effective_argv(), *args], "/mentat/checks")
+        command = _container_command(name, run_id, info, argv)
+        # Track the name even if the CLI is interrupted after Docker creates it.
+        created = True
+        create_code, _, diagnostic = docker(context, *command)
+        if create_code:
+            raise RuntimeError(
+                "container creation failed: " + diagnostic.decode(errors="replace")[:2048]
+            )
+        with tempfile.TemporaryFile() as archive:
+            _stage_archive(archive, snapshot.files, project.files)
+            copy_code, _, diagnostic = docker(
+                context, "cp", "-", f"{name}:/", input_file=archive
+            )
+            if copy_code:
                 raise RuntimeError(
-                    "container creation failed: " + diagnostic.decode(errors="replace")[:2048]
+                    "container staging failed: " + diagnostic.decode(errors="replace")[:2048]
                 )
-            with tempfile.TemporaryFile() as archive:
-                _stage_archive(archive, snapshot.files, project.files)
-                copy_code, _, diagnostic = _docker(
-                    context, "cp", "-", f"{name}:/", input_file=archive
-                )
-                if copy_code:
-                    raise RuntimeError(
-                        "container staging failed: " + diagnostic.decode(errors="replace")[:2048]
-                    )
-            code, stdout, stderr = _docker(
-                context, "start", "-a", name, timeout=check.timeout_seconds
-            )
-            inspect_code, state, _ = _docker(
-                context, "inspect", "--format", "{{json .State}}", name
-            )
-            state = json.loads(state) if not inspect_code else {}
-            oom = (
-                state.get("OOMKilled")
-                or state.get("Error")
-                or state.get("Status") != "exited"
-                or state.get("ExitCode") != code
-            )
-            _record_status(check, result, code, oom, docker=True)
-            _record_outputs(
-                check,
-                result,
-                prefix,
-                stdout,
-                stderr,
-                lambda artifact: _docker_artifact(context, name, artifact),
-                files,
-                remaining,
-            )
+        code, stdout, stderr = docker(
+            context, "start", "-a", name, timeout=check.timeout_seconds
+        )
+        _record_status(check, result, code, container_state(context, name, code) is not None)
+        _record_outputs(
+            check,
+            result,
+            prefix,
+            stdout,
+            stderr,
+            lambda artifact: _docker_artifact(context, name, artifact),
+            files,
+            remaining,
+        )
     except _PHASE_ERRORS as exc:
         result.update(status="incomplete", detail=str(exc) or "Check could not complete")
     finally:
         if created:
             try:
-                cleanup, _, diagnostic = _docker(context, "rm", "-f", "-v", name, timeout=20)
+                cleanup, _, diagnostic = docker(context, "rm", "-f", "-v", name, timeout=20)
                 cleanup_failed = bool(cleanup and b"No such container" not in diagnostic)
             except (RuntimeError, ValueError):
                 cleanup_failed = True
@@ -648,45 +456,15 @@ def _docker_phase(
 
 
 def run_behavior(
-    project, snapshot, context, info, run_id, *, output_budget=None, checkpoint=None
+    project, snapshot, info, run_id, *, output_budget=None, checkpoint=None
 ) -> tuple[list[dict], dict[str, bytes]]:
     if output_budget is not None and (
         type(output_budget) is not int or not 0 <= output_budget <= MAX_RUN_OUTPUT
     ):
         raise ValueError("Invalid remaining run output budget")
-    names = (
-        dict.fromkeys(
-            name for check in project.contract.behavior for name in check.host_environment
-        )
-        if project.runner == "host"
-        else {}
-    )
-    inherited = {name: os.environ.get(name) for name in names}
     results, files = [], {}
     remaining = [MAX_RUN_OUTPUT if output_budget is None else output_budget]
-    if project.runner == "docker":
-        context = info["context"]
-    elif "path" not in info:
-        info = runner_info(project, context)
-    prerequisites = info.get("prerequisites", {})
-    if inherited:
-        prerequisites = info.setdefault("prerequisites", {})
-        prerequisites["host_environment"] = {
-            name: {"status": "available" if value else "missing"}
-            for name, value in inherited.items()
-        }
-    missing = [
-        name
-        for group in ("executables", "python_distributions")
-        for name, item in prerequisites.get(group, {}).items()
-        if item["status"] != "available"
-    ]
-    if prerequisites.get("loopback") and prerequisites["loopback"]["status"] != "available":
-        missing.append("loopback")
-    if project.runner == "host":
-        phase = partial(_host_phase, project, snapshot, inherited, info, files, remaining)
-    else:
-        phase = partial(_docker_phase, project, snapshot, context, run_id, info, files, remaining)
+    phase = partial(_docker_phase, project, snapshot, info["context"], run_id, info, files, remaining)
     for index, check in enumerate(project.contract.behavior, start=1):
         if checkpoint is not None:
             checkpoint()
@@ -703,8 +481,6 @@ def run_behavior(
         results.append(result)
         if check.case_report:
             result["required_cases"] = check.case_report.required_cases
-        if project.runner == "host" and _host_precheck(check, result, missing, inherited, info):
-            continue
         phase(check, result, prefix, [])
         if check.negative_control and result["status"] == "pass":
             if checkpoint is not None:

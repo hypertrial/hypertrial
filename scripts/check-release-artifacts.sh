@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             "revision": "b" * 40,
             "base": "c" * 40,
             "contract_digest": "d" * 64,
-            "runner": "host",
+            "runtime": {"runner": "docker"},
             "status": "pass",
             "claims": [{"id": "wheel", "statement": "Wheel <claim>"}],
             "model_checks": [{

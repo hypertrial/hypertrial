@@ -225,7 +225,6 @@ def test_cli_draft_adoption_requires_behavior_and_preserves_citations(repo):
             }
         ],
         "behavior": [{"id": "check", "claim": "original", "argv": ["true"]}],
-        "allow_host": True,
     }
     manifest_path = write(repo, ".mentat/contract.json", json.dumps(manifest))
     write(repo, ".mentat/proof.smt2", "(assert true)\n")
@@ -239,8 +238,6 @@ def test_cli_draft_adoption_requires_behavior_and_preserves_citations(repo):
             str(repo),
             "--base",
             invalid_base,
-            "--runner",
-            "host",
             "--json",
         ],
     )
@@ -252,7 +249,7 @@ def test_cli_draft_adoption_requires_behavior_and_preserves_citations(repo):
     valid_base = commit(repo)
     result = invoke(
         cli.app,
-        ["spec", "check", "--repo", str(repo), "--base", valid_base, "--runner", "host", "--json"],
+        ["spec", "check", "--repo", str(repo), "--base", valid_base, "--json"],
     )
     assert result.exit_code == 0, result.output
     reviewed = json.loads(result.output)

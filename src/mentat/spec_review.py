@@ -143,7 +143,7 @@ def comparison_inputs(project: Project) -> dict:
             json_bytes(
                 contract.model_dump(
                     mode="json",
-                    include={"docker_image", "allow_host", "host_requirements", "source_mutations"},
+                    include={"docker_image", "source_mutations"},
                 )
             )
         ),
@@ -210,7 +210,7 @@ def _line(label: str, value) -> None:
 
 
 def show(review: dict) -> None:
-    for key in ("repo", "base", "runner", "contract_digest", "lean_runs_on_host"):
+    for key in ("repo", "base", "contract_digest", "lean_runs_on_host"):
         _line(key.replace("_", " "), review[key])
     _line(
         "contract settings",

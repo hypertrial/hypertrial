@@ -4,6 +4,7 @@ import uuid
 from copy import deepcopy
 
 import pytest
+from fakes import pinned
 
 from mentat.autonomy import (
     Coordinator,
@@ -32,7 +33,7 @@ def budget_history(tmp_path):
     git(repo, 'config', 'user.name', 'Test')
     git(repo, 'config', 'user.email', 'test@example.com')
     (repo / '.mentat').mkdir()
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     check = {'path': 'subject.py', 'function': 'clamp', 'inputs': {'x': 'int'},
              'requires': 'True', 'ensures': '0 <= result <= 10',
              'counterexample_cases': [{'path': 'bad.py', 'function': 'bad'}]}

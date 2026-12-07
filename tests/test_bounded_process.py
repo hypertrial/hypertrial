@@ -6,13 +6,11 @@ Behavior table, recorded on the code before the shared runner (`mentat.process`)
 |---|---|---|---|---|---|---|---|
 | project_formal._run | CompletedProcess(args, rc, str, str) | subprocess.TimeoutExpired("Command ... timed out after N seconds"); OSError from Popen | process group, SIGKILL | temp files; child writes capped at 1,000,000 bytes (RLIMIT_FSIZE); returned text is the first 16,384 bytes, decoded utf-8 with replacement | DEVNULL, or input text (encoded) | `_env()`: PATH from os.environ, HOME = system temp dir, LANG = C.UTF-8; explicit env used verbatim | operator cwd unless given |
 | runner._process | (rc, stdout bytes, stderr bytes) | RuntimeError("execution output exceeded limit") per stream; TimeoutError("execution timed out") while reading; subprocess.TimeoutExpired if the process outlives its closed pipes past the deadline; OSError from Popen | process group, SIGKILL | pipes; each stream capped at output_limit (default 1 MiB) and raises when exceeded | DEVNULL, or input_file | env None inherits os.environ; explicit env used verbatim | inherited unless given |
-| runner._docker | `_process` result, unchanged | ValueError("Docker command failed: {exc}") for OSError, SubprocessError, TimeoutError, RuntimeError | via `_process` | via `_process` | via `_process` | inherited | inherited |
+| runner.docker | `_process` result, unchanged | ValueError("Docker command failed: {exc}") for OSError, SubprocessError, TimeoutError, RuntimeError | via `_process` | via `_process` | via `_process` | inherited | inherited |
 | docker_runtime._docker | (rc, stdout bytes) | ValueError("an explicit dedicated Docker context is required"); RuntimeError("Docker output exceeded limit"); RuntimeError("Docker command timed out"); RuntimeError("Docker command unavailable or timed out") for OSError or a wait timeout | direct child only (no new session, pid SIGKILL; WORK-54 CHANGE: process group) | stdout pipe, 1 MiB cap; stderr discarded, never captured or capped | DEVNULL | inherited | inherited |
-| colima.validate_colima | ValueError messages below; subprocess.run results | ValueError("Mentat requires a named, dedicated Colima profile"), ValueError("Mentat requires a dedicated local Unix-socket Docker context"), ValueError("Docker context does not match the selected Colima profile"), ValueError("The dedicated Colima VM must have host mounts disabled"); subprocess.CalledProcessError (check=True); subprocess.TimeoutExpired (10 s or 15 s); OSError | direct child only (subprocess.run kill) | uncapped capture_output | inherited from the operator (WORK-54 CHANGE: DEVNULL) | inherited | inherited |
 
 The table records the code before WORK-54. The intended WORK-54 changes are asserted in place
-and marked `WORK-54 CHANGE`: Colima stdin is DEVNULL, Colima timeouts kill the process group,
-Colima output is capped at 1 MiB per stream (overflow is a ValueError), Polaris Docker timeouts
+and marked `WORK-54 CHANGE`: Polaris Docker timeouts
 kill the process group, and formal runs use a private 0700 directory as HOME and cwd. Everything else in the table is unchanged.
 """
 
@@ -27,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from mentat import colima, process, project_formal, runner
+from mentat import process, project_formal, runner
 from mentat.showcases.polaris import docker_runtime
 
 # A grandchild that outlives its parent unless the whole process group is killed.
@@ -94,7 +92,7 @@ def child(body, *, stdin=b"INHERITED", env=None):
     """Run `body` in a fresh interpreter whose stdin carries 'INHERITED'; it must print JSON."""
     code = (
         "import json, os, subprocess, sys, tempfile\n"
-        "from mentat import colima, project_formal, runner\n"
+        "from mentat import project_formal, runner\n"
         "from mentat.showcases.polaris import docker_runtime\n" + body
     )
     completed = subprocess.run(
@@ -356,9 +354,10 @@ def test_process_explicit_env_and_cwd_are_used(tmp_path, monkeypatch):
     assert out.decode() == f"None {tmp_path}\n"
 
 
-# runner._docker --------------------------------------------------------------
+# runner.docker --------------------------------------------------------------
 
 
+@pytest.mark.unfaked_docker
 def test_docker_adapter_calls_process_global_with_docker_argv(monkeypatch):
     calls = []
 
@@ -367,7 +366,7 @@ def test_docker_adapter_calls_process_global_with_docker_argv(monkeypatch):
         return 0, b"out", b"err"
 
     monkeypatch.setattr(runner, "_process", process)
-    assert runner._docker("ctx", "info", timeout=5) == (0, b"out", b"err")
+    assert runner.docker("ctx", "info", timeout=5) == (0, b"out", b"err")
     assert calls == [
         (
             ["docker", "--context", "ctx", "info"],
@@ -385,30 +384,33 @@ def test_docker_adapter_calls_process_global_with_docker_argv(monkeypatch):
         (OSError("unavailable"), "unavailable"),
     ],
 )
+@pytest.mark.unfaked_docker
 def test_docker_adapter_wraps_failures_as_value_error(monkeypatch, failure, detail):
     def process(argv, **kwargs):
         raise failure
 
     monkeypatch.setattr(runner, "_process", process)
     with pytest.raises(ValueError) as caught:
-        runner._docker("ctx", "info")
+        runner.docker("ctx", "info")
     assert str(caught.value) == f"Docker command failed: {detail}"
     assert caught.value.__cause__ is failure
 
 
+@pytest.mark.unfaked_docker
 def test_docker_real_missing_binary_is_value_error(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(ValueError) as caught:
-        runner._docker("ctx", "info")
+        runner.docker("ctx", "info")
     assert (
         str(caught.value) == "Docker command failed: [Errno 2] No such file or directory: 'docker'"
     )
 
 
+@pytest.mark.unfaked_docker
 def test_docker_real_timeout_is_value_error(bin_dir, grandchild):
     fake(bin_dir, "docker", GRANDCHILD_SH.format(pidfile=grandchild))
     with pytest.raises(ValueError) as caught:
-        runner._docker("ctx", "info", timeout=1)
+        runner.docker("ctx", "info", timeout=1)
     assert str(caught.value) == "Docker command failed: execution timed out"
     assert gone_soon(read_pid(grandchild))
 
@@ -468,122 +470,3 @@ def test_polaris_docker_stdin_is_devnull_and_environment_inherited(bin_dir, monk
     )
     assert payload == "inherited"
     assert out.read_bytes() == b""
-
-
-# colima.validate_colima -------------------------------------------------------
-
-
-@pytest.mark.parametrize("context", ["default", "colima", "colima-bad name", "docker-desktop"])
-def test_colima_rejects_unnamed_profiles(context):
-    with pytest.raises(ValueError) as caught:
-        colima.validate_colima(context)
-    assert str(caught.value) == "Mentat requires a named, dedicated Colima profile"
-
-
-def test_colima_rejects_non_unix_context(bin_dir):
-    fake(bin_dir, "docker", "printf 'tcp://127.0.0.1:2375'")
-    with pytest.raises(ValueError) as caught:
-        colima.validate_colima("colima-test")
-    assert str(caught.value) == "Mentat requires a dedicated local Unix-socket Docker context"
-
-
-def test_colima_inspect_failure_is_the_same_user_error(bin_dir):
-    fake(bin_dir, "docker", "exit 1")
-    with pytest.raises(ValueError, match="dedicated local Unix-socket Docker context"):
-        colima.validate_colima("colima-test")
-
-
-def _colima_ok(
-    bin_dir, status="printf '%s' '{\"docker_socket\": \"unix:///x.sock\"}'", ssh="printf unshared"
-):
-    fake(bin_dir, "docker", "if [ \"$3\" = context ]; then printf 'unix:///x.sock'; fi")
-    fake(bin_dir, "colima", f'case "$1" in status) {status};; --profile) {ssh};; esac')
-
-
-def test_colima_accepts_a_matching_unshared_profile(bin_dir):
-    _colima_ok(bin_dir)
-    assert colima.validate_colima("colima-test") is None
-
-
-def test_colima_socket_mismatch_is_value_error(bin_dir):
-    _colima_ok(bin_dir, status="printf '%s' '{\"docker_socket\": \"unix:///other.sock\"}'")
-    with pytest.raises(ValueError) as caught:
-        colima.validate_colima("colima-test")
-    assert str(caught.value) == "Docker context does not match the selected Colima profile"
-
-
-@pytest.mark.parametrize("findmnt_exit", [0, 1])
-def test_colima_probe_runs_through_ssh_and_refuses_a_mounted_vm(bin_dir, findmnt_exit):
-    # `colima ssh` runs the probe through sh; findmnt exits 0 when a host mount is present.
-    fake(bin_dir, "findmnt", f"[ {findmnt_exit} = 0 ] && echo '/mnt/host virtiofs rw'\nexit {findmnt_exit}")
-    _colima_ok(bin_dir, ssh='shift 4; exec "$@"')
-    if findmnt_exit == 0:
-        with pytest.raises(ValueError) as caught:
-            colima.validate_colima("colima-test")
-        assert str(caught.value) == "The dedicated Colima VM must have host mounts disabled"
-    else:
-        assert colima.validate_colima("colima-test") is None
-
-
-def test_colima_status_failure_raises_called_process_error(bin_dir):
-    _colima_ok(bin_dir, status="exit 3")
-    with pytest.raises(subprocess.CalledProcessError) as caught:
-        colima.validate_colima("colima-test")
-    assert caught.value.returncode == 3
-    assert str(caught.value) == str(
-        subprocess.CalledProcessError(3, ["colima", "status", "test", "--json"])
-    )
-
-
-def test_colima_missing_binary_raises_oserror(bin_dir, monkeypatch):
-    fake(bin_dir, "docker", "if [ \"$3\" = context ]; then printf 'unix:///x.sock'; fi")
-    monkeypatch.setenv("PATH", str(bin_dir))  # no real colima on the search path
-    with pytest.raises(FileNotFoundError):
-        colima.validate_colima("colima-test")
-
-
-def test_colima_stdin_is_never_inherited(bin_dir):
-    # WORK-54 CHANGE: the probes read DEVNULL instead of the operator's stdin.
-    seen = bin_dir.parent / "seen"
-    fake(
-        bin_dir,
-        "docker",
-        f"cat >> '{seen}'; if [ \"$3\" = context ]; then printf 'unix:///x.sock'; fi",
-    )
-    fake(
-        bin_dir,
-        "colima",
-        'case "$1" in status) printf \'%s\' \'{"docker_socket": "unix:///x.sock"}\';; --profile) printf unshared;; esac',
-    )
-    payload = child(
-        "colima.validate_colima('colima-test'); print(json.dumps('ok'))",
-        env={**os.environ, "PATH": os.environ["PATH"]},
-    )
-    assert payload == "ok"
-    assert seen.read_bytes() == b""
-
-
-def test_colima_timeout_raises_timeout_expired_and_kills_group(bin_dir, grandchild):
-    # WORK-54 CHANGE: the timeout kills the process group, so the grandchild stops.
-    fake(bin_dir, "docker", GRANDCHILD_SH.format(pidfile=grandchild))
-    started = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
-        colima.validate_colima("colima-test")
-    assert time.monotonic() - started < 40
-    assert gone_soon(read_pid(grandchild))
-
-
-def test_colima_stderr_flood_is_a_value_error(bin_dir):
-    # WORK-54 CHANGE: each stream is capped at 1 MiB, so stderr overflow is also a ValueError.
-    fake(bin_dir, "docker", "head -c 1100000 /dev/zero | tr '\\0' x >&2")
-    with pytest.raises(ValueError) as caught:
-        colima.validate_colima("colima-test")
-    assert str(caught.value) == "Colima validation output exceeded limit"
-
-
-def test_colima_output_flood_is_a_value_error(bin_dir):
-    # WORK-54 CHANGE: Colima probes are capped at 1 MiB, and overflow is a user error.
-    fake(bin_dir, "docker", "head -c 1100000 /dev/zero | tr '\\0' x")
-    with pytest.raises(ValueError) as caught:
-        colima.validate_colima("colima-test")
-    assert str(caught.value) == "Colima validation output exceeded limit"

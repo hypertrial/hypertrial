@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "model": "gpt-6.1-terra",
   "reasoning_effort": "high",
   "session_seconds": 7200,
@@ -16,11 +16,7 @@
       "scripts/check-autonomy-package"
     ]
   ],
-  "worker_checks": [
-    [
-      "scripts/verify-worker"
-    ]
-  ],
+  "worker_checks": [],
   "source_checks": [
     {
       "path": "examples/source-proof/clamp.py",
@@ -42,6 +38,13 @@
       ]
     }
   ],
-  "worker": "mentat-autonomy",
+  "runner": {
+    "image": null,
+    "cpus": 4,
+    "memory_mib": 6144,
+    "pids": 512,
+    "work_mib": 3072,
+    "tmp_mib": 1024
+  },
   "scope": "all first-party application surfaces; trust boundaries and gaps remain explicit"
 }

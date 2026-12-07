@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from fakes import pinned, stored_policy
 
 from mentat.autonomy import AREAS, Coordinator, default_config
 from mentat.autonomy_audit_runtime import TEST_PATH
@@ -146,6 +147,8 @@ def test_deferred_verification_reproduces_once_without_repair_or_publication(tmp
                                     ('2' if mode == 'native_pass' else '1') + '\n')
     (repo / 'test_existing.py').write_text('import unittest\nclass TestExisting(unittest.TestCase):\n'
         '    def test_two_riders(self):\n        self.assertTrue(__import__("boarding").released(2))\n')
+    (repo / '.mentat').mkdir()
+    (repo / '.mentat/workspace.json').write_text(json.dumps(pinned(default_config(repo))))
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'source only')
     base = git(repo, 'rev-parse', 'HEAD')
@@ -155,7 +158,7 @@ def test_deferred_verification_reproduces_once_without_repair_or_publication(tmp
               'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
               'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
               'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
-    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     from mentat import source_verify
 
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
@@ -206,7 +209,7 @@ def test_deferred_verification_reproduces_once_without_repair_or_publication(tmp
             assert git(repo, 'diff', '--name-only', base, evidence['worker_head']) == TEST_PATH
             assert len([argv for _, argv in worker.calls if argv[:3] == ['python3', '-I', '-c']]) == 1
     assert all(call[1][0] != 'never-run-reviewer-command' for call in worker.calls)
-    assert git(repo, 'rev-parse', 'HEAD') == base and not (repo / '.mentat').exists()
+    assert git(repo, 'rev-parse', 'HEAD') == base and git(repo, 'status', '--porcelain') == ''
     before = store.snapshot()
     coordinator.run()
     assert store.snapshot() == before
@@ -369,11 +372,11 @@ def _audit_session(tmp_path, monkeypatch, agent, checks=()):
     (repo / 'boarding.py').write_text('def released(count):\n    return count >= 1\n')
     (repo / 'test_existing.py').write_text('import unittest\nclass TestExisting(unittest.TestCase):\n'
         '    def test_two_riders(self):\n        self.assertTrue(__import__("boarding").released(2))\n')
+    config = pinned(default_config(repo))  # a local trial reads the runner and checks from the committed workspace
     if checks:  # otherwise the discovered default check plan (unittest discover) applies
-        config = default_config(repo)
         config.update(local_checks=[list(c) for c in checks], worker_checks=[], source_checks=[], auto_merge=False)
-        (repo / '.mentat').mkdir()
-        (repo / '.mentat/workspace.json').write_text(json.dumps(config))
+    (repo / '.mentat').mkdir()
+    (repo / '.mentat/workspace.json').write_text(json.dumps(config))
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'source only')
     base = git(repo, 'rev-parse', 'HEAD')
@@ -383,7 +386,7 @@ def _audit_session(tmp_path, monkeypatch, agent, checks=()):
               'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
               'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
               'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
-    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
     monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
     agent.store = store
@@ -556,7 +559,7 @@ def test_generator_nomination_needs_an_enabled_audit_and_a_checkpoint(tmp_path, 
     store = Store(tmp_path / 'state/state.db')
     identity = {'base': head, 'request_id': 'audit', 'repair_paths': ()} if case == 'no_checkpoint' else None
     coordinator = Coordinator(repo, store, object(), object(), NoRemote(), local_trial=identity)
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     now = time.time()
     coordinator.session_id = store.new_session(str(repo), head, head, coordinator.config, now, now + 60)
     if case == 'hosted':
@@ -575,7 +578,7 @@ def test_generator_deferral_on_an_older_checkpoint_is_not_nominated(tmp_path):
     store = Store(tmp_path / 'state/state.db')
     identity = {'base': older, 'request_id': 'audit', 'repair_paths': ()}
     coordinator = Coordinator(repo, store, object(), object(), NoRemote(), local_trial=identity)
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     now = time.time()
     coordinator.session_id = store.new_session(str(repo), older, older, coordinator.config, now, now + 60)
     _checkpoint(store, coordinator.session_id, older)
@@ -592,7 +595,7 @@ def _seeded_audit(tmp_path):
     store = Store(tmp_path / 'state/state.db')
     identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()}
     coordinator = Coordinator(repo, store, object(), object(), NoRemote(), local_trial=identity)
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     now = time.time()
     coordinator.session_id = store.new_session(str(repo), base, base, coordinator.config, now, now + 60)
     _checkpoint(store, coordinator.session_id, checkpoint)
@@ -683,7 +686,7 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
         'import unittest\nfrom boarding import released\nclass TestExisting(unittest.TestCase):\n'
         f'    def test_boarding(self):\n        self.assert{("True" if suite_passes else "False")}(released(2))\n')
     command = ['python3', '-m', 'unittest', 'discover']
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config.update(local_checks=[command, command], worker_checks=[], source_checks=[], auto_merge=False)
     (repo / '.mentat').mkdir()
     (repo / '.mentat/workspace.json').write_text(json.dumps(config))
@@ -697,7 +700,7 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
               'mandatory_source_checks': [], 'model': 'gpt-6.1-terra', 'reasoning_effort': 'high',
               'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3,
               'local_trial': identity}
-    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     from mentat import source_verify
 
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
@@ -862,6 +865,8 @@ def test_audit_reproduction_revision_is_bounded_and_reviewed(tmp_path, monkeypat
     (repo / 'test_existing.py').write_text(
         'import unittest\nclass TestExisting(unittest.TestCase):\n'
         '    def test_two_riders(self):\n        self.assertTrue(__import__("boarding").released(2))\n')
+    (repo / '.mentat').mkdir()
+    (repo / '.mentat/workspace.json').write_text(json.dumps(pinned(default_config(repo))))
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'source only')
     base = git(repo, 'rev-parse', 'HEAD')
@@ -871,7 +876,7 @@ def test_audit_reproduction_revision_is_bounded_and_reviewed(tmp_path, monkeypat
               'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
               'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
               'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
-    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
     monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
 
@@ -1075,7 +1080,7 @@ def _mapping_repo(tmp_path, files, size):
     for index in range(files):
         (repo / 'src' / f'file{index}.py').write_text('# ' + 'x' * size + '\n')
     command = ['python3', '-m', 'unittest', 'discover']
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config.update(local_checks=[command], worker_checks=[], source_checks=[], auto_merge=False)
     (repo / '.mentat').mkdir()
     (repo / '.mentat/workspace.json').write_text(json.dumps(config))
@@ -1096,7 +1101,7 @@ def _local_audit(tmp_path, monkeypatch, repo, agent, *, clock=None, mapping_shar
               'mandatory_source_checks': [], 'model': 'gpt-6.1-terra', 'reasoning_effort': 'high',
               'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3,
               'local_trial': identity}
-    (store.path.parent / 'policy.json').write_text(json.dumps(policy))
+    (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
     monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
     kwargs = {'local_trial': identity}

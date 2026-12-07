@@ -35,8 +35,7 @@ cat > "$repo/.mentat/contract.json" <<'JSON'
       "artifacts": ["counterexample.txt"]
     }
   ],
-  "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
-  "allow_host": true
+  "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412"
 }
 JSON
 cat > "$repo/.mentat/clamp.smt2" <<'SMT'

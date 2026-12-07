@@ -4,6 +4,7 @@ import copy
 import json
 
 import pytest
+from fakes import pinned
 from test_autonomy import repo as repo
 from typer.testing import CliRunner
 
@@ -28,7 +29,7 @@ def _policy_path(repo, state):
 
 
 def _config(repo):
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config.update(auto_merge=True, local_checks=[["python", "-m", "compileall", "src"]],
                   worker_checks=[["python", "-m", "pytest", "tests"]],
                   source_checks=[{"path": "src.py", "function": "value", "inputs": {},
@@ -129,7 +130,7 @@ def test_builtin_floors_and_source_checks_survive_opt_in(repo, tmp_path, profile
             (repo / name).touch()
     minimum_local, minimum_worker = minimum_gates(repo)
     minimum_source = minimum_source_checks(repo)
-    config = default_config(repo)
+    config = pinned(default_config(repo))
     config["local_checks"] += minimum_local + [["extra", "local"]]
     config["worker_checks"] += minimum_worker + [["extra", "worker"]]
     _write_config(repo, config)

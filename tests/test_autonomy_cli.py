@@ -4,9 +4,11 @@ import json
 import subprocess
 
 import pytest
+from fakes import pinned
 from typer.testing import CliRunner
 
 from mentat import autonomy_cli
+from mentat.autonomy_config import default_config
 from mentat.autonomy_responses import ResponsesAgent
 from mentat.autonomy_runtime import CodexAgent
 from mentat.cli import app
@@ -20,6 +22,11 @@ def repo(tmp_path):
     subprocess.run(["git", "init", "-q", str(path)], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
+    # `run` preflights the pinned runner from the committed workspace at HEAD.
+    (path / ".mentat").mkdir()
+    (path / ".mentat" / "workspace.json").write_text(json.dumps(pinned(default_config(path)), indent=2) + "\n")
+    subprocess.run(["git", "-C", str(path), "add", ".mentat/workspace.json"], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-qm", "workspace"], check=True)
     return path
 
 
@@ -37,13 +44,14 @@ def commit(repo, source):
 def test_help_and_version_keep_existing_commands():
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0, result.output
-    for command in ("verify", "spec", "claims", "evidence", "init", "run", "resume", "status", "integration", "worker", "source-verify"):
+    for command in ("verify", "spec", "claims", "evidence", "init", "run", "resume", "status", "integration", "source-verify"):
         assert command in result.output
     version = runner.invoke(app, ["--version"])
     assert version.exit_code == 0 and version.output.startswith("mentat ")
 
 
 def test_init_writes_reviewable_configuration_without_credentials(repo):
+    # The fixture's pinned workspace is what `mentat image build --pin` writes; init pins policy against it.
     result = invoke(repo, "init", "--repo", str(repo))
     assert result.exit_code == 0, result.output
     output = json.loads(result.stdout)
@@ -123,14 +131,6 @@ def test_run_resume_are_headless_and_old_ui_flags_are_rejected(repo, monkeypatch
         assert invoke(repo, *args).exit_code != 0
 
 
-def test_worker_doctor_reports_mocked_diagnostics(repo, monkeypatch):
-    monkeypatch.setattr(autonomy_cli, "diagnostics", lambda path, backend: {"status": "ready", "backend": backend})
-    monkeypatch.setattr(autonomy_cli, "LocalWorker", lambda: type("Worker", (), {"diagnostics": lambda self: {"status": "missing"}})())
-    result = invoke(repo, "worker", "doctor", "--repo", str(repo))
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["worker"]["status"] == "missing"
-
-
 def test_agent_backend_defaults_to_responses_and_rejects_unknown(monkeypatch):
     monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
     assert autonomy_cli.agent_backend(None) == "responses"
@@ -177,5 +177,18 @@ def test_unknown_agent_backend_is_incomplete_json(repo, monkeypatch):
     monkeypatch.setenv("MENTAT_AGENT_BACKEND", "gpt")
     result = invoke(repo, "run", "--repo", str(repo))
     assert result.exit_code == 2 and json.loads(result.stdout)["status"] == "incomplete"
-    result = invoke(repo, "worker", "doctor", "--repo", str(repo), "--agent-backend", "gpt")
-    assert result.exit_code == 2 and json.loads(result.stdout)["status"] == "incomplete"
+
+
+def test_run_refuses_before_any_work_when_the_runner_is_not_ready(repo, monkeypatch):
+    from mentat import autonomy_cli
+    from mentat.colima import RunnerError
+
+    def not_ready(config):
+        raise RunnerError("Runner not running: mentat runner start", "start_runner")
+
+    monkeypatch.setattr(autonomy_cli, "runner_ready", not_ready)
+    result = invoke(repo, "run", "--repo", str(repo))
+    assert result.exit_code == 2
+    assert json.loads(result.stdout) == {"schema_version": 1, "status": "incomplete",
+                                         "detail": "Runner not running: mentat runner start"}
+    assert not (repo.parent / "state" / "state.db").exists()

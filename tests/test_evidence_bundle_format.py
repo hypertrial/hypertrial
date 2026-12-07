@@ -32,8 +32,7 @@ def test_new_format_is_machine_only_for_all_run_kinds(tmp_path, kind):
     record = {"run_id": RUN, "kind": kind, "status": "pass"}
     if kind == "project-verification":
         record.update(schema_version=2, revision="b" * 40, base="d" * 40,
-                      contract_digest="c" * 64, runner="host",
-                      claims=[{"id": "claim", "statement": "Claim"}],
+                      contract_digest="c" * 64, claims=[{"id": "claim", "statement": "Claim"}],
                       behavior_skipped=False, model_checks=[], cases=[])
     bundle = evidence.save_run(state, record, {"data": b"x"})
     _, record, _ = evidence.read_run_snapshot(state, RUN)

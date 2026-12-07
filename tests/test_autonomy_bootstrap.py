@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from fakes import stored_policy
 from test_autonomy import Agent, GitHub, Worker, git
 from test_autonomy import repo as repo
 
@@ -32,7 +33,7 @@ def _setup(repo, tmp_path):
         "model": "gpt-6.1-terra", "reasoning_effort": "high", "auto_merge": True,
         "session_seconds": 7200, "concurrency": 3, "max_attempts": 3,
     }
-    (store.path.parent / "policy.json").write_text(json.dumps(policy))
+    (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     return store, config
 
 

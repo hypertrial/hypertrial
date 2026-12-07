@@ -32,14 +32,16 @@ def file_digest(path: Path) -> str:
 
 
 def qualification_status(checks: list[dict]) -> str:
-    """Summarize the source qualifications that ran; a formal-gated run ran none."""
+    """Summarize the source qualifications that ran. No declared qualification passes; a formal-gated run ran none."""
     ran = [check for check in checks if check["status"] != "skipped"]
-    return status(ran, incomplete_first=True) if ran else "skipped"
+    if ran:
+        return status(ran, incomplete_first=True)
+    return "skipped" if checks else "pass"
 
 
 def acceptable(record: dict) -> bool:
     """A product pass is acceptable only when its recorded source qualification also passes."""
-    return record["status"] == "pass" and record.get("source_qualification_status", "pass") == "pass"
+    return record["status"] == "pass" and record["source_qualification_status"] == "pass"
 
 
 def now() -> str:
@@ -324,11 +326,13 @@ def source_qualifications(record: dict) -> list[dict]:
     results = record.get("source_qualifications")
     if (
         not isinstance(inventory, list)
-        or not inventory
         or len(inventory) > 128
         or not isinstance(results, list)
+        or (not inventory and results)
     ):
         raise ValueError("Invalid source qualification inventory")
+    if not inventory:
+        return []
     claims = {claim["id"] for claim in record["claims"]}
     declared = {}
     for item in inventory:
@@ -387,7 +391,7 @@ def source_qualifications(record: dict) -> list[dict]:
             any(result[key] != item[key] for key in ("claim", "check", "expected_case"))
             or any(binding.get(key) != value for key, value in expected_binding.items())
             or binding.get("runtime")
-            != {"runner": record["runner"], "sha256": digest(json_bytes(record["runtime"]))}
+            != {"runner": "docker", "sha256": digest(json_bytes(record["runtime"]))}
             or result["outcome"] not in {"killed", "survived", "error"}
             or result["status"]
             != {"killed": "pass", "survived": "violation", "error": "incomplete"}.get(
@@ -644,14 +648,14 @@ def validate_run_record(record) -> None:
         or (type(record.get("schema_version")) is not int or record["schema_version"] != 2)
     ):
         raise ValueError("Unsupported saved verification record")
-    for key in ("run_id", "revision", "base", "contract_digest", "runner"):
+    for key in ("run_id", "revision", "base", "contract_digest"):
         _string(record.get(key))
     if any(
         not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", record[key])
         for key in ("revision", "base")
     ) or not re.fullmatch(r"[0-9a-f]{64}", record["contract_digest"]):
         raise ValueError("Invalid saved revision or contract digest")
-    if record.get("status") not in STATUSES or record["runner"] not in {"host", "docker"}:
+    if record.get("status") not in STATUSES:
         raise ValueError("Invalid saved verification outcome")
     if "recorded_at" in record:
         timestamp = datetime.fromisoformat(_string(record["recorded_at"]))
@@ -806,14 +810,14 @@ def _changed(before: str | None, after: str | None) -> str:
 
 
 def _historical_claims(run: dict) -> tuple[dict, dict]:
-    metadata = run.get("comparison_inputs", {})
-    definitions = metadata.get("claims", {})
-    titles = run.get("claim_review", {}).get("titles", {})
+    metadata = run["comparison_inputs"]
+    definitions = metadata["claims"]
+    titles = run["claim_review"]["titles"]
     claims = {
         claim["id"]: {
             **claim,
-            "title": titles.get(claim["id"]),
-            "definition_digest": definitions.get(claim["id"]),
+            "title": titles.get(claim["id"]),  # titles are required only when review is set
+            "definition_digest": definitions[claim["id"]],
             "checks": [],
         }
         for claim in run["claims"]
@@ -830,7 +834,7 @@ def _historical_claims(run: dict) -> tuple[dict, dict]:
 def _compare_contract_history(
     before_path: Path, before: dict, after_path: Path, after: dict
 ) -> dict:
-    scope = ("repo", "runner")
+    scope = ("repo",)
     if changed := [key for key in scope if before[key] != after[key]]:
         raise ValueError(
             "Contract history requires matching scope; differs in " + ", ".join(changed)
@@ -884,7 +888,7 @@ def compare_saved_runs(
         raise ValueError("Run comparison requires two project verification runs")
     if across_contracts:
         return _compare_contract_history(before_path, before, after_path, after)
-    scope = ("repo", "base", "runner", "contract_digest")
+    scope = ("repo", "base", "contract_digest")
     if changed := [key for key in scope if before[key] != after[key]]:
         raise ValueError("Run comparison requires matching scope; differs in " + ", ".join(changed))
     if before["claims"] != after["claims"]:

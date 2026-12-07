@@ -1,8 +1,6 @@
 """Run the approved formal and behavior checks for a candidate commit and save the record."""
 
-import os
 import shlex
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -11,27 +9,12 @@ from uuid import uuid4
 from . import evidence, spec_review
 from .evidence_report import review_context
 from .project import Project, load_project, snapshot
-from .runner import host_path
 
 
-def _reproduce(project: Project, state: Path, revision: str, context: str | None) -> str:
-    argv = ["mentat", "--state", str(state)]
-    if project.runner == "docker" and context:
-        argv += ["--docker-context", context]
+def _reproduce(project: Project, state: Path, revision: str) -> str:
     return shlex.join(
-        argv
-        + [
-            "verify",
-            "--repo",
-            str(project.root),
-            "--base",
-            project.base,
-            "--rev",
-            revision,
-            "--runner",
-            project.runner,
-            "--json",
-        ]
+        ["mentat", "--state", str(state), "verify", "--repo", str(project.root), "--base", project.base,
+         "--rev", revision, "--json"]
     )
 
 
@@ -90,16 +73,14 @@ def verify(
     repo: Path,
     base: str,
     rev: str,
-    runner: str,
     proof_campaign: list[str] | None,
     *,
     state_root: Path,
-    docker_context: str | None,
     read_approval: Callable[[Path, Project], dict],
     scope: Callable[[Project], dict],
     tool_info: Callable[[Project], Any],
     run_formal: Callable[[Project, Any], list[dict]],
-    runner_info: Callable[[Project, str | None], dict],
+    runner_info: Callable[[Project], dict],
     run_behavior: Callable[..., tuple[list[dict], dict[str, bytes]]],
     checkpoint: Callable[[], None] | None = None,
 ) -> dict:
@@ -107,7 +88,7 @@ def verify(
 
     The collaborators are parameters so the CLI's module-level names stay the patch seams.
     """
-    project = load_project(repo, base, runner)
+    project = load_project(repo, base)
     state = evidence.state_directory(state_root, candidate_root=project.root)
     approved = read_approval(state, project)
     candidate = snapshot(project.root, rev)
@@ -121,12 +102,11 @@ def verify(
         models, artifacts = _proof_recheck(
             state, project, candidate, approved, proof_campaign, models
         )
-    runtime = {"runner": runner}
-    context = docker_context
+    runtime = {"runner": "docker"}
     if len(models) != len(project.contract.formal):
         raise ValueError("Formal runner returned incomplete check results")
     if evidence.status(models, incomplete_first=True) == "pass":
-        runtime = runner_info(project, context)
+        runtime = runner_info(project)
         if checkpoint is not None:
             checkpoint()
         behavior_options = {"checkpoint": checkpoint} if checkpoint is not None else {}
@@ -136,7 +116,6 @@ def verify(
             behavior, behavior_artifacts = run_behavior(
                 project,
                 candidate,
-                context,
                 runtime,
                 run_id,
                 output_budget=MAX_RUN_OUTPUT - sum(map(len, artifacts.values())),
@@ -144,7 +123,7 @@ def verify(
             )
         else:
             behavior, behavior_artifacts = run_behavior(
-                project, candidate, context, runtime, run_id, **behavior_options
+                project, candidate, runtime, run_id, **behavior_options
             )
         artifacts.update(behavior_artifacts)
         if len(behavior) != len(project.contract.behavior):
@@ -153,11 +132,6 @@ def verify(
             {"case_id": check["id"], "status": check["status"], "checks": [check]}
             for check in behavior
         ]
-    if runner == "host":
-        runtime.setdefault("path", host_path())
-        runtime["mentat_python"] = sys.executable
-        runtime["invocation_path"] = os.environ.get("PATH", os.defpath)
-        runtime["invocation_directory"] = str(Path.cwd())
     if project.contract.source_mutations and cases:
         if checkpoint is not None:
             checkpoint()
@@ -167,7 +141,6 @@ def verify(
         qualifications, mutation_artifacts = run_source_mutations(
             project,
             candidate,
-            context,
             runtime,
             run_id,
             behavior,
@@ -177,7 +150,7 @@ def verify(
             ),
         )
         artifacts.update(mutation_artifacts)
-    if load_project(repo, base, runner).fingerprint != project.fingerprint:
+    if load_project(repo, base).fingerprint != project.fingerprint:
         raise ValueError("Contract or verifier changed during the run. Repeat after approval")
     if read_approval(state, project) != approved:
         raise ValueError("Approval changed during the run")
@@ -203,15 +176,18 @@ def verify(
         ],
         "behavior_skipped": not bool(cases),
         "cases": cases,
+        "source_qualifications": qualifications,
+        "source_qualification_status": evidence.qualification_status(qualifications),
         "runtime": runtime,
         "tools": tools,
-        "reproduce": _reproduce(project, state, candidate.revision, runtime.get("context")),
+        "reproduce": _reproduce(project, state, candidate.revision),
     }
     if proof_campaign:
         record["proof_campaigns"] = proof_campaign
         record["reproduce"] += " " + shlex.join(
             [arg for campaign in proof_campaign for arg in ("--proof-campaign", campaign)]
         )
+    record["source_mutation_checks"] = []
     if project.contract.source_mutations:
         from .qualification import approved_mutations
 
@@ -227,17 +203,12 @@ def verify(
             }
             for mutation in approved_mutations(project.contract, project.files)
         ]
-        record["source_qualifications"] = qualifications
-        record["source_qualification_status"] = evidence.qualification_status(qualifications)
         record["source_mutation_manifest_sha256"] = evidence.digest(
             project.files[project.contract.source_mutations]
         )
-    if runner == "host":
-        args = shlex.split(record["reproduce"])[1:]
-        launcher = [sys.executable, "-P", "-c", "from mentat.cli import app; app()"]
-        record["host_reproduce"] = (
-            f"cd {shlex.quote(runtime['invocation_directory'])} && "
-            f"PATH={shlex.quote(runtime['invocation_path'])} {shlex.join([*launcher, *args])}"
-        )
+        if not cases:  # the formal gate ran no qualification, so every declared check is skipped
+            record["source_qualification_status"] = evidence.qualification_status(
+                [{"status": "skipped"} for _ in record["source_mutation_checks"]]
+            )
     bundle = evidence.save_run(state, record, artifacts)
     return {**record, "bundle": str(bundle)}

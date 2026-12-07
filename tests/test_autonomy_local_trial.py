@@ -2,8 +2,11 @@ import json
 import subprocess
 
 import pytest
+from fakes import PINNED_IMAGE, pinned, stored_policy
 
+from mentat import autonomy_policy
 from mentat.autonomy import Coordinator
+from mentat.autonomy_config import default_config
 from mentat.autonomy_state import Store
 
 
@@ -29,6 +32,7 @@ def setup_trial(tmp_path, monkeypatch):
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
     base = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(autonomy_policy, "local_trial_config", lambda repo, head: pinned(default_config(repo)))
     store = Store(tmp_path / "state" / "state.db")
     identity = {"base": base, "request_id": "request-1", "repair_paths": ()}
     policy = {"schema_version": 2, "repo": str(repo.resolve()),
@@ -37,7 +41,7 @@ def setup_trial(tmp_path, monkeypatch):
               "reasoning_effort": "high", "auto_merge": False,
               "session_seconds": 3600, "concurrency": 3, "max_attempts": 3,
               "local_trial": {**identity, "repair_paths": []}}
-    (store.path.parent / "policy.json").write_text(json.dumps(policy))
+    (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
     calls = []
     def execute(job, deadline):
@@ -69,7 +73,7 @@ def test_trial_rejects_mismatch_and_ordinary_policy_downgrade(tmp_path, monkeypa
     with pytest.raises(ValueError, match="authority"):
         wrong.run()
     policy.pop("local_trial")
-    (store.path.parent / "policy.json").write_text(json.dumps(policy))
+    (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     ordinary = Coordinator(repo, store, Adapter(), Adapter(), Adapter())
     with pytest.raises(ValueError, match="local trial"):
         ordinary.run()
@@ -108,17 +112,15 @@ def test_blocked_feedback_resumes_with_original_deadline(tmp_path, monkeypatch):
 
 def test_trial_policy_creator_is_atomic_and_binds_request(tmp_path, monkeypatch):
     from mentat.autonomy_policy import pin_local_trial_policy
-    from mentat.autonomy_worker import packaged_profile_identity, profile_identity
 
     repo, store, _, identity, coordinator, _ = setup_trial(tmp_path, monkeypatch)
     (store.path.parent / "policy.json").unlink()
     policy = pin_local_trial_policy(store, repo, coordinator.local_trial)
     assert policy["local_trial"]["base"] == identity["base"]
-    assert policy["worker_profile"] == packaged_profile_identity()
+    assert policy["worker_profile"]["image_id"] == PINNED_IMAGE
     assert policy == pin_local_trial_policy(store, repo, coordinator.local_trial)
     with pytest.raises(ValueError, match="differs"):
         pin_local_trial_policy(store, repo, {**identity, "request_id": "other"})
-    assert packaged_profile_identity() == profile_identity(__import__("pathlib").Path(__file__).resolve().parents[1])
 
 
 def test_expired_feedback_never_resets_budget(tmp_path, monkeypatch):
@@ -188,7 +190,7 @@ def test_policy_drift_rejects_without_mutating_terminal_state(tmp_path, monkeypa
     coordinator.run()
     before = store.snapshot()
     policy["trust"] = "changed"
-    (store.path.parent / "policy.json").write_text(json.dumps(policy))
+    (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     with pytest.raises(ValueError, match="authority changed"):
         coordinator.run()
     assert store.snapshot() == before
@@ -252,11 +254,11 @@ def _review_session(tmp_path, monkeypatch, *, trial):
     policy.update(local_trial=trial_identity, review_rounds=5)
     if not trial:
         policy.pop("local_trial")
-    (store.path.parent / "policy.json").write_text(json.dumps(policy))
+    (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     coordinator = Coordinator(repo, store, Adapter(), Adapter(), Adapter(),
                               local_trial={**trial_identity, "repair_paths": ()} if trial else None)
     coordinator.config = (prepare_local_trial_config(repo, base, trial_identity, policy)
-                          if trial else default_config(repo))
+                          if trial else pinned(default_config(repo)))
     coordinator.session_id = store.new_session(str(repo), base, base, coordinator.config, 1, 100)
     coordinator.tool_identity = {}
     coordinator.mandatory_worker_checks = []
@@ -386,7 +388,7 @@ def test_trial_review_rounds_are_bounded(tmp_path, monkeypatch, value, accepted)
 def test_trial_review_rounds_do_not_change_job_attempts(tmp_path, monkeypatch):
     repo, store, policy, _, coordinator, calls = setup_trial(tmp_path, monkeypatch)
     policy["review_rounds"] = 5
-    (store.path.parent / "policy.json").write_text(json.dumps(policy))
+    (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     coordinator.run()
     assert coordinator.config["review_rounds"] == 5
     assert len(calls) == 3

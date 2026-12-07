@@ -8,12 +8,14 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import tempfile
 from pathlib import Path
 
 from . import autonomy_private_merge
+from .colima import CONTEXT, RunnerError
 from .project import safe_relative_path
+
+RUNNER_LIMITS = ("cpus", "memory_mib", "pids", "work_mib", "tmp_mib")
 
 
 def workspace_state_path(repo: Path, state_root: Path) -> Path:
@@ -29,7 +31,7 @@ def workspace_state_path(repo: Path, state_root: Path) -> Path:
 def workspace_config(repo: Path, model: str) -> dict:
     local, worker = minimum_gates(repo)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "model": model,
         "reasoning_effort": "high",
         "session_seconds": 7200,
@@ -41,7 +43,7 @@ def workspace_config(repo: Path, model: str) -> dict:
         "local_checks": local,
         "worker_checks": worker,
         "source_checks": minimum_source_checks(repo),
-        "worker": "mentat-autonomy",
+        "runner": {"image": None, "cpus": 4, "memory_mib": 6144, "pids": 512, "work_mib": 3072, "tmp_mib": 1024},
         "scope": "all first-party application surfaces; trust boundaries and gaps remain explicit",
     }
 
@@ -58,7 +60,7 @@ def _commands(value: object) -> list[list[str]]:
 
 def minimum_gates(repo: Path) -> tuple[list[list[str]], list[list[str]]]:
     if (repo / "src/mentat/proof_checker.py").is_file() and (repo / "scripts/verify").is_file():
-        return [["scripts/verify"], ["scripts/check-autonomy-package"]], [["scripts/verify-worker"]]
+        return [["scripts/verify"], ["scripts/check-autonomy-package"]], []
     if (repo / "verify.py").is_file() and (repo / "app.py").is_file() and (repo / "titanic.csv").is_file():
         return [[".venv/bin/python", "-B", "verify.py"]], []
     return [], []
@@ -78,10 +80,18 @@ def minimum_source_checks(repo: Path) -> list[dict]:
     }]
 
 
+def worker_profile(config: dict) -> dict:
+    """The pinned Docker runner. A session pinned to another image or limit is stale."""
+    runner = config["runner"]
+    if not runner["image"]:
+        raise RunnerError("No pinned image: mentat image build --pin", "build_image")
+    return {"runner": "docker", "context": CONTEXT, "image_id": runner["image"],
+            "limits": {key: runner[key] for key in RUNNER_LIMITS}}
+
+
 def pin_policy(repo: Path, state_root: Path, config: dict, *, merge_policy: str = "github-protected", trust_configured_checks: bool = False) -> dict:
     from .autonomy import state_path, validate_source_checks
     from .autonomy_runtime import gh, git
-    from .autonomy_worker import profile_identity
 
     if merge_policy not in {"github-protected", "controller-private"}:
         raise ValueError("unsupported merge policy")
@@ -106,9 +116,6 @@ def pin_policy(repo: Path, state_root: Path, config: dict, *, merge_policy: str 
             for argv in _commands(configured):
                 if argv not in gates:
                     gates.append(copy.deepcopy(argv))
-    controller_repo = Path(__file__).resolve().parents[2]
-    worker_profile = profile_identity(controller_repo)
-    worker_profile["source_revision"] = git(controller_repo, "rev-parse", "HEAD")
     policy = {
         "schema_version": 2, "repo": str(repo.resolve()),
         "mandatory_local_checks": local,
@@ -118,7 +125,7 @@ def pin_policy(repo: Path, state_root: Path, config: dict, *, merge_policy: str 
         "auto_merge": bool(local or worker) and config["auto_merge"],
         "session_seconds": 7200, "concurrency": 3, "max_attempts": 3,
         "trust": "local controller, local records and authenticated GitHub account",
-        "worker_profile": worker_profile,
+        "worker_profile": worker_profile(config),
     }
     if merge_policy == "controller-private":
         name = json.loads(gh(repo, "repo", "view", "--json", "nameWithOwner"))["nameWithOwner"]
@@ -182,6 +189,12 @@ def merge_authority(policy: dict) -> dict | None:
 
 def check_policy(config: dict, policy: dict) -> None:
     merge_authority(policy)
+    profile = policy.get("worker_profile")
+    if (not isinstance(profile, dict) or set(profile) != {"runner", "context", "image_id", "limits"}
+            or profile["runner"] != "docker" or profile["context"] != CONTEXT):
+        raise ValueError("stored runner profile is not the Docker runner; start a new session")
+    if profile != worker_profile(config):
+        raise ValueError("runner changed; start a new session")
     version = policy.get("schema_version")
     if version == 1 and any(check.get("counterexample_cases") for check in config["source_checks"]):
         raise ValueError("counterexample cases require a new --state, policy and session")
@@ -259,52 +272,9 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
     return config
 
 
-def _controller_source_revision(packaged_profile: dict) -> str | None:
-    """Use only the executing controller's clean, matching Git checkout."""
-    from importlib.resources import files
-
-    from . import gitio
-    from .autonomy_runtime import execution_identity, git
-    from .autonomy_worker import profile_identity
-
-    root = Path(__file__).resolve().parents[2]
-    paths = ["src/mentat/autonomy_policy.py", "src/mentat/autonomy_worker.py", "pyproject.toml", "uv.lock"]
-    paths += ["src/mentat/worker_assets/" + name for name in (
-        "baseline-pyproject.toml", "baseline-uv.lock", "requirements-314.txt", "package.json", "package-lock.json")]
-
-    def index_visible() -> bool:
-        entries = gitio.run(root, "ls-files", "-v", "-z", limit=32_000_000).split(b"\0")
-        return entries[-1] == b"" and all(entry.startswith(b"H ") and len(entry) > 2 for entry in entries[:-1])
-
-    try:
-        execution_identity()
-        if str(root) != git(root, "rev-parse", "--show-toplevel"):
-            return None
-        head = git(root, "rev-parse", "HEAD")
-        gitio.verify_revision(root, head)
-        status = ("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none")
-        if (git(root, *status) or not index_visible() or profile_identity(root) != packaged_profile
-                or Path(_controller_source_revision.__code__.co_filename).read_bytes() != Path(__file__).read_bytes()):
-            return None
-        for path, data in gitio.read_files(root, head, paths):
-            target = root / path
-            if isinstance(data, ValueError) or target.is_symlink() or not target.is_file() or target.read_bytes() != data:
-                return None
-        assets = files("mentat").joinpath("worker_assets")
-        if any((root / path).read_bytes() != assets.joinpath(Path(path).name).read_bytes()
-               for path in paths if path.startswith("src/mentat/worker_assets/")):
-            return None
-        if git(root, "rev-parse", "HEAD") != head or git(root, *status) or not index_visible():
-            return None
-        return head
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return None
-
-
 def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_configured_checks: bool = False) -> dict:
     """Atomically pin one local trial and any available protected checker baseline."""
     from .autonomy_runtime import git
-    from .autonomy_worker import packaged_profile_identity
 
     repo = repo.resolve()
     if isinstance(local_trial, dict) and isinstance(local_trial.get("repair_paths"), list):
@@ -324,12 +294,6 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
     minimum = minimum_source_checks(repo)
     if any(item not in config["source_checks"] for item in minimum):
         raise ValueError("repository configuration removes a required source check")
-    packaged_profile = packaged_profile_identity()
-    worker_profile = packaged_profile
-    if ["scripts/verify-worker"] in worker:
-        revision = _controller_source_revision(worker_profile)
-        if revision is not None:
-            worker_profile = {**worker_profile, "source_revision": revision}
     policy = {
         "schema_version": 2, "repo": str(repo), "mandatory_local_checks": local,
         "mandatory_worker_checks": worker,
@@ -338,7 +302,7 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
         "session_seconds": min(3600, config["session_seconds"]),
         "concurrency": config["concurrency"], "max_attempts": min(3, config["max_attempts"]),
         "review_rounds": 5,
-        "trust": "trusted local trial caller", "worker_profile": worker_profile,
+        "trust": "trusted local trial caller", "worker_profile": worker_profile(config),
         "local_trial": trial,
     }
     path = store.path.parent / "policy.json"
@@ -360,8 +324,6 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
     if "review_rounds" not in existing:
         # Legacy pins keep max_attempts review rounds; the file is never rewritten to add the key.
         policy.pop("review_rounds")
-    if existing.get("worker_profile") == packaged_profile:
-        policy["worker_profile"] = packaged_profile
     if existing != policy:
         raise ValueError("existing local trial policy differs from request")
     return existing

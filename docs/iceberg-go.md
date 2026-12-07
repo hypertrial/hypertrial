@@ -68,9 +68,9 @@ BASE=$(git -C "$REPO" rev-parse mentat-iceberg-base)
 BEFORE=$(git -C "$REPO" rev-parse mentat-iceberg-before)
 FIXED=$(git -C "$REPO" rev-parse mentat-iceberg-fixed)
 
-mentat --state "$STATE" doctor --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" doctor --repo "$REPO" --base "$BASE"
 mentat claims check --repo "$REPO" --base "$BASE"
-mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE"
 ```
 
 The optional second setup argument is a local Iceberg-Go Git source containing
@@ -85,7 +85,7 @@ the newly displayed verifier-bound digest; older approvals are not reused.
 ```sh
 DIGEST='paste the reviewed contract digest'
 mentat --state "$STATE" spec approve "$DIGEST" \
-  --repo "$REPO" --base "$BASE" --runner host
+  --repo "$REPO" --base "$BASE"
 
 python3 examples/iceberg-go/prepare.py "$REPO" "$BASE"
 ```
@@ -106,7 +106,7 @@ verify_into() (
     candidate=$3
     code=0
     mentat --state "$STATE" verify --repo "$REPO" --base "$BASE" \
-        --rev "$candidate" --runner host --json > "$destination" || code=$?
+        --rev "$candidate" --json > "$destination" || code=$?
     if [ "$code" -ne "$expected" ]; then
         cat "$destination" >&2
         return 1
@@ -158,11 +158,11 @@ STATE="$PILOT/fresh state"
 ./examples/iceberg-go/setup.sh "$REPO" "$SOURCE_REPO"
 BASE=$(git -C "$REPO" rev-parse mentat-iceberg-base)
 BEFORE=$(git -C "$REPO" rev-parse mentat-iceberg-before)
-mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE" --runner host
+mentat --state "$STATE" spec check --repo "$REPO" --base "$BASE"
 
 DIGEST='paste the newly reviewed digest'
 mentat --state "$STATE" spec approve "$DIGEST" \
-  --repo "$REPO" --base "$BASE" --runner host
+  --repo "$REPO" --base "$BASE"
 python3 examples/iceberg-go/prepare.py "$REPO" "$BASE"
 verify_into 1 "$PILOT/fresh.json" "$BEFORE"
 ```

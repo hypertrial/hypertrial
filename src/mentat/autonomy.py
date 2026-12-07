@@ -490,7 +490,7 @@ class Coordinator:
         try:
             yield
         finally:
-            # A cancelled host operation can still be winding down. Return after
+            # A cancelled operation can still be winding down. Return after
             # a bounded wait, but retain the workspace lock until every task exits.
             pending = [future for future in self._pending_tasks if not future.done()]
             if not pending:
@@ -1143,10 +1143,8 @@ class Coordinator:
                     or any(not isinstance(arg, str) or not arg for arg in argv)
                 ):
                     raise ValueError("invalid verification command")
-                trusted = argv == ["scripts/verify-worker"] and argv in self.mandatory_worker_checks
-                options = {"trusted_checker": True} if trusted else {}
                 try:
-                    result = timed_worker_run(self, job, head, argv, timeout_seconds=min(600, max(1, int(deadline - self.clock()))), **options)
+                    result = timed_worker_run(self, job, head, argv, timeout_seconds=min(600, max(1, int(deadline - self.clock()))))
                 except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
                     if not audit_checks:
                         raise

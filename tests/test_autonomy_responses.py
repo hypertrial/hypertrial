@@ -680,6 +680,8 @@ def test_codex_backend_refuses_api_key_login_and_drops_api_keys(monkeypatch, tmp
     seen = {}
 
     def fake_run(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return 0, ("codex-cli " + autonomy_runtime.CODEX_VERSION).encode(), b""
         seen.update(kwargs["env"])
         return 0, b"Logged in using an API key", b""
 

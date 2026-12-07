@@ -1,6 +1,7 @@
 """Reviewers record formal gaps instead of deferring for them, and checkpoints name what blocks a session."""
 
 import pytest
+from fakes import pinned
 from test_autonomy import Agent, GitHub, Worker, run
 from test_autonomy import repo as repo  # noqa: F401
 
@@ -253,7 +254,7 @@ def test_local_generation_prompt_is_supplied_with_actual_committed_source(repo, 
 
     coordinator = Coordinator(repo, Store(tmp_path / 'state/state.db'), Agent(), Worker(), GitHub(),
                               local_trial=LOCAL_TRIAL)
-    coordinator.config = default_config(repo)
+    coordinator.config = pinned(default_config(repo))
     head = git(repo, 'rev-parse', 'HEAD')
     job = {'loop': 'scl', 'payload': {'kind': 'generate_spec', 'target_head': head}}
     text, _, _, _ = coordinator._source_context(head, job)

@@ -167,7 +167,7 @@ def _retain_artifacts(observation, produced, check, prefix, remaining):
 
 
 def run_source_mutations(
-    project, snapshot, context, info, run_id, baseline_results, *, output_budget=None, checkpoint=None
+    project, snapshot, info, run_id, baseline_results, *, output_budget=None, checkpoint=None
 ):
     mutations = approved_mutations(project.contract, project.files)
     if not mutations:
@@ -204,7 +204,7 @@ def run_source_mutations(
                 "approved_manifest_sha256": manifest_sha,
                 "source_before_sha256": None,
                 "source_after_sha256": None,
-                "runtime": {"runner": project.runner, "sha256": runtime_sha},
+                "runtime": {"runner": "docker", "sha256": runtime_sha},
             },
             "applied_count": 0,
             "assertion_failed": None,
@@ -224,11 +224,7 @@ def run_source_mutations(
             or any(value != "pass" for value in baseline_cases.values())
         ):
             continue
-        if (
-            info.get("runner") != project.runner
-            or "path" not in info
-            or (project.runner == "docker" and not {"context", "image_id"} <= info.keys())
-        ):
+        if info.get("runner") != "docker" or not {"context", "image_id", "path"} <= info.keys():
             result["detail"] = "Original runtime information is incomplete"
             continue
         entry = snapshot.files.get(mutation["path"])
@@ -256,9 +252,7 @@ def run_source_mutations(
         if checkpoint is not None:
             checkpoint()
         try:
-            observed, produced = runner.run_behavior(
-                isolated, candidate, context, deepcopy(info), run_id
-            )
+            observed, produced = runner.run_behavior(isolated, candidate, deepcopy(info), run_id)
             if len(observed) != 1:
                 result["detail"] = "Mutation check returned incomplete results"
                 continue

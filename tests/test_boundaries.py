@@ -322,7 +322,7 @@ def test_evaluation_failed_preflight_keeps_planned_rows(tmp_path, monkeypatch, s
             assert method["status"] == "incomplete"
             assert method["seconds"] == 0.0
             assert "mentat showcase polaris" in method["detail"]
-            assert "--docker-context 'context with spaces' doctor --prepare" in method["detail"]
+            assert "mentat showcase polaris doctor --prepare" in method["detail"]
 
 
 _VIOLATING = ("historical", "drop-namespace", "change-property", "native-0")

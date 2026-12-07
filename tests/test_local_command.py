@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fakes import FakeWorker, pinned
 from typer.testing import CliRunner
 
 from mentat import autonomy_runtime as runtime
@@ -75,14 +76,6 @@ class FakeAgent:
         self.cancelled = True
 
 
-class FakeWorker:
-    def cancel_all(self):
-        pass
-
-    def diagnostics(self):
-        return {"status": "incomplete", "reason": "fake worker"}
-
-
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     path = (tmp_path / "home").resolve()
@@ -92,7 +85,9 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(path / "openai.env"))
     monkeypatch.setenv("OPENAI_API_KEY", KEY)
     monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
-    monkeypatch.setattr(local_command, "LocalWorker", FakeWorker)
+    monkeypatch.setattr(local_command, "DockerWorker", FakeWorker)
+    monkeypatch.setattr(local_command, "runner_ready", lambda config: None)
+    monkeypatch.setattr(local_command, "default_config", lambda repo: pinned(default_config(repo)))
     return path
 
 
@@ -343,6 +338,8 @@ def test_codex_local_run_calls_the_pinned_model_at_high_effort_and_cannot_omit_i
     def fake_run(argv, **kwargs):  # the Codex probes only; git runs for real
         if argv[0] != "codex":
             return real_run(argv, **kwargs)
+        if argv[1:] == ["--version"]:
+            return "codex-cli " + runtime.CODEX_VERSION
         return "--ignore-user-config --disable" if "--help" in argv else features
 
     monkeypatch.setattr(runtime, "_run", fake_run)
@@ -564,7 +561,7 @@ def test_repository_workspace_config_keeps_its_checks_and_takes_the_time_limit(p
 
 
 def test_trusted_checks_pin_the_configured_checks(project, tmp_path):
-    custom = {**default_config(project), "local_checks": [["make", "check"]]}
+    custom = {**pinned(default_config(project)), "local_checks": [["make", "check"]]}
     (project / ".mentat").mkdir()
     (project / ".mentat" / "workspace.json").write_text(json.dumps(custom))
     git(project, "add", ".mentat")
@@ -866,7 +863,7 @@ def test_drain_waits_for_in_flight_calls_and_reports_the_rest():
 
 
 def test_time_limit_stops_the_session_with_exit_three(project, home, tmp_path, monkeypatch, capsys):
-    custom = {**default_config(project), "session_seconds": 3600}
+    custom = {**pinned(default_config(project)), "session_seconds": 3600}
     (project / ".mentat").mkdir()
     (project / ".mentat" / "workspace.json").write_text(json.dumps(custom))
     git(project, "add", ".mentat")
@@ -1623,7 +1620,7 @@ def test_invalid_run_flags_are_rejected(home, recorded, args):
 def test_help_and_version_still_work():
     help_result = runner.invoke(app, ["--help"])
     assert help_result.exit_code == 0
-    for command in ("check", "spec", "claims", "evidence", "proof", "run", "status", "worker"):
+    for command in ("check", "spec", "claims", "evidence", "proof", "run", "status"):
         assert command in help_result.output
     version = runner.invoke(app, ["--version"])
     assert version.exit_code == 0 and version.output.startswith("mentat ")

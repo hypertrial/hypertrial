@@ -6,7 +6,7 @@ root=${1:?Usage: setup.sh NEW_RUN_DIRECTORY [NEMO_GIT_SOURCE]}
 source=${2:-https://github.com/knowsys/nemo.git}
 before=c8396e9ad20ced0252816772223a2b23c227368d
 fixed=93f219c31f227f04fbde3a1ec272343a69c4c967
-context=${MENTAT_DOCKER_CONTEXT:-colima-mentat-nemo}
+context=colima-mentat-runner
 
 umask 077
 mkdir -- "$root"

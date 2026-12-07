@@ -8,8 +8,8 @@ def _record():
         "revision": "b" * 40,
         "base": "a" * 40,
         "contract_digest": "c" * 64,
-        "runner": "host",
         "status": "incomplete",
+        "source_qualification_status": "skipped",
         "reproduce": "mentat verify",
         "claim_review": {
             "titles": {"other": "Second claim", "one": "First claim"},

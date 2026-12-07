@@ -9,8 +9,10 @@ scripts/verify
 
 `make help` lists the Make targets that wrap these commands.
 
-Every PR and push also requires the real protected Linux checker gate on the
-dedicated local worker. After provisioning that worker as described in
+Changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`) also require the real
+protected Linux checker gate on the dedicated local worker. Those changes are
+blocked until the Lean checker moves into the Docker runner (milestone M11).
+Other changes do not need this gate. After provisioning that worker as described in
 [the checker setup](docs/proofs.md#environment-and-contract), run this command
 inside its trusted verification environment:
 
@@ -18,10 +20,16 @@ inside its trusted verification environment:
 scripts/verify-worker
 ```
 
-This gate sets `MENTAT_REQUIRE_PROOF_CHECKER=1`, runs the real checker fixtures,
+`scripts/verify-docker` is required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner; `scripts/verify` skips them. Run it from the checkout while the runner is running:
+
+```sh
+scripts/verify-docker
+```
+
+The worker gate sets `MENTAT_REQUIRE_PROOF_CHECKER=1`, runs the real checker fixtures,
 and rejects skipped tests. The worker and release gates read pytest's structured
 test results. An absent or invalid report fails the gate, and expected failures
-retain pytest's xfail handling. The protected Linux gate is required alongside
+retain pytest's xfail handling. For those five files, the protected Linux gate is required alongside
 the macOS `scripts/verify` run.
 If a worker or prerequisite is unavailable, record the check as incomplete and
 leave the PR unmerged. Include both local gate results and their exact revision
@@ -175,17 +183,17 @@ PROFILE_DIR=$(mktemp -d)
 sh examples/quickstart/create.sh "$PROFILE_DIR/quickstart"
 repo="$PROFILE_DIR/quickstart"
 image=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["docker_image"])' "$repo/.mentat/contract.json")
-docker context create mentat --docker 'host=unix:///var/run/docker.sock'
-docker --context mentat pull "$image"
+mentat runner start
+docker --context colima-mentat-runner pull "$image"
 mkdir -m 700 "$PROFILE_DIR/state"
 base=$(git -C "$repo" rev-parse mentat-demo-base)
 fixed=$(git -C "$repo" rev-parse mentat-demo-fixed)
-mentat() { uv run --locked --no-sync mentat --state "$PROFILE_DIR/state" --docker-context mentat "$@"; }
-mentat doctor --repo "$repo" --base "$base" --runner docker
-digest=$(mentat spec check --repo "$repo" --base "$base" --runner docker --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["contract_digest"])')
-mentat spec approve "$digest" --repo "$repo" --base "$base" --runner docker
+mentat() { uv run --locked --no-sync mentat --state "$PROFILE_DIR/state" "$@"; }
+mentat doctor --repo "$repo" --base "$base"
+digest=$(mentat spec check --repo "$repo" --base "$base" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["contract_digest"])')
+mentat spec approve "$digest" --repo "$repo" --base "$base"
 MENTAT_PROFILE_TRACE="$PROFILE_DIR/trace.jsonl" uv run --locked --no-sync python scripts/profile_runtime.py -- \
-  --state "$PROFILE_DIR/state" --docker-context mentat verify --repo "$repo" --base "$base" --rev "$fixed" --runner docker --json
+  --state "$PROFILE_DIR/state" verify --repo "$repo" --base "$base" --rev "$fixed" --json
 ```
 
 The trace remains in `PROFILE_DIR` for inspection. Summarize inclusive phase

@@ -1,13 +1,15 @@
 import json
-import os
 import sys
 from types import SimpleNamespace
 
 import pytest
+from fakes import FAKE_CONTEXT, FAKE_IMAGE_ID
 from pydantic import ValidationError
 
 from mentat import runner
 from mentat.project import Behavior
+
+INFO = {"runner": "docker", "context": FAKE_CONTEXT, "path": "/bin", "image_id": FAKE_IMAGE_ID}
 
 BASE = {
     "id": "behavior",
@@ -25,14 +27,11 @@ def run_check(script, **overrides):
         values.pop("case_report", None)
     check = Behavior.model_validate(values)
     project = SimpleNamespace(
-        runner="host",
         contract=SimpleNamespace(behavior=[check]),
         files={"check.py": script.encode()},
     )
     snapshot = SimpleNamespace(files={"original.txt": (0o644, b"original")})
-    checks, files = runner.run_behavior(
-        project, snapshot, None, {"path": os.environ.get("PATH", ""), "executables": {}}, "test"
-    )
+    checks, files = runner.run_behavior(project, snapshot, INFO, "test")
     return checks[0], files
 
 
@@ -46,33 +45,6 @@ def script_for(report, code):
 
 def report(**cases):
     return json.dumps({"schema_version": 1, "cases": cases})
-
-
-@pytest.mark.parametrize("cancel_before_control", [False, True])
-def test_cancellation_stops_next_behavior_phase(monkeypatch, cancel_before_control):
-    first = Behavior.model_validate({
-        **BASE,
-        **({"negative_control": {"args": ["--bad"], "violation_exit_code": 10,
-                                 "failing_case": "first"}} if cancel_before_control else {}),
-    })
-    second = first.model_copy(update={"id": "second"})
-    project = SimpleNamespace(runner="host", contract=SimpleNamespace(behavior=[first, second]))
-    phases = []
-
-    def phase(_project, _snapshot, _inherited, _info, _files, _remaining,
-              check, result, _prefix, _args):
-        phases.append(check.id)
-        result["status"] = "pass"
-
-    def checkpoint():
-        if phases:
-            raise InterruptedError("cancelled")
-
-    monkeypatch.setattr(runner, "_host_phase", phase)
-    monkeypatch.setattr(runner, "_host_precheck", lambda *args: False)
-    with pytest.raises(InterruptedError, match="cancelled"):
-        runner.run_behavior(project, None, None, {"path": ""}, "test", checkpoint=checkpoint)
-    assert phases == ["behavior"]
 
 
 @pytest.mark.parametrize(
@@ -217,29 +189,6 @@ def test_negative_control_contract_rejects_unreserved_code_or_unknown_case(contr
         Behavior.model_validate({**BASE, "negative_control": control})
 
 
-def test_negative_control_host_setup_failure_is_incomplete(monkeypatch):
-    stage = runner._stage
-    calls = 0
-
-    def fail_second_candidate(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 3:
-            raise OSError("control staging failed")
-        return stage(*args, **kwargs)
-
-    monkeypatch.setattr(runner, "_stage", fail_second_candidate)
-    result, _ = run_check(
-        script_for(report(first="pass", second="pass"), 0),
-        negative_control={
-            "args": ["--known-bad"],
-            "violation_exit_code": 10,
-            "failing_case": "first",
-        },
-    )
-    assert result["status"] == "incomplete"
-
-
 def test_negative_control_timeout_is_incomplete():
     script = "import sys, time\nif len(sys.argv) > 1: time.sleep(3)\n" + script_for(
         report(first="pass", second="pass"), 0
@@ -282,7 +231,7 @@ def test_docker_control_uses_separate_staged_container_and_cleans_up(
         }
     )
     project = SimpleNamespace(
-        runner="docker", contract=SimpleNamespace(behavior=[check]), files={"check.py": b"trusted"}
+        contract=SimpleNamespace(behavior=[check]), files={"check.py": b"trusted"}
     )
     snapshot = SimpleNamespace(files={"original.txt": (0o644, b"original")})
     calls, containers, staged = [], [], []
@@ -319,12 +268,10 @@ def test_docker_control_uses_separate_staged_container_and_cleans_up(
             second="pass",
         ).encode()
 
-    monkeypatch.setattr(runner, "_docker", docker)
+    monkeypatch.setattr(runner, "docker", docker)
     monkeypatch.setattr(runner, "_docker_artifact", artifact)
     monkeypatch.setattr(runner, "_stage_archive", stage)
-    checks, _ = runner.run_behavior(
-        project, snapshot, None, {"context": "test", "path": "/bin", "image_id": "image"}, "run"
-    )
+    checks, _ = runner.run_behavior(project, snapshot, INFO, "run")
     assert checks[0]["status"] == ("incomplete" if fail_control_cleanup else "pass")
     assert len(containers) == 2 and containers[0] != containers[1]
     assert staged == [(snapshot.files, project.files), (snapshot.files, project.files)]

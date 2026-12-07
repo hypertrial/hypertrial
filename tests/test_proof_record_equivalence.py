@@ -173,7 +173,12 @@ def test_manifest_shape_matches_the_frozen_hand_check(proof_campaign):  # noqa: 
     manifest = evidence.read_json(c.state / "proof-campaigns" / ident / "manifest.json")
     cases = _cases(manifest, SAMPLES)
     cases += _pairs(manifest, SAMPLES, random.Random(SEED), MANIFEST_PAIRS)
-    found = _differences(manifest, cases, oracle._manifest_shape, proof._manifest_shape)
+    # M2 removed the runner field from proof manifests; the frozen oracle still requires it, so
+    # the oracle sees the legacy shape. Any other difference is still a failure.
+    def legacy_shape(value):
+        return oracle._manifest_shape({**value, "runner": "docker"} if isinstance(value, dict) else value)
+
+    found = _differences(manifest, cases, legacy_shape, proof._manifest_shape)
     assert not found, found[:5]
     assert len(cases) > 1000
     assert proof._manifest_shape(manifest) is True

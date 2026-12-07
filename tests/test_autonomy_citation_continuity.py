@@ -3,6 +3,7 @@ import subprocess
 import uuid
 
 import pytest
+from fakes import pinned
 
 from mentat.autonomy import Coordinator, default_config
 from mentat.autonomy_state import Store
@@ -20,7 +21,7 @@ def history(tmp_path):
     git(repo, 'config', 'user.name', 'Test')
     git(repo, 'config', 'user.email', 'test@example.com')
     (repo / '.mentat').mkdir()
-    (repo / '.mentat/workspace.json').write_text(json.dumps(default_config(repo)))
+    (repo / '.mentat/workspace.json').write_text(json.dumps(pinned(default_config(repo))))
     (repo / 'src.py').write_text('def value(): return 1\n')
     fas = {'schema_version': 1, 'requirements': [], 'claims': [], 'surfaces': []}
     (repo / '.mentat/fas.json').write_text(json.dumps(fas))

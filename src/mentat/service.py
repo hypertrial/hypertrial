@@ -15,6 +15,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import decision, decision_store, decisions, evidence, spec_review
+from .autonomy_runtime import CODEX_VERSION
 from .canonical import digest, json_bytes
 from .decisions import ACCEPTANCE, APPROVAL, REVIEW, DecisionError
 from .gitio import verify_revision
@@ -22,7 +23,7 @@ from .project import Project, load_project
 
 MAX_MESSAGE = 1_000_000
 PACKAGE = Path(__file__).resolve().parent
-_SCOPE_KEYS = ("repo", "base", "runner", "contract_digest")
+_SCOPE_KEYS = ("repo", "base", "contract_digest")
 _DETAIL = {
     APPROVAL: "Approve the reviewed contract and execution scope",
     ACCEPTANCE: "Accept the reviewed saved verification run",
@@ -39,7 +40,7 @@ def identity() -> dict:
         data = path.read_bytes()
         name = path.relative_to(PACKAGE).as_posix().encode()
         package.update(name + b"\0" + str(len(data)).encode() + b"\0" + data)
-    return {"version": version("hypertrial-mentat"), "packageDigest": package.hexdigest()}
+    return {"version": version("hypertrial-mentat"), "packageDigest": package.hexdigest(), "codex": CODEX_VERSION}
 
 
 def _head(repo: Path) -> str:
@@ -63,8 +64,7 @@ def specification(project: Project) -> dict:
 
 def inspect(state: Path, project: Project) -> dict:
     current = decision.current_approval(decisions.read(state), project)
-    result = {**specification(project), "status": "approved" if current else "needs-approval",
-              "runner": project.runner}
+    result = {**specification(project), "status": "approved" if current else "needs-approval"}
     if current:
         result["approvedSource"] = current["actor"]
     return result
@@ -84,9 +84,7 @@ def _approval_artifacts(project: Project) -> list[dict]:
     except UnicodeDecodeError as exc:
         raise ValueError("Approval requires every contract file to be valid UTF-8") from exc
     summary = spec_review.summary(project)
-    details = {"runner": project.runner, "lean_runs_on_host": summary["lean_runs_on_host"],
-               "host_requirements": summary["contract"].get("host_requirements"),
-               "claims_and_checks": summary["review"]}
+    details = {"lean_runs_on_host": summary["lean_runs_on_host"], "claims_and_checks": summary["review"]}
     artifacts.append({"path": "Execution summary (derived)",
                       "content": json.dumps(details, ensure_ascii=False, indent=2)})
     if len(json_bytes(artifacts)) > MAX_MESSAGE - 100_000:
@@ -128,7 +126,7 @@ def _build(state: Path, project: Project, kind: str, entries: list[dict], *,
            run_id: str | None = None, revision: str | None = None,
            approved_at: str | None = None) -> dict:
     """Derive the subject a decision reviews from the committed state, and what to recheck at commit."""
-    revalidate = {"head": _head(project.root), "base": project.base, "runner": project.runner,
+    revalidate = {"head": _head(project.root), "base": project.base,
                   "fingerprint": project.fingerprint, "verifier": project.verifier_digest}
     if kind == APPROVAL:
         return {"subject": {**decision.scope(project), "approved_at": approved_at}, "revalidate": revalidate}
@@ -173,13 +171,11 @@ def _check_under_lock(entries: list[dict], project: Project, kind: str, subject:
         raise DecisionError("conflict", "Decision is not valid for the current review state")
 
 
-def prepare(state: Path, project: Project, kind: str, *, request_id: str, host_consent: bool = False,
+def prepare(state: Path, project: Project, kind: str, *, request_id: str,
             run_id: str | None = None, revision: str | None = None, action: str | None = None,
             reason: str | None = None) -> dict:
     """Validate a decision now and return a token to commit, or the existing entry for an identical request."""
     decisions.check_request_id(request_id)
-    if project.runner == "host" and host_consent is not True:
-        raise ValueError("Host execution requires explicit consent")
     choice, reason = _choice(kind, run_id, revision, action, reason)
     wanted = decisions.request_identity(kind, decision.scope(project), run_id, choice, reason)
     entries = decisions.read(state)
@@ -194,8 +190,7 @@ def prepare(state: Path, project: Project, kind: str, *, request_id: str, host_c
     expires = (datetime.now(UTC) + timedelta(seconds=decision_store.TOKEN_SECONDS)).isoformat()
     result = {"token": token, "kind": kind, "subject": subject,
               "subjectDigest": digest(json_bytes(subject)), "choice": choice,
-              "detail": _DETAIL.get(kind, f"Record {choice} for the reviewed saved verification run")
-              + ("; reviewed code may execute on this host" if project.runner == "host" else ""),
+              "detail": _DETAIL.get(kind, f"Record {choice} for the reviewed saved verification run"),
               "artifacts": _approval_artifacts(project) if kind == APPROVAL else [],
               "files": sorted(project.files), "expiresAt": expires}
     if len(json_bytes(result)) > MAX_MESSAGE - 1024:
@@ -221,7 +216,7 @@ def _revalidate(state: Path, pending: dict, entries: list[dict]) -> tuple[Projec
     """Recompute the reviewed subject from the committed state. Transient failures raise OSError or SubprocessError."""
     kind, subject = pending["kind"], pending["subject"]
     scope = subject if kind == APPROVAL else subject["scope"]
-    project = load_project(Path(scope["repo"]), scope["base"], scope["runner"])
+    project = load_project(Path(scope["repo"]), scope["base"])
     current = _build(state, project, kind, entries, run_id=subject.get("runId"),
                      revision=subject.get("revision"), approved_at=subject.get("approved_at"))
     return project, current
@@ -348,7 +343,7 @@ def assurance(state: Path, record: dict, manifest: str, revision: str | None = N
     review = None
     freshness = "historical" if revision is not None and revision != record["revision"] else "unknown"
     try:
-        project = load_project(Path(record["repo"]), record["base"], record["runner"])
+        project = load_project(Path(record["repo"]), record["base"])
         if revision is not None:
             verify_revision(project.root, revision)
         same_scope = all(record.get(key) == value for key, value in decision.scope(project).items())

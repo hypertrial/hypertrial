@@ -10,7 +10,7 @@ from mentat.autonomy_audit_runtime import TEST_PATH, run_native_case, valid_case
 REVISION = 'a' * 40
 
 
-class LocalWorker:
+class FakeAuditWorker:
     def __init__(self):
         self.calls = []
 
@@ -27,7 +27,7 @@ def run_case(tmp_path, source, *, framework='unittest', case='TestBoarding.test_
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    worker = LocalWorker()
+    worker = FakeAuditWorker()
     result = run_native_case(worker, tmp_path, REVISION, framework=framework, case=case,
                              artifact_sha256=digest, timeout_seconds=30)
     assert (result['revision'], result['framework'], result['case'], result['artifact_sha256']) == (
@@ -117,7 +117,7 @@ def test_application_assertion_is_distinct_from_the_reviewed_assertion(tmp_path,
 
 
 def test_invalid_request_never_reaches_worker(tmp_path):
-    worker = LocalWorker()
+    worker = FakeAuditWorker()
     result = run_native_case(worker, tmp_path, REVISION, framework='pytest',
                              case='test_ok; touch evil', artifact_sha256='0' * 64,
                              timeout_seconds=30)
@@ -162,7 +162,7 @@ def test_worker_or_adapter_results_must_bind_exact_request(tmp_path, mutation):
     (REVISION, '0' * 64, True),
 ])
 def test_invalid_bounds_do_not_call_worker(tmp_path, revision, digest, timeout):
-    worker = LocalWorker()
+    worker = FakeAuditWorker()
     result = run_native_case(worker, tmp_path, revision, framework='pytest', case='test_ok',
                              artifact_sha256=digest, timeout_seconds=timeout)
     assert result['status'] == 'incomplete'
@@ -173,7 +173,7 @@ def test_modified_artifact_digest_is_incomplete(tmp_path):
     path = tmp_path / TEST_PATH
     path.parent.mkdir(parents=True)
     path.write_text('def test_ok():\n    assert False\n')
-    worker = LocalWorker()
+    worker = FakeAuditWorker()
     result = run_native_case(worker, tmp_path, REVISION, framework='pytest', case='test_ok',
                              artifact_sha256='0' * 64, timeout_seconds=30)
     assert result['status'] == 'incomplete'

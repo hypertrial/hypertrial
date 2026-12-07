@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+from mentat import colima
 from mentat.evidence import status
 from mentat.project_formal import LEAN_VERSION
 from mentat.showcases.polaris import docker_runtime
@@ -60,7 +61,6 @@ def run_checked(context: str, run_id: str, expected: str, operation) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True, help="local Polaris checkout")
-    parser.add_argument("--docker-context", default="colima-mentat")
     args = parser.parse_args()
     try:
         elan = shutil.which("elan")
@@ -82,7 +82,7 @@ def main() -> int:
         if not args.repo.is_dir():
             raise ValueError("--repo must be an existing local checkout")
         candidates = [snapshot(args.repo, revision) for revision in (BEFORE, FIXED)]
-        runtime = docker_runtime.doctor(args.docker_context)
+        runtime = docker_runtime.doctor(colima.CONTEXT)
         if not runtime["ok"]:
             raise RuntimeError(f"prepared dedicated Colima runtime required: {runtime}")
         spec = load_spec(PACK / "contract.json")
@@ -96,20 +96,20 @@ def main() -> int:
             for case_index, case in enumerate(cases):
                 run_id = f"{run_prefix}-replay-{index}-{case_index}"
                 run_checked(
-                    args.docker_context,
+                    colima.CONTEXT,
                     run_id,
                     expected,
                     lambda: docker_runtime.run_case(
-                        candidate, args.docker_context, case, spec.selected_properties, run_id  # noqa: B023 - run_checked calls this lambda before the loop variable changes
+                        candidate, colima.CONTEXT, case, spec.selected_properties, run_id  # noqa: B023 - run_checked calls this lambda before the loop variable changes
                     ),
                 )
             run_id = f"{run_prefix}-pytest-{index}"
             source = render_regression(cases[0], spec.selected_properties)
             run_checked(
-                args.docker_context,
+                colima.CONTEXT,
                 run_id,
                 expected,
-                lambda: docker_runtime.run_pytest(candidate, args.docker_context, source, run_id),  # noqa: B023 - run_checked calls this lambda before the loop variable changes
+                lambda: docker_runtime.run_pytest(candidate, colima.CONTEXT, source, run_id),  # noqa: B023 - run_checked calls this lambda before the loop variable changes
             )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"smoke failed: {exc}", file=sys.stderr)

@@ -10,7 +10,6 @@ from mentat import evidence, gitio, project
 
 CONTRACT = {
     "version": 1,
-    "allow_host": True,
     "claims": [{"id": "alpha", "statement": "Primary claim"}],
     "formal": [
         {"id": "proof", "claim": "alpha", "engine": "z3", "source": "model.smt2", "expected": "sat"}
@@ -54,7 +53,7 @@ def test_snapshot_and_approved_file_digests_are_pinned(tmp_path):
     _, _, _, files = project.contract_inputs(tmp_path, revision)
     assert sorted(files) == ["check.py", "contract.json", "model.smt2"]
     approved = project.tree_digest({path: (0o644, data) for path, data in files.items()})
-    assert approved == "10232f2f1a3e7498cf211b4216e77905a457a4e2b81fa85c888cba4eb4a78810"
+    assert approved == "eba5b724c32e111f8268d48fb69990588322a21e781c5f8ed744dcad12cbe499"
 
 
 def test_canonical_json_bytes_and_digest_are_pinned():

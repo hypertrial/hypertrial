@@ -119,7 +119,7 @@ def evaluate(
     property_test = _hypothesis(public, spec.selected_properties)
     preflight = docker_runtime.doctor(context)
     prepare = shlex.join(
-        ["mentat", "showcase", "polaris", "--docker-context", context, "doctor", "--prepare"]
+        ["mentat", "showcase", "polaris", "doctor", "--prepare"]
     )
 
     def timed_check(check, *args):

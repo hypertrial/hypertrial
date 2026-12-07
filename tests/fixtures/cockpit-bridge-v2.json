@@ -8,11 +8,15 @@
   },
   "methods": [
     "initialize",
+    "system.status",
     "project.inspect",
     "specification.get",
     "verification.start",
     "verification.cancel",
     "operation.get",
+    "runner.start",
+    "runner.stop",
+    "runner.image.build",
     "runs.list",
     "runs.get",
     "evidence.export",
@@ -65,7 +69,6 @@
       "repo": "/project",
       "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "revision": "cccccccccccccccccccccccccccccccccccccccc",
-      "runner": "host",
       "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "contractDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
     },
@@ -74,7 +77,6 @@
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "revision": "cccccccccccccccccccccccccccccccccccccccc",
-        "runner": "host",
         "contractDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "manifestDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "status": "pass"
@@ -105,7 +107,6 @@
         }
       ],
       "environment": {
-        "runner": "host",
         "tools": {}
       },
       "omissions": [
@@ -121,14 +122,12 @@
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "revision": "cccccccccccccccccccccccccccccccccccccccc",
-        "runner": "host",
         "contractDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
       },
       "after": {
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "revision": "cccccccccccccccccccccccccccccccccccccccc",
-        "runner": "host",
         "contractDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
       },
       "acrossContracts": false
@@ -140,7 +139,6 @@
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "revision": "cccccccccccccccccccccccccccccccccccccccc",
-        "runner": "host",
         "contractDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "manifestDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "status": "pass"
@@ -149,7 +147,6 @@
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "revision": "cccccccccccccccccccccccccccccccccccccccc",
-        "runner": "host",
         "contractDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "manifestDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "status": "pass"
@@ -186,14 +183,12 @@
       "params": {
         "repo": "/project",
         "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "runner": "host",
         "kind": "review",
         "revision": "cccccccccccccccccccccccccccccccccccccccc",
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "action": "defer",
         "reason": "Needs a second look",
-        "requestId": "review-1",
-        "hostConsent": true
+        "requestId": "review-1"
       }
     },
     "decisionEntry": {
@@ -208,23 +203,51 @@
         "scope": {
           "repo": "/project",
           "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "runner": "host",
           "contract_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
         },
         "approval": {
           "repo": "/project",
           "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "runner": "host",
           "contract_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "approved_at": "2026-01-02T03:00:00+00:00"
         }
       },
-      "subjectDigest": "9c4509be703f1bb7555ad9ce0534972b6a6f7691ac9dff10cb9679a361ba44a0",
+      "subjectDigest": "4eb50eb0af355d7a743b283c14692644362d34c22a8b0cf7dd30208ee631fd85",
       "choice": "defer",
       "reason": "Needs a second look",
       "requestId": "review-1",
       "actor": "cockpit_local_operator",
-      "digest": "310c816bca030ba90827cc85c30b4a49f1608fbf68574d323e3329dc6e8df502"
+      "digest": "cb9eef5268715157a59eed4a928501b88bb337010e153d13eb3a88a6f67dcaab"
+    },
+    "conflictError": {
+      "id": 7,
+      "error": {
+        "code": "conflict",
+        "message": "Runner operation runner-job is in progress; attach to it with operation.get",
+        "operationId": "runner-job"
+      }
+    },
+    "systemStatusWithOperations": {
+      "runner": {
+        "state": "missing",
+        "next": "start_runner"
+      },
+      "codex": {
+        "ready": false,
+        "next": "install_codex"
+      },
+      "operations": {
+        "runner": "start-1",
+        "image": {
+          "operationId": "build-1",
+          "repo": "/repo"
+        }
+      }
+    },
+    "runnerSnapshot": {
+      "operationId": "start-1",
+      "kind": "runner.start",
+      "status": "running"
     }
   }
 }
