@@ -63,7 +63,6 @@ test.skipIf(!placeholdersPending)('normal mode refuses the placeholder Mentat pi
   const result = cockpit.run(cockpit.commit, wheelFile('any.whl', 'wheel'));
   assert.notEqual(result.status, 0); assert.equal(result.stdout, '');
   assert.match(result.stderr, /Mentat pins are still placeholders \(MENTAT_COMMIT/);
-  assert.match(result.stderr, /--local-titanic-trial/);
 });
 
 test('normal mode records the pinned Mentat main pair and Codex 0.159.0', () => {
@@ -96,22 +95,4 @@ test('normal mode rejects malformed Mentat pins before checking the wheel', () =
   const result = cockpit.run(cockpit.commit, wheelFile('pinned.whl', 'wheel'));
   assert.notEqual(result.status, 0); assert.equal(result.stdout, '');
   assert.match(result.stderr, /Invalid Mentat pin/);
-});
-
-test('local Titanic trial records the trial Mentat checkout, wheel and Codex 0.159.0', () => {
-  const cockpit = cockpitFixture(scriptSource);
-  const mentat = tmp('release-mentat-');
-  const mentatCommit = checkout(mentat, { 'uv.lock': 'mentat lock' });
-  const wheelBytes = 'trial wheel';
-  const wheel = wheelFile('hypertrial_mentat-trial-py3-none-any.whl', wheelBytes);
-  const trial = cockpit.run('--local-titanic-trial', cockpit.commit, wheel, mentat, sha256(wheelBytes));
-  assert.equal(trial.status, 0, trial.stderr);
-  const manifest = JSON.parse(trial.stdout);
-  assert.equal(manifest.status, 'local-titanic-trial');
-  assert.equal(manifest.predecessor, undefined);
-  assert.equal(manifest.cockpit.commit, cockpit.commit);
-  assert.deepEqual(manifest.mentat, { sourceCommit: mentatCommit, sourceTree: git(mentat, 'rev-parse', 'HEAD^{tree}'), uvLockSha256: sha256('mentat lock'), wheel: 'hypertrial_mentat-trial-py3-none-any.whl', wheelSha256: sha256(wheelBytes) });
-  assert.equal(manifest.runtime.codex, '0.159.0');
-  const wrong = cockpit.run('--local-titanic-trial', cockpit.commit, wheel, mentat, '0'.repeat(64));
-  assert.notEqual(wrong.status, 0); assert.equal(wrong.stdout, ''); assert.match(wrong.stderr, /SHA-256 mismatch/);
 });

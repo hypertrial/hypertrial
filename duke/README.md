@@ -4,7 +4,7 @@ A local browser workbench for taking an engineering goal through Codex execution
 
 Cockpit v0.1 runs locally on macOS. Use a desktop browser for the full workspace. The project control panel also adapts to narrow browser windows. It keeps the original checkout intact, gives each coding task its own worktree, and preserves candidate commits and verification evidence locally.
 
-For a private source prerelease, use the [release packet and evaluation runbook](docs/private-release.md). For source-derived requirements on a disposable checkout, use the separate [local Titanic trial](docs/titanic-local-trial.md).
+For a private source prerelease, use the [release packet and evaluation runbook](docs/private-release.md).
 
 ## Private RC2 launcher
 
@@ -29,7 +29,7 @@ Prerequisites:
 
 - Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
 - **Codex CLI 0.159.0**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
-- The Mentat wheel pinned by source revision and SHA-256 in the RC2 release manifest. Cockpit requires scoped evidence and durable review decisions at startup.
+- The Mentat wheel pinned by source revision and SHA-256 in the RC2 release manifest. Cockpit refuses any bridge that does not report the Mentat build pinned in `mentat-pair.json`; see [pairing](docs/mentat-pairing.md#current-pin).
 - A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
 
 From the Mentat source checkout identified in the [RC2 release packet](docs/private-release.md), set `MENTAT_WHEEL` and `MENTAT_ENV` to absolute paths. Set `MENTAT_WHEEL_SHA256` to `mentat.wheelSha256` from `release-pair.json`.

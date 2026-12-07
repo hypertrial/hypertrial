@@ -9,7 +9,7 @@ import * as gitModule from '../../packages/server/src/git';
 import { readContractPresentation } from '../../packages/server/src/contractPresentation';
 import { createApp } from '../../packages/server/src/index';
 import type { CodexClient } from '../../packages/server/src/codex';
-import type { MentatBridge } from '../../packages/server/src/bridge';
+import { MentatError, type MentatBridge } from '../../packages/server/src/bridge';
 import type { ContractSummary } from '@hypertrial/contracts';
 
 const dirs: string[] = [], services: { close(): void }[] = [];
@@ -23,6 +23,8 @@ class FakeCodex {
   async start() { if (FakeCodex.fail) throw new Error('native launch failed'); return { threadId: 'thread', turnId: 'turn' }; }
   close() {} async send() {} async interrupt() {} async respond() {}
 }
+const digestOf = (base: string) => base.repeat(2).slice(0, 64);
+const acceptanceSubject = (params: any) => ({ runId: params.runId, manifest: '4'.repeat(64), revision: params.revision, scope: { repo: params.repo, base: params.base, runner: 'docker', contract_digest: 'd'.repeat(64) }, approval: { repo: params.repo, base: params.base, runner: 'docker', contract_digest: 'd'.repeat(64), approved_at: '2026-11-26T00:00:00Z' } });
 class FakeBridge extends EventEmitter {
   calls: { method: string; params: any }[] = []; staleRunRevision?: string; runner: 'docker' | 'host' = 'docker'; completedOperation?: string;
   async call(method: string, params: any) {
@@ -30,10 +32,10 @@ class FakeBridge extends EventEmitter {
     if (method === 'project.inspect') return { status: 'approved', runner: this.runner, claims: [] };
     if (method === 'verification.start') return { operationId: params.operationId };
     if (method === 'operation.get') return { operationId: params.operationId, status: this.completedOperation === params.operationId ? 'completed' : 'running' };
-    if (method === 'acceptance.prepare' && this.staleRunRevision && this.staleRunRevision !== params.revision) throw new Error('Evidence revision does not match candidate');
-    if (method === 'acceptance.prepare') return { token: 'review-token-123456', kind: 'acceptance', scope: { repo: params.repo, base: params.base, revision: params.revision, digest: 'digest', runner: 'docker' }, detail: 'review', expiresAt: '2099-01-01T00:00:00Z' };
-    if (method === 'acceptance.commit') return { accepted: true };
-    if (method === 'initialize') return { version: 1 };
+    if (method === 'decision.prepare' && params.kind === 'acceptance' && this.staleRunRevision && this.staleRunRevision !== params.revision) throw new Error('Evidence revision does not match candidate');
+    if (method === 'decision.prepare' && params.kind === 'acceptance') return { token: 'decision-token-123456', kind: 'acceptance', subject: acceptanceSubject(params), subjectDigest: 'e'.repeat(64), choice: 'accept', detail: 'review', expiresAt: '2099-01-01T00:00:00Z' };
+    if (method === 'decision.commit') return { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2026-11-26T00:00:00Z', kind: 'acceptance', subject: acceptanceSubject({ repo: '/repo', base: 'a'.repeat(40), runId: 'run', revision: 'a'.repeat(40) }), subjectDigest: 'e'.repeat(64), choice: 'accept', requestId: params.requestId, actor: 'cockpit_local_operator' } };
+    if (method === 'initialize') return { protocol: 2, instanceId: 'fake', mentat: { version: 'test', packageDigest: 'a'.repeat(64) } };
     throw new Error(`Unexpected bridge call ${method}`);
   }
   close() {}
@@ -124,18 +126,18 @@ describe('service regression contracts', () => {
     bridge.call = async (method, params) => {
       if (method === 'project.inspect') return {
         status: params.base === originalBase ? 'approved' : 'needs-approval',
-        runner: 'docker', digest: params.base, claims: [claim],
+        runner: 'docker', digest: digestOf(params.base), claims: [claim],
       };
-      if (method === 'approval.prepare') return {
-        token: 'scope-token-for-test', kind: 'approval',
-        scope: { ...params, digest: params.base },
-        expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.json', content: '{}' }],
+      if (method === 'decision.prepare') return {
+        token: 'scope-token-for-test', kind: 'contract.approval',
+        subject: { repo: params.repo, base: params.base, runner: params.runner, contract_digest: digestOf(params.base) },
+        subjectDigest: '5'.repeat(64), choice: 'approve', detail: 'Approve', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.json', content: '{}' }],
       };
       return call(method, params);
     };
     const project = await s.addProject(r.path);
     const task = await s.baseline(project.id);
-    const pending = await s.prepare('approval', project.id);
+    const pending = await s.prepareDecision({ kind: 'contract.approval', projectId: project.id });
     expect(pending.presentation).toMatchObject([{ ...claim, expectedOutcome: 'Outcome for Original Claim' }]);
     expect(pending.artifacts).toEqual([{ path: 'contract.json', content: '{}' }]);
 
@@ -146,10 +148,10 @@ describe('service regression contracts', () => {
     const [displayed] = (await s.snapshot()).projects;
     expect(displayed).toMatchObject({
       id: project.id, baseRevision: newBase,
-      contract: { status: 'needs-approval', digest: newBase, claims: [{ title: 'Updated Claim' }] },
+      contract: { status: 'needs-approval', digest: digestOf(newBase), claims: [{ title: 'Updated Claim' }] },
     });
     expect(s.get('task', task.id)).toMatchObject({ baseRevision: originalBase });
-    await expect(s.decide('approval', project.id, pending.token)).rejects.toThrow(/scope changed/);
+    await expect(s.commitDecision(pending.requestId, pending.token)).rejects.toThrow(/scope changed/);
 
     const oldTask = { ...task, status: 'review' };
     s.put('task', task.id, oldTask);
@@ -158,13 +160,13 @@ describe('service regression contracts', () => {
     const starts = bridge.calls.filter(({method}) => method === 'verification.start');
     expect(starts).toHaveLength(previousStarts + 1);
     expect(starts.at(-1)?.params.base).toBe(originalBase);
-    expect(s.get('project', project.id)).toMatchObject({ baseRevision: newBase, contract: { digest: newBase } });
+    expect(s.get('project', project.id)).toMatchObject({ baseRevision: newBase, contract: { digest: digestOf(newBase) } });
     const newTask = await s.createTask({ projectId: project.id, title: 'New task', goal: 'Check updated scope' });
     expect(newTask.baseRevision).toBe(newBase);
     await vi.waitFor(() => expect(s.get('task', newTask.id)).toMatchObject({ status: 'running' }));
     r.git('reset', '--hard', originalBase);
     commitContract('Rewritten Branch');
-    expect((await s.prepare('approval', project.id)).scope.base).toBe(newBase);
+    expect((await s.prepareDecision({ kind: 'contract.approval', projectId: project.id })).subject).toMatchObject({ base: newBase });
   });
 
   it('captures a committed candidate in a separate worktree, preserves dirty source, and automatically requests verification', async () => {
@@ -352,17 +354,17 @@ describe('service regression contracts', () => {
   it('passes candidate and historical run to Mentat and refuses acceptance when its scope check rejects', async () => {
     const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
     bridge.staleRunRevision = 'a'.repeat(40);
-    s.put('task', 't', { id: 't', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { runId: 'old-run', revision: bridge.staleRunRevision, freshness: 'historical', eligible: false, accepted: false, claims: [] } });
-    await expect(s.prepare('acceptance', 't')).rejects.toThrow(/revision does not match/);
-    expect(bridge.calls.find(c => c.method === 'acceptance.prepare')?.params).toMatchObject({ runId: 'old-run', revision: rev });
-    expect(bridge.calls.some(c => c.method === 'acceptance.commit')).toBe(false);
+    s.put('task', 't', { id: 't', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { status: 'pass', runId: 'old-run', revision: rev, freshness: 'current', eligible: true, accepted: false, contractDigest: 'd'.repeat(64), claims: [] } });
+    await expect(s.prepareDecision({ kind: 'acceptance', taskId: 't' })).rejects.toThrow(/revision does not match/);
+    expect(bridge.calls.find(c => c.method === 'decision.prepare')?.params).toMatchObject({ kind: 'acceptance', runId: 'old-run', revision: rev });
+    expect(bridge.calls.some(c => c.method === 'decision.commit')).toBe(false);
   });
   it('does not commit a reviewed acceptance after the candidate changes', async () => {
     const r = repo(), { s, bridge } = service(), p = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
-    const t = { id: 't', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { runId: 'run', revision: rev, freshness: 'current', eligible: true, accepted: false, claims: [] } }; s.put('task', t.id, t);
-    const review = await s.prepare('acceptance', t.id); s.put('task', t.id, { ...t, candidateRevision: 'b'.repeat(40) });
-    await expect(s.decide('acceptance', t.id, review.token)).rejects.toThrow(/candidate changed/i);
-    expect(bridge.calls.some(c => c.method === 'acceptance.commit')).toBe(false);
+    const t = { id: 't', projectId: p.id, baseRevision: rev, candidateRevision: rev, status: 'review', assurance: { status: 'pass', runId: 'a'.repeat(32), revision: rev, freshness: 'current', eligible: true, accepted: false, contractDigest: 'd'.repeat(64), claims: [] } }; s.put('task', t.id, t);
+    const review = await s.prepareDecision({ kind: 'acceptance', taskId: t.id }); s.put('task', t.id, { ...t, candidateRevision: 'b'.repeat(40) });
+    await expect(s.commitDecision(review.requestId, review.token)).rejects.toThrow(/scope changed/i);
+    expect(bridge.calls.some(c => c.method === 'decision.commit')).toBe(false);
   });
 });
 
@@ -665,6 +667,17 @@ describe('local request boundary', () => {
     expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
     expect((await post({ hostConsent: true, revision: rev })).status).toBe(200); expect(bridge.calls.find(c => c.method === 'verification.start')?.params).toMatchObject({ revision: rev, runner: 'host', hostConsent: true });
   });
+  it('serves the v2 decision routes and refuses the retired ones', async () => {
+    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', launchToken: '0123456789abcdef' }); services.push(app);
+    const headers = { host: '127.0.0.1:4310', origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' };
+    const login = await app.app.request('/api/v1/session', { method: 'POST', headers, body: JSON.stringify({ token: '0123456789abcdef' }) }); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string };
+    const post = (path: string, body: unknown) => app.app.request(path, { method: 'POST', headers: { ...headers, cookie, 'x-csrf-token': csrfToken }, body: JSON.stringify(body) });
+    expect((await post('/api/v1/decisions/prepare', { kind: 'review', taskId: 't', action: 'reject', reason: ' ' })).status).toBe(400);
+    expect((await post('/api/v1/decisions/prepare', { kind: 'acceptance', taskId: 'missing' })).status).toBe(404);
+    expect((await post('/api/v1/decisions/commit', { requestId: 'request-1', token: 'short' })).status).toBe(400);
+    expect((await post('/api/v1/decisions/reconcile', { requestId: 'request-1' })).status).toBe(404);
+    for (const path of ['/api/v1/tasks/t/accept/prepare', '/api/v1/tasks/t/review-decision/prepare', '/api/v1/projects/p/approval/prepare']) expect((await post(path, {})).status).toBe(404);
+  });
   it('requires exact origin and CSRF, and consumes launch tokens once', async () => {
     const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', launchToken: '0123456789abcdef' }); services.push(app);
     const request = (path: string, init: RequestInit = {}) => app.app.request(path, { ...init, headers: { host: '127.0.0.1:4310', ...init.headers } });
@@ -676,16 +689,6 @@ describe('local request boundary', () => {
 });
 
 describe('scoped task evidence', () => {
-  it('reports scoped evidence only from a currently negotiated bridge', async () => {
-    const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
-    s.put('task', 'task', {id:'task',projectId:project.id,baseRevision:revision,candidateRevision:revision,assurance:{status:'pending',freshness:'unknown',eligible:false,accepted:false,claims:[]}});
-    expect((await s.detail('task')).scopedEvidence).toBeUndefined();
-    Object.assign(bridge, {supports: (...methods:string[]) => methods.join(',') === 'evidence.inspect,evidence.compareScoped'});
-    expect((await s.detail('task')).scopedEvidence).toBe(true);
-    Object.assign(bridge, {supports: () => false});
-    expect((await s.detail('task')).scopedEvidence).toBeUndefined();
-  });
-
   it('pins observed runs and refuses foreign, replaced and unsupported records', async () => {
     const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
     writeFileSync(join(r.path, 'file'), 'changed evidence revision\n'); r.git('add', 'file'); r.git('commit', '-qm', 'candidate'); const candidate = r.git('rev-parse', 'HEAD');
@@ -693,11 +696,10 @@ describe('scoped task evidence', () => {
     const history = {runId:before,revision,base:oldBase,contractDigest:digest,status:'pass',observedAt:'2026-01-01',accepted:false};
     s.put('taskRun', 'task:' + before, history);
     s.put('task', 'task', {id:'task',projectId:project.id,baseRevision:revision,candidateRevision:candidate,assurance:{runId:after,revision:candidate,base:revision,contractDigest:digest,status:'pass',freshness:'current',eligible:true,accepted:false,claims:[]}});
-    let supported = true, replaced = false;
+    let replaced = false;
     const calls: {method:string;params:any}[] = [];
     vi.spyOn(bridge, 'call').mockImplementation(async (method, params) => {
       calls.push({method,params});
-      if (method === 'initialize') return {capabilities:supported ? ['evidence.inspect','evidence.compareScoped'] : []};
       if (method === 'runs.get') return {record:{kind:'project-verification',repo:r.path,run_id:params.runId,revision:params.revision,base:params.runId === before ? oldBase : revision,contract_digest:replaced ? 'wrong' : digest,runner:'host'}};
       if (method === 'evidence.inspect') return {run:{runId:params.runId,base:params.base,revision:params.revision,runner:params.runner,contractDigest:params.contractDigest}};
       if (method === 'evidence.compareScoped') return {before:params.before,after:params.after};
@@ -715,7 +717,6 @@ describe('scoped task evidence', () => {
     await expect(s.inspectEvidence('task', 'e'.repeat(32))).rejects.toThrow(/recorded task run/);
     replaced = true; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/recorded scope/);
     await expect(s.evidenceDiff('task', before, after)).rejects.toThrow(/recorded scope/);
-    supported = false; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/unavailable/);
   });
 });
 
@@ -796,7 +797,7 @@ describe('verification operation evidence reuse', () => {
       vi.spyOn(bridge, 'call').mockImplementation(async (method, params) => {
         if (method === 'initialize') {
           if (dispatched && refresh === 'inline handshake') s.updateSettings({runner:'host'});
-          return {version:1,instanceId:'producer'};
+          return {protocol:2,instanceId:'producer',mentat:{version:'test',packageDigest:'a'.repeat(64)}};
         }
         if (method === 'project.inspect') return {status:'approved',runner:'docker',digest,claims:[]};
         if (method === 'verification.start') { dispatched = true; return {operationId:params.operationId}; }
@@ -822,7 +823,7 @@ describe('verification operation evidence reuse', () => {
     const result = {status:'pass',runId,revision,base:revision,contractDigest:digest,freshness:'current',eligible:true,accepted:false,claims:[]};
     vi.spyOn(bridge,'call').mockImplementation(async (method, params) => {
       calls.push(method);
-      if (method === 'initialize') return {version:1,instanceId:'producer'};
+      if (method === 'initialize') return {protocol:2,instanceId:'producer',mentat:{version:'test',packageDigest:'a'.repeat(64)}};
       if (method === 'project.inspect') return {status:'approved',runner:'docker',digest,claims:[]};
       if (method === 'verification.start') return {operationId:params.operationId};
       if (method === 'operation.get') return {operationId:params.operationId,status:'completed',runId,assurance:{...result,base:matches ? revision : 'f'.repeat(40)}};

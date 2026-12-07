@@ -8,8 +8,6 @@ import { fileURLToPath } from 'node:url';
 
 const cockpit = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'));
 const defaultProfile = join(homedir(), 'Library/Application Support/Hypertrial Cockpit RC2');
-const trialProfile = 'local-titanic-trial';
-const titanicImage = '127.0.0.1:5500/titanic-verify@sha256:5e26c7620039317b434f84e90a9e51e399510cdef204e773796b5df6bfc19b1d';
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const run = (cmd, args, cwd, env = {}) => execFileSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const fail = (message) => { throw new Error(message); };
@@ -31,9 +29,8 @@ function source(path, commit, tree, lock, lockHash) {
 }
 function validateManifest(m) {
   const sha = (s, n) => typeof s === 'string' && new RegExp(`^[0-9a-f]{${n}}$`).test(s);
-  if (m?.schemaVersion !== 1 || !['private-prerelease', trialProfile].includes(m.status) || !sha(m.cockpit?.commit, 40) || !sha(m.cockpit?.tree, 40) || !sha(m.cockpit?.pnpmLockSha256, 64) || !sha(m.mentat?.sourceCommit, 40) || !sha(m.mentat?.sourceTree, 40) || !sha(m.mentat?.uvLockSha256, 64) || !sha(m.mentat?.wheelSha256, 64) || typeof m.mentat?.wheel !== 'string' || basename(m.mentat.wheel) !== m.mentat.wheel || !m.mentat.wheel.endsWith('.whl') || !['node', 'pnpm', 'python', 'codex'].every(k => /^\d+\.\d+\.\d+$/.test(m.runtime?.[k]))) fail('Invalid release manifest');
+  if (m?.schemaVersion !== 1 || m.status !== 'private-prerelease' || !sha(m.cockpit?.commit, 40) || !sha(m.cockpit?.tree, 40) || !sha(m.cockpit?.pnpmLockSha256, 64) || !sha(m.mentat?.sourceCommit, 40) || !sha(m.mentat?.sourceTree, 40) || !sha(m.mentat?.uvLockSha256, 64) || !sha(m.mentat?.wheelSha256, 64) || typeof m.mentat?.wheel !== 'string' || basename(m.mentat.wheel) !== m.mentat.wheel || !m.mentat.wheel.endsWith('.whl') || !['node', 'pnpm', 'python', 'codex'].every(k => /^\d+\.\d+\.\d+$/.test(m.runtime?.[k]))) fail('Invalid release manifest');
   if (m.runtime.codex !== '0.159.0') fail('Codex must be 0.159.0 for every profile');
-  if (m.status === trialProfile && m.images?.titanic !== titanicImage) fail('Local trial requires the pinned Titanic image');
 }
 function identities(m, mentat) {
   source(cockpit, m.cockpit.commit, m.cockpit.tree, 'pnpm-lock.yaml', m.cockpit.pnpmLockSha256);
@@ -57,9 +54,6 @@ function repoPath(value) {
   } catch { fail(`Repository must have a committed HEAD: ${path}`); }
   return path;
 }
-function trialRepo(repo) {
-  if (run('git', ['remote'], repo) || run('git', ['status', '--porcelain', '--untracked-files=all'], repo)) fail('Local trial requires a clean repository with no Git remotes');
-}
 function buildHash(path) {
   const entries = readdirSync(path, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
   return hash(entries.map(entry => {
@@ -77,10 +71,6 @@ function setup(options) {
   const requestedProfile = absolute(options['--profile'] || defaultProfile, 'Profile');
   const port = options['--port'] || '4310';
   const context = options['--docker-context'] || 'colima-mentat';
-  if (m.status === trialProfile) {
-    if (!options['--profile'] || !options['--port'] || port === '4310') fail('Local trial requires an explicit profile and a separate port');
-    trialRepo(repo);
-  }
   if (!/^[1-9]\d*$/.test(port) || Number(port) > 65535) fail('Invalid port');
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(context)) fail('Invalid Docker context');
   const wheelBytes = readFileSync(wheel);
@@ -93,7 +83,6 @@ function setup(options) {
   while (!existsSync(ancestor)) ancestor = dirname(ancestor);
   const future = resolve(realpathSync(ancestor), requestedProfile.slice(ancestor.length).replace(/^\/+/, ''));
   if ([cockpit, mentat, repo].some(p => contained(future, p) || contained(p, future))) fail('Profile must be separate from all checkouts');
-  if (m.status === trialProfile && future === defaultProfile) fail('Local trial requires a separate profile');
   const profile = privateDir(requestedProfile);
   const file = join(profile, 'profile.json');
   if (existsSync(file)) privateFile(file);
@@ -103,7 +92,7 @@ function setup(options) {
   const env = join(envRoot, `${digest}-${randomBytes(8).toString('hex')}`);
   try {
     run('pnpm', ['install', '--frozen-lockfile'], cockpit);
-    run('uv', ['sync', '--locked', '--no-dev', '--no-install-project', '--python', python, ...(m.status === trialProfile ? ['--extra', 'polaris'] : [])], mentat, { UV_PROJECT_ENVIRONMENT: env, UV_PYTHON_DOWNLOADS: 'never' });
+    run('uv', ['sync', '--locked', '--no-dev', '--no-install-project', '--python', python], mentat, { UV_PROJECT_ENVIRONMENT: env, UV_PYTHON_DOWNLOADS: 'never' });
     chmodSync(env, 0o700);
     const stagedWheel = join(env, m.mentat.wheel);
     writeFileSync(stagedWheel, wheelBytes, { mode: 0o600, flag: 'wx' });
@@ -133,13 +122,12 @@ function up(options) {
   if (p.schemaVersion !== 1 || p.cockpit !== cockpit || dirname(p.env) !== join(profile, 'environments') || !new RegExp(`^${p.manifestSha256}-[0-9a-f]{16}$`).test(basename(p.env)) || p.state !== join(profile, 'state', p.manifestSha256) || !/^[1-9]\d*$/.test(p.port) || Number(p.port) > 65535 || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(p.context)) fail('Invalid profile');
   privateDir(join(profile, 'state')); privateDir(p.state); privateDir(join(profile, 'environments')); privateDir(p.env);
   if (repoPath(p.repo) !== p.repo || canonical(p.mentat, 'Mentat source') !== p.mentat) fail('Profile path changed');
-  if (p.manifest.status === trialProfile) trialRepo(p.repo);
   identities(p.manifest, p.mentat);
   const python = join(p.env, 'bin/python');
   const webDist = join(p.env, 'web');
   run('uv', ['pip', 'check', '--python', python], p.mentat, { UV_PYTHON_DOWNLOADS: 'never' });
   if (run(python, ['--version'], cockpit) !== `Python ${p.manifest.runtime.python}` || !statSync(join(p.env, 'bin/mentat')).isFile() || !statSync(join(webDist, 'index.html')).isFile() || buildHash(webDist) !== p.buildSha256 || !existsSync(join(cockpit, 'node_modules/.bin/tsx'))) fail('Installation or build missing; rerun setup');
-  const child = spawn(process.execPath, ['--import', 'tsx', 'packages/server/src/index.ts'], { cwd: cockpit, stdio: 'inherit', env: { ...process.env, MENTAT_BIN: join(p.env, 'bin/mentat'), MENTAT_DOCKER_CONTEXT: p.context, COCKPIT_DATA_DIR: p.state, COCKPIT_WEB_DIST: webDist, COCKPIT_OPEN_REPO: p.repo, PORT: p.port, COCKPIT_ORIGIN: `http://127.0.0.1:${p.port}`, COCKPIT_LOCAL_TRIAL: p.manifest.status === trialProfile ? '1' : '0' } });
+  const child = spawn(process.execPath, ['--import', 'tsx', 'packages/server/src/index.ts'], { cwd: cockpit, stdio: 'inherit', env: { ...process.env, MENTAT_BIN: join(p.env, 'bin/mentat'), MENTAT_DOCKER_CONTEXT: p.context, COCKPIT_DATA_DIR: p.state, COCKPIT_WEB_DIST: webDist, COCKPIT_OPEN_REPO: p.repo, PORT: p.port, COCKPIT_ORIGIN: `http://127.0.0.1:${p.port}` } });
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));
   child.on('error', error => { console.error(`cockpit-local: ${error.message}`); process.exitCode = 1; });
   child.on('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exitCode = code ?? 1; });

@@ -7,18 +7,27 @@ export type ContractCheckKind = 'behavior' | 'z3' | 'lean' | 'lean-comparator';
 export interface ContractClaim extends Claim { title?: string; expectedOutcome?: string; plannedChecks?: ContractCheckKind[]; plannedSignals?: { id: string; kind: ContractCheckKind }[] }
 export interface ContractSummary { status: 'unconfigured' | 'needs-approval' | 'approved' | 'error'; digest?: string; claims: ContractClaim[]; runner: 'docker' | 'host'; detail?: string; approvedSource?: string; files?: string[] }
 export interface ProjectReadiness { status: 'ready' | 'blocked' | 'unknown'; base: string; digest?: string; runner: 'docker' | 'host'; detail: string }
-export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string; contract: ContractSummary; demo?: boolean }
-export interface Assurance { status: AssuranceStatus; runId?: string; revision?: string; base?: string; contractDigest?: string; qualification?: string; eligible: boolean; accepted: boolean; freshness: 'current' | 'historical' | 'unknown'; claims: Claim[]; detail?: string; method?: string; omissions?: string[]; acceptanceSource?: string; reviewDecision?: { status: 'pending' | 'defer' | 'reject'; receipt?: ReviewReceipt } }
+export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string; contract: ContractSummary; demo?: boolean; unknownDecision?: { requestId: string } }
+export interface Assurance { status: AssuranceStatus; runId?: string; revision?: string; base?: string; contractDigest?: string; qualification?: string; eligible: boolean; accepted: boolean; freshness: 'current' | 'historical' | 'unknown'; claims: Claim[]; detail?: string; method?: string; omissions?: string[]; acceptance?: DecisionEntry; review?: { status: 'pending' | 'defer' | 'reject'; entry?: DecisionEntry } }
 export interface Task { id: string; projectId: string; title: string; goal: string; model: string; effort: string; status: TaskStatus; createdAt: string; updatedAt: string; baseRevision: string; candidateRevision?: string; baselineScope?: BaselineScope; worktreePath?: string; branch?: string; threadId?: string; turnId?: string; error?: string; assurance: Assurance; tokens?: number; archived?: boolean; workspaceRemoved?: boolean }
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool' | 'system'; text: string; createdAt: string; toolName?: string }
 export interface ApprovalRequest { id: string; taskId: string; title: string; detail: string; status: 'pending' | 'approved' | 'declined' | 'expired'; kind: 'command' | 'file' | 'question'; canApprove?: boolean; options?: { id: string; label: string }[]; questions?: { id: string; question: string; options?: { id: string; label: string }[] }[] }
 export interface ControlTarget { identity: string; status: TaskStatus; threadId?: string; turnId?: string; operationId?: string }
 export interface ControlReceipt { requestId: string; taskId: string; actor: 'local-operator'; source: 'cockpit'; requestedAt: string; target: ControlTarget; outcome: 'requested' | 'confirmed' | 'unknown'; detail: string }
-export interface TaskRunHistory { runId: string; revision: string; base: string; contractDigest?: string; status: AssuranceStatus; observedAt: string; accepted: boolean; acceptanceSource?: string; reviewDecision?: { status: 'pending' | 'defer' | 'reject'; receipt?: ReviewReceipt } }
-export interface ReviewDecisionAttempt { requestId: string; runId: string; revision: string; action: 'reject' | 'defer' | 'resume'; reason: string; outcome: 'unknown' | 'confirmed'; evaluation: ReviewReceipt['evaluation']; receipt?: ReviewReceipt }
+export interface TaskRunHistory { runId: string; revision: string; base: string; contractDigest?: string; status: AssuranceStatus; observedAt: string; accepted: boolean; acceptance?: DecisionEntry }
+export type DecisionKind = 'contract.approval' | 'acceptance' | 'review';
+export type DecisionChoice = 'approve' | 'accept' | 'reject' | 'defer' | 'resume';
+export interface DecisionScope { repo: string; base: string; runner: 'docker' | 'host'; contract_digest: string }
+export interface DecisionEvaluation { runId: string; manifest: string; revision: string; scope: DecisionScope; approval: DecisionScope & { approved_at: string; decision_source?: unknown } }
+export type DecisionSubject = DecisionScope | DecisionEvaluation;
+export interface DecisionEntry { seq: number; prev: string; digest: string; at: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; reason?: string; requestId: string; actor: 'cli_tty' | 'cockpit_local_operator' }
+export interface DecisionReview { token: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; detail: string; artifacts?: { path: string; content: string; truncated?: boolean }[]; files?: string[]; expiresAt: string }
+export type PreparedDecision = DecisionReview & { requestId: string; reason?: string; presentation?: (ContractClaim & { id: string })[] };
+/** Cockpit's durable record of one decision request. Only `confirmed` carries a journal entry. */
+export interface DecisionAttempt { requestId: string; kind: DecisionKind; target: string; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; reason?: string; expiresAt: string; outcome: 'prepared' | 'unknown' | 'refused' | 'confirmed'; entry?: DecisionEntry }
 export interface TaskLogPage { messages: Message[]; nextBefore: string | null }
 export interface TaskChanges { diff: string; revision?: string }
-export interface TaskDetail { task: Task; messages: Message[]; diff: string; requests: ApprovalRequest[]; controlTarget?: ControlTarget; controlReceipts?: ControlReceipt[]; runHistory?: TaskRunHistory[]; reviewDecisionAttempts?: ReviewDecisionAttempt[]; scopedEvidence?: true }
+export interface TaskDetail { task: Task; messages: Message[]; diff: string; requests: ApprovalRequest[]; controlTarget?: ControlTarget; controlReceipts?: ControlReceipt[]; runHistory?: TaskRunHistory[]; decisionAttempts?: DecisionAttempt[] }
 export interface ReadinessCheck { id: string; label: string; status: 'ready' | 'missing' | 'error' | 'unknown'; detail: string }
 export interface Model { id: string; name: string; efforts: string[]; defaultEffort: string }
 export interface Settings { theme: 'system' | 'dark' | 'light'; model: string; effort: string; concurrency: number; runner: 'docker' | 'host' }
@@ -33,8 +42,7 @@ export interface TaskEvidence { taskId: string; runId?: string; revision?: strin
 export interface EvidenceRunRef { runId: string; base: string; revision: string; runner: string; contractDigest: string }
 export interface EvidenceProjection { run: EvidenceRunRef & { manifestDigest: string; status: string; qualificationStatus?: string }; claims: { id: string; statement: string; assumptions: string[]; locations?: {commit:string;blob:string;path:string;start_line:number;end_line:number}[]; assurance?: {implementation_checks?:{check_id:string;case_ids?:string[]}[];witness_checks?:{check_id:string;case_ids?:string[]}[];bounds?:{id:string;statement:string;kind:string;assumption?:string;checks?:{check_id:string;case_ids?:string[]}[]}[];exclusions?:{scenario:string;reason:string;effect:string;affected_claims:string[]}[];deviations?:{citation:{commit:string;blob:string;path:string;start_line:number;end_line:number};rationale:string;effect:string}[]}; checks: {id:string;method:string;status:string;engine?:string;artifacts:Record<string,{name:string;sha256:string}>;artifactOmissions:string[];logOmissions:string[];outcome?:string;qualified?:boolean;requiredCases?:string[];caseResults?:Record<string,string>}[] }[]; environment: {runner:string;tools:Record<string,string>;platform?:string;image?:string;image_id?:string}; omissions:string[] }
 export interface ScopedComparison { mode: string; status: string; before: EvidenceProjection['run']; after: EvidenceProjection['run']; scopeDifferences:string[]; environmentChanged:boolean; inputChanges?:Record<string,string>; claims: {id:string;definition?:string;checks?:{id:string;kind?:string;before?:{status:string};after?:{status:string}}[];before?:{checks:{id:string;kind:string;status:string}[]}|null;after?:{checks:{id:string;kind:string;status:string}[]}|null}[]; omissions:string[] }
-export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number; mentatSessionMonitoring?:true; localSpecGraph?:true }
-export interface DecisionReview { token: string; kind: 'approval' | 'acceptance' | 'reviewDecision'; runId?: string; action?: 'reject' | 'defer' | 'resume'; reason?: string; scope: { repo: string; base: string; revision?: string; digest: string; runner: string }; detail: string; expiresAt: string; files?: string[]; artifacts?: { path: string; content: string; truncated?: boolean }[]; presentation?: (ContractClaim & { id: string })[] }
+export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number; mentatSessionMonitoring?:true }
 export const baselineScopeSchema = z.object({ base: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/), digest: z.string().regex(/^[a-f0-9]{64}$/), runner: z.enum(['docker','host']) }).strict();
 export type BaselineScope = z.infer<typeof baselineScopeSchema>;
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
@@ -46,19 +54,42 @@ export const decisionSchema = z.object({ token: z.string().min(16).max(256) });
 export const verificationSchema = z.object({ hostConsent: z.boolean().optional(), revision: z.string().regex(/^[a-f0-9]{40,64}$/).optional() });
 export const requestDecisionSchema = z.object({ decision: z.enum(['approved','declined']), answers: z.record(z.string(), z.string()).optional() });
 
-const reviewActionSchema = z.enum(['reject', 'defer', 'resume']);
 const reviewRequestIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const revisionSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
-const reviewScopeSchema = z.object({ repo: z.string().min(1), base: revisionSchema, runner: z.enum(['docker', 'host']), contract_digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
-const reviewEvaluationSchema = z.object({ runId: z.string().regex(/^[a-f0-9]{32}$/), manifest: z.string().regex(/^[a-f0-9]{64}$/), revision: revisionSchema, scope: reviewScopeSchema, approval: reviewScopeSchema.extend({ approved_at: z.string().min(1), decision_source: z.unknown().optional() }).passthrough() }).strict().refine(e => Object.entries(e.scope).every(([key, value]) => e.approval[key as keyof typeof e.scope] === value));
+const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const reviewScopeSchema = z.object({ repo: z.string().min(1), base: revisionSchema, runner: z.enum(['docker', 'host']), contract_digest: sha256Schema }).strict();
+const reviewEvaluationSchema = z.object({ runId: z.string().regex(/^[a-f0-9]{32}$/), manifest: sha256Schema, revision: revisionSchema, scope: reviewScopeSchema, approval: reviewScopeSchema.extend({ approved_at: z.string().min(1), decision_source: z.unknown().optional() }).passthrough() }).strict().refine(e => Object.entries(e.scope).every(([key, value]) => e.approval[key as keyof typeof e.scope] === value));
 const reviewReasonSchema = z.string().max(2000).refine(value => !value.includes('\0'));
-const reviewReceiptSchema = z.object({ requestId: reviewRequestIdSchema, action: reviewActionSchema, reason: reviewReasonSchema, actor: z.literal('cockpit_local_operator'), evaluation: reviewEvaluationSchema, committedAt: z.string().datetime({ offset: true }) }).strict().refine(value => value.action === 'resume' || !!value.reason.trim());
-const reviewSummarySchema = z.object({ status: z.enum(['pending', 'defer', 'reject']), receipt: reviewReceiptSchema.optional() }).strict().refine(value => value.receipt ? value.status === (value.receipt.action === 'resume' ? 'pending' : value.receipt.action) : value.status === 'pending');
-export type ReviewReceipt = z.infer<typeof reviewReceiptSchema>;
-export const reviewDecisionInputSchema = z.object({ action: reviewActionSchema, reason: reviewReasonSchema.optional() }).strict().refine(value => value.action === 'resume' || !!value.reason?.trim(), { message: 'A reason is required.' });
-
+// Approval subjects are the approval payload; a later journal write may add approved_at and decision_source.
+const approvalSubjectSchema = z.object({ repo: z.string().min(1), base: revisionSchema, runner: z.enum(['docker', 'host']), contract_digest: sha256Schema }).passthrough();
+const decisionSubjectSchema = z.union([approvalSubjectSchema, reviewEvaluationSchema]);
+const decisionKindSchema = z.enum(['contract.approval', 'acceptance', 'review']);
+const decisionChoiceSchema = z.enum(['approve', 'accept', 'reject', 'defer', 'resume']);
+// A subject with runId is a candidate evaluation; kind and choice must agree with that shape.
+const decisionShape = (kind: string, choice: string, subject: object) => 'runId' in subject
+  ? kind === 'acceptance' ? choice === 'accept' : kind === 'review' && ['reject', 'defer', 'resume'].includes(choice)
+  : kind === 'contract.approval' && choice === 'approve';
+const decisionEntrySchema = z.object({ seq: z.number().int().min(1), prev: sha256Schema, digest: sha256Schema, at: z.string().datetime({ offset: true }), kind: decisionKindSchema, subject: decisionSubjectSchema, subjectDigest: sha256Schema, choice: decisionChoiceSchema, reason: reviewReasonSchema.optional(), requestId: reviewRequestIdSchema, actor: z.enum(['cli_tty', 'cockpit_local_operator']) }).strict()
+  .refine(e => decisionShape(e.kind, e.choice, e.subject) && (e.kind !== 'review' || e.choice === 'resume' || !!e.reason?.trim()), { message: 'Decision entry is inconsistent.' });
+const decisionReviewSchema = z.object({ token: z.string().min(16).max(256), kind: decisionKindSchema, subject: decisionSubjectSchema, subjectDigest: sha256Schema, choice: decisionChoiceSchema, detail: z.string(), artifacts: z.array(z.object({ path: z.string(), content: z.string(), truncated: z.boolean().optional() })).optional(), files: z.array(z.string()).optional(), expiresAt: z.string().datetime({ offset: true }) }).strict()
+  .refine(v => decisionShape(v.kind, v.choice, v.subject), { message: 'Decision review is inconsistent.' });
+const reviewStatusByChoice: Record<string, string> = { reject: 'reject', defer: 'defer', resume: 'pending' };
+const reviewSummarySchema = z.object({ status: z.enum(['pending', 'defer', 'reject']), entry: decisionEntrySchema.optional() }).strict().refine(value => value.entry ? value.entry.kind === 'review' && reviewStatusByChoice[value.entry.choice] === value.status : value.status === 'pending');
+export type DecisionPrepareInput = z.infer<typeof decisionPrepareSchema>;
+// Host runners need consent to the exact revision: the candidate, or the base for a contract approval.
+const decisionConsentFields = { hostConsent: z.boolean().optional(), revision: revisionSchema.optional() };
+export const decisionPrepareSchema = z.union([
+  z.object({ kind: z.literal('contract.approval'), projectId: z.string().min(1), ...decisionConsentFields }).strict(),
+  z.object({ kind: z.literal('acceptance'), taskId: z.string().min(1), ...decisionConsentFields }).strict(),
+  z.object({ kind: z.literal('review'), taskId: z.string().min(1), action: z.enum(['reject', 'defer', 'resume']), reason: reviewReasonSchema.optional(), ...decisionConsentFields }).strict()
+    .refine(value => value.action === 'resume' || !!value.reason?.trim(), { message: 'A reason is required.' }),
+]);
+export const decisionCommitSchema = z.object({ requestId: reviewRequestIdSchema, token: z.string().min(16).max(256) }).strict();
+export const decisionReconcileSchema = z.object({ requestId: reviewRequestIdSchema }).strict();
+export const mentatPinSchema = z.object({ version: z.string().min(1).max(64), packageDigest: sha256Schema }).strict();
+export type MentatPin = z.infer<typeof mentatPinSchema>;
 const bridgeClaimSchema = z.object({ id: z.string(), statement: z.string(), assumptions: z.array(z.string()), checks: z.array(z.object({ id: z.string(), kind: z.string(), status: z.string(), detail: z.string() })).optional() }).passthrough();
-const assuranceSchema = z.object({ status: z.enum(['unconfigured','pending','running','pass','fail','incomplete']), eligible: z.boolean(), accepted: z.boolean(), freshness: z.enum(['current','historical','unknown']), claims: z.array(bridgeClaimSchema), runId: z.string().optional(), revision: z.string().optional(), reviewDecision: reviewSummarySchema.optional() }).passthrough();
+const assuranceSchema = z.object({ status: z.enum(['unconfigured','pending','running','pass','fail','incomplete']), eligible: z.boolean(), accepted: z.boolean(), freshness: z.enum(['current','historical','unknown']), claims: z.array(bridgeClaimSchema), runId: z.string().optional(), revision: z.string().optional(), review: reviewSummarySchema.optional(), acceptance: decisionEntrySchema.optional() }).passthrough();
 const projectedRun = z.object({runId:z.string(),base:z.string(),revision:z.string(),runner:z.string(),contractDigest:z.string(),manifestDigest:z.string(),status:z.string(),qualificationStatus:z.string().optional()});
 const citation = z.object({commit:z.string(),blob:z.string(),path:z.string(),start_line:z.number(),end_line:z.number()});
 const evidenceRef = z.object({check_id:z.string(),case_ids:z.array(z.string()).optional()});
@@ -69,35 +100,16 @@ const comparedSide = z.object({checks:z.array(z.object({id:z.string(),kind:z.str
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'evidence.inspect') return z.object({run:projectedRun,claims:z.array(z.object({id:z.string(),statement:z.string(),assumptions:z.array(z.string()),locations:z.array(citation).optional(),assurance:projectedAssurance.optional(),checks:z.array(projectedCheck)})),environment:z.object({runner:z.string(),tools:z.record(z.string(),z.string()),platform:z.string().optional(),image:z.string().optional(),image_id:z.string().optional()}),omissions:z.array(z.string())}).parse(value);
   if (method === 'evidence.compareScoped') return z.object({mode:z.string(),status:z.string(),before:projectedRun,after:projectedRun,scopeDifferences:z.array(z.string()),environmentChanged:z.boolean(),inputChanges:z.record(z.string(),z.string()).optional(),claims:z.array(z.object({id:z.string(),definition:z.string().optional(),checks:z.array(comparedCheck).optional(),before:comparedSide,after:comparedSide})),omissions:z.array(z.string())}).parse(value);
-  if (method === 'initialize') return z.object({version:z.literal(1),capabilities:z.array(z.string()),instanceId:z.string()}).parse(value);
+  if (method === 'initialize') return z.object({protocol:z.literal(2),instanceId:z.string().regex(/\S/),mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema})}).parse(value);
   if (method === 'project.inspect') return z.object({status:z.enum(['unconfigured','needs-approval','approved','error']),runner:z.enum(['docker','host']),claims:z.array(bridgeClaimSchema)}).passthrough().parse(value);
   if (method === 'runs.get') return z.object({assurance:assuranceSchema,record:z.record(z.string(),z.unknown())}).parse(value);
-  if (method === 'reviewDecision.prepare') return z.union([
-    z.object({receipt: reviewReceiptSchema}).strict(),
-    z.object({token:z.string().min(16).max(256),kind:z.literal('reviewDecision'),scope:reviewScopeSchema,evaluation:reviewEvaluationSchema,action:reviewActionSchema,reason:reviewReasonSchema,requestId:reviewRequestIdSchema,expiresAt:z.string().datetime({offset:true})}).strict().refine(value => Object.entries(value.scope).every(([key, item]) => value.evaluation.scope[key as keyof typeof value.scope] === item) && (value.action === 'resume' || !!value.reason.trim()))
-  ]).parse(value);
-  if (method === 'reviewDecision.commit' || method === 'reviewDecision.get') return z.object({receipt:reviewReceiptSchema}).strict().parse(value);
-  if (method.endsWith('.prepare')) return z.object({token:z.string().min(16),kind:z.enum(['approval','acceptance']),scope:z.object({repo:z.string(),base:z.string(),revision:z.string().optional(),digest:z.string(),runner:z.enum(['docker','host'])}),detail:z.string(),expiresAt:z.string(),files:z.array(z.string()).optional(),artifacts:z.array(z.object({path:z.string(),content:z.string(),truncated:z.boolean().optional()})).optional()}).parse(value);
+  // An identical committed request returns its entry instead of a new review.
+  if (method === 'decision.prepare') return z.union([decisionReviewSchema, z.object({entry:decisionEntrySchema}).strict()]).parse(value);
+  if (method === 'decision.commit' || method === 'decision.get') return z.object({entry:decisionEntrySchema}).strict().parse(value);
+  if (method === 'decision.list') return z.object({entries:z.array(decisionEntrySchema), truncated:z.boolean().optional()}).strict().parse(value);
   if (method === 'operation.get' || method === 'verification.cancel') return z.object({operationId:z.string(),status:z.enum(['running','completed','failed','incomplete','cancel_requested','interrupted','canceled']),runId:z.string().optional(),assurance:assuranceSchema.optional(),error:z.string().optional()}).passthrough().parse(value);
   if (method === 'verification.start') return z.object({operationId:z.string()}).parse(value);
-  if (method === 'approval.commit') return z.object({approved:z.literal(true),source:z.string()}).parse(value);
-  if (method === 'acceptance.commit') return z.object({accepted:z.literal(true),source:z.string(),assurance:assuranceSchema}).parse(value);
   if (method === 'evidence.export') return z.object({path:z.string(),runId:z.string()}).parse(value);
   if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
   return value;
 }
-
-export interface SpecGraphSnapshot {
-  projectId:string; base:string; enabled:boolean;
-  status:'disabled'|'queued'|'running'|'partial'|'blocked'|'ready'|'historical';
-  detail?:string; sessionId?:string; snapshotId?:string; canClarify?:true;
-  requirements:{id:string;area:string;statement:string;provenance?:string}[];
-  claims:{id:string;statement:string;requirementIds:string[]}[];
-  surfaces:{path:string;status:string;reason?:string}[];
-  findings:{id:string;status:string;summary:string}[];
-  history:{base:string;sessionId?:string;snapshotId?:string}[];
-}
-const specGraphBase = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
-const specGraphId = z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/);
-export const specGraphEnableSchema = z.object({base:specGraphBase, repairPaths:z.array(z.string().min(1).max(1024)).max(100).optional(), contractDigest:z.string().regex(/^[a-f0-9]{64}$/).optional()}).strict();
-export const specGraphFeedbackSchema = z.object({base:specGraphBase, sessionId:specGraphId, snapshotId:specGraphId, requirementId:specGraphId, requestId:specGraphId, message:z.string().trim().min(1).max(8000).refine(v=>!v.includes('\0'))}).strict();

@@ -18,18 +18,19 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     if (path === '/projects/p1/readiness' && request.method() === 'GET' && currentProject) return route.fulfill({ json: { status: 'ready', base: currentProject.baseRevision, digest: currentProject.contract.digest, runner: currentProject.contract.runner, detail: 'Docker verification is ready.' } });
     if (path === '/tasks/t1' && request.method() === 'GET') return route.fulfill({ json: { ...structuredClone(detail), task: currentTask, requests: [] } });
     if (path === '/tasks/t1/changes' && request.method() === 'GET') return route.fulfill({ json: {diff:detail.diff, revision} });
+    if (path === '/tasks/t1/evidence/inspect' && request.method() === 'GET') return route.fulfill({ status: 404, json: { error: 'Not part of this workflow.' } });
     if (path === '/tasks/t1/evidence' && request.method() === 'GET') return route.fulfill({ json: { taskId: 't1', runId: candidate.assurance.runId, revision, status: 'unavailable' } });
     const body = request.postDataJSON();
     calls.push({ path, body });
     if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }
-    if (path === '/projects/p1/approval/prepare') return route.fulfill({ json: { token: 'contract-review-token', kind: 'approval', scope: { repo: '/tmp/clamp', base, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect the committed contract', expiresAt: '2099-01-01T00:00:00Z', artifacts: [
+    if (path === '/decisions/prepare' && body.kind === 'contract.approval') return route.fulfill({ json: { token: 'contract-review-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'fixture-digest' }, detail: 'Inspect the committed contract', expiresAt: '2099-01-01T00:00:00Z', artifacts: [
       { path: 'contract.json', content: 'fixture committed contract' },
       { path: 'Execution summary (derived)', content: JSON.stringify({ lean_runs_on_host: true, claims_and_checks: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: ['Input is an integer.'] }] }) },
     ] } });
-    if (path === '/projects/p1/approval') { currentProject = approvedProject; return route.fulfill({ json: { ok: true } }); }
+    if (path === '/decisions/commit' && body.token === 'contract-review-token') { currentProject = approvedProject; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'fixture-digest', approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'cockpit_local_operator' } } }); }
     if (path === '/tasks') { currentTask = candidate; return route.fulfill({ json: { id: 't1' } }); }
-    if (path === '/tasks/t1/accept/prepare') return route.fulfill({ json: { token: 'candidate-review-token', kind: 'acceptance', scope: { repo: '/tmp/clamp', base, revision, digest: 'fixture-digest', runner: 'docker' }, detail: 'Inspect this exact candidate', expiresAt: '2099-01-01T00:00:00Z', files: ['clamp'] } });
-    if (path === '/tasks/t1/accept') { currentTask = { ...candidate, status: 'accepted', assurance: { ...candidate.assurance, accepted: true } }; return route.fulfill({ json: { ok: true } }); }
+    if (path === '/decisions/prepare' && body.kind === 'acceptance') return route.fulfill({ json: { token: 'candidate-review-token', requestId: 'candidate-request', kind: 'acceptance', choice: 'accept', subjectDigest: 'acceptance-digest', subject: { runId: candidate.assurance.runId, manifest: '4'.repeat(64), revision, scope: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'fixture-digest' }, approval: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'fixture-digest', approved_at: '2099-01-01T00:00:00Z' } }, detail: 'Inspect this exact candidate', expiresAt: '2099-01-01T00:00:00Z', files: ['clamp'] } });
+    if (path === '/decisions/commit' && body.token === 'candidate-review-token') { currentTask = { ...candidate, status: 'accepted', assurance: { ...candidate.assurance, accepted: true } }; return route.fulfill({ json: { entry: { seq: 2, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'acceptance', subject: { runId: candidate.assurance.runId, manifest: '4'.repeat(64), revision, scope: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'fixture-digest' }, approval: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'fixture-digest', approved_at: '2099-01-01T00:00:00+00:00' } }, subjectDigest: 'acceptance-digest', choice: 'accept', requestId: 'candidate-request', actor: 'cockpit_local_operator' } } }); }
     return route.fulfill({ status: 400, json: { error: `Unexpected fixture request: ${path}` } });
   });
   return calls;
@@ -126,11 +127,11 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(page.locator('.assurance-summary > div').filter({ hasText: 'Accepted' })).toContainText('Yes');
     expect(calls).toEqual([
       { path: '/projects', body: { path: '/tmp/clamp' } },
-      { path: '/projects/p1/approval/prepare', body: null },
-      { path: '/projects/p1/approval', body: { token: 'contract-review-token' } },
+      { path: '/decisions/prepare', body: { kind: 'contract.approval', projectId: 'p1' } },
+      { path: '/decisions/commit', body: { requestId: 'request-1', token: 'contract-review-token' } },
       { path: '/tasks', body: { projectId: 'p1', title: 'Repair clamp', goal: 'Repair the clamp', model: 'codex', effort: 'high' } },
-      { path: '/tasks/t1/accept/prepare', body: null },
-      { path: '/tasks/t1/accept', body: { token: 'candidate-review-token' } },
+      { path: '/decisions/prepare', body: { kind: 'acceptance', taskId: 't1' } },
+      { path: '/decisions/commit', body: { requestId: 'candidate-request', token: 'candidate-review-token' } },
     ]);
   });
 }

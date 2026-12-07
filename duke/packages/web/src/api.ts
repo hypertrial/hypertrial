@@ -1,4 +1,4 @@
-import type { Snapshot, TaskDetail, TaskLogPage, TaskChanges, DecisionReview } from '@hypertrial/contracts';
+import type { Snapshot, TaskDetail, TaskLogPage, TaskChanges } from '@hypertrial/contracts';
 let csrf = '';
 let pendingToken: string | null = null;
 let attemptedBootstrap = false;
@@ -41,4 +41,3 @@ export const getTaskLog = (id: string, before?: string) => request<TaskLogPage>(
 export const getTaskChanges = (id: string, revision?: string) => request<TaskChanges>(`/tasks/${encodeURIComponent(id)}/changes${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`);
 export const post = <T = unknown>(path: string, body?: unknown) => request<T>(path, { method: 'POST', ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 export const patch = <T = unknown>(path: string, body: unknown) => request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
-export type { DecisionReview };

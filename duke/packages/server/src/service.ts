@@ -1,13 +1,13 @@
 import Database from 'better-sqlite3';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { execFile, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionReview, Message, Model, Project, Settings, Snapshot, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ApprovalRequest, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, Settings, Snapshot, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { validateBridgeResult } from '@hypertrial/contracts';
-import type { BaselineScope, ReviewDecisionAttempt, ReviewReceipt } from '@hypertrial/contracts';
-import { MentatBridge } from './bridge.js';
+import type { BaselineScope } from '@hypertrial/contracts';
+import { MentatBridge, MentatError, MentatNotSent } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
@@ -20,6 +20,15 @@ const emptyAssurance = (): Assurance => ({ status: 'unconfigured', eligible: fal
 const emptyContract = (runner: 'docker' | 'host'): ContractSummary => ({ status: 'unconfigured', runner, claims: [], detail: 'No approved verification contract.' });
 const matchesBaseline = (contract: ContractSummary, base: string, scope: BaselineScope) =>
   contract.status === 'approved' && base === scope.base && contract.digest === scope.digest && contract.runner === scope.runner;
+// Approvals have no task lock, so a new approval waits until Mentat's answer for the unknown one is known.
+const unknownTaskDecision = 'A previous decision for this task has an unknown outcome. Check its decision receipt before deciding again.';
+// The stored record adds the token's SHA-256. The token itself is never stored.
+type DecisionRecord = DecisionAttempt & { tokenDigest: string };
+const tokenDigest = (token: string) => createHash('sha256').update(token).digest('hex');
+const assertToken = (attempt: DecisionRecord, token: string) => { if (tokenDigest(token) !== attempt.tokenDigest) throw new ServiceError('This decision token does not match the prepared request. Review the current scope again.', 409); };
+// Mentat refusals that journal nothing. Every other commit failure (internal, a timeout, a lost reply) stays unknown until decision.get answers.
+const definiteRefusals = new Set(['invalid_request', 'unsupported', 'not_found', 'conflict', 'stale']);
+const unknownApproval = 'A previous contract approval has an unknown outcome. Check Decision to learn whether Mentat recorded it before approving again.';
 const readinessHelp = 'Check the dedicated Docker context and the pinned verifier image, then select Check Again.';
 function unscopedDoctorGuidance(detail: unknown): string {
   if (typeof detail === 'string') {
@@ -37,11 +46,12 @@ function unscopedDoctorGuidance(detail: unknown): string {
   return `Mentat could not confirm Docker readiness for this contract. ${readinessHelp}`;
 }
 type OperationScope = { operationId:string; repo:string; base:string; revision:string; runner:string; digest?:string; producer?:string };
-type Evaluation = ReviewReceipt['evaluation'];
-const taskMatchesEvaluation = (task: Task, project: Project, evaluation: Evaluation) => task.assurance.runId === evaluation.runId && task.candidateRevision === evaluation.revision && task.baseRevision === evaluation.scope.base && task.assurance.contractDigest === evaluation.scope.contract_digest && project.path === evaluation.scope.repo && project.contract.runner === evaluation.scope.runner;
-const receiptMatchesAttempt = (receipt: ReviewReceipt, attempt: ReviewDecisionAttempt, evaluation?: unknown) => receipt.requestId === attempt.requestId && receipt.evaluation.runId === attempt.runId && receipt.evaluation.revision === attempt.revision && receipt.action === attempt.action && receipt.reason === attempt.reason && isDeepStrictEqual(receipt.evaluation, evaluation ?? attempt.evaluation);
+const taskMatchesEvaluation = (task: Task, project: Project, evaluation: DecisionEvaluation) => task.assurance.runId === evaluation.runId && task.candidateRevision === evaluation.revision && task.baseRevision === evaluation.scope.base && task.assurance.contractDigest === evaluation.scope.contract_digest && project.path === evaluation.scope.repo && project.contract.runner === evaluation.scope.runner;
+const decisionEntryMatches = (entry: DecisionEntry, attempt: DecisionAttempt) => entry.requestId === attempt.requestId && entry.kind === attempt.kind && entry.choice === attempt.choice && entry.subjectDigest === attempt.subjectDigest && (entry.reason ?? '') === (attempt.reason ?? '');
+// A different journal entry under our request is closed as refused, so the target is not blocked forever.
+const mismatchedEntry = (entry: DecisionEntry) => new ServiceError(`Mentat journaled a different decision for this request, so it was closed without confirming. Journaled entry: ${JSON.stringify(entry)}`, 409);
 type EvaluationEvidence = {record?: {kind?:string; run_id?:string; revision?:string; repo?:string; base?:string; runner?:string; contract_digest?:string; approval?:unknown}; assurance?:Assurance};
-const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Evaluation) => {
+const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: DecisionEvaluation) => {
   const record = result.record, assurance = result.assurance, scope = evaluation.scope;
   return record?.kind === 'project-verification' && record.run_id === evaluation.runId && record.revision === evaluation.revision && record.repo === scope.repo && record.base === scope.base && record.runner === scope.runner && record.contract_digest === scope.contract_digest && isDeepStrictEqual(record.approval, evaluation.approval) && assurance?.runId === evaluation.runId && assurance.revision === evaluation.revision && assurance.base === scope.base && assurance.contractDigest === scope.contract_digest;
 };
@@ -72,13 +82,13 @@ export class CockpitService {
   private closed = false;
   private readonly owner = randomUUID();
   private taskLocks = new Set<string>();
+  // Commits in flight, by request ID and target. The target lets one approval per project reach Mentat at a time.
+  private committing = new Map<string, string>();
   private evidenceRefreshedAt = new Map<string, number>();
   private evidenceQueue: {kind:'task' | 'project'; id:string; historical?:boolean}[] = [];
   private evidencePending = new Set<string>();
   private evidenceWorker?: Promise<void>;
   private contractPresentation = new Map<string, { base: string; path: string; read: ReturnType<typeof readContractPresentation> }>();
-  private reviewDecisions = new Map<string, { taskId: string; instanceId: string; review: any }>();
-  private decisions = new Map<string, { kind: 'approval' | 'acceptance'; target: string; review: DecisionReview; runId?: string }>();
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
     this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
@@ -101,7 +111,7 @@ export class CockpitService {
     } catch (error) { this.db.close(); throw error; }
     this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'), options.dockerContext);
     this.bridge.on('connected', () => this.changed());
-    this.bridge.on('disconnected', () => { this.decisions.clear(); this.reviewDecisions.clear(); if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
+    this.bridge.on('disconnected', () => { if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM records WHERE kind IN (?,?)').run('verifyIntent', 'codingQueue');
       for (const task of this.all<Task>('task')) {
@@ -137,7 +147,7 @@ export class CockpitService {
     const record: TaskRunHistory = {
       runId: result.runId, revision: result.revision, base: result.base ?? task.baseRevision,
       contractDigest: result.contractDigest, status: result.status, observedAt: task.updatedAt,
-      accepted: result.accepted, acceptanceSource: result.acceptanceSource,
+      accepted: result.accepted, acceptance: result.acceptance,
     };
     this.put('taskRun', key, record);
   }
@@ -163,7 +173,7 @@ export class CockpitService {
     await this.inspectRuntime();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     let mentatReady = false, mentatDetail = 'Bridge-enabled Mentat is not available.';
-    try { const hello = await this.bridge.call('initialize', { version: 1 }); mentatReady = hello.version === 1; mentatDetail = 'Versioned Mentat bridge connected.'; if (mentatReady) this.scheduleEvidence(priority); } catch (error) {
+    try { await this.bridge.call('initialize'); mentatReady = true; mentatDetail = 'Paired Mentat bridge connected.'; this.scheduleEvidence(priority); } catch (error) {
       mentatDetail = (error as Error).message;
       if (!this.closed) for (const task of this.all<Task>('task')) if (task.assurance.runId && (task.assurance.freshness === 'current' || task.assurance.eligible)) {
         task.assurance = {...task.assurance, freshness:task.assurance.freshness === 'historical' ? 'historical' : 'unknown', eligible:false}; this.put('task', task.id, task); this.changed();
@@ -196,7 +206,13 @@ export class CockpitService {
       { id: 'sandbox', label: 'Bounded Execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
       { id: 'mentat', label: 'Mentat Bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
     ] };
-    state.projects = await Promise.all(projects.map(project => this.presentProject(project)));
+    // An unknown approval has no task to carry it, so the project snapshot names it until reconciled.
+    const unknownApprovals = new Map(this.all<DecisionAttempt>('decision').filter(attempt => attempt.kind === 'contract.approval' && attempt.outcome === 'unknown' && !this.committing.has(attempt.requestId)).map(attempt => [attempt.target, attempt.requestId] as const));
+    state.projects = await Promise.all(projects.map(async project => {
+      const requestId = unknownApprovals.get(project.id);
+      const presented = await this.presentProject(project);
+      return requestId ? { ...presented, unknownDecision: { requestId } } : presented;
+    }));
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     return state;
   }
@@ -308,7 +324,6 @@ export class CockpitService {
     this.put('project', current.id, { ...current, contract });
     this.changed();
   }
-  async trialProject(id: string, required = true) { return this.refreshProject(this.project(id), required); }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   private task(id: string) { const result = this.get<Task>('task', id); if (!result) throw new ServiceError('Task not found.', 404); return result; }
   private scope(project: Project, task?: Task) { return { repo: project.path, base: task?.baseRevision ?? project.baseRevision, revision: task?.candidateRevision, runner: project.contract.runner ?? this.settings().runner }; }
@@ -327,6 +342,8 @@ export class CockpitService {
     try { project = await this.refreshProject(project, true); } catch { return result('unknown', 'Unable to refresh the project scope.'); }
     if (this.closed) return result('unknown', 'The local service is stopping.');
     if (project.contract.runner !== 'docker' || !project.contract.digest || !['approved', 'needs-approval'].includes(project.contract.status)) return result('unknown', 'Readiness requires a committed Docker verification contract.');
+    // Readiness is reported only by the paired build, so its identity is checked before the doctor probe.
+    try { await this.bridge.call('initialize'); } catch (error) { return result('blocked', (error as Error).message); }
     const scope = { repo: project.path, base: project.baseRevision, runner: project.contract.runner, contract_digest: project.contract.digest };
     let stdout: string, exit = 0;
     const check = execReadiness(this.mentatBin, ['--state', join(this.dataDir, 'assurance'), ...(this.dockerContext ? ['--docker-context', this.dockerContext] : []), 'doctor', '--repo', project.path, '--base', project.baseRevision, '--runner', 'docker', '--json'], {
@@ -411,8 +428,7 @@ export class CockpitService {
     return {
       task, messages: view === 'full' ? this.taskLog.all(id) : view === 'history' ? this.taskLog.system(id) : [], requests: this.requests.get(id) ?? [],
       diff,
-      controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id), reviewDecisionAttempts: this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true),
-      ...(this.bridge.supports?.('evidence.inspect', 'evidence.compareScoped') ? {scopedEvidence:true as const} : {}),
+      controlTarget, controlReceipts, runHistory: this.scopedRecords<TaskRunHistory>('taskRun', id), decisionAttempts: this.decisionsFor(id).filter(attempt => attempt.kind !== 'contract.approval' && attempt.outcome !== 'prepared' && !this.committing.has(attempt.requestId)).map(({ tokenDigest: _digest, ...attempt }) => attempt),
     };
   }
   private controlTarget(task: Task): ControlTarget {
@@ -579,7 +595,7 @@ export class CockpitService {
       if (hostConsent && project.contract.runner !== 'host') throw new ServiceError('The reviewed host runner changed during preparation.', 409);
       if (project.contract.status !== 'approved') { task.status = 'review'; task.assurance = { ...emptyAssurance(), revision: task.candidateRevision, freshness: 'current', detail: project.contract.detail ?? 'Adopt the exact contract baseline before verification.' }; this.saveTask(task); return task; }
       if (project.contract.runner === 'host' && !hostConsent) { task.status = 'review'; task.assurance = { ...emptyAssurance(), status: 'pending', revision: task.candidateRevision, freshness: 'current', detail: 'Host verification executes code with your local permissions. Explicit consent is required for this candidate.' }; this.saveTask(task); return task; }
-      const hello = await this.bridge.call('initialize', {version: 1});
+      const hello = await this.bridge.call('initialize');
       if (this.closed) return task;
       const operationId = randomUUID(); this.put('operation', id, operationId);
       const dispatched: OperationScope = {operationId, repo:project.path, base:task.baseRevision, revision:task.candidateRevision!, runner:project.contract.runner, digest:project.contract.digest, producer:hello.instanceId};
@@ -614,7 +630,7 @@ export class CockpitService {
         if (operation.runId && operation.status === 'completed') {
           let assurance: Assurance | undefined;
           if (dispatched?.producer && dispatched.digest && operation.assurance && dispatched.operationId === operationId && dispatched.revision === task.candidateRevision && dispatched.base === task.baseRevision) {
-            const hello = await this.bridge.call('initialize', {version:1});
+            const hello = await this.bridge.call('initialize');
             if (this.closed) return;
             if (!sameOperation()) return;
             if (hello.instanceId === dispatched.producer && operation.assurance.runId === operation.runId && operation.assurance.revision === dispatched.revision && operation.assurance.base === dispatched.base && operation.assurance.contractDigest === dispatched.digest) assurance = operation.assurance;
@@ -637,110 +653,169 @@ export class CockpitService {
       } catch (error) { if (this.closed) return; const task = this.task(id); if (task.status !== 'verifying' || this.get<string>('operation', id) !== operationId) return; task.status = 'interrupted'; task.error = `Verification outcome is unknown: ${(error as Error).message}`; this.put('quarantine', id, true); task.assurance.freshness = 'unknown'; this.saveTask(task); }
     }, 700); this.polling.set(id, timer);
   }
-  async prepare(kind: 'approval' | 'acceptance', id: string) {
-    const task = kind === 'acceptance' ? this.task(id) : undefined;
-    if (task && (!['review','accepted'].includes(task.status) || this.taskLocks.has(id))) throw new ServiceError('Review requires an idle captured candidate.', 409);
-    const project = task ? this.project(task.projectId) : await this.refreshProject(this.project(id), true);
-    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    if (task && (!task.candidateRevision || !task.assurance.runId)) throw new ServiceError('A verified committed candidate is required.', 409);
-    const scope = this.scope(project, task);
-    const review: DecisionReview = await this.bridge.call(`${kind}.prepare`, { ...scope, ...(task ? { runId: task.assurance.runId } : {}), hostConsent: scope.runner === 'host' });
-    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    if (kind === 'approval' && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError('Mentat must provide complete committed verification inputs before contract adoption. Upgrade the bridge or inspect this scope externally.', 409);
-    if (task) { const current = this.task(id); if (current.assurance.runId !== task.assurance.runId || current.candidateRevision !== task.candidateRevision || this.taskLocks.has(id) || !['review','accepted'].includes(current.status)) throw new ServiceError('The run changed. Review its current evidence.', 409); }
-    this.decisions.set(review.token, { kind, target: id, review, runId: task?.assurance.runId });
-    if (kind !== 'approval') return review;
-    const presentation = await readContractPresentation(project.path, review.scope.base);
-    return presentation ? { ...review, presentation: [...presentation].map(([claimId, value]) => ({ id: claimId, ...value })) } : review;
+  // One durable path for every decision kind: prepare records the request, commit records "unknown" before the Mentat write,
+  // and only a journal entry that matches the prepared request confirms it. Unknown outcomes are reconciled with decision.get, never replayed.
+  private subjectMatches(kind: DecisionKind, subject: DecisionSubject, project: Project, task?: Task) {
+    if (kind === 'contract.approval') return !('runId' in subject) && subject.repo === project.path && subject.base === project.baseRevision && subject.runner === project.contract.runner && subject.contract_digest === project.contract.digest;
+    return !!task && 'runId' in subject && taskMatchesEvaluation(task, project, subject);
   }
-  async decide(kind: 'approval' | 'acceptance', id: string, token: string) {
-    const pending = this.decisions.get(token); this.decisions.delete(token);
-    if (!pending || pending.kind !== kind || pending.target !== id || Date.parse(pending.review.expiresAt) < Date.now()) throw new ServiceError('This decision expired. Review the current scope again.', 409);
-    const task = kind === 'acceptance' ? this.task(id) : undefined;
-    if (task && task.assurance.runId !== pending.runId) throw new ServiceError('The run changed. Review its current evidence.', 409);
-    if (task && task.candidateRevision !== pending.review.scope.revision) throw new ServiceError('The candidate changed. Review its current evidence.', 409);
-    const currentProject = task ? this.project(task.projectId) : await this.refreshProject(this.project(id), true);
-    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    if (!task && (currentProject.baseRevision !== pending.review.scope.base || currentProject.contract.digest !== pending.review.scope.digest)) throw new ServiceError('The contract scope changed. Review the current scope again.', 409);
-    if (currentProject.contract.runner !== pending.review.scope.runner) throw new ServiceError('The runner changed. Review the current scope.', 409);
-    if (task && (!['review','accepted'].includes(task.status) || this.taskLocks.has(id))) throw new ServiceError('The candidate is no longer idle. Review its current evidence.', 409);
-    if (task) this.taskLocks.add(id);
-    try {
-    const result = await this.bridge.call(`${kind}.commit`, { token });
-    if (this.closed) return result;
-    if (!task) {
-      const contract = await this.bridge.call('project.inspect', this.scope(currentProject));
-      if (this.closed) return result;
-      this.saveScopedContract(currentProject.id, currentProject.baseRevision, contract);
-    }
-    if (task) { task.assurance = result.assurance ?? (await this.bridge.call('runs.get', { runId: task.assurance.runId, revision: task.candidateRevision })).assurance; if (this.closed) return result; task.status = task.assurance.accepted ? 'accepted' : 'review'; this.saveTask(task); }
-    this.changed(); return result;
-    } finally { if (task) this.taskLocks.delete(id); }
+  // The one precondition for prepare and commit, so a decision that was allowed at prepare is re-checked by the same rules at commit.
+  // Task locks are not part of it: a locked task is retryable, not refused.
+  private decisionPermitted(kind: DecisionKind, choice: DecisionChoice, task: Task) {
+    const evidence = task.assurance;
+    if (!['review', 'accepted'].includes(task.status) || !task.candidateRevision || evidence.revision !== task.candidateRevision || !evidence.runId || !evidence.contractDigest) return false;
+    if (kind === 'acceptance') return evidence.freshness === 'current' && evidence.status === 'pass' && evidence.eligible && !evidence.accepted && this.acceptanceOpen(task);
+    if (kind === 'review') return task.status === 'review' && !evidence.accepted && (choice === 'resume' ? evidence.review?.status === 'defer' : evidence.review?.status === 'pending');
+    return true;
   }
-  private reviewTarget(id: string) {
-    const task = this.task(id), project = this.project(task.projectId);
-    if (task.status !== 'review' || this.taskLocks.has(id) || !task.candidateRevision || !task.assurance.runId || task.assurance.accepted || task.assurance.freshness !== 'current' || task.assurance.revision !== task.candidateRevision || !task.assurance.contractDigest || !task.assurance.reviewDecision) throw new ServiceError('The current idle evaluation is unavailable.', 409);
-    return { task, project };
+  private decisionCurrent(attempt: DecisionAttempt) {
+    if (attempt.kind === 'contract.approval') return this.subjectMatches(attempt.kind, attempt.subject, this.project(attempt.target));
+    const task = this.task(attempt.target), project = this.project(task.projectId);
+    return this.decisionPermitted(attempt.kind, attempt.choice, task) && this.subjectMatches(attempt.kind, attempt.subject, project, task);
   }
-  private sameReviewTarget(id: string, review: any) {
-    const { task, project } = this.reviewTarget(id);
-    return taskMatchesEvaluation(task, project, review.evaluation);
+  // Decision records are keyed by request, so the target is read from each record body.
+  private decisionsFor(target: string) { return (this.db.prepare("SELECT value FROM records WHERE kind='decision' AND json_extract(value,'$.target')=? ORDER BY rowid").all(target) as { value: string }[]).map(row => JSON.parse(row.value) as DecisionRecord); }
+  private decisionUnknown(target: string) { return this.decisionsFor(target).some(attempt => attempt.outcome === 'unknown'); }
+  // Acceptance needs an open review: none recorded, or still pending.
+  private acceptanceOpen(task: Task) { return !task.assurance.review || task.assurance.review.status === 'pending'; }
+  private expirePrepared() {
+    for (const attempt of this.all<DecisionRecord>('decision')) if (attempt.outcome === 'prepared' && Date.parse(attempt.expiresAt) <= Date.now()) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('decision', attempt.requestId);
   }
-  async prepareReviewDecision(id: string, action: 'reject' | 'defer' | 'resume', reason = '') {
-    const { task, project } = this.reviewTarget(id);
-    const status = task.assurance.reviewDecision!.status;
-    if ((action === 'resume' ? status !== 'defer' : status !== 'pending') || this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true).some(item => item.runId === task.assurance.runId && item.outcome === 'unknown')) throw new ServiceError('The review decision is unavailable or its previous outcome is unknown.', 409);
-    const hello = await this.bridge.call('initialize');
+  async prepareDecision(input: DecisionPrepareInput): Promise<PreparedDecision> {
+    this.expirePrepared();
     const requestId = randomUUID();
-    const result = validateBridgeResult('reviewDecision.prepare', await this.bridge.call('reviewDecision.prepare', { ...this.scope(project, task), runId: task.assurance.runId, action, reason, requestId, hostConsent: project.contract.runner === 'host' }));
-    if (!('token' in result) || result.requestId !== requestId || result.action !== action || result.reason !== reason || !this.sameReviewTarget(id, result)) throw new ServiceError('Mentat returned a different evaluation.', 409);
-    const currentHello = await this.bridge.call('initialize');
-    if (currentHello.instanceId !== hello.instanceId || !this.sameReviewTarget(id, result)) throw new ServiceError('The producer or evaluation changed.', 409);
-    this.reviewDecisions.set(result.token, { taskId: id, instanceId: hello.instanceId, review: result });
-    return result;
-  }
-  async commitReviewDecision(id: string, token: string) {
-    const pending = this.reviewDecisions.get(token); this.reviewDecisions.delete(token);
-    if (!pending || pending.taskId !== id) throw new ServiceError('The review expired or changed.', 409);
-    const review = pending.review;
-    const unavailable = () => Date.parse(review.expiresAt) <= Date.now() || !this.sameReviewTarget(id, review) ||
-      this.scopedRecords<ReviewDecisionAttempt>('reviewDecision', id, true).some(item => item.runId === review.evaluation.runId && item.outcome === 'unknown');
-    if (unavailable()) throw new ServiceError('The review expired or changed.', 409);
-    const hello = await this.bridge.call('initialize');
-    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    if (hello.instanceId !== pending.instanceId || unavailable()) throw new ServiceError('The producer or evaluation changed.', 409);
-    const attempt: ReviewDecisionAttempt = { requestId: review.requestId, runId: review.evaluation.runId, revision: review.evaluation.revision, action: review.action, reason: review.reason, outcome: 'unknown', evaluation: review.evaluation };
-    let receipt: ReviewReceipt;
-    this.taskLocks.add(id);
-    try {
-      this.put('reviewDecision', id + ':' + attempt.requestId, attempt); this.changed();
-      const result = validateBridgeResult('reviewDecision.commit', await this.bridge.call('reviewDecision.commit', { token }));
-      receipt = result.receipt;
-    } finally { this.taskLocks.delete(id); }
-    return this.recordReviewReceipt(id, attempt, receipt, review.evaluation);
-  }
-  private async recordReviewReceipt(id: string, attempt: ReviewDecisionAttempt, receipt: ReviewReceipt, evaluation?: unknown) {
-    if (!receiptMatchesAttempt(receipt, attempt, evaluation)) throw new ServiceError('Mentat returned a mismatched receipt.', 409);
-    if (this.closed) return { receipt };
-    this.put('reviewDecision', id + ':' + attempt.requestId, { ...attempt, outcome: 'confirmed', receipt }); this.changed();
-    const task = this.task(id);
-    if (task.status === 'review' && task.assurance.freshness === 'current' && taskMatchesEvaluation(task, this.project(task.projectId), attempt.evaluation) && !this.taskLocks.has(id)) {
-      try {
-        const result = await this.bridge.call('runs.get', { runId: attempt.runId, revision: attempt.revision });
-        if (this.closed) return { receipt };
-        const current = this.task(id);
-        if (matchesEvaluationEvidence(result, attempt.evaluation) && current.status === 'review' && current.assurance.freshness === 'current' && taskMatchesEvaluation(current, this.project(current.projectId), attempt.evaluation) && !this.taskLocks.has(id)) { current.assurance = result.assurance; this.saveTask(current); }
-      } catch { /* Receipt remains authoritative even when refresh is unavailable. */ }
+    let project: Project, task: Task | undefined, choice: DecisionChoice, params: Record<string, unknown>, bound: string;
+    if (input.kind === 'contract.approval') {
+      if (this.decisionUnknown(input.projectId)) throw new ServiceError(unknownApproval, 409);
+      project = await this.refreshProject(this.project(input.projectId), true);
+      if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+      choice = 'approve'; params = this.scope(project); bound = project.baseRevision;
+    } else {
+      task = this.task(input.taskId); project = this.project(task.projectId);
+      choice = input.kind === 'acceptance' ? 'accept' : input.action;
+      if (input.kind === 'acceptance' && task.assurance.accepted) throw new ServiceError('This candidate is already accepted.', 409);
+      if (input.kind === 'acceptance' && !this.acceptanceOpen(task)) throw new ServiceError('Resolve the deferred or rejected review before accepting this candidate.', 409);
+      if (this.taskLocks.has(task.id) || task.assurance.freshness !== 'current' || !this.decisionPermitted(input.kind, choice, task)) throw new ServiceError(input.kind === 'review' ? 'The review decision is unavailable for this evaluation.' : 'Review requires an idle captured candidate.', 409);
+      if (this.decisionUnknown(task.id)) throw new ServiceError(unknownTaskDecision, 409);
+      bound = task.candidateRevision!;
+      params = { ...this.scope(project, task), runId: task.assurance.runId, ...(input.kind === 'review' ? { action: input.action, reason: input.reason ?? '' } : {}) };
     }
-    return { receipt };
+    // Host consent is explicit and bound to the reviewed revision, the same rule verify() applies.
+    const host = project.contract.runner === 'host';
+    if (host && (input.hostConsent !== true || input.revision !== bound)) throw new ServiceError('Host execution needs your consent to this exact revision. Review it again.', 409);
+    if (!host && input.hostConsent) throw new ServiceError('Host consent applies only to a host runner. Review the current runner again.', 409);
+    let result: DecisionReview | { entry: DecisionEntry };
+    try { result = validateBridgeResult('decision.prepare', await this.bridge.call('decision.prepare', { ...params, kind: input.kind, requestId, hostConsent: host })); }
+    // Prepare journals nothing, so a Mentat refusal here is final, e.g. an approval for a subject that is already approved.
+    catch (error) { if (error instanceof MentatError) throw new ServiceError(error.message, 409); throw error; }
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    if ('entry' in result) throw new ServiceError('Mentat already recorded this request. Reconcile it instead of preparing again.', 409);
+    const review: DecisionReview = result;
+    if (review.kind !== input.kind || review.choice !== choice) throw new ServiceError('Mentat returned a different decision.', 409);
+    if (input.kind === 'contract.approval' && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError('Mentat must provide complete committed verification inputs before contract adoption. Upgrade the bridge or inspect this scope externally.', 409);
+    const reason = input.kind === 'review' ? input.reason ?? '' : undefined;
+    const attempt: DecisionRecord = { requestId, kind: input.kind, target: task?.id ?? project.id, subject: review.subject, subjectDigest: review.subjectDigest, choice, ...(reason !== undefined ? { reason } : {}), expiresAt: review.expiresAt, outcome: 'prepared', tokenDigest: tokenDigest(review.token) };
+    if (!this.decisionCurrent(attempt)) throw new ServiceError('The reviewed scope changed. Review the current scope again.', 409);
+    this.put('decision', requestId, attempt); this.changed();
+    if (input.kind !== 'contract.approval') return { ...review, requestId, ...(reason !== undefined ? { reason } : {}) };
+    const presentation = await readContractPresentation(project.path, project.baseRevision);
+    return { ...review, requestId, ...(presentation ? { presentation: [...presentation].map(([claimId, value]) => ({ id: claimId, ...value })) } : {}) };
   }
-  async reconcileReviewDecision(id: string, requestId: string) {
-    this.task(id);
-    const attempt = this.get<ReviewDecisionAttempt>('reviewDecision', id + ':' + requestId);
-    if (!attempt) throw new ServiceError('Review decision request not found.', 404);
-    if (attempt.receipt) return { receipt: attempt.receipt };
-    const result = validateBridgeResult('reviewDecision.get', await this.bridge.call('reviewDecision.get', { requestId: attempt.requestId, runId: attempt.runId }));
-    return this.recordReviewReceipt(id, attempt, result.receipt);
+  // Commit is single-flight per request. The guard checks and the unknown claim run with no await between them, so no second commit can reach Mentat with the same token.
+  async commitDecision(requestId: string, token: string): Promise<{ entry: DecisionEntry }> {
+    const current = this.get<DecisionRecord>('decision', requestId);
+    if (!current) throw new ServiceError('Decision request not found. Review the current scope again.', 404);
+    assertToken(current, token);
+    // A confirmed request answers from its record: no Mentat or git call, and no wait for another approval.
+    if (current.outcome === 'confirmed') return { entry: current.entry! };
+    if (this.committing.has(requestId)) throw new ServiceError('This decision is already being committed. Check its decision receipt instead of deciding again.', 409);
+    if (current.kind === 'contract.approval' && [...this.committing.values()].includes(current.target)) throw new ServiceError('A contract approval for this project is already being committed. Wait for it to settle, then check its decision receipt.', 409);
+    this.committing.set(requestId, current.target);
+    try {
+      const blocked = this.blockedAttempt(current); if (blocked) throw blocked;
+      if (current.kind === 'contract.approval') await this.refreshProject(this.project(current.target), true);
+      if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+      const attempt = this.get<DecisionRecord>('decision', requestId);
+      if (!attempt) throw new ServiceError('Decision request not found. Review the current scope again.', 404);
+      const late = this.blockedAttempt(attempt); if (late) throw late;
+      if (this.decisionUnknown(attempt.target)) throw new ServiceError(attempt.kind === 'contract.approval' ? unknownApproval : unknownTaskDecision, 409);
+      const task = attempt.kind === 'contract.approval' ? undefined : this.task(attempt.target);
+      if (task && this.taskLocks.has(task.id)) throw new ServiceError('Another decision for this task is in progress. Check again when it settles.', 409);
+      // Nothing was written, so this is a definite refusal: the attempt closes and the reviewer prepares again.
+      if (!this.decisionCurrent(attempt)) { this.put('decision', requestId, { ...attempt, outcome: 'refused' }); this.changed(); throw new ServiceError('The reviewed scope changed. Review the current scope again.', 409); }
+      // Recorded before the write, so a lost reply can only be reconciled, never replayed.
+      attempt.outcome = 'unknown'; this.put('decision', requestId, attempt); this.changed();
+      if (task) this.taskLocks.add(task.id);
+      try {
+        let entry: DecisionEntry;
+        try { entry = validateBridgeResult('decision.commit', await this.bridge.call('decision.commit', { requestId, token })).entry; }
+        catch (error) {
+          if (error instanceof MentatNotSent && !this.closed) { this.put('decision', requestId, { ...attempt, outcome: 'prepared' }); this.changed(); }
+          // A definite refusal journaled nothing. Anything else, including internal, a timeout or a lost reply, stays unknown for decision.get.
+          else if (error instanceof MentatError && definiteRefusals.has(error.code) && !this.closed) this.settle(requestId, 'refused');
+          throw error;
+        }
+        if (this.closed) return { entry };
+        if (!decisionEntryMatches(entry, attempt)) { this.settle(requestId, 'refused'); throw mismatchedEntry(entry); }
+        this.settle(requestId, 'confirmed', entry);
+        await this.refreshDecided(attempt);
+        return { entry };
+      } finally { if (task) this.taskLocks.delete(task.id); }
+    } finally { this.committing.delete(requestId); }
+  }
+  // Outcomes that cannot be committed. Each is answered from the record alone, without Mentat or git.
+  private blockedAttempt(attempt: DecisionRecord) {
+    if (attempt.outcome === 'unknown') return new ServiceError('This decision was sent but its outcome is unknown. Check its decision receipt instead of deciding again.', 409);
+    if (attempt.outcome === 'refused') return new ServiceError('This decision was refused, so it cannot be committed. Review the current scope again.', 409);
+    if (attempt.outcome !== 'prepared') return new ServiceError('This decision was already used. Review the current scope again.', 409);
+    if (Date.parse(attempt.expiresAt) <= Date.now()) return new ServiceError('This decision expired. Review the current scope again.', 409);
+    return undefined;
+  }
+  // Only the unknown record this call wrote may be settled. A confirmed or refused record is never overwritten.
+  private settle(requestId: string, outcome: 'confirmed' | 'refused', entry?: DecisionEntry) {
+    const attempt = this.get<DecisionRecord>('decision', requestId);
+    if (!attempt || attempt.outcome !== 'unknown') return;
+    this.put('decision', requestId, { ...attempt, outcome, ...(entry ? { entry } : {}) }); this.changed();
+  }
+  async reconcileDecision(requestId: string): Promise<{ entry: DecisionEntry }> {
+    const attempt = this.get<DecisionRecord>('decision', requestId);
+    if (!attempt) throw new ServiceError('Decision request not found.', 404);
+    if (attempt.outcome === 'confirmed') return { entry: attempt.entry! };
+    if (attempt.outcome !== 'unknown') throw new ServiceError('This decision has no unknown outcome to reconcile.', 409);
+    if (this.committing.has(requestId)) throw new ServiceError('This decision is still being committed. Check again when it settles.', 409);
+    let entry: DecisionEntry;
+    try { entry = validateBridgeResult('decision.get', await this.bridge.call('decision.get', { requestId })).entry; }
+    catch (error) {
+      if (!(error instanceof MentatError) || error.code !== 'not_found') throw error;
+      // The journal has no entry, so the write did not happen. The outcome is closed without replaying the decision.
+      this.settle(requestId, 'refused');
+      throw new ServiceError('Mentat has no journal entry for this decision, so it was not recorded. Prepare it again if it is still needed.', 409);
+    }
+    if (!decisionEntryMatches(entry, attempt)) { this.settle(requestId, 'refused'); throw mismatchedEntry(entry); }
+    this.settle(requestId, 'confirmed', entry);
+    // The entry is already confirmed. Evidence refresh is skipped while a candidate operation holds the task; the next snapshot catches up.
+    const task = attempt.kind === 'contract.approval' ? undefined : this.task(attempt.target);
+    if (task && !this.taskLocks.has(task.id)) { this.taskLocks.add(task.id); try { await this.refreshDecided(attempt); } finally { this.taskLocks.delete(task.id); } }
+    return { entry };
+  }
+  // The journal entry is authoritative, so evidence refresh failures never undo a confirmed decision.
+  private async refreshDecided(attempt: DecisionRecord) {
+    try {
+      if (attempt.kind === 'contract.approval') {
+        const project = this.project(attempt.target);
+        const contract = await this.bridge.call('project.inspect', this.scope(project));
+        if (!this.closed) this.saveScopedContract(project.id, project.baseRevision, contract);
+        return;
+      }
+      const evaluation = attempt.subject as DecisionEvaluation;
+      const result = await this.bridge.call('runs.get', { runId: evaluation.runId, revision: evaluation.revision });
+      // Read the task after the await: it may have changed while Mentat answered.
+      const current = this.task(attempt.target);
+      if (this.closed || !['review', 'accepted'].includes(current.status) || !matchesEvaluationEvidence(result, evaluation) || !taskMatchesEvaluation(current, this.project(current.projectId), evaluation)) return;
+      current.assurance = result.assurance;
+      if (['review', 'accepted'].includes(current.status)) current.status = current.assurance.accepted ? 'accepted' : 'review';
+      this.saveTask(current);
+    } catch { /* The next snapshot refreshes evidence. */ }
   }
   async requirements(id: string, requestedBase?: string): Promise<ProjectRequirements> {
     const project = this.project(id), base = project.baseRevision;
@@ -808,7 +883,7 @@ export class CockpitService {
       return {...result, status:'invalid'};
     }
     if (!record || record.kind !== 'project-verification' || record.run_id !== runId || record.revision !== revision || record.base !== task.baseRevision || record.repo !== project.path || assurance?.runId !== runId || assurance?.revision !== revision || typeof record.status !== 'string' || record.status.length > 100 || (record.recorded_at !== undefined && (typeof record.recorded_at !== 'string' || record.recorded_at.length > 100)) || (record.behavior_skipped !== undefined && typeof record.behavior_skipped !== 'boolean')) return {...result, status:'invalid'};
-    const safeAssurance: Assurance = { status:assurance.status, eligible:assurance.eligible, accepted:assurance.accepted, freshness:assurance.freshness, claims:assurance.claims.map((c: any) => ({id:c.id, statement:c.statement, assumptions:c.assumptions, ...(c.checks ? {checks:c.checks.map((check: any) => ({id:check.id,kind:check.kind,status:check.status,detail:check.detail}))} : {})})), runId:assurance.runId, revision:assurance.revision, ...(assurance.base ? {base:assurance.base} : {}), ...(assurance.contractDigest ? {contractDigest:assurance.contractDigest} : {}), ...(assurance.qualification ? {qualification:assurance.qualification} : {}), ...(assurance.detail ? {detail:assurance.detail} : {}), ...(assurance.method ? {method:assurance.method} : {}), ...(assurance.omissions ? {omissions:assurance.omissions} : {}), ...(assurance.acceptanceSource ? {acceptanceSource:assurance.acceptanceSource} : {}) };
+    const safeAssurance: Assurance = { status:assurance.status, eligible:assurance.eligible, accepted:assurance.accepted, freshness:assurance.freshness, claims:assurance.claims.map((c: any) => ({id:c.id, statement:c.statement, assumptions:c.assumptions, ...(c.checks ? {checks:c.checks.map((check: any) => ({id:check.id,kind:check.kind,status:check.status,detail:check.detail}))} : {})})), runId:assurance.runId, revision:assurance.revision, ...(assurance.base ? {base:assurance.base} : {}), ...(assurance.contractDigest ? {contractDigest:assurance.contractDigest} : {}), ...(assurance.qualification ? {qualification:assurance.qualification} : {}), ...(assurance.detail ? {detail:assurance.detail} : {}), ...(assurance.method ? {method:assurance.method} : {}), ...(assurance.omissions ? {omissions:assurance.omissions} : {}), ...(assurance.acceptance ? {acceptance:assurance.acceptance} : {}) };
     const bounded = (v:unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v);
     const artifactNames = record.artifacts && typeof record.artifacts === 'object' && !Array.isArray(record.artifacts) ? Object.keys(record.artifacts).filter(bounded).slice(0,100) : [];
     const toolVersions: {name:string;version:string}[] = record.tools && typeof record.tools === 'object' && !Array.isArray(record.tools) ? Object.entries(record.tools).slice(0,100).flatMap(([name, item]) => bounded(name) && item && typeof item === 'object' && bounded((item as any).version) ? [{name,version:(item as any).version}] : []) : [];
@@ -833,8 +908,6 @@ export class CockpitService {
     return {repo:project.path, ref:{runId, base:observed.base, revision:observed.revision, runner:record.runner as string, contractDigest:observed.contractDigest}};
   }
   async inspectEvidence(id: string, runId: string) {
-    const hello = await this.bridge.call('initialize');
-    if (!hello.capabilities?.includes('evidence.inspect')) throw new ServiceError('Detailed evidence is unavailable with this Mentat version.', 409);
     const {repo, ref} = await this.evidenceReference(id, runId);
     const result = await this.bridge.call('evidence.inspect', {repo, ...ref});
     const again = await this.evidenceReference(id, runId);
@@ -842,8 +915,6 @@ export class CockpitService {
     return result;
   }
   async compareEvidence(id: string, before: string, after: string) {
-    const hello = await this.bridge.call('initialize');
-    if (!hello.capabilities?.includes('evidence.compareScoped')) throw new ServiceError('Scoped comparison is unavailable with this Mentat version.', 409);
     const a = await this.evidenceReference(id, before), b = await this.evidenceReference(id, after);
     if (a.repo !== b.repo || a.ref.runner !== b.ref.runner) throw new ServiceError('Runs use different repositories or runners.', 409);
     const acrossContracts = a.ref.base !== b.ref.base || a.ref.contractDigest !== b.ref.contractDigest;

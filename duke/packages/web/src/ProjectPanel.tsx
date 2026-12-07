@@ -2,14 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, GitCompare, History, ListChecks } from 'lucide-react';
-import type { DecisionReview, Project, ProjectRequirements as RequirementData, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
+import type { DecisionAttempt, DecisionScope, PreparedDecision, Project, ProjectRequirements as RequirementData, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
-import SpecGraph from './SpecGraph';
 import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
-import { date, Empty, ErrorNotice, short } from './ui';
+import { date, Dialog, Empty, ErrorNotice, short } from './ui';
 
 const views = [
  ['operations', 'Operations', Activity],
@@ -161,7 +160,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
     {(!params.get('run') || params.get('run') === task.assurance.runId) && <RunEvidence key={task.id + ':' + task.assurance.runId} task={task} fixture={fixture?.evidence} current={!stale}/>}
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="evidence" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
    </> : <Empty title="No Candidate Yet">Assurance appears after work is captured and verified.</Empty>)}
-   {view === 'requirements' && <><section aria-labelledby="recorded-requirements-title"><h3 id="recorded-requirements-title">Recorded Requirements</h3><ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/></section>{data.localSpecGraph && !fixture && <SpecGraph key={project.id + ':' + project.baseRevision} project={project} readOnly={readOnly}/>}</>}
+   {view === 'requirements' && <><section aria-labelledby="recorded-requirements-title"><h3 id="recorded-requirements-title">Recorded Requirements</h3><ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/></section></>}
    {view === 'changes' && (task ? <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="changes" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/> : <Empty title="No Comparison Target">Select a captured task to compare it to its base.</Empty>)}
    {view === 'attention' && (attention.length ? <ul className="console-list">{attention.map(item => <li key={item.id}>
     <Link to={attentionHref(item)}><strong>{item.title}</strong><ArrowRight size={16} aria-hidden="true"/></Link>
@@ -191,7 +190,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
  readOnly: boolean;
  fixture: boolean;
 }) {
- const [review, setReview] = useState<DecisionReview>();
+ const [review, setReview] = useState<PreparedDecision>();
  const opener = useRef<HTMLElement | null>(null);
  const navigate = useNavigate();
  const contract = project.contract;
@@ -223,13 +222,23 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
  const liveScope = useRef({project, readOnly}); liveScope.current = {project, readOnly};
  const reviewCurrent = () => {
   const {project: live, readOnly: offline} = liveScope.current;
-  return review && !offline && live.path === review.scope.repo && live.baseRevision === review.scope.base
-    && live.contract.digest === review.scope.digest && live.contract.runner === review.scope.runner;
+  if (!review || offline) return false;
+  const subject = review.subject as DecisionScope;
+  return live.path === subject.repo && live.baseRevision === subject.base && live.contract.digest === subject.contract_digest && live.contract.runner === subject.runner;
  };
- const reviewAction = contract.status === 'needs-approval' && <button className="button primary" disabled={busy || readOnly} onClick={async event => {
+ const unknown = project.unknownDecision;
+ // The request leaves the dialog once Mentat is unsure whether it was recorded; Check Decision then reads the journal.
+ useEffect(() => { if (review && unknown?.requestId === review.requestId) setReview(undefined); }, [review, unknown?.requestId]);
+ // A host contract is checked on this host, so the consent dialog captures the base it names and Continue refuses once that changes.
+ const [hostApproval, setHostApproval] = useState<string>();
+ const hostApprovalStale = hostApproval !== undefined && (hostApproval !== project.baseRevision || contract.runner !== 'host');
+ const prepareApproval = async (hostConsent = false, revision = project.baseRevision) => {
+  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'contract.approval', projectId: project.id, ...(hostConsent ? {hostConsent, revision} : {})});
+  if (result) { setHostApproval(undefined); setReview(result); }
+ };
+ const reviewAction = contract.status === 'needs-approval' && <button className="button primary" disabled={busy || readOnly || !!unknown} onClick={async event => {
     opener.current = event.currentTarget;
-    const result = await act<DecisionReview>(scope + '/approval/prepare');
-    if (result) setReview(result);
+    if (contract.runner === 'host') setHostApproval(project.baseRevision); else await prepareApproval();
    }}>Review Contract</button>;
  const baselineAction = inFlight && dockerScope ? <Link className="button primary" to={projectHref(project.id, 'assurance', inFlight.id)}>View Baseline Verification</Link>
   : (dockerScope || project.demo || !selectedTask && contract.status === 'approved') && <button
@@ -265,6 +274,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
    {baselineAction}
   </div>}
   {contract.detail ? <p className="notice">{contract.detail}</p> : contract.status === 'unconfigured' && <p className="notice">Add a committed contract to verify candidates.</p>}
+  {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Cockpit sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
   <ContractClaims claims={contract.claims} links={{
    evidence: projectHref(project.id, 'assurance', selectedTask, fixture),
    scope: '#project-exact-scope',
@@ -279,11 +289,12 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
     {contract.approvedSource && <div><dt>Approved By</dt><dd>{contract.approvedSource}</dd></div>}
    </dl>
   </details>
+  {hostApproval !== undefined && <Dialog title="Review on This Host?" close={() => setHostApproval(undefined)}><p className="dialog-copy">Mentat checks this contract on this host with your local account’s permissions. This consent applies to base <code>{hostApproval}</code> only.</p><ErrorNotice error={hostApprovalStale ? 'The base or runner changed. Review the contract again.' : error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setHostApproval(undefined)}>Cancel</button><button className="button primary" disabled={busy || readOnly || hostApprovalStale} onClick={() => prepareApproval(true, hostApproval)}>Continue on This Host</button></div></Dialog>}
   {review && <DecisionDialog review={review} error={error} returnFocus={opener.current} close={() => setReview(undefined)}
    unavailable={reviewCurrent() ? undefined : 'This review no longer matches the current scope. Close it and review again.'}
    confirm={async () => {
     if (!reviewCurrent()) return;
-    const result = await act(scope + '/approval', {token: review.token});
+    const result = await act('/decisions/commit', {requestId: review.requestId, token: review.token});
     if (result !== undefined) setReview(undefined);
    }}/>}
  </>;
@@ -297,19 +308,19 @@ function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
   <ErrorNotice error={detail.error}/>
   <ul className="console-list">
    <li><strong>{taskPhase(task)}</strong><p><time dateTime={task.updatedAt}>{date(task.updatedAt)}</time></p></li>
-   {task.assurance.accepted && !data?.runHistory?.some(run => run.runId === task.assurance.runId) && <li><strong>Acceptance Recorded</strong><p><code>{task.assurance.revision ?? 'Revision unavailable'}</code></p>{task.assurance.acceptanceSource && <small>{task.assurance.acceptanceSource}</small>}</li>}
+   {task.assurance.accepted && !data?.runHistory?.some(run => run.runId === task.assurance.runId) && <li><strong>Acceptance Recorded</strong><p><code>{task.assurance.revision ?? 'Revision unavailable'}</code></p>{task.assurance.acceptance && <small>{task.assurance.acceptance.actor}</small>}</li>}
    {data?.runHistory?.map(run => <li key={run.runId}>
     <strong>{run.accepted ? 'Acceptance Recorded' : `Verification · ${assuranceLabel[run.status]}`}</strong>
     <p>Run <code>{run.runId}</code> · <Link to={`/tasks/${encodeURIComponent(task.id)}?tab=evidence&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
-    <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptanceSource && ` · ${run.acceptanceSource}`}</small>
+    <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptance && ` · ${run.acceptance.actor}`}</small>
    </li>)}
-   {data?.reviewDecisionAttempts?.map(item => <li key={`decision:${item.requestId}`}>
-    <strong>{item.outcome === 'unknown' ? 'Decision Unconfirmed' : item.action === 'reject' ? 'Review Rejected' : item.action === 'defer' ? 'Review Deferred' : 'Review Resumed'}</strong>
-    <p>Run <code>{item.runId}</code> · Candidate <code>{item.revision}</code></p>
-    {item.receipt && <details className="console-disclosure">
+   {data?.decisionAttempts?.filter(item => item.outcome !== 'confirmed' || item.kind !== 'acceptance').map(item => <li key={`decision:${item.requestId}`}>
+    <strong>{decisionAttemptLabel(item)}</strong>
+    {'runId' in item.subject && <p>Run <code>{item.subject.runId}</code> · Candidate <code>{item.subject.revision}</code></p>}
+    {item.entry && <details className="console-disclosure">
      <summary>Decision Receipt</summary>
      {item.reason && <p>{item.reason}</p>}
-     <p>{item.receipt.actor} · <time dateTime={item.receipt.committedAt}>{date(item.receipt.committedAt)}</time></p>
+     <p>{item.entry.actor} · <time dateTime={item.entry.at}>{date(item.entry.at)}</time></p>
     </details>}
    </li>)}
    {data?.controlReceipts?.map(item => <li key={item.requestId}>
@@ -322,6 +333,12 @@ function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
    {data?.messages.filter(item => item.role === 'system').slice().reverse().map(item => <li key={item.id}><strong>{item.text}</strong><p><time dateTime={item.createdAt}>{date(item.createdAt)}</time></p></li>)}
   </ul>
  </>;
+}
+
+function decisionAttemptLabel(item: DecisionAttempt) {
+ if (item.outcome === 'unknown') return 'Decision Unconfirmed';
+ if (item.outcome === 'refused') return 'Decision Not Recorded';
+ return item.choice === 'accept' ? 'Acceptance Decision' : item.choice === 'reject' ? 'Review Rejected' : item.choice === 'defer' ? 'Review Deferred' : 'Review Resumed';
 }
 
 function LogDisclosure(props: React.ComponentProps<typeof TaskView>) {
