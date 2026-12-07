@@ -201,7 +201,9 @@ function RuleRow({ rule, reconciling, onDecide, onCheck }: { rule: ResultRule; r
     <td>{unknown ? <span className="status status-unconfirmed"><span className="status-dot"/>Decision Unconfirmed</span> : decisionLabels[rule.decision.status]}</td>
     <td>{unknown
       ? <button className="button secondary" disabled={reconciling} onClick={() => onCheck(unknown.requestId)}>Check Decision</button>
-      : <button className="button secondary" onClick={onDecide}>{rule.decision.status === 'none' ? 'Decide Rule' : 'Change Decision'}</button>}
+      : rule.decision.status === 'none' || rule.decision.status === 'unresolved'
+        ? <button className="button secondary" onClick={onDecide}>{rule.decision.status === 'none' ? 'Decide Rule' : 'Change Decision'}</button>
+        : 'Recorded'}
     </td>
   </tr>;
 }

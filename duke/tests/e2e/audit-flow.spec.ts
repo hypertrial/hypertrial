@@ -307,7 +307,18 @@ test('results come from the newest completed audit, with gaps, checks and decisi
   await expect(button(gapRow, 'Decide Rule')).toBeEnabled();
   const passRow = table.getByRole('row', { name: /XCHG-003/ });
   await expect(passRow).toContainText('Approved');
-  await expect(button(passRow, 'Change Decision')).toBeEnabled();
+  // Only a missing or unresolved decision can be recorded again, as the journal allows.
+  await expect(passRow).toContainText('Recorded');
+  await expect(passRow.getByRole('button')).toHaveCount(0);
+  const radioBox = async () => {
+    await button(gapRow, 'Decide Rule').click();
+    const box = await page.getByRole('dialog', { name: 'Decide Rule' }).getByRole('radio', { name: 'Approve', exact: true }).boundingBox();
+    await page.keyboard.press('Escape');
+    return box;
+  };
+  expect((await radioBox())!.width).toBeLessThan(40);
+  await page.setViewportSize({ width: 1100, height: 800 });
+  expect((await gapRow.getByRole('cell').first().locator('code').boundingBox())!.height).toBeLessThan(28);
   await expect(page.locator('.review-scope').getByText(ex.auditResult.compositionDigest)).toBeVisible();
   await expect(page.locator('.review-scope').getByText(scopeDigest)).toBeVisible();
 });

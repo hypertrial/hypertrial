@@ -79,6 +79,11 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration
     const listed = await s.listWorkspaces(project.id);
     expect(listed).toMatchObject({ creating: null, workspace: { workspaceId: created.workspaceId, sourceHead, template: 'python' } });
 
+    // Each bridge read below is parsed by the Duke schema, so a contract drift fails here rather than live.
+    expect(await s.bridge.call('system.status')).toMatchObject({ codex: { login: expect.any(String) } });
+    expect(await s.getWorkspaceScope(created.workspaceId)).toMatchObject({ status: 'empty' });
+    expect(await s.listAudits(created.workspaceId)).toEqual({ audits: [] });
+
     const saved = await s.saveScope(created.workspaceId, { summary: SUMMARY, plan: PLAN, manifest: MANIFEST });
     expect(saved, JSON.stringify(saved)).toMatchObject({ status: 'saved', committed: true, fas: { records: 6, areas: 6 } });
     expect(saved.revision).not.toBe(created.head);
@@ -89,6 +94,8 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration
     expect(prepared.subjectDigest).toBe(saved.subjectDigest);
     const committed = await s.commitDecision(prepared.requestId, prepared.token);
     expect(committed.entry).toMatchObject({ kind: 'scope.approval', choice: 'approve', requestId: prepared.requestId, subjectDigest: prepared.subjectDigest });
+
+    expect(await s.getWorkspaceScope(created.workspaceId)).toMatchObject({ status: 'saved', approval: { status: 'approved' } });
 
     // decision.list is a bridge method with no Duke service wrapper, so the bridge is called directly.
     const journal = await s.bridge.call('decision.list', { kind: 'scope.approval' });
