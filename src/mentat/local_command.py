@@ -650,8 +650,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
-                                  mapping_share_spent=meter.mapping_share_spent,
-                                  **({"audit_scope": scope} if scope is not None else {}))
+                                  mapping_share_spent=meter.mapping_share_spent, audit_scope=scope)
         if progress is not None:
             progress.attach(store, meter)
         timer = threading.Timer(seconds, expire)
