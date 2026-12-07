@@ -102,7 +102,7 @@
     {
       "id": "f6d43cfc-273d-5487-b265-310f1e5b2619",
       "area": "functional",
-      "statement": "Mentat operates headlessly and exposes a versioned, secure, bounded local integration for specifications, claims and source links, loop/agent activity, decisions, findings, evidence, freshness and revision history; an independent cockpit owns all presentation, and optional feedback reaches subsequent eligible iterations without gating autonomous work.",
+      "statement": "Mentat operates headlessly and exposes a versioned, secure, bounded local integration for specifications, claims and source links, loop/agent activity, decisions, findings, evidence, freshness and revision history; an independent Duke owns all presentation, and optional feedback reaches subsequent eligible iterations without gating autonomous work.",
       "origin": "intended",
       "spec_path": "openspec/specs/autonomous-assurance/spec.md",
       "citations": [

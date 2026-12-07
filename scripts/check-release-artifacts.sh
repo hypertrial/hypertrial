@@ -23,6 +23,8 @@ import tarfile
 with tarfile.open(sys.argv[1], "r:gz") as archive:
     if any(member.name.split("/")[1:2] == [".git"] for member in archive):
         sys.exit("Source distribution contains Git metadata.")
+    if any(member.name.split("/")[1:2] == ["duke"] for member in archive):
+        sys.exit("Source distribution contains Duke.")
 PY
     fi
     venv="$artifact_dir/$(basename "$artifact").venv"

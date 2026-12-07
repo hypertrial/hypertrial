@@ -1,4 +1,4 @@
-"""Colima status parsing: each runner state, its drift rules and the `next` action Cockpit keys on."""
+"""Colima status parsing: each runner state, its drift rules and the `next` action Duke keys on."""
 
 import json
 import subprocess

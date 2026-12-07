@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Breaking: Cockpit is renamed to Duke, and Duke lives in this repository under `duke/`. Mentat and Duke are one repository, and Duke pairs with the in-tree Mentat build. Cockpit-era state is not read: `cockpit.sqlite`, `refs/cockpit/tasks`, `cockpit/<id>` branches and decision journals whose actor is `cockpit_local_operator` are ignored, so start fresh. No aliases are kept for the old names, including the `hypertrial-cockpit` package (now `hypertrial-duke`) and `COCKPIT_*` environment variables (now `DUKE_*`).
+
 - Docker is the only runner. Verification and image commands run in Docker containers on the `colima-mentat-runner` profile (`mentat runner start`, `mentat runner status`, `mentat image build`), with no network, a read-only root and user 65534. The host runner, the Lima worker, `--runner`, `--docker-context`, `MENTAT_DOCKER_CONTEXT`, `allow_host`, `host_requirements`, `host_environment` and the `hostConsent` bridge field are removed. `workspace.json` schema 2 adds `runner`; schema 1 is refused. Lean still runs on the host until its checker moves into the runner.
 
-- Cockpit bridge v2 (protocol 2) replaces v1, with no compatibility. Every human decision (contract approval, acceptance, review) is one line of an append-only, hash-chained journal at `STATE/decisions/journal.jsonl`, written by `mentat spec approve`, `mentat accept`, `mentat review reject|defer|resume` or the bridge, and listed or checked with `mentat decisions list|verify`. `mentat --version --json` reports the pairing identity that `initialize` also returns. Removed: `--trusted-chat-approval`, the `trial-run` command, the per-call `state` bridge parameter, the `approvals/` and `acceptances/` records, saved evidence without `bundle_format: 2`, the released and pre-split saved-record corpora, and the v1 specifications and fixture. A state directory from an earlier release has no journal and must be approved again. The `decision`, `decisions`, `decision_store` and `service` modules are verifier modules, so the verifier digest and execution identity change, and approvals and proof manifests bound to the old identity must be renewed.
+- Duke bridge v2 (protocol 2) replaces v1, with no compatibility. Every human decision (contract approval, acceptance, review) is one line of an append-only, hash-chained journal at `STATE/decisions/journal.jsonl`, written by `mentat spec approve`, `mentat accept`, `mentat review reject|defer|resume` or the bridge, and listed or checked with `mentat decisions list|verify`. `mentat --version --json` reports the pairing identity that `initialize` also returns. Removed: `--trusted-chat-approval`, the `trial-run` command, the per-call `state` bridge parameter, the `approvals/` and `acceptances/` records, saved evidence without `bundle_format: 2`, the released and pre-split saved-record corpora, and the v1 specifications and fixture. A state directory from an earlier release has no journal and must be approved again. The `decision`, `decisions`, `decision_store` and `service` modules are verifier modules, so the verifier digest and execution identity change, and approvals and proof manifests bound to the old identity must be renewed.
 
 - Fixes for the findings recorded on two earlier reviews. The projection withholds `sk-` text only when it is not preceded by a letter or digit, so "task-level" and "risk-free" no longer make it drop a summary, while `sk-` followed by key characters is still withheld at any length, including after `_` or `-`. In `.mentat/report.json`, a reviewer deferral with neither a statement nor a summary shown adds one gap, "a reviewer deferral could not be shown", however many are withheld; a deferral whose text is nested too deeply to parse is asked as written instead of failing the report; and an owner question or answer in a non-Latin script is measured by its characters against the 8192-character feedback limit, so an answer refused as too long only because of escaping is now sent. The answer message text for a non-ASCII question or answer changes, so it is delivered again once. In specification review, a document citation that several specification documents write, including one written with a line anchor or a malformed revision that normalizes to the same key, gets a gap row in each of them when it is dropped for the context budget; when those rows do not fit either, one row for path `openspec/specs` is tried before the continuity entries are sent alone. Report text redacts an `sk-` key of 20 or more characters, and Codex error text an `sk-` key of 8 or more characters or a JWT, unless it directly follows a letter or digit; before, a key or JWT that followed `_` or `-`, as in `KEY_sk-…`, was shown. A hyphenated name with a standalone `sk` segment and a long tail is now redacted too. The schema version stays 1. `autonomy`, `autonomy_projection`, `autonomy_spec_scope`, `local_command` and `local_report` are verifier modules, so the verifier digest and execution identity change, and approvals, proof manifests and in-flight autonomy sessions bound to the old identity must be renewed or restarted.
 
@@ -109,7 +111,7 @@
   sign-in; its process no longer receives `OPENAI_API_KEY` or `CODEX_API_KEY`. See `docs/autonomy.md`.
 
 - Breaking development interface: Mentat is a headless assurance engine. All
-  presentation moves to the independent AI Cockpit; this repository provides
+  presentation moves to the independent Duke; this repository provides
   the versioned, bounded local JSON integration described in `docs/integration-v1.md`.
   Remove UI/HTML/report commands and new Markdown report generation. New evidence
   manifests explicitly use bundle format 2; historical reports, receipts and
@@ -125,11 +127,11 @@
   changed; prior evidence is stale, start a new session`; and a provisioned worker reports `worker
   baseline does not match pinned profile` until `/opt/mentat-tools` is removed and the worker is
   provisioned again. Recovery steps are in `docs/autonomy.md`.
-- Add the Cockpit stdio bridge v2 (protocol 2) methods for evidence and decisions. `evidence.inspect` and
+- Add the Duke stdio bridge v2 (protocol 2) methods for evidence and decisions. `evidence.inspect` and
   `evidence.compareScoped` return one validated saved project-verification run and compare two exactly
   pinned runs. `decision.prepare`, `decision.commit`, `decision.get` and `decision.list` record contract
   approval, acceptance and review through the journal described above. See
-  `docs/specifications/cockpit-bridge-v2.md`.
+  `docs/specifications/duke-bridge-v2.md`.
 - Preserve replaced integration connection files on shutdown. The integration adapter keeps its
   published rendezvous file descriptor until shutdown, leaves a replacement file in place, and closes
   descriptors after a failed publication.

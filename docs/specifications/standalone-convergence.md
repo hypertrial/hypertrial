@@ -1,6 +1,6 @@
 # Standalone convergence
 
-The standalone milestone is that `mentat check` alone, with no Cockpit and no
+The standalone milestone is that `mentat check` alone, with no Duke and no
 changes to Mentat during the run, converges on a pinned application and then on
 Mentat itself. This file defines "converged", fixes the run parameters, and
 records each qualifying run. A fresh agent can resume from this file.
@@ -166,7 +166,7 @@ self-audit of this repository cannot reach configured checks inside one $2
 session as the controller is built today.
 
 The report's three questions all ask the same thing: whether the local
-`report.html` is an authorized exception to the decision that the Cockpit owns
+`report.html` is an authorized exception to the decision that the Duke owns
 all presentation. It is recorded here as an owner question.
 
 ### Independent verification

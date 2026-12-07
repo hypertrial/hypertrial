@@ -15,7 +15,7 @@ help:
 	@echo '  check       lint, typecheck, test. The development gate.'
 	@echo '  verify      mentat claims check against HEAD. Evaluates declared claims; runs no tests.'
 	@echo '  hosted-ci   The hosted CI job: Python syntax of tracked *.py files and git diff --check HEAD^1 HEAD (committed HEAD only).'
-	@echo '  ci          build, check, verify, hosted-ci. Full local gate. Writes dist/, .venv and tool caches (.pytest_cache, .ruff_cache, .hypothesis, __pycache__).'
+	@echo '  ci          build, check, verify, hosted-ci, then Duke'"'"'s gate (duke/scripts/verify). Full local gate. Writes dist/, .venv, duke/node_modules and tool caches (.pytest_cache, .ruff_cache, .hypothesis, __pycache__).'
 	@echo '  clean       Removes dist/, .pytest_cache, .ruff_cache, .hypothesis and __pycache__ outside .venv. Keeps source, .mentat/ evidence and .venv.'
 	@echo '  mentat      Run Mentat local analysis on this repo (spends OpenAI API credit; not part of ci).'
 	@echo '              Needs mentat on PATH: uv tool install <path-to-pinned-mentat-wheel>.'
@@ -43,10 +43,12 @@ verify: setup
 	uv run --locked --no-sync mentat claims check --repo . --base "$$(git rev-parse HEAD)"
 
 hosted-ci: setup
-	uv run --locked --no-sync python -c "import subprocess; from pathlib import Path; paths = subprocess.check_output(['git', 'ls-files', '-z', '--', '*.py']).split(b'\0'); [compile(Path(p.decode('utf-8', 'surrogateescape')).read_bytes(), p.decode('utf-8', 'surrogateescape'), 'exec', dont_inherit=True) for p in paths if p]"
+	uv run --locked --no-sync python -c "import subprocess; from pathlib import Path; paths = subprocess.check_output(['git', 'ls-files', '-z', '--', '*.py', ':!duke']).split(b'\0'); [compile(Path(p.decode('utf-8', 'surrogateescape')).read_bytes(), p.decode('utf-8', 'surrogateescape'), 'exec', dont_inherit=True) for p in paths if p]"
 	git diff --check HEAD^1 HEAD
 
 ci: build check verify hosted-ci
+	(cd duke && pnpm install --frozen-lockfile)
+	sh duke/scripts/verify
 
 clean:
 	rm -rf dist .pytest_cache .ruff_cache .hypothesis

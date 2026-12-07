@@ -175,7 +175,7 @@ Verification exits `0` for pass, `1` for a confirmed violation in a completed ru
 
 ### Headless evidence and migration
 
-All presentation belongs to the independent AI Cockpit. `evidence render`,
+All presentation belongs to the independent Duke. `evidence render`,
 `evidence compare --out` and `evidence pr-summary` have been removed; no hidden
 compatibility renderer remains. Use structured export/comparison and the
 [local engine integration](integration-v1.md). Old bundle bytes and acceptance

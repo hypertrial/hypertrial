@@ -20,6 +20,8 @@ Development feedback: `scripts/verify-fast`
 
 Completion gate: `scripts/verify`
 
+Both gates include Duke, which lives in `duke/` with its own `AGENTS.md`. Work inside `duke/` follows that file; the root gates only run its checks.
+
 Checker gate: `scripts/verify-worker` is required only for changes to the five checker inputs
 (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`). Those changes are blocked until M11 moves the Lean checker into
 the runner. Run the gate on the dedicated local worker with no skipped checker fixtures;

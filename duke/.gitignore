@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+test-results/
+playwright-report/
+.playwright-cli/
+output/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.sqlite*

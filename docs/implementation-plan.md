@@ -28,7 +28,7 @@ This is the ready implementation specification approved on 2026-11-23. Product a
 4. Specification convergence with persistent identities and lineage.
 5. Granular implementation verification and a narrow audited Python-to-Z3 backend.
 6. Independently reviewed implementation improvements and guarded GitHub operations.
-7. Headless versioned local integration, independent cockpit presentation, and optional asynchronous feedback.
+7. Headless versioned local integration, independent Duke presentation, and optional asynchronous feedback.
 8. Compatibility, local completion checks, lean CI, fixture workflows, and Mentat self-run.
 9. Only after readiness: Titanic CAS/FAS/sidecar, existing coverage gate, first scoped direct source proof, and full-loop demonstration.
 
@@ -44,8 +44,8 @@ Recovery baseline: `8a5bb66ed6d0b76180f0133220186b6ca99c6612`. The merged
 headless checkpoint did not finish qualification. Use the existing local v1
 contract, workflow preflight and private merge decisions as acceptance criteria.
 The handoff ends at a verified `main` revision and tested installable artifacts.
-Cockpit compatibility is verified in Mentat using a real loopback client. A
-standalone Cockpit build and a tagged public release are separate milestones.
+Duke compatibility is verified in Mentat using a real loopback client. A
+standalone Duke build and a tagged public release are separate milestones.
 
 1. Rerun the affected citation, inspector CLI, historical record, qualification,
    publication, and bundle tests. Reproduce and resolve current failures. Preserve

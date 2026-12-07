@@ -1,4 +1,4 @@
-"""Local versioned JSONL bridge for Cockpit: project verification, evidence and decisions."""
+"""Local versioned JSONL bridge for Duke: project verification, evidence and decisions."""
 
 import fcntl
 import os
@@ -31,7 +31,7 @@ from .runner import run_behavior, runner_info
 from .service import MAX_MESSAGE
 
 PROTOCOL = 2
-ACTOR = "cockpit_local_operator"
+ACTOR = "duke_local_operator"
 _SCOPE = {"repo", "base"}
 _CANDIDATE = _SCOPE | {"revision"}
 _ALLOWED = {
