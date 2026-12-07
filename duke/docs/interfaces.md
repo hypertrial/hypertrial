@@ -35,7 +35,7 @@ GET `/projects/:id/requirements?base=...` projects the committed `.mentat/fas.js
 
 GET `/tasks/:id/evidence` projects the current task's exact validated Mentat run. It exposes bounded provenance such as artifact names and recorded tool versions. Per-method details absent from the producer remain unreported. The browser can inspect the recorded export separately. `TaskDetail.runHistory` records runs Duke observed, preserving exact revision and historical acceptance independently of current eligibility. Errors are `{error:string}` with meaningful HTTP status.
 
-Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
+Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result` and `audit.list`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
 
 The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
 
@@ -63,6 +63,19 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | decision.commit | `{token,requestId}` | `{entry}` |
 | decision.get | `{requestId}` | `{entry}`, or `not_found` |
 | decision.list | optional `kind`, optional `subjectDigest`, optional `limit` (at most 500) | `{entries,truncated}`, newest first |
+| workspace.create | `{operationId,repo,template}` | `{operationId}`; the operation result is the workspace record fields |
+| workspace.get | `{workspaceId}` | the workspace record with `head`, `clean` and `imageId` |
+| workspace.list | optional `repo` | `{workspaces,creating}` |
+| scope.get | `{workspaceId}` | scope `status`, `manifest`, `fas` and `approval` |
+| scope.save | `{workspaceId,summary,plan,manifest}` | `{status:"saved",...}` or `{status:"invalid",errors}` |
+| audit.start | `{auditId,workspaceId,seconds?}` | audit snapshot |
+| audit.get | `{auditId}` | audit snapshot |
+| audit.events | `{auditId,after?,limit?}` | `{events,next,done}` |
+| audit.cancel | `{auditId}` | audit snapshot |
+| audit.result | `{auditId}` | rules with verdicts, gaps, checks and decision standing |
+| audit.list | `{workspaceId}` | `{audits}`, newest first |
+
+The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1 amendment.
 
 Decision kinds: `contract.approval` takes repository scope and chooses `approve`; `acceptance` takes candidate scope and `runId` and chooses `accept`; `review` takes candidate scope, `runId`, `action` and `reason`, and chooses `reject`, `defer` or `resume`. Reject and defer need a nonblank reason of at most 2000 characters. Mentat's decision journal is the authority for approval, acceptance and review status.
 
@@ -104,3 +117,17 @@ Upstream omissions are also shown.
 `GET /api/v1/tasks/:id/evidence/compare?before=<runId>&after=<runId>` compares observed task runs when the bridge is connected. The comparison control requires two distinct observed runs. Both exact references must still match; different bases or contract digests select cross-contract history, while different runners are rejected. The projections report unavailable when the bridge is disconnected. These projections omit artifact contents, local paths, commands and logs.
 
 `GET /api/v1/tasks/:id/evidence/diff?before=<runId>&after=<runId>` validates both scoped run references before returning a bounded Git diff between their recorded revisions. It is available only with scoped comparison support.
+
+## Audit workspaces, scope and runs (S1)
+
+Every mutation below needs the session and `X-CSRF-Token`. Each route calls the bridge method of the same purpose, whose shape is in `docs/specifications/duke-bridge-v2.md` (S1 amendment).
+
+`POST /api/v1/projects/:id/workspace {template}` starts `workspace.create` through `startOperation` and `followOperation`, and returns 202 `{operationId}`. `operation()` also allows kind `workspace.create`. `GET /api/v1/projects/:id/workspace` calls `workspace.list` with the project path and returns `{workspace, creating}`, where `workspace` is the newest record or null, and `creating` is `{operationId}` or null. Duke stores no workspace IDs.
+
+`GET /api/v1/workspaces/:id/scope` calls `scope.get` and adds `unknownDecision?` from Duke's decision records whose target is the workspace ID. `POST /api/v1/workspaces/:id/scope` takes `{summary, plan, manifest}` and calls `scope.save`.
+
+`GET /api/v1/workspaces/:id/audits` calls `audit.list`. `POST /api/v1/audits {workspaceId, seconds?}` calls `audit.start`. Duke generates the `auditId` as a random UUID without dashes, and returns 202. `GET /api/v1/audits/:id` calls `audit.get`, and `POST /api/v1/audits/:id/cancel` calls `audit.cancel`. `GET /api/v1/audits/:id/result` calls `audit.result`, and each rule gets `unknownDecision?` with target `aid:obligationId`.
+
+`POST /api/v1/decisions/prepare` also accepts `{kind:'scope.approval', workspaceId}` and `{kind:'rule.decision', auditId, obligationId, action, reason?}`. Their targets are the workspace ID and `aid:obligationId`. `commit` and `reconcile` are unchanged. A `MentatError` with code `not_found` maps to HTTP 404.
+
+The browser polls `/audits/:id` every 1 s while the audit is `queued`, `running` or `cancel_requested`, and polls the workspace operation every 2 s. Audit progress has no server-sent events in S1.
