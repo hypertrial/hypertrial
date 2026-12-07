@@ -5,6 +5,7 @@ no test calls a model, Docker or Codex. The parent side that the service will ow
 here in small form.
 """
 
+import contextlib
 import fcntl
 import json
 import os
@@ -71,7 +72,8 @@ def audits(tmp_path):
     yield harness
     for proc in harness.procs:
         if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
 
 
@@ -153,7 +155,7 @@ def test_events_are_ordered_and_pages_follow_after(audits):
 def test_snapshot_folds_jobs_usage_and_exit_into_the_fixture_shape(audits):
     audits.create(AID, "complete")
     done = wait_for(lambda: terminal(audits.state, AID))
-    assert done["jobs"] == [{"jobId": "job-1", "kind": "fas", "role": "reviewer", "loop": 1, "item": "XCHG-002",
+    assert done["jobs"] == [{"jobId": "job-1", "kind": "fas", "role": "reviewer", "loop": "scl", "item": "XCHG-002",
                              "status": "succeeded", "attempt": 1}]
     assert done["usage"] == {"tokens": 120, "calls": 2, "failed": 0,
                              "elapsedSeconds": done["usage"]["elapsedSeconds"], "limitSeconds": 1800,
@@ -401,7 +403,7 @@ def test_store_events_fold_to_job_statuses(tmp_path):
     def row(seq, kind, **payload):
         return {"seq": seq, "kind": kind, "payload": payload}
 
-    enqueued = {"loop": 1, "role": "reviewer", "item_id": "XCHG-002", "input_digest": "x", "payload": {"kind": "fas"}}
+    enqueued = {"loop": "scl", "role": "reviewer", "item_id": "XCHG-002", "input_digest": "x", "payload": {"kind": "fas"}}
     rows = [row(1, "job_enqueued", job_id="job-1", **enqueued),
             row(2, "job_claimed", job_id="job-1", attempt=1),
             row(3, "job_lease_expired", job_id="job-1", attempt=1, status="queued"),

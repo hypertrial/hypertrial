@@ -62,3 +62,12 @@ describe('S1 scope.get shapes Mentat returns', () => {
     expect(validateBridgeResult('scope.get', empty)).toEqual(empty);
   });
 });
+
+describe('S1 audit job shapes Mentat returns', () => {
+  // Found in the live acceptance run: a job's loop is the loop's name, and a queued job has not had an attempt yet.
+  it('accepts a named loop and attempt 0', () => {
+    const audit = structuredClone(examples.auditRunning);
+    audit.jobs = [{ jobId: 'j1', kind: 'generate_spec', role: 'implementer', loop: 'scl', item: 'cas.inventory', status: 'queued', attempt: 0 }];
+    expect(() => validateBridgeResult('audit.get', audit)).not.toThrow();
+  });
+});

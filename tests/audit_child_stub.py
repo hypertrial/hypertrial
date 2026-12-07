@@ -24,7 +24,7 @@ SCOPE = canonical.json_bytes({"obligations": [{"id": "XCHG-002", "requirement_id
                                               "statement": STATEMENT}]})
 SCOPE_DIGEST = canonical.digest(SCOPE)
 JOB_EVENTS = [
-    {"seq": 1, "kind": "job_enqueued", "payload": {"job_id": "job-1", "loop": 1, "role": "reviewer",
+    {"seq": 1, "kind": "job_enqueued", "payload": {"job_id": "job-1", "loop": "scl", "role": "reviewer",
                                                    "item_id": "XCHG-002", "input_digest": "x",
                                                    "payload": {"kind": "fas"}}},
     {"seq": 2, "kind": "job_claimed", "payload": {"job_id": "job-1", "worker_id": "w", "attempt": 1,

@@ -70,7 +70,7 @@ export type ScopeSaveResult = { status: 'saved'; scopeDigest: string; revision: 
 export type AuditStatus = 'queued' | 'running' | 'cancel_requested' | 'completed' | 'failed' | 'canceled' | 'interrupted';
 export type AuditPhase = 'waiting_for_runner' | 'preflight' | 'snapshot' | 'session' | 'report' | 'finished';
 export type AuditJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'retrying' | 'stale';
-export interface AuditJob { jobId: string; kind: string; role: string; loop: number; item: string; status: AuditJobStatus; attempt: number }
+export interface AuditJob { jobId: string; kind: string; role: string; loop: string; item: string; status: AuditJobStatus; attempt: number }
 export interface AuditUsage { tokens: number; calls: number; failed: number; elapsedSeconds: number; limitSeconds: number; spent: number | null; cap: number | null }
 export interface AuditExit { code: number; status: AuditStatus; stop: 'time or plan limit' | 'interrupted' | 'failed' | null }
 export type AuditEvent = { seq: number; at: string } & ({ type: 'phase'; name: AuditPhase } | ({ type: 'job' } & AuditJob) | ({ type: 'usage' } & AuditUsage) | ({ type: 'exit' } & AuditExit) | { type: 'truncated' });
@@ -190,7 +190,7 @@ export const auditIdParamsSchema = z.object({ auditId: auditIdSchema }).strict()
 export const auditEventsParamsSchema = z.object({ auditId: auditIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(1000).optional() }).strict();
 const auditStatusSchema = z.enum(['queued', 'running', 'cancel_requested', 'completed', 'failed', 'canceled', 'interrupted']);
 const auditPhaseSchema = z.enum(['waiting_for_runner', 'preflight', 'snapshot', 'session', 'report', 'finished']);
-const auditJobSchema = z.object({ jobId: z.string().min(1), kind: z.string().min(1), role: z.string().min(1), loop: z.number().int().min(1), item: z.string().min(1), status: z.enum(['queued', 'running', 'succeeded', 'failed', 'retrying', 'stale']), attempt: z.number().int().min(1) }).strict();
+const auditJobSchema = z.object({ jobId: z.string().min(1), kind: z.string().min(1), role: z.string().min(1), loop: z.string().min(1), item: z.string().min(1), status: z.enum(['queued', 'running', 'succeeded', 'failed', 'retrying', 'stale']), attempt: z.number().int().min(0) }).strict();
 const auditUsageSchema = z.object({ tokens: z.number().int().min(0), calls: z.number().int().min(0), failed: z.number().int().min(0), elapsedSeconds: z.number().min(0), limitSeconds: z.number().min(0), spent: z.number().nullable(), cap: z.number().nullable() }).strict();
 const auditExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: z.enum(['time or plan limit', 'interrupted', 'failed']).nullable() }).strict();
 const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict() }).strict();

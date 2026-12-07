@@ -198,7 +198,7 @@ def cancel(state: Path, aid: str) -> dict:
     if signalled is not None:
         try:
             os.killpg(signalled, signal.SIGINT)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # macOS: a group that exited but is not yet reaped
             pass
     return get(state, aid)
 
