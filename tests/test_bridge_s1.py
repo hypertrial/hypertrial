@@ -272,7 +272,7 @@ def test_workspace_create_refuses_before_an_operation_exists(state, repo, tmp_pa
     git(no_commits, "init", "-q", "-b", "main")
     inside = source_repo(Bridge(state).state_directory() / "repo")
     refusals = [
-        ("w-empty", no_commits, "repo must be a Git repository with commits"),
+        ("w-empty", no_commits, "repo has no commits"),
         ("w-inside", inside, "repo must not be inside or contain Mentat state or its copies"),
         ("w-subdir", repo / "src", "repo must be the root of a Git repository"),
     ]
@@ -399,7 +399,8 @@ def test_audit_runs_to_completion_and_its_result_takes_a_decision(state, repo, a
     page = api.call("audit.events", {"auditId": AID, "limit": 1})
     assert page["next"] == 1 and len(page["events"]) == 1 and page["done"] is False
 
-    assert api.call("audit.list", {"workspaceId": wid}) == {"audits": [done]}
+    summary = {k: v for k, v in done.items() if k not in {"phase", "jobs", "usage", "exit", "logTail"}}
+    assert api.call("audit.list", {"workspaceId": wid}) == {"audits": [summary]}
     assert api.call("audit.cancel", {"auditId": AID}) == done
 
     review, entry = decide(state, {"kind": "rule.decision", "auditId": AID, "obligationId": "XCHG-002",

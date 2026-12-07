@@ -54,12 +54,12 @@ class _Meter:
                 "in_flight": 0, "capped": False, "reason": None}
 
 
-def _composition(state: Path, aid: str) -> None:
+def _composition(state: Path, aid: str, approved: bytes) -> None:
     run = audit_run.run_directory(state, Path.cwd(), aid)
     run.mkdir(parents=True, exist_ok=True)
-    (run / "audit-scope.json").write_bytes(SCOPE)
+    (run / "audit-scope.json").write_bytes(approved)
     report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": "e" * 40, "checkpoint": "a" * 40,
-              "scope_digest": SCOPE_DIGEST, "check_plan_digest": "f" * 64, "selection": "scoped",
+              "scope_digest": canonical.digest(approved), "check_plan_digest": "f" * 64, "selection": "scoped",
               "obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "source": "docs/contract.md",
                                "components": ["engine"], "depends_on": [], "assumptions": [],
                                "checks": [{"command": ["sh", "scripts/run-suite.sh", "x002", "--locked"],
@@ -68,7 +68,7 @@ def _composition(state: Path, aid: str) -> None:
     (run / "composition.json").write_bytes(canonical.json_bytes(report))
 
 
-def _run(state, *, run_id, progress, **_):
+def _run(state, *, run_id, progress, audit_scope=None, **_):
     """local_command.run's contract: phases, attach once, exit 130 on an interrupt, the composition on exit 0 or 3."""
     aid = run_id.removeprefix("audit-")
     progress.phase("preflight")
@@ -83,7 +83,8 @@ def _run(state, *, run_id, progress, **_):
         return 130
     if mode == "fail":
         return 2
-    _composition(state, aid)
+    # Like local_command, the run keeps the exact approved scope bytes it was given.
+    _composition(state, aid, Path(audit_scope).read_bytes() if audit_scope and Path(audit_scope).exists() else SCOPE)
     return 3 if mode == "plan" else 0
 
 

@@ -25,7 +25,7 @@ from . import (
     worker_docker,
     workspace,
 )
-from .autonomy_runtime import GitCommandError, codex_status, git
+from .autonomy_runtime import codex_status
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
 from .image_templates import TEMPLATES
@@ -171,19 +171,10 @@ def _reserved(state):
 
 def _workspace_source(params, state):
     """The repo and template of a workspace.create. Refuses what workspace.create refuses, before its operation exists."""
-    repo, template = _path(params, "repo").resolve(), _string(params, "template", maximum=16)
+    template = _string(params, "template", maximum=16)
     if template not in TEMPLATES:
         raise ValueError("template must be rust, python or node")
-    copies = workspace.copies_root(state)
-    if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in ((repo, state), (repo, copies))):
-        raise ValueError("repo must not be inside or contain Mentat state or its copies")
-    try:
-        if Path(git(repo, "rev-parse", "--show-toplevel")).resolve() != repo:
-            raise ValueError("repo must be the root of a Git repository")
-        image.resolve_revision(repo)
-    except GitCommandError as exc:
-        raise ValueError("repo must be a Git repository with commits") from exc
-    return repo, template
+    return workspace.check_source(state, _path(params, "repo")), template
 
 
 class Bridge:
@@ -343,10 +334,9 @@ class Bridge:
                                      "cancel it or wait before changing the runner", receipt["operationId"])
 
     def ensure_no_audit(self, state):
-        """Refuse a runner change while an audit is queued, running or cancel_requested. audit_run.get reconciles each one."""
-        for receipt in (state / "audits").glob("*/receipt.json"):
-            if audit_run.get(state, receipt.parent.name)["status"] in audit_run.ACTIVE:
-                raise AuditActive()
+        """Refuse a runner change while an audit is queued, running or cancel_requested (reconciled first)."""
+        if audit_run.active(state):
+            raise AuditActive()
 
     @contextmanager
     def runner_change(self):
