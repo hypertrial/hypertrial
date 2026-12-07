@@ -49,14 +49,14 @@ def _valid_wid(value: object) -> bool:
         return False
 
 
-def _record_path(state: Path, wid: str) -> Path:
+def record_path(state: Path, wid: str) -> Path:
     if not _valid_wid(wid):
         raise WorkspaceError("not_found", "Workspace not found")
     return _state(state) / "workspaces" / wid / "record.json"
 
 
 def _read_record(state: Path, wid: str) -> dict:
-    path = _record_path(state, wid)
+    path = record_path(state, wid)
     if not path.is_file():
         raise WorkspaceError("not_found", "Workspace not found")
     return evidence.read_json(path)
@@ -74,7 +74,7 @@ def _clone(source: Path, copy: Path) -> None:
         raise ValueError("git clone failed")  # git's stderr can name host paths, so it is not shown
 
 
-def _git_commit(copy: Path, message: str, paths: list[str]) -> str:
+def git_commit(copy: Path, message: str, paths: list[str]) -> str:
     """Commit `paths` with the Mentat identity, no hooks and no signing; return the new HEAD."""
     git(copy, "add", "-f", "--", *paths)
     git(copy, "-c", "user.name=Mentat", "-c", "user.email=mentat@localhost", "-c", "commit.gpgsign=false",
@@ -132,10 +132,10 @@ def create(state: Path, repo: Path, template: str) -> dict:
             git(partial, "remote", "remove", name)
         git(partial, "checkout", "--quiet", "-B", BRANCH, source_head)
         _configure(partial, template)
-        configured = _git_commit(partial, "Mentat workspace configuration", [CONFIG, image.DOCKERFILE])
+        configured = git_commit(partial, "Mentat workspace configuration", [CONFIG, image.DOCKERFILE])
         built = image.build(partial, configured)
         image.pin(partial, built["imageId"])
-        pinned = _git_commit(partial, "Pin runner image", [CONFIG])
+        pinned = git_commit(partial, "Pin runner image", [CONFIG])
         partial.rename(final)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
@@ -148,7 +148,7 @@ def create(state: Path, repo: Path, template: str) -> dict:
         "dockerfileSha256": built["dockerfileSha256"],
     }
     try:
-        evidence.write_record(_record_path(state, wid), canonical.json_bytes(record))
+        evidence.write_record(record_path(state, wid), canonical.json_bytes(record))
     except BaseException:
         shutil.rmtree(final, ignore_errors=True)
         raise
