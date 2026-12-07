@@ -141,3 +141,4 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .evidence-claim-summary { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 
 .navigation-trigger { display: none; }
+.status-missing{color:#ad782d}.status-missing .status-dot{background:#dfa854}.status-stopped{color:var(--muted)}.status-drift{color:#b75c55;font-weight:700}.status-drift .status-dot{background:#d97970}

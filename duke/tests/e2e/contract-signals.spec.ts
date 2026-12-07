@@ -72,7 +72,7 @@ test('approval displays the prepared artifact claims rather than the project sna
     ...project.contract, status: 'needs-approval', digest: 'prepared-digest', claims: [{ id: 'stale', title: 'Stale project claim', statement: 'The old statement.', assumptions: [], plannedChecks: ['z3'] }],
   } }] });
   await page.route('**/decisions/prepare', route => route.fulfill({ json: {
-    token: 'prepared-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/prepared', base: preparedBase, runner: 'docker', contract_digest: 'prepared-digest' },
+    token: 'prepared-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/prepared', base: preparedBase, contract_digest: 'prepared-digest' },
     presentation: [{ id: 'prepared', statement: preparedStatement, assumptions: [preparedCondition], expectedOutcome: 'Prepared outcome.' }, { id: 'mismatch', statement: 'Exact prepared wording.', assumptions: ['Old condition.'], expectedOutcome: 'Stale outcome.' }],
     detail: 'Review the prepared scope.', expiresAt: '2099-01-01T00:00:00Z', files: ['src/prepared.ts'],
     artifacts: [{ path: '.mentat/contract.json', content: 'prepared exact contract' }, { path: 'Execution summary (derived)', content: JSON.stringify(summary) }],
@@ -173,7 +173,7 @@ test('a malformed derived summary remains available among review inputs', async 
   await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, status: 'needs-approval' } }] });
   const malformed = JSON.stringify({ lean_runs_on_host: false, claims_and_checks: [{ id: 'c', statement: 'Statement', assumptions: 'invalid' }] });
   await page.route('**/decisions/prepare', route => route.fulfill({ json: {
-    token: 'prepared-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base, runner: 'docker', contract_digest: 'digest' },
+    token: 'prepared-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base, contract_digest: 'digest' },
     detail: 'Review', expiresAt: '2099-01-01T00:00:00Z',
     artifacts: [{ path: '.mentat/contract.json', content: 'original contract' }, { path: 'Execution summary (derived)', content: malformed }],
   } }));

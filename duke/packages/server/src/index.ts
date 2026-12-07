@@ -9,7 +9,7 @@ import { resolve, join, extname, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
-import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, settingsSchema, verificationSchema } from '@hypertrial/contracts';
+import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { CockpitService, ServiceError, type ServiceOptions } from './service.js';
@@ -22,7 +22,7 @@ export function configFromEnv(): Config {
  const port=Number(process.env.PORT || 4310); if(!Number.isInteger(port)||port<1||port>65535) throw new Error('Invalid PORT');
  const origin=process.env.COCKPIT_ORIGIN || `http://127.0.0.1:${port}`, parsed=new URL(origin);
  if(parsed.protocol!=='http:'||parsed.hostname!=='127.0.0.1'||parsed.origin!==origin) throw new Error('COCKPIT_ORIGIN must be an exact loopback HTTP origin.');
- return {dataDir:resolve(process.env.COCKPIT_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Cockpit')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',dockerContext:process.env.MENTAT_DOCKER_CONTEXT,mentatSessionFile:process.env.COCKPIT_MENTAT_SESSION_FILE,webDist:process.env.COCKPIT_WEB_DIST};
+ return {dataDir:resolve(process.env.COCKPIT_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Cockpit')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',mentatSessionFile:process.env.COCKPIT_MENTAT_SESSION_FILE,webDist:process.env.COCKPIT_WEB_DIST};
 }
 export function createApp(config: Config) {
  const service=new CockpitService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
@@ -75,6 +75,11 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/projects',async c=>{const input=await body<{path:string}>(c,createProjectSchema);return c.json(await service.addProject(input.path),201);});
  app.post('/api/v1/demo',async c=>c.json(await service.demo(),201));
  app.get('/api/v1/projects/:id/readiness',async c=>c.json(await service.projectReadiness(c.req.param('id'))));
+ app.get('/api/v1/system',async c=>c.json(await service.system()));
+ app.post('/api/v1/runner/start',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{recreate?:boolean}>(c,runnerStartSchema):{};return c.json(await service.startRunner(input.recreate===true),202);});
+ app.post('/api/v1/runner/stop',async c=>c.json(await service.stopRunner()));
+ app.post('/api/v1/projects/:id/image',async c=>c.json(await service.buildImage(c.req.param('id')),202));
+ app.get('/api/v1/operations/:id',async c=>{const id=c.req.param('id');if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))throw new ServiceError('Provide an operation ID.');return c.json(await service.operation(id));});
  app.post('/api/v1/projects/:id/baseline',async c=>{
   const id=c.req.param('id'), raw=await c.req.text();
   if(Buffer.byteLength(raw)>65536)throw new ServiceError('Request exceeds 64 KiB.',413);
@@ -96,7 +101,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/tasks/:id/recover',async c=>{const raw=await c.req.json().catch(()=>({}));return c.json(await service.recover(c.req.param('id'),raw.confirmedStopped===true));});
  app.post('/api/v1/tasks/:id/archive',c=>c.json(service.archive(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/cleanup',async c=>c.json(await service.cleanup(c.req.param('id'))));
- app.post('/api/v1/tasks/:id/verify',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{hostConsent?:boolean;revision?:string}>(c,verificationSchema):{};return c.json(await service.verify(c.req.param('id'),input.hostConsent===true,input.revision));});
+ app.post('/api/v1/tasks/:id/verify',async c=>c.json(await service.verify(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/requests/:requestId',async c=>{const input=await body<{decision:'approved'|'declined';answers?:Record<string,string>}>(c,requestDecisionSchema);return c.json(await service.respond(c.req.param('id'),c.req.param('requestId'),input.decision,input.answers));});
  app.patch('/api/v1/settings',async c=>c.json(service.updateSettings(await body(c,settingsSchema))));
  app.post('/api/v1/decisions/prepare',async c=>c.json(await service.prepareDecision(await body<DecisionPrepareInput>(c,decisionPrepareSchema))));

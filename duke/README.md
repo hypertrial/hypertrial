@@ -15,7 +15,7 @@ node scripts/cockpit-local.mjs setup --manifest /absolute/path/release-pair.json
 node scripts/cockpit-local.mjs up
 ```
 
-Use the manifest's exact wheel filename. `setup` accepts `--profile /absolute/private/path`, `--docker-context NAME` (default `colima-mentat`), and `--port PORT` (default `4310`). Pass the same `--profile` to `up`. The default profile is `~/Library/Application Support/Hypertrial Cockpit RC2`, with separate state for each release manifest. `up` opens the registered project's Contract in your browser. If the browser command fails, open the single-use link printed in the terminal. Keep the terminal running and press Ctrl+C to stop Cockpit. Follow the runbook to prepare Docker and record the first baseline verdict. [Private release runbook](docs/private-release.md)
+Use the manifest's exact wheel filename. `setup` accepts `--profile /absolute/private/path` and `--port PORT` (default `4310`). Pass the same `--profile` to `up`. The default profile is `~/Library/Application Support/Hypertrial Cockpit RC2`, with separate state for each release manifest. `up` opens the registered project's Contract in your browser. If the browser command fails, open the single-use link printed in the terminal. Keep the terminal running and press Ctrl+C to stop Cockpit. Follow the runbook to prepare Docker and record the first baseline verdict. [Private release runbook](docs/private-release.md)
 
 ## Open an installed profile
 
@@ -28,9 +28,9 @@ The installation's `Open Cockpit.command` starts its bundled Cockpit from the `c
 Prerequisites:
 
 - Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
-- **Codex CLI 0.159.0**, installed and signed in with `codex login`. This first integration deliberately checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
+- **Codex CLI** at the version pinned by the `codex` field of `mentat-pair.json`, installed and signed in with `codex login`. Cockpit checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
 - The Mentat wheel pinned by source revision and SHA-256 in the RC2 release manifest. Cockpit refuses any bridge that does not report the Mentat build pinned in `mentat-pair.json`; see [pairing](docs/mentat-pairing.md#current-pin).
-- A running Docker engine for the default verification runner. Host verification is available through explicit consent for each exact candidate revision.
+- A running Docker engine for the verification runner. **Setup** starts the runner and builds each project's image.
 
 From the Mentat source checkout identified in the [RC2 release packet](docs/private-release.md), set `MENTAT_WHEEL` and `MENTAT_ENV` to absolute paths. Set `MENTAT_WHEEL_SHA256` to `mentat.wheelSha256` from `release-pair.json`.
 
@@ -51,10 +51,10 @@ pnpm start
 
 Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser removes the fragment before exchanging it for a local session. If the connection fails, use **Try Again** in the same tab. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
 
-Before the guided demo, prepare its pinned image in Mentat’s Docker context. On macOS, Mentat defaults to the dedicated `colima-mentat` context. If you use another dedicated context, export `MENTAT_DOCKER_CONTEXT` before running this command and starting Cockpit.
+Before the guided demo, prepare its pinned image in Mentat’s dedicated `colima-mentat-runner` Docker context.
 
 ```sh
-docker --context "${MENTAT_DOCKER_CONTEXT:-colima-mentat}" pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
+docker --context colima-mentat-runner pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
 ```
 
 For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves the browser on port 5173 and proxies the API to the backend port from `PORT`, which defaults to 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
@@ -62,7 +62,7 @@ For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves 
 ## First workflow
 
 1. Choose **Create Demo Project**. This creates a disposable Git repository with a small clamp defect and a verification contract. Creating it makes no model request.
-2. Open **Contract**. Expand a claim to inspect **Given**, **Expect**, and **Checks**. Choose **Review Contract** for the exact committed inputs, runner and approval scope. In the demo, choose **Verify Baseline** to see the recorded violation.
+2. Open **Contract**. Expand a claim to inspect **Given**, **Expect**, and **Checks**. Choose **Review Contract** for the exact committed inputs and approval scope. In the demo, choose **Verify Baseline** to see the recorded violation.
 3. Choose **New Task**, select a Codex model and effort, and describe the repair. **Operations** shows the task, native requests, and direction controls. The execution log is a disclosure. Cockpit captures the result as a committed candidate and starts verification when the contract and runner permit it.
 4. Open **Changes** for the exact base-to-candidate diff and **Assurance** for independent results, provenance and acceptance. **Review Acceptance** opens an explicit review of the eligible revision. **Export** saves its evidence locally.
 
@@ -78,11 +78,12 @@ Connections start at committed `HEAD` and automatically follow fast-forward comm
 
 ## Execution and recovery
 
+- **Setup** checks Codex against the pinned version, starts, stops or recreates the Docker runner, and builds each project’s verifier image. Recreating the runner deletes its VM and all its images. Each state names its next action.
 - Up to four tasks can execute or verify at once. Excess work queues. Each coding task retains its chosen model and effort for follow-up turns.
 - Codex runs through its official app-server and a checked native permissions profile. Unsupported confinement blocks launch. Requests that would widen the sandbox are displayed but cannot be approved in v0.1.
-- Docker is the default behavior runner. Changing the runner requires contract adoption again. Host execution requires a separate confirmation showing the full candidate SHA; there is no silent fallback.
+- Verification always runs in the Docker runner. Cockpit has no host runner and no fallback to host execution.
 - Closing the browser leaves the local service running. Keep its terminal process alive. Stopping or crashing the service marks unfinished work interrupted on restart. Inspect previous processes and the preserved workspace before confirming recovery; Cockpit never replays uncertain actions or approvals.
-- Restart and cancellation discard queued verification requests, including host consent. Canceling a queued check returns the task to its prior review or accepted state with its captured candidate. Recovery can restore a proven committed Cockpit checkpoint without committing partial workspace edits or rerunning checks. An unproven workspace HEAD requires manual Git inspection; older captures interrupted before their durable ref was created may need this inspection too.
+- Restart and cancellation discard queued verification requests. Canceling a queued check returns the task to its prior review or accepted state with its captured candidate. Recovery can restore a proven committed Cockpit checkpoint without committing partial workspace edits or rerunning checks. An unproven workspace HEAD requires manual Git inspection; older captures interrupted before their durable ref was created may need this inspection too.
 - Settled tasks can be archived. You may explicitly remove an archived, clean task worktree. Changed, untracked or ignored files block removal. Captured candidate refs and evidence remain available afterward.
 - A data directory belongs to one running Cockpit process. Stop that process before starting another against the same directory.
 
@@ -93,7 +94,6 @@ The default private state directory is `~/Library/Application Support/Hypertrial
 | Variable | Purpose |
 | --- | --- |
 | `MENTAT_BIN` | Bridge-enabled Mentat executable; defaults to `mentat` on `PATH`. |
-| `MENTAT_DOCKER_CONTEXT` | Optional Docker context passed explicitly to Mentat; does not change your default context. |
 | `COCKPIT_DATA_DIR` | Private local state directory. |
 | `PORT` | Loopback service port; defaults to `4310`. |
 | `COCKPIT_ORIGIN` | Exact browser origin; normally inferred from `PORT`, or set to `http://127.0.0.1:5173` by the development script. |
@@ -116,11 +116,9 @@ pnpm build
 pnpm smoke
 # Uses the signed-in Codex account and spends model credits; requires Terra availability.
 pnpm smoke:live
-# Check the default Docker runner after preparing the pinned image.
-pnpm exec tsx scripts/smoke.mts --docker
 ```
 
-The smoke uses a disposable repository. By default it explicitly consents to host verification; `--docker` uses Docker. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat has its own `scripts/verify` gate and a separate protected Linux proof-checker gate, `scripts/verify-worker`.
+The smoke uses a disposable repository. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat has its own `scripts/verify` gate and a separate protected Linux proof-checker gate, `scripts/verify-worker`.
 
 ## v0.1 boundaries
 

@@ -11,7 +11,7 @@ export async function createDemo(dataDir: string) {
     claims: [{ id: 'clamp', statement: 'Map integer inputs to 0 through 2 and preserve values already in range.', assumptions: ['Inputs are integers from -3 through 3.'] }],
     formal: [{ id: 'clamp-model', claim: 'clamp', engine: 'z3', source: 'clamp.smt2', expected: 'unsat', counterexample: 'counterexample.smt2' }],
     behavior: [{ id: 'clamp-cli', claim: 'clamp', argv: ['/bin/sh', '{checks}/check.sh'], artifacts: ['counterexample.txt'] }],
-    docker_image: 'alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412', allow_host: true,
+    docker_image: 'alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412',
   };
   await writeFile(join(repo, '.mentat/contract.json'), JSON.stringify(contract, null, 2) + '\n');
   await writeFile(join(repo, '.mentat/clamp.smt2'), '(declare-const x Int)\n(assert (and (<= (- 3) x) (<= x 3)))\n(define-fun clamp ((n Int)) Int (ite (< n 0) 0 (ite (> n 2) 2 n)))\n');

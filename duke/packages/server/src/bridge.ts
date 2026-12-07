@@ -14,7 +14,8 @@ export function readMentatPin(): MentatPin {
   return pin.data;
 }
 /** A definite Mentat refusal. Its code distinguishes it from a lost reply. */
-export class MentatError extends Error { constructor(message: string, public code: string) { super(message); } }
+// A runner or image `conflict` names the operation already in progress.
+export class MentatError extends Error { constructor(message: string, public code: string, public operationId?: string) { super(message); } }
 /** The request was never written to Mentat, so Mentat cannot have recorded it. */
 export class MentatNotSent extends Error {}
 
@@ -31,7 +32,7 @@ export class MentatBridge extends EventEmitter {
   // Bytes of the unfinished frame, counted once per chunk and once per consumed line.
   private pendingBytes = 0;
   private closed = false;
-  constructor(private bin: string, private state: string, private dockerContext?: string, private pin: () => MentatPin = readMentatPin) { super(); }
+  constructor(private bin: string, private state: string, private pin: () => MentatPin = readMentatPin) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (this.closed) throw new MentatNotSent('Mentat bridge is closed.');
     if (!this.ready) {
@@ -46,7 +47,7 @@ export class MentatBridge extends EventEmitter {
   }
   private async connect() {
     const pin = this.pin();
-    const child = spawn(this.bin, ['--state', this.state, ...(this.dockerContext ? ['--docker-context', this.dockerContext] : []), 'bridge', '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8' } });
+    const child = spawn(this.bin, ['--state', this.state, 'bridge', '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8' } });
     this.process = child; this.buffer = ''; this.pendingBytes = 0;
     child.stdout.setEncoding('utf8'); child.stderr.resume();
     child.stdout.on('data', (chunk: string) => {
@@ -72,7 +73,7 @@ export class MentatBridge extends EventEmitter {
           }
           if (!('result' in message) && !message.error) throw new Error('Unexpected Mentat response');
           clearTimeout(pending.timer); this.pending.delete(message.id);
-          if (message.error) pending.reject(new MentatError(String(message.error.message || 'Mentat request failed'), String(message.error.code))); else pending.resolve(message.result);
+          if (message.error) pending.reject(new MentatError(String(message.error.message || 'Mentat request failed'), String(message.error.code), typeof message.error.operationId === 'string' ? message.error.operationId : undefined)); else pending.resolve(message.result);
         } catch { if (this.process === child) this.fail(new Error('Mentat sent malformed or unexpected protocol data')); return; }
       }
       if (this.pendingBytes > MAX_FRAME_BYTES) this.fail(new Error('Mentat protocol frame exceeds 1 MiB'));
@@ -87,8 +88,8 @@ export class MentatBridge extends EventEmitter {
       let hello: { instanceId: string; mentat: MentatPin };
       try { hello = validateBridgeResult('initialize', response); }
       catch { throw new Error('Mentat bridge returned an invalid protocol 2 initialize response. Install the paired Mentat build.'); }
-      if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest) {
-        throw new Error(`Mentat bridge is not the paired build. Cockpit is pinned to Mentat ${pin.version} (${pin.packageDigest}), but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}). Install the paired Mentat build or repin with scripts/pair-mentat.mjs.`);
+      if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest || hello.mentat.codex !== pin.codex) {
+        throw new Error(`Mentat bridge is not the paired build. Cockpit is pinned to Mentat ${pin.version} (${pin.packageDigest}) with Codex ${pin.codex}, but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}) with Codex ${hello.mentat.codex}. Install the paired Mentat build or repin with scripts/pair-mentat.mjs.`);
       }
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization.');
       this.emit('connected');

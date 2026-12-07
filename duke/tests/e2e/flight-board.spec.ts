@@ -124,7 +124,7 @@ test('direction and interrupt remain explicit actions and preserve failed input'
 // Emulate server events and responses; no native process or verification runs.
 async function liveFixture(page: Page, initialStatus: string) {
   let currentTask = { ...task, status: initialStatus };
-  let currentProject = { ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract, runner: 'host' } };
+  let currentProject = { ...snapshot.projects[0], contract: { ...snapshot.projects[0].contract } };
   const calls: string[] = [];
   await page.addInitScript(() => {
     class FakeEvents {
@@ -152,9 +152,8 @@ async function liveFixture(page: Page, initialStatus: string) {
   });
   return {
     calls,
-    async update(next: { status?: string; candidateRevision?: string; runner?: string }) {
+    async update(next: { status?: string; candidateRevision?: string }) {
       currentTask = { ...currentTask, ...(next.status ? { status: next.status } : {}), ...(next.candidateRevision ? { candidateRevision: next.candidateRevision } : {}) };
-      if (next.runner) currentProject = { ...currentProject, contract: { ...currentProject.contract, runner: next.runner } };
       await page.evaluate(() => (window as any).__fixtureEvents.onmessage());
     },
   };
@@ -175,18 +174,6 @@ test('cancel queued work and acknowledge an active interrupt until terminal upda
   await fixture.update({ status: 'interrupted' });
   await expect(page.getByRole('button', { name: 'Recover Task' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Interrupt Request Sent' })).toHaveCount(0);
-});
-
-test('host verification consent closes when the candidate changes', async ({ page }) => {
-  const fixture = await liveFixture(page, 'review');
-  await page.goto('/tasks/t1?tab=evidence');
-  await page.getByRole('button', { name: 'Verify Candidate' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Run Checks on This Host?' });
-  await expect(dialog.getByText(task.candidateRevision, { exact: true })).toBeVisible();
-  await fixture.update({ candidateRevision: 'e'.repeat(40) });
-  await expect(dialog).toBeHidden();
-  await expect(page.getByText('The candidate or runner changed. Review the current revision again.')).toBeVisible();
-  expect(fixture.calls).toEqual([]);
 });
 
 test('an older task can still verify while the new project base needs approval', async ({ page }) => {

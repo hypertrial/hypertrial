@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { decisionPrepareSchema, validateBridgeResult } from '../../packages/contracts/src/index.js';
 
-const scope = { repo: '/repo', base: 'a'.repeat(40), runner: 'docker', contract_digest: 'b'.repeat(64) };
+const scope = { repo: '/repo', base: 'a'.repeat(40), contract_digest: 'b'.repeat(64) };
 const evaluation = { runId: 'c'.repeat(32), manifest: 'd'.repeat(64), revision: 'e'.repeat(40), scope, approval: { ...scope, approved_at: '2026-11-26T00:00:00Z' } };
 const digest = 'f'.repeat(64);
 const entry = { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2026-11-26T00:00:00Z', kind: 'review', subject: evaluation, subjectDigest: digest, choice: 'defer', reason: 'Review later', requestId: 'request-1', actor: 'cockpit_local_operator' };
 const review = { token: 'x'.repeat(32), kind: 'review', subject: evaluation, subjectDigest: digest, choice: 'defer', detail: 'Defer this evaluation', expiresAt: '2026-11-26T00:05:00Z' };
-const hello = { protocol: 2, instanceId: 'instance', mentat: { version: '0.2.0', packageDigest: 'a'.repeat(64) } };
+const hello = { protocol: 2, instanceId: 'instance', mentat: { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.174.0' } };
 
 describe('decision bridge contract', () => {
   it('accepts v2 decision reviews, journal entries and the initialize result', () => {

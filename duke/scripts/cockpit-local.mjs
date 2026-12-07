@@ -14,6 +14,7 @@ const fail = (message) => { throw new Error(message); };
 const absolute = (value, label) => { if (!value || !isAbsolute(value)) fail(`${label} must be an absolute path`); return value; };
 const canonical = (value, label) => realpathSync(absolute(value, label));
 const contained = (child, parent) => child === parent || child.startsWith(parent + sep);
+const pairedCodex = () => JSON.parse(readFileSync(join(cockpit, 'mentat-pair.json'), 'utf8')).codex;
 function privateDir(path) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const st = lstatSync(path);
@@ -30,12 +31,12 @@ function source(path, commit, tree, lock, lockHash) {
 function validateManifest(m) {
   const sha = (s, n) => typeof s === 'string' && new RegExp(`^[0-9a-f]{${n}}$`).test(s);
   if (m?.schemaVersion !== 1 || m.status !== 'private-prerelease' || !sha(m.cockpit?.commit, 40) || !sha(m.cockpit?.tree, 40) || !sha(m.cockpit?.pnpmLockSha256, 64) || !sha(m.mentat?.sourceCommit, 40) || !sha(m.mentat?.sourceTree, 40) || !sha(m.mentat?.uvLockSha256, 64) || !sha(m.mentat?.wheelSha256, 64) || typeof m.mentat?.wheel !== 'string' || basename(m.mentat.wheel) !== m.mentat.wheel || !m.mentat.wheel.endsWith('.whl') || !['node', 'pnpm', 'python', 'codex'].every(k => /^\d+\.\d+\.\d+$/.test(m.runtime?.[k]))) fail('Invalid release manifest');
-  if (m.runtime.codex !== '0.159.0') fail('Codex must be 0.159.0 for every profile');
+  if (m.runtime.codex !== pairedCodex()) fail(`Codex must be ${pairedCodex()} for every profile`);
 }
 function identities(m, mentat) {
   source(cockpit, m.cockpit.commit, m.cockpit.tree, 'pnpm-lock.yaml', m.cockpit.pnpmLockSha256);
   source(mentat, m.mentat.sourceCommit, m.mentat.sourceTree, 'uv.lock', m.mentat.uvLockSha256);
-  if (process.versions.node !== m.runtime.node || run('pnpm', ['--version'], cockpit) !== m.runtime.pnpm || run('codex', ['--version'], cockpit) !== `codex-cli ${m.runtime.codex}`) fail('Node, pnpm or Codex version mismatch');
+  if (process.versions.node !== m.runtime.node || run('pnpm', ['--version'], cockpit) !== m.runtime.pnpm || run('codex', ['--version'], cockpit) !== `codex-cli ${pairedCodex()}`) fail('Node, pnpm or Codex version mismatch');
 }
 function args(argv, allowed) {
   const out = {};
@@ -70,9 +71,7 @@ function setup(options) {
   const repo = repoPath(options['--repo']);
   const requestedProfile = absolute(options['--profile'] || defaultProfile, 'Profile');
   const port = options['--port'] || '4310';
-  const context = options['--docker-context'] || 'colima-mentat';
   if (!/^[1-9]\d*$/.test(port) || Number(port) > 65535) fail('Invalid port');
-  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(context)) fail('Invalid Docker context');
   const wheelBytes = readFileSync(wheel);
   if (basename(wheel) !== m.mentat.wheel || hash(wheelBytes) !== m.mentat.wheelSha256) fail('Wheel filename or SHA-256 mismatch');
   identities(m, mentat);
@@ -104,7 +103,7 @@ function setup(options) {
     identities(m, mentat);
     if (!statSync(join(webDist, 'index.html')).isFile()) fail('Built application is missing index.html');
     const buildSha256 = buildHash(webDist);
-    const data = { buildSha256, schemaVersion: 1, manifestBytes: manifestBytes.toString('base64'), manifestSha256: digest, cockpit, mentat, repo, state, env, port, context };
+    const data = { buildSha256, schemaVersion: 1, manifestBytes: manifestBytes.toString('base64'), manifestSha256: digest, cockpit, mentat, repo, state, env, port };
     const temp = join(profile, `.profile-${randomBytes(8).toString('hex')}`);
     try { writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600, flag: 'wx' }); renameSync(temp, file); } finally { rmSync(temp, { force: true }); }
   } catch (error) { rmSync(env, { recursive: true, force: true }); throw error; }
@@ -119,7 +118,7 @@ function up(options) {
   if (hash(bytes) !== p.manifestSha256) fail('Profile manifest digest mismatch');
   p.manifest = JSON.parse(bytes.toString('utf8'));
   validateManifest(p.manifest);
-  if (p.schemaVersion !== 1 || p.cockpit !== cockpit || dirname(p.env) !== join(profile, 'environments') || !new RegExp(`^${p.manifestSha256}-[0-9a-f]{16}$`).test(basename(p.env)) || p.state !== join(profile, 'state', p.manifestSha256) || !/^[1-9]\d*$/.test(p.port) || Number(p.port) > 65535 || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(p.context)) fail('Invalid profile');
+  if (p.schemaVersion !== 1 || p.cockpit !== cockpit || dirname(p.env) !== join(profile, 'environments') || !new RegExp(`^${p.manifestSha256}-[0-9a-f]{16}$`).test(basename(p.env)) || p.state !== join(profile, 'state', p.manifestSha256) || !/^[1-9]\d*$/.test(p.port) || Number(p.port) > 65535) fail('Invalid profile');
   privateDir(join(profile, 'state')); privateDir(p.state); privateDir(join(profile, 'environments')); privateDir(p.env);
   if (repoPath(p.repo) !== p.repo || canonical(p.mentat, 'Mentat source') !== p.mentat) fail('Profile path changed');
   identities(p.manifest, p.mentat);
@@ -127,14 +126,14 @@ function up(options) {
   const webDist = join(p.env, 'web');
   run('uv', ['pip', 'check', '--python', python], p.mentat, { UV_PYTHON_DOWNLOADS: 'never' });
   if (run(python, ['--version'], cockpit) !== `Python ${p.manifest.runtime.python}` || !statSync(join(p.env, 'bin/mentat')).isFile() || !statSync(join(webDist, 'index.html')).isFile() || buildHash(webDist) !== p.buildSha256 || !existsSync(join(cockpit, 'node_modules/.bin/tsx'))) fail('Installation or build missing; rerun setup');
-  const child = spawn(process.execPath, ['--import', 'tsx', 'packages/server/src/index.ts'], { cwd: cockpit, stdio: 'inherit', env: { ...process.env, MENTAT_BIN: join(p.env, 'bin/mentat'), MENTAT_DOCKER_CONTEXT: p.context, COCKPIT_DATA_DIR: p.state, COCKPIT_WEB_DIST: webDist, COCKPIT_OPEN_REPO: p.repo, PORT: p.port, COCKPIT_ORIGIN: `http://127.0.0.1:${p.port}` } });
+  const child = spawn(process.execPath, ['--import', 'tsx', 'packages/server/src/index.ts'], { cwd: cockpit, stdio: 'inherit', env: { ...process.env, MENTAT_BIN: join(p.env, 'bin/mentat'), COCKPIT_DATA_DIR: p.state, COCKPIT_WEB_DIST: webDist, COCKPIT_OPEN_REPO: p.repo, PORT: p.port, COCKPIT_ORIGIN: `http://127.0.0.1:${p.port}` } });
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));
   child.on('error', error => { console.error(`cockpit-local: ${error.message}`); process.exitCode = 1; });
   child.on('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exitCode = code ?? 1; });
 }
 try {
   const [command, ...argv] = process.argv.slice(2);
-  if (command === 'setup') setup(args(argv, ['--manifest', '--wheel', '--mentat-source', '--repo', '--profile', '--docker-context', '--port']));
+  if (command === 'setup') setup(args(argv, ['--manifest', '--wheel', '--mentat-source', '--repo', '--profile', '--port']));
   else if (command === 'up') up(args(argv, ['--profile']));
-  else fail('Usage: cockpit-local.mjs setup --manifest <path> --wheel <path> --mentat-source <path> --repo <path> [--profile <path>] [--docker-context <name>] [--port <port>] | up [--profile <path>]');
+  else fail('Usage: cockpit-local.mjs setup --manifest <path> --wheel <path> --mentat-source <path> --repo <path> [--profile <path>] [--port <port>] | up [--profile <path>]');
 } catch (error) { console.error(`cockpit-local: ${error.message}${error.stderr ? `\n${error.stderr}` : ''}`); process.exitCode = 1; }
