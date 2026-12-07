@@ -16,6 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
+from typing import Protocol
 
 import typer
 
@@ -35,6 +36,8 @@ _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _CONFIG = ".mentat/workspace.json"
 _SNAPSHOT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false")
 _DRAIN_SECONDS = 30
+# A run directory name: no leading dot or hyphen, so "." and ".." can never name it.
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
 _MAX_FILE_BYTES = 5 * 1024 * 1024
 _MAX_CAPTURE_BYTES = 256 * 1024 * 1024
 _MAX_CAPTURE_ENTRIES = 16_384
@@ -506,8 +509,19 @@ def _working_config(toplevel: Path) -> dict:
     return validate_config(json.loads(path.read_text()))
 
 
+class Progress(Protocol):
+    """Where a run is, for a caller that records it. Its calls never change the run."""
+
+    def phase(self, name: str) -> None: ...
+
+    def attach(self, store: Store, meter: _CostCap) -> None: ...
+
+
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
-             backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
+             backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False,
+             run_id: str | None = None, progress: Progress | None = None) -> int:
+    if progress is not None:
+        progress.phase("preflight")
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
@@ -516,6 +530,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         raise ValueError(f"--state must be outside the repository; choose a directory outside {toplevel}")
     if whole_repo and audit_scope is None:
         raise ValueError("--whole-repo requires --audit-scope")
+    if run_id is not None and _RUN_ID.fullmatch(run_id) is None:
+        raise ValueError("run_id must be 1 to 128 letters, digits, '.', '_', '~' or '-', starting with a letter or digit")
     if backend == "codex":  # the one check before the snapshot; the API key is neither read nor required
         try:
             codex_ready()
@@ -527,12 +543,16 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     # Before the snapshot, so a missing runner or image spends nothing on model calls. RunnerError is a ValueError.
     runner_ready(_working_config(toplevel))
     project = hashlib.sha256(str(toplevel).encode()).hexdigest()[:16]
-    request_id = f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+    request_id = run_id or f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
     cache = _private_tree(root, "local", project)
     with local_retention.locked(cache):
+        if os.path.lexists(cache / "runs" / request_id):  # the failure cleanup below would remove its evidence
+            raise ValueError("a run directory with this run_id already exists")
         run = local_retention.admit(cache, request_id, keep=keep_snapshot, toplevel=toplevel)
     try:
+        if progress is not None:
+            progress.phase("snapshot")
         repo = private_directory(run / "repo")
         store = private_store(run / "state", repo)
         snapshot = _snapshot(toplevel, repo, seconds)
@@ -585,6 +605,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
         nonlocal composition_written
+        if progress is not None:
+            progress.phase("report")
         limit = [("spend", "ChatGPT plan usage or rate limit reached; no further model calls were made")] if meter.plan_limited else []
         with local_retention.locked(cache):
             written = _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
@@ -634,10 +656,14 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                                   mapping_share_spent=meter.mapping_share_spent,
                                   **({"audit_scope": scope, "audit_selection": "whole-repo" if whole_repo else "scoped"}
                                      if scope is not None else {}))
+        if progress is not None:
+            progress.attach(store, meter)
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()
         feedback = _deliver(coordinator, messages, done) if messages else None
+        if progress is not None:
+            progress.phase("session")
         try:
             result = coordinator.run()
             finished = coordinator.clock()  # the time limit is judged when the run ended, not after the drain
@@ -788,11 +814,14 @@ def _describe(exc: BaseException) -> str:
 
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
-        backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
-    """Analyze the current repository and return the process exit code. Codex runs have no cost cap."""
+        backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False,
+        run_id: str | None = None, progress: Progress | None = None) -> int:
+    """Analyze the current repository and return the process exit code. Codex runs have no cost cap.
+    run_id names the run directory (default: a generated local-... id); progress records the phases."""
     try:
         return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
-                        backend=backend, audit_scope=audit_scope, whole_repo=whole_repo)
+                        backend=backend, audit_scope=audit_scope, whole_repo=whole_repo,
+                        run_id=run_id, progress=progress)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

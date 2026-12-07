@@ -27,6 +27,7 @@ from mentat import local_command, local_report, report_html
 from mentat.autonomy_cli import private_store
 from mentat.autonomy_config import MODEL, default_config, validate_config
 from mentat.autonomy_policy import pin_local_trial_policy
+from mentat.autonomy_state import Store
 from mentat.cli import app
 
 KEY = "sk-local-fixture-0123456789"
@@ -2309,3 +2310,67 @@ def test_omitted_question_remains_recognized_across_fresh_sessions(
     assert not any(gap['source'] == 'unknown_answer' for gap in second['gaps'])
     (second_db,) = set(state.rglob('state.db')) - before
     assert feedback_consumed_in({second_db})
+
+
+AUDIT_RUN_ID = "audit-" + "0" * 32
+
+
+class RecordingProgress:
+    def __init__(self):
+        self.events = []
+        self.attached = []
+
+    def phase(self, name):
+        self.events.append(name)
+
+    def attach(self, store, meter):
+        self.events.append("attach")
+        self.attached.append((store, meter))
+
+
+def test_run_id_names_the_run_directory(project, home, tmp_path, monkeypatch):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID)
+    assert [run.name for run in (state / "local").glob("*/runs/*")] == [AUDIT_RUN_ID]
+
+
+def test_without_progress_the_run_id_is_generated_as_before(project, home, tmp_path, monkeypatch):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    local_command.run(state, cost_cap=2.0, seconds=1800, progress=None)
+    (run,) = (state / "local").glob("*/runs/*")
+    assert re.fullmatch(r"local-\d{8}T\d{6}Z-[0-9a-f]{6}", run.name)
+
+
+@pytest.mark.parametrize("run_id", ["", ".", "..", "../escape", "a/b", "-option", "has space", "a" * 129])
+def test_unsafe_run_id_is_refused_before_anything_is_created(project, home, tmp_path, monkeypatch, capsys, run_id):
+    agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    code = local_command.run(state, cost_cap=2.0, seconds=1800, run_id=run_id)
+    assert code == 2
+    assert "run_id must be" in capsys.readouterr().err
+    assert agent.calls == 0
+    assert not state.exists()
+
+
+def test_existing_run_directory_is_refused_and_never_removed(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID) in (0, 3)
+    (run,) = (state / "local").glob("*/runs/*")
+    (run / "marker").write_text("evidence")
+    capsys.readouterr()
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID) == 2
+    assert "a run directory with this run_id already exists" in capsys.readouterr().err
+    assert (run / "marker").read_text() == "evidence"
+
+
+def test_progress_reports_phases_in_order_and_attaches_once(project, home, tmp_path, monkeypatch):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    progress = RecordingProgress()
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, progress=progress)
+    assert progress.events == ["preflight", "snapshot", "attach", "session", "report"]
+    ((store, meter),) = progress.attached
+    assert isinstance(store, Store)
+    assert isinstance(meter, local_command._CostCap)
