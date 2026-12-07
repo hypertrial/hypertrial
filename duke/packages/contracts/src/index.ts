@@ -40,7 +40,7 @@ export interface RunnerStatus { state: 'missing' | 'stopped' | 'running' | 'drif
 export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; codex: { required: string; found: string | null; login: boolean; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; operations?: { runner?: string; image?: { operationId: string; repo: string } } }
 export interface ImageBuildResult { imageId: string; dockerfileSha256: string; revision: string; logTail: string }
 // Runner and image operations report progress through operation.get; `result` is method-specific.
-export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string }
+export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string; next?: NextAction }
 export interface AttentionItem { id: string; taskId?: string; projectId: string; title: string; detail: string; kind: 'permission' | 'violation' | 'incomplete' | 'interrupted' | 'unconfigured' | 'review'; severity: 'high' | 'medium' | 'low'; createdAt: string }
 export type MentatResource = 'jobs' | 'findings' | 'evidence';
 export type MentatSession = { status:'not-configured' | 'unavailable'; detail:string } | { status:'available'; snapshotId:string; serverId:string; storeId:string; sessionId:string|null; observedAt:number; revision:string|null; base:string|null; lifecycle:string; controller:string; freshness:string; counts:Record<MentatResource,number>; expiresAt:number };
@@ -78,7 +78,7 @@ export interface AuditEvents { events: AuditEvent[]; next: number; done: boolean
 export interface AuditApproval { requestId: string; entryDigest: string; subjectDigest: string }
 export interface AuditSnapshot { auditId: string; workspaceId: string; status: AuditStatus; createdAt: string; startedAt?: string; finishedAt?: string; seconds: number; phase: AuditPhase | null; jobs: AuditJob[]; usage: AuditUsage | null; exit?: AuditExit; exitCode?: number; compositionDigest?: string; error?: string; logTail?: string; approval: AuditApproval }
 export interface AuditRuleDecision { status: 'none' | 'approve' | 'suggest' | 'unresolved'; entry?: DecisionEntry }
-export interface AuditRule { obligationId: string; requirementId: string; statement: string; source: string; components: string[]; status: 'pass' | 'violation' | 'incomplete'; gaps: Record<string, unknown>[]; checks: { command: string[]; status: string }[]; decision: AuditRuleDecision }
+export interface AuditRule { obligationId: string; requirementId: string; statement: string; source: string; components: string[]; status: 'pass' | 'violation' | 'incomplete'; gaps: Record<string, unknown>[]; checks: { command: string[]; status: string }[]; decision: AuditRuleDecision; unknownDecision?: { requestId: string } }
 export interface AuditResult { auditId: string; compositionDigest: string; scopeDigest: string; sourceRevision: string; checkpoint: string; exitCode: number; rules: AuditRule[] }
 export interface AuditList { audits: AuditSnapshot[] }
 export const baselineScopeSchema =z.object({ base: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/), digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
