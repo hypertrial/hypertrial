@@ -142,7 +142,7 @@ function ScopeStatus({ scope, onReviewScope }: { scope: ScopeState; onReviewScop
     {scope.unknownDecision && <p>A scope decision has an unknown outcome. Check it before reviewing the scope again.</p>}
     <button className="button primary" disabled={!!scope.unknownDecision} onClick={onReviewScope}>Review Scope</button>
   </div>;
-  return <div className="scope-status" role="status"><p>Approval is unavailable for this scope. Save the scope again.</p></div>;
+  return <div className="scope-status" role="status"><p>Approval is unavailable for this scope{scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the scope again.</p></div>;
 }
 
 interface ObligationDraft { id: string; requirementId: string; statement: string; source: string; components: string; dependsOn: string; assumptions: string[]; checks: string[]; witness: string; exitCode: string; stdoutLine: string }

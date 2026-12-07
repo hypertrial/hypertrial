@@ -54,3 +54,11 @@ describe('S1 bridge fixture', () => {
     expect(auditStartParamsSchema.safeParse({ ...examples.auditStartRequest.params, seconds: true }).success).toBe(false);
   });
 });
+
+describe('S1 scope.get shapes Mentat returns', () => {
+  // Found in the live acceptance run: an unsaved scope reports why approval is unavailable.
+  it('accepts an unavailable approval with its detail', () => {
+    const empty = { status: 'empty', approval: { status: 'unavailable', detail: 'Save the scope before approving it' } };
+    expect(validateBridgeResult('scope.get', empty)).toEqual(empty);
+  });
+});

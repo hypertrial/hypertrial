@@ -64,7 +64,7 @@ export interface ScopeWitness { command: string[]; exit_code: number; stdout_lin
 export interface ScopeObligation { id: string; requirement_id: string; statement: string; source: string; components: string[]; depends_on: string[]; assumptions: string[]; checks: string[][]; witness?: ScopeWitness }
 export interface ScopeManifest { version: 1; notes_path: string; components: ScopeComponent[]; obligations: ScopeObligation[] }
 export interface ScopeFas { records: number; areas: number }
-export interface ScopeApprovalState { status: 'approved' | 'needs-approval' | 'unavailable'; subject?: ScopeApprovalSubject; subjectDigest?: string; entry?: DecisionEntry }
+export interface ScopeApprovalState { status: 'approved' | 'needs-approval' | 'unavailable'; subject?: ScopeApprovalSubject; subjectDigest?: string; entry?: DecisionEntry; detail?: string }
 export interface ScopeSnapshot { status: 'empty' | 'saved' | 'stale'; summary?: string; plan?: string[][]; manifest?: ScopeManifest; scopeDigest?: string; revision?: string; fas?: ScopeFas; approval: ScopeApprovalState; detail?: string }
 export type ScopeSaveResult = { status: 'saved'; scopeDigest: string; revision: string; committed: boolean; fas: ScopeFas; subjectDigest: string } | { status: 'invalid'; errors: string[] };
 export type AuditStatus = 'queued' | 'running' | 'cancel_requested' | 'completed' | 'failed' | 'canceled' | 'interrupted';
@@ -178,7 +178,7 @@ const scopeObligationSchema = z.object({ id: labelSchema, requirement_id: uuidSc
 export const scopeManifestSchema = z.object({ version: z.literal(1), notes_path: z.string().regex(/^openspec\/specs\/[^/]+\/spec\.md$/), components: z.array(z.object({ id: labelSchema, paths: z.array(z.string().min(1)).min(1) }).strict()), obligations: z.array(scopeObligationSchema) }).strict();
 const scopeFasSchema = z.object({ records: z.number().int().min(0), areas: z.number().int().min(0).max(6) }).strict();
 export const scopeSaveParamsSchema = z.object({ workspaceId: uuidSchema, summary: oneLineSchema, plan: z.array(argvSchema).min(1).max(32), manifest: scopeManifestSchema }).strict();
-const scopeApprovalStateSchema = z.object({ status: z.enum(['approved', 'needs-approval', 'unavailable']), subject: scopeApprovalSubjectSchema.optional(), subjectDigest: sha256Schema.optional(), entry: decisionEntrySchema.optional() }).strict()
+const scopeApprovalStateSchema = z.object({ status: z.enum(['approved', 'needs-approval', 'unavailable']), subject: scopeApprovalSubjectSchema.optional(), subjectDigest: sha256Schema.optional(), entry: decisionEntrySchema.optional(), detail: z.string().max(2000).optional() }).strict()
   .refine(value => value.status === 'approved' ? !!value.entry : !value.entry, { message: 'Scope approval state is inconsistent.' });
 const scopeGetSchema = z.object({ status: z.enum(['empty', 'saved', 'stale']), summary: oneLineSchema.optional(), plan: z.array(argvSchema).min(1).max(32).optional(), manifest: scopeManifestSchema.optional(), scopeDigest: sha256Schema.optional(), revision: revisionSchema.optional(), fas: scopeFasSchema.optional(), approval: scopeApprovalStateSchema, detail: z.string().optional() }).strict();
 const scopeSaveResultSchema = z.union([
