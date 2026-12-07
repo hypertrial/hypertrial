@@ -72,7 +72,7 @@ Errors from Mentat are classified as follows. Definite refusals (`invalid_reques
 
 Operation status is `running|completed|failed|incomplete|cancel_requested|interrupted|canceled`. A completed verification with an evidenced violation is an operation `completed` with assurance `fail`, not an infrastructure failure. A cancellation not known to have stopped all checks cannot become `canceled`. `operation.updated` notification params are the operation snapshot. Decision tokens are single-use and owned by Mentat. Native human provenance is `duke_local_operator`; it is a local authenticated-session assertion, not cryptographic proof of human identity.
 
-Duke requires a protocol 2 `initialize` response whose `mentat.version`, `mentat.packageDigest` and `mentat.codex` equal the committed `mentat-pair.json` (`version`, `packageDigest` and `codex`). Any mismatch stops the bridge before Duke calls another method. `scripts/pair-mentat.mjs` writes that file from an installed Mentat build; until a build is paired it holds `UNPINNED` values and the bridge refuses to start.
+Duke requires a protocol 2 `initialize` response whose `mentat.version`, `mentat.packageDigest` and `mentat.codex` equal the identity Duke expects. In a source checkout that is the in-tree build's `mentat --version --json`; in a release it is the manifest's `mentat.identity`, passed to the server as `DUKE_MENTAT_IDENTITY`. Where both exist they must agree. Any mismatch stops the bridge before Duke calls another method.
 
 ## Mentat session monitoring
 

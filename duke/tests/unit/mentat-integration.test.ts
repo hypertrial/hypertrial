@@ -3,9 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DukeService } from '../../packages/server/src/service';
-import { MentatBridge } from '../../packages/server/src/bridge';
+import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
-import { mentatIdentity } from '../../scripts/pair-mentat.mjs';
 import type { DecisionEvaluation } from '@hypertrial/contracts';
 
 class StubCodex {
@@ -18,13 +17,13 @@ class StubCodex {
 let service: DukeService | undefined, dir: string | undefined;
 afterEach(() => { service?.close(); service = undefined; if (dir) rmSync(dir, { recursive: true, force: true }); dir = undefined; StubCodex.instances = []; });
 
-// MENTAT_BIN must point to an installed bridge-enabled distribution, not a source checkout.
-describe.skipIf(!process.env.MENTAT_BIN)('installed Mentat clamp integration', () => {
+// Needs the Docker runner (colima-mentat-runner). Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
+// Runs the in-tree Mentat build unless MENTAT_BIN overrides it; the bridge checks either one against the in-tree identity.
+const bin = process.env.MENTAT_BIN || inTreeMentat;
+describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat clamp integration (DUKE_DOCKER_TESTS=1)', () => {
   it('rejects the buggy baseline and accepts only fresh evidence for the repaired revision', async () => {
     dir = mkdtempSync(join(tmpdir(), 'duke-real-mentat-'));
-    // Pairs with the MENTAT_BIN build in memory; mentat-pair.json stays untouched.
-    const bin = process.env.MENTAT_BIN!, pin = mentatIdentity(bin);
-    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient, bridge: new MentatBridge(bin, join(dir, 'assurance'), () => pin) });
+    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient });
     const s = service;
     const project = await s.demo();
     const approval = await s.prepareDecision({ kind: 'contract.approval', projectId: project.id });

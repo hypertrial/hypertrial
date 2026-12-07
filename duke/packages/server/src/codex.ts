@@ -7,7 +7,7 @@ import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import type { Model } from '@hypertrial/contracts';
-import { readMentatPin } from './bridge.js';
+import { expectedMentatPin } from './bridge.js';
 
 const exec = promisify(execFile);
 const MAX_OUTPUT = 12_000;
@@ -105,7 +105,7 @@ export class CodexClient {
   constructor(private options:Options) {}
   private static inspection?: {expires:number; value:Promise<CodexInspection>};
   static inspect(): Promise<CodexInspection> {
-    if (!this.inspection || this.inspection.expires <= Date.now()) this.inspection = {expires: Date.now() + 30_000, value: this.inspectUncached(readMentatPin().codex)};
+    if (!this.inspection || this.inspection.expires <= Date.now()) this.inspection = {expires: Date.now() + 30_000, value: this.inspectUncached(expectedMentatPin().codex)};
     return this.inspection.value;
   }
   private static async inspectUncached(expectedVersion: string): Promise<CodexInspection> {

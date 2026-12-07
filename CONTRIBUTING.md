@@ -20,7 +20,7 @@ inside its trusted verification environment:
 scripts/verify-worker
 ```
 
-`scripts/verify-docker` is required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner; `scripts/verify` skips them. Run it from the checkout while the runner is running:
+`scripts/verify-docker` is required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner, then Duke's Docker integration test (`duke/tests/unit/mentat-integration.test.ts`, enabled by `DUKE_DOCKER_TESTS=1`); `scripts/verify` skips them. Run it from the checkout while the runner is running:
 
 ```sh
 scripts/verify-docker

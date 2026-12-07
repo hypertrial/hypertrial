@@ -2,17 +2,16 @@ import { mkdtemp, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../packages/server/src/index.js';
-import { MentatBridge } from '../packages/server/src/bridge.js';
-import { mentatIdentity } from './pair-mentat.mjs';
+import { inTreeMentat } from '../packages/server/src/bridge.js';
 import type { PreparedDecision, Project, Snapshot, Task, TaskDetail } from '@hypertrial/contracts';
 
 const resumeIndex=process.argv.indexOf('--resume-data');
 if (resumeIndex>=0 && !process.argv[resumeIndex+1]) throw new Error('--resume-data requires a preserved smoke directory.');
 const dataDir = resumeIndex>=0 ? await realpath(process.argv[resumeIndex+1]) : await mkdtemp(join(tmpdir(), 'duke-live-smoke-'));
 const origin = 'http://127.0.0.1:4310';
-// Pairs with the MENTAT_BIN build in memory; mentat-pair.json stays untouched.
-const mentatBin = process.env.MENTAT_BIN || 'mentat', pin = mentatIdentity(mentatBin);
-const instance = createApp({ dataDir, origin, host: '127.0.0.1:4310', mentatBin, bridge: new MentatBridge(mentatBin, join(dataDir, 'assurance'), () => pin), launchToken: 'local-smoke-bootstrap-token' });
+// The in-tree Mentat build; the bridge refuses MENTAT_BIN unless it reports the in-tree identity.
+const mentatBin = process.env.MENTAT_BIN || inTreeMentat;
+const instance = createApp({ dataDir, origin, host: '127.0.0.1:4310', mentatBin, launchToken: 'local-smoke-bootstrap-token' });
 let cookie = '', csrf = '';
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const result = await instance.app.request('/api/v1' + path, { method, headers: { host: '127.0.0.1:4310', origin, cookie, 'x-csrf-token': csrf, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });

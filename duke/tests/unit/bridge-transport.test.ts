@@ -27,7 +27,7 @@ describe('Mentat bridge transport', () => {
   it('refuses a bridge whose Mentat digest differs from the pin, without calling any method', async () => {
     const marker = join(mkdtempSync(join(tmpdir(), 'duke-transport-marker-')), 'operational'); dirs.push(marker.replace(/\/operational$/, ''));
     const { bridge, spawned } = fixture({ ...hello, mentat: { ...pin, packageDigest: 'b'.repeat(64) } }, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called')`);
-    await expect(bridge.call('project.inspect')).rejects.toThrow(/not the paired build.*pinned to Mentat 0\.2\.0/);
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/not the paired build.*expects Mentat 0\.2\.0/);
     expect(existsSync(spawned)).toBe(true);
     expect(existsSync(marker)).toBe(false);
   });
@@ -40,9 +40,9 @@ describe('Mentat bridge transport', () => {
     await expect(bridge.call('project.inspect')).rejects.toThrow(/not the paired build.*Codex 0\.174\.0.*Codex 0\.173\.0/);
     expect(existsSync(spawned)).toBe(true);
   });
-  it('does not start a bridge when mentat-pair.json is unpinned', async () => {
-    const { bridge, spawned } = fixture(hello, ok, () => { throw new Error('mentat-pair.json does not pin a Mentat build.'); });
-    await expect(bridge.call('project.inspect')).rejects.toThrow(/does not pin a Mentat build/);
+  it('does not start a bridge when the expected Mentat identity is unavailable', async () => {
+    const { bridge, spawned } = fixture(hello, ok, () => { throw new Error('The in-tree Mentat build is missing at .venv/bin/mentat.'); });
+    await expect(bridge.call('project.inspect')).rejects.toThrow(/in-tree Mentat build is missing/);
     expect(existsSync(spawned)).toBe(false);
   });
   it.each([

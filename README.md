@@ -16,7 +16,7 @@ This repository holds Mentat at the root and Duke, the presentation app, in [`du
 
 - `scripts/verify-fast`: Mentat lint and claims check, then Duke typecheck and unit tests.
 - `scripts/verify`: Mentat lint, claims check and test suite, then `duke/scripts/verify` (Duke typecheck, tests, build and Playwright).
-- `scripts/verify-docker`: Mentat's Docker-runner tests only.
+- `scripts/verify-docker`: Mentat's Docker-runner tests, then Duke's Docker integration test (`DUKE_DOCKER_TESTS=1`).
 
 ## Install
 

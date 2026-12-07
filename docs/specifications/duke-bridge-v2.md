@@ -16,7 +16,7 @@ Duke and Mentat ship as an exact pair.
 - `version`: the package version.
 - `packageDigest`: the sha256 of every `*.py` file in the installed `mentat` package. Files are hashed in sorted relative-path order, and each one is framed as `path\0len\0bytes`, with `len` written as decimal ASCII.
 
-Duke pins `{version, packageDigest}` in its `mentat-pair.json` and refuses to start the bridge on any mismatch.
+Duke expects `{version, packageDigest, codex}`: the identity of the in-tree build in a source checkout, or the release manifest's `mentat.identity` in a release. It refuses to start the bridge on any mismatch.
 
 ## Wire contract
 

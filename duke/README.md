@@ -28,26 +28,25 @@ The installation's `Open Duke.command` starts its bundled Duke from the `duke/` 
 Prerequisites:
 
 - Node.js 24 or newer, pnpm 10, Git, and Python/uv for Mentat.
-- **Codex CLI** at the version pinned by the `codex` field of `mentat-pair.json`, installed and signed in with `codex login`. Duke checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
-- The Mentat wheel pinned by source revision and SHA-256 in the RC2 release manifest. Duke refuses any bridge that does not report the Mentat build pinned in `mentat-pair.json`; see [pairing](docs/mentat-pairing.md#current-pin).
+- **Codex CLI** at the version the Mentat build reports as `codex` (`.venv/bin/mentat --version --json` at the repository root), installed and signed in with `codex login`. Duke checks the inspected native protocol version and sandbox capabilities before allowing tasks to start.
 - A running Docker engine for the verification runner. **Setup** starts the runner and builds each project's image.
 
-From the Mentat source checkout identified in the [RC2 release packet](docs/private-release.md), set `MENTAT_WHEEL` and `MENTAT_ENV` to absolute paths. Set `MENTAT_WHEEL_SHA256` to `mentat.wheelSha256` from `release-pair.json`.
+From the repository root, create the Mentat environment that Duke runs and pairs with. Duke and Mentat share this commit, so no separate Mentat checkout or wheel is needed for development.
 
 ```sh
-printf '%s  %s\n' "$MENTAT_WHEEL_SHA256" "$MENTAT_WHEEL" | shasum -a 256 -c &&
-  UV_PROJECT_ENVIRONMENT="$MENTAT_ENV" uv sync --locked --no-dev --no-install-project --python 3.12 &&
-  uv pip install --python "$MENTAT_ENV/bin/python" --no-deps "$MENTAT_WHEEL" &&
-  export MENTAT_BIN="$MENTAT_ENV/bin/mentat"
+uv sync --locked
 ```
 
-From the Duke checkout, install and start the application with that executable selected.
+From `duke/`, install and start the application. No `MENTAT_BIN` is needed.
 
 ```sh
+cd duke
 pnpm install --frozen-lockfile
 pnpm build
 pnpm start
 ```
+
+Duke refuses any bridge that does not report the identity of the in-tree build; see [pairing](docs/mentat-pairing.md#current-pin). Set `MENTAT_BIN` only to override the executable, and the override must report the same identity.
 
 Open the **launch link printed in the terminal**, including its `#token=…` fragment. The link is single use and expires after two minutes. The browser removes the fragment before exchanging it for a local session. If the connection fails, use **Try Again** in the same tab. Restarting the service creates a new link. Use `127.0.0.1`, as printed; `localhost` is a different origin.
 
@@ -57,7 +56,7 @@ Before the guided demo, prepare its pinned image in Mentat’s dedicated `colima
 docker --context colima-mentat-runner pull alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
 ```
 
-For development, use the same `MENTAT_BIN` setting with `pnpm dev`. Vite serves the browser on port 5173 and proxies the API to the backend port from `PORT`, which defaults to 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
+`pnpm dev` runs the in-tree Mentat build. Vite serves the browser on port 5173 and proxies the API to the backend port from `PORT`, which defaults to 4310. Environment variables are read from the shell; `.env.example` is documentation, not an automatically loaded file.
 
 ## First workflow
 
@@ -93,7 +92,7 @@ The default private state directory is `~/Library/Application Support/Hypertrial
 
 | Variable | Purpose |
 | --- | --- |
-| `MENTAT_BIN` | Bridge-enabled Mentat executable; defaults to `mentat` on `PATH`. |
+| `MENTAT_BIN` | Optional Mentat executable override. Defaults to the in-tree build at `../.venv/bin/mentat`; it must report the same identity. |
 | `DUKE_DATA_DIR` | Private local state directory. |
 | `PORT` | Loopback service port; defaults to `4310`. |
 | `DUKE_ORIGIN` | Exact browser origin; normally inferred from `PORT`, or set to `http://127.0.0.1:5173` by the development script. |
@@ -118,6 +117,8 @@ pnpm smoke
 pnpm smoke:live
 ```
 
+The Docker integration test (`tests/unit/mentat-integration.test.ts`) runs only with `DUKE_DOCKER_TESTS=1`, as root `scripts/verify-docker` sets it.
+
 The smoke uses a disposable repository. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat has its own `scripts/verify` gate and a separate protected Linux proof-checker gate, `scripts/verify-worker`.
 
 ## v0.1 boundaries
@@ -128,14 +129,14 @@ See [the product contract](docs/v0.1.md), [UI copy rules](docs/v0.1.md#ui-copy),
 
 ### Optional Mentat session monitoring
 
-To observe a saved session, start its Mentat integration server from the pinned
+To observe a saved session, start its Mentat integration server from the in-tree
 environment. Set `REPO` to the absolute repository path and `SESSION_ID` to its
 saved session ID.
 
 ```sh
 MENTAT_CONNECTION_DIR=$(mktemp -d /private/tmp/mentat-duke-XXXXXXXX)
 printf '%s\n' "$MENTAT_CONNECTION_DIR/session.json"
-"$MENTAT_BIN" integration serve --repo "$REPO" --session "$SESSION_ID" \
+../.venv/bin/mentat integration serve --repo "$REPO" --session "$SESSION_ID" \
   --connection-file "$MENTAT_CONNECTION_DIR/session.json"
 ```
 

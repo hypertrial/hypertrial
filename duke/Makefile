@@ -9,7 +9,7 @@ help:
 	@echo '  setup        pnpm install --frozen-lockfile. Idempotent. Writes node_modules/.'
 	@echo '  build        pnpm build: bundles the web app into packages/web/dist. Needs setup.'
 	@echo '  dev          pnpm dev: Vite on 127.0.0.1:5173 and the API on PORT (default 4310). Long-running. Needs setup.'
-	@echo '  run          build, then pnpm start: Duke service on PORT (default 4310). Long-running. Real verification needs MENTAT_BIN or mentat on PATH.'
+	@echo '  run          build, then pnpm start: Duke service on PORT (default 4310). Long-running. Real verification runs the in-tree Mentat build (uv sync --locked at the repository root).'
 	@echo ''
 	@echo 'Checks. None spend model credit.'
 	@echo '  typecheck    pnpm -r typecheck: tsc --noEmit in every package. Needs setup.'
@@ -18,7 +18,7 @@ help:
 	@echo '  check        typecheck, then test. Routine gate. Needs setup.'
 	@echo '  verify       test-e2e: browser acceptance claims. With build and check, covers the scripts/verify completion gate.'
 	@echo '  ci           build, check, verify, each once. Writes packages/web/dist and runs a browser. Needs setup.'
-	@echo '  smoke        pnpm smoke: runs the mentat binary (MENTAT_BIN or mentat on PATH) against a disposable demo project with the Docker runner. No Codex request. Needs setup. Not part of ci.'
+	@echo '  smoke        pnpm smoke: runs the in-tree Mentat build (uv sync --locked at the repository root) against a disposable demo project with the Docker runner. No Codex request. Needs setup. Not part of ci.'
 	@echo '  clean        Removes test-results/, playwright-report/ and packages/*/dist. Keeps output/ (retained evidence), source, node_modules, .env and state.'
 	@echo ''
 	@echo 'Omitted'
@@ -63,5 +63,5 @@ clean:
 
 MENTAT ?= mentat
 mentat:
-	@command -v "$(MENTAT)" >/dev/null 2>&1 || { echo 'mentat not found; install with: uv tool install <path-to-pinned-mentat-wheel>' >&2; exit 127; }
+	@command -v "$(MENTAT)" >/dev/null 2>&1 || { echo 'mentat not found; install with: uv tool install <path-to-mentat-wheel>' >&2; exit 127; }
 	"$(MENTAT)" $(MENTAT_ARGS)

@@ -2,13 +2,15 @@
 
 ## Current pin
 
-Duke pins one Mentat build in the committed `mentat-pair.json` as `{version, packageDigest, codex}`. Run `MENTAT_BIN=<mentat executable> node scripts/pair-mentat.mjs` to write it from `mentat --version --json`. Duke compares the pin with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The committed file holds `UNPINNED` values until a build is paired, so the bridge refuses to start.
+Duke and Mentat are one repository, so they always pair with the same commit. Development runs the in-tree Mentat build, `.venv/bin/mentat` at the repository root, created by `uv sync --locked`. Duke expects the identity that build reports from `mentat --version --json`: `{version, packageDigest, codex}`. Nothing is committed to record the pair, and nothing is re-pinned. A change to `src/mentat` changes the expected identity with the code.
 
-During development, `pnpm smoke` and the `MENTAT_BIN` integration test pair with the build at `MENTAT_BIN` in memory and never write `mentat-pair.json`. The shipped server reads only the committed pin.
+Duke compares the expected identity with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. `MENTAT_BIN` may name another executable, but it must report the same identity. If the in-tree build is missing, Duke stops and asks for `uv sync --locked` at the repository root.
 
-Re-pin once, as the last step before a PR: run `MENTAT_BIN=<build> node scripts/pair-mentat.mjs`, commit `mentat-pair.json`, then run `MENTAT_BIN=<build> node scripts/pair-mentat.mjs --check --pr-body <file>`. The PR body must name the build's `packageDigest`. `scripts/verify` runs the check without `--pr-body` when `MENTAT_BIN` is set, and fails until the committed pin matches that build.
+In a source checkout the in-tree build always wins. A release identity is used only where no in-tree build exists, and the two must agree where both exist. The Docker integration test runs only with `DUKE_DOCKER_TESTS=1`, as root `scripts/verify-docker` sets it.
 
-> Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. The Codex version in `mentat-pair.json` is now the single pin for every profile (see the [README](../README.md#source-setup)). The records below are unchanged.
+A release gets its identity from the release manifest. `scripts/release-pair.mjs` reads it from the Mentat wheel built from the same commit. `scripts/duke-local.mjs` passes it to the server as `DUKE_MENTAT_IDENTITY`, and the server refuses any bridge that reports another build. `pnpm smoke` and the Mentat integration test run the in-tree build with no further setup.
+
+> Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. The Codex version is now the one the Mentat build reports (see the [README](../README.md#source-setup)). The records below are unchanged.
 
 **Qualified for internal use** on 2026-11-25. Duke work and decisions are tracked in Pad WORK-32.
 

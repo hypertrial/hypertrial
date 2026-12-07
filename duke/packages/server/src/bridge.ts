@@ -1,17 +1,42 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { mentatPinSchema, validateBridgeResult, type MentatPin } from '@hypertrial/contracts';
 
-// scripts/pair-mentat.mjs writes this file. Duke and Mentat ship as an exact pair.
-const pairFile = fileURLToPath(new URL('../../../mentat-pair.json', import.meta.url));
-export function readMentatPin(): MentatPin {
-  let value: unknown;
-  try { value = JSON.parse(readFileSync(pairFile, 'utf8')); } catch { throw new Error('mentat-pair.json is missing or unreadable. Pin the paired Mentat build with scripts/pair-mentat.mjs.'); }
-  const pin = mentatPinSchema.safeParse(value);
-  if (!pin.success) throw new Error('mentat-pair.json does not pin a Mentat build. Pin the paired Mentat build with scripts/pair-mentat.mjs.');
+// The repository's uv environment (`uv sync --locked` at the root). Development runs this Mentat build.
+export const inTreeMentat = fileURLToPath(new URL('../../../../.venv/bin/mentat', import.meta.url));
+
+// The identity an executable reports for itself with `mentat --version --json`.
+export function mentatIdentity(bin: string): MentatPin {
+  const report = JSON.parse(execFileSync(bin, ['--version', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  const pin = mentatPinSchema.safeParse({ version: report.version, packageDigest: report.packageDigest, codex: report.codex });
+  if (!pin.success) throw new Error(`${bin} did not report a Mentat version, a SHA-256 packageDigest and a Codex version.`);
   return pin.data;
+}
+
+const treePins = new Map<string, MentatPin>();
+const sameIdentity = (a: MentatPin, b: MentatPin) => a.version === b.version && a.packageDigest === b.packageDigest && a.codex === b.codex;
+// A source checkout always expects its in-tree build. The release identity (DUKE_MENTAT_IDENTITY, set by duke-local.mjs)
+// applies only where there is no in-tree build, and must agree with it where both exist.
+export function expectedMentatPin(tree = inTreeMentat): MentatPin {
+  const released = process.env.DUKE_MENTAT_IDENTITY;
+  let releasedPin: MentatPin | undefined;
+  if (released !== undefined) {
+    let value: unknown;
+    try { value = JSON.parse(released); } catch { value = undefined; }
+    const pin = mentatPinSchema.safeParse(value);
+    if (!pin.success) throw new Error('DUKE_MENTAT_IDENTITY must hold the release manifest identity {version, packageDigest, codex}.');
+    releasedPin = pin.data;
+  }
+  if (!existsSync(tree)) {
+    if (releasedPin) return releasedPin;
+    throw new Error('The in-tree Mentat build is missing at .venv/bin/mentat. Run `uv sync --locked` at the repository root.');
+  }
+  let pin = treePins.get(tree);
+  if (!pin) { pin = mentatIdentity(tree); treePins.set(tree, pin); }
+  if (releasedPin && !sameIdentity(releasedPin, pin)) throw new Error(`DUKE_MENTAT_IDENTITY (Mentat ${releasedPin.version} ${releasedPin.packageDigest}, Codex ${releasedPin.codex}) does not match the in-tree Mentat build (Mentat ${pin.version} ${pin.packageDigest}, Codex ${pin.codex}) in this checkout. Unset DUKE_MENTAT_IDENTITY or run uv sync --locked at the repository root.`);
+  return pin;
 }
 /** A definite Mentat refusal. Its code distinguishes it from a lost reply. */
 // A runner or image `conflict` names the operation already in progress.
@@ -32,7 +57,7 @@ export class MentatBridge extends EventEmitter {
   // Bytes of the unfinished frame, counted once per chunk and once per consumed line.
   private pendingBytes = 0;
   private closed = false;
-  constructor(private bin: string, private state: string, private pin: () => MentatPin = readMentatPin) { super(); }
+  constructor(private bin: string, private state: string, private pin: () => MentatPin = expectedMentatPin) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (this.closed) throw new MentatNotSent('Mentat bridge is closed.');
     if (!this.ready) {
@@ -87,9 +112,9 @@ export class MentatBridge extends EventEmitter {
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization');
       let hello: { instanceId: string; mentat: MentatPin };
       try { hello = validateBridgeResult('initialize', response); }
-      catch { throw new Error('Mentat bridge returned an invalid protocol 2 initialize response. Install the paired Mentat build.'); }
+      catch { throw new Error('Mentat bridge returned an invalid protocol 2 initialize response. Use a bridge-enabled Mentat build.'); }
       if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest || hello.mentat.codex !== pin.codex) {
-        throw new Error(`Mentat bridge is not the paired build. Duke is pinned to Mentat ${pin.version} (${pin.packageDigest}) with Codex ${pin.codex}, but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}) with Codex ${hello.mentat.codex}. Install the paired Mentat build or repin with scripts/pair-mentat.mjs.`);
+        throw new Error(`Mentat bridge is not the paired build. Duke expects Mentat ${pin.version} (${pin.packageDigest}) with Codex ${pin.codex}, but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}) with Codex ${hello.mentat.codex}. Start the in-tree build (uv sync --locked at the repository root) or the paired release build.`);
       }
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization.');
       this.emit('connected');

@@ -1,6 +1,6 @@
 # Project agent notes
 
-Repository: `hypertrial/cockpit-folder/cockpit`
+Repository: `hypertrial/mentat`, with Duke under `duke/`
 
 Visibility: private
 
@@ -10,4 +10,4 @@ Visibility: private
 - Completion: `pnpm typecheck && pnpm test && pnpm build && pnpm test:e2e`
 
 These commands are wrapped by `scripts/verify-fast` and `scripts/verify`.
-Local verification is authoritative; this repository has no hosted CI.
+Hosted CI (`.github/workflows/ci.yml`) runs the Mentat checks and a Duke checks job (`pnpm typecheck`, `pnpm test`, `pnpm build`). The full gates, including Playwright, the Docker integration test and smoke, run locally.

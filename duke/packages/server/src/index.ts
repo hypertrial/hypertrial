@@ -13,7 +13,7 @@ import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSc
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
-import { MentatError, MentatNotSent } from './bridge.js';
+import { MentatError, MentatNotSent, inTreeMentat } from './bridge.js';
 const exec = promisify(execFile);
 const secret = () => randomBytes(32).toString('base64url');
 const equal = (a: string, b: string) => { const x=Buffer.from(a), y=Buffer.from(b); return x.length===y.length && timingSafeEqual(x,y); };
@@ -22,7 +22,7 @@ export function configFromEnv(): Config {
  const port=Number(process.env.PORT || 4310); if(!Number.isInteger(port)||port<1||port>65535) throw new Error('Invalid PORT');
  const origin=process.env.DUKE_ORIGIN || `http://127.0.0.1:${port}`, parsed=new URL(origin);
  if(parsed.protocol!=='http:'||parsed.hostname!=='127.0.0.1'||parsed.origin!==origin) throw new Error('DUKE_ORIGIN must be an exact loopback HTTP origin.');
- return {dataDir:resolve(process.env.DUKE_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Duke')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || 'mentat',mentatSessionFile:process.env.DUKE_MENTAT_SESSION_FILE,webDist:process.env.DUKE_WEB_DIST};
+ return {dataDir:resolve(process.env.DUKE_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Duke')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || inTreeMentat,mentatSessionFile:process.env.DUKE_MENTAT_SESSION_FILE,webDist:process.env.DUKE_WEB_DIST};
 }
 export function createApp(config: Config) {
  const service=new DukeService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
