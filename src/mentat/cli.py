@@ -3,27 +3,25 @@
 import math
 import os
 import shutil
-import stat
 import subprocess
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import typer
 
-from . import evidence, local_command, review_decisions, spec_review, verification
+from . import decisions, evidence, local_command, service, spec_review, verification
 from .autonomy_cli import AgentBackend
 from .autonomy_cli import agent_backend as selected_backend
 from .autonomy_cli import register as register_autonomy
+from .canonical import json_bytes
 from .claims import checked_claims, provenance_lines, write_claims
 from .claims_notion import notion_claims
 from .command import emit, finish, operator_confirm, visible_text
-from .decision import acceptable as _acceptable
 from .decision import approval as _approval
-from .decision import approval_path as _approval_path
 from .decision import saved_run as _saved_run
 from .decision import scope as _scope
-from .evidence_report import decision_source
 from .project import Project, load_project, snapshot
 from .project_formal import run_formal, tool_info
 from .runner import host_diagnostics, run_behavior, runner_info
@@ -34,6 +32,7 @@ register_autonomy(app)
 spec_app = typer.Typer(no_args_is_help=True)
 claims_app = typer.Typer(no_args_is_help=True)
 evidence_app = typer.Typer(no_args_is_help=True)
+decisions_app = typer.Typer(no_args_is_help=True)
 proof_app = typer.Typer(no_args_is_help=True)
 showcase_app = typer.Typer(no_args_is_help=True)
 app.add_typer(spec_app, name="spec", help="Review and approve a project contract.")
@@ -41,6 +40,7 @@ app.add_typer(
     claims_app, name="claims", help="Render and publish review copies of contract claims."
 )
 app.add_typer(evidence_app, name="evidence", help="Inspect and export run evidence.")
+app.add_typer(decisions_app, name="decisions", help="List and verify the decision journal.")
 app.add_typer(proof_app, name="proof", help="Prepare and check approved Lean proof tasks.")
 app.add_typer(showcase_app, name="showcase", help="Try Mentat on a real project.")
 showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris configuration bug.")
@@ -52,7 +52,9 @@ Runner = Annotated[
     Literal["docker", "host"], typer.Option(help="Execution mode to approve or use.")
 ]
 JsonOutput = Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")]
+Reason = Annotated[str | None, typer.Option(help="Why. Required for reject and defer.")]
 _USER_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+_CLI_ACTOR = "cli_tty"
 
 
 def _cost_cap_value(value: float) -> float:
@@ -94,17 +96,12 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
                              audit_scope=audit_scope, whole_repo=whole_repo)
 
 
-def _version(value: bool) -> None:
-    if value:
-        typer.echo(f"mentat {version('hypertrial-mentat')}")
-        raise typer.Exit()
-
-
 @app.callback(invoke_without_command=True)
 def configure(
     ctx: typer.Context,
-    version_option: Annotated[
-        bool, typer.Option("--version", callback=_version, is_eager=True, help="Show version.")
+    version_option: Annotated[bool, typer.Option("--version", help="Show version.")] = False,
+    version_json: Annotated[
+        bool, typer.Option("--json", help="With --version, print the Mentat identity as JSON.")
     ] = False,
     state: Annotated[Path | None, typer.Option("--state", envvar="MENTAT_STATE")] = None,
     docker_context: Annotated[
@@ -117,12 +114,19 @@ def configure(
     agent_backend: AgentBackend = None,
 ) -> None:
     """Analyze this Git repository when no subcommand is given."""
+    if version_json and not version_option:
+        raise typer.BadParameter("--json applies to --version")
+    if version_option:
+        if version_json:
+            typer.echo(json_bytes(service.identity()).decode().rstrip())
+        else:
+            typer.echo(f"mentat {version('hypertrial-mentat')}")
+        raise typer.Exit()
     xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
     ctx.obj = {
         "state": state
         or (xdg_state if xdg_state.is_absolute() else Path.home() / ".local/state") / "mentat",
         "docker": docker_context,
-        "state_explicit": state is not None,
     }
     if ctx.invoked_subcommand is None:
         raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
@@ -149,15 +153,18 @@ def _state(ctx: typer.Context, project: Project) -> Path:
     return evidence.state_directory(ctx.obj["state"], candidate_root=project.root)
 
 
-def _displayed_approval(ctx: typer.Context, project: Project) -> dict:
-    """Read the current approval for display only; anything unreadable shows nothing."""
-    try:
-        state = evidence.state_directory(ctx.obj["state"], create=False, candidate_root=project.root)
-        if not stat.S_ISREG(_approval_path(state, project).lstat().st_mode):
-            return {}
-        return _approval(state, project)
-    except _USER_ERRORS:
-        return {}
+def _confirm(message: str, project: Project) -> None:
+    """The terminal prompt comes first: it is the TTY gate, and host consent is given only through it."""
+    if project.runner == "host":
+        message += "; the host runner executes reviewed code on this host"
+    operator_confirm(f"{message}?")
+
+
+def _prepare(state: Path, project: Project, kind: str, **params) -> tuple[str, dict]:
+    """Prepare one confirmed operator decision; the request ID stays with the caller for the commit."""
+    request = uuid4().hex
+    return request, service.prepare(state, project, kind, request_id=request,
+                                    host_consent=project.runner == "host", **params)
 
 
 def _error(exc: Exception, output_json: bool) -> None:
@@ -241,7 +248,7 @@ def bridge_command(ctx: typer.Context, stdio: bool = typer.Option(False, "--stdi
         raise typer.BadParameter("--stdio is required")
     from .bridge import serve
 
-    serve(ctx.obj["state"], fixed_state=ctx.obj["state_explicit"], docker_context=ctx.obj["docker"])
+    serve(ctx.obj["state"], docker_context=ctx.obj["docker"])
 
 
 @app.command()
@@ -281,7 +288,6 @@ def doctor(
 
 @spec_app.command("check")
 def check_spec(
-    ctx: typer.Context,
     repo: Repo,
     base: Base,
     runner: Runner = "docker",
@@ -292,13 +298,8 @@ def check_spec(
     try:
         project = load_project(repo, base, runner)
         result = _summary(project, against)
-        source = decision_source(_displayed_approval(ctx, project))
-        if source:
-            result["approval_decision_source"] = source
         if not output_json:
             spec_review.show(result)
-            if source:
-                typer.echo(visible_text(f"Approval source  {source}"))
         finish(result, output_json)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
@@ -339,9 +340,6 @@ def approve_spec(
     base: Base,
     runner: Runner = "docker",
     against: Against = None,
-    trusted_chat_approval: bool = typer.Option(
-        False, "--trusted-chat-approval", help="Trust an unverified agent relay; bypass the terminal prompt."
-    ),
 ) -> None:
     """Approve the exact contract reviewed in the terminal."""
     try:
@@ -354,14 +352,9 @@ def approve_spec(
         decision = f"Approve contract {digest} for {runner} candidate execution"
         if summary["lean_runs_on_host"]:
             decision += " and allow the reviewed Lean source to execute on this host"
-        if not trusted_chat_approval:
-            operator_confirm(f"{decision}?")
-        if load_project(repo, base, runner).fingerprint != digest:
-            raise ValueError("Contract changed during approval")
-        record = {**_scope(project), "approved_at": evidence.now()}
-        if trusted_chat_approval:
-            record["decision_source"] = "unverified_agent_relay"
-        evidence.write_record(_approval_path(state, project), evidence.json_bytes(record))
+        _confirm(decision, project)
+        request, prepared = _prepare(state, project, decisions.APPROVAL)
+        service.commit(state, prepared["token"], request, actor=_CLI_ACTOR)
         finish({"status": "pass", "contract_digest": digest}, False)
     except _USER_ERRORS as exc:
         _error(exc, False)
@@ -554,62 +547,75 @@ def compare_evidence(
     finish(result, output_json)
 
 
-def _refusal(record: dict) -> ValueError:
-    message = "Only a complete passing run under the current approval can be accepted"
-    if "source_qualification_status" in record:
-        message += "; any source qualification must also pass"
-    return ValueError(message)
-
-
 @app.command()
-def accept(
-    ctx: typer.Context, run_id: str, repo: Repo, base: Base, runner: Runner = "docker",
-    trusted_chat_approval: bool = typer.Option(
-        False, "--trusted-chat-approval", help="Trust an unverified agent relay; bypass the terminal prompt."
-    ),
-) -> None:
+def accept(ctx: typer.Context, run_id: str, repo: Repo, base: Base, runner: Runner = "docker") -> None:
     """Accept a complete passing run under the current approval."""
     try:
         project = load_project(repo, base, runner)
         state = _state(ctx, project)
-        approved = _approval(state, project)
         _, record = _saved_run(state, run_id)
-        if not _acceptable(project, approved, record):
-            raise _refusal(record)
-        receipt = (state / "receipts" / run_id).read_text()
-        if not trusted_chat_approval:
-            operator_confirm(f"Accept candidate {record['revision']} from run {run_id}?")
-        with review_decisions.locked(state):
-            if load_project(repo, base, runner).fingerprint != project.fingerprint:
-                raise ValueError("Contract changed during acceptance")
-            _, record = _saved_run(state, run_id)
-            if not _acceptable(project, approved, record):
-                raise _refusal(record)
-            if (state / "receipts" / run_id).read_text() != receipt or _approval(
-                state, project
-            ) != approved:
-                raise ValueError("Evidence or approval changed during acceptance")
-            evaluation = review_decisions.evaluation(project, approved, record, receipt)
-            review_decisions.check_acceptance(state, evaluation)
-            existing, present = evidence.acceptance_receipt(state, record, receipt)
-            if present:
-                if not existing:
-                    raise ValueError("Existing acceptance receipt is invalid")
-                finish({"status": "pass", "run_id": run_id}, False)
-                return
-            evidence.write_record(
-                state / "acceptances" / f"{run_id}.json",
-                evidence.json_bytes(
-                    {
-                        "run_id": run_id,
-                        "manifest_digest": receipt,
-                        "revision": record["revision"],
-                        "contract_digest": project.fingerprint,
-                        "accepted_at": evidence.now(),
-                        **({"decision_source": "unverified_agent_relay"} if trusted_chat_approval else {}),
-                    }
-                ),
-            )
+        _confirm(f"Accept candidate {record['revision']} from run {run_id}", project)
+        request, prepared = _prepare(state, project, decisions.ACCEPTANCE, run_id=run_id)
+        service.commit(state, prepared["token"], request, actor=_CLI_ACTOR)
         finish({"status": "pass", "run_id": run_id}, False)
     except _USER_ERRORS as exc:
         _error(exc, False)
+
+
+@app.command()
+def review(
+    ctx: typer.Context,
+    action: Literal["reject", "defer", "resume"],
+    run_id: str,
+    repo: Repo,
+    base: Base,
+    runner: Runner = "docker",
+    reason: Reason = None,
+) -> None:
+    """Reject, defer or resume the review of a saved run under the current approval."""
+    try:
+        project = load_project(repo, base, runner)
+        state = _state(ctx, project)
+        _, record = _saved_run(state, run_id)
+        _confirm(f"{action.title()} candidate {record['revision']} from run {run_id}", project)
+        request, prepared = _prepare(state, project, decisions.REVIEW, run_id=run_id, action=action,
+                                     reason=reason)
+        service.commit(state, prepared["token"], request, actor=_CLI_ACTOR)
+        finish({"status": "pass", "run_id": run_id}, False)
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+
+
+@decisions_app.command("list")
+def list_decisions(
+    ctx: typer.Context,
+    kind: Annotated[str | None, typer.Option(help="Only entries of this kind.")] = None,
+    output_json: JsonOutput = False,
+) -> None:
+    """List journal entries, newest first, at most 500."""
+    try:
+        state = evidence.state_directory(ctx.obj["state"])
+        listed = service.list_entries(state, kind=kind)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    if output_json:
+        finish({"status": "pass", **listed}, True)
+        return
+    for entry in listed["entries"]:
+        typer.echo(f"{entry['seq']}  {entry['at']}  {entry['kind']}  {entry['choice']}  "
+                   f"{entry['actor']}  {entry['requestId']}")
+    if listed["truncated"]:
+        typer.echo("Output truncated: more entries match. Narrow the list with --kind.", err=True)
+
+
+@decisions_app.command("verify")
+def verify_decisions(ctx: typer.Context, output_json: JsonOutput = False) -> None:
+    """Validate the whole decision journal; exit 0 when valid and 1 when it is not."""
+    try:
+        state = evidence.state_directory(ctx.obj["state"])
+        count = len(decisions.read(state))
+    except _USER_ERRORS as exc:
+        finish({"status": "violation", "detail": str(exc)}, output_json)
+        return
+    finish({"status": "pass", "entries": count}, output_json)

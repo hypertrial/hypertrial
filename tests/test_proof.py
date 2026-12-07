@@ -10,15 +10,23 @@ import sys
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from helpers import git
 from typer.testing import CliRunner
 
 import mentat
-from mentat import cli, decision, evidence, proof
+from mentat import cli, decision, decisions, evidence, proof, service
 from mentat import proof_checker as real_checker
 from mentat.project import load_project, snapshot
+
+
+def _approve(state, project):
+    """Approve the project scope through the decision journal, as `mentat spec approve` does."""
+    request_id = uuid4().hex
+    token = service.prepare(state, project, "contract.approval", request_id=request_id, host_consent=True)["token"]
+    return service.commit(state, token, request_id, actor="cli_tty")["entry"]["subject"]
 
 
 def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, approve_via_cli=False):
@@ -93,8 +101,7 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, 
         approved = invoke("spec", "approve", digest, *scope)
         assert approved.exit_code == 0, approved.output
     else:
-        record = {**decision.scope(project), "approved_at": evidence.now()}
-        evidence.write_record(decision.approval_path(state, project), evidence.json_bytes(record))
+        _approve(state, project)
     approval = decision.approval(state, project)
 
     def prepare(name="task", targets=None):
@@ -198,28 +205,21 @@ def test_changed_candidate_approval_verifier_and_checker_are_not_reusable(campai
     with pytest.raises(ValueError, match="Proof checker identity changed"):
         proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
     c.identity["checker"] = "synthetic-v1"
-    approval_path = c.state / "approvals" / f"{c.project.fingerprint}.json"
-    evidence.write_record(approval_path, evidence.json_bytes({**c.approval, "approved_at": "changed"}))
-    with pytest.raises(ValueError, match="Contract approval changed; approve and prepare a new campaign"):
-        proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
 
 
 @pytest.mark.parametrize(
     "damage",
     [
-        lambda approval: {key: value for key, value in approval.items() if key != "approved_at"},
-        lambda approval: {**approval, "approved_at": 1},
+        lambda raw: raw + b"not json\n",
+        lambda raw: raw.replace(b"approved_at", b"approved_xt", 1),
     ],
 )
-def test_malformed_approval_on_disk_refuses_recheck(campaign, damage):
+def test_damaged_decision_journal_refuses_recheck(campaign, damage):
     c = campaign
     ident, _ = c.prepare(targets=["first"])
-    path = c.state / "approvals" / f"{c.project.fingerprint}.json"
-    evidence.write_record(path, evidence.json_bytes(damage(c.approval)))
-    with pytest.raises(
-        ValueError,
-        match=r"^Contract approval changed; approve and prepare a new campaign$",
-    ):
+    path = c.state / "decisions" / decisions.JOURNAL
+    path.write_bytes(damage(path.read_bytes()))
+    with pytest.raises(ValueError, match=r"^Current contract approval is unavailable$"):
         proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
 
 
@@ -329,7 +329,7 @@ def test_recheck_binds_the_manifest_read_under_the_ledger_lock(campaign, tmp_pat
     digest = json.loads(c.invoke("spec", "check", *scope, "--json").output)["contract_digest"]
     assert c.invoke("spec", "approve", digest, *scope).exit_code == 0
     project = load_project(forged, base, "host")
-    approval = evidence.read_json(c.state / "approvals" / f"{digest}.json")
+    approval = decision.approval(c.state, project)
     weak = proof.prepare(c.state, project, snapshot(forged, base), approval, tmp_path / "weak-task",
                          targets=["first"])["campaign_id"]
     assert proof.check(c.state, weak, c.submission("weak", "first"))["status"] == "pass"
@@ -480,7 +480,7 @@ def _changed_inputs(c, change):
     scope = ["--repo", str(c.repo), "--base", base, "--runner", "host"]
     digest = json.loads(c.invoke("spec", "check", *scope, "--json").output)["contract_digest"]
     assert c.invoke("spec", "approve", digest, *scope).exit_code == 0
-    approval = evidence.read_json(c.state / "approvals" / f"{digest}.json")
+    approval = decision.approval(c.state, load_project(c.repo, base, "host"))
     return load_project(c.repo, base, "host"), snapshot(c.repo, base), approval
 
 
@@ -1203,7 +1203,7 @@ def test_crashed_ledger_entry_does_not_block_its_campaign_or_siblings(campaign, 
     assert proof.check(c.state, sibling, sibling_submission)["status"] == "pass"
 
 
-def test_recheck_writes_nothing_when_the_approval_is_revoked_after_pass_one(campaign, monkeypatch):
+def test_recheck_writes_nothing_when_the_journal_is_damaged_after_pass_one(campaign, monkeypatch):
     c = campaign
     ident, _ = c.prepare("task", targets=["first"])
     assert proof.check(c.state, ident, c.submission("ok", "first"))["status"] == "pass"
@@ -1212,10 +1212,11 @@ def test_recheck_writes_nothing_when_the_approval_is_revoked_after_pass_one(camp
     original, revoked = proof._lock, []
 
     def revoke_before_build(lock, **kwargs):
-        # The approval is withdrawn after pass 1 and before the build locks are taken.
+        # The decision journal is damaged after pass 1 and before the build locks are taken.
         if lock.name == "proof-build.lock" and not revoked:
             revoked.append(lock)
-            (c.state / "approvals" / f"{c.project.fingerprint}.json").unlink()
+            with (c.state / "decisions" / decisions.JOURNAL).open("ab") as journal:
+                journal.write(b"not json\n")
         return original(lock, **kwargs)
 
     monkeypatch.setattr(proof, "_lock", revoke_before_build)

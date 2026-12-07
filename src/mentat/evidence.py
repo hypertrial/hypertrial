@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import os
 import re
-import stat
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,8 +17,7 @@ from .canonical import STATUSES, decode_json, digest, json_bytes, status
 from .project_formal import LEAN_NAME_PATTERN
 
 RUN_ID = re.compile(r"[a-f0-9]{32}\Z")
-# Every checker version that has ever written saved proofs, including the current one.
-# A checker bump must add the new version here.
+# The Lean checker version the saved proof format accepts; a checker bump changes this value.
 _SAVED_CHECKER_VERSIONS = frozenset({"4.35.0"})
 
 
@@ -69,14 +67,14 @@ def durable_directory(path: Path) -> None:
     sync_directory(path.parent)
 
 
-def write_record(path: Path, data: bytes) -> None:
+def write_record(path: Path, data: bytes, *, sync=os.fsync) -> None:
     durable_directory(path.parent)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            sync(stream.fileno())
             temporary.replace(path)
             sync_directory(path.parent)
         finally:
@@ -157,13 +155,10 @@ def read_run_manifest(state: Path, run_id: str) -> tuple[Path, dict, str]:
     record = decode_json(raw, limit=None)
     if not isinstance(record, dict) or not isinstance(record.get("artifacts"), dict):
         raise ValueError("Invalid saved evidence manifest")
-    if "bundle_format" in record:
-        if type(record["bundle_format"]) is not int or record["bundle_format"] != 2:
-            raise ValueError("Unsupported evidence bundle format")
-        if "report.md" in record["artifacts"]:
-            raise ValueError("Invalid machine evidence bundle")
-    elif "report.md" not in record["artifacts"]:
-        raise ValueError("Legacy evidence bundle missing report")
+    if type(record.get("bundle_format")) is not int or record["bundle_format"] != 2:
+        raise ValueError("Unsupported evidence bundle format")
+    if "report.md" in record["artifacts"]:
+        raise ValueError("Invalid machine evidence bundle")
     if any(
         not isinstance(name, str)
         or Path(name).name != name
@@ -926,51 +921,3 @@ def compare_saved_runs(
     for side, path, run in (("before", before_path, before), ("after", after_path, after)):
         result[side] = _run_reference(path, run)
     return result
-
-
-def acceptance_receipt(state, record, digest):
-    """Return a validated receipt and whether a receipt file exists."""
-    path = state / "acceptances" / (record["run_id"] + ".json")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None, False
-    except OSError:
-        return None, True
-    try:
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError
-            receipt = decode_json(stream.read(1_000_001))
-        try:
-            records.check(records.Acceptance, receipt)
-        except ValidationError as exc:
-            raise ValueError("Invalid or mismatched receipt") from exc
-        if any(
-            receipt[k] != v
-            for k, v in {
-                "run_id": record["run_id"],
-                "revision": record["revision"],
-                "contract_digest": record["contract_digest"],
-                "manifest_digest": digest,
-            }.items()
-        ) or not acceptable(record):
-            raise ValueError
-        accepted = datetime.fromisoformat(receipt["accepted_at"])
-        if accepted.tzinfo is None:
-            raise ValueError
-        return receipt, True
-    except (OSError, ValueError, TypeError, KeyError):
-        return None, True
-
-
-def acceptance_status(state, record, digest):
-    from .evidence_report import decision_source
-
-    receipt, present = acceptance_receipt(state, record, digest)
-    if not present:
-        return "Not recorded"
-    if receipt is None:
-        return "Invalid or mismatched receipt"
-    source = decision_source(receipt)
-    return "Recorded at " + receipt["accepted_at"] + (f" ({source})" if source else "")

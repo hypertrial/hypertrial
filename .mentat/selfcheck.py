@@ -28,13 +28,17 @@ try:
     )
     from typer.testing import CliRunner
 
-    from mentat import cli
+    from mentat import cli, decisions
 except AssertionError:
     traceback.print_exc()
     sys.exit(1)
 except Exception:
     traceback.print_exc()
     sys.exit(2)
+
+
+def acceptances(f):
+    return [entry for entry in decisions.read(f.state) if entry["kind"] == "acceptance"]
 
 
 class Fixture:
@@ -227,7 +231,7 @@ def qualification(root):
     rejected = f.accept(run["run_id"], base=base, confirm=True)
     assert rejected.exit_code == 2, rejected.output
     assert "any source qualification must also pass" in rejected.output, rejected.output
-    assert not (f.state / "acceptances" / f"{run['run_id']}.json").exists()
+    assert not acceptances(f)
 
 
 def acceptance(root):
@@ -238,12 +242,11 @@ def acceptance(root):
     run_id = record["run_id"]
     rejected = f.accept(run_id)
     assert rejected.exit_code == 2 and "interactive" in rejected.output.lower(), rejected.output
-    assert not (f.state / "acceptances" / f"{run_id}.json").exists()
+    assert not acceptances(f)
     accepted = f.accept(run_id, confirm=True)
     assert accepted.exit_code == 0, accepted.output
-    assert (
-        json.loads((f.state / "acceptances" / f"{run_id}.json").read_text())["revision"] == f.base
-    )
+    assert [entry["subject"]["runId"] for entry in acceptances(f)] == [run_id]
+    assert acceptances(f)[0]["subject"]["revision"] == f.base
     (f.repo / "candidate.txt").write_text("new base")
     newer = f.commit("new base")
     f.approve(newer)

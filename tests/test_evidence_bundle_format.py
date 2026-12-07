@@ -63,16 +63,10 @@ def test_marker_tampering_invalidates_original_receipt(bundle):
         evidence.read_run_snapshot(state, RUN)
 
 
-def test_absent_marker_requires_verified_legacy_report(bundle):
+def test_absent_marker_is_refused_as_an_unsupported_bundle(bundle):
     state, path = bundle
     rewrite(state, path, lambda record: record.pop("bundle_format"))
-    with pytest.raises(ValueError, match="Legacy"):
-        evidence.read_run_snapshot(state, RUN)
-    (path / "report.md").write_bytes(b"historical report")
-    rewrite(state, path, lambda record: record["artifacts"].__setitem__("report.md", evidence.digest(b"historical report")))
-    assert "bundle_format" not in evidence.read_run_snapshot(state, RUN)[1]
-    (path / "report.md").write_bytes(b"tampered")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^Unsupported evidence bundle format$"):
         evidence.read_run_snapshot(state, RUN)
 
 

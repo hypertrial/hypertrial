@@ -199,14 +199,6 @@ paging/cursors, freshness, lifecycle, authorization, bounds and migration.
 The former `ui` and `--ui/--no-ui` surfaces are removed. Optional feedback remains
 untrusted task data and never authorizes policy, proof or publication changes.
 
-For a disposable checkout without Git remotes, use `mentat --state PRIVATE_STATE
-trial-run --repo PATH --base FULL_COMMIT --request-id REQUEST_ID`. Use one private
-state directory per base and request. This path keeps proposals local and uses
-the built-in minimum shell checks. Extra shell checks in committed configuration
-block trial startup. Repairs require explicit `--repair-path`
-arguments. With `--integration-file`, typed feedback may resume an eligible
-session within its original deadline. Queueing a clarification is distinct from
-reviewing and retaining an updated requirement.
 A local trial may run up to five review rounds (`review_rounds` in its pinned policy) for
 specification and verification review cohorts, including verification repair retries, the
 source-correction pass limit and the capacity-split retry. Round 0 is the initial generation;

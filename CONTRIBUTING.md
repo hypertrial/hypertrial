@@ -183,7 +183,7 @@ fixed=$(git -C "$repo" rev-parse mentat-demo-fixed)
 mentat() { uv run --locked --no-sync mentat --state "$PROFILE_DIR/state" --docker-context mentat "$@"; }
 mentat doctor --repo "$repo" --base "$base" --runner docker
 digest=$(mentat spec check --repo "$repo" --base "$base" --runner docker --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["contract_digest"])')
-mentat spec approve "$digest" --repo "$repo" --base "$base" --runner docker --trusted-chat-approval
+mentat spec approve "$digest" --repo "$repo" --base "$base" --runner docker
 MENTAT_PROFILE_TRACE="$PROFILE_DIR/trace.jsonl" uv run --locked --no-sync python scripts/profile_runtime.py -- \
   --state "$PROFILE_DIR/state" --docker-context mentat verify --repo "$repo" --base "$base" --rev "$fixed" --runner docker --json
 ```
@@ -209,26 +209,3 @@ PYCODE
 Each Docker call appears twice, as `runner.docker.<operation>` and as the
 `runner.process` call that runs it, and the Docker runner's archive staging and
 artifact extraction are not timed.
-
-## Regenerate the saved-record corpus
-
-The saved-record corpus lives in `tests/fixtures/records/`, with labels
-`v0.1.2` and `main-pre-split`. On a prepared Linux host with uv, Docker and
-the required runtime images, generate both pinned historical revisions locally:
-
-```sh
-scripts/record-fixtures /absolute/path/to/new-record-fixtures
-```
-
-The destination must not already exist. Generation requires every scenario;
-missing prerequisites cause failure. Saved records include absolute paths,
-interpreter paths and PATH, so review generated artifacts for local information
-before committing. Replace the two corpus directories with their corresponding
-generated directories, then regenerate and review the comparison goldens:
-
-```sh
-MENTAT_UPDATE_GOLDENS=1 uv run --locked --no-sync pytest -q -s tests/test_record_fixtures.py -n 0
-uv run --locked --no-sync pytest -q tests/test_record_fixtures.py -n 0
-```
-
-For vulnerabilities, use the private channel in [SECURITY.md](SECURITY.md).

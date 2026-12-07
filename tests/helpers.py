@@ -1,12 +1,7 @@
-import shutil
 import subprocess
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
-
-from mentat import evidence
-
-PRE_SPLIT_STATE = Path(__file__).parent / "fixtures/records/main-pre-split/state"
 
 
 def git(repo, *args):
@@ -41,16 +36,3 @@ def replaced_loose_object(repo, oid, kind, content):
         path.chmod(0o644)
         path.write_bytes(original)
         path.chmod(mode)
-
-
-def copy_state(source, destination):
-    shutil.copytree(source, destination)
-    destination.chmod(0o700)
-    return destination
-
-
-def reseal(state, run_id, record):
-    """Rewrite a saved manifest in canonical form and refresh its receipt, as the writer does."""
-    raw = evidence.json_bytes(record)
-    (state / "runs" / run_id / "manifest.json").write_bytes(raw)
-    (state / "receipts" / run_id).write_bytes(evidence.digest(raw).encode())

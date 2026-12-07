@@ -1,13 +1,13 @@
-"""Shared validation of approval, saved evidence and acceptance eligibility."""
+"""Shared validation of the current approval, saved evidence and acceptance eligibility."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from pydantic import ValidationError
-
-from . import evidence, records
+from . import decisions, evidence
 from .project import Project
+
+NOT_APPROVED = "Approve this repository, base commit, and runner with mentat spec approve"
 
 
 def scope(project: Project) -> dict:
@@ -19,26 +19,16 @@ def scope(project: Project) -> dict:
     }
 
 
-def approval_path(state: Path, project: Project) -> Path:
-    return state / "approvals" / f"{project.fingerprint}.json"
+def current_approval(entries: list[dict], project: Project) -> dict | None:
+    """The journal entry that currently approves this project scope, or None."""
+    return decisions.current_approval(entries, scope(project))
 
 
 def approval(state: Path, project: Project) -> dict:
-    try:
-        record = evidence.read_json(approval_path(state, project))
-    except FileNotFoundError as exc:
-        raise ValueError(
-            "Approve this repository, base commit, and runner with mentat spec approve"
-        ) from exc
-    try:
-        records.check(records.Approval, record)
-    except ValidationError as exc:
-        raise ValueError(
-            "Approval record is invalid. Check and approve the current contract"
-        ) from exc
-    if any(record[key] != value for key, value in scope(project).items()):
-        raise ValueError("Approval record is invalid. Check and approve the current contract")
-    return record
+    entry = current_approval(decisions.read(state), project)
+    if entry is None:
+        raise ValueError(NOT_APPROVED)
+    return entry["subject"]
 
 
 @contextmanager

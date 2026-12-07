@@ -829,5 +829,5 @@ def test_state_home_follows_only_an_absolute_xdg_value(trial, tmp_path, monkeypa
     approved = CliRunner().invoke(cli.app, ["spec", "approve", digest, *scope(repo, base)])
     assert approved.exit_code == 0, approved.output
     state = absolute if xdg == "absolute" else home / ".local/state"
-    assert (state / "mentat/approvals" / f"{digest}.json").is_file()
+    assert (state / "mentat/decisions/journal.jsonl").is_file()
     assert list(cwd.iterdir()) == []
