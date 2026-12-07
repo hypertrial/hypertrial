@@ -19,4 +19,3 @@ export async function mock(page: Page, state: unknown = snapshot) {
     return route.fulfill({ status: 400, json: { error: 'Simulated request failure' } });
   });
 }
-
