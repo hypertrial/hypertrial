@@ -7,7 +7,7 @@ import pytest
 from helpers import git
 from typer.testing import CliRunner
 
-from mentat import cli, evidence
+from mentat import cli, decisions, evidence, service
 from mentat.project import Contract
 from mentat.project_formal import run_formal
 
@@ -122,7 +122,7 @@ def test_cli_saves_real_mutants_bindings_and_acceptance_rejects_incomplete(quali
         assert binding["runtime"] == {"runner": "host", "sha256": evidence.digest(evidence.json_bytes(record["runtime"]))}
     assert (repo / "source.py").read_text() == "VALUE=GOOD\nCOMMENT=one\n"
     assert invoke("accept", record["run_id"], *scope).exit_code != 0
-    assert not (state / "acceptances" / f"{record['run_id']}.json").exists()
+    assert not any(entry['kind'] == 'acceptance' for entry in decisions.read(state))
 
 
 @pytest.mark.parametrize(("damage", "message"), [
@@ -321,10 +321,10 @@ def test_passing_killed_mutant_can_be_accepted_with_real_approval(campaign, tmp_
     assert [(check["status"], check["outcome"]) for check in evidence.source_qualifications(record)] == [("pass", "killed")]
     accepted = invoke("accept", record["run_id"], *scope)
     assert accepted.exit_code == 0, accepted.output
-    receipt = json.loads((state / "acceptances" / f"{record['run_id']}.json").read_text())
-    assert receipt["run_id"] == record["run_id"] and receipt["revision"] == base
+    entry = next(entry for entry in decisions.read(state) if entry["kind"] == "acceptance")
+    assert entry["subject"]["runId"] == record["run_id"] and entry["subject"]["revision"] == base
     _, saved, digest = evidence.read_run_snapshot(state, record["run_id"])
-    assert evidence.acceptance_status(state, saved, digest).startswith("Recorded at")
+    assert service.assurance(state, saved, digest)["accepted"]
 
 
 @pytest.mark.parametrize("campaign", ["survive-only"], indirect=True)
@@ -337,7 +337,7 @@ def test_surviving_mutant_is_a_qualification_violation_not_a_product_defect(camp
     assert record["cases"][0]["status"] == "pass"
     assert record["source_qualification_status"] == "violation"
     assert invoke("accept", record["run_id"], *scope).exit_code == 2
-    assert not (state / "acceptances" / f"{record['run_id']}.json").exists()
+    assert not any(entry['kind'] == 'acceptance' for entry in decisions.read(state))
     verdict = "Product checks passed; source qualification failed. This run cannot be accepted."
     from mentat.evidence_report import verdict_lines
     assert verdict in verdict_lines(record)
@@ -430,7 +430,7 @@ def test_surviving_mutant_is_visible_on_every_surface(campaign, tmp_path):
     assert compared.exit_code == 0, compared.output
     assert "  Source qualification  violation" in compared.output
     _, saved, digest = evidence.read_run_snapshot(state, run_id)
-    assert evidence.acceptance_status(state, saved, digest) == "Not recorded"
+    assert not any(entry["kind"] == "acceptance" for entry in decisions.read(state))
     from mentat.evidence_report import verdict_lines
     assert refused in verdict_lines(saved)
 
@@ -447,7 +447,7 @@ def test_accept_refuses_a_contract_with_source_mutations_stripped_of_qualificati
     accepted = invoke("accept", record["run_id"], *scope)
     assert accepted.exit_code == 2, accepted.output
     assert "Only a complete passing run under the current approval can be accepted" in accepted.output
-    assert not (state / "acceptances" / f"{record['run_id']}.json").exists()
+    assert not any(entry['kind'] == 'acceptance' for entry in decisions.read(state))
 
 
 @pytest.mark.parametrize("campaign", ["kill-only"], indirect=True)
@@ -492,7 +492,7 @@ def test_acceptance_rechecks_the_run_read_after_confirmation(campaign, monkeypat
     refused = invoke("accept", payload["run_id"], *scope)
     assert len(reads) == 2
     assert refused.exit_code == 2 and "any source qualification must also pass" in refused.output
-    assert not (state / "acceptances" / f"{payload['run_id']}.json").exists()
+    assert not any(entry['kind'] == 'acceptance' for entry in decisions.read(state))
 
 
 def test_split_report_leads_with_product_counterexample_across_claims(monkeypatch):

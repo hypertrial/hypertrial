@@ -6,7 +6,7 @@ A model-free `mentat check` preflight of Mentat `757ef97` selects the
 mandatory `scripts/verify-worker` gate. The local trial policy pins the
 packaged runtime profile without a trusted source revision. The protected
 worker refuses with `trusted checker baseline is not pinned`, before running
-any protected fixture. `trial-run` uses the same policy initializer.
+any protected fixture. Local analysis (`mentat check`) uses the same policy initializer.
 
 ## Intended behavior
 

@@ -4,7 +4,6 @@ import json
 import os
 import stat
 import subprocess
-import time
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -15,7 +14,7 @@ from .autonomy_integration import create_adapter
 from .autonomy_policy import pin_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent
-from .autonomy_runtime import CodexAgent, GitHub, LocalWorker, diagnostics, git
+from .autonomy_runtime import CodexAgent, GitHub, LocalWorker, diagnostics
 from .autonomy_state import Store
 from .source_verify import verify_source
 
@@ -71,12 +70,6 @@ def private_store(state: Path, repo: Path) -> Store:
     return Store(path)
 
 
-def _trial_store(ctx: typer.Context, repo: Path) -> Store:
-    if not ctx.obj["state_explicit"]:
-        raise ValueError("trial-run requires an explicit private --state directory per request")
-    return private_store(ctx.obj["state"], repo)
-
-
 def register(app: typer.Typer) -> None:
     worker_app = typer.Typer(no_args_is_help=True, help="Manage the isolated local Linux worker.")
     app.add_typer(worker_app, name="worker")
@@ -97,28 +90,13 @@ def register(app: typer.Typer) -> None:
             _failure(exc)
 
     def execute(ctx: typer.Context, repo: Path, resume: str | None, integration_file: Path | None,
-                allow_origin: list[str], spec_surface: str | None = None, *, local_trial: dict | None = None,
-                backend: str | None = None) -> None:
+                allow_origin: list[str], spec_surface: str | None = None, *, backend: str | None = None) -> None:
         adapter = None
-        closed_trial = False
         try:
             repo = repo.resolve()
-            store = _trial_store(ctx, repo) if local_trial else _store(ctx, repo)
+            store = _store(ctx, repo)
             agent = _agent(agent_backend(backend))
-            worker = LocalWorker()
-            github = GitHub()
-            if local_trial is None:
-                coordinator = Coordinator(repo, store, agent, worker, github)
-            else:
-                coordinator = Coordinator(repo, store, agent, worker, github, local_trial=local_trial)
-            if local_trial is not None:
-                from .autonomy_policy import pin_local_trial_policy
-
-                if (git(repo, "rev-parse", "--show-toplevel") != str(repo)
-                        or git(repo, "rev-parse", "HEAD") != local_trial["base"]
-                        or git(repo, "remote") or git(repo, "status", "--porcelain", "--untracked-files=all")):
-                    raise ValueError("trial-run requires a clean standalone checkout at the exact base with no Git remotes")
-                pin_local_trial_policy(store, repo, local_trial)
+            coordinator = Coordinator(repo, store, agent, LocalWorker(), GitHub())
             if integration_file is not None:
                 adapter = create_adapter(repo=repo.resolve(), store=store, session_id=lambda: coordinator.session_id,
                                          project=lambda raw, timeout: project(raw, store_path=store.path, timeout=timeout),
@@ -128,38 +106,17 @@ def register(app: typer.Typer) -> None:
                 adapter.start()
             elif allow_origin:
                 raise ValueError("--allow-origin requires --integration-file")
-            while True:
-                result = coordinator.run(resume=resume, **({"spec_surface": spec_surface} if spec_surface is not None else {}))
-                session = result["session"]
-                _emit({"schema_version": 1, "status": session["status"],
-                       "session_id": session["id"], "jobs": len(result["jobs"]),
-                       "requirements": len(result["requirements"]), "claims": len(result["claims"]),
-                       "formal_completion": "inspect individual evidence and gaps"})
-                if local_trial is None or adapter is None:
-                    break
-                # Keep the same loopback generation for inspection and clarification.
-                # A newer fixture base is a different Cockpit scope and state directory.
-                deadline = store.session(session["id"])["deadline"]
-                while time.time() < deadline and git(repo, "rev-parse", "HEAD") == local_trial["base"]:
-                    if session["status"] in {"completed", "blocked"} and store.pending_feedback(session["id"], limit=1):
-                        break
-                    time.sleep(1)
-                else:
-                    closed_trial = (not any(job["status"] == "running" for job in result["jobs"])
-                                    and not any(not task.done() for task in coordinator._pending_tasks)
-                                    and not store.path.with_suffix(".termination-unconfirmed").exists())
-                    break
-        except KeyboardInterrupt:
-            if local_trial is None:
-                raise
+            result = coordinator.run(resume=resume, **({"spec_surface": spec_surface} if spec_surface is not None else {}))
+            session = result["session"]
+            _emit({"schema_version": 1, "status": session["status"],
+                   "session_id": session["id"], "jobs": len(result["jobs"]),
+                   "requirements": len(result["requirements"]), "claims": len(result["claims"]),
+                   "formal_completion": "inspect individual evidence and gaps"})
         except _ERRORS as exc:
             _failure(exc)
         finally:
             if adapter is not None:
                 adapter.close()
-        if closed_trial and local_trial is not None:
-            _emit({"schema_version": 1, "status": "closed", "base": local_trial["base"],
-                   "request_id": local_trial["request_id"]})
 
     @app.command("run")
     def run_workspace(ctx: typer.Context, repo: Repo, integration_file: Path | None = None,
@@ -168,16 +125,6 @@ def register(app: typer.Typer) -> None:
                       backend: AgentBackend = None) -> None:
         """Run autonomous SCL, IVL and IIL within one bounded coding session."""
         execute(ctx, repo, None, integration_file, allow_origin or [], spec_surface, backend=backend)
-
-    @app.command("trial-run")
-    def run_local_trial(ctx: typer.Context, repo: Repo, base: Annotated[str, typer.Option()],
-                        request_id: Annotated[str, typer.Option()], integration_file: Path | None = None,
-                        repair_path: Annotated[list[str] | None, typer.Option()] = None,
-                        backend: AgentBackend = None) -> None:
-        """Analyze an isolated local checkout under a bounded, durable trial request."""
-        execute(ctx, repo, None, integration_file, [], backend=backend, local_trial={
-            "base": base, "request_id": request_id, "repair_paths": tuple(repair_path or ()),
-        })
 
     @app.command("resume")
     def resume_workspace(ctx: typer.Context, repo: Repo, session: str | None = None,

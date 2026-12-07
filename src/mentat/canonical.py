@@ -15,7 +15,7 @@ def _finite(text: str) -> float:
     return number
 
 
-def decode_json(data: bytes, *, limit: int | None = 1_000_000):
+def decode_json(data: bytes | str, *, limit: int | None = 1_000_000):
     if limit is not None and len(data) > limit:
         raise ValueError("JSON exceeds 1 MB")
 

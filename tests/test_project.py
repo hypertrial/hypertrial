@@ -229,7 +229,6 @@ def test_host_preserves_literals_and_expands_only_the_checks_prefix(
 def test_host_candidate_cannot_shadow_command_through_relative_path(
     project_repo, tmp_path, monkeypatch
 ):
-    import os
 
     from mentat.runner import run_behavior
 
@@ -699,8 +698,7 @@ def test_comparison_inputs_track_check_definition_and_mark_shared_changes(projec
     assert script["supporting_files"] != control["supporting_files"]
 
 
-@pytest.mark.parametrize("change", [{"approved_at": 1}, {"approved_at": None}, {"repo": ["x"]}])
-def test_malformed_approval_record_blocks_verify(project_repo, tmp_path, monkeypatch, change):
+def test_tampered_decision_journal_blocks_verify(project_repo, tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from mentat import cli
@@ -716,15 +714,15 @@ def test_malformed_approval_record_blocks_verify(project_repo, tmp_path, monkeyp
         "contract_digest"
     ]
     assert runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope]).exit_code == 0
-    path = state / "approvals" / f"{digest}.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    journal = state / "decisions" / "journal.jsonl"
+    journal.write_bytes(journal.read_bytes().replace(b'"approved_at":"', b'"approved_at":"2', 1))
     verified = runner.invoke(cli.app, prefix + ["verify", "--rev", base, *scope, "--json"])
-    assert json.loads(verified.output)["detail"] == (
-        "Approval record is invalid. Check and approve the current contract"
-    )
+    assert "Decision journal is invalid" in json.loads(verified.output)["detail"]
+    assert runner.invoke(cli.app, prefix + ["decisions", "verify"]).exit_code == 1
 
 
-def test_trusted_chat_relay_requires_valid_scope_and_records_source(project_repo, tmp_path):
+
+def test_decisions_need_a_terminal_and_record_the_cli_actor(project_repo, tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from mentat import cli
@@ -738,153 +736,44 @@ def test_trusted_chat_relay_requires_valid_scope_and_records_source(project_repo
     checked = runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"])
     digest = json.loads(checked.output)["contract_digest"]
     assert "approval_decision_source" not in json.loads(checked.output)
-    assert runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope]).exit_code != 0
-    assert runner.invoke(cli.app, prefix + ["spec", "approve", "bad", *scope, "--trusted-chat-approval"]).exit_code != 0
-    approved = runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope, "--trusted-chat-approval"])
+    refused = runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope])
+    assert refused.exit_code == 2 and "interactive terminal" in refused.output
+    assert not (state / "decisions" / "journal.jsonl").exists()
+    assert not list((state / "decisions" / "pending").glob("*"))
+    assert runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope,
+                                             "--trusted-chat-approval"]).exit_code == 2
+    monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
+    assert runner.invoke(cli.app, prefix + ["spec", "approve", "bad", *scope]).exit_code != 0
+    approved = runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope])
     assert approved.exit_code == 0, approved.output
-    approval = json.loads((state / "approvals" / f"{digest}.json").read_text())
-    assert approval["decision_source"] == "unverified_agent_relay"
-    shown = runner.invoke(cli.app, prefix + ["spec", "check", *scope])
-    assert "Approval source  unverified agent relay" in shown.output
-    assert json.loads(runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)[
-        "approval_decision_source"
-    ] == "unverified agent relay"
     verified = runner.invoke(cli.app, prefix + ["verify", "--rev", base, *scope, "--json"])
     assert verified.exit_code == 0, verified.output
     run_id = json.loads(verified.output)["run_id"]
-    saved = json.loads((state / "runs" / run_id / "manifest.json").read_text())
-    assert saved["approval"]["decision_source"] == "unverified_agent_relay"
-    terminal = runner.invoke(cli.app, prefix + ["verify", "--rev", base, *scope])
-    assert "Approval source  unverified agent relay" in terminal.output
-    assert runner.invoke(cli.app, prefix + ["accept", run_id, *scope]).exit_code != 0
-    accepted = runner.invoke(cli.app, prefix + ["accept", run_id, *scope, "--trusted-chat-approval"])
-    assert accepted.exit_code == 0, accepted.output
-    receipt = json.loads((state / "acceptances" / f"{run_id}.json").read_text())
-    assert receipt["decision_source"] == "unverified_agent_relay"
-    from mentat import evidence
-    _, saved, manifest_digest = evidence.read_run_snapshot(state, run_id)
-    assert "unverified agent relay" in evidence.acceptance_status(state, saved, manifest_digest)
-    (state / "runs" / run_id / "manifest.json").write_text("tampered")
-    assert runner.invoke(cli.app, prefix + ["accept", run_id, *scope, "--trusted-chat-approval"]).exit_code != 0
-
-
-def test_terminal_approval_shows_no_decision_source(project_repo, tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from mentat import cli
-
-    monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
-    repo, base, _ = project_repo
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
-    prefix = ["--state", str(state)]
-    digest = json.loads(runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)[
-        "contract_digest"
-    ]
-    assert runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope]).exit_code == 0
-    approval = json.loads((state / "approvals" / f"{digest}.json").read_text())
-    assert "decision_source" not in approval
-    shown = runner.invoke(cli.app, prefix + ["spec", "check", *scope])
-    assert "Approval source" not in shown.output
-    assert "approval_decision_source" not in json.loads(
-        runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output
-    )
-    verified = runner.invoke(cli.app, prefix + ["verify", "--rev", base, *scope])
-    assert verified.exit_code == 0, verified.output
-    assert "Approval source" not in verified.output
-    run_id = next(line.split("  ", 1)[1] for line in verified.output.splitlines() if line.startswith("run id  "))
-    run = state / "runs" / run_id
-    assert not (run / "report.md").exists()
-    assert "decision_source" not in json.loads((run / "manifest.json").read_text())["approval"]
+    listed = json.loads(runner.invoke(cli.app, prefix + ["decisions", "list", "--json"]).output)
+    assert [(entry["kind"], entry["actor"]) for entry in listed["entries"]] == [("contract.approval", "cli_tty")]
     assert runner.invoke(cli.app, prefix + ["accept", run_id, *scope]).exit_code == 0
-    assert "decision_source" not in json.loads((state / "acceptances" / f"{run_id}.json").read_text())
+    assert runner.invoke(cli.app, prefix + ["accept", run_id, *scope]).exit_code == 2
+    assert runner.invoke(cli.app, prefix + ["review", "reject", run_id, *scope, "--reason", "Late"]).exit_code == 2
+    assert runner.invoke(cli.app, prefix + ["decisions", "verify"]).exit_code == 0
 
 
-
-def test_unknown_decision_source_is_escaped_in_every_rendering(project_repo, tmp_path, monkeypatch):
+def test_host_prompt_names_host_execution_and_is_the_only_consent(project_repo, tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
-    from mentat import cli
-
-    monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
-    repo, base, _ = project_repo
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    runner = CliRunner()
-    scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
-    prefix = ["--state", str(state)]
-    digest = json.loads(runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)[
-        "contract_digest"
-    ]
-    assert runner.invoke(cli.app, prefix + ["spec", "approve", digest, *scope, "--trusted-chat-approval"]).exit_code == 0
-    hostile = "<img src=x>*_`"
-    approval_path = state / "approvals" / f"{digest}.json"
-    approval = json.loads(approval_path.read_text())
-    approval["decision_source"] = hostile
-    approval_path.write_text(json.dumps(approval))
-    shown = runner.invoke(cli.app, prefix + ["spec", "check", *scope])
-    assert f"Approval source  {hostile}" in shown.output
-    verified = runner.invoke(cli.app, prefix + ["verify", "--rev", base, *scope, "--json"])
-    assert verified.exit_code == 0, verified.output
-    run_id = json.loads(verified.output)["run_id"]
-    saved = json.loads((state / "runs" / run_id / "manifest.json").read_text())
-    assert saved["approval"]["decision_source"] == hostile
-    assert runner.invoke(cli.app, prefix + ["accept", run_id, *scope, "--trusted-chat-approval"]).exit_code == 0
-    receipt_path = state / "acceptances" / f"{run_id}.json"
-    receipt = json.loads(receipt_path.read_text())
-    receipt["decision_source"] = hostile
-    receipt_path.write_text(json.dumps(receipt))
-    from mentat import evidence
-    _, saved, manifest_digest = evidence.read_run_snapshot(state, run_id)
-    assert hostile in evidence.acceptance_status(state, saved, manifest_digest)
-
-
-
-def test_decision_source_labels_known_values_and_escapes_unknown_ones():
-    from mentat.evidence_report import decision_source
-
-    assert decision_source(None) is None
-    assert decision_source(["decision_source"]) is None
-    assert decision_source({}) is None
-    assert decision_source({"decision_source": None}) is None
-    assert decision_source({"decision_source": ["x"]}) is None
-    assert decision_source({"decision_source": ""}) is None
-    assert decision_source({"decision_source": "unverified_agent_relay"}) == "unverified agent relay"
-    assert decision_source({"decision_source": "a\nb\x1b[31m<b>*\ud800\u202e"}) == (
-        "a\\nb\\x1b[31m<b>*\\ud800\\u202e"
-    )
-
-
-def test_spec_check_ignores_a_non_regular_approval_record(project_repo, tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from mentat import cli, evidence
+    from mentat import cli, decisions
 
     repo, base, _ = project_repo
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
-    runner = CliRunner()
     scope = ["--repo", str(repo), "--base", base, "--runner", "host"]
     prefix = ["--state", str(state)]
-    digest = json.loads(runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)[
-        "contract_digest"
-    ]
-    (state / "approvals").mkdir()
-    fifo = state / "approvals" / f"{digest}.json"
-    os.mkfifo(fifo)
-    real_read_json = evidence.read_json
-
-    def refuse_fifo(path):
-        assert path != fifo, "spec check opened a non-regular approval record"
-        return real_read_json(path)
-
-    monkeypatch.setattr(evidence, "read_json", refuse_fifo)
-    checked = runner.invoke(cli.app, prefix + ["spec", "check", *scope, "--json"])
-    assert checked.exit_code == 0, checked.output
-    assert "approval_decision_source" not in json.loads(checked.output)
-
+    digest = json.loads(CliRunner().invoke(cli.app, prefix + ["spec", "check", *scope, "--json"]).output)["contract_digest"]
+    prompts = []
+    monkeypatch.setattr(cli, "operator_confirm", prompts.append)
+    approved = CliRunner().invoke(cli.app, prefix + ["spec", "approve", digest, *scope])
+    assert approved.exit_code == 0, approved.output
+    assert "executes reviewed code on this host" in prompts[0]
+    assert [entry["kind"] for entry in decisions.read(state)] == ["contract.approval"]
 
 
 @pytest.mark.parametrize("answer", ["n\n", ""])
@@ -907,11 +796,10 @@ def test_operator_prompts_decline_without_consent(project_repo, tmp_path, monkey
     # The prompt needs a terminal on both streams; the runner supplies the typed answer.
     terminal = SimpleNamespace(isatty=lambda: True)
     monkeypatch.setattr(command, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
-    approval_path = state / "approvals" / f"{digest}.json"
     declined = runner.invoke(cli.app, prefix + ["spec", "approve", digest] + scope, input=answer)
     assert declined.exit_code == 2, declined.output
     assert "The operator declined" in declined.output
-    assert not approval_path.exists()
+    assert not (state / "decisions" / "journal.jsonl").exists()
     approved = runner.invoke(cli.app, prefix + ["spec", "approve", digest] + scope, input="y\n")
     assert approved.exit_code == 0, approved.output
     verified = runner.invoke(cli.app, prefix + ["verify", "--rev", base] + scope + ["--json"])
@@ -920,4 +808,4 @@ def test_operator_prompts_decline_without_consent(project_repo, tmp_path, monkey
     accepted = runner.invoke(cli.app, prefix + ["accept", run_id] + scope, input=answer)
     assert accepted.exit_code == 2, accepted.output
     assert "The operator declined" in accepted.output
-    assert not (state / "acceptances" / f"{run_id}.json").exists()
+    assert len(json.loads(runner.invoke(cli.app, prefix + ["decisions", "list", "--json"]).output)["entries"]) == 1

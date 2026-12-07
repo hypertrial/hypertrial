@@ -1,10 +1,8 @@
 import concurrent.futures
-import json
 import threading
 from pathlib import Path
 
 import pytest
-from helpers import PRE_SPLIT_STATE, copy_state, reseal
 from typer.testing import CliRunner
 
 from mentat import evidence
@@ -119,28 +117,6 @@ def test_concurrent_same_id_keeps_winning_manifest_and_receipt(tmp_path, monkeyp
     assert evidence.read_run(tmp_path, RUN_ID)[1]["revision"] == winner
 
 
-def test_existing_bundle_layout_remains_readable(tmp_path):
-    bundle = tmp_path / "runs" / RUN_ID
-    bundle.mkdir(parents=True)
-    artifacts = {"result.json": b"legacy", "report.md": b"legacy report"}
-    for name, data in artifacts.items():
-        (bundle / name).write_bytes(data)
-    manifest = evidence.json_bytes(
-        {**record(), "artifacts": {name: evidence.digest(data) for name, data in artifacts.items()}}
-    )
-    (bundle / "manifest.json").write_bytes(manifest)
-    receipts = tmp_path / "receipts"
-    receipts.mkdir()
-    (receipts / RUN_ID).write_text(evidence.digest(manifest))
-    assert evidence.read_run(tmp_path, RUN_ID) == (
-        bundle,
-        {
-            **record(),
-            "artifacts": {name: evidence.digest(data) for name, data in artifacts.items()},
-        },
-    )
-
-
 @pytest.mark.parametrize(
     ("checks", "normal", "incomplete_first"),
     [
@@ -156,55 +132,6 @@ def test_existing_bundle_layout_remains_readable(tmp_path):
 def test_status_precedence_and_invalid_results(checks, normal, incomplete_first):
     assert evidence.status(checks) == normal
     assert evidence.status(checks, incomplete_first=True) == incomplete_first
-
-
-PUBLISHED_RUN = "4354a85afc7a4316b34fc391dc76f50c"
-MISSING_FIELDS = {
-    "run_id": lambda record: record.pop("run_id"),
-    "model_checks": lambda record: record.__setitem__("model_checks", None),
-    "artifacts": lambda record: record.__setitem__("artifacts", None),
-}
-
-
-def _published_state(tmp_path, damage=None):
-    state = copy_state(PRE_SPLIT_STATE, tmp_path / "state")
-    record = json.loads((state / "runs" / PUBLISHED_RUN / "manifest.json").read_bytes())
-    if damage is not None:
-        MISSING_FIELDS[damage](record)
-    reseal(state, PUBLISHED_RUN, record)
-    return state, record["revision"]
-
-
-def _export(state):
-    return CliRunner().invoke(app, ["--state", str(state), "evidence", "export", PUBLISHED_RUN, "--json"])
-
-
-def _compare(state):
-    return CliRunner().invoke(app, ["--state", str(state), "evidence", "compare",
-                                    PUBLISHED_RUN, PUBLISHED_RUN, "--json"])
-
-
-def test_resealed_published_run_fixture_exports_and_compares(tmp_path):
-    state, _ = _published_state(tmp_path)
-    exported = _export(state)
-    assert exported.exit_code == 0, exported.output
-    assert json.loads(exported.output)["manifest"] == str(state / "runs" / PUBLISHED_RUN / "manifest.json")
-    compared = _compare(state)
-    assert compared.exit_code in (0, 2), compared.output
-    result = json.loads(compared.output)
-    assert result["before"]["run_id"] == result["after"]["run_id"] == PUBLISHED_RUN
-
-
-@pytest.mark.parametrize("command", ["export", "compare"])
-@pytest.mark.parametrize("damage", ["run_id", "model_checks", "artifacts"])
-def test_resealed_run_missing_required_fields_is_refused_without_traceback(tmp_path, command, damage):
-    state, _ = _published_state(tmp_path, damage)
-    result = _export(state) if command == "export" else _compare(state)
-    assert result.exit_code == 2, result.output
-    assert isinstance(result.exception, SystemExit), repr(result.exception)
-    payload = json.loads(result.output)
-    assert payload["status"] == "incomplete"
-    assert "detail" in payload and payload["detail"]
 
 
 def test_export_of_missing_run_does_not_create_state(tmp_path):

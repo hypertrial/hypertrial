@@ -77,7 +77,9 @@ mentat --state "$STATE" accept "$PASSING_RUN" --repo "$DEMO" --base "$BASE" --ru
 
 Development checkouts use machine-readable evidence and the [headless integration contract](docs/integration-v1.md). The former HTML/UI/report commands have been removed; historical evidence stays intact. These development interfaces are not part of the v0.1.2 tag used above.
 
-Cockpit uses the separate [project verification bridge v1](docs/specifications/cockpit-bridge-v1.md) for approved contracts, Git candidate verification, evidence and operator acceptance. Install the compatible build listed in Cockpit's pairing record and run `mentat --state PATH bridge --stdio` over a private subprocess connection.
+Cockpit uses the separate [project verification bridge v2](docs/specifications/cockpit-bridge-v2.md) for approved contracts, Git candidate verification, evidence and operator decisions. Install the build that `mentat --version --json` reports as Cockpit's pair, and run `mentat --state PATH bridge --stdio` over a private subprocess connection.
+
+Operator decisions are recorded in one append-only journal. List and verify it with `mentat decisions list` and `mentat decisions verify`; reject, defer or resume a run's review with `mentat review reject|defer|resume RUN_ID --reason TEXT`.
 
 Development checkouts support [approved Lean proof campaigns](docs/proofs.md) on a
 dedicated Linux checker, plus explicit claim assurance and source-mutation

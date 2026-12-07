@@ -1,4 +1,4 @@
-"""Typed views of saved approval, acceptance, source-qualification, run and proof records.
+"""Typed views of approval, source-qualification, run and proof records.
 
 Models validate; the raw parsed dict stays the carrier. Writers, hashes and comparisons use
 the raw dict, and callers keep their own messages by catching pydantic.ValidationError.
@@ -48,21 +48,6 @@ class Approval(_Record):
     runner: StrictStr
     contract_digest: StrictStr
     approved_at: StrictStr
-    # Any JSON value is accepted today. A non-string value is not shown at all, and only a
-    # non-empty string is labelled; a string type would reject values that are accepted now.
-    decision_source: Any = None
-
-
-class Acceptance(_Record):
-    """An operator's local acceptance of one saved run."""
-
-    run_id: StrictStr
-    manifest_digest: StrictStr
-    revision: StrictStr
-    contract_digest: StrictStr
-    accepted_at: StrictStr
-    # Same rule as Approval.decision_source.
-    decision_source: Any = None
 
 
 class SourceMutationCheck(_Record):

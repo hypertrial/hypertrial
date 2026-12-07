@@ -2,22 +2,10 @@
 
 from collections import Counter
 
-from .command import visible_text
 from .evidence import acceptable, qualification_status, source_qualifications, status
 
 _PRODUCT_VERDICT = {"pass": "passed", "violation": "failed", "incomplete": "incomplete"}
 _QUALIFICATION_VERDICT = {**_PRODUCT_VERDICT, "skipped": "did not run"}
-_DECISION_SOURCES = {"unverified_agent_relay": "unverified agent relay"}
-
-
-def decision_source(approval) -> str | None:
-    """Label how an approval was decided; an unrecognized recorded source is shown escaped."""
-    source = approval.get("decision_source") if isinstance(approval, dict) else None
-    if not isinstance(source, str) or not source:
-        return None
-    if source in _DECISION_SOURCES:
-        return _DECISION_SOURCES[source]
-    return visible_text(source)
 
 
 def review_context(contract) -> dict:
@@ -100,10 +88,8 @@ def claim_summary(groups: list[tuple[str, list[dict]]]) -> str:
 def terminal_overview(record: dict) -> list[str]:
     groups = claim_groups(record)
     titles = record.get("claim_review", {}).get("titles", {})
-    source = decision_source(record.get("approval"))
     lines = [
         *verdict_lines(record),
-        *([f"Approval source  {source}"] if source else []),
         f"Claims  {claim_summary(groups)}",
     ]
     for group, claims in groups:

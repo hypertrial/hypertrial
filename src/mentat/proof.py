@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from . import evidence, records
+from . import decision, evidence, records
 from .project import load_project, snapshot
 from .proof_checker import LEAN_VERSION
 
@@ -140,20 +140,10 @@ def _fresh(state, project, candidate, approval):
     if current.fingerprint != project.fingerprint or revision.digest != candidate.digest:
         raise ValueError("Project or candidate snapshot changed; prepare a new campaign")
     try:
-        actual = evidence.decode_json(_regular(state / "approvals" / f"{current.fingerprint}.json"))
-    except (FileNotFoundError, ValueError) as exc:
+        actual = decision.approval(state, current)
+    except ValueError as exc:
         raise ValueError("Current contract approval is unavailable") from exc
-    expected = {
-        "repo": str(current.root),
-        "base": current.base,
-        "runner": current.runner,
-        "contract_digest": current.fingerprint,
-    }
-    try:
-        records.check(records.Approval, actual)
-    except ValidationError as exc:
-        raise ValueError("Contract approval changed; approve and prepare a new campaign") from exc
-    if actual != approval or any(actual[key] != value for key, value in expected.items()):
+    if actual != approval:
         raise ValueError("Contract approval changed; approve and prepare a new campaign")
     return current, revision
 
