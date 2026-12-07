@@ -2,7 +2,7 @@
 
 Status: specified before implementation, 2026-11-24. The product decision is
 `docs/decisions/headless-engine.md`. This is an engine data/control contract;
-all presentation belongs to an independent cockpit. Examples use placeholders,
+all presentation belongs to an independent duke. Examples use placeholders,
 never real capabilities. Unknown major versions fail closed.
 
 ## Entry points and lifecycle
@@ -61,7 +61,7 @@ connection is only an availability result. The trust boundary includes root and
 same-user processes with access to the private files.
 
 Reject every supplied Origin by default. An operator may explicitly allow exact
-loopback HTTP origins for an independently hosted cockpit; reject `null`, wildcard,
+loopback HTTP origins for an independently hosted duke; reject `null`, wildcard,
 credentialed origins and malformed origins. Requests without Origin support
 native local clients. The operator selects at most 8 exact origins using repeated
 `--allow-origin http://127.0.0.1:PORT` (or `http://localhost:PORT`) on the trusted
@@ -321,7 +321,7 @@ Removed surfaces: `ui`, `--ui/--no-ui`, `evidence render`, `evidence compare --o
 verification reports. No compatibility renderer is retained. Historical bundles
 and reports stay immutable and valid under their original format. Replace UI
 launches with an explicit private integration rendezvous and implement presentation
-in the separate cockpit. CLI scripts using `report` paths or raw `status --json`
+in the separate duke. CLI scripts using `report` paths or raw `status --json`
 must adopt machine references/public fields. Old approval/verifier identities do
 not silently carry to the changed engine; initialize/approve fresh authority as
 required, retaining old state as history. Do not replace controller code in a

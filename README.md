@@ -2,7 +2,7 @@
 
 The development checkout is adding session-scoped, agent-operated specification,
 verification, and improvement loops as a headless assurance engine. An independent
-AI Cockpit owns presentation; Mentat exposes a [versioned local JSON integration](docs/integration-v1.md). See the
+Duke owns presentation; Mentat exposes a [versioned local JSON integration](docs/integration-v1.md). See the
 [autonomous workflow](docs/autonomy.md), [versioned product vision](docs/vision.md),
 and [implementation readiness gate](docs/implementation-plan.md). Formal results
 retain their stated assumptions and implementation boundaries; unsupported and
@@ -77,7 +77,7 @@ mentat --state "$STATE" accept "$PASSING_RUN" --repo "$DEMO" --base "$BASE"
 
 Development checkouts use machine-readable evidence and the [headless integration contract](docs/integration-v1.md). The former HTML/UI/report commands have been removed; historical evidence stays intact. These development interfaces are not part of the v0.1.2 tag used above.
 
-Cockpit uses the separate [project verification bridge v2](docs/specifications/cockpit-bridge-v2.md) for approved contracts, Git candidate verification, evidence and operator decisions. Install the build that `mentat --version --json` reports as Cockpit's pair, and run `mentat --state PATH bridge --stdio` over a private subprocess connection.
+Duke uses the separate [project verification bridge v2](docs/specifications/duke-bridge-v2.md) for approved contracts, Git candidate verification, evidence and operator decisions. Install the build that `mentat --version --json` reports as Duke's pair, and run `mentat --state PATH bridge --stdio` over a private subprocess connection.
 
 Operator decisions are recorded in one append-only journal. List and verify it with `mentat decisions list` and `mentat decisions verify`; reject, defer or resume a run's review with `mentat review reject|defer|resume RUN_ID --reason TEXT`.
 

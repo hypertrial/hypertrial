@@ -8,7 +8,7 @@ import type { PreparedDecision, Project, Snapshot, Task, TaskDetail } from '@hyp
 
 const resumeIndex=process.argv.indexOf('--resume-data');
 if (resumeIndex>=0 && !process.argv[resumeIndex+1]) throw new Error('--resume-data requires a preserved smoke directory.');
-const dataDir = resumeIndex>=0 ? await realpath(process.argv[resumeIndex+1]) : await mkdtemp(join(tmpdir(), 'cockpit-live-smoke-'));
+const dataDir = resumeIndex>=0 ? await realpath(process.argv[resumeIndex+1]) : await mkdtemp(join(tmpdir(), 'duke-live-smoke-'));
 const origin = 'http://127.0.0.1:4310';
 // Pairs with the MENTAT_BIN build in memory; mentat-pair.json stays untouched.
 const mentatBin = process.env.MENTAT_BIN || 'mentat', pin = mentatIdentity(mentatBin);
@@ -41,7 +41,7 @@ try {
   if (process.argv.includes('--live-codex') || previous) {
     const snapshot = await call<Snapshot>('/state'); const model = snapshot.models.find(model => /terra/i.test(model.id));
     if (!previous && !model) throw new Error('A Terra model is required for this live smoke; no model was substituted.');
-    const task = previous ? previous.tasks.find(task=>task.projectId===project.id && task.model!=='Mentat' && task.candidateRevision) : await call<Task>('/tasks', 'POST', { projectId: project.id, title: 'Repair clamp negative inputs', goal: 'Fix the clamp executable so negative integer inputs return 0. Preserve in-range values and the upper clamp. Modify the clamp executable only, do not change .mentat or Git metadata. Do not commit or publish; Cockpit captures the candidate.', model: model!.id, effort: model!.defaultEffort });
+    const task = previous ? previous.tasks.find(task=>task.projectId===project.id && task.model!=='Mentat' && task.candidateRevision) : await call<Task>('/tasks', 'POST', { projectId: project.id, title: 'Repair clamp negative inputs', goal: 'Fix the clamp executable so negative integer inputs return 0. Preserve in-range values and the upper clamp. Modify the clamp executable only, do not change .mentat or Git metadata. Do not commit or publish; Duke captures the candidate.', model: model!.id, effort: model!.defaultEffort });
     if(!task) throw new Error('No preserved coding candidate exists in this smoke directory.');
     let result = await settled(task.id);
     if (!result.task.candidateRevision) throw new Error(`No candidate: ${result.task.error ?? result.messages.map(message => message.text).join('\n')}`);

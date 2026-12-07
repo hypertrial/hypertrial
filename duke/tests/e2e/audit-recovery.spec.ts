@@ -140,7 +140,7 @@ for (const cookieEstablished of [false, true]) {
       return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
     });
     await page.goto('/?view=all#token=temporary-fixture');
-    await expect(page.getByRole('heading', { name: 'Can’t Connect to Cockpit' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Can’t Connect to Duke' })).toBeVisible();
     expect(await page.evaluate(() => location.hash)).toBe('');
     expect(await page.evaluate(() => location.search)).toBe('?view=all');
     await page.getByRole('button', { name: /retry|try again/i }).click();

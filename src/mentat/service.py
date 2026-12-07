@@ -1,4 +1,4 @@
-"""Decision and assurance service shared by the CLI and the Cockpit bridge.
+"""Decision and assurance service shared by the CLI and the Duke bridge.
 
 Callers parse input, call these functions and print the result. Every human decision is
 prepared, rechecked and committed here, and recorded through mentat.decisions.
@@ -33,7 +33,7 @@ _STALE = "Reviewed scope, evidence or approval changed"
 
 @functools.cache
 def identity() -> dict:
-    """The Mentat identity Cockpit pins: the package version and a digest of its Python sources."""
+    """The Mentat identity Duke pins: the package version and a digest of its Python sources."""
     files = sorted(PACKAGE.rglob("*.py"), key=lambda path: path.relative_to(PACKAGE).as_posix())
     package = hashlib.sha256()
     for path in files:

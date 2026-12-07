@@ -216,8 +216,8 @@
       "choice": "defer",
       "reason": "Needs a second look",
       "requestId": "review-1",
-      "actor": "cockpit_local_operator",
-      "digest": "cb9eef5268715157a59eed4a928501b88bb337010e153d13eb3a88a6f67dcaab"
+      "actor": "duke_local_operator",
+      "digest": "ae41f83920046e7e64e35e60e106767435dbffc9d519df5764f64a9e276a33ea"
     },
     "conflictError": {
       "id": 7,

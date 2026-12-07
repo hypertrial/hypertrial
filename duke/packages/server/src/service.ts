@@ -47,7 +47,7 @@ const execReadiness = promisify(execFile);
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; codex?: typeof CodexClient; bridge?: MentatBridge }
 
-export class CockpitService {
+export class DukeService {
   readonly db: Database.Database;
   readonly bridge: MentatBridge;
   readonly dataDir: string;
@@ -81,7 +81,7 @@ export class CockpitService {
     this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
     this.mentatBin = options.mentatBin;
     chmodSync(this.dataDir, 0o700);
-    this.db = new Database(join(this.dataDir, 'cockpit.sqlite')); chmodSync(join(this.dataDir, 'cockpit.sqlite'), 0o600);
+    this.db = new Database(join(this.dataDir, 'duke.sqlite')); chmodSync(join(this.dataDir, 'duke.sqlite'), 0o600);
     this.db.pragma('journal_mode = WAL'); this.db.pragma('busy_timeout = 5000');
     this.db.exec('CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))');
     try {
@@ -90,7 +90,7 @@ export class CockpitService {
         if (previous) {
           let alive = true;
           try { process.kill(previous.pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
-          if (alive) throw new ServiceError(`Cockpit is already using this data directory (process ${previous.pid}). Stop that service before starting another.`, 409);
+          if (alive) throw new ServiceError(`Duke is already using this data directory (process ${previous.pid}). Stop that service before starting another.`, 409);
         }
         this.taskLog = new TaskLog(this.db);
         this.put('runtime', 'owner', { pid: process.pid, nonce: this.owner });
@@ -177,7 +177,7 @@ export class CockpitService {
       if (started.operationId !== params.operationId) throw new Error('Operation identity changed.');
       this.followOperation(params.operationId); return started;
     } catch (error) {
-      // Mentat refuses a second runner or image operation and names the one in progress, so Cockpit attaches to it.
+      // Mentat refuses a second runner or image operation and names the one in progress, so Duke attaches to it.
       if (error instanceof MentatError && error.code === 'conflict' && error.operationId) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
       throw error;
     }
@@ -630,7 +630,7 @@ export class CockpitService {
     if (this.scopedRecords<{receipt: ControlReceipt}>('controlReceipt', id).some(record => record.receipt.target.identity === target.identity)) {
       throw new ServiceError('An interruption request is already recorded for this operation. Inspect its receipt before taking further action.', 409);
     }
-    const receipt:ControlReceipt={requestId,taskId:id,actor:'local-operator',source:'cockpit',requestedAt:now(),target,outcome:'unknown',detail:'Request recorded; outcome is not yet established.'};
+    const receipt:ControlReceipt={requestId,taskId:id,actor:'local-operator',source:'duke',requestedAt:now(),target,outcome:'unknown',detail:'Request recorded; outcome is not yet established.'};
     this.put('controlReceipt',key,{intent,receipt}); this.changed();
     try {
       if (task.status === 'queued') { this.db.transaction(() => { const verification = this.get<{priorStatus?: Task['status']}>('verifyIntent',id); this.db.prepare('DELETE FROM records WHERE kind IN (?,?) AND id=?').run('verifyIntent','codingQueue',id); task.status = verification ? (verification.priorStatus === 'accepted' ? 'accepted' : 'review') : 'canceled'; this.saveTask(task); })(); receipt.outcome='confirmed'; receipt.detail='Queued work was canceled before execution.'; }

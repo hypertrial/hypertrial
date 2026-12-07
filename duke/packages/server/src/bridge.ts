@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { mentatPinSchema, validateBridgeResult, type MentatPin } from '@hypertrial/contracts';
 
-// scripts/pair-mentat.mjs writes this file. Cockpit and Mentat ship as an exact pair.
+// scripts/pair-mentat.mjs writes this file. Duke and Mentat ship as an exact pair.
 const pairFile = fileURLToPath(new URL('../../../mentat-pair.json', import.meta.url));
 export function readMentatPin(): MentatPin {
   let value: unknown;
@@ -89,7 +89,7 @@ export class MentatBridge extends EventEmitter {
       try { hello = validateBridgeResult('initialize', response); }
       catch { throw new Error('Mentat bridge returned an invalid protocol 2 initialize response. Install the paired Mentat build.'); }
       if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest || hello.mentat.codex !== pin.codex) {
-        throw new Error(`Mentat bridge is not the paired build. Cockpit is pinned to Mentat ${pin.version} (${pin.packageDigest}) with Codex ${pin.codex}, but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}) with Codex ${hello.mentat.codex}. Install the paired Mentat build or repin with scripts/pair-mentat.mjs.`);
+        throw new Error(`Mentat bridge is not the paired build. Duke is pinned to Mentat ${pin.version} (${pin.packageDigest}) with Codex ${pin.codex}, but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}) with Codex ${hello.mentat.codex}. Install the paired Mentat build or repin with scripts/pair-mentat.mjs.`);
       }
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization.');
       this.emit('connected');

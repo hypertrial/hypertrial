@@ -12,7 +12,7 @@ from . import process
 PROFILE = "mentat-runner"
 CONTEXT = "colima-mentat-runner"
 RESOURCES = {"cpu": 4, "memory": 8, "disk": 60}  # GiB, as passed to colima start
-# The operator's next action, for Cockpit to key on; detail text is for people only.
+# The operator's next action, for Duke to key on; detail text is for people only.
 NEXT_ACTIONS = ("install_colima", "start_runner", "recreate_runner", "build_image", "install_codex", "sign_in_codex", "none")
 _LABELS = ("org.hypertrial.mentat.worker", "org.hypertrial.mentat.run")
 _OUTPUT_LIMIT = 1024 * 1024

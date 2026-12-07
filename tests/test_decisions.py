@@ -203,7 +203,7 @@ def _edit_final(key: str, value):
     "edit",
     [
         _edit_final("at", "2030-01-01T00:00:00+00:00"),
-        _edit_final("actor", "cockpit_local_operator"),
+        _edit_final("actor", "duke_local_operator"),
         _edit_final("requestId", "req-9"),
         _edit_final("choice", "reject"),
         _edit_final("approved_at", "2030-01-01T00:00:00+00:00"),

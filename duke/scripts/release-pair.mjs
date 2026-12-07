@@ -19,12 +19,12 @@ try {
   const args = process.argv.slice(2);
   const [commit, wheel] = args;
   if (args.length !== 2 || !/^[0-9a-f]{40}$/.test(commit ?? '') || !wheel) throw new Error('Usage: node scripts/release-pair.mjs <full HEAD commit> <Mentat wheel>');
-  if (git('rev-parse', '--show-toplevel') !== root) throw new Error('Run from the committed Cockpit checkout');
+  if (git('rev-parse', '--show-toplevel') !== root) throw new Error('Run from the committed Duke checkout');
   if (git('rev-parse', 'HEAD') !== commit || git('rev-parse', `${commit}^{commit}`) !== commit) throw new Error('Commit must be the full current HEAD');
-  if (git('status', '--porcelain', '--untracked-files=all')) throw new Error('Cockpit checkout must be clean');
+  if (git('status', '--porcelain', '--untracked-files=all')) throw new Error('Duke checkout must be clean');
   const pending = Object.entries({ MENTAT_COMMIT, MENTAT_TREE, MENTAT_UV_LOCK_SHA256, MENTAT_WHEEL, MENTAT_WHEEL_SHA256 }).filter(([, value]) => value.startsWith('PENDING_')).map(([name]) => name);
   if (pending.length) throw new Error(`Mentat pins are still placeholders (${pending.join(', ')}). Set them in scripts/release-pair.mjs to the merged Mentat main commit and its built wheel.`);
-  // Same shapes as cockpit-local.mjs validateManifest, so a typo fails here rather than at setup.
+  // Same shapes as duke-local.mjs validateManifest, so a typo fails here rather than at setup.
   const hex = (value, length) => new RegExp(`^[0-9a-f]{${length}}$`).test(value);
   if (!hex(MENTAT_COMMIT, 40) || !hex(MENTAT_TREE, 40) || !hex(MENTAT_UV_LOCK_SHA256, 64) || !hex(MENTAT_WHEEL_SHA256, 64) || basename(MENTAT_WHEEL) !== MENTAT_WHEEL || !MENTAT_WHEEL.endsWith('.whl')) throw new Error('Invalid Mentat pin: commit and tree must be 40 lowercase hex characters, SHA-256 values 64, and the wheel a .whl filename');
   if (sha256(readFileSync(wheel)) !== MENTAT_WHEEL_SHA256) throw new Error('Mentat wheel SHA-256 mismatch');
@@ -33,8 +33,8 @@ try {
   const manifest = {
     schemaVersion: 1,
     status: 'private-prerelease',
-    cockpit: { commit, tree: git('rev-parse', `${commit}^{tree}`), pnpmLockSha256: sha256(readFileSync(resolve(root, 'pnpm-lock.yaml'))) },
-    predecessor: { cockpitCommit: 'b76973438f3afe73e61fe037280c0a3c99f8b683' },
+    duke: { commit, tree: git('rev-parse', `${commit}^{tree}`), pnpmLockSha256: sha256(readFileSync(resolve(root, 'pnpm-lock.yaml'))) },
+    predecessor: { dukeCommit: 'b76973438f3afe73e61fe037280c0a3c99f8b683' },
     mentat: { sourceCommit: MENTAT_COMMIT, sourceTree: MENTAT_TREE, uvLockSha256: MENTAT_UV_LOCK_SHA256, wheel: MENTAT_WHEEL, wheelSha256: MENTAT_WHEEL_SHA256 },
     runtime: { node: '26.10.0', pnpm: '10.29.3', python: '3.12.14', codex },
     images: { alpine: 'alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412' },

@@ -10,7 +10,7 @@ const pin = { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.174.0' 
 const hello = { protocol: 2, instanceId: 'fixture', mentat: pin };
 // The fake answers initialize only for protocol 2, so a successful handshake also proves the request protocol.
 function fixture(result: unknown, response: string, pinned: () => typeof pin = () => pin) {
-  const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-')); dirs.push(dir);
+  const dir = mkdtempSync(join(tmpdir(), 'duke-transport-')); dirs.push(dir);
   const bin = join(dir, 'bridge'), spawned = join(dir, 'spawned');
   writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(spawned)}, 'spawned');\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', line => { const request = JSON.parse(line); if (request.method === 'initialize') console.log(JSON.stringify(request.params?.protocol === 2 ? {id:request.id,result:${JSON.stringify(result)}} : {id:request.id,error:{code:'unsupported',message:'Unsupported protocol'}})); else ${response} });\n`);
   chmodSync(bin, 0o755);
@@ -25,7 +25,7 @@ describe('Mentat bridge transport', () => {
     await expect(bridge.call('project.inspect')).resolves.toMatchObject({ status: 'approved' });
   });
   it('refuses a bridge whose Mentat digest differs from the pin, without calling any method', async () => {
-    const marker = join(mkdtempSync(join(tmpdir(), 'cockpit-transport-marker-')), 'operational'); dirs.push(marker.replace(/\/operational$/, ''));
+    const marker = join(mkdtempSync(join(tmpdir(), 'duke-transport-marker-')), 'operational'); dirs.push(marker.replace(/\/operational$/, ''));
     const { bridge, spawned } = fixture({ ...hello, mentat: { ...pin, packageDigest: 'b'.repeat(64) } }, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called')`);
     await expect(bridge.call('project.inspect')).rejects.toThrow(/not the paired build.*pinned to Mentat 0\.2\.0/);
     expect(existsSync(spawned)).toBe(true);
@@ -97,7 +97,7 @@ describe('Mentat bridge transport', () => {
     expect(error).toMatchObject({ message: expect.stringMatching(/closed/) });
   });
   it('fails the bridge, without crashing, when Mentat exits while a request is being written', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cockpit-transport-exit-')); dirs.push(dir);
+    const dir = mkdtempSync(join(tmpdir(), 'duke-transport-exit-')); dirs.push(dir);
     const bin = join(dir, 'bridge');
     // Answers initialize, then exits on the next chunk, so the large request's write meets a closed pipe.
     writeFileSync(bin, `#!${process.execPath}\nlet started = false;\nprocess.stdin.on('data', chunk => {\n  if (!started) { started = true; console.log(JSON.stringify({ id: JSON.parse(chunk.toString().split('\\n')[0]).id, result: ${JSON.stringify(hello)} })); return; }\n  process.exit(0);\n});\n`);

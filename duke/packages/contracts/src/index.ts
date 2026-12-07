@@ -13,22 +13,22 @@ export interface Task { id: string; projectId: string; title: string; goal: stri
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool' | 'system'; text: string; createdAt: string; toolName?: string }
 export interface ApprovalRequest { id: string; taskId: string; title: string; detail: string; status: 'pending' | 'approved' | 'declined' | 'expired'; kind: 'command' | 'file' | 'question'; canApprove?: boolean; options?: { id: string; label: string }[]; questions?: { id: string; question: string; options?: { id: string; label: string }[] }[] }
 export interface ControlTarget { identity: string; status: TaskStatus; threadId?: string; turnId?: string; operationId?: string }
-export interface ControlReceipt { requestId: string; taskId: string; actor: 'local-operator'; source: 'cockpit'; requestedAt: string; target: ControlTarget; outcome: 'requested' | 'confirmed' | 'unknown'; detail: string }
+export interface ControlReceipt { requestId: string; taskId: string; actor: 'local-operator'; source: 'duke'; requestedAt: string; target: ControlTarget; outcome: 'requested' | 'confirmed' | 'unknown'; detail: string }
 export interface TaskRunHistory { runId: string; revision: string; base: string; contractDigest?: string; status: AssuranceStatus; observedAt: string; accepted: boolean; acceptance?: DecisionEntry }
 export type DecisionKind = 'contract.approval' | 'acceptance' | 'review';
 export type DecisionChoice = 'approve' | 'accept' | 'reject' | 'defer' | 'resume';
 export interface DecisionScope { repo: string; base: string; contract_digest: string }
 export interface DecisionEvaluation { runId: string; manifest: string; revision: string; scope: DecisionScope; approval: DecisionScope & { approved_at: string; decision_source?: unknown } }
 export type DecisionSubject = DecisionScope | DecisionEvaluation;
-export interface DecisionEntry { seq: number; prev: string; digest: string; at: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; reason?: string; requestId: string; actor: 'cli_tty' | 'cockpit_local_operator' }
+export interface DecisionEntry { seq: number; prev: string; digest: string; at: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; reason?: string; requestId: string; actor: 'cli_tty' | 'duke_local_operator' }
 export interface DecisionReview { token: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; detail: string; artifacts?: { path: string; content: string; truncated?: boolean }[]; files?: string[]; expiresAt: string }
 export type PreparedDecision = DecisionReview & { requestId: string; reason?: string; presentation?: (ContractClaim & { id: string })[] };
-/** Cockpit's durable record of one decision request. Only `confirmed` carries a journal entry. */
+/** Duke's durable record of one decision request. Only `confirmed` carries a journal entry. */
 export interface DecisionAttempt { requestId: string; kind: DecisionKind; target: string; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; reason?: string; expiresAt: string; outcome: 'prepared' | 'unknown' | 'refused' | 'confirmed'; entry?: DecisionEntry }
 export interface TaskLogPage { messages: Message[]; nextBefore: string | null }
 export interface TaskChanges { diff: string; revision?: string }
 export interface TaskDetail { task: Task; messages: Message[]; diff: string; requests: ApprovalRequest[]; controlTarget?: ControlTarget; controlReceipts?: ControlReceipt[]; runHistory?: TaskRunHistory[]; decisionAttempts?: DecisionAttempt[] }
-// Mentat names the next Setup action; Cockpit keys guidance on it, never on message text.
+// Mentat names the next Setup action; Duke keys guidance on it, never on message text.
 export type NextAction = 'install_colima' | 'start_runner' | 'recreate_runner' | 'build_image' | 'install_codex' | 'sign_in_codex' | 'none';
 export interface ReadinessCheck { id: string; label: string; status: 'ready' | 'missing' | 'error' | 'unknown'; detail: string; next?: NextAction }
 export interface Model { id: string; name: string; efforts: string[]; defaultEffort: string }
@@ -77,7 +77,7 @@ const decisionChoiceSchema = z.enum(['approve', 'accept', 'reject', 'defer', 're
 const decisionShape = (kind: string, choice: string, subject: object) => 'runId' in subject
   ? kind === 'acceptance' ? choice === 'accept' : kind === 'review' && ['reject', 'defer', 'resume'].includes(choice)
   : kind === 'contract.approval' && choice === 'approve';
-const decisionEntrySchema = z.object({ seq: z.number().int().min(1), prev: sha256Schema, digest: sha256Schema, at: z.string().datetime({ offset: true }), kind: decisionKindSchema, subject: decisionSubjectSchema, subjectDigest: sha256Schema, choice: decisionChoiceSchema, reason: reviewReasonSchema.optional(), requestId: reviewRequestIdSchema, actor: z.enum(['cli_tty', 'cockpit_local_operator']) }).strict()
+const decisionEntrySchema = z.object({ seq: z.number().int().min(1), prev: sha256Schema, digest: sha256Schema, at: z.string().datetime({ offset: true }), kind: decisionKindSchema, subject: decisionSubjectSchema, subjectDigest: sha256Schema, choice: decisionChoiceSchema, reason: reviewReasonSchema.optional(), requestId: reviewRequestIdSchema, actor: z.enum(['cli_tty', 'duke_local_operator']) }).strict()
   .refine(e => decisionShape(e.kind, e.choice, e.subject) && (e.kind !== 'review' || e.choice === 'resume' || !!e.reason?.trim()), { message: 'Decision entry is inconsistent.' });
 const decisionReviewSchema = z.object({ token: z.string().min(16).max(256), kind: decisionKindSchema, subject: decisionSubjectSchema, subjectDigest: sha256Schema, choice: decisionChoiceSchema, detail: z.string(), artifacts: z.array(z.object({ path: z.string(), content: z.string(), truncated: z.boolean().optional() })).optional(), files: z.array(z.string()).optional(), expiresAt: z.string().datetime({ offset: true }) }).strict()
   .refine(v => decisionShape(v.kind, v.choice, v.subject), { message: 'Decision review is inconsistent.' });

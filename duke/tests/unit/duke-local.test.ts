@@ -15,7 +15,7 @@ test('the documented demo pull uses the fixed runner context', () => {
   const example = /^```sh\n(docker[^\n]* pull (alpine@sha256:[0-9a-f]{64}))\n```$/m.exec(readme);
   assert.ok(example, 'README must include the pinned demo image pull');
   const [, command, image] = example;
-  const bin = mkdtempSync(join(tmpdir(), 'cockpit-demo-docker-'));
+  const bin = mkdtempSync(join(tmpdir(), 'duke-demo-docker-'));
   try {
     writeFileSync(join(bin, 'docker'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
@@ -28,35 +28,35 @@ test('the documented demo pull uses the fixed runner context', () => {
 });
 
 test('setup commits only successful installs and up rejects changed source', () => {
-  const root = mkdtempSync(join(tmpdir(), 'cockpit-local-'));
-  const cockpit = join(root, 'cockpit'), mentat = join(root, 'mentat'), repo = join(root, 'repo'), bin = join(root, 'bin'), profile = join(root, 'profile');
+  const root = mkdtempSync(join(tmpdir(), 'duke-local-'));
+  const duke = join(root, 'duke'), mentat = join(root, 'mentat'), repo = join(root, 'repo'), bin = join(root, 'bin'), profile = join(root, 'profile');
   try {
-    for (const dir of [cockpit, mentat, repo, bin]) mkdirSync(dir);
-    mkdirSync(join(cockpit, 'scripts'));
-    copyFileSync(resolve('scripts/cockpit-local.mjs'), join(cockpit, 'scripts/cockpit-local.mjs'));
-    copyFileSync(resolve('mentat-pair.json'), join(cockpit, 'mentat-pair.json'));
-    writeFileSync(join(cockpit, 'pnpm-lock.yaml'), 'cockpit lock');
+    for (const dir of [duke, mentat, repo, bin]) mkdirSync(dir);
+    mkdirSync(join(duke, 'scripts'));
+    copyFileSync(resolve('scripts/duke-local.mjs'), join(duke, 'scripts/duke-local.mjs'));
+    copyFileSync(resolve('mentat-pair.json'), join(duke, 'mentat-pair.json'));
+    writeFileSync(join(duke, 'pnpm-lock.yaml'), 'duke lock');
     writeFileSync(join(mentat, 'uv.lock'), 'mentat lock');
     const git = (dir: string, ...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
-    for (const dir of [cockpit, mentat, repo]) {
+    for (const dir of [duke, mentat, repo]) {
       git(dir, 'init', '-q'); git(dir, 'add', '.');
       git(dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture');
     }
     const wheel = join(root, 'test-1.0-py3-none-any.whl'); writeFileSync(wheel, 'wheel');
     const manifest = join(root, 'manifest.json');
-    writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, status: 'private-prerelease', cockpit: { commit: git(cockpit, 'rev-parse', 'HEAD'), tree: git(cockpit, 'rev-parse', 'HEAD^{tree}'), pnpmLockSha256: sha('cockpit lock') }, mentat: { sourceCommit: git(mentat, 'rev-parse', 'HEAD'), sourceTree: git(mentat, 'rev-parse', 'HEAD^{tree}'), uvLockSha256: sha('mentat lock'), wheel: 'test-1.0-py3-none-any.whl', wheelSha256: sha('wheel') }, runtime: { node: process.versions.node, pnpm: '10.29.3', python: '3.12.14', codex } }));
+    writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, status: 'private-prerelease', duke: { commit: git(duke, 'rev-parse', 'HEAD'), tree: git(duke, 'rev-parse', 'HEAD^{tree}'), pnpmLockSha256: sha('duke lock') }, mentat: { sourceCommit: git(mentat, 'rev-parse', 'HEAD'), sourceTree: git(mentat, 'rev-parse', 'HEAD^{tree}'), uvLockSha256: sha('mentat lock'), wheel: 'test-1.0-py3-none-any.whl', wheelSha256: sha('wheel') }, runtime: { node: process.versions.node, pnpm: '10.29.3', python: '3.12.14', codex } }));
     const script = (name: string, body: string) => { const p = join(bin, name); writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o755); };
     script('python', 'echo "Python 3.12.14"');
     script('codex', `echo "codex-cli ${codex}"`);
-    mkdirSync(join(cockpit, 'packages/server/src'), { recursive: true });
-    writeFileSync(join(cockpit, 'packages/server/src/index.ts'), 'console.log([process.env.COCKPIT_OPEN_REPO, process.env.COCKPIT_ORIGIN].join("|"));');
+    mkdirSync(join(duke, 'packages/server/src'), { recursive: true });
+    writeFileSync(join(duke, 'packages/server/src/index.ts'), 'console.log([process.env.DUKE_OPEN_REPO, process.env.DUKE_ORIGIN].join("|"));');
     script('pnpm', 'if [ "$1" = --version ]; then echo 10.29.3; elif [ "$1" = build ]; then mkdir -p "$3" node_modules/.bin node_modules/tsx; echo built > "$3/index.html"; [ -z "$FAIL_BUILD" ] || exit 1; touch node_modules/.bin/tsx node_modules/tsx/index.js; fi');
     script('uv', 'if [ "$1" = python ]; then echo "$FAKE_PYTHON"; elif [ "$1" = sync ]; then mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"; cp "$FAKE_PYTHON" "$UV_PROJECT_ENVIRONMENT/bin/python"; touch "$UV_PROJECT_ENVIRONMENT/bin/mentat"; fi');
     // Build artifacts are ignored, just as they are in a real checkout.
-    writeFileSync(join(cockpit, '.gitignore'), 'packages/web/dist\nnode_modules\n');
-    git(cockpit, 'add', '.'); git(cockpit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'add launch fixture');
-    const m = JSON.parse(readFileSync(manifest, 'utf8')); m.cockpit.commit = git(cockpit, 'rev-parse', 'HEAD'); m.cockpit.tree = git(cockpit, 'rev-parse', 'HEAD^{tree}'); writeFileSync(manifest, JSON.stringify(m));
-    const run = (argv: string[], extra: Record<string, string> = {}) => spawnSync(process.execPath, [join(cockpit, 'scripts/cockpit-local.mjs'), ...argv], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_PYTHON: join(bin, 'python'), ...extra } });
+    writeFileSync(join(duke, '.gitignore'), 'packages/web/dist\nnode_modules\n');
+    git(duke, 'add', '.'); git(duke, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'add launch fixture');
+    const m = JSON.parse(readFileSync(manifest, 'utf8')); m.duke.commit = git(duke, 'rev-parse', 'HEAD'); m.duke.tree = git(duke, 'rev-parse', 'HEAD^{tree}'); writeFileSync(manifest, JSON.stringify(m));
+    const run = (argv: string[], extra: Record<string, string> = {}) => spawnSync(process.execPath, [join(duke, 'scripts/duke-local.mjs'), ...argv], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_PYTHON: join(bin, 'python'), ...extra } });
     const setup = ['setup', '--manifest', manifest, '--wheel', wheel, '--mentat-source', mentat, '--repo', repo, '--profile', profile];
     const first = run(setup); assert.equal(first.status, 0, first.stderr);
     const saved = readFileSync(join(profile, 'profile.json'), 'utf8');

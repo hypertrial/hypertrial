@@ -24,10 +24,10 @@ esac`,
 };
 
 function fixture(strayProfilePort?: string) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'open-cockpit-'))); dirs.push(root);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'open-duke-'))); dirs.push(root);
   const install = join(root, 'install');
-  mkdirSync(join(install, 'cockpit'), { recursive: true });
-  writeFileSync(join(install, 'Open Cockpit.command'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  mkdirSync(join(install, 'duke'), { recursive: true });
+  writeFileSync(join(install, 'Open Duke.command'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   if (strayProfilePort) writeFileSync(join(install, 'profile.json'), JSON.stringify({ port: strayProfilePort }));
   const bin = join(root, 'bin'); mkdirSync(bin);
   for (const [name, body] of Object.entries(stubs)) {
@@ -40,11 +40,11 @@ function fixture(strayProfilePort?: string) {
 }
 
 function launch(f: ReturnType<typeof fixture>, env: Record<string, string>) {
-  return spawnSync('bash', [resolve('scripts/open-cockpit.sh')], {
+  return spawnSync('bash', [resolve('scripts/open-duke.sh')], {
     encoding: 'utf8',
     env: {
-      PATH: process.env.PATH ?? '', STUB_LOG: f.log, COCKPIT_INSTALL_DIR: f.install,
-      COCKPIT_LSOF: join(f.bin, 'lsof'), COCKPIT_OPEN: join(f.bin, 'open'), COCKPIT_CURL: join(f.bin, 'curl'),
+      PATH: process.env.PATH ?? '', STUB_LOG: f.log, DUKE_INSTALL_DIR: f.install,
+      DUKE_LSOF: join(f.bin, 'lsof'), DUKE_OPEN: join(f.bin, 'open'), DUKE_CURL: join(f.bin, 'curl'),
       ...env,
     },
   });
@@ -59,7 +59,7 @@ macOnly('refuses to open a port held by a foreign listener', () => {
 
 macOnly('checks every listener PID and refuses when one is foreign', () => {
   const f = fixture();
-  const result = launch(f, { LISTENERS: '111 222', CWD_111: f.release + '/cockpit', CWD_222: '/elsewhere' });
+  const result = launch(f, { LISTENERS: '111 222', CWD_111: f.release + '/duke', CWD_222: '/elsewhere' });
   assert.equal(result.status, 1); assert.match(result.stderr, /already in use/);
   const log = readFileSync(f.log, 'utf8');
   assert.match(log, /-p 222 /);
@@ -68,17 +68,17 @@ macOnly('checks every listener PID and refuses when one is foreign', () => {
 
 macOnly('opens the installation when all listener PIDs belong to it', () => {
   const f = fixture();
-  const cwd = f.release + '/cockpit';
-  const result = launch(f, { LISTENERS: '111 222', CWD_111: cwd, CWD_222: cwd, COCKPIT_PORT: '4311' });
+  const cwd = f.release + '/duke';
+  const result = launch(f, { LISTENERS: '111 222', CWD_111: cwd, CWD_222: cwd, DUKE_PORT: '4311' });
   assert.equal(result.status, 0, result.stderr);
   const log = readFileSync(f.log, 'utf8');
   assert.match(log, /-iTCP:4311 /);
   assert.match(log, /^open http:\/\/127\.0\.0\.1:4311$/m);
 });
 
-macOnly('defaults to port 4310 when COCKPIT_PORT is missing', () => {
+macOnly('defaults to port 4310 when DUKE_PORT is missing', () => {
   const f = fixture();
-  const cwd = f.release + '/cockpit';
+  const cwd = f.release + '/duke';
   const result = launch(f, { LISTENERS: '111', CWD_111: cwd });
   assert.equal(result.status, 0, result.stderr);
   const log = readFileSync(f.log, 'utf8');
@@ -86,10 +86,10 @@ macOnly('defaults to port 4310 when COCKPIT_PORT is missing', () => {
   assert.match(log, /^open http:\/\/127\.0\.0\.1:4310$/m);
 });
 
-macOnly('ignores a stray profile.json and uses COCKPIT_PORT', () => {
+macOnly('ignores a stray profile.json and uses DUKE_PORT', () => {
   const f = fixture('4312');
-  const cwd = f.release + '/cockpit';
-  const result = launch(f, { LISTENERS: '111', CWD_111: cwd, COCKPIT_PORT: '4311' });
+  const cwd = f.release + '/duke';
+  const result = launch(f, { LISTENERS: '111', CWD_111: cwd, DUKE_PORT: '4311' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(readFileSync(f.log, 'utf8'), /^open http:\/\/127\.0\.0\.1:4311$/m);
 });
@@ -97,7 +97,7 @@ macOnly('ignores a stray profile.json and uses COCKPIT_PORT', () => {
 macOnly('rejects ports that are not TCP port numbers before using them', () => {
   for (const port of ['abc', '0', '99999', '123456789']) {
     const f = fixture();
-    const result = launch(f, { COCKPIT_PORT: port });
+    const result = launch(f, { DUKE_PORT: port });
     assert.equal(result.status, 1, port);
     assert.match(result.stderr, /Port must be a TCP port number/, port);
     assert.equal(readFileSync(f.log, 'utf8'), '', port);
@@ -105,7 +105,7 @@ macOnly('rejects ports that are not TCP port numbers before using them', () => {
 });
 
 // No listener ever appears, so the readiness loop runs its 40 attempts (about 10 seconds) and gives up.
-macOnly('reports a timeout when Cockpit never starts listening', () => {
+macOnly('reports a timeout when Duke never starts listening', () => {
   const f = fixture();
   const result = launch(f, { LISTENERS: '' });
   assert.equal(result.status, 1); assert.match(result.stderr, /did not become ready/);

@@ -102,7 +102,7 @@ def test_conflict_error_carries_the_operation_id_on_the_wire(state, quiet_status
     error = json.loads(output.getvalue().splitlines()[0])["error"]
     assert error["code"] == "conflict" and error["operationId"] == "start-1"
     assert set(error) == {"code", "message", "operationId"}
-    fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
     assert set(error) == set(fixture["examples"]["conflictError"]["error"])
 
 
@@ -285,7 +285,7 @@ def test_removed_runner_parameters_are_refused_as_invalid_requests(state, quiet_
 def test_system_status_and_runner_snapshot_match_the_wire_fixture(state, quiet_status, tmp_path):
     from test_bridge import assert_contains
 
-    fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())["examples"]
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())["examples"]
     owner = running(state, "start-1", RUNNER_SCOPE)
     image_owner = running(state, "build-1", {"kind": "runner.image.build", "repo": "/repo", "revision": "a" * 40})
     try:

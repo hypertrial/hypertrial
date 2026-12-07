@@ -88,7 +88,7 @@ test('pending native request and historical failing assurance stay distinct from
 test('startup errors offer recovery context', async ({ page }) => {
   await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: { error: 'Session expired' } }));
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'Can’t Connect to Cockpit' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Can’t Connect to Duke' })).toBeVisible();
   await expect(page.getByText('Session expired')).toBeVisible();
 });
 

@@ -153,7 +153,7 @@ uv run --locked mentat resume --repo /absolute/path/to/application
 ```
 
 Run from a clean committed tree. `run` and `resume` are headless by default and
-produce no rendered report. The independent AI Cockpit owns all presentation.
+produce no rendered report. The independent Duke owns all presentation.
 Resume and publication check the execution fingerprint, which includes the
 source-correction and review-input validators. If trusted source changes while
 Mentat is running, restart the process to load the new code. A session pinned to

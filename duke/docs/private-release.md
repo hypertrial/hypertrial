@@ -1,17 +1,17 @@
 # Private source prerelease
 
-This packet identifies the current `main` pair as the release candidate for private evaluation; it is not a promotion or a qualification result. The Mentat values come from Mentat PR #91 (merged as `f981c6f`; build record in the operator's reports, reproduced byte for byte with `uv build --no-sources --offline`) and are the `MENTAT_*` constants in `scripts/release-pair.mjs`. Record the Cockpit commit when the packet is generated.
+This packet identifies the current `main` pair as the release candidate for private evaluation; it is not a promotion or a qualification result. The Mentat values come from Mentat PR #91 (merged as `f981c6f`; build record in the operator's reports, reproduced byte for byte with `uv build --no-sources --offline`) and are the `MENTAT_*` constants in `scripts/release-pair.mjs`. Record the Duke commit when the packet is generated.
 
 | Release candidate input | Value |
 | --- | --- |
-| Cockpit | This PR's merge commit, as recorded in the generated manifest |
+| Duke | This PR's merge commit, as recorded in the generated manifest |
 | Mentat source commit | `f981c6f335cd8a3b52891871ce775c381c9c1458` (tree `87161596c3b7c8da2435520356dac4a7477a7acc`) |
 | Mentat `uv.lock` SHA-256 | `327bf76a700e5ca5d09bdd3f008ba5a99c86fff129ad7c8f0be82513233c5fd2` |
 | Mentat wheel | `hypertrial_mentat-0.1.3.dev0-py3-none-any.whl` |
 | Mentat wheel SHA-256 | `fceba2cc83be958f6903858e33d57fb08d58daffbf017219f4471580d316adee` |
 | Codex CLI | 0.174.0 (the `codex` field of `mentat-pair.json`) |
 
-Until the owner completes the checks below and explicitly approves cutover, continue recommending the **Qualified (internal)** pair in [mentat-pairing.md](mentat-pairing.md): Cockpit `b76973438f3afe73e61fe037280c0a3c99f8b683` with Mentat `d7931bfa425163f78f3541dedb9430318799251d`. That record is historical. Preserve it and its evidence.
+Until the owner completes the checks below and explicitly approves cutover, continue recommending the **Qualified (internal)** pair in [mentat-pairing.md](mentat-pairing.md): Duke `b76973438f3afe73e61fe037280c0a3c99f8b683` with Mentat `d7931bfa425163f78f3541dedb9430318799251d`. That record is historical. Preserve it and its evidence.
 
 ## Superseded: RC2 pair (2026-11-28)
 
@@ -25,13 +25,13 @@ The RC2 pair is superseded by this release candidate. The owner decided to unify
 | `hypertrial_mentat-0.1.2-py3-none-any.whl` SHA-256 | `a378542a2eb55b7666a3f1ff52854f27bec837e97382ce86d0c0cbdaa5f5c3fb` |
 | Codex CLI | 0.153.4 |
 
-The RC2 Cockpit commit is not recorded in this repository. `setup` and `up` now reject any manifest whose Codex pin differs from `mentat-pair.json`, so an existing RC2 or 0.153.4 profile fails with `Codex must be <pinned version> for every profile`. Do not edit its `profile.json`. Rebuild instead:
+The RC2 Duke commit is not recorded in this repository. `setup` and `up` now reject any manifest whose Codex pin differs from `mentat-pair.json`, so an existing RC2 or 0.153.4 profile fails with `Codex must be <pinned version> for every profile`. Do not edit its `profile.json`. Rebuild instead:
 
 1. Put the Codex version pinned in `mentat-pair.json` on `PATH` and confirm `codex --version` prints `codex-cli <pinned version>`.
 2. Check out the release commit cleanly, with no untracked files.
-3. Generate a new manifest outside the checkout: `node scripts/release-pair.mjs <full-cockpit-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json`.
-4. Run `node scripts/cockpit-local.mjs setup --manifest /private/path/release-pair.json --wheel "$MENTAT_WHEEL" --mentat-source "$MENTAT_SOURCE" --repo "$REPO" --profile /private/path/new-profile`, using a new profile path.
-5. Run `node scripts/cockpit-local.mjs up --profile /private/path/new-profile`.
+3. Generate a new manifest outside the checkout: `node scripts/release-pair.mjs <full-duke-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json`.
+4. Run `node scripts/duke-local.mjs setup --manifest /private/path/release-pair.json --wheel "$MENTAT_WHEEL" --mentat-source "$MENTAT_SOURCE" --repo "$REPO" --profile /private/path/new-profile`, using a new profile path.
+5. Run `node scripts/duke-local.mjs up --profile /private/path/new-profile`.
 
 Keep the old profile as a recovery archive. Do not copy saved state into the new profile.
 
@@ -40,7 +40,7 @@ Keep the old profile as a recovery archive. Do not copy saved state into the new
 After committing the candidate, check out its exact full commit with a clean tracked and untracked tree. Obtain the pinned Mentat wheel from approved private assets. Generate the manifest outside the checkout (redirecting into the checkout would make it dirty):
 
 ```sh
-node scripts/release-pair.mjs <full-cockpit-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json
+node scripts/release-pair.mjs <full-duke-head-commit> "$MENTAT_WHEEL" > /private/path/release-pair.json
 ```
 
 The generator requires the full current HEAD, a clean checkout, and the pinned wheel checksum. It records the commit, tree, lockfile hash, runtime and image pins, without embedding the wheel path or secrets. A failure produces no manifest on stdout; remove any empty redirected file. Independently review the manifest and publish the source tag, manifest and wheel only through approved private prerelease assets. A manifest is identification, not a signature or proof of qualification. Do not include local state, logs, launch tokens, credentials, approvals, or evidence bundles in release assets.
@@ -49,13 +49,13 @@ For this release candidate, confirm the manifest's Mentat commit is on public `m
 
 ## Install and isolate
 
-Use the launcher. `setup` checks source and wheel identity, installs Cockpit from its frozen lockfile, and stages the locked Mentat environment and web build together. A failed setup keeps the last completed profile selected. Each release manifest has a separate private workspace. `up` rechecks the installation and starts Cockpit in the foreground. Use the same profile for `setup` and `up`. [RC2 launcher commands](../README.md#private-rc2-launcher)
+Use the launcher. `setup` checks source and wheel identity, installs Duke from its frozen lockfile, and stages the locked Mentat environment and web build together. A failed setup keeps the last completed profile selected. Each release manifest has a separate private workspace. `up` rechecks the installation and starts Duke in the foreground. Use the same profile for `setup` and `up`. [RC2 launcher commands](../README.md#private-rc2-launcher)
 
 ### Manual install
 
-1. Obtain the source tag, manifest, and wheel from the approved private prerelease. Verify the tag against the trusted release channel and check `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` against the manifest. Check the checkout is clean and verify `shasum -a 256 pnpm-lock.yaml` against `cockpit.pnpmLockSha256`.
-2. Verify the wheel with `shasum -a 256 "$MENTAT_WHEEL"` against `mentat.wheelSha256` before installing it. Use the pinned Mentat source commit and lockfile from the manifest to install dependencies as in the [source setup](../README.md#source-setup); check its `uv.lock` SHA-256 first. Use Node 26.10.0, pnpm 10.29.3, Python 3.12.14 and the Codex CLI pinned in `mentat-pair.json`. Install Cockpit with `pnpm install --frozen-lockfile` and `pnpm build`.
-3. Set `MENTAT_BIN` to the installed wheel executable and set `COCKPIT_DATA_DIR` to a **new, empty, private directory**. Use a separate loopback `PORT` when another instance is running. Start `pnpm start` and use its single-use launch link. Use disposable projects for evaluation. Never point the prerelease at real saved state, approvals or evidence; do not overwrite or replace them.
+1. Obtain the source tag, manifest, and wheel from the approved private prerelease. Verify the tag against the trusted release channel and check `git rev-parse HEAD` and `git rev-parse HEAD^{tree}` against the manifest. Check the checkout is clean and verify `shasum -a 256 pnpm-lock.yaml` against `duke.pnpmLockSha256`.
+2. Verify the wheel with `shasum -a 256 "$MENTAT_WHEEL"` against `mentat.wheelSha256` before installing it. Use the pinned Mentat source commit and lockfile from the manifest to install dependencies as in the [source setup](../README.md#source-setup); check its `uv.lock` SHA-256 first. Use Node 26.10.0, pnpm 10.29.3, Python 3.12.14 and the Codex CLI pinned in `mentat-pair.json`. Install Duke with `pnpm install --frozen-lockfile` and `pnpm build`.
+3. Set `MENTAT_BIN` to the installed wheel executable and set `DUKE_DATA_DIR` to a **new, empty, private directory**. Use a separate loopback `PORT` when another instance is running. Start `pnpm start` and use its single-use launch link. Use disposable projects for evaluation. Never point the prerelease at real saved state, approvals or evidence; do not overwrite or replace them.
 ### Prepare Docker
 
 Start the runner in **Setup**. Mentat's `runner start` creates the dedicated Colima profile `mentat-runner` with host mounts disabled, uses its Docker context `colima-mentat-runner`, and checks that the guest has no host mounts. Build each project image in **Setup**. Mentat runs with `--pull never`, so the images must already exist in that context. To prepare the demo image by hand:

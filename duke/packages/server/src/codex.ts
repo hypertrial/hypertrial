@@ -39,12 +39,12 @@ function profile(cwd:string, roots:string[],runtime:Runtime) {
   rules[cwd]='write';
   for(const name of ['.git','.codex','.agents']) rules[join(cwd,name)]='deny';
   const table=Object.entries(rules).map(([k,v])=>`${JSON.stringify(k)}=${JSON.stringify(v)}`).join(',');
-  return ['-c',`permissions.cockpit.filesystem={${table}}`,'-c','permissions.cockpit.network.enabled=false','-c','shell_environment_policy.inherit="none"','-c','web_search="disabled"','-c','mcp_servers={}'];
+  return ['-c',`permissions.duke.filesystem={${table}}`,'-c','permissions.duke.network.enabled=false','-c','shell_environment_policy.inherit="none"','-c','web_search="disabled"','-c','mcp_servers={}'];
 }
 async function sandboxProbe(runtime:Runtime):Promise<{ok:boolean;detail:string}> {
   if(process.platform!=='darwin') return {ok:false,detail:'Restricted native sandbox is supported only on macOS.'};
   // Keep the OS temp dir: under /private/tmp the :minimal profile can read the probe's secret (exit 11).
-  const root=await mkdtemp(join(tmpdir(),'cockpit-sandbox-'));const work=join(root,'work');const secret=join(root,'secret');const git=join(work,'.git');
+  const root=await mkdtemp(join(tmpdir(),'duke-sandbox-'));const work=join(root,'work');const secret=join(root,'secret');const git=join(work,'.git');
   const listener=createServer(socket=>socket.destroy());
   try {
     await mkdir(work);await mkdir(git);await writeFile(secret,'private');await writeFile(join(git,'config'),'private');await writeFile(join(work,'AGENTS.md'),'# Sandbox probe\n');
@@ -52,9 +52,9 @@ async function sandboxProbe(runtime:Runtime):Promise<{ok:boolean;detail:string}>
     const address=listener.address();if(!address || typeof address==='string') throw new Error('Could not bind sandbox probe');
     await exec('/usr/bin/nc',['-G','1','-z','127.0.0.1',String(address.port)],{timeout:3000});
     const script='test -r "$1" && exit 11; test -r "$2" && exit 12; touch "$3" || exit 13; touch "$4" 2>/dev/null && exit 14; /usr/bin/nc -G 1 -z 127.0.0.1 "$5" >/dev/null 2>&1 && exit 15; "$6" --version >/dev/null || exit 16; exit 0';
-    await exec(runtime.executable,['sandbox',...profile(work,[],runtime),'--permission-profile','cockpit','--cd',work,'--','/bin/sh','-c',script,'probe',secret,join(git,'config'),join(work,'allowed'),join(root,'blocked'),String(address.port),runtime.executable],{timeout:10000,maxBuffer:100000});
+    await exec(runtime.executable,['sandbox',...profile(work,[],runtime),'--permission-profile','duke','--cd',work,'--','/bin/sh','-c',script,'probe',secret,join(git,'config'),join(work,'allowed'),join(root,'blocked'),String(address.port),runtime.executable],{timeout:10000,maxBuffer:100000});
     const rpc=await isolatedRpc(profile(work,[],runtime),work,()=>{},()=>{},runtime.executable);
-    try {const thread=await rpc.call('thread/start',{cwd:work,permissions:'cockpit',approvalPolicy:'on-request',approvalsReviewer:'user',runtimeWorkspaceRoots:[work],ephemeral:true});if(thread.activePermissionProfile?.id!=='cockpit' || typeof thread.thread?.id!=='string')throw new Error('Codex did not confirm the restricted thread profile');if(!Array.isArray(thread.instructionSources) || !thread.instructionSources.includes(join(work,'AGENTS.md')))throw new Error('Codex did not load the sandboxed instruction fixture');} finally {rpc.close();}
+    try {const thread=await rpc.call('thread/start',{cwd:work,permissions:'duke',approvalPolicy:'on-request',approvalsReviewer:'user',runtimeWorkspaceRoots:[work],ephemeral:true});if(thread.activePermissionProfile?.id!=='duke' || typeof thread.thread?.id!=='string')throw new Error('Codex did not confirm the restricted thread profile');if(!Array.isArray(thread.instructionSources) || !thread.instructionSources.includes(join(work,'AGENTS.md')))throw new Error('Codex did not load the sandboxed instruction fixture');} finally {rpc.close();}
     return {ok:true,detail:'Native sandbox and no-inference thread initialization passed.'};
   } catch(e) {const failure=e as Error & {code?:string|number;stderr?:string};return {ok:false,detail:`Native restricted sandbox probe failed${failure.code!==undefined ? ` (${failure.code})` : ''}: ${(failure.stderr || failure.message).slice(0,500)}`};}
   finally {listener.close();await rm(root,{recursive:true,force:true});}
@@ -73,7 +73,7 @@ class Rpc {
   write(message:unknown){if(this.closed)throw new Error('Codex connection closed');this.child.stdin!.write(JSON.stringify(message)+'\n');}
   close(){if(this.closed)return;this.closed=true;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new Error('Codex connection closed'));}this.pending.clear();this.child.kill();}
 }
-async function initialize(rpc:Rpc){await rpc.call('initialize',{clientInfo:{name:'cockpit',title:'Cockpit',version:'0.1.0'},capabilities:{experimentalApi:true,requestAttestation:false}});rpc.notify('initialized',{});}
+async function initialize(rpc:Rpc){await rpc.call('initialize',{clientInfo:{name:'duke',title:'Duke',version:'0.1.0'},capabilities:{experimentalApi:true,requestAttestation:false}});rpc.notify('initialized',{});}
 async function configuration(rpc:Rpc,cwd?:string):Promise<Record<string,Record<string,unknown>>> {
   const result=await rpc.call('config/read',{includeLayers:false,...(cwd?{cwd}:{})});
   const config=result?.config;
@@ -140,9 +140,9 @@ export class CodexClient {
     const runtime=await findRuntime();
     this.rpc=await isolatedRpc(profile(cwd,roots,runtime),cwd,this.receive,error=>{this.requests.clear();if(this.active){this.active=false;this.options.onCompleted({status:'interrupted',error:error.message});}},runtime.executable);
     if(this.closed){this.rpc.close();this.rpc=undefined;throw new Error('Codex session is closed');}
-    try{const resumed=this.options.threadId;const thread=await this.rpc.call(resumed?'thread/resume':'thread/start',{...(resumed?{threadId:resumed}:{}),cwd,model:this.options.model,permissions:'cockpit',approvalPolicy:'on-request',approvalsReviewer:'user',runtimeWorkspaceRoots:[cwd]});if(thread.activePermissionProfile?.id!=='cockpit')throw new Error('Codex did not confirm the restricted permission profile');if(typeof thread.thread?.id!=='string' || (resumed && thread.thread.id!==resumed))throw new Error('Codex returned an unexpected thread ID');this.threadId=thread.thread.id;this.options.onIdentity?.({threadId:this.threadId!});await this.startTurn(prompt);return {threadId:this.threadId!,turnId:this.turnId};}catch(e){this.close();throw e;}
+    try{const resumed=this.options.threadId;const thread=await this.rpc.call(resumed?'thread/resume':'thread/start',{...(resumed?{threadId:resumed}:{}),cwd,model:this.options.model,permissions:'duke',approvalPolicy:'on-request',approvalsReviewer:'user',runtimeWorkspaceRoots:[cwd]});if(thread.activePermissionProfile?.id!=='duke')throw new Error('Codex did not confirm the restricted permission profile');if(typeof thread.thread?.id!=='string' || (resumed && thread.thread.id!==resumed))throw new Error('Codex returned an unexpected thread ID');this.threadId=thread.thread.id;this.options.onIdentity?.({threadId:this.threadId!});await this.startTurn(prompt);return {threadId:this.threadId!,turnId:this.turnId};}catch(e){this.close();throw e;}
   }
-  private async startTurn(text:string){if(this.closed)throw new Error('Codex session is closed');this.active=true;this.completed=false;this.outputBytes=0;this.outputTruncated=false;const result=await this.rpc!.call('turn/start',{threadId:this.threadId,input:input(text),model:this.options.model,effort:this.options.effort,permissions:'cockpit'});if(!this.completed)this.turnId=result.turn.id;}
+  private async startTurn(text:string){if(this.closed)throw new Error('Codex session is closed');this.active=true;this.completed=false;this.outputBytes=0;this.outputTruncated=false;const result=await this.rpc!.call('turn/start',{threadId:this.threadId,input:input(text),model:this.options.model,effort:this.options.effort,permissions:'duke'});if(!this.completed)this.turnId=result.turn.id;}
   async send(text:string){if(!this.rpc||!this.threadId)throw new Error('No active Codex session');if(this.active){if(!this.turnId)throw new Error('Turn is starting');await this.rpc.call('turn/steer',{threadId:this.threadId,expectedTurnId:this.turnId,input:input(text)});}else await this.startTurn(text);}
   async interrupt(){if(!this.rpc||!this.threadId||!this.turnId||!this.active)throw new Error('No active turn');await this.rpc.call('turn/interrupt',{threadId:this.threadId,turnId:this.turnId});}
   async respond(id:string,decision:'approved'|'declined',answers?:Record<string,string>){const request=this.requests.get(id);if(!request||!this.rpc)throw new Error('Request expired');if(request.kind!=='question' && decision==='approved')throw new Error('Approving sandbox escalation is not supported');if(request.kind==='question'){const result:Record<string,{answers:string[]}>={};if(decision==='approved')for(const key of request.questions || []) {if(!answers?.[key])throw new Error(`Missing answer: ${key}`);result[key]={answers:[answers[key]]};}this.rpc.write({id:request.wireId,result:{answers:result}});}else this.rpc.write({id:request.wireId,result:{decision:'decline'}});this.requests.delete(id);}

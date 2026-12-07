@@ -100,7 +100,7 @@ test('checks Chicago title case in headings and buttons without rewriting extern
   expect(findCopyIssues('example.tsx', correct)).toEqual([]);
 });
 
-test('Cockpit-authored headings and actions use Chicago title case', () => {
+test('Duke-authored headings and actions use Chicago title case', () => {
   const issues = readdirSync(uiRoot, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile() && /\.tsx?$/.test(file.name) && !/\.(?:test|spec)\.tsx?$/.test(file.name))
     .flatMap(file => {

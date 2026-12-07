@@ -59,7 +59,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
  const scrollKey = view + ':' + (taskId ?? '');
  useEffect(() => {
   if (!project || fixture) return;
-  try { localStorage.setItem('cockpit.lastProject', project.id); } catch { /* The workspace is usable without storage. */ }
+  try { localStorage.setItem('duke.lastProject', project.id); } catch { /* The workspace is usable without storage. */ }
  }, [project?.id, !!fixture]);
  useEffect(() => {
   if (scroller.current) scroller.current.scrollTop = savedScroll.current.get(scrollKey) ?? 0;
@@ -271,7 +271,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
    {baselineAction}
   </div>}
   {contract.detail ? <p className="notice">{contract.detail}</p> : contract.status === 'unconfigured' && <p className="notice">Add a committed contract to verify candidates.</p>}
-  {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Cockpit sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
+  {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
   <ContractClaims claims={contract.claims} links={{
    evidence: projectHref(project.id, 'assurance', selectedTask, fixture),
    scope: '#project-exact-scope',

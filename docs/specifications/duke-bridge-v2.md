@@ -1,6 +1,6 @@
-# Cockpit bridge v2
+# Duke bridge v2
 
-Cockpit starts `mentat --state PATH bridge --stdio` as a private subprocess. Mentat owns assurance, evidence and every human decision record. Cockpit only requests them.
+Duke starts `mentat --state PATH bridge --stdio` as a private subprocess. Mentat owns assurance, evidence and every human decision record. Duke only requests them.
 
 v2 replaces v1 completely. There is no compatibility with v1 clients, v1 decision records or older state directories, and a v2 state directory starts empty.
 
@@ -10,13 +10,13 @@ This document defines the M1 surface. Later milestones add method families (`sys
 
 ## Pairing
 
-Cockpit and Mentat ship as an exact pair.
+Duke and Mentat ship as an exact pair.
 
 `mentat --version --json` and `initialize` both report the Mentat identity:
 - `version`: the package version.
 - `packageDigest`: the sha256 of every `*.py` file in the installed `mentat` package. Files are hashed in sorted relative-path order, and each one is framed as `path\0len\0bytes`, with `len` written as decimal ASCII.
 
-Cockpit pins `{version, packageDigest}` in its `mentat-pair.json` and refuses to start the bridge on any mismatch.
+Duke pins `{version, packageDigest}` in its `mentat-pair.json` and refuses to start the bridge on any mismatch.
 
 ## Wire contract
 
@@ -113,7 +113,7 @@ Later milestones add `scope.approval`, `rule.decision` and `intent.answers`.
 - `at` is an ISO-8601 UTC time.
 - `subjectDigest` is the sha256 of the canonical `subject`.
 - `requestId` matches `[A-Za-z0-9_-]{1,128}` and is unique across the whole journal.
-- `actor` is `cli_tty` or `cockpit_local_operator`.
+- `actor` is `cli_tty` or `duke_local_operator`.
 
 **Chain rules.** Readers and the writer apply the same rules, in order, to every entry:
 - `seq` and `prev` continue the chain, and `digest` is correct.
@@ -180,7 +180,7 @@ The three decision commands (`spec approve`, `accept`, `review …`) record `act
 - `review_decisions.py`, `review-decisions.json`, `approvals/*.json` and `acceptances/*.json`
 - `--trusted-chat-approval`
 - The `trial-run` command (the trial-only paths that remain are listed under Known deviations)
-- The specifications `cockpit-bridge-v1.md`, `cockpit-evidence-projection-v1.md` and `review-decisions-v1.md`, and the fixture `tests/fixtures/cockpit-bridge-v1.json`, which is replaced by `cockpit-bridge-v2.json`
+- The specifications `cockpit-bridge-v1.md`, `cockpit-evidence-projection-v1.md` and `review-decisions-v1.md`, and the fixture `tests/fixtures/cockpit-bridge-v1.json`, which is replaced by `duke-bridge-v2.json`
 - Saved evidence without `bundle_format: 2` (refused as an unsupported bundle), and the released and pre-split saved-record corpora with their regeneration script
 
 ## Verification
@@ -189,7 +189,7 @@ The three decision commands (`spec approve`, `accept`, `review …`) record `act
 - **Bridge tests** (`tests/test_bridge.py`): requestId idempotency and conflict; a replayed approval after the clock moves; commit after a lost reply; token expiry, single use and survival across a restart; a transient revalidation failure that keeps the token; the replay conflict rule, where only a live token for another decision conflicts; an error after the append that burns the token and reports `internal`; a failed removal of the claimed token that does not change the commit; the 256-pending cap; the 1 MB frame limit and non-UTF-8 frames; token secrecy; a malformed journal surfacing as an error; an assurance over budget surfacing as an error; review transitions and acceptance blocked by a review; and a second approval of a scope refused.
 - **CLI tests** (`tests/test_project.py`): the TTY gate, which leaves `pending/` empty.
 - **Pairing test** (`tests/test_cli_version.py`): `packageDigest` is stable across processes, and `mentat --version --json` matches `initialize`.
-- **Wire fixture** (`tests/fixtures/cockpit-bridge-v2.json`): the method set equals `METHODS`, and the decision example is a valid journal entry with its real digest.
+- **Wire fixture** (`tests/fixtures/duke-bridge-v2.json`): the method set equals `METHODS`, and the decision example is a valid journal entry with its real digest.
 - **CLI/bridge agreement** (`tests/test_bridge.py`): approval, acceptance and review written through both paths are identical apart from `actor`, `at`, `prev` and `digest` (which hash the earlier line's time).
 - **Repository gates:** `scripts/verify-fast` and `scripts/verify`.
 
@@ -220,9 +220,9 @@ Amendments recorded for M2:
 - `operations.runner` is the `operationId` of a running `runner.start`.
 - `operations.image` is `{operationId, repo}` for a running `runner.image.build`.
 
-**`conflict` for runner changes.** While any runner or image operation is in progress, `runner.start`, `runner.stop` and `runner.image.build` for a different operation are refused with `conflict`. The error object names the in-progress operation in `operationId`, so Cockpit can attach with `operation.get`. Replaying the `operationId` that is already running returns it as usual. `conflict` is a definite refusal; nothing was written.
+**`conflict` for runner changes.** While any runner or image operation is in progress, `runner.start`, `runner.stop` and `runner.image.build` for a different operation are refused with `conflict`. The error object names the in-progress operation in `operationId`, so Duke can attach with `operation.get`. Replaying the `operationId` that is already running returns it as usual. `conflict` is a definite refusal; nothing was written.
 
-**`next`.** Runner, Codex and runner-preflight failures carry a structured `next` field next to the human `detail` or `error` text. Cockpit keys its UI on `next`, never on message text. Values:
+**`next`.** Runner, Codex and runner-preflight failures carry a structured `next` field next to the human `detail` or `error` text. Duke keys its UI on `next`, never on message text. Values:
 
 | `next` | Meaning |
 | --- | --- |

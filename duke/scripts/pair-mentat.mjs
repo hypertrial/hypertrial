@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Pins the Mentat build that Cockpit will start. Run it with the paired Mentat binary, then commit mentat-pair.json.
+// Pins the Mentat build that Duke will start. Run it with the paired Mentat binary, then commit mentat-pair.json.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pinFile = resolve(root, 'mentat-pair.json');
 

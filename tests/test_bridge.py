@@ -68,7 +68,7 @@ def verify_run(repo, state, scope, revision):
 
 
 def approve(bridge, scope):
-    """Approve the project scope through the decision protocol, as Cockpit does."""
+    """Approve the project scope through the decision protocol, as Duke does."""
     return commit_decision(bridge, prepare(bridge, "contract.approval", {**scope}))
 
 
@@ -87,8 +87,8 @@ def test_approval_scope_consent_replay_and_stale_head(quickstart):
         bridge.call("decision.commit", {"token": stale["token"], "requestId": "stale-approval"})
     assert used.value.code == "stale"
     entry = approve(bridge, scope)
-    assert entry["kind"] == "contract.approval" and entry["actor"] == "cockpit_local_operator"
-    assert bridge.call("project.inspect", scope)["approvedSource"] == "cockpit_local_operator"
+    assert entry["kind"] == "contract.approval" and entry["actor"] == "duke_local_operator"
+    assert bridge.call("project.inspect", scope)["approvedSource"] == "duke_local_operator"
 
 
 def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, monkeypatch):
@@ -142,7 +142,7 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     reads.clear()
     result = commit_decision(bridge, review)
     assert reads == [run_id]
-    assert result["kind"] == "acceptance" and result["actor"] == "cockpit_local_operator"
+    assert result["kind"] == "acceptance" and result["actor"] == "duke_local_operator"
     assert bridge.call("runs.get", {"runId": run_id, "revision": revision})["assurance"]["accepted"]
     reads.clear()
     assert bridge.call("evidence.compare", {"before": run_id, "after": run_id})["status"] == "pass"
@@ -296,7 +296,7 @@ def test_async_real_verification_and_idempotence(quickstart, monkeypatch):
     assert result["status"] == "completed"
     assert len(checkpoints) == 1 and callable(checkpoints[0])
     assert result["assurance"]["status"] == "pass"
-    fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
     example = fixture["examples"]["completedPass"]["params"]
     assert_contains({**result, "operationId": "stdio-job"}, example)
     assert result["runId"] == result["assurance"]["runId"]
@@ -404,7 +404,7 @@ def test_stdio_verification_acknowledged_before_notification(quickstart):
         first = json.loads(proc.stdout.readline())
         assert select.select([proc.stdout], [], [], 15)[0], "missing operation notification"
         second = json.loads(proc.stdout.readline())
-        fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())
+        fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
         assert first == fixture["examples"]["startResponse"]
         assert second["method"] == "operation.updated"
         assert second["params"]["status"] == "completed"
@@ -471,7 +471,7 @@ def test_abandoned_reservation_is_interrupted_and_never_replayed(quickstart, mon
     state.mkdir(mode=0o700)
     reservation = state / "bridge-operations" / "reserved"
     reservation.mkdir(parents=True)
-    fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
     snapshot = bridge.call("operation.get", {"operationId": "reserved"})
     assert_contains({**snapshot, "operationId": "orphan-job"}, fixture["examples"]["interrupted"])
     monkeypatch.setattr(module.verification, "verify", lambda *a, **k: pytest.fail("must not replay"))
@@ -557,11 +557,11 @@ def test_freshness_tracks_verifier_scope_and_preserves_historical_acceptance(qui
     historical = bridge.call("runs.get", {"runId": run_id, "revision": revision})["assurance"]
     assert historical["freshness"] == "historical"
     assert historical["accepted"] and not historical["eligible"]
-    assert historical["acceptance"]["actor"] == "cockpit_local_operator"
+    assert historical["acceptance"]["actor"] == "duke_local_operator"
 
 
 def test_wire_fixture_and_invalid_frames_do_not_dispatch(tmp_path):
-    fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
     requests = [fixture["initializeRequest"],
                 {"id": 2, "method": "initialize", "params": {"protocol": 1}},
                 {"id": 3, "method": "initialize", "params": {"protocol": True}}]
@@ -581,7 +581,7 @@ def test_wire_fixture_and_invalid_frames_do_not_dispatch(tmp_path):
 
 
 def test_wire_examples_are_valid_requests_and_journal_entries(tmp_path):
-    fixture = json.loads((Path(__file__).parent / "fixtures/cockpit-bridge-v2.json").read_text())
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
     request = fixture["examples"]["decisionRequest"]
     assert request["method"] == "decision.prepare"
     assert set(request["params"]) <= _ALLOWED["decision.prepare"]
@@ -756,7 +756,7 @@ def test_review_blocks_acceptance_until_resumed(quickstart):
     candidate = {**scope, "revision": revision, "runId": run_id}
     deferred = commit_decision(bridge, prepare(bridge, "review", {**candidate, "action": "defer",
                                                                   "reason": "Needs a second look"}))
-    assert deferred["choice"] == "defer" and deferred["actor"] == "cockpit_local_operator"
+    assert deferred["choice"] == "defer" and deferred["actor"] == "duke_local_operator"
     assurance = bridge.call("runs.get", {"runId": run_id, "revision": revision})["assurance"]
     assert assurance["review"] == {"status": "defer", "entry": deferred} and not assurance["eligible"]
     with pytest.raises(ValueError, match="not valid"):
@@ -837,7 +837,7 @@ def test_tampered_journal_entries_fail_closed(quickstart):
     lines = original.splitlines(keepends=True)
     assert len(lines) == 2
     # A changed actor on the first entry breaks the previous-line hash that the second entry carries.
-    journal.write_bytes(lines[0].replace(b'"actor":"cockpit_local_operator"', b'"actor":"cli_tty"') + lines[1])
+    journal.write_bytes(lines[0].replace(b'"actor":"duke_local_operator"', b'"actor":"cli_tty"') + lines[1])
     with pytest.raises(ValueError, match="journal is invalid"):
         bridge.call("decision.list", {})
     # A changed subject no longer matches its recorded digest.
@@ -1174,7 +1174,7 @@ def test_cli_and_bridge_write_the_same_approval(quickstart, monkeypatch, tmp_pat
 
     (bridge_entry,), (cli_entry,) = decisions.read(state), decisions.read(cli_state)
     assert comparable(cli_entry) == comparable(bridge_entry)
-    assert (bridge_entry["actor"], cli_entry["actor"]) == ("cockpit_local_operator", "cli_tty")
+    assert (bridge_entry["actor"], cli_entry["actor"]) == ("duke_local_operator", "cli_tty")
 
 
 def test_cli_and_bridge_write_identical_entries_for_every_kind(quickstart, monkeypatch, tmp_path):
@@ -1207,5 +1207,5 @@ def test_cli_and_bridge_write_identical_entries_for_every_kind(quickstart, monke
     bridge_entries, cli_entries = decisions.read(state), decisions.read(cli_state)
     assert [entry["kind"] for entry in bridge_entries[-2:]] == ["review", "acceptance"]
     assert without_actor_and_time(cli_entries) == without_actor_and_time(bridge_entries)
-    assert [entry["actor"] for entry in bridge_entries[-2:]] == ["cockpit_local_operator"] * 2
+    assert [entry["actor"] for entry in bridge_entries[-2:]] == ["duke_local_operator"] * 2
     assert [entry["actor"] for entry in cli_entries[-2:]] == ["cli_tty"] * 2

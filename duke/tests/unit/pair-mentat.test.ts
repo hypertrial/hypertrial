@@ -10,7 +10,7 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 
 // Runs a copy of the script inside a temp root, so the real mentat-pair.json is never touched.
 function run(identity: string, priorPin?: string, argv: string[] = []) {
-  const root = mkdtempSync(join(tmpdir(), 'cockpit-pair-')); dirs.push(root);
+  const root = mkdtempSync(join(tmpdir(), 'duke-pair-')); dirs.push(root);
   mkdirSync(join(root, 'scripts'));
   copyFileSync(resolve('scripts/pair-mentat.mjs'), join(root, 'scripts/pair-mentat.mjs'));
   if (priorPin !== undefined) writeFileSync(join(root, 'mentat-pair.json'), priorPin);
@@ -71,7 +71,7 @@ describe('pair-mentat --check', () => {
     expect(readFileSync(pairFile, 'utf8')).toBe(prior);
   });
   it('requires a PR body to name the pinned packageDigest', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cockpit-pr-body-')); dirs.push(dir);
+    const dir = mkdtempSync(join(tmpdir(), 'duke-pr-body-')); dirs.push(dir);
     const body = join(dir, 'body.md');
     const prior = pinText(build);
     writeFileSync(body, 'Mentat build digest: 0123\n');

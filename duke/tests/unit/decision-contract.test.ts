@@ -4,7 +4,7 @@ import { decisionPrepareSchema, validateBridgeResult } from '../../packages/cont
 const scope = { repo: '/repo', base: 'a'.repeat(40), contract_digest: 'b'.repeat(64) };
 const evaluation = { runId: 'c'.repeat(32), manifest: 'd'.repeat(64), revision: 'e'.repeat(40), scope, approval: { ...scope, approved_at: '2026-11-26T00:00:00Z' } };
 const digest = 'f'.repeat(64);
-const entry = { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2026-11-26T00:00:00Z', kind: 'review', subject: evaluation, subjectDigest: digest, choice: 'defer', reason: 'Review later', requestId: 'request-1', actor: 'cockpit_local_operator' };
+const entry = { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2026-11-26T00:00:00Z', kind: 'review', subject: evaluation, subjectDigest: digest, choice: 'defer', reason: 'Review later', requestId: 'request-1', actor: 'duke_local_operator' };
 const review = { token: 'x'.repeat(32), kind: 'review', subject: evaluation, subjectDigest: digest, choice: 'defer', detail: 'Defer this evaluation', expiresAt: '2026-11-26T00:05:00Z' };
 const hello = { protocol: 2, instanceId: 'instance', mentat: { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.174.0' } };
 

@@ -1,5 +1,5 @@
 {
-  "name": "hypertrial-cockpit",
+  "name": "hypertrial-duke",
   "version": "0.1.0",
   "private": true,
   "packageManager": "pnpm@10.29.3",
@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "cockpit": "bash scripts/open-cockpit.sh",
+    "duke": "bash scripts/open-duke.sh",
     "dev": "node scripts/dev.mjs",
     "start": "tsx packages/server/src/index.ts",
     "build": "pnpm --filter @hypertrial/web build",

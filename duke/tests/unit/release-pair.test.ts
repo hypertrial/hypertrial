@@ -23,9 +23,9 @@ function checkout(dir: string, files: Record<string, string>): string {
   return git(dir, 'rev-parse', 'HEAD');
 }
 
-// A Cockpit-shaped checkout whose release-pair.mjs is the given source. The Codex version comes from its committed pair.
+// A Duke-shaped checkout whose release-pair.mjs is the given source. The Codex version comes from its committed pair.
 const pairBytes = readFileSync(resolve('mentat-pair.json'), 'utf8');
-function cockpitFixture(source: string) {
+function dukeFixture(source: string) {
   const dir = tmp('release-pair-');
   const commit = checkout(dir, { 'scripts/release-pair.mjs': source, 'pnpm-lock.yaml': lockBytes, 'mentat-pair.json': pairBytes });
   const run = (...argv: string[]) => spawnSync(process.execPath, [join(dir, 'scripts/release-pair.mjs'), ...argv], { encoding: 'utf8' });
@@ -39,13 +39,13 @@ function wheelFile(name: string, bytes: string): string {
 }
 
 test('release packet rejects dirty checkout and mismatched commits without output', () => {
-  const cockpit = cockpitFixture(scriptSource);
+  const duke = dukeFixture(scriptSource);
   const wheel = wheelFile('any.whl', 'wheel');
-  const wrongCommit = cockpit.run('0'.repeat(40), wheel);
+  const wrongCommit = duke.run('0'.repeat(40), wheel);
   assert.notEqual(wrongCommit.status, 0); assert.equal(wrongCommit.stdout, ''); assert.match(wrongCommit.stderr, /full current HEAD/);
-  assert.notEqual(cockpit.run(cockpit.commit.slice(0, 7), wheel).status, 0);
-  writeFileSync(join(cockpit.dir, 'untracked'), 'dirty');
-  const dirty = cockpit.run(cockpit.commit, wheel);
+  assert.notEqual(duke.run(duke.commit.slice(0, 7), wheel).status, 0);
+  writeFileSync(join(duke.dir, 'untracked'), 'dirty');
+  const dirty = duke.run(duke.commit, wheel);
   assert.notEqual(dirty.status, 0); assert.equal(dirty.stdout, ''); assert.match(dirty.stderr, /must be clean/);
 });
 
@@ -53,15 +53,15 @@ test('release packet rejects dirty checkout and mismatched commits without outpu
 test.skipIf(placeholdersPending)('normal mode with the shipped Mentat pins reaches the wheel check', () => {
   const wheelName = /^const MENTAT_WHEEL = '([^']+)';$/m.exec(scriptSource)?.[1];
   assert.ok(wheelName, 'shipped Mentat wheel name');
-  const cockpit = cockpitFixture(scriptSource);
-  const result = cockpit.run(cockpit.commit, wheelFile(wheelName, 'not the pinned wheel'));
+  const duke = dukeFixture(scriptSource);
+  const result = duke.run(duke.commit, wheelFile(wheelName, 'not the pinned wheel'));
   assert.notEqual(result.status, 0); assert.equal(result.stdout, '');
   assert.match(result.stderr, /Mentat wheel SHA-256 mismatch/);
 });
 
 test.skipIf(!placeholdersPending)('normal mode refuses the placeholder Mentat pins until they are set', () => {
-  const cockpit = cockpitFixture(scriptSource);
-  const result = cockpit.run(cockpit.commit, wheelFile('any.whl', 'wheel'));
+  const duke = dukeFixture(scriptSource);
+  const result = duke.run(duke.commit, wheelFile('any.whl', 'wheel'));
   assert.notEqual(result.status, 0); assert.equal(result.stdout, '');
   assert.match(result.stderr, /Mentat pins are still placeholders \(MENTAT_COMMIT/);
 });
@@ -75,25 +75,25 @@ test('normal mode records the pinned Mentat main pair and the Codex version from
   // Inject test values into a copy of the script so the shipped placeholders stay untouched.
   const source = scriptSource.replace(/^const (MENTAT_\w+) = '[^']*';$/gm, (line, name: string) => name in pins ? `const ${name} = '${pins[name]}';` : line);
   assert.notEqual(source, scriptSource);
-  const cockpit = cockpitFixture(source);
+  const duke = dukeFixture(source);
   const wheel = wheelFile(pins.MENTAT_WHEEL, wheelBytes);
-  const ok = cockpit.run(cockpit.commit, wheel);
+  const ok = duke.run(duke.commit, wheel);
   assert.equal(ok.status, 0, ok.stderr);
   const manifest = JSON.parse(ok.stdout);
   assert.equal(manifest.status, 'private-prerelease');
-  assert.equal(manifest.cockpit.commit, cockpit.commit);
-  assert.equal(manifest.cockpit.pnpmLockSha256, sha256(lockBytes));
+  assert.equal(manifest.duke.commit, duke.commit);
+  assert.equal(manifest.duke.pnpmLockSha256, sha256(lockBytes));
   assert.deepEqual(manifest.mentat, { sourceCommit: pins.MENTAT_COMMIT, sourceTree: pins.MENTAT_TREE, uvLockSha256: pins.MENTAT_UV_LOCK_SHA256, wheel: pins.MENTAT_WHEEL, wheelSha256: pins.MENTAT_WHEEL_SHA256 });
   assert.equal(manifest.runtime.codex, JSON.parse(pairBytes).codex);
-  const wrong = cockpit.run(cockpit.commit, wheelFile(pins.MENTAT_WHEEL, 'wrong wheel'));
+  const wrong = duke.run(duke.commit, wheelFile(pins.MENTAT_WHEEL, 'wrong wheel'));
   assert.notEqual(wrong.status, 0); assert.equal(wrong.stdout, ''); assert.match(wrong.stderr, /SHA-256 mismatch/);
 });
 
 test('normal mode rejects malformed Mentat pins before checking the wheel', () => {
   const badPins = { MENTAT_COMMIT: 'A'.repeat(40), MENTAT_TREE: 'b'.repeat(40), MENTAT_UV_LOCK_SHA256: 'c'.repeat(64), MENTAT_WHEEL: 'pinned.whl', MENTAT_WHEEL_SHA256: 'd'.repeat(64) };
   const source = scriptSource.replace(/^const (MENTAT_\w+) = '[^']*';$/gm, (line, name: string) => name in badPins ? `const ${name} = '${badPins[name as keyof typeof badPins]}';` : line);
-  const cockpit = cockpitFixture(source);
-  const result = cockpit.run(cockpit.commit, wheelFile('pinned.whl', 'wheel'));
+  const duke = dukeFixture(source);
+  const result = duke.run(duke.commit, wheelFile('pinned.whl', 'wheel'));
   assert.notEqual(result.status, 0); assert.equal(result.stdout, '');
   assert.match(result.stderr, /Invalid Mentat pin/);
 });

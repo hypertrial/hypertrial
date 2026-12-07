@@ -21,7 +21,7 @@ test('checks the exact Docker scope before approving and running a baseline', as
    return route.fulfill({ json: { status: checks === 1 ? 'blocked' : 'ready', base: checks === 2 ? 'stale-base' : base, digest, detail: checks === 1 ? 'Mentat image is missing; install it locally.' : 'Mentat is available.' } });
   }
   if (path.endsWith('/decisions/prepare')) return route.fulfill({ json: { token: 'token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: project.path, base, contract_digest: digest }, detail: 'Review scope', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.yaml', content: 'contract', truncated: false }] } });
-  if (path.endsWith('/decisions/commit')) { approved = true; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: project.path, base, contract_digest: digest, approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'cockpit_local_operator' } } }); }
+  if (path.endsWith('/decisions/commit')) { approved = true; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: project.path, base, contract_digest: digest, approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
   if (path.endsWith('/projects/p1/baseline')) { baselineBody = route.request().postDataJSON(); baselineCreated = true; return route.fulfill({ json: baseline }); }
   if (path.endsWith('/tasks/baseline')) return route.fulfill({ json: { task: baseline, requests: [], messages: [], diff: '' } });
   return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
@@ -121,7 +121,7 @@ test('disables a pending approval when the project scope changes during preparat
       changed = true;
       return route.fulfill({ json: { token: 'old-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: project.path, base, contract_digest: 'old-digest' }, detail: 'Review scope', expiresAt: '2099-01-01T00:00:00Z', artifacts: [] } });
     }
-    if (path.endsWith('/decisions/commit')) { approvals++; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: project.path, base, contract_digest: 'old-digest', approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'cockpit_local_operator' } } }); }
+    if (path.endsWith('/decisions/commit')) { approvals++; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: project.path, base, contract_digest: 'old-digest', approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
     return route.fulfill({ status: 400, json: { error: 'Unexpected request' } });
   });
   await page.goto('/projects/p1');
@@ -142,8 +142,8 @@ test('retains immutable evidence while live applicability becomes unknown', asyn
    onmessage?: () => void;
    onerror?: () => void;
    constructor() {
-    window.addEventListener('cockpit-test-refresh', () => this.onmessage?.());
-    window.addEventListener('cockpit-test-disconnect', () => this.onerror?.());
+    window.addEventListener('duke-test-refresh', () => this.onmessage?.());
+    window.addEventListener('duke-test-disconnect', () => this.onerror?.());
     setTimeout(() => this.onopen?.(), 0);
    }
    close() {}
@@ -167,7 +167,7 @@ test('retains immutable evidence while live applicability becomes unknown', asyn
  await page.getByText('Evidence Provenance',{exact:true}).click();
  await expect(page.getByText('Established for Acceptance',{exact:true})).toBeVisible();
  await expect(page.getByText('verified-result.json',{exact:true})).toBeVisible();
- await page.evaluate(() => window.dispatchEvent(new Event('cockpit-test-disconnect')));
+ await page.evaluate(() => window.dispatchEvent(new Event('duke-test-disconnect')));
  await expect(page.getByText('Live Updates Unavailable',{exact:true})).toBeVisible();
  await expect(page.getByText('Established for Acceptance',{exact:true})).toHaveCount(0);
  await expect(page.locator('.assurance-summary').getByText('Yes',{exact:true})).toHaveCount(0);
@@ -175,7 +175,7 @@ test('retains immutable evidence while live applicability becomes unknown', asyn
  await expect(page.getByText('verified-result.json',{exact:true})).toBeVisible();
  disconnected = true;
  const refreshed = page.waitForResponse('**/tasks/t1/evidence');
- await page.evaluate(() => window.dispatchEvent(new Event('cockpit-test-refresh')));
+ await page.evaluate(() => window.dispatchEvent(new Event('duke-test-refresh')));
  await refreshed;
  await expect(page.getByText('Last Observed · Currently Unavailable',{exact:true})).toBeVisible();
  await expect(page.getByText('verified-result.json',{exact:true})).toBeVisible();
@@ -188,8 +188,8 @@ test('restores live observation after the first reconnect snapshot fails', async
    onopen?: () => void;
    onmessage?: () => void;
    constructor() {
-    window.addEventListener('cockpit-test-open', () => this.onopen?.());
-    window.addEventListener('cockpit-test-refresh', () => this.onmessage?.());
+    window.addEventListener('duke-test-open', () => this.onopen?.());
+    window.addEventListener('duke-test-refresh', () => this.onmessage?.());
    }
    close() {}
   }
@@ -203,12 +203,12 @@ test('restores live observation after the first reconnect snapshot fails', async
  await expect(page.getByText('Live Updates Unavailable',{exact:true})).toBeVisible();
  failSnapshot = true;
  const unavailable = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/v1/state') && response.status() === 503);
- await page.evaluate(() => window.dispatchEvent(new Event('cockpit-test-open')));
+ await page.evaluate(() => window.dispatchEvent(new Event('duke-test-open')));
  await unavailable;
  const banner = page.getByText('Workspace data may be stale.');
  await expect(banner).toBeVisible();
  failSnapshot = false;
- await page.evaluate(() => window.dispatchEvent(new Event('cockpit-test-refresh')));
+ await page.evaluate(() => window.dispatchEvent(new Event('duke-test-refresh')));
  await expect(banner).toHaveCount(0);
  await expect(page.getByText('Live Updates Unavailable',{exact:true})).toHaveCount(0);
 });
@@ -263,7 +263,7 @@ test('an unconfirmed approval is checked with Mentat instead of approved again',
   if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, projects: [{ ...project, contract, ...(unknown ? { unknownDecision: { requestId: 'unknown-request' } } : {}) }], tasks: [task] } });
   if (path.endsWith('/readiness')) return route.fulfill({ json: { status: 'ready', base, digest: 'contract-digest', detail: 'Mentat is available.' } });
   if (path.endsWith('/decisions/prepare')) { reviews++; return route.fulfill({ json: { token: 'token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: project.path, base, contract_digest: 'contract-digest' }, detail: 'Review scope', expiresAt: '2099-01-01T00:00:00Z', artifacts: [] } }); }
-  if (path.endsWith('/decisions/reconcile')) { reconcileBody = route.request().postDataJSON(); unknown = false; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00Z', kind: 'contract.approval', subject: contract, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'unknown-request', actor: 'cockpit_local_operator' } } }); }
+  if (path.endsWith('/decisions/reconcile')) { reconcileBody = route.request().postDataJSON(); unknown = false; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00Z', kind: 'contract.approval', subject: contract, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'unknown-request', actor: 'duke_local_operator' } } }); }
   return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
  });
  await page.goto('/projects/p1?view=contract');
@@ -286,7 +286,7 @@ test('an unconfirmed commit is checked instead of approved again', async ({ page
   if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, projects: [{ ...project, contract, ...(unknown ? { unknownDecision: { requestId: 'request-1' } } : {}) }], tasks: [task] } });
   if (path.endsWith('/decisions/prepare')) { prepareBody = route.request().postDataJSON(); return route.fulfill({ json: { token: 'token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: project.path, base: project.baseRevision, contract_digest: 'contract-digest' }, detail: 'Review scope', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.json', content: '{}' }] } }); }
   if (path.endsWith('/decisions/commit')) { commits++; unknown = true; return route.fulfill({ status: 409, json: { error: 'This decision was sent but its outcome is unknown. Check Decision to learn whether Mentat recorded it.' } }); }
-  if (path.endsWith('/decisions/reconcile')) { reconcileBody = route.request().postDataJSON(); unknown = false; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00Z', kind: 'contract.approval', subject: contract, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'cockpit_local_operator' } } }); }
+  if (path.endsWith('/decisions/reconcile')) { reconcileBody = route.request().postDataJSON(); unknown = false; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00Z', kind: 'contract.approval', subject: contract, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
   return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
  });
  await page.goto('/projects/p1?view=contract');

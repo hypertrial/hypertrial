@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CockpitService } from '../../packages/server/src/service';
+import { DukeService } from '../../packages/server/src/service';
 import { MentatBridge } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import { mentatIdentity } from '../../scripts/pair-mentat.mjs';
@@ -15,16 +15,16 @@ class StubCodex {
   async start() { return { threadId: 'thread', turnId: 'turn' }; }
   close() {} async send() {} async interrupt() {} async respond() {}
 }
-let service: CockpitService | undefined, dir: string | undefined;
+let service: DukeService | undefined, dir: string | undefined;
 afterEach(() => { service?.close(); service = undefined; if (dir) rmSync(dir, { recursive: true, force: true }); dir = undefined; StubCodex.instances = []; });
 
 // MENTAT_BIN must point to an installed bridge-enabled distribution, not a source checkout.
 describe.skipIf(!process.env.MENTAT_BIN)('installed Mentat clamp integration', () => {
   it('rejects the buggy baseline and accepts only fresh evidence for the repaired revision', async () => {
-    dir = mkdtempSync(join(tmpdir(), 'cockpit-real-mentat-'));
+    dir = mkdtempSync(join(tmpdir(), 'duke-real-mentat-'));
     // Pairs with the MENTAT_BIN build in memory; mentat-pair.json stays untouched.
     const bin = process.env.MENTAT_BIN!, pin = mentatIdentity(bin);
-    service = new CockpitService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient, bridge: new MentatBridge(bin, join(dir, 'assurance'), () => pin) });
+    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient, bridge: new MentatBridge(bin, join(dir, 'assurance'), () => pin) });
     const s = service;
     const project = await s.demo();
     const approval = await s.prepareDecision({ kind: 'contract.approval', projectId: project.id });

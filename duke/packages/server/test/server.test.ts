@@ -6,13 +6,13 @@ import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
 import { MentatError } from '../src/bridge';
 import { CodexClient } from '../src/codex';
-import { CockpitService } from '../src/service';
+import { DukeService } from '../src/service';
 import { EventEmitter } from 'node:events';
 
 const directories:string[]=[];
 // Readiness reports only a paired Mentat build, so these tests stand in for a bridge that answers initialize with the pinned identity.
-const pairedBridge=(service:CockpitService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'}};});
-function temp(){const path=mkdtempSync(join(tmpdir(),'cockpit-test-'));directories.push(path);return path;}
+const pairedBridge=(service:DukeService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'}};});
+function temp(){const path=mkdtempSync(join(tmpdir(),'duke-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
 function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat',launchToken:'test-launch-token'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
 async function login(req:ReturnType<typeof setup>['req']){const response=await req('/api/v1/session',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({token:'test-launch-token'})});return {cookie:response.headers.get('set-cookie')!.split(';')[0],csrf:(await response.json() as {csrfToken:string}).csrfToken};}
@@ -46,7 +46,7 @@ describe('local API',()=>{
   it('accepts only scoped doctor results and handles failed or malformed output',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
-    const service=new CockpitService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
+    const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     // The fake records its argv and refuses any flag the doctor does not accept.
     const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\nprintf '%s\\n' "$@" > '${args}'\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
     try {
@@ -63,7 +63,7 @@ describe('local API',()=>{
       writeFileSync(bin,'#!/bin/sh\nprintf broken\n');chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
     } finally {service.close();}
   });
-  it('lets the active Mentat doctor clean up when Cockpit stops',async()=>{
+  it('lets the active Mentat doctor clean up when Duke stops',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), marker=join(dir,'signal');
     const project={id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     writeFileSync(bin,`#!/usr/bin/env node
@@ -73,7 +73,7 @@ process.on('SIGINT', () => { writeFileSync(marker, 'interrupted'); process.exit(
 writeFileSync(marker, 'started');
 setInterval(() => {}, 1000);
 `,{mode:0o700});
-    const service=new CockpitService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
+    const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const readiness=service.projectReadiness('p');
@@ -204,7 +204,7 @@ setInterval(() => {}, 1000);
       close(){}
     }
     class FixtureBridge extends EventEmitter {async call(){return {status:'unconfigured',claims:[]};} close(){}}
-    const service=new CockpitService({dataDir,mentatBin:'/missing/mentat',codex:FixtureCodex as any,bridge:new FixtureBridge() as any});
+    const service=new DukeService({dataDir,mentatBin:'/missing/mentat',codex:FixtureCodex as any,bridge:new FixtureBridge() as any});
     try {
       service.put('project','p',{id:'p',name:'fixture',path:repo,branch:git('branch','--show-current'),baseRevision:revision,contract:{status:'approved',claims:[]}});
       service.put('settings','settings',{model:'fixture',effort:'medium',concurrency:1});
@@ -249,14 +249,14 @@ setInterval(() => {}, 1000);
       const record={kind:'project-verification',run_id:runId,revision,repo,base:revision,contract_digest:digest,approval};
       vi.spyOn(service.bridge,'call').mockImplementation(async (method, params) => {
         if(method==='decision.prepare') return {token:'token-123456789012345',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',detail:'review',expiresAt:'2999-01-01T00:00:00Z'};
-        if(method==='decision.commit') return {entry:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00Z',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:params?.requestId,actor:'cockpit_local_operator'}};
-        if(method==='runs.get') return {assurance:{...assurance,accepted:true,acceptance:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00+00:00',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:'accepted-1',actor:'cockpit_local_operator'}},record};
+        if(method==='decision.commit') return {entry:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00Z',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:params?.requestId,actor:'duke_local_operator'}};
+        if(method==='runs.get') return {assurance:{...assurance,accepted:true,acceptance:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2026-11-26T00:00:00+00:00',kind:'acceptance',subject,subjectDigest:'e'.repeat(64),choice:'accept',requestId:'accepted-1',actor:'duke_local_operator'}},record};
         throw new Error(`Unexpected ${method}`);
       });
       const prepared=await service.prepareDecision({kind:'acceptance',taskId:'t'});
       await service.commitDecision(prepared.requestId,prepared.token);
       service.put('task','t',{id:'t',projectId:'p',status:'review',baseRevision:revision,candidateRevision:revision,assurance:{...assurance,runId:'later-run',status:'fail'}});
-      expect((await service.detail('t')).runHistory).toMatchObject([{runId,revision,accepted:true,acceptance:{actor:'cockpit_local_operator'}}]);
+      expect((await service.detail('t')).runHistory).toMatchObject([{runId,revision,accepted:true,acceptance:{actor:'duke_local_operator'}}]);
     } finally {server.close();}
   });
 
@@ -274,7 +274,7 @@ setInterval(() => {}, 1000);
 });
 
 // Setup routes stand in for the paired bridge: each test answers the methods it exercises and fails on any other.
-const bridgeAnswers=(service:CockpitService,answer:(method:string,params:any)=>unknown)=>vi.spyOn((service as any).bridge as {call(method:string,params:any):unknown},'call').mockImplementation(async(method:string,params:any)=>answer(method,params));
+const bridgeAnswers=(service:DukeService,answer:(method:string,params:any)=>unknown)=>vi.spyOn((service as any).bridge as {call(method:string,params:any):unknown},'call').mockImplementation(async(method:string,params:any)=>answer(method,params));
 const runnerStatus={state:'running',mounts:'unshared',resources:{cpu:4,memory:8,disk:60},versions:{colima:'0.10.3',docker:'29.5.2',buildx:'0.36.1'},detail:'Runner is running.',next:'none'};
 const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:true,ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus};
 describe('Setup routes',()=>{

@@ -4,10 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CockpitService } from '../../packages/server/src/service';
+import { DukeService } from '../../packages/server/src/service';
 import { MentatError, MentatNotSent, type MentatBridge } from '../../packages/server/src/bridge';
 
-const dirs: string[] = [], services: CockpitService[] = [];
+const dirs: string[] = [], services: DukeService[] = [];
 afterEach(() => { services.splice(0).forEach(s => s.close()); dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })); });
 const digest = 'd'.repeat(64), runId = 'c'.repeat(32), manifest = 'e'.repeat(64);
 const hello = { protocol: 2, instanceId: 'instance', mentat: { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.174.0' } };
@@ -44,7 +44,7 @@ class Bridge extends EventEmitter {
       issued.used = true;
       if (this.refuse) throw new MentatError('Reviewed subject changed', 'stale');
       const pending = this.prepared.get(params.requestId);
-      const entry = { seq: this.journal.length + 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2026-11-26T00:00:00Z', ...pending, ...(this.wrongEntry ? { subjectDigest: 'a'.repeat(64) } : {}), requestId: params.requestId, actor: 'cockpit_local_operator' };
+      const entry = { seq: this.journal.length + 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2026-11-26T00:00:00Z', ...pending, ...(this.wrongEntry ? { subjectDigest: 'a'.repeat(64) } : {}), requestId: params.requestId, actor: 'duke_local_operator' };
       this.journal.push(entry);
       if (this.lost) throw new Error('reply lost');
       return { entry };
@@ -68,16 +68,16 @@ class Bridge extends EventEmitter {
 }
 
 function repo() {
-  const path = realpathSync(mkdtempSync(join(tmpdir(), 'cockpit-decision-repo-'))); dirs.push(path);
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'duke-decision-repo-'))); dirs.push(path);
   const git = (...args: string[]) => execFileSync('git', ['-C', path, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' }).trim();
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com'); writeFileSync(join(path, 'file'), 'committed\n'); git('add', 'file'); git('commit', '-qm', 'initial');
   return path;
 }
 
 async function setup() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cockpit-decision-'))); dirs.push(dir);
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-decision-'))); dirs.push(dir);
   const bridge = new Bridge();
-  const create = () => { const s = new CockpitService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
+  const create = () => { const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
   const s = create();
   const project = await s.addProject(repo());
   const revision = project.baseRevision; bridge.base = revision; bridge.revision = revision; bridge.repo = project.path;
@@ -179,7 +179,7 @@ describe('decision service', () => {
   it('refuses a token that Mentat already spent, and closes the attempt as refused', async () => {
     const { s, bridge, project } = await setup();
     const prepared = await s.prepareDecision(inputFor('review', project.id));
-    bridge.tokens.get(prepared.token)!.used = true; // spent by another process; Cockpit never saw the write
+    bridge.tokens.get(prepared.token)!.used = true; // spent by another process; Duke never saw the write
     await expect(s.commitDecision(prepared.requestId, prepared.token)).rejects.toMatchObject({ code: 'stale' });
     expect(s.get<any>('decision', prepared.requestId)).toMatchObject({ outcome: 'refused' });
     expect(bridge.calls.filter(call => call === 'decision.commit')).toHaveLength(1);

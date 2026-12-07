@@ -4,7 +4,7 @@ import { mkdir, realpath, stat, readdir, readFile } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
 
 const exec = promisify(execFile);
-const safeEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Hypertrial Cockpit', GIT_AUTHOR_EMAIL: 'cockpit@localhost', GIT_COMMITTER_NAME: 'Hypertrial Cockpit', GIT_COMMITTER_EMAIL: 'cockpit@localhost' });
+const safeEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: 'en_US.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Hypertrial Duke', GIT_AUTHOR_EMAIL: 'duke@localhost', GIT_COMMITTER_NAME: 'Hypertrial Duke', GIT_COMMITTER_EMAIL: 'duke@localhost' });
 async function runGit(repo: string, args: string[], env: NodeJS.ProcessEnv) {
   const { stdout } = await exec('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'commit.gpgsign=false', '-c', 'core.pager=cat', '-C', repo, ...args], { env, encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 });
   return stdout.trimEnd();
@@ -53,7 +53,7 @@ async function validateWorktree(repo: string, base: string, path: string, id: st
   if (await realpath(repo) !== repo || await realpath(await git(repo, 'rev-parse', '--show-toplevel')) !== repo || await realpath(path) !== path || await realpath(await git(path, 'rev-parse', '--show-toplevel')) !== path) throw new Error('Task workspace path changed; inspect it before recovery.');
   const registered = (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0');
   const common = await realpath(await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
-  if (!registered.includes(`worktree ${path}`) || await realpath(await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== common || await git(path, 'symbolic-ref', '--quiet', '--short', 'HEAD') !== `cockpit/${id}`) throw new Error('The preserved workspace does not match this task’s registered Git identity. Inspect it with your Git tools before recovery.');
+  if (!registered.includes(`worktree ${path}`) || await realpath(await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== common || await git(path, 'symbolic-ref', '--quiet', '--short', 'HEAD') !== `duke/${id}`) throw new Error('The preserved workspace does not match this task’s registered Git identity. Inspect it with your Git tools before recovery.');
   await assertSafeRepository(path);
   try { await git(path, 'merge-base', '--is-ancestor', base, 'HEAD'); }
   catch { throw new Error('The preserved workspace no longer descends from this task’s base. Inspect it before recovery.'); }
@@ -61,7 +61,7 @@ async function validateWorktree(repo: string, base: string, path: string, id: st
 export async function createWorktree(repo: string, base: string, dataDir: string, id: string) {
   if (!/^[a-f0-9]{40,64}$/.test(base)) throw new Error('An immutable base revision is required.');
   const parent = join(dataDir, 'workspaces'); await mkdir(parent, { recursive: true, mode: 0o700 });
-  const path = join(parent, id); const branch = `cockpit/${id}`;
+  const path = join(parent, id); const branch = `duke/${id}`;
   await assertSafeRepository(repo);
   let exists = false;
   try { const actual = await realpath(path); if (actual !== path) throw new Error('Task workspace path changed; inspect it before recovery.'); exists = true; }
@@ -79,7 +79,7 @@ async function readRef(repo: string, ref: string): Promise<string | undefined> {
   catch (error) { if ((error as {code?:number}).code === 1) return undefined; throw error; }
 }
 async function pinCandidate(repo: string, taskId: string, revision: string) {
-  const ref = `refs/cockpit/tasks/${taskId}/${revision}`, existing = await readRef(repo, ref);
+  const ref = `refs/duke/tasks/${taskId}/${revision}`, existing = await readRef(repo, ref);
   if (existing === revision) return;
   if (existing) throw new Error('Checkpoint reference identity changed; inspect it before recovery.');
   try { await git(repo, 'update-ref', ref, revision, '0'.repeat(revision.length)); }
@@ -94,10 +94,10 @@ export async function recoverCheckpoint(repo: string, base: string, dataDir: str
   if (intent && !/^[a-f0-9]{40,64}$/.test(intent.head)) throw new Error('Checkpoint intent is invalid; inspect it before recovery.');
   if (revision === previous && (!intent || revision === intent.head)) return undefined;
   const metadata = (await git(path, 'show', '-s', '--format=%s%n%an%n%ae%n%cn%n%ce%n%P', revision)).split('\n');
-  const expected = [`Cockpit checkpoint ${taskId}`, 'Hypertrial Cockpit', 'cockpit@localhost', 'Hypertrial Cockpit', 'cockpit@localhost'];
+  const expected = [`Duke checkpoint ${taskId}`, 'Hypertrial Duke', 'duke@localhost', 'Hypertrial Duke', 'duke@localhost'];
   const owned = expected.every((value, index) => metadata[index] === value);
-  const proven = intent ? metadata[5] === intent.head : await readRef(repo, `refs/cockpit/tasks/${taskId}/${revision}`) === revision;
-  if (!owned || !proven) throw new Error('Workspace HEAD is not a proven Cockpit checkpoint. Inspect and preserve it with your Git tools before recovery.');
+  const proven = intent ? metadata[5] === intent.head : await readRef(repo, `refs/duke/tasks/${taskId}/${revision}`) === revision;
+  if (!owned || !proven) throw new Error('Workspace HEAD is not a proven Duke checkpoint. Inspect and preserve it with your Git tools before recovery.');
   await pinCandidate(repo, taskId, revision);
   return revision;
 }
@@ -115,11 +115,11 @@ export async function captureCandidate(repo: string, worktree: string, taskId: s
   await validateWorktree(repo, previousRevision, worktree, taskId);
   if (await git(worktree, 'rev-parse', 'HEAD^{commit}') !== expectedHead) throw new Error('Workspace HEAD changed during checkpoint capture. Inspect it before recovery.');
   // Checkpoint commits are local to the task branch; hooks and signing never execute here.
-  await git(worktree, 'commit', '--no-verify', ...(changes ? [] : ['--allow-empty']), '-m', `Cockpit checkpoint ${taskId}`);
+  await git(worktree, 'commit', '--no-verify', ...(changes ? [] : ['--allow-empty']), '-m', `Duke checkpoint ${taskId}`);
   const revision = await git(worktree, 'rev-parse', 'HEAD^{commit}');
   await validateWorktree(repo, previousRevision, worktree, taskId);
   const metadata = (await git(worktree, 'show', '-s', '--format=%s%n%an%n%ae%n%cn%n%ce%n%P', revision)).split('\n');
-  const expected = [`Cockpit checkpoint ${taskId}`, 'Hypertrial Cockpit', 'cockpit@localhost', 'Hypertrial Cockpit', 'cockpit@localhost', expectedHead];
+  const expected = [`Duke checkpoint ${taskId}`, 'Hypertrial Duke', 'duke@localhost', 'Hypertrial Duke', 'duke@localhost', expectedHead];
   if (await git(worktree, 'rev-parse', 'HEAD^{commit}') !== revision || !expected.every((value, index) => metadata[index] === value)) throw new Error('Checkpoint identity changed during capture. Inspect it before recovery.');
   await pinCandidate(repo, taskId, revision);
   return revision;

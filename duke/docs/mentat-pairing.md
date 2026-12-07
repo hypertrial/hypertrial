@@ -1,8 +1,8 @@
-# Internal Mentat and Cockpit pairing
+# Internal Mentat and Duke pairing
 
 ## Current pin
 
-Cockpit pins one Mentat build in the committed `mentat-pair.json` as `{version, packageDigest, codex}`. Run `MENTAT_BIN=<mentat executable> node scripts/pair-mentat.mjs` to write it from `mentat --version --json`. Cockpit compares the pin with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The committed file holds `UNPINNED` values until a build is paired, so the bridge refuses to start.
+Duke pins one Mentat build in the committed `mentat-pair.json` as `{version, packageDigest, codex}`. Run `MENTAT_BIN=<mentat executable> node scripts/pair-mentat.mjs` to write it from `mentat --version --json`. Duke compares the pin with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The committed file holds `UNPINNED` values until a build is paired, so the bridge refuses to start.
 
 During development, `pnpm smoke` and the `MENTAT_BIN` integration test pair with the build at `MENTAT_BIN` in memory and never write `mentat-pair.json`. The shipped server reads only the committed pin.
 
@@ -10,7 +10,7 @@ Re-pin once, as the last step before a PR: run `MENTAT_BIN=<build> node scripts/
 
 > Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. The Codex version in `mentat-pair.json` is now the single pin for every profile (see the [README](../README.md#source-setup)). The records below are unchanged.
 
-**Qualified for internal use** on 2026-11-25. Cockpit work and decisions are tracked in Pad WORK-32.
+**Qualified for internal use** on 2026-11-25. Duke work and decisions are tracked in Pad WORK-32.
 
 | Build input | Pinned value |
 | --- | --- |
@@ -24,7 +24,7 @@ Re-pin once, as the last step before a PR: run `MENTAT_BIN=<build> node scripts/
 | Runtime | macOS 27.2.1, Python 3.12.14, Node 26.10.0, pnpm 10.29.3, Codex CLI 0.153.4 |
 | Docker test runner | Unshared ARM64 Colima profile `mentat`, context `colima-mentat`, Alpine `sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412` |
 
-The artifacts are retained under `dist/mentat-qualification/d7931bfa425163f78f3541dedb9430318799251d/` in the Mentat qualification checkout. `uv build --no-sources --offline` reproduced both files byte for byte from the clean frozen checkout. `scripts/check-release-artifacts.sh` passed for wheel and sdist with the checkout's Python environment on `PATH`. The installed wheel answered stdio v1 with all 14 advertised methods and all 12 capabilities required by Cockpit. The suite compared all 51 packaged Python modules with the committed source and installed files.
+The artifacts are retained under `dist/mentat-qualification/d7931bfa425163f78f3541dedb9430318799251d/` in the Mentat qualification checkout. `uv build --no-sources --offline` reproduced both files byte for byte from the clean frozen checkout. `scripts/check-release-artifacts.sh` passed for wheel and sdist with the checkout's Python environment on `PATH`. The installed wheel answered stdio v1 with all 14 advertised methods and all 12 capabilities required by Duke. The suite compared all 51 packaged Python modules with the committed source and installed files.
 
 ## Clamp evidence
 

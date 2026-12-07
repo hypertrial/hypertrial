@@ -3,18 +3,18 @@
 .PHONY: help setup build dev run typecheck test test-e2e check verify ci smoke clean mentat
 
 help:
-	@echo 'Hypertrial Cockpit targets. Run from the repository root. Targets wrap the existing pnpm scripts and scripts/verify.'
+	@echo 'Hypertrial Duke targets. Run from the repository root. Targets wrap the existing pnpm scripts and scripts/verify.'
 	@echo ''
 	@echo 'Setup and build'
 	@echo '  setup        pnpm install --frozen-lockfile. Idempotent. Writes node_modules/.'
 	@echo '  build        pnpm build: bundles the web app into packages/web/dist. Needs setup.'
 	@echo '  dev          pnpm dev: Vite on 127.0.0.1:5173 and the API on PORT (default 4310). Long-running. Needs setup.'
-	@echo '  run          build, then pnpm start: Cockpit service on PORT (default 4310). Long-running. Real verification needs MENTAT_BIN or mentat on PATH.'
+	@echo '  run          build, then pnpm start: Duke service on PORT (default 4310). Long-running. Real verification needs MENTAT_BIN or mentat on PATH.'
 	@echo ''
 	@echo 'Checks. None spend model credit.'
 	@echo '  typecheck    pnpm -r typecheck: tsc --noEmit in every package. Needs setup.'
 	@echo '  test         pnpm test: vitest run, unit and package tests. Needs setup.'
-	@echo '  test-e2e     pnpm test:e2e: Playwright in Chromium with controlled fixtures. Needs setup, Playwright chromium (pnpm exec playwright install chromium, once) and port 5173 free (COCKPIT_TEST_PORT overrides it; the server is not reused).'
+	@echo '  test-e2e     pnpm test:e2e: Playwright in Chromium with controlled fixtures. Needs setup, Playwright chromium (pnpm exec playwright install chromium, once) and port 5173 free (DUKE_TEST_PORT overrides it; the server is not reused).'
 	@echo '  check        typecheck, then test. Routine gate. Needs setup.'
 	@echo '  verify       test-e2e: browser acceptance claims. With build and check, covers the scripts/verify completion gate.'
 	@echo '  ci           build, check, verify, each once. Writes packages/web/dist and runs a browser. Needs setup.'

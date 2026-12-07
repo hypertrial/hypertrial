@@ -14,7 +14,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 function setup(mentatSessionFile?: string) {
-  const dataDir = mkdtempSync(join(tmpdir(), 'cockpit-monitor-')); dirs.push(dataDir);
+  const dataDir = mkdtempSync(join(tmpdir(), 'duke-monitor-')); dirs.push(dataDir);
   vi.spyOn(CodexClient, 'inspect').mockResolvedValue({ models: [], authenticated: false, sandboxSupported: false, version: 'test', detail: 'unavailable' });
   const server = createApp({ dataDir, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', mentatBin: '/missing/mentat', mentatSessionFile, launchToken: 'test-launch-token' });
   const req = (path: string, init: RequestInit = {}) => server.app.request(path, { ...init, headers: { host: '127.0.0.1:4310', ...init.headers } });
@@ -43,7 +43,7 @@ describe('Mentat session monitoring API', () => {
     } finally { server.close(); }
   });
   it('fails closed for missing, non-private, linked, and indirect connection files', async () => {
-    const parent = mkdtempSync(join('/private/tmp', 'cockpit-rendezvous-')); dirs.push(parent);
+    const parent = mkdtempSync(join('/private/tmp', 'duke-rendezvous-')); dirs.push(parent);
     const privateDir = join(parent, 'private');
     const { mkdirSync } = await import('node:fs');
     mkdirSync(privateDir, { mode: 0o700 });
@@ -78,7 +78,7 @@ describe('Mentat session monitoring API', () => {
     const upstream = createServer((_req, res) => { requests++; res.end('{}'); });
     upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
     const address = upstream.address(); if (!address || typeof address === 'string') throw new Error('missing address');
-    const root = mkdtempSync(join('/private/tmp', 'cockpit-bad-rendezvous-')); dirs.push(root);
+    const root = mkdtempSync(join('/private/tmp', 'duke-bad-rendezvous-')); dirs.push(root);
     const file = join(root, 'connection.json');
     const good = { api_version: 1, base_url: `http://127.0.0.1:${address.port}`, capability: 'A'.repeat(43), server_id: 'server', session_id: 'session' };
     const cases = [
@@ -110,7 +110,7 @@ describe('Mentat session monitoring API', () => {
     });
     upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
     const address = upstream.address(); if (!address || typeof address === 'string') throw new Error('missing address');
-    const root = mkdtempSync(join('/private/tmp', 'cockpit-bad-response-')); dirs.push(root);
+    const root = mkdtempSync(join('/private/tmp', 'duke-bad-response-')); dirs.push(root);
     const file = join(root, 'connection.json');
     writeFileSync(file, JSON.stringify({ api_version: 1, base_url: `http://127.0.0.1:${address.port}`, capability: 'A'.repeat(43), server_id: 'server', session_id: 'session' }), { mode: 0o600 });
     const { server, req } = setup(file);
@@ -127,7 +127,7 @@ describe('Mentat session monitoring API', () => {
   it('resets expired snapshots without forwarding and reacquires after a server restart', async () => {
     let clock = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => clock);
-    const root = mkdtempSync(join('/private/tmp', 'cockpit-generation-')); dirs.push(root);
+    const root = mkdtempSync(join('/private/tmp', 'duke-generation-')); dirs.push(root);
     const file = join(root, 'connection.json');
     async function startGeneration(id: string) {
       const requests: string[] = [];
@@ -183,7 +183,7 @@ describe('Mentat session monitoring API', () => {
   });
 
   it('signals that source-proof qualification details are omitted without exposing them', async () => {
-    const root = mkdtempSync(join('/private/tmp', 'cockpit-proof-')); dirs.push(root);
+    const root = mkdtempSync(join('/private/tmp', 'duke-proof-')); dirs.push(root);
     const file = join(root, 'connection.json');
     const upstream = createServer((req, res) => {
       const common = { api_version: 1, server_id: 'server', store_id: 'store', session_id: 'session' };
@@ -208,7 +208,7 @@ describe('Mentat session monitoring API', () => {
 
   const python = '/Volumes/Mac SSD/hypertrial/mentat-cockpit-qualification/dist/mentat-qualification/d7931bfa425163f78f3541dedb9430318799251d/venv/bin/python';
   it.skipIf(!existsSync(python))('pages a real saved-session adapter and resets after eviction', async () => {
-    const root = mkdtempSync(join('/private/tmp', 'cockpit-real-monitor-')); dirs.push(root);
+    const root = mkdtempSync(join('/private/tmp', 'duke-real-monitor-')); dirs.push(root);
     const file = join(root, 'private', 'connection.json');
     const fixture = `
 import pathlib, subprocess, sys, time

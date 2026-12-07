@@ -41,7 +41,7 @@ Implement all nine ranked findings in one PR based on
   run reports. Offer `--keep-snapshot` on both local analysis entrypoints.
   Refuse overflow before model calls.
 
-Existing Cockpit v1, local report v1, stored evidence and SQLite formats
+Existing Duke v1, local report v1, stored evidence and SQLite formats
 remain compatible. An installed verifier update requires a bridge restart
 and renewed approvals. Existing run directories are outside automatic cleanup.
 
@@ -55,7 +55,7 @@ Use bounded local fixtures to compare subprocess counts, peak allocation,
 ledger reads and artifact bytes. Record exact revision, commands and results.
 
 Run focused checks, `scripts/verify-fast`, `scripts/verify`,
-`scripts/check-autonomy-package`, and a Cockpit v1 smoke test. Run
+`scripts/check-autonomy-package`, and a Duke v1 smoke test. Run
 `scripts/verify-worker` on the dedicated Linux worker with zero skips.
 Require independent code, security, SQLite and final acceptance reviews.
 Refresh the recorded evidence after material fixes and leave the PR unmerged
