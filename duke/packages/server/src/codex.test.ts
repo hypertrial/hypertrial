@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 const probeDirs=vi.hoisted(()=>[] as string[]);
 vi.mock('node:fs/promises',async importOriginal=>{const original=await importOriginal<typeof import('node:fs/promises')>();return {...original,mkdtemp:(prefix:string,...rest:any[])=>{if(!prefix.includes('duke-sandbox-'))return (original.mkdtemp as any)(prefix,...rest);probeDirs.push(prefix);return Promise.reject(new Error('probe stopped'));}};});
 import { EventEmitter } from 'node:events';
@@ -15,6 +15,10 @@ vi.mock('node:child_process',async importOriginal=>{const original=await importO
 import { CodexClient, findRuntime } from './codex';
 const dirs:string[]=[];
 afterEach(()=>{vi.restoreAllMocks();fake.sent=[];fake.args=[];fake.initial={};fake.effective={};for(const dir of dirs.splice(0))rmSync(dir,{recursive:true,force:true});});
+// CodexClient resolves a codex executable on PATH before the mocked spawn; hosted CI has none, so provide a stand-in.
+let fakeBin='', savedPath:string|undefined;
+beforeAll(()=>{fakeBin=mkdtempSync(join(tmpdir(),'codex-bin-'));writeFileSync(join(fakeBin,'codex'),'#!/bin/sh\nexit 0\n',{mode:0o755});savedPath=process.env.PATH;process.env.PATH=`${fakeBin}:${savedPath ?? ''}`;});
+afterAll(()=>{process.env.PATH=savedPath;rmSync(fakeBin,{recursive:true,force:true});});
 const opts=()=>{const cwd=mkdtempSync(join(tmpdir(),'codex-client-'));dirs.push(cwd);return {cwd,model:'model',effort:'high',onMessage:vi.fn(),onRequest:vi.fn(),onCompleted:vi.fn()};};
 describe('CodexClient',()=>{
   it('never inspects or starts a model after the client is closed', async()=>{
