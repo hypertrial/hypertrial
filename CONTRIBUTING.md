@@ -1,13 +1,13 @@
 # Contributing to Mentat
 
-Use Python 3.12, uv, Git, and Node.js 26.10.0. Run the full gate from the checkout before every push; the required CI check does not run it.
+Use Python 3.12, uv, Git, and Node.js 26.10.0. Duke, in `duke/`, needs Node.js 24 or later and the pnpm version pinned in `duke/package.json`; the gates install its dependencies. Run the full gate from the checkout before every push; the required CI check does not run it.
 
 ```sh
 uv sync --locked --extra polaris
 scripts/verify
 ```
 
-`make help` lists the Make targets that wrap these commands.
+`make help` lists the Make targets that wrap these commands. Mentat is at the root; Duke is in `duke/` with its own [AGENTS.md](duke/AGENTS.md). Duke always runs against the Mentat built from this checkout, so there is no committed Mentat pin to update.
 
 Changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`) also require the real
 protected Linux checker gate on the dedicated local worker. Those changes are
@@ -35,14 +35,16 @@ If a worker or prerequisite is unavailable, record the check as incomplete and
 leave the PR unmerged. Include both local gate results and their exact revision
 in the PR. The full no-skip upstream replay matrix remains a pre-release gate.
 
-`scripts/verify` runs ruff, the claims check, then the test suite. Tests run in parallel by default (`addopts` in `pyproject.toml`); add `-n 0` to a `pytest` command for a serial run.
+`scripts/verify` runs ruff, the claims check, the Mentat test suite, then `duke/scripts/verify` (Duke typecheck, vitest, build and Playwright). Mentat tests run in parallel by default (`addopts` in `pyproject.toml`); add `-n 0` to a `pytest` command for a serial run. `scripts/verify-fast` runs the Mentat lint and claims check, then Duke's typecheck and vitest. `scripts/verify-docker` stays Mentat-only.
 
 The gate also lints with ruff's bugbear (`B`) and pyupgrade (`UP`) groups and type-checks `src/mentat` with pyright in basic mode (`showcases/` is excluded for now). `tests/test_static_checks.py` runs pyright once; pyright and its Node engine come from the `dev` group (`pyright[nodejs]`), so the check runs offline after `uv sync`. Keep `# noqa` and `# pyright: ignore[rule]` comments narrow, naming the rule, with a short reason. Pyright reports stale ignores as errors.
 
 Expect the Lean tests and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent, and the real proof-checker fixtures to skip outside Linux.
 
 The **Mentat checks** job parses tracked Python files and checks the changed
-commit's whitespace. GitHub requires the job for contributors. Repository
+commit's whitespace. The **Duke checks** job installs Duke's pnpm workspace with
+the frozen lockfile, then runs typecheck, vitest and build; Playwright runs only in
+the local gate. GitHub requires the Mentat job for contributors. Repository
 administrators can bypass it for a manual push to Mentat's `main`. The local
 gates provide the test results. Record their exact-revision outcomes in the PR
 or implementation evidence, including any gates still pending at publication.
@@ -92,8 +94,8 @@ Classify each new top-level `src/mentat` module as a verifier or presentation mo
 ## Fast development checks
 
 After setting up the development environment, run `scripts/test-dev` while
-editing. It uses the installed environment to run lint, the Claims Spec
-check, and a smoke suite with four pytest workers.
+editing. It runs `scripts/verify-fast` (lint, the Claims Spec check, and Duke's
+typecheck and unit tests), then a smoke suite with four pytest workers.
 
 ```sh
 scripts/test-dev

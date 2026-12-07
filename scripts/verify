@@ -10,3 +10,5 @@ if [ -n "${MENTAT_TEST_TIMINGS:-}" ]; then
   unset MENTAT_TEST_TIMINGS
 fi
 uv run --locked --no-sync pytest -q -rs "$@"
+(cd duke && pnpm install --frozen-lockfile)
+sh duke/scripts/verify
