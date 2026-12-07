@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from audit_child_stub import REQUIREMENT, SCOPE_DIGEST, subject
+from audit_child_stub import SCOPE_DIGEST, STATEMENT, subject
 
 from mentat import audit_run, canonical, evidence, workspace
 
@@ -222,10 +222,35 @@ def test_cancel_while_queued_stops_the_child_before_it_runs(audits):
     wait_for(lambda: snap(audits.state, OTHER)["phase"] == "waiting_for_runner")
     audit_run.cancel(audits.state, OTHER)
     queued = wait_for(lambda: terminal(audits.state, OTHER))
-    assert queued["status"] == "canceled" and "startedAt" not in queued
+    assert queued["status"] == "canceled" and queued["exitCode"] == 130 and "startedAt" not in queued
     assert not run_dir(audits, OTHER).exists()
+    assert not (audits.state / f"{OTHER}.signals").exists()  # a queued audit is never signalled
     audit_run.cancel(audits.state, AID)
     wait_for(lambda: terminal(audits.state, AID))
+
+
+def test_a_cancel_before_the_child_reaches_the_queue_ends_canceled_without_a_signal(audits):
+    holder = os.open(audits.state / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)  # another audit holds the runner, so this child can only wait
+    audits.create(AID, "complete")
+    audit_run.cancel(audits.state, AID)
+    done = wait_for(lambda: terminal(audits.state, AID))
+    assert done["status"] == "canceled" and done["exitCode"] == 130
+    assert done["exit"] == {"code": 130, "status": "canceled", "stop": "interrupted"}
+    assert not (audits.state / f"{AID}.signals").exists()
+    assert "Traceback" not in (audits.state / "audits" / AID / "run.log").read_text()
+    assert audits.procs[0].wait(timeout=10) == 130
+    os.close(holder)
+
+
+def test_a_sigint_during_the_final_writes_is_ignored_and_the_runner_lock_is_held_until_they_end(audits):
+    audits.create(AID, "late")
+    done = wait_for(lambda: terminal(audits.state, AID))
+    assert done["status"] == "completed" and done["exitCode"] == 0
+    assert not (audits.state / f"{AID}.signals").exists()
+    assert not (audits.state / "settle-free").exists()
+    assert "Traceback" not in (audits.state / "audits" / AID / "run.log").read_text()
+    assert audits.procs[0].wait(timeout=10) == 0
 
 
 @pytest.mark.parametrize("mode, code, status, stop", [("plan", 3, "completed", "time or plan limit"),
@@ -245,19 +270,32 @@ def test_a_scope_edit_after_approval_fails_the_audit_before_it_runs(audits):
 
 
 def test_result_has_the_fixture_shape_and_each_rule_carries_its_statement(audits):
-    statement = "Each order's accepted quantity equals its filled, cancelled and remaining quantity."
-    (audits.state / "workspaces" / WID).mkdir(parents=True)
-    manifest = {"obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "statement": statement}]}
-    (audits.state / "workspaces" / WID / "scope.json").write_bytes(canonical.json_bytes(manifest))
     audits.create(AID, "complete")
     done = wait_for(lambda: terminal(audits.state, AID))
     result = audit_run.result(audits.state, AID)
     expected = FIXTURE["auditResult"]
     assert set(result) == set(expected)
     assert set(result["rules"][0]) == set(expected["rules"][0]) - {"decision"}
-    assert result["rules"][0]["statement"] == statement and result["rules"][0]["status"] == "violation"
+    assert result["rules"][0]["statement"] == STATEMENT and result["rules"][0]["status"] == "violation"
     assert result["compositionDigest"] == done["compositionDigest"]
     assert result["scopeDigest"] == SCOPE_DIGEST
+
+
+def test_result_shows_the_statement_the_audit_ran_against_after_the_scope_changed(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    (audits.state / "workspaces" / WID).mkdir(parents=True)  # the workspace's scope no longer has the obligation
+    (audits.state / "workspaces" / WID / "scope.json").write_bytes(canonical.json_bytes({"obligations": []}))
+    assert audit_run.result(audits.state, AID)["rules"][0]["statement"] == STATEMENT
+
+
+def test_result_refuses_a_run_whose_approved_scope_does_not_match_its_composition(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    (run_dir(audits, AID) / "audit-scope.json").write_bytes(b'{"obligations":[]}\n')
+    with pytest.raises(workspace.WorkspaceError) as caught:
+        audit_run.result(audits.state, AID)
+    assert caught.value.code == "internal" and "does not match" in str(caught.value)
 
 
 def test_result_before_a_composition_exists_says_no_results_yet(audits):
@@ -292,6 +330,31 @@ def test_list_filters_by_workspace_and_lists_the_newest_first(tmp_path):
     with pytest.raises(workspace.WorkspaceError) as malformed:
         audit_run.list(state, "../escape")
     assert unknown.value.code == malformed.value.code == "not_found"
+
+
+def test_list_returns_summaries_and_never_reads_progress(tmp_path):
+    state = tmp_path / "state"
+    evidence.write_record(workspace.record_path(state, WID), b"{}")
+    seed(state, AID, WID, "2026-12-07T09:00:00+00:00")
+    (state / "audits" / AID / "progress.jsonl").write_text("not json\n")  # would fail any snapshot
+    summary = audit_run.list(state, WID)[0]
+    assert set(summary) == {"auditId", "workspaceId", "status", "createdAt", "seconds", "finishedAt", "approval"}
+    assert summary["status"] == "completed" and summary["approval"] == receipt_file(state, AID)["approval"]
+
+
+def test_active_lists_the_queued_and_running_audits_and_reconciles_the_rest(audits):
+    seed(audits.state, AID, WID, "2026-12-07T09:00:00+00:00")  # completed
+    gone = audits.state / "audits" / OTHER
+    gone.mkdir(parents=True)
+    evidence.write_record(gone / "receipt.json", canonical.json_bytes(audits.receipt(OTHER)))  # queued, no owner
+    held = audits.state / "audits" / THIRD
+    held.mkdir(parents=True)
+    owner = os.open(held / "owner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(owner, fcntl.LOCK_EX)
+    evidence.write_record(held / "receipt.json", canonical.json_bytes(audits.receipt(THIRD)))
+    assert audit_run.active(audits.state) == [THIRD]
+    assert receipt_file(audits.state, OTHER)["status"] == "interrupted"
+    os.close(owner)
 
 
 @pytest.mark.parametrize("bad", ["", "9C1E4F7A2B3D4E5F8A6B7C8D9E0F1A2B", "../../escape", "a" * 31, "g" * 32,

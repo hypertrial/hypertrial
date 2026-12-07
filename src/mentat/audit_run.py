@@ -16,7 +16,7 @@ import signal
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -30,8 +30,8 @@ SCOPE_CHANGED = "Scope changed after approval"
 # shortcut: the journal stops at 20,000 lines to bound its size; upgrade with a rotated file if a run needs more.
 _LINE_LIMIT = 20_000
 _FINAL = frozenset({"usage", "exit"})
-_RECEIPT = ("auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds", "exitCode",
-            "compositionDigest", "error")
+_SUMMARY = ("auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds", "exitCode",
+            "compositionDigest", "error", "approval")
 _JOB_STATUS = {"job_claimed": "running", "job_retry_limit": "failed", "source_epoch_stale": "stale"}
 _TAIL_BYTES = 4096
 
@@ -128,6 +128,10 @@ def _tail(path: Path) -> str:
         return ""
 
 
+def _summary(receipt: dict) -> dict:
+    return {key: receipt[key] for key in _SUMMARY if key in receipt}
+
+
 def _snapshot(path: Path, receipt: dict) -> dict:
     phase, jobs, usage, exit_ = None, {}, None, None
     for event in _records(path):
@@ -141,8 +145,8 @@ def _snapshot(path: Path, receipt: dict) -> dict:
             usage = body
         elif event["type"] == "exit":
             exit_ = body
-    snapshot = {key: receipt[key] for key in _RECEIPT if key in receipt}
-    snapshot.update(phase=phase, jobs=[*jobs.values()][-500:], usage=usage, approval=receipt["approval"])
+    snapshot = _summary(receipt)
+    snapshot.update(phase=phase, jobs=[*jobs.values()][-500:], usage=usage)
     if exit_ is not None:
         snapshot["exit"] = exit_
     if receipt["status"] in ("failed", "interrupted"):
@@ -177,42 +181,47 @@ def events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
 
 
 def cancel(state: Path, aid: str) -> dict:
-    """Request the cancel once: SIGINT to the process group, unless a cancel is already recorded or the audit is over."""
+    """Request the cancel once. A running audit gets one SIGINT to its process group; a queued one is stopped by its own poll."""
     path = _directory(state, aid)
     _reconcile(path)
-    requested, pgid = False, None
+    signalled = None
 
     def request(receipt: dict):
-        nonlocal requested, pgid
+        nonlocal signalled
         if receipt["status"] not in ("queued", "running") or _owner_gone(path):
             return False
+        if receipt["status"] == "running":  # only a running child has its own SIGINT handling
+            signalled = receipt["pgid"]
         receipt.update(status="cancel_requested", cancelRequestedAt=evidence.now())
-        requested, pgid = True, receipt.get("pgid")
 
     _update(path, request)
-    if requested:
+    if signalled is not None:
         try:
-            os.close(os.open(path / "cancel", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
-        except FileExistsError:
+            os.killpg(signalled, signal.SIGINT)
+        except ProcessLookupError:
             pass
-        if pgid is not None:  # a queued child that has not recorded its group is stopped by its own cancel check
-            try:
-                os.killpg(pgid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
     return get(state, aid)
 
 
+def _reconciled(state: Path):
+    """Every audit's receipt, reconciled. Reads no progress.jsonl."""
+    for receipt in Path(state).expanduser().resolve().glob("audits/*/receipt.json"):
+        yield _reconcile(receipt.parent)
+
+
+# Defined before list: list shadows the builtin, so the annotation below must be evaluated before that name is bound.
+def active(state: Path) -> list[str]:
+    """The IDs of audits that are queued, running or cancel_requested, after reconcile. Builds no snapshots."""
+    return [receipt["auditId"] for receipt in _reconciled(state) if receipt["status"] in ACTIVE]
+
+
 def list(state: Path, wid: str) -> list[dict]:
-    """The workspace's audit snapshots, newest first, at most 100."""
+    """The workspace's audit summaries, newest first, at most 100. Summaries are the receipt fields; get adds progress."""
     if not workspace.record_path(state, wid).is_file():  # record_path refuses a malformed workspace ID
         raise workspace.WorkspaceError("not_found", "Workspace not found")
-    found = []
-    for receipt in Path(state).expanduser().resolve().glob("audits/*/receipt.json"):
-        found.append((receipt.parent, _reconcile(receipt.parent)))
-    found = sorted((item for item in found if item[1]["workspaceId"] == wid),
-                   key=lambda item: item[1]["createdAt"], reverse=True)
-    return [_snapshot(path, receipt) for path, receipt in found[:100]]
+    found = sorted((receipt for receipt in _reconciled(state) if receipt["workspaceId"] == wid),
+                   key=lambda receipt: receipt["createdAt"], reverse=True)
+    return [_summary(receipt) for receipt in found[:100]]
 
 
 def result(state: Path, aid: str) -> dict:
@@ -224,10 +233,14 @@ def result(state: Path, aid: str) -> dict:
         raise workspace.WorkspaceError("invalid_request", "No results yet")
     raw = (run / "composition.json").read_bytes()
     report = canonical.decode_json(raw, limit=None)
-    manifest = canonical.decode_json(
-        (Path(state).expanduser().resolve() / "workspaces" / receipt["workspaceId"] / "scope.json").read_bytes(),
-        limit=None)
-    statements = {item["id"]: item["statement"] for item in manifest["obligations"]}
+    # The statements are the approved manifest the audit ran against, not the workspace's current scope.json.
+    try:
+        scope_raw = (run / "audit-scope.json").read_bytes()
+    except FileNotFoundError:
+        scope_raw = b""
+    if canonical.digest(scope_raw) != report["scope_digest"]:
+        raise workspace.WorkspaceError("internal", "The run's approved scope does not match its composition")
+    statements = {item["id"]: item["statement"] for item in canonical.decode_json(scope_raw, limit=None)["obligations"]}
     return {
         "auditId": aid, "compositionDigest": canonical.digest(raw), "scopeDigest": report["scope_digest"],
         "sourceRevision": report["source_revision"], "checkpoint": report["checkpoint"],
@@ -380,14 +393,40 @@ def _audit(state: Path, receipt: dict, progress: _Progress) -> tuple[str, int, d
     return "failed", 2, {"error": "The audit did not complete; see the run log"}
 
 
-def _execute(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
+class _Canceled(Exception):
+    """A cancel arrived while the audit waited for runner.lock."""
+
+
+@contextmanager
+def _runner(state: Path, path: Path):
+    """Hold runner.lock until the block exits. The wait polls the receipt, so a cancel ends it without running."""
+    fd = os.open(state / "runner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            if _receipt(path)["status"] != "queued":
+                raise _Canceled
+            time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner: ExitStack) -> tuple[str, int, dict]:
     progress.phase("waiting_for_runner")
     if _update(path, _queue)["status"] != "queued":  # cancel was requested before this child reached the queue
         return "canceled", 130, {}
-    with _locked(state / "runner.lock"):
-        if _update(path, _start)["status"] != "running":
-            return "canceled", 130, {}
-        return _audit(state, receipt, progress)
+    try:
+        runner.enter_context(_runner(state, path))
+    except _Canceled:
+        return "canceled", 130, {}
+    if _update(path, _start)["status"] != "running":
+        return "canceled", 130, {}
+    return _audit(state, receipt, progress)
 
 
 def _settle(status: str, code: int, fields: dict):
@@ -424,17 +463,19 @@ def main(argv=None) -> int:
         return 2
     journal = _Journal(path / "progress.jsonl")
     progress = _Progress(journal, receipt["seconds"])
-    try:
-        status, code, fields = _execute(state, path, receipt, progress)
-    except KeyboardInterrupt:
-        status, code, fields = "canceled", 130, {}
-    except Exception:  # the receipt keeps the class of failure only; the run log has the detail
-        status, code, fields = "failed", 2, {"error": "The audit stopped unexpectedly"}
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a late cancel must not cut the final writes
-    progress.close()
-    progress.phase("finished")
-    journal.emit("exit", code=code, status=status, stop=_stop(status, code))
-    _update(path, _settle(status, code, fields))
+    with ExitStack() as runner:  # runner.lock is released only after the final receipt is written
+        try:
+            status, code, fields = _execute(state, path, receipt, progress, runner)
+        except KeyboardInterrupt:  # a cancel is SIGINT, and it can land anywhere in a running audit
+            status, code, fields = "canceled", 130, {}
+        except Exception:  # the receipt keeps the class of failure only; the run log has the detail
+            status, code, fields = "failed", 2, {"error": "The audit stopped unexpectedly"}
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)  # a late cancel must not cut the final writes
+        progress.close()
+        progress.phase("finished")
+        journal.emit("exit", code=code, status=status, stop=_stop(status, code))
+        _update(path, _settle(status, code, fields))
     os.close(args.owner_fd)
     return code
 

@@ -1,11 +1,14 @@
 """A stand-in audit child for tests: audit_run.main with the model run and the scope check replaced.
 
 Run as `python -I tests/audit_child_stub.py --state STATE --owner-fd N auditId`, with MENTAT_STUB_MODE set to:
-complete (exit 0 and a composition), plan (exit 3 and a composition), fail (exit 2) or hang (wait until SIGINT, then exit 130).
+complete (exit 0 and a composition), plan (exit 3 and a composition), fail (exit 2), hang (wait until SIGINT, then exit 130)
+or late (complete, with a SIGINT sent during the final writes, which the child must ignore). Late also records in
+state/settle-free whether runner.lock was free when the final receipt was written; it must not be.
 MENTAT_STUB_EDITED makes the scope check report a changed subject. MENTAT_STUB_SIGNALS names a file that gets a line per SIGINT.
 Nothing here calls a model, Docker or Codex; the job events come from a scripted store.
 """
 
+import fcntl
 import os
 import signal
 import sys
@@ -14,8 +17,12 @@ from pathlib import Path
 
 from mentat import audit_run, canonical, local_command, scope
 
-SCOPE_DIGEST = "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a"
 REQUIREMENT = "82abed55-c424-4fd7-a0d2-3962cdb773df"
+STATEMENT = "Each order's accepted quantity equals its filled, cancelled and remaining quantity."
+# The approved manifest bytes the run writes as audit-scope.json; the composition's scope_digest is their digest.
+SCOPE = canonical.json_bytes({"obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT,
+                                              "statement": STATEMENT}]})
+SCOPE_DIGEST = canonical.digest(SCOPE)
 JOB_EVENTS = [
     {"seq": 1, "kind": "job_enqueued", "payload": {"job_id": "job-1", "loop": 1, "role": "reviewer",
                                                    "item_id": "XCHG-002", "input_digest": "x",
@@ -50,6 +57,7 @@ class _Meter:
 def _composition(state: Path, aid: str) -> None:
     run = audit_run.run_directory(state, Path.cwd(), aid)
     run.mkdir(parents=True, exist_ok=True)
+    (run / "audit-scope.json").write_bytes(SCOPE)
     report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": "e" * 40, "checkpoint": "a" * 40,
               "scope_digest": SCOPE_DIGEST, "check_plan_digest": "f" * 64, "selection": "scoped",
               "obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "source": "docs/contract.md",
@@ -93,10 +101,30 @@ def _on_sigint(signum, frame):
     raise KeyboardInterrupt
 
 
+def _sigint_then_settle(settle, state: Path):
+    def settle_after_signal(status, code, fields):
+        os.kill(os.getpid(), signal.SIGINT)
+        probe = os.open(state / "runner.lock", os.O_RDWR)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (state / "settle-free").touch()
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(probe)
+        return settle(status, code, fields)
+
+    return settle_after_signal
+
+
 def main(argv=None) -> int:
     local_command.run = _run
     scope.approval_subject = _approval_subject
     signal.signal(signal.SIGINT, _on_sigint)
+    if os.environ.get("MENTAT_STUB_MODE") == "late":
+        args = sys.argv[1:] if argv is None else argv
+        state = Path(args[args.index("--state") + 1]).resolve()
+        audit_run._settle = _sigint_then_settle(audit_run._settle, state)
     return audit_run.main(argv)
 
 
