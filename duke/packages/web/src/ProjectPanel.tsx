@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, GitCompare, History, ListChecks } from 'lucide-react';
-import type { DecisionAttempt, DecisionScope, PreparedDecision, Project, ProjectRequirements as RequirementData, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
+import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, FolderGit2, GitCompare, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
+import type { DecisionAttempt, DecisionScope, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
+import { ResultsView, RunView, type RuleDecisionRequest } from './AuditRun';
+import { ScopeView, WorkspaceView } from './WorkspaceScope';
 import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
 import { date, Dialog, Empty, ErrorNotice, short } from './ui';
 
 const views = [
+ ['workspace', 'Workspace', FolderGit2],
+ ['scope', 'Scope', ListTree],
+ ['run', 'Run', Play],
+ ['results', 'Results', Table2],
  ['operations', 'Operations', Activity],
  ['contract', 'Contract', ClipboardCheck],
  ['assurance', 'Assurance', FileCheck],
@@ -20,6 +26,9 @@ const views = [
  ['history', 'History', History],
 ] as const;
 type View = typeof views[number][0];
+const exchangeViews: View[] = ['workspace', 'scope', 'run', 'results'];
+type ProjectWorkspace = { workspace: WorkspaceRecord | null; creating: { operationId: string } | null };
+type ScopeState = ScopeSnapshot & { unknownDecision?: { requestId: string } };
 const contractLabel = { 'needs-approval': 'Needs approval', approved: 'Contract approved', error: 'Contract Error', unconfigured: 'Unconfigured' } as const;
 const assuranceLabel = { unconfigured: 'Unconfigured', pending: 'Pending', running: 'Running', pass: 'Pass', fail: 'Violation', incomplete: 'Incomplete' } as const;
 const attentionRank = { high: 0, medium: 1, low: 2 };
@@ -146,12 +155,13 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
   <section className="console-content" aria-labelledby="console-view-title">
    <div className="console-view-header">
     <h2 id="console-view-title">{viewTitle}</h2>
-    {view !== 'contract' && view !== 'requirements' && tasks.length > 0 && <label className="console-task-picker">Task
+    {view !== 'contract' && view !== 'requirements' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
      <TaskPicker projectId={project.id} tasks={tasks} view={view} taskId={taskId} fixture={!!fixture}/>
     </label>}
    </div>
    <ErrorNotice error={error}/>
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
+   {exchangeViews.includes(view) && <ExchangeViews view={view} project={project} href={taskHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
    {view === 'operations' && (task ? <>
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="controls" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
     <LogDisclosure key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/>
@@ -292,6 +302,80 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
     if (!reviewCurrent()) return;
     const result = await act('/decisions/commit', {requestId: review.requestId, token: review.token});
     if (result !== undefined) setReview(undefined);
+   }}/>}
+ </>;
+}
+
+// Workspace, Scope, Run and Results. Gate A (scope approval) and Gate B (rule decision) reviews open here.
+function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
+ view: View;
+ project: Project;
+ href: (destination: View) => string;
+ busy: boolean;
+ error: unknown;
+ act: <T>(path: string, body?: unknown) => Promise<T | undefined>;
+ readOnly: boolean;
+}) {
+ const client = useQueryClient();
+ const navigate = useNavigate();
+ const [scopeReview, setScopeReview] = useState<PreparedDecision>();
+ const [ruleReview, setRuleReview] = useState<PreparedDecision>();
+ const workspace = useQuery({ queryKey: ['project-workspace', project.id], queryFn: () => request<ProjectWorkspace>(`/projects/${encodeURIComponent(project.id)}/workspace`), retry: false });
+ const workspaceId = workspace.data?.workspace?.workspaceId;
+ const scope = useQuery({ queryKey: ['workspace-scope', workspaceId], queryFn: () => request<ScopeState>(`/workspaces/${encodeURIComponent(workspaceId!)}/scope`), enabled: !!workspaceId, retry: false });
+ const scopeData = scope.data;
+ const unknownScope = scopeData?.unknownDecision;
+ // The review leaves the dialog once Mentat is unsure whether it was recorded; Check Decision then reads the journal.
+ useEffect(() => { if (scopeReview && unknownScope?.requestId === scopeReview.requestId) setScopeReview(undefined); }, [scopeReview, unknownScope?.requestId]);
+ const reviewScope = async () => {
+  if (!workspaceId) return;
+  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'scope.approval', workspaceId});
+  // An identical committed request returns its entry instead of a review.
+  if (result && 'token' in result) setScopeReview(result);
+ };
+ const decideRule = async (decision: RuleDecisionRequest) => {
+  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'rule.decision', ...decision});
+  if (result && 'token' in result) setRuleReview(result);
+ };
+ const noAuditCopy = <Empty title="No Audit Copy Yet">Create an Audit Copy in <Link to={href('workspace')}>Workspace</Link>, then return here.</Empty>;
+ const body = view === 'workspace' ? <WorkspaceView project={project}/>
+  : view === 'scope' ? <>
+   {unknownScope && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this scope approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknownScope.requestId})}>Check Decision</button></div>}
+   <ScopeView project={project} onReviewScope={reviewScope}/>
+  </>
+  : workspace.isError ? <>
+   <ErrorNotice error={workspace.error}/>
+   <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Workspace</button>
+  </>
+  : !workspace.data ? <p className="page-description" role="status">Checking the Audit Copy…</p>
+  : !workspaceId ? noAuditCopy
+  : view === 'results' ? <ResultsView workspaceId={workspaceId} onDecideRule={decideRule}/>
+  : scope.isError ? <>
+   <ErrorNotice error={scope.error}/>
+   <button className="button secondary" onClick={() => void scope.refetch()}>Retry Loading Scope</button>
+  </>
+  : scope.isPending ? <p className="page-description" role="status">Loading the scope…</p>
+  : <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} onViewResults={() => navigate(href('results'))}/>;
+ return <>
+  {body}
+  {scopeReview && <DecisionDialog review={scopeReview} error={error} close={() => setScopeReview(undefined)}
+   unavailable={readOnly ? 'Duke is offline. Reconnect before approving the scope.' : scopeData?.approval.subjectDigest === scopeReview.subjectDigest ? undefined : 'The scope changed. Close this review and review the scope again.'}
+   confirm={async () => {
+    const result = await act('/decisions/commit', {requestId: scopeReview.requestId, token: scopeReview.token});
+    void client.invalidateQueries({queryKey: ['workspace-scope', workspaceId]});
+    void client.invalidateQueries({queryKey: ['project-workspace', project.id]});
+    if (result !== undefined) setScopeReview(undefined);
+   }}/>}
+  {ruleReview && <DecisionDialog review={ruleReview} error={error} close={() => setRuleReview(undefined)}
+   unavailable={readOnly ? 'Duke is offline. Reconnect before recording a decision.' : undefined}
+   confirm={async () => {
+    const {auditId} = ruleReview.subject as RuleDecisionSubject;
+    await act('/decisions/commit', {requestId: ruleReview.requestId, token: ruleReview.token});
+    // The outcome may be unknown after a failed commit; Results shows Check Decision for that rule.
+    void client.invalidateQueries({queryKey: ['audits', workspaceId]});
+    void client.invalidateQueries({queryKey: ['audit', auditId]});
+    void client.invalidateQueries({queryKey: ['audit-result', auditId]});
+    setRuleReview(undefined);
    }}/>}
  </>;
 }
