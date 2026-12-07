@@ -404,21 +404,19 @@ test('an unknown scope outcome offers Check Decision and blocks a new review unt
   await expect(button(page, 'Review Scope')).toBeEnabled();
 });
 
-// The spec lists an obligations table in the Gate A dialog (§1.6). DecisionDialog renders the scope digests and
-// the input files only (TaskView.tsx:217-223, 283-290), so this expected failure stays until that table exists.
-test.fail('the Gate A dialog lists each obligation in a table', async ({ page }) => {
+// §1.6: the Gate A dialog lists the obligations from the audit-scope.json review artifact.
+test('the Gate A dialog lists each obligation in a table', async ({ page }) => {
   await mockAudit(page);
   const dialog = await openScopeReview(page);
   await expect(dialog.getByRole('table', { name: 'Obligations' })).toContainText('XCHG-002');
 });
 
-// The spec lists the check plan and the seeded FAS count and areas in the Gate A dialog (§1.6). Neither is rendered
-// (TaskView.tsx:217-223), so this expected failure stays until they are.
-test.fail('the Gate A dialog shows the check plan and the seeded requirements', async ({ page }) => {
+// §1.6: the check plan and the seeded FAS count and areas. The fixture's fas.json artifact holds one record.
+test('the Gate A dialog shows the check plan and the seeded requirements', async ({ page }) => {
   await mockAudit(page);
   const dialog = await openScopeReview(page);
   await expect(dialog.getByText('Check Plan', { exact: true })).toBeVisible();
-  await expect(dialog.getByText('6 requirements', { exact: false })).toBeVisible();
+  await expect(dialog.getByText('1 requirement across 1 area', { exact: false })).toBeVisible();
 });
 
 // Keyboard

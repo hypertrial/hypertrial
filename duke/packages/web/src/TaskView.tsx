@@ -174,6 +174,69 @@ function readExecutionSummary(content: string) {
 
 const ruleChoiceLabels: Partial<Record<DecisionChoice, string>> = { approve: 'Approve', suggest: 'Suggest a Change', unresolved: 'Leave Unresolved' };
 
+type Json = Record<string, unknown>;
+const isJson = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
+const values = (value: unknown): unknown[] | undefined => Array.isArray(value) ? value : undefined;
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === 'string');
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+const sourceLines = /^lines (\d+-\d+), blob ([0-9a-f]+)$/;
+
+// Gate A tables come from the attached inputs, found by path. A missing, truncated or unparseable input gets a note and keeps its disclosure.
+function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['artifacts']> }) {
+  const notes: string[] = [];
+  const read = (path: string): Json | undefined => {
+    const file = artifacts.find(item => item.path === path);
+    try {
+      const value: unknown = file && !file.truncated ? JSON.parse(file.content) : undefined;
+      return isJson(value) ? value : undefined;
+    } catch { return undefined; }
+  };
+  const readable = <T,>(value: T | undefined, label: string) => {
+    if (value === undefined) notes.push(`The ${label} could not be read. Check the exact input below.`);
+    return value;
+  };
+  const manifest = read('audit-scope.json'), fas = read('.mentat/fas.json'), workspace = read('.mentat/workspace.json');
+  const obligationItems = readable(values(manifest?.obligations)?.filter(isJson), 'obligations');
+  const requirements = readable(values(fas?.requirements)?.filter(isJson), 'seeded requirements');
+  const plan = readable(values(workspace?.worker_checks)?.map(strings), 'check plan');
+  const obligations = obligationItems?.map(item => {
+    const citation = values(requirements?.find(record => record.id === item.requirement_id)?.citations)?.[0];
+    return {
+      id: String(item.id ?? ''), statement: String(item.statement ?? ''), components: strings(item.components),
+      source: isJson(citation) ? sourceLines.exec(String(citation.source ?? '')) : null,
+      checks: values(item.checks)?.map(strings) ?? [], witness: isJson(item.witness) ? item.witness : undefined,
+    };
+  });
+  const areas = requirements && [...new Set(requirements.map(item => String(item.area)))];
+  return <>
+    {notes.map(note => <p className="notice" key={note}>{note}</p>)}
+    {obligations && <section>
+      <h3>Obligations</h3>
+      <div className="audit-scroll">
+        <table className="audit-table" aria-label="Obligations">
+          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Witness</th></tr></thead>
+          <tbody>{obligations.map(item => <tr key={item.id}>
+            <td><code>{item.id}</code></td>
+            <td>{item.statement}</td>
+            <td>{item.source ? <>Lines {item.source[1]}<br/><code>{item.source[2]}</code></> : 'Not reported'}</td>
+            <td>{item.components.join(', ') || 'None'}</td>
+            <td>{item.checks.length ? <ul className="audit-list">{item.checks.map((argv, index) => <li key={index}><code>{argv.join(' ')}</code></li>)}</ul> : 'None'}</td>
+            <td>{item.witness ? <><code>{strings(item.witness.command).join(' ')}</code><br/>Exit {String(item.witness.exit_code)}, line <code>{String(item.witness.stdout_line)}</code></> : 'None'}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </section>}
+    {plan && <section>
+      <h3>Check Plan</h3>
+      {plan.length ? <ul className="audit-list">{plan.map((argv, index) => <li key={index}><code>{argv.join(' ')}</code></li>)}</ul> : <p>No checks are planned.</p>}
+    </section>}
+    {requirements && areas && <section>
+      <h3>Seeded Requirements</h3>
+      <p>{plural(requirements.length, 'requirement')} across {plural(areas.length, 'area')}: {areas.join(', ')}</p>
+    </section>}
+  </>;
+}
+
 // Shared decision dialog for every DecisionSubject kind (contract, scope.approval, rule.decision).
 // `review` is the prepared decision; `confirm` commits it and owns the request; `unavailable` blocks
 // confirmation with a message; `error` shows the last failure; `close` and `returnFocus` handle dismissal.
@@ -286,6 +349,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
        {scope}
        {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
        {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
+       {scopeApproval && <ScopeReadout artifacts={artifacts}/>}
        {inputs.length > 0 && <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section>}
        {filesInScope}
       </div>
