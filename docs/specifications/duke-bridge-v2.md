@@ -334,7 +334,7 @@ The copies root is `<STATE>-copies`, a sibling of STATE, so that no copy sits un
 **Start (`audit.start`).**
 1. A replay of an existing `auditId` is checked before preflight. If `{workspaceId, seconds}` match, it returns the current snapshot. Otherwise it is `conflict`.
 2. Preflight writes nothing on failure. It checks, in order: the workspace exists (`not_found`); no runner-kind operation (`runner.start`, `runner.stop`, `runner.image.build`, `workspace.create`) is in progress (`conflict`, "Wait for the runner operation to finish"); `approval_subject` holds and a `scope.approval` entry matches it (`invalid_request`, "Approve the current scope at Gate A"); `worker_docker.runner_ready(config)` passes (`invalid_request`, with `next`); `codex_status()["ready"]` is true (`invalid_request`, with `next` from `colima.RunnerError`).
-3. Under `STATE/audits/.lock`, it creates `audits/<aid>/`, creates and locks `owner.lock`, and writes the receipt as `queued`. A concurrent start that loses this reservation returns the winner's snapshot or `conflict`, by the same comparison as step 1.
+3. Under `STATE/audits/.lock`, a copy that already has a `queued`, `running` or `cancel_requested` audit is `conflict` ("An audit is already active for this copy"). Then it creates `audits/<aid>/`, creates and locks `owner.lock`, and writes the receipt as `queued`. A concurrent start that loses this reservation returns the winner's snapshot or `conflict`, by the same comparison as step 1.
 4. It spawns the child with `Popen([sys.executable, "-I", "-m", "mentat.audit_run", "--state", STATE, "--owner-fd", N, auditId], cwd=copy, start_new_session=True, stdin=DEVNULL, stdout=run.log, stderr=run.log, pass_fds=(owner_fd,), env={PATH, HOME, TMPDIR, LANG})`. The child is not `mentat audit _run`, so the journal writer stays out of its import closure.
 5. Under `receipt.lock`, it writes `pid` and `pgid`, then closes the parent's copy of the owner descriptor. The child keeps the lock, because a flock belongs to the open file description.
 6. A spawn failure writes `failed`.
@@ -353,9 +353,9 @@ The copies root is `<STATE>-copies`, a sibling of STATE, so that no copy sits un
 
 5. On `completed`, it checks that `composition.scope_digest` equals `subject.scopeDigest`, and marks `failed` otherwise. It then writes `compositionDigest`, `runDir`, `exitCode` and `finishedAt`, and the final `usage` and `exit` events.
 
-**Cancel (`audit.cancel`).** The cancel first reconciles, as `audit.get` does. Then, under `receipt.lock`, for `queued` or `running` only, and only while `owner.lock` is held, it writes `cancel_requested` and sends `os.killpg(pgid, SIGINT)` once. A repeated cancel does not signal again, because a second SIGINT aborts hard. A terminal status returns the snapshot unchanged.
+**Cancel (`audit.cancel`).** The cancel first reconciles, as `audit.get` does. Then, under `receipt.lock`, for `queued` or `running` only, and only while `owner.lock` is held, it writes `cancel_requested`. Only a `running` audit is also sent `os.killpg(pgid, SIGINT)`, once; a `queued` child polls `runner.lock` without blocking, re-reads the receipt, and settles `canceled` without running. The child maps a `KeyboardInterrupt` anywhere to `canceled` and ignores SIGINT before its final writes. A repeated cancel does not signal again, because a second SIGINT aborts hard. A terminal status returns the snapshot unchanged.
 
-**Reconcile (every `audit.get` and `audit.list`).** For `queued`, `running` or `cancel_requested`, the bridge tries `flock(owner.lock, LOCK_EX|LOCK_NB)`. If that succeeds, the child is gone without a final write, and the status becomes `interrupted` with the error "Mentat stopped before the audit finished; start a new audit".
+**Reconcile (every `audit.get` and `audit.list`, and the runner guard).** For `queued`, `running` or `cancel_requested`, the bridge tries `flock(owner.lock, LOCK_EX|LOCK_NB)`. If that succeeds, the child is gone without a final write, and the status becomes `interrupted` with the error "Mentat stopped before the audit finished; start a new audit".
 
 **Survival.** The child runs in its own session, so restarts of the bridge or Duke do not affect it.
 
@@ -373,7 +373,7 @@ The copies root is `<STATE>-copies`, a sibling of STATE, so that no copy sits un
 
 Job events come from `Progress.attach(store, meter)`, which reads store events every 1 s and maps them to job statuses (`job_enqueued` to queued, `job_claimed` to running, `job_finished` to its own status, and so on). A `usage` event is written every 5 s from the meter.
 
-**Snapshot (`audit.get`, `audit.start`, `audit.cancel`, `audit.list`).** The snapshot is folded from the receipt and `progress.jsonl`:
+**Snapshot (`audit.get`, `audit.start`, `audit.cancel`).** The snapshot is folded from the receipt and `progress.jsonl`:
 - `phase` is the latest phase name, or null before the first one.
 - `jobs` holds the latest status per `jobId`, at most 500 entries.
 - `usage` is the latest usage event without its `type`, `seq` and `at` fields, or null before the first.
@@ -441,7 +441,7 @@ Job events come from `Progress.attach(store, meter)`, which reads store events e
 - `decision` is `{status, entry?}`. `status` is `none`, or the choice of the latest `rule.decision` entry for `(auditId, obligationId)`; `entry` is that entry.
 - `invalid_request` ("No results yet") when `composition.json` is absent. `not_found` for an unknown audit.
 
-**`audit.list`** returns `{audits}`, the snapshots of the workspace's audits newest first, at most 100 and reconciled as in `audit.get`. `not_found` for an unknown workspace.
+**`audit.list`** returns `{audits}`, summaries of the workspace's audits newest first, at most 100 and reconciled as in `audit.get`. A summary is the snapshot without `phase`, `jobs`, `usage`, `exit` and `logTail`, so the response stays within the message limit. `audit.result` reads statements from the run's own `audit-scope.json`, whose digest must equal the composition's `scope_digest`. `not_found` for an unknown workspace.
 
 **`decision.prepare` (S1 kinds).** Params are strict per kind. `contract.approval`, `acceptance` and `review` are unchanged.
 - `scope.approval`: `{kind, workspaceId, requestId}`. The result is a `DecisionReview` with `choice: "approve"` and `detail: "Approve the audit scope for this copy"`. Its `artifacts` are, in order: the manifest as pretty JSON (path `audit-scope.json`), `.mentat/fas.json`, `.mentat/workspace.json`, and the `notes_path` spec file. `files` is `[]`. Refused with `invalid_request` when `approval_subject` refuses, and with `conflict` ("Scope is already approved") when the subject already has an approval.
