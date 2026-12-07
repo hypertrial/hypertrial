@@ -4,29 +4,53 @@ Callers parse input, call these functions and print the result. Every human deci
 prepared, rechecked and committed here, and recorded through mentat.decisions.
 """
 
+import fcntl
 import functools
 import hashlib
 import json
+import os
 import re
 import secrets
 import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from pathlib import Path
 
-from . import decision, decision_store, decisions, evidence, spec_review
-from .autonomy_runtime import CODEX_VERSION
-from .canonical import digest, json_bytes
-from .decisions import ACCEPTANCE, APPROVAL, REVIEW, DecisionError
+from . import (
+    audit_run,
+    colima,
+    decision,
+    decision_store,
+    decisions,
+    evidence,
+    gitio,
+    scope,
+    spec_review,
+    worker_docker,
+    workspace,
+)
+from .autonomy_config import validate_config
+from .autonomy_runtime import CODEX_VERSION, codex_status
+from .autonomy_spec_scope import FAS_PATH
+from .canonical import decode_json, digest, json_bytes
+from .decisions import ACCEPTANCE, APPROVAL, REVIEW, RULE_DECISION, SCOPE_APPROVAL, DecisionError
 from .gitio import verify_revision
 from .project import Project, load_project
 
 MAX_MESSAGE = 1_000_000
 PACKAGE = Path(__file__).resolve().parent
+CHILD = (sys.executable, "-I", "-m", "mentat.audit_run")
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
+_TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId")}
+_CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG")
 _DETAIL = {
     APPROVAL: "Approve the reviewed contract and execution scope",
     ACCEPTANCE: "Accept the reviewed saved verification run",
+    SCOPE_APPROVAL: "Approve the audit scope for this copy",
+    RULE_DECISION: "Record the decision for this rule of the completed audit",
 }
 _STALE = "Reviewed scope, evidence or approval changed"
 
@@ -98,6 +122,20 @@ def _choice(kind, run_id, revision, action, reason) -> tuple[str, str | None]:
         if any(value is not None for value in (run_id, revision, action, reason)):
             raise ValueError("contract.approval takes only the project scope")
         return "approve", None
+    if kind == SCOPE_APPROVAL:
+        if any(value is not None for value in (run_id, revision, action, reason)):
+            raise ValueError("scope.approval takes only the workspace")
+        return "approve", None
+    if kind == RULE_DECISION:
+        if run_id is not None or revision is not None:
+            raise ValueError("rule.decision takes no runId or revision")
+        if action not in decisions.CHOICES[RULE_DECISION]:
+            raise ValueError("Invalid rule decision action")
+        reason = "" if reason is None else reason
+        if (not isinstance(reason, str) or len(reason) > 2000 or "\x00" in reason
+                or (action == "suggest" and not reason.strip())):
+            raise ValueError("Invalid rule decision reason")
+        return action, reason
     if kind not in (ACCEPTANCE, REVIEW):
         raise ValueError("Unknown decision kind")
     if run_id is None:
@@ -122,10 +160,61 @@ def _refusal(record: dict) -> str:
     return message
 
 
-def _build(state: Path, project: Project, kind: str, entries: list[dict], *,
+def _target(kind: str, target: dict | None) -> dict | None:
+    """The workspace or audit an S1 decision names. Contract kinds take none."""
+    if kind not in _TARGET:
+        if target is not None:
+            raise ValueError("This decision kind takes no workspace or audit")
+        return None
+    if (not isinstance(target, dict) or set(target) != set(_TARGET[kind])
+            or not all(isinstance(value, str) and value for value in target.values())):
+        raise ValueError("Invalid decision target")
+    return target
+
+
+def _text(path: str, data: bytes) -> dict:
+    """One reviewed file as text the reviewer can read in full, or refuse the approval."""
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Approval requires every reviewed file to be valid UTF-8") from exc
+    if any(not ch.isprintable() and ch not in "\n\r\t" for ch in content):
+        raise ValueError("Approval requires fully visible text files")
+    return {"path": path, "content": content}
+
+
+def _scope_artifacts(state: Path, subject: dict) -> list[dict]:
+    """The Gate A review: the approved manifest, then the committed FAS, workspace config and spec file."""
+    copy, revision = Path(subject["copy"]), subject["revision"]
+    manifest = scope.get(state, subject["workspaceId"])["manifest"]
+    notes = manifest["notes_path"]
+    return [
+        _text("audit-scope.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode()),
+        _text(FAS_PATH, gitio.read_file(copy, revision, FAS_PATH)),
+        _text(workspace.CONFIG, gitio.read_file(copy, revision, workspace.CONFIG)),
+        _text(notes, gitio.read_file(copy, revision, notes)),
+    ]
+
+
+def _rule_subject(state: Path, target: dict) -> dict:
+    """The Gate B subject: a completed audit's composition, with the obligation in its result."""
+    aid = target["auditId"]
+    if audit_run.get(state, aid)["status"] != "completed":
+        raise workspace.WorkspaceError("invalid_request", "The audit is not completed")
+    found = audit_run.result(state, aid)
+    if target["obligationId"] not in {rule["obligationId"] for rule in found["rules"]}:
+        raise workspace.WorkspaceError("invalid_request", "The obligation is not in this audit's result")
+    return {"auditId": aid, "obligationId": target["obligationId"], "compositionDigest": found["compositionDigest"]}
+
+
+def _build(state: Path, project: Project | None, kind: str, entries: list[dict], *,
            run_id: str | None = None, revision: str | None = None,
-           approved_at: str | None = None) -> dict:
+           approved_at: str | None = None, target: dict | None = None) -> dict:
     """Derive the subject a decision reviews from the committed state, and what to recheck at commit."""
+    if kind == SCOPE_APPROVAL:
+        return {"subject": scope.approval_subject(state, target["workspaceId"]), "revalidate": {}}
+    if kind == RULE_DECISION:
+        return {"subject": _rule_subject(state, target), "revalidate": {}}
     revalidate = {"head": _head(project.root), "base": project.base,
                   "fingerprint": project.fingerprint, "verifier": project.verifier_digest}
     if kind == APPROVAL:
@@ -151,15 +240,43 @@ def _build(state: Path, project: Project, kind: str, entries: list[dict], *,
     return {"subject": subject, "revalidate": revalidate}
 
 
+def _identity(kind: str, subject: dict, choice: str, reason: str | None) -> tuple:
+    """What a repeated requestId must match. A scope or rule request names its target, not the subject reviewed."""
+    if kind in _TARGET:
+        subject = {key: subject[key] for key in _TARGET[kind]}
+    return decisions.subject_identity(kind, subject, choice, reason)
+
+
 def _replayed(prior: dict, wanted: tuple) -> dict:
     """A repeated requestId returns its entry for identical content and conflicts for anything else."""
-    if decisions.subject_identity(prior["kind"], prior["subject"], prior["choice"], prior.get("reason")) != wanted:
+    if _identity(prior["kind"], prior["subject"], prior["choice"], prior.get("reason")) != wanted:
         raise DecisionError("conflict", "Request ID already used for another decision")
     return {"entry": prior}
 
 
-def _check_under_lock(entries: list[dict], project: Project, kind: str, subject: dict, choice: str) -> None:
+def _scope_entry(entries: list[dict], subject_digest: str) -> dict | None:
+    return next((entry for entry in entries
+                 if entry["kind"] == SCOPE_APPROVAL and entry["subjectDigest"] == subject_digest), None)
+
+
+def _rule_entry(entries: list[dict], subject: dict) -> dict | None:
+    """The latest rule.decision for one obligation of one audit."""
+    return next((entry for entry in reversed(entries) if entry["kind"] == RULE_DECISION
+                 and entry["subject"]["auditId"] == subject["auditId"]
+                 and entry["subject"]["obligationId"] == subject["obligationId"]), None)
+
+
+def _check_under_lock(entries: list[dict], project: Project | None, kind: str, subject: dict, choice: str) -> None:
     """The journal checks made under the lock: the standing approval and the review transition."""
+    if kind == SCOPE_APPROVAL:
+        if _scope_entry(entries, digest(json_bytes(subject))) is not None:
+            raise DecisionError("conflict", "Scope is already approved")
+        return
+    if kind == RULE_DECISION:
+        last = _rule_entry(entries, subject)
+        if last is not None and last["choice"] != "unresolved":
+            raise DecisionError("conflict", "Rule already has a decision")
+        return
     standing_approval = decision.current_approval(entries, project)
     if kind == APPROVAL:
         if standing_approval is not None:
@@ -171,34 +288,47 @@ def _check_under_lock(entries: list[dict], project: Project, kind: str, subject:
         raise DecisionError("conflict", "Decision is not valid for the current review state")
 
 
-def prepare(state: Path, project: Project, kind: str, *, request_id: str,
+def _artifacts(state: Path, kind: str, project: Project | None, subject: dict) -> list[dict]:
+    if kind == APPROVAL:
+        return _approval_artifacts(project)
+    return _scope_artifacts(state, subject) if kind == SCOPE_APPROVAL else []
+
+
+def prepare(state: Path, project: Project | None, kind: str, *, request_id: str,
             run_id: str | None = None, revision: str | None = None, action: str | None = None,
-            reason: str | None = None) -> dict:
-    """Validate a decision now and return a token to commit, or the existing entry for an identical request."""
+            reason: str | None = None, target: dict | None = None) -> dict:
+    """Validate a decision now and return a token to commit, or the existing entry for an identical request.
+
+    scope.approval takes target {workspaceId} and rule.decision takes {auditId, obligationId}; both run without a project.
+    """
     decisions.check_request_id(request_id)
     choice, reason = _choice(kind, run_id, revision, action, reason)
-    wanted = decisions.request_identity(kind, decision.scope(project), run_id, choice, reason)
+    target = _target(kind, target)
+    if target is not None:
+        wanted = decisions.request_identity(kind, target, None, choice, reason)
+    else:
+        wanted = decisions.request_identity(kind, decision.scope(project), run_id, choice, reason)
     entries = decisions.read(state)
     prior = decisions.find(entries, request_id)
     if prior is not None:
         return _replayed(prior, wanted)
     # Git and artifact work runs outside the lock; only the journal checks and the write run under it.
     built = _build(state, project, kind, entries, run_id=run_id, revision=revision,
-                   approved_at=evidence.now())
+                   approved_at=evidence.now(), target=target)
     subject = built["subject"]
     token = secrets.token_urlsafe(32)
     expires = (datetime.now(UTC) + timedelta(seconds=decision_store.TOKEN_SECONDS)).isoformat()
     result = {"token": token, "kind": kind, "subject": subject,
               "subjectDigest": digest(json_bytes(subject)), "choice": choice,
               "detail": _DETAIL.get(kind, f"Record {choice} for the reviewed saved verification run"),
-              "artifacts": _approval_artifacts(project) if kind == APPROVAL else [],
-              "files": sorted(project.files), "expiresAt": expires}
+              "artifacts": _artifacts(state, kind, project, subject),
+              "files": [] if project is None else sorted(project.files), "expiresAt": expires}
     if len(json_bytes(result)) > MAX_MESSAGE - 1024:
         raise ValueError("Decision review exceeds the full-content size limit")
     pending = {"kind": kind, "subject": subject, "subjectDigest": result["subjectDigest"],
                "choice": choice, "requestId": request_id, "expiresAt": expires,
                "revalidate": built["revalidate"]}
-    if kind == REVIEW:
+    if kind in (REVIEW, RULE_DECISION):
         pending["reason"] = reason
     with decision_store.locked(state):
         entries = decisions.read(state)
@@ -212,17 +342,19 @@ def prepare(state: Path, project: Project, kind: str, *, request_id: str,
     return result
 
 
-def _revalidate(state: Path, pending: dict, entries: list[dict]) -> tuple[Project, dict]:
+def _revalidate(state: Path, pending: dict, entries: list[dict]) -> tuple[Project | None, dict]:
     """Recompute the reviewed subject from the committed state. Transient failures raise OSError or SubprocessError."""
     kind, subject = pending["kind"], pending["subject"]
-    scope = subject if kind == APPROVAL else subject["scope"]
-    project = load_project(Path(scope["repo"]), scope["base"])
+    if kind in _TARGET:
+        return None, _build(state, None, kind, entries, target={key: subject[key] for key in _TARGET[kind]})
+    reviewed = subject if kind == APPROVAL else subject["scope"]
+    project = load_project(Path(reviewed["repo"]), reviewed["base"])
     current = _build(state, project, kind, entries, run_id=subject.get("runId"),
                      revision=subject.get("revision"), approved_at=subject.get("approved_at"))
     return project, current
 
 
-def _write(state: Path, project: Project, pending: dict, current: dict, request_id: str, actor: str) -> dict:
+def _write(state: Path, project: Project | None, pending: dict, current: dict, request_id: str, actor: str) -> dict:
     """Check the claimed decision still matches and append it under the lock, or return the entry it wrote."""
     kind, subject, choice = pending["kind"], pending["subject"], pending["choice"]
     reason = pending.get("reason")
@@ -234,7 +366,7 @@ def _write(state: Path, project: Project, pending: dict, current: dict, request_
             entries = decisions.read(state)
             prior = decisions.find(entries, request_id)
             if prior is not None:
-                return _replayed(prior, decisions.subject_identity(kind, subject, choice, reason))
+                return _replayed(prior, _identity(kind, subject, choice, reason))
             _check_under_lock(entries, project, kind, subject, choice)
             entry = decision_store.append(state, entries, kind=kind, subject=subject, choice=choice,
                                           request_id=request_id, actor=actor, reason=reason)
@@ -257,9 +389,9 @@ def commit(state: Path, token: str, request_id: str, *, actor: str) -> dict:
     prior = decisions.find(entries, request_id)
     if prior is not None:
         record = decision_store.pending_record(state, token)
-        if record is not None and (record["requestId"] != request_id or decisions.subject_identity(
+        if record is not None and (record["requestId"] != request_id or _identity(
                 record["kind"], record["subject"], record["choice"], record.get("reason"))
-                != decisions.subject_identity(prior["kind"], prior["subject"], prior["choice"], prior.get("reason"))):
+                != _identity(prior["kind"], prior["subject"], prior["choice"], prior.get("reason"))):
             raise DecisionError("conflict", "Request ID already used for another decision")
         return {"entry": prior}
     try:
@@ -398,3 +530,171 @@ def assurance(state: Path, record: dict, manifest: str, revision: str | None = N
     if qualification is not None:
         result["qualification"] = qualification
     return result
+
+
+def workspace_create(state: Path, repo: Path, template: str) -> dict:
+    return workspace.create(state, repo, template)
+
+
+def workspace_get(state: Path, wid: str) -> dict:
+    return workspace.get(state, wid)
+
+
+def workspace_list(state: Path, repo: Path | None = None) -> list[dict]:
+    return workspace.list(state, repo)
+
+
+def scope_save(state: Path, wid: str, summary: str, plan: list, manifest: dict) -> dict:
+    return scope.save(state, wid, summary, plan, manifest)
+
+
+def scope_get(state: Path, wid: str) -> dict:
+    """The saved scope, with its Gate A status. A refusal of the approval is reported as unavailable with its detail."""
+    result = scope.get(state, wid)
+    result.pop("subject", None)  # the approval carries the subject
+    result.pop("subjectDigest", None)
+    if result["status"] != "stale":
+        result.pop("detail", None)
+    try:
+        subject = scope.approval_subject(state, wid)
+    except workspace.WorkspaceError as exc:
+        return {**result, "approval": {"status": "unavailable", "detail": str(exc)}}
+    subject_digest = digest(json_bytes(subject))
+    entry = _scope_entry(decisions.read(state), subject_digest)
+    status = {"status": "approved", "entry": entry} if entry is not None else {"status": "needs-approval"}
+    return {**result, "approval": {**status, "subject": subject, "subjectDigest": subject_digest}}
+
+
+def audit_get(state: Path, aid: str) -> dict:
+    return audit_run.get(state, aid)
+
+
+def audit_events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
+    return audit_run.events(state, aid, after, limit)
+
+
+def audit_cancel(state: Path, aid: str) -> dict:
+    return audit_run.cancel(state, aid)
+
+
+def audit_list(state: Path, wid: str) -> list[dict]:
+    return audit_run.list(state, wid)
+
+
+def audit_result(state: Path, aid: str) -> dict:
+    """The composition, with each rule's latest rule.decision ("none" when it has none)."""
+    result = audit_run.result(state, aid)
+    entries = decisions.read(state)
+    for rule in result["rules"]:
+        entry = _rule_entry(entries, {"auditId": aid, "obligationId": rule["obligationId"]})
+        rule["decision"] = {"status": entry["choice"], "entry": entry} if entry is not None else {"status": "none"}
+    return result
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _replays(state: Path, aid: str, wid: str, seconds: int) -> bool:
+    """True when aid is already reserved for this workspace and time limit. A different reservation is a conflict."""
+    path = state / "audits" / aid / "receipt.json"
+    if not path.is_file():
+        return False
+    receipt = evidence.read_json(path)
+    if receipt["workspaceId"] != wid or receipt["seconds"] != seconds:
+        raise workspace.WorkspaceError("conflict", "Audit ID is already used for another audit")
+    return True
+
+
+def _reserve(path: Path, receipt: dict) -> int:
+    """Create the audit's directory, lock its owner.lock and write the queued receipt. Returns the locked descriptor."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(owner, fcntl.LOCK_EX)  # taken before the receipt exists, so a reconcile never sees it unowned
+        evidence.write_record(path / "receipt.json", json_bytes(receipt))
+    except BaseException:
+        os.close(owner)
+        raise
+    return owner
+
+
+def _amend(path: Path, change: Callable[[dict], object]) -> None:
+    """Change the receipt under receipt.lock. Each caller sets only the fields it owns."""
+    with _locked(path / "receipt.lock"):
+        receipt = evidence.read_json(path / "receipt.json")
+        change(receipt)
+        evidence.write_record(path / "receipt.json", json_bytes(receipt))
+
+
+def _spawn_failed(receipt: dict) -> None:
+    receipt.update(status="failed", finishedAt=evidence.now(), error="The audit process could not be started")
+
+
+def _spawn(state: Path, aid: str, copy: str, owner: int, child) -> None:
+    """Start the audit child in its own session, holding owner.lock, and record its process group."""
+    path = state / "audits" / aid
+    env = {key: os.environ[key] for key in _CHILD_ENV if key in os.environ}
+    try:
+        with (path / "run.log").open("ab") as log:
+            proc = subprocess.Popen(
+                [*child, "--state", str(state), "--owner-fd", str(owner), aid], cwd=copy,
+                start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                pass_fds=(owner,), env=env,
+            )
+    except OSError:
+        _amend(path, _spawn_failed)
+        return
+    # A new session leads its own group, so pgid is the pid. Only these two fields are set; the child owns status.
+    _amend(path, lambda receipt: receipt.update(pid=proc.pid, pgid=proc.pid))
+
+
+def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *,
+                runner_guard: Callable[[], AbstractContextManager], child=CHILD) -> dict:
+    """Preflight, reserve and spawn one audit, and return its snapshot. A refusal writes nothing.
+
+    runner_guard() is entered for the preflight and the reservation. The bridge passes the context that refuses
+    while a runner-kind operation runs. child is the argv that runs mentat.audit_run.
+    """
+    state = Path(state).expanduser().resolve()
+    if not isinstance(aid, str) or audit_run.AUDIT_ID.fullmatch(aid) is None:
+        raise workspace.WorkspaceError("invalid_request", "auditId must be 32 lowercase hexadecimal characters")
+    if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= 3600:
+        raise workspace.WorkspaceError("invalid_request", "seconds must be an integer from 60 to 3600")
+    if _replays(state, aid, wid, seconds):
+        return audit_run.get(state, aid)
+    info = workspace.get(state, wid)
+    with runner_guard():
+        subject = scope.approval_subject(state, wid)
+        subject_digest = digest(json_bytes(subject))
+        entry = _scope_entry(decisions.read(state), subject_digest)
+        if entry is None:
+            raise workspace.WorkspaceError("invalid_request", "Approve the current scope at Gate A")
+        config = validate_config(decode_json(gitio.read_file(Path(info["copy"]), info["head"], workspace.CONFIG)))
+        worker_docker.runner_ready(config)
+        status = codex_status()
+        if not status["ready"]:
+            raise colima.RunnerError(status["detail"], status["next"])
+        audits = state / "audits"
+        audits.mkdir(parents=True, exist_ok=True)
+        with _locked(audits / ".lock"):
+            if _replays(state, aid, wid, seconds):
+                return audit_run.get(state, aid)
+            owner = _reserve(audits / aid, {
+                "version": 1, "auditId": aid, "workspaceId": wid, "copy": info["copy"], "seconds": seconds,
+                "backend": "codex", "createdAt": evidence.now(),
+                "approval": {"requestId": entry["requestId"], "entryDigest": entry["digest"],
+                             "subjectDigest": subject_digest},
+                "subject": subject, "status": "queued",
+            })
+        try:
+            _spawn(state, aid, info["copy"], owner, child)
+        finally:
+            os.close(owner)
+    return audit_run.get(state, aid)
