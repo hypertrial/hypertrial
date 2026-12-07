@@ -1,0 +1,186 @@
+import { readFileSync } from 'node:fs';
+import { expect, type Locator, type Page } from '@playwright/test';
+import { project, snapshot } from './ui';
+
+// Browser contract doubles built from the S1 wire examples (tests/fixtures/duke-bridge-v2.json). The mock only
+// reshapes them into the HTTP responses Duke returns, so the request and response bodies stay real.
+type Json = Record<string, any>;
+export const ex: Record<string, Json> = JSON.parse(readFileSync(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url), 'utf8')).examples;
+
+export const workspaceId: string = ex.workspaceRecord.workspaceId;
+export const auditId: string = ex.auditCompleted.auditId;
+export const operationId: string = ex.workspaceCreateCompleted.params.operationId;
+export const scopeDigest: string = ex.scopeSaved.scopeDigest;
+export const manifest: Json = ex.scopeSaveRequest.params.manifest;
+
+// Scope snapshots as GET /workspaces/:id/scope returns them.
+export const scopeWith = (approval: Json, status = 'saved'): Json => ({ ...ex.scopeGet, status, approval });
+export const needsApproval = () => scopeWith(ex.scopeGet.approval);
+export const approvedScope = () => scopeWith({ ...ex.scopeGet.approval, status: 'approved', entry: ex.scopeApprovalEntry });
+export const emptyScope = (): Json => ({ status: 'empty', approval: { status: 'unavailable' } });
+
+// Audit snapshots by status. All share one auditId, so tests that need two audits set their own IDs.
+export const audits = {
+  queued: ex.auditQueued as Json,
+  running: ex.auditRunning as Json,
+  cancelRequested: { ...ex.auditRunning, status: 'cancel_requested' } as Json,
+  completed: ex.auditCompleted as Json,
+  failed: { ...ex.auditInterrupted, status: 'failed', phase: null, error: 'Docker build failed with exit status 1.', logTail: 'Step 3/3 : RUN verify\nerror: build failed\n' } as Json,
+  interrupted: ex.auditInterrupted as Json,
+  canceled: { ...ex.auditQueued, status: 'canceled', phase: null } as Json,
+};
+
+export const rule = (fields: Json = {}): Json => ({ ...ex.auditResult.rules[0], ...fields });
+export const resultWith = (rules: Json[]): Json => ({ ...ex.auditResult, rules });
+
+// Pending decisions are keyed by token and consumed by commit, as the server journal does.
+function scopeReview(expiresAt: string): Json {
+  return { ...ex.scopeApprovalReview, requestId: ex.scopeApprovalRequest.params.requestId, expiresAt };
+}
+function ruleReview(body: Json): Json {
+  return {
+    token: 'rule-decision-token',
+    requestId: ex.ruleDecisionRequest.params.requestId,
+    kind: 'rule.decision',
+    choice: body.action,
+    subject: { auditId: body.auditId, obligationId: body.obligationId, compositionDigest: ex.auditResult.compositionDigest },
+    subjectDigest: ex.ruleDecisionEntry.subjectDigest,
+    detail: `Record the ${body.action} decision for ${body.obligationId}.`,
+    ...(body.reason ? { reason: body.reason } : {}),
+    expiresAt: '2099-01-01T00:00:00+00:00',
+  };
+}
+
+export interface AuditMock {
+  theme: 'light' | 'dark';
+  workspace: Json | null;
+  creating: { operationId: string } | null;
+  receipts: Record<string, Json>;
+  scope: Json;
+  scopeSaved: Json;
+  saveError?: string;
+  reviewExpiresAt: string;
+  startAs: Json;
+  audits: Json[];
+  result: Json;
+  pending: Record<string, Json>;
+  bodies: { method: string; path: string; body?: Json }[];
+}
+
+// Live mock: tests change fields between steps, and commit or reconcile update state the way Mentat would.
+export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Promise<AuditMock> {
+  const mock: AuditMock = {
+    theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
+    reviewExpiresAt: '2099-01-01T00:00:00+00:00', startAs: ex.auditQueued, audits: [], result: ex.auditResult, pending: {}, bodies: [],
+    ...patch,
+  };
+  await page.route('**/api/v1/**', async route => {
+    const request = route.request();
+    const method = request.method();
+    const path = new URL(request.url()).pathname.replace('/api/v1', '');
+    const body = request.postData() ? request.postDataJSON() : undefined;
+    if (path === '/events') return route.abort();
+    if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
+    if (method !== 'GET') mock.bodies.push({ method, path, body });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
+    if (path === `/projects/${project.id}/workspace`) {
+      if (method === 'POST') {
+        mock.creating = { operationId };
+        mock.receipts[operationId] ??= { operationId, kind: 'workspace.create', status: 'running' };
+        return route.fulfill({ status: 202, json: { operationId } });
+      }
+      return route.fulfill({ json: { workspace: mock.workspace, creating: mock.creating } });
+    }
+    if (path.startsWith('/operations/')) {
+      const receipt = mock.receipts[decodeURIComponent(path.slice('/operations/'.length))];
+      return receipt ? route.fulfill({ json: receipt }) : route.fulfill({ status: 404, json: { error: 'Unknown operation' } });
+    }
+    if (path === `/workspaces/${workspaceId}/scope`) {
+      if (method === 'POST') return mock.saveError ? route.fulfill({ status: 500, json: { error: mock.saveError } }) : route.fulfill({ json: mock.scopeSaved });
+      return route.fulfill({ json: mock.scope });
+    }
+    if (path === `/workspaces/${workspaceId}/audits`) return route.fulfill({ json: { audits: mock.audits } });
+    if (path === '/audits' && method === 'POST') {
+      const started = { ...mock.startAs, workspaceId: body.workspaceId, seconds: body.seconds };
+      mock.audits = [started, ...mock.audits];
+      return route.fulfill({ status: 202, json: started });
+    }
+    const audit = /^\/audits\/([^/]+)(\/cancel|\/result)?$/.exec(path);
+    if (audit) {
+      const [, id, action] = audit;
+      if (action === '/result') return route.fulfill({ json: mock.result });
+      const current = mock.audits.find(item => item.auditId === id);
+      if (!current) return route.fulfill({ status: 404, json: { error: 'Unknown audit' } });
+      if (action === '/cancel') {
+        const canceled = { ...current, status: 'cancel_requested' };
+        mock.audits = mock.audits.map(item => item === current ? canceled : item);
+        return route.fulfill({ json: canceled });
+      }
+      return route.fulfill({ json: current });
+    }
+    if (path === '/decisions/prepare') {
+      const prepared = body.kind === 'scope.approval' ? scopeReview(mock.reviewExpiresAt) : ruleReview(body);
+      mock.pending[prepared.token] = prepared;
+      return route.fulfill({ json: prepared });
+    }
+    if (path === '/decisions/commit') {
+      const prepared = mock.pending[body.token];
+      if (!prepared || prepared.requestId !== body.requestId) return route.fulfill({ status: 400, json: { error: 'Unknown review' } });
+      delete mock.pending[body.token];
+      if (prepared.kind === 'scope.approval') {
+        mock.scope = approvedScope();
+        return route.fulfill({ json: { entry: ex.scopeApprovalEntry } });
+      }
+      const decision = { status: prepared.choice, entry: { ...ex.ruleDecisionEntry, choice: prepared.choice, subject: prepared.subject, reason: prepared.reason } };
+      mock.result = { ...mock.result, rules: mock.result.rules.map((item: Json) => item.obligationId === prepared.subject.obligationId ? { ...item, decision } : item) };
+      return route.fulfill({ json: { entry: decision.entry } });
+    }
+    if (path === '/decisions/reconcile') {
+      if (mock.scope.unknownDecision?.requestId === body.requestId) mock.scope = { ...mock.scope, unknownDecision: undefined };
+      mock.result = { ...mock.result, rules: mock.result.rules.map((item: Json) => item.unknownDecision?.requestId === body.requestId
+        ? { ...item, unknownDecision: undefined, decision: { status: 'suggest', entry: ex.ruleDecisionEntry } } : item) };
+      return route.fulfill({ json: { entry: ex.ruleDecisionEntry } });
+    }
+    return route.fulfill({ status: 404, json: { error: `Unexpected request: ${method} ${path}` } });
+  });
+  return mock;
+}
+
+// Completes the Audit Copy: the receipt settles, and the workspace record appears on the next refetch.
+export function finishCopy(mock: AuditMock) {
+  mock.receipts[operationId] = { ...ex.workspaceCreateCompleted.params };
+  mock.workspace = ex.workspaceRecord;
+  mock.creating = null;
+}
+
+// Computes the visible background by compositing each ancestor, including transparent layers.
+export async function contrast(locator: Locator) {
+  return locator.evaluate(element => {
+    const parse = (color: string) => {
+      const values = color.match(/[\d.]+/g)?.map(Number);
+      if (!values || values.length < 3) throw new Error(`Unsupported computed color: ${color}`);
+      return [values[0], values[1], values[2], values[3] ?? 1];
+    };
+    const over = (front: number[], back: number[]) => {
+      const alpha = front[3] + back[3] * (1 - front[3]);
+      return [0, 1, 2].map(i => (front[i] * front[3] + back[i] * back[3] * (1 - front[3])) / alpha).concat(alpha);
+    };
+    const layers: number[][] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) layers.push(parse(getComputedStyle(node).backgroundColor));
+    const background = layers.reverse().reduce((back, front) => over(front, back), [255, 255, 255, 1]);
+    const foreground = over(parse(getComputedStyle(element).color), background);
+    const luminance = (rgb: number[]) => rgb.slice(0, 3).map(v => v / 255).map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
+    const a = luminance(foreground), b = luminance(background);
+    return { ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), foreground, background };
+  });
+}
+
+// Tabs until the target has focus, so keyboard tests never click.
+export async function tabTo(page: Page, target: Locator) {
+  await expect(target).toBeVisible();
+  for (let presses = 0; presses < 150; presses++) {
+    if (await target.evaluate(element => element === document.activeElement)) return;
+    await page.keyboard.press('Tab');
+  }
+  await expect(target).toBeFocused();
+}
