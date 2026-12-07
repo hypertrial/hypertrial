@@ -279,4 +279,3 @@ def _sweep_orphans() -> None:
                 pass  # the owner exists under another user
     except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError):
         pass  # the runner may be down; every run reports that as incomplete
-
