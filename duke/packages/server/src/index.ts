@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
+import { auditIdParamsSchema, auditStartParamsSchema, scopeSaveParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
@@ -46,7 +47,10 @@ export function createApp(config: Config) {
   await next();
  });
  // A request Mentat never received can be retried, so it is 503; a Mentat refusal is 409.
-app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e instanceof ServiceError?e.status:e instanceof MentatNotSent?503:e instanceof MentatError?409:500) as 400));
+app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e instanceof ServiceError?e.status:e instanceof MentatNotSent?503:e instanceof MentatError?(e.code==='not_found'?404:409):500) as 400));
+ // Path IDs are checked before they reach Mentat, as operation IDs are.
+ const workspaceParam=(c:any)=>{const workspaceId=c.req.param('id');if(!workspaceIdParamsSchema.safeParse({workspaceId}).success)throw new ServiceError('Provide a workspace ID.');return workspaceId as string;};
+ const auditParam=(c:any)=>{const auditId=c.req.param('id');if(!auditIdParamsSchema.safeParse({auditId}).success)throw new ServiceError('Provide an audit ID.');return auditId as string;};
  async function body<T>(c:any,schema:{safeParse(v:unknown):any}):Promise<T> {
   const raw=await c.req.text(); if(Buffer.byteLength(raw)>65536) throw new ServiceError('Request exceeds 64 KiB.',413);
   let value; try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
@@ -113,6 +117,15 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/tasks/:id/evidence/compare',async c=>{const before=c.req.query('before'),after=c.req.query('after');if(!before||!after||!/^[a-f0-9]{32}$/.test(before)||!/^[a-f0-9]{32}$/.test(after))throw new ServiceError('Provide saved run IDs.');return c.json(await service.compareEvidence(c.req.param('id'),before,after));});
  app.get('/api/v1/tasks/:id/evidence/diff',async c=>{const before=c.req.query('before'),after=c.req.query('after');if(!before||!after||!/^[a-f0-9]{32}$/.test(before)||!/^[a-f0-9]{32}$/.test(after))throw new ServiceError('Provide saved run IDs.');return c.json(await service.evidenceDiff(c.req.param('id'),before,after));});
  app.get('/api/v1/tasks/:id/compare',async c=>{const before=c.req.query('run'), after=c.req.query('against');if(!before||!/^[a-f0-9]{32}$/.test(before)||(after!==undefined&&!/^[a-f0-9]{32}$/.test(after)))throw new ServiceError('Provide saved run IDs.');return c.json(await service.compare(c.req.param('id'),before,after));});
+ app.post('/api/v1/projects/:id/workspace',async c=>c.json(await service.createWorkspace(c.req.param('id'),(await body<{template:Parameters<typeof service.createWorkspace>[1]}>(c,workspaceCreateParamsSchema.pick({template:true}))).template),202));
+ app.get('/api/v1/projects/:id/workspace',async c=>c.json(await service.listWorkspaces(c.req.param('id'))));
+ app.get('/api/v1/workspaces/:id/scope',async c=>c.json(await service.getWorkspaceScope(workspaceParam(c))));
+ app.post('/api/v1/workspaces/:id/scope',async c=>c.json(await service.saveScope(workspaceParam(c),await body<Parameters<typeof service.saveScope>[1]>(c,scopeSaveParamsSchema.omit({workspaceId:true})))));
+ app.get('/api/v1/workspaces/:id/audits',async c=>c.json(await service.listAudits(workspaceParam(c))));
+ app.post('/api/v1/audits',async c=>c.json(await service.startAudit(await body<Parameters<typeof service.startAudit>[0]>(c,auditStartParamsSchema.omit({auditId:true}))),202));
+ app.get('/api/v1/audits/:id',async c=>c.json(await service.getAudit(auditParam(c))));
+ app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
+ app.get('/api/v1/audits/:id/result',async c=>c.json(await service.getAuditResult(auditParam(c))));
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=config.webDist ?? fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{

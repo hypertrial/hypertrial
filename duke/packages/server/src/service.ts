@@ -5,8 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { imageBuildResultSchema, validateBridgeResult } from '@hypertrial/contracts';
-import type { BaselineScope } from '@hypertrial/contracts';
+import { imageBuildResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import type { BaselineScope, ScopeManifest, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
@@ -29,6 +29,7 @@ const assertToken = (attempt: DecisionRecord, token: string) => { if (tokenDiges
 // Mentat refusals that journal nothing. Every other commit failure (internal, a timeout, a lost reply) stays unknown until decision.get answers.
 const definiteRefusals = new Set(['invalid_request', 'unsupported', 'not_found', 'conflict', 'stale']);
 const unknownApproval = 'A previous contract approval has an unknown outcome. Check Decision to learn whether Mentat recorded it before approving again.';
+const unknownDecisionTarget = 'A previous decision for this target has an unknown outcome. Check its decision receipt before deciding again.';
 const readinessHelp = 'Check the runner and the pinned verifier image in Setup, then select Check Again.';
 const runnerReadiness: Record<RunnerStatus['state'], ReadinessCheck['status']> = { running: 'ready', stopped: 'missing', missing: 'missing', drift: 'error', error: 'error' };
 type OperationScope = { operationId:string; repo:string; base:string; revision:string; digest?:string; producer?:string };
@@ -170,7 +171,7 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
-  private async startOperation(method: 'runner.start' | 'runner.image.build', params: { operationId: string } & Record<string, unknown>) {
+  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'workspace.create', params: { operationId: string } & Record<string, unknown>) {
     this.systemCache = undefined;
     try {
       const started = validateBridgeResult(method, await this.bridge.call(method, params));
@@ -192,6 +193,43 @@ export class DukeService {
     const project = this.project(id);
     return this.startOperation('runner.image.build', { operationId: randomUUID(), repo: project.path, revision: project.baseRevision });
   }
+  // S1 exchange slice. Each method forwards the bridge params exactly; Duke stores no workspace IDs.
+  createWorkspace(projectId: string, template: WorkspaceTemplate) {
+    return this.startOperation('workspace.create', { operationId: randomUUID(), repo: this.project(projectId).path, template });
+  }
+  async listWorkspaces(projectId: string) {
+    const list = validateBridgeResult('workspace.list', await this.bridge.call('workspace.list', { repo: this.project(projectId).path }));
+    return { workspace: list.workspaces[0] ?? null, creating: list.creating[0] ? { operationId: list.creating[0].operationId } : null };
+  }
+  async getWorkspaceScope(workspaceId: string) {
+    return this.withUnknown(validateBridgeResult('scope.get', await this.bridge.call('scope.get', { workspaceId })), workspaceId);
+  }
+  async saveScope(workspaceId: string, form: { summary: string; plan: string[][]; manifest: ScopeManifest }) {
+    return validateBridgeResult('scope.save', await this.bridge.call('scope.save', { workspaceId, ...form }));
+  }
+  async listAudits(workspaceId: string) {
+    return validateBridgeResult('audit.list', await this.bridge.call('audit.list', { workspaceId }));
+  }
+  // The server names the audit, so the browser never chooses an ID.
+  async startAudit(input: { workspaceId: string; seconds?: number }) {
+    const auditId = randomUUID().replace(/-/g, '');
+    return validateBridgeResult('audit.start', await this.bridge.call('audit.start', { auditId, ...input }));
+  }
+  async getAudit(auditId: string) {
+    return validateBridgeResult('audit.get', await this.bridge.call('audit.get', { auditId }));
+  }
+  async cancelAudit(auditId: string) {
+    return validateBridgeResult('audit.cancel', await this.bridge.call('audit.cancel', { auditId }));
+  }
+  async getAuditResult(auditId: string) {
+    const result = validateBridgeResult('audit.result', await this.bridge.call('audit.result', { auditId }));
+    return { ...result, rules: result.rules.map((rule: { obligationId: string }) => this.withUnknown(rule, `${auditId}:${rule.obligationId}`)) };
+  }
+  // Names the unknown decision for a target, so the browser can offer Check Decision.
+  private withUnknown<T extends object>(value: T, target: string): T & { unknownDecision?: { requestId: string } } {
+    const attempt = this.decisionsFor(target).find(item => item.outcome === 'unknown');
+    return attempt ? { ...value, unknownDecision: { requestId: attempt.requestId } } : value;
+  }
   // A receipt that fails the schema is reported as incomplete with its reason, never as a silent stop.
   private async receipt(operationId: string): Promise<OperationReceipt> {
     const raw = await this.bridge.call('operation.get', { operationId });
@@ -199,6 +237,7 @@ export class DukeService {
     try {
       receipt = validateBridgeResult('operation.get', raw) as OperationReceipt;
       if (receipt.kind === 'runner.image.build' && receipt.status === 'completed') receipt.result = imageBuildResultSchema.parse(receipt.result);
+      if (receipt.kind === 'workspace.create' && receipt.status === 'completed') receipt.result = workspaceCreateResultSchema.parse(receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
       return { operationId, kind, status: 'incomplete', error: `Mentat returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
@@ -206,11 +245,11 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Only runner and image operations are answered: those in progress, or receipts of those kinds.
+  // Only runner, image and workspace operations are answered: those in progress, or receipts of those kinds.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
     const inProgress = this.systemLast?.operations?.runner === operationId || this.systemLast?.operations?.image?.operationId === operationId;
-    if (!inProgress && !receipt.kind?.startsWith('runner.')) throw new ServiceError('Operation not found.', 404);
+    if (!inProgress && !receipt.kind?.startsWith('runner.') && receipt.kind !== 'workspace.create') throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.
@@ -720,9 +759,11 @@ export class DukeService {
   // One durable path for every decision kind: prepare records the request, commit records "unknown" before the Mentat write,
   // and only a journal entry that matches the prepared request confirms it. Unknown outcomes are reconciled with decision.get, never replayed.
   private subjectMatches(kind: DecisionKind, subject: DecisionSubject, project: Project, task?: Task) {
-    if (kind === 'contract.approval') return !('runId' in subject) && subject.repo === project.path && subject.base === project.baseRevision && subject.contract_digest === project.contract.digest;
+    if (kind === 'contract.approval') return 'repo' in subject && subject.repo === project.path && subject.base === project.baseRevision && subject.contract_digest === project.contract.digest;
     return !!task && 'runId' in subject && taskMatchesEvaluation(task, project, subject);
   }
+  // Review and acceptance decisions target a task. The other kinds target a project, a workspace or an audit rule.
+  private decisionTask(attempt: DecisionAttempt) { return attempt.kind === 'acceptance' || attempt.kind === 'review' ? this.task(attempt.target) : undefined; }
   // The one precondition for prepare and commit, so a decision that was allowed at prepare is re-checked by the same rules at commit.
   // Task locks are not part of it: a locked task is retryable, not refused.
   private decisionPermitted(kind: DecisionKind, choice: DecisionChoice, task: Task) {
@@ -734,6 +775,8 @@ export class DukeService {
   }
   private decisionCurrent(attempt: DecisionAttempt) {
     if (attempt.kind === 'contract.approval') return this.subjectMatches(attempt.kind, attempt.subject, this.project(attempt.target));
+    // Mentat rebuilds these subjects at commit, so Duke has nothing else to recheck.
+    if (attempt.kind === 'scope.approval' || attempt.kind === 'rule.decision') return true;
     const task = this.task(attempt.target), project = this.project(task.projectId);
     return this.decisionPermitted(attempt.kind, attempt.choice, task) && this.subjectMatches(attempt.kind, attempt.subject, project, task);
   }
@@ -748,14 +791,20 @@ export class DukeService {
   async prepareDecision(input: DecisionPrepareInput): Promise<PreparedDecision> {
     this.expirePrepared();
     const requestId = randomUUID();
-    let project: Project, task: Task | undefined, choice: DecisionChoice, params: Record<string, unknown>;
+    let project: Project | undefined, task: Task | undefined, choice: DecisionChoice, target: string, params: Record<string, unknown>;
     if (input.kind === 'contract.approval') {
       if (this.decisionUnknown(input.projectId)) throw new ServiceError(unknownApproval, 409);
       project = await this.refreshProject(this.project(input.projectId), true);
       if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-      choice = 'approve'; params = this.scope(project);
+      choice = 'approve'; target = project.id; params = this.scope(project);
+    } else if (input.kind === 'scope.approval' || input.kind === 'rule.decision') {
+      // The route body is the whole Mentat param set; the subject comes back from decision.prepare.
+      choice = input.kind === 'scope.approval' ? 'approve' : input.action;
+      target = input.kind === 'scope.approval' ? input.workspaceId : `${input.auditId}:${input.obligationId}`;
+      if (this.decisionUnknown(target)) throw new ServiceError(unknownDecisionTarget, 409);
+      params = input;
     } else {
-      task = this.task(input.taskId); project = this.project(task.projectId);
+      task = this.task(input.taskId); project = this.project(task.projectId); target = task.id;
       choice = input.kind === 'acceptance' ? 'accept' : input.action;
       if (input.kind === 'acceptance' && task.assurance.accepted) throw new ServiceError('This candidate is already accepted.', 409);
       if (input.kind === 'acceptance' && !this.acceptanceOpen(task)) throw new ServiceError('Resolve the deferred or rejected review before accepting this candidate.', 409);
@@ -766,18 +815,19 @@ export class DukeService {
     let result: DecisionReview | { entry: DecisionEntry };
     try { result = validateBridgeResult('decision.prepare', await this.bridge.call('decision.prepare', { ...params, kind: input.kind, requestId })); }
     // Prepare journals nothing, so a Mentat refusal here is final, e.g. an approval for a subject that is already approved.
-    catch (error) { if (error instanceof MentatError) throw new ServiceError(error.message, 409); throw error; }
+    // A missing audit or workspace is not_found, which keeps its 404 mapping.
+    catch (error) { if (error instanceof MentatError && error.code !== 'not_found') throw new ServiceError(error.message, 409); throw error; }
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     if ('entry' in result) throw new ServiceError('Mentat already recorded this request. Reconcile it instead of preparing again.', 409);
     const review: DecisionReview = result;
     if (review.kind !== input.kind || review.choice !== choice) throw new ServiceError('Mentat returned a different decision.', 409);
-    if (input.kind === 'contract.approval' && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError('Mentat must provide complete committed verification inputs before contract adoption. Upgrade the bridge or inspect this scope externally.', 409);
-    const reason = input.kind === 'review' ? input.reason ?? '' : undefined;
-    const attempt: DecisionRecord = { requestId, kind: input.kind, target: task?.id ?? project.id, subject: review.subject, subjectDigest: review.subjectDigest, choice, ...(reason !== undefined ? { reason } : {}), expiresAt: review.expiresAt, outcome: 'prepared', tokenDigest: tokenDigest(review.token) };
+    if ((input.kind === 'contract.approval' || input.kind === 'scope.approval') && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError(`Mentat must provide complete committed verification inputs before ${input.kind === 'contract.approval' ? 'contract adoption' : 'scope approval'}. Upgrade the bridge or inspect this scope externally.`, 409);
+    const reason = input.kind === 'review' ? input.reason ?? '' : input.kind === 'rule.decision' ? input.reason : undefined;
+    const attempt: DecisionRecord = { requestId, kind: input.kind, target, subject: review.subject, subjectDigest: review.subjectDigest, choice, ...(reason !== undefined ? { reason } : {}), expiresAt: review.expiresAt, outcome: 'prepared', tokenDigest: tokenDigest(review.token) };
     if (!this.decisionCurrent(attempt)) throw new ServiceError('The reviewed scope changed. Review the current scope again.', 409);
     this.put('decision', requestId, attempt); this.changed();
     if (input.kind !== 'contract.approval') return { ...review, requestId, ...(reason !== undefined ? { reason } : {}) };
-    const presentation = await readContractPresentation(project.path, project.baseRevision);
+    const presentation = await readContractPresentation(project!.path, project!.baseRevision);
     return { ...review, requestId, ...(presentation ? { presentation: [...presentation].map(([claimId, value]) => ({ id: claimId, ...value })) } : {}) };
   }
   // Commit is single-flight per request. The guard checks and the unknown claim run with no await between them, so no second commit can reach Mentat with the same token.
@@ -797,8 +847,8 @@ export class DukeService {
       const attempt = this.get<DecisionRecord>('decision', requestId);
       if (!attempt) throw new ServiceError('Decision request not found. Review the current scope again.', 404);
       const late = this.blockedAttempt(attempt); if (late) throw late;
-      if (this.decisionUnknown(attempt.target)) throw new ServiceError(attempt.kind === 'contract.approval' ? unknownApproval : unknownTaskDecision, 409);
-      const task = attempt.kind === 'contract.approval' ? undefined : this.task(attempt.target);
+      const task = this.decisionTask(attempt);
+      if (this.decisionUnknown(attempt.target)) throw new ServiceError(attempt.kind === 'contract.approval' ? unknownApproval : task ? unknownTaskDecision : unknownDecisionTarget, 409);
       if (task && this.taskLocks.has(task.id)) throw new ServiceError('Another decision for this task is in progress. Check again when it settles.', 409);
       // Nothing was written, so this is a definite refusal: the attempt closes and the reviewer prepares again.
       if (!this.decisionCurrent(attempt)) { this.put('decision', requestId, { ...attempt, outcome: 'refused' }); this.changed(); throw new ServiceError('The reviewed scope changed. Review the current scope again.', 409); }
@@ -853,12 +903,13 @@ export class DukeService {
     if (!decisionEntryMatches(entry, attempt)) { this.settle(requestId, 'refused'); throw mismatchedEntry(entry); }
     this.settle(requestId, 'confirmed', entry);
     // The entry is already confirmed. Evidence refresh is skipped while a candidate operation holds the task; the next snapshot catches up.
-    const task = attempt.kind === 'contract.approval' ? undefined : this.task(attempt.target);
+    const task = this.decisionTask(attempt);
     if (task && !this.taskLocks.has(task.id)) { this.taskLocks.add(task.id); try { await this.refreshDecided(attempt); } finally { this.taskLocks.delete(task.id); } }
     return { entry };
   }
   // The journal entry is authoritative, so evidence refresh failures never undo a confirmed decision.
   private async refreshDecided(attempt: DecisionRecord) {
+    if (attempt.kind === 'scope.approval' || attempt.kind === 'rule.decision') return;
     try {
       if (attempt.kind === 'contract.approval') {
         const project = this.project(attempt.target);

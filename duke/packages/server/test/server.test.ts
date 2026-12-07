@@ -435,3 +435,97 @@ describe('Setup routes',()=>{
     } finally {server.close();}
   });
 });
+describe('S1 exchange routes',()=>{
+  const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId='9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b';
+  const scopeForm={summary:'Exchange order book',plan:[['sh','scripts/run-suite.sh']],manifest:{version:1,notes_path:'openspec/specs/exchange/spec.md',components:[{id:'engine',paths:['src/engine.rs']}],obligations:[]}};
+  const withProject=(service:DukeService)=>service.put('project','p',{id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
+  const queued=(id:string,seconds=1800)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)}});
+  const mutations:[string,string][]=[['/api/v1/projects/p/workspace',JSON.stringify({template:'rust'})],[`/api/v1/workspaces/${workspaceId}/scope`,JSON.stringify(scopeForm)],['/api/v1/audits',JSON.stringify({workspaceId})],[`/api/v1/audits/${auditId}/cancel`,'']];
+  it('requires the session, CSRF and an exact origin on every S1 route',async()=>{
+    const {server,req}=setup(); try {
+      withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(req);
+      for(const [path,body] of mutations){
+        expect((await req(path,{method:'POST',headers:{origin,'content-type':'application/json'},body})).status,path).toBe(401);
+        expect((await req(path,{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body})).status,path).toBe(403);
+        expect((await req(path,{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf,'content-type':'application/json'},body})).status,path).toBe(403);
+      }
+      for(const path of ['/api/v1/projects/p/workspace',`/api/v1/workspaces/${workspaceId}/scope`,`/api/v1/workspaces/${workspaceId}/audits`,`/api/v1/audits/${auditId}`,`/api/v1/audits/${auditId}/result`]) expect((await req(path)).status,path).toBe(401);
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('bounds the body of every S1 mutation',async()=>{
+    const {server,req}=setup(); try {
+      withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'}, pad='x'.repeat(70000);
+      expect((await req('/api/v1/projects/p/workspace',{method:'POST',headers:{...headers,'content-length':'70000'},body:JSON.stringify({template:'rust',pad})})).status).toBe(413);
+      expect((await req('/api/v1/projects/p/workspace',{method:'POST',headers,body:JSON.stringify({template:'rust',pad})})).status).toBe(413);
+      expect((await req(`/api/v1/workspaces/${workspaceId}/scope`,{method:'POST',headers,body:JSON.stringify({...scopeForm,pad})})).status).toBe(413);
+      expect((await req('/api/v1/audits',{method:'POST',headers,body:JSON.stringify({workspaceId,pad})})).status).toBe(413);
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('rejects malformed S1 bodies and path IDs before Mentat is called',async()=>{
+    const {server,req}=setup(); try {
+      withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      const post=(path:string,value:unknown)=>req(path,{method:'POST',headers,body:JSON.stringify(value)});
+      expect((await post('/api/v1/projects/p/workspace',{template:'go'})).status).toBe(400);
+      expect((await post('/api/v1/projects/p/workspace',{template:'rust',repo:'/tmp/x'})).status).toBe(400);
+      expect((await post(`/api/v1/workspaces/${workspaceId}/scope`,{...scopeForm,extra:true})).status).toBe(400);
+      expect((await post(`/api/v1/workspaces/${workspaceId}/scope`,{...scopeForm,summary:'two\nlines'})).status).toBe(400);
+      expect((await post('/api/v1/audits',{workspaceId:'not-a-uuid'})).status).toBe(400);
+      expect((await post('/api/v1/audits',{workspaceId,seconds:30})).status).toBe(400);
+      expect((await post('/api/v1/audits',{workspaceId,auditId})).status).toBe(400);
+      expect((await post('/api/v1/decisions/prepare',{kind:'scope.approval',workspaceId:'not-a-uuid'})).status).toBe(400);
+      expect((await post('/api/v1/decisions/prepare',{kind:'rule.decision',auditId,obligationId:'XCHG-002',action:'suggest'})).status).toBe(400);
+      expect((await req('/api/v1/audits/not-hex',{headers:{cookie}})).status).toBe(400);
+      expect((await req('/api/v1/workspaces/not-a-uuid/scope',{headers:{cookie}})).status).toBe(400);
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('starts a workspace and an audit with server-made IDs and forwards exact params',async()=>{
+    const {server,req}=setup(); try {
+      withProject(server.service);
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='workspace.create')return {operationId:params.operationId};
+        if(method==='operation.get')return {operationId:params.operationId,kind:'workspace.create',status:'running'};
+        if(method==='audit.start')return queued(params.auditId,params.seconds);
+        if(method==='audit.get')return queued(params.auditId);
+        if(method==='decision.prepare')return {token:'t'.repeat(32),kind:'scope.approval',subject:{workspaceId,copy:`/copies/${workspaceId}`,revision:'c'.repeat(40),scopeDigest:'1'.repeat(64),fasDigest:'2'.repeat(64),workspaceDigest:'3'.repeat(64),imageId:`sha256:${'c'.repeat(64)}`},subjectDigest:'4'.repeat(64),choice:'approve',detail:'Review this scope.',artifacts:[{path:'.mentat/fas.json',content:'{}'}],expiresAt:'2099-01-01T00:00:00Z'};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      const workspace=await req('/api/v1/projects/p/workspace',{method:'POST',headers,body:JSON.stringify({template:'rust'})});
+      expect(workspace.status).toBe(202);
+      const {operationId}=await workspace.json() as {operationId:string};
+      expect(operationId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(call).toHaveBeenCalledWith('workspace.create',{operationId,repo:expect.any(String),template:'rust'});
+      const audit=await req('/api/v1/audits',{method:'POST',headers,body:JSON.stringify({workspaceId,seconds:600})});
+      expect(audit.status).toBe(202);
+      const {auditId:started}=await audit.json() as {auditId:string};
+      expect(started).toMatch(/^[a-f0-9]{32}$/);
+      expect(call).toHaveBeenCalledWith('audit.start',{auditId:started,workspaceId,seconds:600});
+      expect((await req(`/api/v1/audits/${started}`,{headers:{cookie}})).status).toBe(200);
+      const prepared=await req('/api/v1/decisions/prepare',{method:'POST',headers,body:JSON.stringify({kind:'scope.approval',workspaceId})});
+      expect(prepared.status).toBe(200);
+      expect(await prepared.json()).toMatchObject({kind:'scope.approval',requestId:expect.any(String)});
+      expect(call).toHaveBeenCalledWith('decision.prepare',{kind:'scope.approval',workspaceId,requestId:expect.any(String)});
+    } finally {server.close();}
+  });
+  it('maps a Mentat not_found on S1 reads to 404 and other refusals to 409',async()=>{
+    const {server,req}=setup(); try {
+      bridgeAnswers(server.service,method=>{
+        if(method==='audit.get')throw new MentatError('Audit was not found.','not_found');
+        if(method==='audit.start')throw new MentatError('Audit ID is already used.','conflict');
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(req);
+      const missing=await req(`/api/v1/audits/${auditId}`,{headers:{cookie}});
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({error:'Audit was not found.'});
+      expect((await req('/api/v1/audits',{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'},body:JSON.stringify({workspaceId})})).status).toBe(409);
+    } finally {server.close();}
+  });
+});
