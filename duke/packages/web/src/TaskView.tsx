@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUp, Check, ChevronLeft, Download, Expand, GitCompare, PanelRightClose, Square, ShieldCheck } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionEvaluation, DecisionScope, PreparedDecision, Project, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
+import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
 import { getTask, getTaskChanges, getTaskLog, post, request } from './api';
 import ContractClaims from './ContractClaims';
 import EvidenceInspector from './EvidenceInspector';
@@ -172,6 +172,11 @@ function readExecutionSummary(content: string) {
   }
 }
 
+const ruleChoiceLabels: Partial<Record<DecisionChoice, string>> = { approve: 'Approve', suggest: 'Suggest a Change', unresolved: 'Leave Unresolved' };
+
+// Shared decision dialog for every DecisionSubject kind (contract, scope.approval, rule.decision).
+// `review` is the prepared decision; `confirm` commits it and owns the request; `unavailable` blocks
+// confirmation with a message; `error` shows the last failure; `close` and `returnFocus` handle dismissal.
 export function DecisionDialog({ review, error, close, confirm, returnFocus, unavailable }: {
   returnFocus?: HTMLElement | null; unavailable?: string; review: PreparedDecision; error?: unknown; close: () => void; confirm: () => void | Promise<void>;
 }) {
@@ -182,8 +187,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   useEffect(() => { const check = () => setExpired(expiresAt <= Date.now()); const timer = setInterval(check, 1000); return () => clearInterval(timer); }, [expiresAt]);
   const blocked = unavailable ?? (expired ? 'This review has expired. Close it and review again.' : undefined);
   const approval = review.kind === 'contract.approval';
+  const scopeApproval = review.kind === 'scope.approval';
+  const ruleDecision = review.kind === 'rule.decision';
   const artifacts = review.artifacts ?? [];
-  const incomplete = artifacts.some(file => file.truncated) || (approval && artifacts.length === 0);
+  const incomplete = artifacts.some(file => file.truncated) || ((approval || scopeApproval) && artifacts.length === 0);
   // Mentat appends the derived summary after the committed files.
   const lastArtifact = artifacts.at(-1);
   const execution = approval && lastArtifact?.path === 'Execution summary (derived)' && !lastArtifact.truncated
@@ -193,16 +200,33 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     return input ? { ...claim, ...(input.expectedOutcome ? { expectedOutcome: input.expectedOutcome } : {}) } : claim;
   });
   const inputs = execution ? artifacts.slice(0, -1) : artifacts;
-  const evaluation = 'runId' in review.subject ? review.subject : undefined;
-  const contract = evaluation ? evaluation.scope : review.subject as DecisionScope;
-  const repository = contract.repo.split('/').filter(Boolean).at(-1) ?? contract.repo;
-  const scope = <dl className="review-scope">
+  // Contract subjects are a scope or an evaluation wrapping one. The other kinds have their own subject shapes.
+  const contractReview = review.kind === 'contract.approval' || review.kind === 'acceptance' || review.kind === 'review';
+  const evaluation = contractReview && 'runId' in review.subject ? review.subject : undefined;
+  const contract = contractReview ? (evaluation?.scope ?? review.subject as DecisionScope) : undefined;
+  const repository = contract ? contract.repo.split('/').filter(Boolean).at(-1) ?? contract.repo : '';
+  const scopeSubject = scopeApproval ? review.subject as ScopeApprovalSubject : undefined;
+  const ruleSubject = review.subject as RuleDecisionSubject;
+  const scope = contract ? <dl className="review-scope">
     <div><dt>Repository</dt><dd>{contract.repo}</dd></div>
     <div><dt>Base Revision</dt><dd>{contract.base}</dd></div>
     {evaluation && <div><dt>Run ID</dt><dd>{evaluation.runId}</dd></div>}
     {evaluation && <div><dt>Revision</dt><dd>{evaluation.revision}</dd></div>}
     <div><dt>Contract Digest</dt><dd>{contract.contract_digest}</dd></div>
     <div><dt>Review Expires</dt><dd>{date(review.expiresAt)}</dd></div>
+  </dl> : scopeSubject ? <dl className="review-scope">
+    <div><dt>Copy</dt><dd>{scopeSubject.copy}</dd></div>
+    <div><dt>Revision</dt><dd>{scopeSubject.revision}</dd></div>
+    <div><dt>Scope Digest</dt><dd>{scopeSubject.scopeDigest}</dd></div>
+    <div><dt>FAS Digest</dt><dd>{scopeSubject.fasDigest}</dd></div>
+    <div><dt>Workspace Digest</dt><dd>{scopeSubject.workspaceDigest}</dd></div>
+    <div><dt>Image ID</dt><dd>{scopeSubject.imageId}</dd></div>
+  </dl> : <dl className="review-scope">
+    <div><dt>Audit ID</dt><dd>{ruleSubject.auditId}</dd></div>
+    <div><dt>Rule</dt><dd>{ruleSubject.obligationId}</dd></div>
+    <div><dt>Composition Digest</dt><dd>{ruleSubject.compositionDigest}</dd></div>
+    <div><dt>Choice</dt><dd>{ruleChoiceLabels[review.choice] ?? review.choice}</dd></div>
+    {review.reason?.trim() && <div><dt>Feedback</dt><dd>{review.reason}</dd></div>}
   </dl>;
   const inputFiles = inputs.map(file => <details key={file.path}>
     <summary><code>{file.path}</code></summary>
@@ -220,10 +244,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       setPending(true);
       try { await confirm(); } finally { setPending(false); }
     }}>
-      {pending ? 'Submitting…' : approval ? 'Approve Contract' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
+      {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
     </button>
   </div>;
-  return <Dialog title={approval ? 'Review Contract' : review.kind === 'review' ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
+  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Audit Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
     returnFocus={returnFocus} className="approval-dialog">
     {approval ? <>
       <div className="approval-body">
@@ -260,8 +284,9 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       <div className="approval-body">
        <p className="dialog-copy">{review.detail}</p>
        {scope}
-       {review.reason && <p>Reason: {review.reason}</p>}
-       {inputs.length > 0 && <section className="review-artifacts"><h3>Exact Committed Verification Inputs</h3>{inputFiles}</section>}
+       {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
+       {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
+       {inputs.length > 0 && <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section>}
        {filesInScope}
       </div>
       <div className="approval-footer">
