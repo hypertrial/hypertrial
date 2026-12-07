@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ -n "${MENTAT_BIN:-}" ]; then node scripts/pair-mentat.mjs --check; else echo 'verify: skipped the Mentat pin check because MENTAT_BIN is not set.'; fi
+pnpm typecheck
+pnpm test
+pnpm build
+pnpm test:e2e
