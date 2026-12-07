@@ -99,13 +99,11 @@ def _configure(copy: Path, template: str) -> None:
         image.init(copy, template)
 
 
-def create(state: Path, repo: Path, template: str) -> dict:
-    """Copy `repo` into a new workspace, configure it, pin its runner image and record it.
+def check_source(state: Path, repo: Path) -> Path:
+    """The resolved source repository, which must be the root of a Git repository with commits outside Mentat state.
 
-    Refusals raise WorkspaceError before anything is written. A failed build raises ValueError and leaves no copy or record.
+    Raises WorkspaceError("invalid_request") for any other repo. Nothing is written.
     """
-    if template not in TEMPLATES:
-        raise WorkspaceError("invalid_request", "template must be rust, python or node")
     state = _state(state)
     copies = copies_root(state)
     repo = Path(repo).expanduser().resolve()
@@ -118,9 +116,23 @@ def create(state: Path, repo: Path, template: str) -> dict:
     if _overlaps(repo, state) or _overlaps(repo, copies):
         raise WorkspaceError("invalid_request", "repo must not be inside or contain Mentat state or its copies")
     try:
-        source_head = image.resolve_revision(repo)
+        image.resolve_revision(repo)
     except GitCommandError as exc:
         raise WorkspaceError("invalid_request", "repo has no commits") from exc
+    return repo
+
+
+def create(state: Path, repo: Path, template: str) -> dict:
+    """Copy `repo` into a new workspace, configure it, pin its runner image and record it.
+
+    Refusals raise WorkspaceError before anything is written. A failed build raises ValueError and leaves no copy or record.
+    """
+    if template not in TEMPLATES:
+        raise WorkspaceError("invalid_request", "template must be rust, python or node")
+    state = _state(state)
+    copies = copies_root(state)
+    repo = check_source(state, repo)
+    source_head = image.resolve_revision(repo)
 
     wid = str(uuid.uuid4())
     final = copies / wid

@@ -227,3 +227,19 @@ def test_committed_mentat_symlink_is_refused_without_writing_outside(tmp_path, b
     assert list(outside.iterdir()) == []
     assert list(workspace.copies_root(state).iterdir()) == []
     assert builds == []
+
+
+def test_check_source_returns_the_root_and_refuses_the_rest(tmp_path):
+    state = tmp_path / "state"
+    source = make_repo(tmp_path / "src")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    git(empty, "init", "-q", "-b", "main")
+    inside = make_repo(state / "src")
+    assert workspace.check_source(state, source) == source.resolve()
+
+    refused = [(source / "pkg", "must be the root"), (empty, "has no commits"), (inside, "inside or contain")]
+    for repo, message in refused:
+        with pytest.raises(workspace.WorkspaceError, match=message) as error:
+            workspace.check_source(state, repo)
+        assert error.value.code == "invalid_request"

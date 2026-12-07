@@ -4,11 +4,15 @@ The manifest lives in STATE/workspaces/<wid>/scope.json, not in the copy. load_s
 source revision, and a commit cannot name its own hash, so the copy only carries the FAS, spec.md and workspace.json.
 """
 
+import fcntl
 import json
 import os
 import re
+import stat
 import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -144,6 +148,78 @@ def _spec(records: list[dict]) -> bytes:
     return ("# Audit scope\n\n" + "\n".join(blocks)).encode()
 
 
+@contextmanager
+def _locked(state: Path, wid: str) -> Iterator[None]:
+    """Hold the workspace's exclusive lock, so concurrent saves cannot race on git's index or on scope.json."""
+    path = workspace.record_path(state, wid).with_name("scope.lock")
+    if not path.parent.is_dir():
+        raise workspace.WorkspaceError("not_found", "Workspace not found")
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _guard(copy: Path, head: str, names: list[str]) -> None:
+    """Refuse unless each target's parents are real directories, at the copy and at HEAD, and its leaf is a regular file.
+
+    Runs before any write, so a refused save leaves nothing behind. Symlinks fail the lstat checks.
+    """
+    parents = set()
+    for name in names:
+        parts = name.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            try:
+                mode = os.lstat(copy / prefix).st_mode
+            except FileNotFoundError:
+                break
+            leaf = depth == len(parts)
+            if not (stat.S_ISREG(mode) if leaf else stat.S_ISDIR(mode)):
+                kind = "regular file" if leaf else "directory"
+                raise _invalid(f"{prefix} must be a {kind} inside the copy")
+            if not leaf:
+                parents.add(prefix)
+    for prefix in parents:
+        listing = gitio.run(
+            copy, "ls-tree", "-z", head, "--", prefix, limit=gitio.MAX_LISTING_BYTES
+        )
+        for entry in listing.split(b"\0"):
+            meta, _, listed = entry.partition(b"\t")
+            if os.fsdecode(listed) == prefix and meta.split(b" ", 1)[0] != b"040000":
+                raise _invalid(f"{prefix} must be a directory at HEAD")
+
+
+def _current(copy: Path, name: str) -> bytes | None:
+    """The bytes of a copy file, or None when it is absent. Call _guard first: a symlinked parent is not refused here."""
+    try:
+        fd = os.open(copy / name, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _invalid(f"{name} must be a regular file inside the copy") from exc
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read()
+
+
+def _write(copy: Path, name: str, data: bytes) -> None:
+    """Write a copy file without following links. Each missing parent is made one level at a time and re-checked."""
+    parts = name.split("/")
+    for depth in range(1, len(parts)):
+        prefix = "/".join(parts[:depth])
+        try:
+            (copy / prefix).mkdir()
+        except FileExistsError:
+            pass
+        if not stat.S_ISDIR(os.lstat(copy / prefix).st_mode):
+            raise _invalid(f"{prefix} must be a directory inside the copy")
+    try:
+        fd = os.open(copy / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666)
+    except OSError as exc:
+        raise _invalid(f"{name} must be a regular file inside the copy") from exc
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
 def _check_specification(fas: bytes, spec: bytes, notes_path: str) -> list[str]:
     """validate_specification on a temporary copy of the seed, so the repository is not touched."""
     with tempfile.TemporaryDirectory() as temp:
@@ -181,6 +257,11 @@ def save(state: Path, wid: str, summary: str, plan: list, manifest: dict) -> dic
         raise _invalid(
             "manifest must be an audit scope without source_revision and with notes_path"
         )
+    with _locked(state, wid):
+        return _save_locked(state, wid, summary, plan, manifest)
+
+
+def _save_locked(state: Path, wid: str, summary: str, plan: list, manifest: dict) -> dict:
     info = workspace.get(state, wid)
     if not info["clean"]:
         raise _invalid("The copy has uncommitted changes; discard them before saving the scope")
@@ -200,24 +281,23 @@ def save(state: Path, wid: str, summary: str, plan: list, manifest: dict) -> dic
             scope = _load(path, copy, head, plan)
         except ValueError as exc:
             return {"status": "invalid", "errors": [str(exc)]}
+    if scope.notes_path is None:
+        raise _invalid("manifest must name notes_path")
+    notes_path = scope.notes_path
 
     fas, errors = _seed(copy, wid, scope, info["sourceHead"])
     if errors:
         return {"status": "invalid", "errors": errors}
     fas_bytes, spec = _pretty(fas), _spec(fas["requirements"])
-    errors = _check_specification(fas_bytes, spec, scope.notes_path)
+    errors = _check_specification(fas_bytes, spec, notes_path)
     if errors:
         return {"status": "invalid", "errors": errors}
 
-    files = {workspace.CONFIG: _pretty(config), FAS_PATH: fas_bytes, scope.notes_path: spec}
-    changed = [
-        name
-        for name, data in files.items()
-        if not (copy / name).is_file() or (copy / name).read_bytes() != data
-    ]
+    files = {workspace.CONFIG: _pretty(config), FAS_PATH: fas_bytes, notes_path: spec}
+    _guard(copy, head, list(files))
+    changed = [name for name, data in files.items() if _current(copy, name) != data]
     for name in changed:
-        (copy / name).parent.mkdir(parents=True, exist_ok=True)
-        (copy / name).write_bytes(files[name])
+        _write(copy, name, files[name])
     if changed:
         head = workspace.git_commit(copy, COMMIT, changed)
     raw = canonical.json_bytes({**candidate, "source_revision": head})

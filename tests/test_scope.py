@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 
@@ -43,11 +44,14 @@ def git(repo, *args):
 
 
 def tree_digest(root: Path) -> dict[str, str]:
-    """Every file and directory under root, keyed by relative path; .git is skipped because git may refresh its index."""
+    """Every file and directory under root, keyed by relative path; .git is skipped because git may refresh its index.
+
+    The save lock is skipped too: every save creates it, even one that writes nothing.
+    """
     entries = {}
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
-        if relative.parts[0] == ".git":
+        if relative.parts[0] == ".git" or relative.name == "scope.lock":
             continue
         entries[str(relative)] = (
             "dir" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
@@ -365,3 +369,55 @@ def test_committed_seed_passes_validate_specification(tmp_path):
     assert {record["area"] for record in fas["requirements"]} == set(AREAS)
     spec = (copy / NOTES).read_text()
     assert all(record["id"] in spec for record in fas["requirements"])
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file"])
+def test_spec_parent_that_is_not_a_directory_is_refused_without_writing_outside(tmp_path, kind):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = make_exchange(tmp_path / "src", CONTRACT)
+    if kind == "symlink":
+        (source / "openspec").symlink_to(outside)
+    else:
+        (source / "openspec").write_text("not a directory\n")
+    git(source, "add", "-A")
+    git(source, "commit", "-qm", "spec parent")
+    state = tmp_path / "state"
+    wid = workspace.create(state, source, "rust")["workspaceId"]
+    copy = Path(workspace.get(state, wid)["copy"])
+    before = (git(copy, "rev-parse", "HEAD"), tree_digest(copy), tree_digest(state))
+
+    with pytest.raises(workspace.WorkspaceError) as error:
+        save(state, wid)
+
+    assert error.value.code == "invalid_request"
+    assert list(outside.iterdir()) == []
+    assert (git(copy, "rev-parse", "HEAD"), tree_digest(copy), tree_digest(state)) == before
+
+
+def test_concurrent_saves_end_consistent(tmp_path):
+    state, wid, copy = make_workspace(tmp_path)
+    commits = int(git(copy, "rev-list", "--count", "HEAD"))
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def run(summary):
+        barrier.wait()
+        try:
+            outcomes.append(scope.save(state, wid, summary, PLAN, manifest())["status"])
+        except Exception as exc:  # reported by the assertion below
+            outcomes.append(exc)
+
+    # Different summaries, so each save commits and the two cannot share one commit.
+    threads = [threading.Thread(target=run, args=(text,)) for text in (SUMMARY, SUMMARY + " again")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert outcomes.count("saved") == 2, outcomes
+    head = git(copy, "rev-parse", "HEAD")
+    stored = json.loads((state / "workspaces" / wid / "scope.json").read_text())
+    assert stored["source_revision"] == head
+    assert git(copy, "rev-list", "--count", "HEAD") == str(commits + 2)
+    assert scope.get(state, wid)["status"] == "saved"
