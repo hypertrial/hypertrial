@@ -291,7 +291,7 @@ setInterval(() => {}, 1000);
 // Setup routes stand in for the paired bridge: each test answers the methods it exercises and fails on any other.
 const bridgeAnswers=(service:DukeService,answer:(method:string,params:any)=>unknown)=>vi.spyOn((service as any).bridge as {call(method:string,params:any):unknown},'call').mockImplementation(async(method:string,params:any)=>answer(method,params));
 const runnerStatus={state:'running',mounts:'unshared',resources:{cpu:4,memory:8,disk:60},versions:{colima:'0.10.3',docker:'29.5.2',buildx:'0.36.1'},detail:'Runner is running.',next:'none'};
-const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:true,ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus};
+const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus};
 describe('Setup routes',()=>{
   it('serves system status behind the session and probes the bridge at most once per five seconds',async()=>{
     const {server,req}=setup(); try {
