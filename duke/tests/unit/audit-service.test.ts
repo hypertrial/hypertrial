@@ -59,7 +59,7 @@ class Bridge extends EventEmitter {
     if (method === 'scope.save') return { status: 'saved', scopeDigest: sha('1'), revision: rev, committed: true, fas: { records: 6, areas: 6 }, subjectDigest: sha('2') };
     if (method === 'audit.start') return snapshot(params);
     if (method === 'audit.get' || method === 'audit.cancel') return snapshot();
-    if (method === 'audit.list') return { audits: [snapshot()] };
+    if (method === 'audit.list') { const { phase: _p, jobs: _j, usage: _u, ...summary } = snapshot(); return { audits: [summary] }; }
     if (method === 'audit.result') return { auditId, compositionDigest: sha('4'), scopeDigest: sha('1'), sourceRevision: rev, checkpoint: rev, exitCode: 0, rules: [{ obligationId: 'XCHG-002', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', statement: 'Each order balances.', source: 'docs/contract.md', components: ['engine'], status: 'violation', gaps: [], checks: [], decision: { status: 'none' } }] };
     throw new Error(`Unexpected bridge call ${method}`);
   }

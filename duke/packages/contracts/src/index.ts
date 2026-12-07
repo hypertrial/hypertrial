@@ -80,7 +80,8 @@ export interface AuditSnapshot { auditId: string; workspaceId: string; status: A
 export interface AuditRuleDecision { status: 'none' | 'approve' | 'suggest' | 'unresolved'; entry?: DecisionEntry }
 export interface AuditRule { obligationId: string; requirementId: string; statement: string; source: string; components: string[]; status: 'pass' | 'violation' | 'incomplete'; gaps: Record<string, unknown>[]; checks: { command: string[]; status: string }[]; decision: AuditRuleDecision; unknownDecision?: { requestId: string } }
 export interface AuditResult { auditId: string; compositionDigest: string; scopeDigest: string; sourceRevision: string; checkpoint: string; exitCode: number; rules: AuditRule[] }
-export interface AuditList { audits: AuditSnapshot[] }
+export type AuditSummary = Omit<AuditSnapshot, 'phase' | 'jobs' | 'usage' | 'exit' | 'logTail'>;
+export interface AuditList { audits: AuditSummary[] }
 export const baselineScopeSchema =z.object({ base: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/), digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export type BaselineScope = z.infer<typeof baselineScopeSchema>;
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
@@ -193,6 +194,7 @@ const auditJobSchema = z.object({ jobId: z.string().min(1), kind: z.string().min
 const auditUsageSchema = z.object({ tokens: z.number().int().min(0), calls: z.number().int().min(0), failed: z.number().int().min(0), elapsedSeconds: z.number().min(0), limitSeconds: z.number().min(0), spent: z.number().nullable(), cap: z.number().nullable() }).strict();
 const auditExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: z.enum(['time or plan limit', 'interrupted', 'failed']).nullable() }).strict();
 const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict() }).strict();
+const auditSummarySchema = auditSnapshotSchema.omit({ phase: true, jobs: true, usage: true, exit: true, logTail: true });
 const auditEventBase = { seq: z.number().int().min(1), at: datetimeSchema };
 const auditEventSchema = z.discriminatedUnion('type', [
   z.object({ ...auditEventBase, type: z.literal('phase'), name: auditPhaseSchema }).strict(),
@@ -236,7 +238,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'audit.start' || method === 'audit.get' || method === 'audit.cancel') return auditSnapshotSchema.parse(value);
   if (method === 'audit.events') return auditEventsSchema.parse(value);
   if (method === 'audit.result') return auditResultSchema.parse(value);
-  if (method === 'audit.list') return z.object({ audits: z.array(auditSnapshotSchema).max(100) }).strict().parse(value);
+  if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema).max(100) }).strict().parse(value);
   if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
   return value;
 }
