@@ -4,6 +4,8 @@ import math
 import os
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,7 +18,7 @@ from .autonomy_cli import AgentBackend
 from .autonomy_cli import agent_backend as selected_backend
 from .autonomy_cli import register as register_autonomy
 from .autonomy_runtime import codex_status
-from .canonical import json_bytes
+from .canonical import decode_json, json_bytes
 from .claims import checked_claims, provenance_lines, write_claims
 from .claims_notion import notion_claims
 from .command import emit, finish, operator_confirm, visible_text
@@ -50,6 +52,14 @@ image_app = typer.Typer(no_args_is_help=True)
 app.add_typer(system_app, name="system", help="Check Codex, the runner VM and Mentat's identity.")
 app.add_typer(runner_app, name="runner", help="Manage the dedicated Docker runner VM.")
 app.add_typer(image_app, name="image", help="Create, build and pin a repository's runner image.")
+workspace_app = typer.Typer(no_args_is_help=True)
+scope_app = typer.Typer(no_args_is_help=True)
+audit_app = typer.Typer(no_args_is_help=True)
+rule_app = typer.Typer(no_args_is_help=True)
+app.add_typer(workspace_app, name="workspace", help="Create and inspect workspaces.")
+app.add_typer(scope_app, name="scope", help="Save and approve the audit scope of a workspace.")
+app.add_typer(audit_app, name="audit", help="Start, inspect and cancel module-scoped audits.")
+app.add_typer(rule_app, name="rule", help="Decide one rule of a completed audit.")
 showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris configuration bug.")
 
 Repo = Annotated[Path, typer.Option(exists=True, file_okay=False, help="Local Git repository.")]
@@ -81,13 +91,13 @@ TimeLimit = Annotated[
     int,
     typer.Option("--time", callback=_time_limit_value, help="Time limit in seconds for a local analysis, 60 to 3600."),
 ]
+AuditTime = Annotated[int, typer.Option("--time", callback=_time_limit_value, help="Time limit in seconds, 60 to 3600.")]
 NoOpen = Annotated[bool, typer.Option("--no-open", help="Do not open the local analysis report in a browser.")]
 KeepSnapshot = Annotated[bool, typer.Option("--keep-snapshot", help="Keep this local snapshot.")]
-AuditScope = Annotated[Path | None, typer.Option("--audit-scope", help="Use a reviewed module scope for local Audit.")]
 
 
 def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open: bool, keep_snapshot: bool,
-                  agent_backend: str | None, audit_scope: Path | None = None, whole_repo: bool = False) -> int:
+                  agent_backend: str | None) -> int:
     """Run the local analysis on the selected backend; Codex is a plan with no dollar cap, so --cost-cap is refused."""
     try:
         backend = selected_backend(agent_backend)
@@ -96,8 +106,7 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
     return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
-                             open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot,
-                             audit_scope=audit_scope, whole_repo=whole_repo)
+                             open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
 
 
 @app.callback(invoke_without_command=True)
@@ -143,10 +152,9 @@ def _given(ctx: typer.Context, name: str) -> bool:
 @app.command("check")
 def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
                      no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False,
-                     agent_backend: AgentBackend = None, audit_scope: AuditScope = None,
-                     whole_repo: Annotated[bool, typer.Option("--whole-repo", help="Use whole-repository selection with the registered Audit scope.")] = False) -> None:
+                     agent_backend: AgentBackend = None) -> None:
     """Analyze this Git repository, as bare mentat does."""
-    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend, audit_scope, whole_repo))
+    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
 
 
 def _state(ctx: typer.Context, project: Project) -> Path:
@@ -667,16 +675,227 @@ def image_init(
 
 @image_app.command("build")
 def image_build(
+    ctx: typer.Context,
     repo: Annotated[Path, typer.Option(help="Local Git repository.")] = Path("."),
     revision: Annotated[str | None, typer.Option(help="Full commit ID; default HEAD.")] = None,
     pin: Annotated[bool, typer.Option("--pin", help="Write runner.image into .mentat/workspace.json.")] = False,
 ) -> None:
     """Build the committed Dockerfile, verify it runs as user 65534, and print the image ID."""
+    from .bridge import Bridge
+
     try:
         root = repo.resolve()
-        result = image.build(root, image.resolve_revision(root, revision))
-        if pin:
-            result["pinned"] = str(image.pin(root, result["imageId"]))
+        with Bridge(ctx.obj["state"]).runner_change():  # refused while an audit is active, as the bridge refuses it
+            result = image.build(root, image.resolve_revision(root, revision))
+            if pin:
+                result["pinned"] = str(image.pin(root, result["imageId"]))
         _print({"status": "pass", **result})
     except _USER_ERRORS as exc:
         _error(exc, True)
+
+
+def _mentat_state(ctx: typer.Context) -> Path:
+    return evidence.state_directory(ctx.obj["state"])
+
+
+def _report(result: dict, output_json: bool) -> None:
+    """The result as JSON with --json; otherwise one line per field, with nested values as JSON."""
+    if output_json:
+        _print(result)
+        return
+    for key, value in result.items():
+        typer.echo(f"{key}  {value if isinstance(value, str) else json_bytes(value).decode().rstrip()}")
+
+
+def _show(output_json: bool, action: Callable[[], dict]) -> None:
+    try:
+        result = action()
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    _report(result, output_json)
+
+
+@workspace_app.command("create")
+def workspace_create(
+    ctx: typer.Context,
+    repo: Annotated[Path, typer.Argument(exists=True, file_okay=False, help="Local Git repository with commits.")],
+    template: Annotated[Literal["rust", "python", "node"], typer.Option(help="Runner image template.")] = "rust",
+    output_json: JsonOutput = False,
+) -> None:
+    """Copy a repository into a workspace and pin its runner image. Waits for the image build."""
+    from .bridge import Bridge
+
+    try:
+        with Bridge(ctx.obj["state"]).runner_change():
+            result = service.workspace_create(_mentat_state(ctx), repo, template)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    _report(result, output_json)
+
+
+@workspace_app.command("show")
+def workspace_show(ctx: typer.Context, wid: str, output_json: JsonOutput = False) -> None:
+    """Show a workspace's record, its copy's HEAD and whether the copy is clean."""
+    _show(output_json, lambda: service.workspace_get(_mentat_state(ctx), wid))
+
+
+@workspace_app.command("list")
+def workspace_list(
+    ctx: typer.Context,
+    repo: Annotated[Path | None, typer.Option(help="Only copies made from this repository.")] = None,
+) -> None:
+    """List workspaces, newest first."""
+    try:
+        records = service.workspace_list(_mentat_state(ctx), repo)
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+        return
+    for record in records:
+        typer.echo(f"{record['workspaceId']}  {record['createdAt']}  {record['sourceRepo']}")
+
+
+@scope_app.command("save")
+def scope_save(
+    ctx: typer.Context,
+    wid: str,
+    form: Annotated[Path, typer.Argument(exists=True, dir_okay=False,
+                                         help="JSON object with summary, plan and manifest.")],
+    output_json: JsonOutput = False,
+) -> None:
+    """Validate and save a workspace's audit scope. It is committed to the copy when anything changed."""
+    try:
+        values = decode_json(form.read_bytes())
+        if not isinstance(values, dict) or set(values) != {"summary", "plan", "manifest"}:
+            raise ValueError("FORM must be a JSON object with summary, plan and manifest")
+        result = service.scope_save(_mentat_state(ctx), wid, values["summary"], values["plan"], values["manifest"])
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    _report(result, output_json)
+    if result["status"] != "saved":
+        raise typer.Exit(1)
+
+
+@scope_app.command("show")
+def scope_show(ctx: typer.Context, wid: str, output_json: JsonOutput = False) -> None:
+    """Show a workspace's saved scope and its approval state."""
+    _show(output_json, lambda: service.scope_get(_mentat_state(ctx), wid))
+
+
+@scope_app.command("approve")
+def scope_approve(ctx: typer.Context, wid: str) -> None:
+    """Approve a workspace's saved scope at Gate A, after its reviewed files are printed. Needs a terminal."""
+    try:
+        state = _mentat_state(ctx)
+        request = uuid4().hex
+        review = service.prepare(state, None, decisions.SCOPE_APPROVAL, request_id=request,
+                                 target={"workspaceId": wid})
+        for item in review["artifacts"]:
+            typer.echo(f"--- {item['path']}")
+            typer.echo(item["content"])
+        operator_confirm(f"Approve the audit scope for workspace {wid}?")
+        service.commit(state, review["token"], request, actor=_CLI_ACTOR)
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+        return
+    finish({"status": "pass", "detail": f"Scope approved for workspace {wid}"}, False)
+
+
+def _wait(state: Path, aid: str, output_json: bool) -> int:
+    """Print the audit's events until it ends, and return its exit code. Ctrl-C requests a cancel and keeps waiting."""
+    cursor = 0
+    while True:
+        try:
+            page = service.audit_events(state, aid, cursor)
+            for event in page["events"]:
+                typer.echo(json_bytes(event).decode().rstrip())
+            cursor = page["next"]
+            if page["done"]:
+                break
+            time.sleep(1)
+        except KeyboardInterrupt:
+            service.audit_cancel(state, aid)
+    snapshot = service.audit_get(state, aid)
+    _report(snapshot, output_json)
+    return 2 if snapshot.get("exitCode") is None else snapshot["exitCode"]
+
+
+@audit_app.command("start")
+def audit_start(
+    ctx: typer.Context,
+    wid: str,
+    time_limit: AuditTime = 1800,
+    wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the audit's exit code.")] = False,
+    output_json: JsonOutput = False,
+) -> None:
+    """Start a module-scoped audit of a workspace whose scope is approved."""
+    from .bridge import Bridge
+
+    try:
+        state = _mentat_state(ctx)
+        aid = uuid4().hex
+        snapshot = service.audit_start(state, aid, wid, time_limit, runner_guard=Bridge(state).audit_guard)
+        if not wait:
+            _report(snapshot, output_json)
+            return
+        code = _wait(state, aid, output_json)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    raise typer.Exit(code)
+
+
+@audit_app.command("status")
+def audit_status(ctx: typer.Context, aid: str, output_json: JsonOutput = False) -> None:
+    """Show an audit's status, phase, jobs and usage."""
+    _show(output_json, lambda: service.audit_get(_mentat_state(ctx), aid))
+
+
+@audit_app.command("cancel")
+def audit_cancel(ctx: typer.Context, aid: str, output_json: JsonOutput = False) -> None:
+    """Ask a running audit to stop. Repeating the request is harmless."""
+    _show(output_json, lambda: service.audit_cancel(_mentat_state(ctx), aid))
+
+
+@audit_app.command("result")
+def audit_result(ctx: typer.Context, aid: str, output_json: JsonOutput = False) -> None:
+    """Show a completed audit's rules, their outcomes and their decisions."""
+    _show(output_json, lambda: service.audit_result(_mentat_state(ctx), aid))
+
+
+@audit_app.command("list")
+def audit_list(ctx: typer.Context, wid: str) -> None:
+    """List a workspace's audits, newest first."""
+    try:
+        audits = service.audit_list(_mentat_state(ctx), wid)
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+        return
+    for audit in audits:
+        typer.echo(f"{audit['auditId']}  {audit['status']}  {audit['createdAt']}")
+
+
+@rule_app.command("decide")
+def rule_decide(
+    ctx: typer.Context,
+    aid: str,
+    obligation: str,
+    choice: Literal["approve", "suggest", "unresolved"],
+    reason: Annotated[str | None, typer.Option(help="Why. Required for suggest.")] = None,
+) -> None:
+    """Record approve, suggest or unresolved for one rule of a completed audit. Needs a terminal."""
+    try:
+        state = _mentat_state(ctx)
+        request = uuid4().hex
+        review = service.prepare(state, None, decisions.RULE_DECISION, request_id=request, action=choice,
+                                 reason=reason, target={"auditId": aid, "obligationId": obligation})
+        rule = next(item for item in service.audit_result(state, aid)["rules"] if item["obligationId"] == obligation)
+        typer.echo(f"{obligation}  {rule['status']}  {rule['statement']}")
+        operator_confirm(f"Record {choice} for {obligation} in audit {aid}?")
+        service.commit(state, review["token"], request, actor=_CLI_ACTOR)
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+        return
+    finish({"status": "pass", "detail": f"Rule {obligation} of audit {aid} recorded as {choice}"}, False)

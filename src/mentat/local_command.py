@@ -518,7 +518,7 @@ class Progress(Protocol):
 
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
-             backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False,
+             backend: str = "responses", audit_scope: Path | None = None,
              run_id: str | None = None, progress: Progress | None = None) -> int:
     if progress is not None:
         progress.phase("preflight")
@@ -528,8 +528,6 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         ancestor.exists() and os.path.samefile(ancestor, toplevel) for ancestor in (root, *root.parents)
     ):
         raise ValueError(f"--state must be outside the repository; choose a directory outside {toplevel}")
-    if whole_repo and audit_scope is None:
-        raise ValueError("--whole-repo requires --audit-scope")
     if run_id is not None and _RUN_ID.fullmatch(run_id) is None:
         raise ValueError("run_id must be 1 to 128 letters, digits, '.', '_', '~' or '-', starting with a letter or digit")
     if backend == "codex":  # the one check before the snapshot; the API key is neither read nor required
@@ -626,8 +624,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                     except Exception:  # an unavailable ledger cannot establish a composition result
                         pass
                     write_composition(run / "composition.json", scope, snapshot=raw,
-                                      base=snapshot["base"], session_id=session_id, repo=repo,
-                                      selection="whole-repo" if whole_repo else "scoped")
+                                      base=snapshot["base"], session_id=session_id, repo=repo)
                     composition_written = True
                 except Exception as exc:
                     typer.echo(f"mentat: composition evidence not written: {_describe(exc)}", err=True)
@@ -654,8 +651,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
                                   mapping_share_spent=meter.mapping_share_spent,
-                                  **({"audit_scope": scope, "audit_selection": "whole-repo" if whole_repo else "scoped"}
-                                     if scope is not None else {}))
+                                  **({"audit_scope": scope} if scope is not None else {}))
         if progress is not None:
             progress.attach(store, meter)
         timer = threading.Timer(seconds, expire)
@@ -814,13 +810,13 @@ def _describe(exc: BaseException) -> str:
 
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
-        backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False,
+        backend: str = "responses", audit_scope: Path | None = None,
         run_id: str | None = None, progress: Progress | None = None) -> int:
     """Analyze the current repository and return the process exit code. Codex runs have no cost cap.
     run_id names the run directory (default: a generated local-... id); progress records the phases."""
     try:
         return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
-                        backend=backend, audit_scope=audit_scope, whole_repo=whole_repo,
+                        backend=backend, audit_scope=audit_scope,
                         run_id=run_id, progress=progress)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)

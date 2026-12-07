@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -1302,40 +1303,8 @@ def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
     assert recorded == [(tmp_path, 0.5, 600, True, "responses")]
 
 
-def test_check_passes_the_opt_in_scope_to_local_analysis(home, tmp_path, monkeypatch):
-    calls = []
-
-    def fake(state, **options):
-        calls.append((state, options))
-        return 0
-
-    monkeypatch.setattr(local_command, "run", fake)
-    scope = tmp_path / "scope.json"
-    result = runner.invoke(app, ["check", "--audit-scope", str(scope)])
-    assert result.exit_code == 0, result.output
-    assert calls[0][1]["audit_scope"] == scope
-    assert runner.invoke(app, ["--audit-scope", str(scope)]).exit_code != 0
-
-
-def test_whole_repo_selection_requires_scope_and_reaches_local_analysis(home, tmp_path, monkeypatch):
-    calls = []
-
-    def fake(state, **options):
-        calls.append(options)
-        return 0
-
-    monkeypatch.setattr(local_command, "run", fake)
-    scope = tmp_path / "scope.json"
-    result = runner.invoke(app, ["check", "--audit-scope", str(scope), "--whole-repo"])
-    assert result.exit_code == 0, result.output
-    assert calls[0]["audit_scope"] == scope
-    assert calls[0]["whole_repo"] is True
-
-
-def test_whole_repo_selection_without_scope_is_rejected_before_agent_calls(project, home, monkeypatch, capsys):
-    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, whole_repo=True) == 2
-    assert "requires --audit-scope" in capsys.readouterr().err
+def test_whole_repo_selection_is_removed_from_local_analysis():
+    assert "whole_repo" not in inspect.signature(local_command.run).parameters
 
 
 def test_scope_inputs_use_captured_regular_committed_files_and_effective_checks(project, tmp_path):
