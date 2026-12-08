@@ -5,7 +5,6 @@ files, then a canonical manifest.json. verify reads only that directory and runs
 docs/specifications/duke-bridge-v2.md. It never writes, so it needs no STATE.
 """
 
-import hashlib
 import os
 import re
 import shutil
@@ -13,6 +12,7 @@ from pathlib import Path
 
 from . import audit_run, decisions, evidence, gitio, scope, workspace
 from .canonical import decode_json, digest, json_bytes
+from .cohort import audit_id as cohort_audit_id
 
 KINDS = ("campaign", "cohort")
 _CAMPAIGN_ID = re.compile(r"[a-f0-9]{64}")
@@ -158,7 +158,7 @@ def _cohort(state: Path, entries: list[dict], cid: str) -> tuple[dict[str, bytes
     files = {f"cohorts/{cid}/cohort.json": (root / "cohort.json").read_bytes()}
     for case in cohort["cases"]:
         _include(files, f"cohorts/{cid}/cases/{case['slot']}/scope.json", root / "cases" / case["slot"] / "scope.json")
-        aid = _case_audit(cid, case["slot"])
+        aid = cohort_audit_id(cid, case["slot"])
         if (state / "audits" / aid / "receipt.json").is_file():
             files.update(_audit(state, aid, full=True))
     for item in [applied["config"], *applied["files"]]:
@@ -166,11 +166,6 @@ def _cohort(state: Path, entries: list[dict], cid: str) -> tuple[dict[str, bytes
     if applied["fas"]["fromAudit"] is not None:  # provenance: its receipt and reviewed/ only
         files.update(_audit(state, applied["fas"]["fromAudit"], full=False))
     return files, [approval]
-
-
-def _case_audit(cid: str, slot: str) -> str:
-    """A slot's auditId, derived from its cohort and slot so that a replayed start finds its own receipts."""
-    return hashlib.sha256(f"{cid}/{slot}".encode()).hexdigest()[:32]
 
 
 def _audit(state: Path, aid: str, *, full: bool) -> dict[str, bytes]:
