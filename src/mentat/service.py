@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from . import (
     audit_run,
+    autonomy_run,
     campaign,
     cohort,
     colima,
@@ -40,9 +42,13 @@ from . import (
 )
 from . import scope_draft as draft_job
 from . import scope_dry_run as dry_run_job
+from .autonomy import initialize, load_config, state_path
 from .autonomy_config import validate_config
-from .autonomy_runtime import CODEX_VERSION, CodexAgent, codex_status
+from .autonomy_policy import check_policy, load_policy_path, merge_authority, pin_policy
+from .autonomy_projection import project
+from .autonomy_runtime import CODEX_VERSION, CodexAgent, codex_status, git
 from .autonomy_spec_scope import FAS_PATH
+from .autonomy_state import IntegrationCapacityError, Store
 from .canonical import decode_json, digest, json_bytes
 from .decisions import (
     ACCEPTANCE,
@@ -54,11 +60,19 @@ from .decisions import (
     DecisionError,
 )
 from .gitio import verify_revision
-from .project import Project, load_project
+from .project import Project, load_project, safe_relative_path
 
 MAX_MESSAGE = 1_000_000
 PACKAGE = Path(__file__).resolve().parent
 CHILD = (sys.executable, "-I", "-m", "mentat.audit_run")
+AUTONOMY_CHILD = (sys.executable, "-I", "-m", "mentat.autonomy_run")
+MERGE_POLICIES = ("github-protected", "controller-private")
+AUTONOMY_SECONDS = 7200
+SESSION_ID = re.compile(r"[a-f0-9]{32}")
+REQUEST_ID = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+RESOURCES = ("requirements", "claims", "jobs", "findings", "decisions", "evidence", "inventory")
+PAGE_BYTES = 512 * 1024  # the bound on one autonomy.records result
+ACTIVE_RUN = "An autonomy run is already active for this repository"
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId"),
            INTENT_ANSWER: ("auditId", "questionId")}
@@ -765,9 +779,9 @@ def _campaign_record(state: Path, campaign_id: str, wid: str, entry: dict) -> No
     }))
 
 
-def _claim(path: Path, context: bytes) -> int:
-    """Create the audit's directory, lock its owner.lock and write its owner context. Returns the locked descriptor. An
-    audit with a receipt is refused."""
+def _claim(path: Path, context: bytes | None) -> int:
+    """Create the run's directory, lock its owner.lock and, for an audit, write its owner context. Returns the locked
+    descriptor. A run with a receipt is refused."""
     if (path / "receipt.json").is_file():
         raise workspace.WorkspaceError("conflict", "Audit ID is already used for another audit")
     path.mkdir(mode=0o700, exist_ok=True)
@@ -775,15 +789,16 @@ def _claim(path: Path, context: bytes) -> int:
     try:
         # Locked before the ticket and the receipt exist: a ticket is live only while its owner lock is held.
         fcntl.flock(owner, fcntl.LOCK_EX)
-        evidence.write_record(path / "owner-context.json", context)
+        if context is not None:
+            evidence.write_record(path / "owner-context.json", context)
     except BaseException:
         os.close(owner)
         raise
     return owner
 
 
-def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int], context: bytes) -> int:
-    """Claim the audit, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
+def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int], context: bytes | None) -> int:
+    """Claim the run, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
     owner = _claim(path, context)
     try:
         receipt["queueSeq"] = enqueue(path / "owner.lock")
@@ -808,18 +823,18 @@ def _amend(path: Path, change: Callable[[dict], object]) -> None:
 
 
 def _spawn_failed(receipt: dict) -> None:
-    receipt.update(status="failed", finishedAt=evidence.now(), error="The audit process could not be started")
+    what = "autonomy" if "runId" in receipt else "audit"  # the receipt's own key names its kind
+    receipt.update(status="failed", finishedAt=evidence.now(), error=f"The {what} process could not be started")
 
 
-def _spawn(state: Path, aid: str, copy: str, owner: int, child) -> None:
-    """Start the audit child in its own session, holding owner.lock, and record its process group."""
-    path = state / "audits" / aid
+def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child) -> None:
+    """Start the child for the run directory path, in its own session, holding owner.lock, and record its process group."""
     env = {key: value for key, value in os.environ.items()
            if key in _CHILD_ENV or key.startswith(_CHILD_ENV_PREFIX)}
     try:
         with (path / "run.log").open("ab") as log:
             proc = subprocess.Popen(
-                [*child, "--state", str(state), "--owner-fd", str(owner), aid], cwd=copy,
+                [*child, "--state", str(state), "--owner-fd", str(owner), path.name], cwd=cwd,
                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 pass_fds=(owner,), env=env,
             )
@@ -862,10 +877,10 @@ def _key_preflight(backend: str) -> None:
         raise workspace.WorkspaceError("invalid_request", "Set the OpenAI API key in Setup")
 
 
-def _limits(backend: str | None, seconds, cost_cap) -> tuple[str, float | None]:
+def _limits(backend: str | None, seconds, cost_cap, maximum: int) -> tuple[str, float | None]:
     """Refuse a seconds or backend that no run may take, and return the backend and the cost cap to store for it."""
-    if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= 3600:
-        raise workspace.WorkspaceError("invalid_request", "seconds must be an integer from 60 to 3600")
+    if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= maximum:
+        raise workspace.WorkspaceError("invalid_request", f"seconds must be an integer from 60 to {maximum}")
     if backend not in ("codex", "responses"):
         raise workspace.WorkspaceError("invalid_request", "backend must be codex or responses")
     return backend, _cost_cap(backend, cost_cap)
@@ -891,7 +906,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
         parent = audit_run.get(state, again_of)
         backend, cost_cap = parent["backend"], parent["costCap"]
         seconds = parent["seconds"] if seconds is None else seconds
-    backend, cost_cap = _limits(backend, seconds, cost_cap)
+    backend, cost_cap = _limits(backend, seconds, cost_cap, 3600)
     if _replays(state, aid, wid, seconds, backend, cost_cap, again_of):
         return audit_run.get(state, aid)
     info = workspace.get(state, wid)
@@ -925,7 +940,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
                 "againOf": again_of, "ownerContextDigest": digest(context),
             }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock), context)
         try:
-            _spawn(state, aid, info["copy"], owner, child)
+            _spawn(state, audits / aid, info["copy"], owner, child)
         finally:
             os.close(owner)
     return audit_run.get(state, aid)
@@ -971,7 +986,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
     """
     state = Path(state).expanduser().resolve()
     seconds = 1800 if seconds is None else seconds
-    backend, cost_cap = _limits(backend, seconds, cost_cap)
+    backend, cost_cap = _limits(backend, seconds, cost_cap, 3600)
     wanted = {"backend": backend, "seconds": seconds, "costCap": cost_cap}
     started = cohort.status(state, cid)
     if started["start"] is not None:
@@ -1025,7 +1040,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
             reserved = list(zip(missing, paths, owners, strict=True))
         try:
             for case, path, owner in reserved:
-                _spawn(state, path.name, subjects[case["slot"]]["copy"], owner, child)
+                _spawn(state, path, subjects[case["slot"]]["copy"], owner, child)
         finally:
             for _, _, owner in reserved:
                 os.close(owner)
@@ -1090,6 +1105,297 @@ def audit_compare(state: Path, a: str, b: str) -> dict:
 
 def audit_log(state: Path, aid: str, after: int | None = None, limit: int = 65536) -> dict:
     return audit_run.log(state, aid, after, limit)
+
+
+def _runs_dir(state: Path) -> Path:
+    return state / "autonomy" / "runs"
+
+
+def _policy_path(state: Path, repo: Path) -> Path:
+    return state_path(repo, state).parent / "policy.json"
+
+
+def _committed(repo: Path) -> bool:
+    try:
+        load_config(repo, "HEAD")
+    except (ValueError, RuntimeError):
+        return False
+    return True
+
+
+def _active(state: Path, repo: Path) -> bool:
+    return any(run["status"] in autonomy_run.ACTIVE for run in autonomy_run.runs(state, str(repo)))
+
+
+def _policy_view(policy: dict) -> dict:
+    authority = merge_authority(policy)
+    return {"mergePolicy": authority["mode"] if authority is not None else "github-protected",
+            "autoMerge": policy["auto_merge"], "sessionSeconds": policy["session_seconds"],
+            "concurrency": policy["concurrency"], "maxAttempts": policy["max_attempts"],
+            "reviewRounds": policy["review_rounds"], "localChecks": policy["mandatory_local_checks"],
+            "workerChecks": policy["mandatory_worker_checks"], "sourceChecks": policy["mandatory_source_checks"],
+            "imageId": policy["worker_profile"]["image_id"]}
+
+
+def autonomy_init(state: Path, repo: Path, merge_policy: str = "github-protected", trust: bool = False) -> dict:
+    """Write .mentat/workspace.json when it is missing, then pin the policy once per state, as `mentat init` does.
+    Refused while a run of this repository is active, before anything is written."""
+    state = Path(state).expanduser().resolve()
+    repo = workspace.check_source(state, repo)
+    if merge_policy not in MERGE_POLICIES:
+        raise workspace.WorkspaceError("invalid_request", "mergePolicy must be github-protected or controller-private")
+    _runs_dir(state).mkdir(parents=True, exist_ok=True)
+    with _locked(_runs_dir(state) / ".lock"):
+        if _active(state, repo):
+            raise workspace.WorkspaceError("conflict", ACTIVE_RUN)
+        try:
+            config = initialize(repo)
+        except colima.RunnerError:
+            raise
+        except (ValueError, RuntimeError) as exc:
+            raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
+        try:
+            policy = pin_policy(repo, state, config, merge_policy=merge_policy, trust_configured_checks=trust)
+        except colima.RunnerError:  # no pinned image: the runner's own next action
+            raise
+        except ValueError as exc:
+            raise workspace.WorkspaceError("conflict", str(exc)) from exc
+    return {"repo": str(repo), "configCommitted": _committed(repo), "policy": _policy_view(policy)}
+
+
+def _sessions(store: Store) -> list[dict]:
+    # shortcut: Store has no session listing, so this reads the sessions table directly; move it into Store.sessions, which autonomy_state.py owns.
+    with store._connect() as db:
+        rows = db.execute("SELECT id, status, head, base, started_at, deadline FROM sessions ORDER BY rowid DESC LIMIT 100").fetchall()
+    return [{"sessionId": row["id"], "status": row["status"], "head": row["head"], "base": row["base"],
+             "createdAt": _iso(row["started_at"]), "deadline": _iso(row["deadline"])} for row in rows]
+
+
+def _iso(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, UTC).isoformat(timespec="seconds")
+
+
+def autonomy_list(state: Path, repo: Path) -> dict:
+    state = Path(state).expanduser().resolve()
+    repo = workspace.check_source(state, repo)
+    path = state_path(repo, state)
+    return {"initialized": _policy_path(state, repo).is_file(), "configCommitted": _committed(repo),
+            "runs": autonomy_run.runs(state, str(repo)),
+            "sessions": _sessions(Store(path)) if path.is_file() else []}
+
+
+def _surface(value: object) -> str:
+    """A repo-relative tracked path of at most 1024 bytes."""
+    try:
+        if not isinstance(value, str) or len(value.encode()) > 1024:
+            raise ValueError
+        return safe_relative_path(value)
+    except ValueError as exc:
+        raise workspace.WorkspaceError("invalid_request", "specSurface must be a repo-relative path of at most 1024 bytes") from exc
+
+
+def _run_replays(path: Path, identity: dict) -> bool:
+    """True when the run ID already has a receipt with this identity. A receipt with other settings is a conflict."""
+    if not (path / "receipt.json").is_file():
+        return False
+    receipt = evidence.read_json(path / "receipt.json")
+    if {key: receipt[key] for key in identity} != identity:
+        raise workspace.WorkspaceError("conflict", "The run ID was already used with other settings")
+    return True
+
+
+def autonomy_start(state: Path, rid: str, repo: Path, *, session: str | None = None, spec_surface: str | None = None,
+                   seconds: int | None = None, backend: str | None = None, cost_cap: float | None = None,
+                   runner_guard: Callable[[], AbstractContextManager], child=AUTONOMY_CHILD) -> dict:
+    """Preflight, reserve, queue and spawn one autonomy run, and return its snapshot. session is resumed when given, and
+    a new session is created otherwise. A refusal writes nothing. runner_guard() is entered for the runner check and the
+    reservation, as for audit_start. child is the argv that runs mentat.autonomy_run.
+    """
+    state = Path(state).expanduser().resolve()
+    path = autonomy_run.directory(state, rid)
+    repo = workspace.check_source(state, repo)
+    if session is not None and (not isinstance(session, str) or SESSION_ID.fullmatch(session) is None):
+        raise workspace.WorkspaceError("invalid_request", "sessionId must be 32 lowercase hexadecimal characters")
+    if spec_surface is not None:
+        if session is not None:
+            raise workspace.WorkspaceError("invalid_request", "surface scope is inferred on resume")
+        spec_surface = _surface(spec_surface)
+    seconds = 3600 if seconds is None else seconds
+    backend, cost_cap = _limits(backend, seconds, cost_cap, AUTONOMY_SECONDS)
+    identity = {"repo": str(repo), "mode": "run" if session is None else "resume", "specSurface": spec_surface,
+                "seconds": seconds, "backend": backend, "costCap": cost_cap}
+    if session is not None:
+        identity["sessionId"] = session  # a run's session is set by its child, so only a resume's is part of its identity
+    if _run_replays(path, identity):
+        return autonomy_run.get(state, rid)
+    if not _policy_path(state, repo).is_file():
+        raise workspace.WorkspaceError("invalid_request", "Initialize autonomy for this repository")
+    head = git(repo, "rev-parse", "HEAD")
+    try:
+        config = load_config(repo, head)
+    except (ValueError, RuntimeError) as exc:
+        raise workspace.WorkspaceError("invalid_request", "Commit .mentat/workspace.json first") from exc
+    if state_path(repo, state).with_suffix(".termination-unconfirmed").exists():
+        raise workspace.WorkspaceError("invalid_request", "Restart the Runner in Setup, then resume")
+    if git(repo, "status", "--porcelain"):
+        raise workspace.WorkspaceError("invalid_request", "commit or preserve working-tree changes before running autonomous work")
+    try:
+        check_policy(config, load_policy_path(state_path(repo, state)))
+    except colima.RunnerError:
+        raise
+    except ValueError as exc:
+        raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
+    if session is not None:
+        status = _session_store(state, repo, session).session(session)["status"]
+        if status in ("completed", "invalidated"):
+            raise workspace.WorkspaceError("invalid_request", f"The session is {status}; start a new session")
+    _key_preflight(backend)
+    with runner_guard():
+        worker_docker.runner_ready(config)
+        _backend_preflight(backend)
+        _runs_dir(state).mkdir(parents=True, exist_ok=True)
+        with _locked(_runs_dir(state) / ".lock"):
+            if _run_replays(path, identity):
+                return autonomy_run.get(state, rid)
+            if _active(state, repo):
+                raise workspace.WorkspaceError("conflict", ACTIVE_RUN)
+            receipt = {"version": 1, "runId": rid, "repo": str(repo), "mode": identity["mode"], "sessionId": session,
+                       "specSurface": spec_surface, "seconds": seconds, "backend": backend, "costCap": cost_cap,
+                       "head": head, "createdAt": evidence.now(), "status": "queued"}
+            owner = _reserve(path, receipt, lambda owner_lock: runqueue.enqueue("autonomy", rid, state, str(repo), owner_lock), None)
+    try:
+        _spawn(state, path, repo, owner, child)
+    finally:
+        os.close(owner)
+    return autonomy_run.get(state, rid)
+
+
+def autonomy_get(state: Path, rid: str) -> dict:
+    return autonomy_run.get(state, rid)
+
+
+def autonomy_events(state: Path, rid: str, after: int = 0, limit: int = 1000) -> dict:
+    return autonomy_run.events(state, rid, after, limit)
+
+
+def autonomy_log(state: Path, rid: str, after: int | None = None, limit: int = 65536) -> dict:
+    return autonomy_run.log(state, rid, after, limit)
+
+
+def autonomy_cancel(state: Path, rid: str) -> dict:
+    return autonomy_run.cancel(state, rid)
+
+
+def _session_store(state: Path, repo: Path, session: str) -> Store:
+    """The repository's Store, which must hold the session. A read never creates a Store."""
+    path = state_path(repo, state)
+    if not path.is_file():
+        raise workspace.WorkspaceError("not_found", "Session not found")
+    store = Store(path)
+    try:
+        store.session(session)
+    except ValueError as exc:  # the Store's unknown-session refusal
+        raise workspace.WorkspaceError("not_found", "Session not found") from exc
+    return store
+
+
+def _projected(store: Store, session: str) -> tuple[dict, dict]:
+    """The session's ledger snapshot and its bounded projection. A capacity refusal is a refusal of the session; a timeout
+    or a failed projection is transient, so the caller retries."""
+    try:
+        raw = store.integration_snapshot(session)
+        return raw, project(raw, store_path=store.path)
+    except IntegrationCapacityError as exc:
+        raise workspace.WorkspaceError("invalid_request", "The session is too large to read; start a new session") from exc
+    except (OSError, RuntimeError, TimeoutError, ValueError, sqlite3.Error) as exc:
+        raise workspace.WorkspaceError("internal", "Autonomy state is unavailable; try again") from exc
+
+
+def _outcomes(events: list[dict], kind: str) -> list[dict]:
+    """One entry per publication or merge event, in seq order: its head, its status and its URL when it has one."""
+    entries = []
+    for event in events:
+        if event["kind"] == kind:
+            result = event["payload"]["result"]
+            entries.append({"head": event["payload"]["head"], "status": result["status"],
+                            **({"url": result["url"]} if "url" in result else {})})
+    return entries
+
+
+def _blocked_by(events: list[dict]) -> list[str]:
+    for event in reversed(events):
+        if event["kind"] == "session_checkpoint":
+            return sorted(event["payload"]["blocked_by"])
+    return []
+
+
+def autonomy_status(state: Path, repo: Path, session: str) -> dict:
+    state = Path(state).expanduser().resolve()
+    repo = workspace.check_source(state, repo)
+    store = _session_store(state, repo, session)
+    raw, projection = _projected(store, session)
+    return {"sessionId": session, "status": projection["session"]["status"], "head": projection["session"]["head"],
+            "base": projection["session"]["base"], "revision": raw["revision"], "freshness": projection["freshness"],
+            "counts": {key: len(projection[key]) for key in RESOURCES}, "blockedBy": _blocked_by(raw["events"]),
+            "publications": _outcomes(raw["events"], "publication"), "merges": _outcomes(raw["events"], "merge"),
+            "pendingFeedback": len(store.pending_feedback(session, limit=100))}
+
+
+def _page(resource: str, items: list[dict], offset: int, limit: int, revision: int) -> dict:
+    """One records page. An item that alone exceeds the bound is replaced by a marker; trailing items are dropped until
+    the encoded result fits."""
+    total = len(items)
+    window = [item if len(json_bytes(item)) <= PAGE_BYTES else
+              {"id": item["id"] if isinstance(item.get("id"), str) else "unavailable", "unavailable_fields": ["item"]}
+              for item in items[offset:offset + limit]]
+    count = len(window)
+    while True:
+        end = offset + count
+        result = {"resource": resource, "offset": offset, "total": total, "next": end if end < total else None,
+                  "revision": revision, "items": window[:count]}
+        if count == 0 or len(json_bytes(result)) <= PAGE_BYTES:
+            return result
+        count -= 1
+
+
+def autonomy_records(state: Path, repo: Path, session: str, resource: str, offset: int = 0, limit: int = 25,
+                     revision: int | None = None) -> dict:
+    state = Path(state).expanduser().resolve()
+    repo = workspace.check_source(state, repo)
+    if resource not in RESOURCES:
+        raise workspace.WorkspaceError("invalid_request", f"resource must be one of {', '.join(RESOURCES)}")
+    if isinstance(offset, bool) or type(offset) is not int or offset < 0:
+        raise workspace.WorkspaceError("invalid_request", "offset must be a nonnegative integer")
+    if isinstance(limit, bool) or type(limit) is not int or not 1 <= limit <= 100:
+        raise workspace.WorkspaceError("invalid_request", "limit must be from 1 to 100")
+    store = _session_store(state, repo, session)
+    raw, projection = _projected(store, session)
+    if revision is not None and revision != raw["revision"]:
+        raise workspace.WorkspaceError("conflict", "The session changed; reload from the first page")
+    return _page(resource, projection[resource], offset, limit, raw["revision"])
+
+
+def autonomy_feedback(state: Path, repo: Path, session: str, request_id: str, message: str) -> dict:
+    """Record feedback in the session ledger, never in the decision journal. A replay of request_id returns its seq."""
+    state = Path(state).expanduser().resolve()
+    repo = workspace.check_source(state, repo)
+    if not isinstance(request_id, str) or REQUEST_ID.fullmatch(request_id) is None:
+        raise workspace.WorkspaceError("invalid_request", "requestId must be 1 to 128 letters, digits, dots, underscores, tildes or hyphens")
+    if not isinstance(message, str) or not message.strip() or len(message.encode()) > 8192:
+        raise workspace.WorkspaceError("invalid_request", "message must be nonblank and at most 8192 bytes")
+    store = _session_store(state, repo, session)
+    status = store.session(session)["status"]
+    if status in ("completed", "invalidated"):
+        raise workspace.WorkspaceError("invalid_request", f"The session is {status}; start a new session")
+    try:
+        receipt, _ = store.integration_control(session, request_id, "feedback", {"message": message}, None, active=True)
+    except ValueError as exc:
+        if str(exc) == "control conflict":
+            raise workspace.WorkspaceError("conflict", "The request ID was already used for another message") from exc
+        if str(exc) == "control capacity":
+            raise workspace.WorkspaceError("conflict", "The session has too many feedback messages") from exc
+        raise workspace.WorkspaceError("invalid_request", "The session is invalidated; start a new session") from exc
+    return {"status": "recorded", "seq": receipt["event_seq"]}
 
 
 def ensure_queue_empty() -> None:
