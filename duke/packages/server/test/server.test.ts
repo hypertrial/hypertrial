@@ -1047,3 +1047,75 @@ describe('M9 autonomy routes',()=>{
     } finally {await reader?.cancel();server.close();}
   });
 });
+// M11 Lean proof routes. Campaign and operation IDs are checked before they reach Mentat, and the mutations need the session and CSRF token.
+describe('M11 proof routes',()=>{
+  const proofExamples=JSON.parse(readFileSync(new URL('../../../../tests/fixtures/duke-bridge-v2.json',import.meta.url),'utf8')).examples;
+  const origin='http://127.0.0.1:4310';
+  it('serves the proof routes behind the session and CSRF, with strict bodies and campaign IDs',async()=>{
+    const {server,req}=setup(); try {
+      const base='a'.repeat(40), path=temp(), revision='c'.repeat(40), campaign=proofExamples.proofGet.campaignId;
+      server.service.put('project','p',{id:'p',path,baseRevision:base,contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
+      const calls:[string,any][]=[];
+      bridgeAnswers(server.service,(method,params)=>{calls.push([method,params]);if(['proof.image.build','proof.prepare','proof.check'].includes(method))return {operationId:params.operationId};if(method==='proof.list')return proofExamples.proofList;if(method==='proof.get')return proofExamples.proofGet;throw new Error(`Unexpected ${method}`);});
+      const verifySpy=vi.spyOn(server.service,'verify').mockResolvedValue({} as any);
+      expect((await req('/api/v1/proof/image',{method:'POST',headers:{origin}})).status).toBe(401);
+      const {cookie,csrf}=await login(server,req);
+      const mutate=(path:string,body?:unknown)=>req(path,{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+      expect((await req('/api/v1/proof/image',{method:'POST',headers:{cookie,origin}})).status).toBe(403);
+      const image=await mutate('/api/v1/proof/image');
+      expect(image.status).toBe(202);
+      const imageOperation=(await image.json() as {operationId:string}).operationId;
+      expect(calls.at(-1)).toEqual(['proof.image.build',{operationId:imageOperation}]);
+
+      expect((await mutate('/api/v1/projects/p/proofs',{revision,out:'/Users/example/out'})).status).toBe(400);
+      expect((await mutate('/api/v1/projects/p/proofs',{revision:'HEAD'})).status).toBe(400);
+      expect((await mutate('/api/v1/projects/p/proofs',{revision,targets:['a','a']})).status).toBe(400);
+      expect(calls.some(([method])=>method==='proof.prepare')).toBe(false);
+      const prepared=await mutate('/api/v1/projects/p/proofs',{revision,targets:['offers.capacity-proof']});
+      expect(prepared.status).toBe(202);
+      const prepareOperation=(await prepared.json() as {operationId:string}).operationId;
+      expect(calls.at(-1)).toEqual(['proof.prepare',{operationId:prepareOperation,repo:path,base,revision,targets:['offers.capacity-proof'],out:expect.any(String)}]);
+      expect(calls.at(-1)![1].out.startsWith(join(server.service.dataDir,'proof-tasks')+'/')).toBe(true);
+
+      expect((await req('/api/v1/projects/p/proofs?revision=HEAD',{headers:{cookie}})).status).toBe(400);
+      expect((await req('/api/v1/projects/p/proofs',{headers:{cookie}})).status).toBe(200);
+      expect(calls.at(-1)).toEqual(['proof.list',{repo:path,base,revision:undefined}]);
+      expect((await req(`/api/v1/projects/p/proofs?revision=${revision}`,{headers:{cookie}})).status).toBe(200);
+      expect(calls.at(-1)).toEqual(['proof.list',{repo:path,base,revision}]);
+
+      expect((await req('/api/v1/proofs/not-a-campaign',{headers:{cookie}})).status).toBe(400);
+      expect(await (await req(`/api/v1/proofs/${campaign}`,{headers:{cookie}})).json()).toEqual(proofExamples.proofGet);
+      expect(calls.at(-1)).toEqual(['proof.get',{campaignId:campaign}]);
+
+      expect((await mutate(`/api/v1/proofs/${campaign}/check`,{submission:'relative/folder'})).status).toBe(400);
+      expect((await mutate(`/api/v1/proofs/${campaign}/check`,{submission:'/Users/example/submission',campaignId:campaign})).status).toBe(400);
+      expect((await mutate('/api/v1/proofs/not-a-campaign/check',{submission:'/Users/example/submission'})).status).toBe(400);
+      const checked=await mutate(`/api/v1/proofs/${campaign}/check`,{submission:'/Users/example/submission'});
+      expect(checked.status).toBe(202);
+      expect(calls.at(-1)).toEqual(['proof.check',{operationId:(await checked.json() as {operationId:string}).operationId,campaignId:campaign,submission:'/Users/example/submission'}]);
+
+      expect((await mutate('/api/v1/tasks/t/verify',{proofCampaigns:[campaign,campaign]})).status).toBe(400);
+      expect((await mutate('/api/v1/tasks/t/verify',{proofCampaigns:[campaign],extra:true})).status).toBe(400);
+      expect(verifySpy).not.toHaveBeenCalled();
+      expect((await mutate('/api/v1/tasks/t/verify',{proofCampaigns:[campaign]})).status).toBe(200);
+      expect(verifySpy).toHaveBeenLastCalledWith('t',false,[campaign]);
+      expect((await mutate('/api/v1/tasks/t/verify',{})).status).toBe(200);
+      expect(verifySpy).toHaveBeenLastCalledWith('t',false,undefined);
+      expect((await req('/api/v1/tasks/t/verify',{method:'POST',headers:{cookie,origin}})).status).toBe(403);
+    } finally {server.close();}
+  });
+  it('cancels a proof preparation through verification.cancel and answers other operations as not found',async()=>{
+    const {server,req}=setup(); try {
+      const prepare='22222222-2222-4222-8222-222222222222', runner='33333333-3333-4333-8333-333333333333';
+      const calls:[string,any][]=[];
+      bridgeAnswers(server.service,(method,params)=>{calls.push([method,params]);if(method==='operation.get')return {operationId:params.operationId,kind:params.operationId===prepare?'proof.prepare':'runner.start',status:'cancel_requested'};if(method==='verification.cancel')return {operationId:params.operationId,kind:'proof.prepare',status:'cancel_requested'};throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const mutate=(path:string)=>req(path,{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf}});
+      expect((await req(`/api/v1/operations/${prepare}/cancel`,{method:'POST',headers:{cookie,origin}})).status).toBe(403);
+      expect(await (await mutate(`/api/v1/operations/${prepare}/cancel`)).json()).toMatchObject({operationId:prepare,kind:'proof.prepare',status:'cancel_requested'});
+      expect((await mutate(`/api/v1/operations/${runner}/cancel`)).status).toBe(404);
+      expect((await mutate('/api/v1/operations/not-an-operation/cancel')).status).toBe(400);
+      expect(calls.filter(([method])=>method==='verification.cancel')).toEqual([['verification.cancel',{operationId:prepare}]]);
+    } finally {server.close();}
+  });
+});

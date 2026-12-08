@@ -295,6 +295,7 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 | `POST /api/v1/projects/:id/proofs {revision, targets?}` | `proof.prepare` with `out = dataDir/proof-tasks/<uuid>` | 202 `{operationId}` |
 | `GET /api/v1/proofs/:campaignId` | `proof.get` | |
 | `POST /api/v1/proofs/:campaignId/check {submission}` | `proof.check` | 202 `{operationId}` |
+| `POST /api/v1/operations/:id/cancel` | `verification.cancel` (only `proof.prepare` and `proof.check` operations; other kinds 404) | 202 `{operationId}` |
 | `POST /api/v1/tasks/:id/verify {proofCampaigns?}` (amended) | `verification.start` with `proofCampaigns` | `proofCampaigns` is optional, with 1 to 8 distinct campaign IDs |
 
 `GET /api/v1/operations/:id` also allows kinds `proof.image.build`, `proof.prepare` and `proof.check`. `GET /api/v1/system` includes `lean: {version, imageId, next}` from `system.status`.
