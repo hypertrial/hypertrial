@@ -138,7 +138,7 @@ function CohortStart({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
   return <div className="audit-start-form cohort-start">
     <h3>Cohort Imported</h3>
     <p className="notice">Each case runs the approved scope with its source revision set to the case&rsquo;s commit. This is recorded as a deviation.</p>
-    <p>{cohort.fas.origin === 'reviewed' ? <>Requirements From the Reviewed Run <code>{short(cohort.fas.fromAudit ?? undefined)}</code></> : 'Approved Requirements (No Reviewed Run Yet)'}</p>
+    <p>{cohort.fas.origin === 'reviewed' ? <>Requirements from the Reviewed Run <code>{short(cohort.fas.fromAudit ?? undefined)}</code></> : 'Approved Requirements (No Reviewed Run Yet)'}</p>
     <ErrorNotice error={start.error}/>
     <div className="audit-start">
       <fieldset className="audit-backend">
@@ -169,6 +169,7 @@ function StopNotice({ stop }: { stop: NonNullable<CohortResult['stop']> }) {
   return <div className="notice" role="status">
     <h3>{stop.reason === 'control_failed' ? 'Cohort Stopped: The Control Did Not Pass' : 'Cohort Stopped: The Control Run Did Not Complete'}</h3>
     <p>{stop.detail}</p>
+    {stop.reason === 'control_failed' && <ul>{stop.rules.filter(rule => rule.status !== 'pass').map(rule => <li key={rule.obligationId}><code>{rule.obligationId}</code>: {ruleLabels[rule.status]}</li>)}</ul>}
     <p>Fix the scope or the control, then import a new cohort.</p>
   </div>;
 }
@@ -225,7 +226,7 @@ export function EvidenceExport(subject: ExportSubject) {
       </div>
       {ready.verify.status === 'pass'
         ? <p>Verified: {ready.verify.counts.audits} Runs, {ready.verify.counts.entries} Decisions</p>
-        : <div className="notice"><strong>Verification Failed</strong><ul>{ready.verify.checks.filter(check => check.status === 'violation').map(check => <li key={check.name}><strong>{checkLabels[check.name]}</strong>: {check.detail}</li>)}</ul></div>}
+        : <div className="notice"><strong>Verification Failed</strong><ul>{ready.verify.checks.filter(check => check.status === 'violation').map(check => <li key={check.name}><strong>{checkLabels[check.name]}</strong>: {check.detail}</li>)}</ul><p>Export again; if it fails again, the evidence was changed after the run.</p></div>}
     </div>}
   </div>;
 }

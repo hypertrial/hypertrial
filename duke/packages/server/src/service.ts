@@ -1126,6 +1126,8 @@ export class DukeService {
     const exportId = randomUUID(), parent = join(this.dataDir, 'exports');
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     const exported = validateBridgeResult('evidence.export', await this.bridge.call('evidence.export', { ...input, out: join(parent, exportId) }));
+    // The server archives this path, so a bundle written anywhere else is refused before it is archived or verified.
+    if (exported.path !== join(parent, exportId)) throw new Error('Mentat wrote the evidence bundle outside the export directory.');
     const verify = validateBridgeResult('evidence.verify', await this.bridge.call('evidence.verify', { path: exported.path }));
     return { exportId, path: exported.path, verify };
   }

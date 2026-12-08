@@ -16,7 +16,7 @@ afterEach(() => { services.splice(0).forEach(s => s.close()); dirs.splice(0).for
 
 // A stand-in bridge that answers the M8 methods from the committed fixture, and writes a bundle where Mentat would.
 class Bridge extends EventEmitter {
-  calls: { method: string; params: any }[] = []; refuse?: { method: string; error: MentatError }; violating = new Set<string>();
+  calls: { method: string; params: any }[] = []; refuse?: { method: string; error: MentatError }; violating = new Set<string>(); misplaced?: string;
   async call(method: string, params: any = {}) {
     this.calls.push({ method, params });
     if (method === 'queue.list') return { entries: [] };
@@ -27,7 +27,7 @@ class Bridge extends EventEmitter {
     if (method === 'evidence.export') {
       mkdirSync(params.out); writeFileSync(join(params.out, 'manifest.json'), '{}');
       if (params.campaignId) { this.violating.add(params.out); return { path: params.out, kind: 'campaign', id: campaignId, manifestDigest: 'd'.repeat(64), files: 1 }; }
-      return { ...examples.evidenceExportCohortResult, path: params.out };
+      return { ...examples.evidenceExportCohortResult, path: this.misplaced ?? params.out };
     }
     if (method === 'evidence.verify') return this.violating.has(params.path) ? examples.evidenceVerifyViolation : examples.evidenceVerifyPass;
     throw new Error(`Unexpected bridge call ${method}`);
@@ -86,5 +86,12 @@ describe('M8 cohort service', () => {
       { method: 'evidence.export', params: { campaignId, out: campaign.path } },
       { method: 'evidence.verify', params: { path: campaign.path } },
     ]);
+  });
+
+  it('refuses a bundle that Mentat wrote outside the export directory, before it is verified or archived', async () => {
+    const { s, bridge, dir } = setup();
+    bridge.misplaced = dir;
+    await expect(s.exportEvidence({ cohortId })).rejects.toThrow('Mentat wrote the evidence bundle outside the export directory.');
+    expect(bridge.calls.map(call => call.method)).toEqual(['evidence.export']);
   });
 });

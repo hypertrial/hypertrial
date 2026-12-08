@@ -62,7 +62,7 @@ test('an imported cohort names its deviation and requirements, and an API key ba
   await page.goto(cohortRoute);
   await expect(heading(page, 'Cohort Imported')).toBeVisible();
   await expect(page.getByText('Each case runs the approved scope with its source revision set to the case’s commit. This is recorded as a deviation.')).toBeVisible();
-  await expect(page.getByText('Requirements From the Reviewed Run 1f6c3b8e5')).toBeVisible();
+  await expect(page.getByText('Requirements from the Reviewed Run 1f6c3b8e5')).toBeVisible();
   await expect(page.getByRole('radio', { name: 'Codex (ChatGPT Plan)', exact: true })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'OpenAI API Key', exact: true })).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Set the Key in Setup' })).toHaveAttribute('href', '/setup');
@@ -121,6 +121,9 @@ test('a control that fails stops the cohort, and the remaining cases are skipped
   advance(mock, 'stopped');
   await expect(heading(page, 'Cohort Stopped: The Control Did Not Pass')).toBeVisible(refresh);
   await expect(page.getByText('The control did not pass: XCHG-005.')).toBeVisible();
+  // Only the failing control rules are listed, so the passing XCHG-002 is absent.
+  const notice = page.getByRole('status').filter({ has: heading(page, 'Cohort Stopped: The Control Did Not Pass') });
+  await expect(notice.getByRole('listitem')).toHaveText(['XCHG-005: Violation']);
   await expect(page.getByText('Fix the scope or the control, then import a new cohort.')).toBeVisible();
   await expectCells(caseRow(page, 'Control'), ['Completed', 'Pass', 'Violation']);
   for (const slot of hexSlots) await expectCells(caseRow(page, slot), ['Skipped', '—', '—']);
@@ -229,6 +232,7 @@ test('Export Evidence with a violation still offers the download, and names each
   await expect(ready.getByRole('listitem')).toHaveCount(failed.length);
   await expect(ready.getByRole('listitem').first()).toContainText('Gate B');
   await expect(ready.getByRole('listitem').first()).toContainText(failed[0].detail);
+  await expect(ready.getByText('Export again; if it fails again, the evidence was changed after the run.')).toBeVisible();
 });
 
 // Keyboard
