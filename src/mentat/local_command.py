@@ -497,15 +497,19 @@ def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: boo
     return (0 if session in {"completed", "blocked"} else 2), None
 
 
-def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) -> bool:
-    """Only a durably terminal session with no remaining work may be pruned."""
+def _retention_settled(store: Store, coordinator: Coordinator, session_id: str, *, audit: bool = False) -> bool:
+    """Only a durably terminal session with no remaining work may be pruned.
+
+    A blocked local session keeps its snapshot so it can be resolved. An audit is never resumed (each audit is a
+    new session whose results live in its run directory), so for an audit a blocked session is terminal too.
+    """
     try:
         if os.path.lexists(store.path.with_suffix(".termination-unconfirmed")):
             return False
         if any(not task.done() for task in coordinator._pending_tasks):
             return False
         current = store.snapshot(session_id)
-        return (current["session"]["status"] == "completed"
+        return (current["session"]["status"] in ({"completed", "blocked"} if audit else {"completed"})
                 and not any(job["status"] in {"queued", "running"} for job in current["jobs"])
                 and not store.pending_transitions(session_id)
                 and not store.pending_feedback(session_id, limit=1))
@@ -704,7 +708,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         code = 2
     if wrote and code == 0 and not meter.report()["in_flight"]:
         with local_retention.locked(cache):
-            if _retention_settled(store, coordinator, session["id"]):
+            if _retention_settled(store, coordinator, session["id"], audit=scope is not None):
                 local_retention.complete(run, snapshot["base"])
     typer.echo(f"Session {status}")
     typer.echo(f"{len(result['requirements'])} requirements; {len(result['claims'])} claims; "

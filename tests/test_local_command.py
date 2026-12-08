@@ -2109,17 +2109,23 @@ def test_capture_refusal_preserves_previous_report(project, home, tmp_path, monk
     assert list(state.glob("local/*/runs/*")) == []
 
 
-@pytest.mark.parametrize("status,jobs,transitions,unfinished,marker,expected", [
-    ("completed", [], [], False, False, True),
-    ("blocked", [], [], False, False, False),
-    ("paused", [], [], False, False, False),
-    ("completed", [{"status": "queued"}], [], False, False, False),
-    ("completed", [{"status": "running"}], [], False, False, False),
-    ("completed", [], [object()], False, False, False),
-    ("completed", [], [], True, False, False),
-    ("completed", [], [], False, True, False),
+@pytest.mark.parametrize("status,jobs,transitions,unfinished,marker,expected,audit", [
+    ("completed", [], [], False, False, True, False),
+    ("blocked", [], [], False, False, False, False),
+    ("paused", [], [], False, False, False, False),
+    ("completed", [{"status": "queued"}], [], False, False, False, False),
+    ("completed", [{"status": "running"}], [], False, False, False, False),
+    ("completed", [], [object()], False, False, False, False),
+    ("completed", [], [], True, False, False, False),
+    ("completed", [], [], False, True, False, False),
+    # An audit is never resumed, so its blocked session settles; paused or unfinished work still does not.
+    ("blocked", [], [], False, False, True, True),
+    ("paused", [], [], False, False, False, True),
+    ("blocked", [{"status": "running"}], [], False, False, False, True),
+    ("blocked", [], [], False, True, False, True),
 ])
-def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, transitions, unfinished, marker, expected):
+def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, transitions, unfinished, marker, expected,
+                                                   audit):
     class State:
         path = tmp_path / "state.db"
 
@@ -2136,7 +2142,7 @@ def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, trans
         State.path.with_suffix(".termination-unconfirmed").touch()
     task = SimpleNamespace(done=lambda: not unfinished)
     coordinator = SimpleNamespace(_pending_tasks=[task])
-    assert local_command._retention_settled(State(), coordinator, "session") is expected
+    assert local_command._retention_settled(State(), coordinator, "session", audit=audit) is expected
 
 
 @pytest.mark.parametrize("status", ["paused", "blocked"])
