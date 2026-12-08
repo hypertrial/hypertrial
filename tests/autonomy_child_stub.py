@@ -5,8 +5,9 @@ Run as `python -I tests/autonomy_child_stub.py --state STATE --owner-fd N runId`
 complete (the session completes), blocked (the session is blocked), hang (the session runs until it is stopped: a SIGINT
 or the timer, and then it is paused; it also starts a grandchild process group whose pid goes to the file named by
 MENTAT_STUB_GRANDCHILD, which a SIGINT kills and a SIGKILL leaves for the reaper), fail (the Coordinator raises a
-RuntimeError), refuse (the Coordinator raises the ValueError a dirty working tree gives) or head_moved (a commit lands
-while the run waits for the runner, so HEAD moves before the preflight).
+RuntimeError), refuse (the Coordinator raises the ValueError a dirty working tree gives), runner (the runner preflight
+raises a RunnerError with a next action) or head_moved (a commit lands while the run waits for the runner, so HEAD moves
+before the preflight).
 """
 
 import os
@@ -18,7 +19,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from mentat import autonomy_run, autonomy_runtime, runqueue
+from mentat import autonomy_run, autonomy_runtime, colima, runqueue
 
 SESSION = "3c9e7a1b5d2f4e6a8b0c1d2e3f4a5b6c"
 REFUSAL = "commit or preserve working-tree changes before running autonomous work"
@@ -109,12 +110,17 @@ def _commit_while_queued(turn):
         yield
 
 
+def _runner_ready(config) -> None:
+    if os.environ.get("MENTAT_STUB_MODE") == "runner":
+        raise colima.RunnerError("Runner not running: mentat runner start", "start_runner")
+
+
 def main(argv=None) -> int:
     autonomy_run.Store = _Store
     autonomy_run.Coordinator = _Coordinator
     autonomy_run.DockerWorker = _Worker
     autonomy_run.GitHub = _GitHub
-    autonomy_run.runner_ready = lambda config: None
+    autonomy_run.runner_ready = _runner_ready
     autonomy_run.load_config = lambda repo, revision: {}
     if os.environ.get("MENTAT_STUB_MODE") == "head_moved":
         real_turn = runqueue.turn

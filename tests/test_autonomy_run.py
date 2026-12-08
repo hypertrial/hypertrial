@@ -22,7 +22,7 @@ from audit_child_stub import _commit
 from audit_events import assert_ordered
 
 from mentat import audit_run, autonomy_run, canonical, evidence, runqueue, workspace
-from mentat.autonomy import state_path
+from mentat.autonomy import Coordinator, state_path
 from mentat.autonomy_run import HEAD_MOVED, UNEXPECTED
 from mentat.autonomy_state import Store
 
@@ -150,7 +150,15 @@ def test_refusal_and_unexpected_failure_keep_their_message(runs, mode, error):
     final = wait_for(lambda: terminal(runs.state, RID))
     assert (final["status"], final["exitCode"], final["error"]) == ("failed", 2, error)
     assert final["sessionId"] is None and final["sessionStatus"] is None
+    assert "next" not in final  # only a runner refusal names a next action
     assert_ordered(events(runs.state, RID))
+
+
+def test_a_runner_refusal_after_queueing_keeps_its_next_action(runs):
+    runs.create(RID, "runner")
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["exitCode"], final["error"], final["next"]) == (
+        "failed", 2, "Runner not running: mentat runner start", "start_runner")
 
 
 def test_moved_head_fails_before_any_session(runs):
@@ -341,7 +349,9 @@ def test_outcome_by_session_status_and_stop(tmp_path, session_status, receipt_st
         assert store.session(session)["status"] == expected[2]["sessionStatus"]
 
 
-def test_worker_tasks_that_outlive_the_wait_are_reported_unconfirmed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop_during_wait", [False, True])
+def test_worker_tasks_that_outlive_the_wait_are_reported_unconfirmed(tmp_path, monkeypatch, stop_during_wait):
+    """A worker that outlives the wait, or a stop during the wait, is failed with a termination marker that refuses later runs."""
     state, repo = tmp_path / "state", tmp_path / "repo"
     state.mkdir()
     repo.mkdir()
@@ -362,6 +372,8 @@ def test_worker_tasks_that_outlive_the_wait_are_reported_unconfirmed(tmp_path, m
 
         def wait_idle(self, timeout):
             waits.append(timeout)  # a worker that ignores cancel is still running after the wait
+            if stop_during_wait:
+                raise KeyboardInterrupt  # a second stop lands during the wait
             return False
 
     monkeypatch.setattr(autonomy_run, "Coordinator", BusyCoordinator)
@@ -375,6 +387,12 @@ def test_worker_tasks_that_outlive_the_wait_are_reported_unconfirmed(tmp_path, m
         progress.close()
     assert waits == [autonomy_run.WORKER_WAIT_SECONDS] == [60]
     assert outcome == ("failed", 2, {"error": autonomy_run.UNCONFIRMED, "sessionStatus": "paused"})
+    # The marker is the container path's: the same file, so runner.start {recreate:true} clears it and nothing else does.
+    store = Store(state_path(repo, state))
+    marker = state_path(repo, state).with_suffix(".termination-unconfirmed")
+    assert marker.read_text().startswith("Worker or agent termination could not be confirmed")
+    with pytest.raises(ValueError, match="termination is unconfirmed"):  # Resume and Start are refused by the controller
+        Coordinator(repo, store, None, None, None).run(resume=SESSION)
 
 
 def test_cancel_before_a_resumed_run_adopts_its_session_still_pauses_it(tmp_path, monkeypatch):
