@@ -2582,6 +2582,29 @@
         "costCap": 2.0
       }
     },
+    "autonomyFailedRunner": {
+      "runId": "e1b3d5f7a9c24e6b8d0f2a4c6e8b0d12",
+      "repo": "/Users/example/application",
+      "mode": "run",
+      "sessionId": null,
+      "specSurface": null,
+      "status": "failed",
+      "head": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+      "createdAt": "2026-12-08T11:00:00+00:00",
+      "startedAt": "2026-12-08T11:01:00+00:00",
+      "finishedAt": "2026-12-08T11:01:05+00:00",
+      "seconds": 1800,
+      "backend": "codex",
+      "costCap": null,
+      "exitCode": 2,
+      "stop": null,
+      "sessionStatus": null,
+      "error": "Runner not running: mentat runner start",
+      "next": "start_runner",
+      "phase": "preflight",
+      "jobs": [],
+      "usage": null
+    },
     "autonomyList": {
       "initialized": true,
       "configCommitted": true,
