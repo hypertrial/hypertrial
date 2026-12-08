@@ -121,3 +121,9 @@ def test_scope_diff_against_the_draft_matches_the_draft_changes(tmp_path):
 
     assert diff == {"changes": [{"path": "summary", "before": SUMMARY, "after": drafted["summary"]}]}
     assert service.scope_get(state, wid)["changes"]["draft"] == diff["changes"]
+
+
+def test_scope_diff_on_an_unknown_workspace_is_not_found(tmp_path):
+    with pytest.raises(workspace.WorkspaceError) as exc:
+        service.scope_diff(tmp_path / "state", "00000000-0000-4000-8000-000000000000", "draft")
+    assert exc.value.code == "not_found"

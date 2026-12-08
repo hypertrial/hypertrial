@@ -585,6 +585,7 @@ def scope_diff(state: Path, wid: str, against: str) -> dict:
     """The changes from the saved form to the draft, or from the approved form to the saved form."""
     if against not in ("draft", "approved"):
         raise workspace.WorkspaceError("invalid_request", "against must be draft or approved")
+    workspace.get(state, wid)  # not_found for an unknown workspace
     saved = scope.current_form(state, wid)
     if against == "draft":
         stored = scope.draft(state, wid)
