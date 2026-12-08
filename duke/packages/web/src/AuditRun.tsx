@@ -1,48 +1,31 @@
 import { useEffect, useId, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import type { AuditBackend, AuditJob, AuditList, AuditPhase, AuditResult, AuditRule, AuditRuleDecision, AuditSnapshot, AuditStatus, AuditStop, SystemStatus } from '@hypertrial/contracts';
+import type { AuditBackend, AuditJob, AuditList, AuditPhase, AuditSnapshot, AuditStatus, AuditStop, SystemStatus } from '@hypertrial/contracts';
 import { post, request, RequestError } from './api';
-import { Dialog, Empty, ErrorNotice, Status } from './ui';
+import { ErrorNotice, Status } from './ui';
 import { RunLog } from './RunLog';
 import './audit-run.css';
 
-// RunView({workspaceId, approved, onViewResults?}): starts and follows audits. `approved` is the Gate A scope status;
-// `onViewResults` switches the parent to the Results view (the "View Results" button is shown only when it is given).
-// ResultsView({workspaceId, onDecideRule}): lists the newest completed audit's rules. `onDecideRule` receives the Gate B
-// choice (approve, suggest with reason, or unresolved) and should open the DecisionDialog review step.
-// Query keys for invalidation after a decision: ['audits', workspaceId], ['audit', auditId], ['audit-result', auditId].
+// RunView({workspaceId, approved, hasResults, onViewResults?}): starts and follows audits. `approved` is the Gate A scope status.
+// `hasResults` means the campaign has a completed run: Run then points to Results and Run Again instead of starting a plain audit.
+// `onViewResults` switches the parent to the Results view (AuditResults.tsx); the "View Results" button is shown only when it is given.
+// Query keys for invalidation after a start: ['audits', workspaceId], ['audit', auditId].
 
-// Duke adds unknownDecision to each rule (S1 amendment); the shared contract does not carry it yet.
-export type ResultRule = AuditRule & { unknownDecision?: { requestId: string } };
-export type AuditResultView = Omit<AuditResult, 'rules'> & { rules: ResultRule[] };
-export type RuleAction = 'approve' | 'suggest' | 'unresolved';
-export interface RuleDecisionRequest { auditId: string; obligationId: string; action: RuleAction; reason?: string }
-
-const limits = [{ seconds: 1800, label: '30 Minutes' }, { seconds: 3600, label: '60 Minutes' }];
+export const limits = [{ seconds: 1800, label: '30 Minutes' }, { seconds: 3600, label: '60 Minutes' }];
+export const campaignCap = 3;
 const backends: { value: AuditBackend; label: string }[] = [{ value: 'codex', label: 'Codex (ChatGPT Plan)' }, { value: 'responses', label: 'OpenAI API Key' }];
 const costCaps = [1, 2, 5, 10];
 // Only the limits have a note; interrupted and failed audits are explained by their status.
 const stopLabels: Partial<Record<AuditStop, string>> = { 'time limit': 'Stopped at the Time Limit', 'plan limit': 'Stopped at the ChatGPT Plan Limit', 'cost cap': 'Stopped at the Cost Cap' };
 const phaseLabels: Record<AuditPhase, string> = { waiting_for_runner: 'Waiting for Runner', preflight: 'Preflight', snapshot: 'Snapshot', session: 'Agent Session', report: 'Report', finished: 'Finishing' };
-const decisionLabels: Record<AuditRuleDecision['status'], string> = { none: 'Not Decided', approve: 'Approved', suggest: 'Suggested a Change', unresolved: 'Left Unresolved' };
-const choices: { action: RuleAction; label: string }[] = [{ action: 'approve', label: 'Approve' }, { action: 'suggest', label: 'Suggest a Change' }, { action: 'unresolved', label: 'Leave Unresolved' }];
 
 const polling = (status?: AuditStatus) => status === 'queued' || status === 'running' || status === 'cancel_requested';
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 const dollars = (value: number | null) => value === null ? 'Not reported' : `$${value.toFixed(2)}`;
-const newAuditId = () => crypto.randomUUID().replaceAll('-', '');
+export const newAuditId = () => crypto.randomUUID().replaceAll('-', '');
 
-// Mentat writes one key per gap kind (audit_scope.py); unknown kinds fall back to their JSON.
-export function gapLabel(gap: Record<string, unknown>): string {
-  if (Array.isArray(gap.unmapped_paths)) return `Unmapped: ${gap.unmapped_paths.join(', ')}`;
-  if ('unestablished_requirement' in gap) return 'Requirement Not Established';
-  if (Array.isArray(gap.unestablished_dependencies)) return `Dependencies Not Established: ${gap.unestablished_dependencies.join(', ')}`;
-  if (typeof gap.reason === 'string') return gap.reason;
-  return JSON.stringify(gap);
-}
-
-export function RunView({ workspaceId, approved, onViewResults }: { workspaceId: string; approved: boolean; onViewResults?: () => void }) {
+export function RunView({ workspaceId, approved, hasResults, onViewResults }: { workspaceId: string; approved: boolean; hasResults: boolean; onViewResults?: () => void }) {
   const client = useQueryClient();
   const audits = useQuery({ queryKey: ['audits', workspaceId], queryFn: () => request<AuditList>(`/workspaces/${encodeURIComponent(workspaceId)}/audits`) });
   // An audit started in this view is followed at once; otherwise the newest audit in the workspace is shown.
@@ -67,17 +50,23 @@ export function RunView({ workspaceId, approved, onViewResults }: { workspaceId:
   return <div className="audit-run">
     {!approved && <p className="page-description">Approve the scope before auditing.</p>}
     <ErrorNotice error={audits.error ?? audit.error}/>
-    {showState && <RunStatus workspaceId={workspaceId} approved={approved} audit={current} logBytes={logBytes} onStarted={setStarted} onViewResults={onViewResults}/>}
+    {showState && <RunStatus workspaceId={workspaceId} approved={approved} hasResults={hasResults} audit={current} logBytes={logBytes} onStarted={setStarted} onViewResults={onViewResults}/>}
   </div>;
 }
 
-function RunStatus({ workspaceId, approved, audit, logBytes, onStarted, onViewResults }: { workspaceId: string; approved: boolean; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void; onViewResults?: () => void }) {
+function RunStatus({ workspaceId, approved, hasResults, audit, logBytes, onStarted, onViewResults }: { workspaceId: string; approved: boolean; hasResults: boolean; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void; onViewResults?: () => void }) {
   const client = useQueryClient();
   const cancel = useMutation({
     mutationFn: (auditId: string) => post<AuditSnapshot>(`/audits/${encodeURIComponent(auditId)}/cancel`),
     onSuccess: snapshot => client.setQueryData(['audit', snapshot.auditId], snapshot),
   });
   const start = <StartAudit workspaceId={workspaceId} disabled={!approved} onStarted={onStarted}/>;
+  // Once the campaign has results, a plain start is refused: the next step is Results, where Run Again is.
+  const next = <div className="audit-next">
+    <p role="status">Next: Review Results, Then Run Again.</p>
+    {onViewResults && <button className="button primary" onClick={onViewResults}>View Results</button>}
+  </div>;
+  const after = hasResults ? next : start;
   if (!audit) return start;
   const cancelButton = <button className="button secondary" disabled={cancel.isPending} onClick={() => cancel.mutate(audit.auditId)}>Cancel Audit</button>;
   const error = <ErrorNotice error={cancel.error}/>;
@@ -108,28 +97,27 @@ function RunStatus({ workspaceId, approved, audit, logBytes, onStarted, onViewRe
     case 'completed': return <div className="audit-progress">
       <h2>Audit Finished</h2>
       {stopNote}
-      <div className="section-actions">{onViewResults && <button className="button primary" onClick={onViewResults}>View Results</button>}</div>
       {log}
-      {start}
+      {after}
     </div>;
     case 'failed': return <div className="audit-progress">
       <h2>Audit Failed</h2>
       <ErrorNotice error={audit.error ?? 'The audit failed.'}/>
       {stopNote}
       {log}
-      {start}
+      {after}
     </div>;
     case 'interrupted': return <div className="audit-progress">
       <p role="status">Mentat stopped unexpectedly. Start a new audit.</p>
       {stopNote}
       {log}
-      {start}
+      {after}
     </div>;
     case 'canceled': return <div className="audit-progress">
       <p role="status">Canceled. Start a new audit when ready.</p>
       {stopNote}
       {log}
-      {start}
+      {after}
     </div>;
   }
 }
@@ -140,6 +128,7 @@ function AuditMeter({ audit }: { audit: AuditSnapshot }) {
   const over = !!usage && usage.elapsedSeconds > audit.seconds;
   return <dl className="review-scope audit-meter">
     <div><dt>Phase</dt><dd>{audit.phase ? phaseLabels[audit.phase] : 'Starting'}</dd></div>
+    <div><dt>Campaign</dt><dd>{`Run ${audit.run} of ${campaignCap}`}</dd></div>
     <div><dt>Elapsed</dt><dd>{usage ? `${clock(usage.elapsedSeconds)} of ${clock(audit.seconds)}` : `Not reported yet of ${clock(audit.seconds)}`}{over && ' · Over Limit'}</dd></div>
     {audit.backend === 'responses'
       ? <div><dt>Spent</dt><dd>{usage ? `${dollars(usage.spent)} of ${dollars(usage.cap)}` : 'Not reported yet'}</dd></div>
@@ -204,91 +193,4 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
       <button className="button primary" disabled={disabled || unavailable || start.isPending} onClick={() => start.mutate()}>Start Audit</button>
     </div>
   </div>;
-}
-
-export function ResultsView({ workspaceId, onDecideRule }: { workspaceId: string; onDecideRule: (request: RuleDecisionRequest) => void }) {
-  const client = useQueryClient();
-  const audits = useQuery({ queryKey: ['audits', workspaceId], queryFn: () => request<AuditList>(`/workspaces/${encodeURIComponent(workspaceId)}/audits`) });
-  // The newest completed audit is the one with results; a later audit that has not finished does not replace it.
-  const completed = audits.data?.audits.find(item => item.status === 'completed');
-  const result = useQuery({
-    queryKey: ['audit-result', completed?.auditId],
-    queryFn: () => request<AuditResultView>(`/audits/${encodeURIComponent(completed!.auditId)}/result`),
-    enabled: !!completed,
-  });
-  const reconcile = useMutation({
-    mutationFn: (requestId: string) => post('/decisions/reconcile', { requestId }),
-    onSettled: () => client.invalidateQueries({ queryKey: ['audit-result', completed?.auditId] }),
-  });
-  const [deciding, setDeciding] = useState<ResultRule>();
-  if (audits.isPending) return <p className="page-description" role="status">Loading results…</p>;
-  if (audits.isError) return <ErrorNotice error={audits.error}/>;
-  if (!completed) return <Empty title="No Results Yet">Start an audit in Run to see its results.</Empty>;
-  if (result.isPending) return <p className="page-description" role="status">Loading results…</p>;
-  if (result.isError || !result.data) return <ErrorNotice error={result.error ?? 'The results could not be loaded.'}/>;
-  const data = result.data;
-  return <div className="audit-results">
-    <ErrorNotice error={reconcile.error}/>
-    <div className="audit-scroll" role="region" aria-label="Audit Results" tabIndex={0}>
-      <table className="audit-table">
-        <thead><tr><th scope="col">Rule</th><th scope="col">Statement</th><th scope="col">Verdict</th><th scope="col">Gaps</th><th scope="col">Checks</th><th scope="col">Decision</th><th scope="col">Action</th></tr></thead>
-        <tbody>{data.rules.map(rule => <RuleRow key={rule.obligationId} rule={rule} reconciling={reconcile.isPending} onDecide={() => setDeciding(rule)} onCheck={requestId => reconcile.mutate(requestId)}/>)}</tbody>
-      </table>
-    </div>
-    <dl className="review-scope">
-      <div><dt>Composition Digest</dt><dd>{data.compositionDigest}</dd></div>
-      <div><dt>Scope Digest</dt><dd>{data.scopeDigest}</dd></div>
-    </dl>
-    {deciding && <RuleChoice auditId={data.auditId} rule={deciding} close={() => setDeciding(undefined)} onDecideRule={onDecideRule}/>}
-  </div>;
-}
-
-function RuleRow({ rule, reconciling, onDecide, onCheck }: { rule: ResultRule; reconciling: boolean; onDecide: () => void; onCheck: (requestId: string) => void }) {
-  const unknown = rule.unknownDecision;
-  return <tr>
-    <td><code>{rule.obligationId}</code></td>
-    <td>{rule.statement}</td>
-    <td><Status value={rule.status}/></td>
-    <td>{rule.gaps.length ? <ul className="audit-list">{rule.gaps.map((gap, index) => <li key={index}>{gapLabel(gap)}</li>)}</ul> : 'None'}</td>
-    <td>{rule.checks.length ? <ul className="audit-list">{rule.checks.map((check, index) => <li key={index}><code>{check.command.join(' ')}</code> <Status value={check.status}/></li>)}</ul> : 'None'}</td>
-    <td>{unknown ? <span className="status status-unconfirmed"><span className="status-dot"/>Decision Unconfirmed</span> : decisionLabels[rule.decision.status]}</td>
-    <td>{unknown
-      ? <button className="button secondary" disabled={reconciling} onClick={() => onCheck(unknown.requestId)}>Check Decision</button>
-      : rule.decision.status === 'none' || rule.decision.status === 'unresolved'
-        ? <button className="button secondary" onClick={onDecide}>{rule.decision.status === 'none' ? 'Decide Rule' : 'Change Decision'}</button>
-        : 'Recorded'}
-    </td>
-  </tr>;
-}
-
-// Gate B, choose step. The review step (DecisionDialog) is opened by the parent through onDecideRule.
-function RuleChoice({ auditId, rule, close, onDecideRule }: { auditId: string; rule: ResultRule; close: () => void; onDecideRule: (request: RuleDecisionRequest) => void }) {
-  const group = useId();
-  const feedbackId = useId();
-  const [action, setAction] = useState<RuleAction>();
-  const [feedback, setFeedback] = useState('');
-  const reason = feedback.trim();
-  const ready = !!action && (action !== 'suggest' || reason.length > 0);
-  return <Dialog title="Decide Rule" close={close}>
-    <p className="dialog-copy"><code>{rule.obligationId}</code> {rule.statement}</p>
-    <fieldset className="audit-choice">
-      <legend>Decision</legend>
-      {choices.map((choice, index) => <label key={choice.action} className="audit-radio">
-        <input type="radio" name={group} value={choice.action} checked={action === choice.action} onChange={() => setAction(choice.action)} data-autofocus={index === 0 ? true : undefined}/>
-        {choice.label}
-      </label>)}
-    </fieldset>
-    {action === 'suggest' && <>
-      <label htmlFor={feedbackId}>Feedback</label>
-      <textarea id={feedbackId} className="audit-feedback" required maxLength={2000} rows={5} value={feedback} onChange={event => setFeedback(event.target.value)}/>
-    </>}
-    <div className="dialog-actions">
-      <button className="button secondary" onClick={close}>Cancel</button>
-      <button className="button primary" disabled={!ready} onClick={() => {
-        if (!action) return;
-        onDecideRule({ auditId, obligationId: rule.obligationId, action, ...(action === 'suggest' ? { reason } : {}) });
-        close();
-      }}>Review Decision</button>
-    </div>
-  </Dialog>;
 }

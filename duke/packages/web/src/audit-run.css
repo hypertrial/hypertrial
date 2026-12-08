@@ -1,9 +1,14 @@
 /* Run and Results views. Colors come from the theme variables in styles.css, so both themes apply. */
 .audit-run,.audit-results{display:grid;gap:16px;min-width:0}
 .audit-progress{display:grid;gap:12px;min-width:0}
-.audit-progress h2{font-size:var(--type-heading);margin:0}
+.audit-progress h2,.audit-results h2{font-size:var(--type-heading);margin:0}
 .audit-run .button,.audit-results .button{justify-self:start}
 .audit-meter{margin:0}
+.audit-campaign{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+.audit-next,.audit-again{display:grid;gap:8px;min-width:0}
+.audit-next{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.audit-next p,.audit-again p{margin:0}
+.audit-note{color:var(--muted);font-size:var(--type-small)}
 .audit-start{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .audit-start label{margin:0;color:var(--muted)}
 .audit-start-form{display:grid;gap:8px;min-width:0}
