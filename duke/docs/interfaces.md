@@ -1,6 +1,6 @@
 # Duke v0.1 interfaces
 
-The browser uses `/api/v1`. GET `/state` returns `Snapshot`; GET `/events` carries revisioned SSE refresh notifications. GET `/session` returns a CSRF token after bootstrap. POST `/session` consumes a one-use launch token. Every other mutation needs the session and `X-CSRF-Token`, exact allowed Origin and Host.
+The browser uses `/api/v1`. GET `/state` returns `Snapshot`; GET `/events` carries revisioned SSE refresh notifications. GET `/session` returns the CSRF token for a valid session cookie, or 401. POST `/launch` `{nonce}` exchanges a one-use nonce for that cookie; see [Launch](#launch). Every other mutation needs the session and `X-CSRF-Token`, exact allowed Origin and Host.
 
 Project contract claims in `Snapshot` may include `title`, `expectedOutcome`, `plannedChecks`, and `plannedSignals` for display. These fields describe matching claims and check definitions committed at the current project base. Duke advances the project base along the registered local branch on fast-forwards. Task bases remain fixed. Mentat provides the contract and remains the authority for approval, verification results, and acceptance.
 
@@ -38,6 +38,20 @@ GET `/tasks/:id/evidence` projects the current task's exact validated Mentat run
 Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result` and `audit.list`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
 
 The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
+
+## Launch
+
+`POST /api/v1/launch {nonce}` starts a browser session. The nonce is a 43-character base64url value from the launch socket, valid for 15 seconds and accepted once. The middleware still requires the exact Origin and Host. Success sets `duke_session` (HttpOnly, SameSite=Strict, Path=/, Max-Age=43200) and returns `{csrfToken}`. Failure is 401 "This sign-in link expired. Click Duke in the Dock again."
+
+The session expires after 12 hours without an authenticated API request, and each request renews it. The cookie is re-set at most once a minute. Sessions are in memory, so a server restart signs the browser out until the next Dock click.
+
+The launch socket is `<root>/run/launch.sock`, where `<root>` is `~/Library/Application Support/Hypertrial`. The socket is mode 0600 inside the 0700 `run/` directory. Each connection sends one JSON line of at most 1 KiB within 2 seconds and receives one JSON line, then the server closes it:
+
+- `{"op":"nonce"}` returns `{"nonce":"<43 characters>","pairSha":"<sha>","expiresInMs":15000}`.
+- `{"op":"shutdown"}` returns `{"ok":true}`, then the server stops and removes the socket.
+- Any other request returns `{"error":"unknown request"}`.
+
+A connection from another user is closed without a reply.
 
 ## Bridge protocol 2 method shapes
 
@@ -88,11 +102,11 @@ Errors from Mentat are classified as follows. Definite refusals (`invalid_reques
 
 Operation status is `running|completed|failed|incomplete|cancel_requested|interrupted|canceled`. A completed verification with an evidenced violation is an operation `completed` with assurance `fail`, not an infrastructure failure. A cancellation not known to have stopped all checks cannot become `canceled`. `operation.updated` notification params are the operation snapshot. Decision tokens are single-use and owned by Mentat. Native human provenance is `duke_local_operator`; it is a local authenticated-session assertion, not cryptographic proof of human identity.
 
-Duke requires a protocol 2 `initialize` response whose `mentat.version`, `mentat.packageDigest` and `mentat.codex` equal the identity Duke expects. In a source checkout that is the in-tree build's `mentat --version --json`; in a release it is the manifest's `mentat.identity`, passed to the server as `DUKE_MENTAT_IDENTITY`. Where both exist they must agree. Any mismatch stops the bridge before Duke calls another method.
+Duke requires a protocol 2 `initialize` response whose `mentat.version`, `mentat.packageDigest` and `mentat.codex` equal the identity Duke expects. That identity is the in-tree build's `mentat --version --json`: in an installed pair, `<env>/src/.venv/bin/mentat`; in a source checkout, the repository's `.venv`. Any mismatch stops the bridge before Duke calls another method.
 
 ## Mentat session monitoring
 
-An operator can set `DUKE_MENTAT_SESSION_FILE` to the absolute path of a
+An operator can set `mentatSessionFile` in `config.json` to the absolute path of a
 private rendezvous file created by a separately launched Mentat integration
 server. Its parent must be a canonical owner-only 0700 directory beneath trusted
 ancestors; the file must be a caller-owned, single-link 0600 regular file. Duke

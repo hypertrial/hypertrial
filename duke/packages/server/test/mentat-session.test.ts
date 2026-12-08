@@ -18,12 +18,12 @@ afterEach(() => {
 function setup(mentatSessionFile?: string) {
   const dataDir = mkdtempSync(join(tmpdir(), 'duke-monitor-')); dirs.push(dataDir);
   vi.spyOn(CodexClient, 'inspect').mockResolvedValue({ models: [], authenticated: false, sandboxSupported: false, version: 'test', detail: 'unavailable' });
-  const server = createApp({ dataDir, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', mentatBin: '/missing/mentat', mentatSessionFile, launchToken: 'test-launch-token' });
+  const server = createApp({ dataDir, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', mentatBin: '/missing/mentat', mentatSessionFile });
   const req = (path: string, init: RequestInit = {}) => server.app.request(path, { ...init, headers: { host: '127.0.0.1:4310', ...init.headers } });
   return { server, req };
 }
-async function login(req: ReturnType<typeof setup>['req']) {
-  const response = await req('/api/v1/session', { method: 'POST', headers: { origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' }, body: JSON.stringify({ token: 'test-launch-token' }) });
+async function login(server: ReturnType<typeof setup>['server'], req: ReturnType<typeof setup>['req']) {
+  const response = await req('/api/v1/launch', { method: 'POST', headers: { origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' }, body: JSON.stringify({ nonce: server.sessions.issueNonce() }) });
   expect(response.status).toBe(200);
   return response.headers.get('set-cookie')!.split(';')[0];
 }
@@ -35,7 +35,7 @@ describe('Mentat session monitoring API', () => {
       for (const path of ['/api/v1/mentat-session', '/api/v1/mentat-session/jobs?snapshot=x&offset=0']) {
         expect((await req(path)).status).toBe(401);
       }
-      const cookie = await login(req);
+      const cookie = await login(server, req);
       const response = await req('/api/v1/mentat-session', { headers: { cookie } });
       expect(response.status).toBe(200);
       expect(response.headers.get('cache-control')).toBe('no-store');
@@ -57,7 +57,7 @@ describe('Mentat session monitoring API', () => {
     for (const path of [join(privateDir, 'missing'), file, hardlink, symlink, join(aliasDir, 'connection.json')]) {
       const { server, req } = setup(path);
       try {
-        const cookie = await login(req);
+        const cookie = await login(server, req);
         const response = await req('/api/v1/mentat-session', { headers: { cookie } });
         const result = await response.text();
         expect(response.status).toBe(200);
@@ -70,7 +70,7 @@ describe('Mentat session monitoring API', () => {
     chmodSync(file, 0o644);
     const { server, req } = setup(file);
     try {
-      const cookie = await login(req);
+      const cookie = await login(server, req);
       expect(await (await req('/api/v1/mentat-session', { headers: { cookie } })).json()).toMatchObject({ status: 'unavailable' });
     } finally { server.close(); }
   });
@@ -92,7 +92,7 @@ describe('Mentat session monitoring API', () => {
     ];
     const { server, req } = setup(file);
     try {
-      const cookie = await login(req);
+      const cookie = await login(server, req);
       for (const value of cases) {
         writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
         const response = await req('/api/v1/mentat-session', { headers: { cookie } });
@@ -117,7 +117,7 @@ describe('Mentat session monitoring API', () => {
     writeFileSync(file, JSON.stringify({ api_version: 1, base_url: `http://127.0.0.1:${address.port}`, capability: 'A'.repeat(43), server_id: 'server', session_id: 'session' }), { mode: 0o600 });
     const { server, req } = setup(file);
     try {
-      const cookie = await login(req);
+      const cookie = await login(server, req);
       for (mode of ['redirect', 'malformed', 'oversized']) {
         const response = await req('/api/v1/mentat-session', { headers: { cookie } });
         expect(await response.json()).toMatchObject({ status: 'unavailable' });
@@ -156,7 +156,7 @@ describe('Mentat session monitoring API', () => {
     const { server, req } = setup(file);
     const close = (upstream: typeof first.upstream) => new Promise<void>(resolve => upstream.close(() => resolve()));
     try {
-      const cookie = await login(req);
+      const cookie = await login(server, req);
       const summary = () => req('/api/v1/mentat-session', { headers: { cookie } });
       const page = (id: string) => req(`/api/v1/mentat-session/jobs?snapshot=${id}&offset=0`, { headers: { cookie } });
       expect(await (await summary()).json()).toMatchObject({ status: 'available', snapshotId: 'snapshot-first' });
@@ -199,7 +199,7 @@ describe('Mentat session monitoring API', () => {
     writeFileSync(file, JSON.stringify({ api_version: 1, base_url: `http://127.0.0.1:${address.port}`, capability: 'A'.repeat(43), server_id: 'server', session_id: 'session' }), { mode: 0o600 });
     const { server, req } = setup(file);
     try {
-      const cookie = await login(req);
+      const cookie = await login(server, req);
       expect(await (await req('/api/v1/mentat-session', { headers: { cookie } })).json()).toMatchObject({ status: 'available', snapshotId: 'snapshot' });
       const response = await req('/api/v1/mentat-session/evidence?snapshot=snapshot&offset=0', { headers: { cookie } });
       expect(response.status).toBe(200);
@@ -238,7 +238,7 @@ finally: adapter.close()
       await vi.waitFor(() => { expect(child.exitCode, stderr).toBeNull(); expect(existsSync(file), stderr).toBe(true); }, { timeout: 10000, interval: 50 });
       const { server, req } = setup(file);
       try {
-        const cookie = await login(req);
+        const cookie = await login(server, req);
         const state = await (await req('/api/v1/state', { headers: { cookie } })).json() as { mentatSessionMonitoring?: boolean };
         expect(state.mentatSessionMonitoring).toBe(true);
         const response = await req('/api/v1/mentat-session', { headers: { cookie } });
