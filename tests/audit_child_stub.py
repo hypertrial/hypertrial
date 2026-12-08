@@ -1,21 +1,26 @@
 """A stand-in audit child for tests: audit_run.main with the model run and the scope check replaced.
 
 Run as `python -I tests/audit_child_stub.py --state STATE --owner-fd N auditId`, with MENTAT_STUB_MODE set to:
-complete (exit 0 and a composition), plan (exit 3 and a composition), fail (exit 2), hang (wait until SIGINT, then exit 130)
-or late (complete, with a SIGINT sent during the final writes, which the child must ignore). Late also records in
-state/settle-free whether runner.lock was free when the final receipt was written; it must not be.
-MENTAT_STUB_EDITED makes the scope check report a changed subject. MENTAT_STUB_SIGNALS names a file that gets a line per SIGINT.
+complete (exit 0 and a composition), plan (exit 3, the ChatGPT plan-limit reason), cap (exit 3, the cost-cap reason),
+time (exit 3 with no reason, the time limit), fail (exit 2), hang (wait until SIGINT, then exit 130) or late (complete,
+with a SIGINT sent during the final writes, which the child must ignore). Late also records in state/settle-free whether
+the queue's runner.lock was free when the final receipt was written; it must not be.
+hang also starts a grandchild process group and records its pid in STATE/<auditId>.grandchild. A SIGINT kills it; a
+SIGKILL leaves it for the reaper.
+MENTAT_STUB_EDITED makes the scope check report a changed subject. MENTAT_STUB_SIGNALS names a file that gets a line per
+SIGINT.
 Nothing here calls a model, Docker or Codex; the job events come from a scripted store.
 """
 
 import fcntl
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-from mentat import audit_run, canonical, local_command, scope
+from mentat import audit_run, autonomy_runtime, canonical, local_command, runqueue, scope
 
 REQUIREMENT = "82abed55-c424-4fd7-a0d2-3962cdb773df"
 STATEMENT = "Each order's accepted quantity equals its filled, cancelled and remaining quantity."
@@ -23,6 +28,8 @@ STATEMENT = "Each order's accepted quantity equals its filled, cancelled and rem
 SCOPE = canonical.json_bytes({"obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT,
                                               "statement": STATEMENT}]})
 SCOPE_DIGEST = canonical.digest(SCOPE)
+PLAN_LIMIT = "ChatGPT plan usage or rate limit reached"
+REASONS = {"plan": PLAN_LIMIT, "cap": "cost cap reached"}
 JOB_EVENTS = [
     {"seq": 1, "kind": "job_enqueued", "payload": {"job_id": "job-1", "loop": "scl", "role": "reviewer",
                                                    "item_id": "XCHG-002", "input_digest": "x",
@@ -49,12 +56,20 @@ class _Store:
 
 
 class _Meter:
+    """The report local_command's meter gives: tokens on Codex; spent and cap in dollars on Responses, where tokens is null."""
+
+    def __init__(self, backend: str, cap, reason: str | None) -> None:
+        self._backend, self._cap, self._reason = backend, cap, reason
+
     def report(self):
-        return {"cap": None, "tokens": 120, "calls": 2, "failed": 0, "unmetered": 0, "cancelled": 0,
-                "in_flight": 0, "capped": False, "reason": None}
+        counts = {"calls": 2, "failed": 0, "unmetered": 0, "cancelled": 0, "in_flight": 0,
+                  "capped": self._reason == "cost cap reached", "reason": self._reason}
+        if self._backend == "codex":
+            return {"cap": None, "tokens": 120, **counts}
+        return {"cap": self._cap, "spent": 0.25, "tokens": None, **counts}
 
 
-def _composition(state: Path, aid: str, approved: bytes) -> None:
+def _composition(state: Path, aid: str, approved: bytes) -> Path:
     run = audit_run.run_directory(state, Path.cwd(), aid)
     run.mkdir(parents=True, exist_ok=True)
     (run / "audit-scope.json").write_bytes(approved)
@@ -66,26 +81,45 @@ def _composition(state: Path, aid: str, approved: bytes) -> None:
                                            "status": "violation"}],
                                "evidence_id": None, "status": "violation", "gaps": []}]}
     (run / "composition.json").write_bytes(canonical.json_bytes(report))
+    return run
 
 
-def _run(state, *, run_id, progress, audit_scope=None, **_):
-    """local_command.run's contract: phases, attach once, exit 130 on an interrupt, the composition on exit 0 or 3."""
+def _hang(state: Path, aid: str) -> None:
+    """Wait for SIGINT with a grandchild group running, as an agent process would. Its pid goes to a file."""
+    grandchild = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    (state / f"{aid}.grandchild").write_text(str(grandchild.pid))
+    autonomy_runtime.Cancellable.tracker(f"+{grandchild.pid}")  # the reaper hears of the group, as a real spawn reports it
+    try:
+        time.sleep(60)
+    finally:
+        os.killpg(grandchild.pid, signal.SIGKILL)
+        grandchild.wait()
+        autonomy_runtime.Cancellable.tracker(f"-{grandchild.pid}")
+
+
+def _run(state, *, run_id, progress, audit_scope=None, backend="codex", cost_cap=None, **_):
+    """local_command.run's contract: preflight, snapshot, session, attach, report, and exit 130 on an interrupt."""
     aid = run_id.removeprefix("audit-")
+    mode = os.environ.get("MENTAT_STUB_MODE", "complete")
+    print("stub: model run starts", flush=True)
+    print("stub: a warning", file=sys.stderr, flush=True)
     progress.phase("preflight")
     progress.phase("snapshot")
-    progress.attach(_Store(), _Meter())
     progress.phase("session")
-    mode = os.environ.get("MENTAT_STUB_MODE", "complete")
+    meter = _Meter(backend, cost_cap, REASONS.get(mode))
+    progress.attach(_Store(), meter)
     try:
         if mode == "hang":
-            time.sleep(60)
+            _hang(state, aid)
     except KeyboardInterrupt:
         return 130
     if mode == "fail":
         return 2
+    progress.phase("report")
     # Like local_command, the run keeps the exact approved scope bytes it was given.
-    _composition(state, aid, Path(audit_scope).read_bytes() if audit_scope and Path(audit_scope).exists() else SCOPE)
-    return 3 if mode == "plan" else 0
+    run = _composition(state, aid, Path(audit_scope).read_bytes() if audit_scope and Path(audit_scope).exists() else SCOPE)
+    (run / "cost.json").write_bytes(canonical.json_bytes(meter.report()))
+    return 3 if mode in ("plan", "cap", "time") else 0
 
 
 def _approval_subject(state, wid):
@@ -105,7 +139,7 @@ def _on_sigint(signum, frame):
 def _sigint_then_settle(settle, state: Path):
     def settle_after_signal(status, code, fields):
         os.kill(os.getpid(), signal.SIGINT)
-        probe = os.open(state / "runner.lock", os.O_RDWR)
+        probe = os.open(runqueue._root() / "runner.lock", os.O_RDWR)
         try:
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             (state / "settle-free").touch()

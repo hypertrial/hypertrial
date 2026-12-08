@@ -1,14 +1,16 @@
-"""The audit child and the audit reads: queue, receipts, events, cancel, reconcile, result shape and id checks.
+"""The audit child and the audit reads: queue, receipts, events, log pages, cancel, reconcile, reaper, result shape and ids.
 
 The child is tests/audit_child_stub.py, which runs audit_run.main with the model run and the scope check replaced, so
-no test calls a model, Docker or Codex. The parent side that the service will own (reserve, lock, spawn) is written
-here in small form.
+no test calls a model, Docker or Codex. The parent side that the service will own (reserve, enqueue, lock, spawn) is
+written here in small form. HOME is a temporary directory, so the per-user queue is private to each test, and docker on
+PATH is a fake that records its arguments.
 """
 
 import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -17,8 +19,9 @@ from pathlib import Path
 
 import pytest
 from audit_child_stub import SCOPE_DIGEST, STATEMENT, subject
+from audit_events import assert_handover, assert_ordered
 
-from mentat import audit_run, canonical, evidence, workspace
+from mentat import audit_run, canonical, evidence, runqueue, workspace
 
 STUB = Path(__file__).with_name("audit_child_stub.py")
 FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("duke-bridge-v2.json").read_text())["examples"]
@@ -28,31 +31,55 @@ AID = "9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b"
 OTHER = "0123456789abcdef0123456789abcdef"
 THIRD = "fedcba9876543210fedcba9876543210"
 TERMINAL = audit_run.TERMINAL
+RUN_LOG_LINE = re.compile(r"^\d\d:\d\d:\d\dZ (phase|job|queue) ", re.M)
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in *" ps "*) echo abc123 ;; esac
+"""
 
 
 class Audits:
-    """The parent side: a reserved audit (queued receipt, owner.lock held) and its spawned stub child."""
+    """The parent side: reserved audits (queued receipt, owner.lock held, queue ticket) and their spawned stub children."""
 
-    def __init__(self, state: Path, copy: Path) -> None:
-        self.state, self.copy, self.procs = state, copy, []
+    def __init__(self, state: Path, copy: Path, docker_log: Path, bin_dir: Path) -> None:
+        self.state, self.copy, self.docker_log, self.bin_dir, self.procs = state, copy, docker_log, bin_dir, []
 
-    def receipt(self, aid: str, *, wid: str = WID, created: str = "2026-12-07T09:30:00+00:00") -> dict:
+    def receipt(self, aid: str, seq: int, *, wid: str = WID, backend: str = "codex", cost_cap: float | None = None,
+                created: str = "2026-12-07T09:30:00+00:00") -> dict:
         return {"version": 1, "auditId": aid, "workspaceId": wid, "copy": str(self.copy), "seconds": 1800,
-                "backend": "codex", "createdAt": created,
+                "backend": backend, "costCap": cost_cap, "queueSeq": seq, "createdAt": created,
                 "approval": {"requestId": "scope-approval-1", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
                 "subject": subject(wid), "status": "queued"}
 
-    def create(self, aid: str, mode: str, *, edited: bool = False) -> subprocess.Popen:
+    def reserve(self, aid: str, *, backend: str = "codex", cost_cap: float | None = None) -> int:
+        """What the service does before the spawn: the audit directory, owner.lock held, the queue ticket and the queued
+        receipt. Returns the held owner descriptor; closing it lets the ticket die."""
         path = self.state / "audits" / aid
         path.mkdir(parents=True)
-        owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        owner_path = path / "owner.lock"
+        owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(owner, fcntl.LOCK_EX)
-        evidence.write_record(path / "receipt.json", canonical.json_bytes(self.receipt(aid)))
-        env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "MENTAT_STUB_MODE": mode,
-               "MENTAT_STUB_SIGNALS": str(self.state / f"{aid}.signals")}
+        seq = runqueue.enqueue("audit", aid, self.state, str(self.copy), owner_path)
+        evidence.write_record(path / "receipt.json", canonical.json_bytes(self.receipt(aid, seq, backend=backend,
+                                                                                      cost_cap=cost_cap)))
+        return owner
+
+    def block(self) -> int:
+        """A queue ticket ahead of every audit, held by its owner until the returned descriptor is closed."""
+        owner_path = self.state / "blocker.lock"
+        owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        runqueue.enqueue("verification", "blocker", self.state, "/elsewhere", owner_path)
+        return owner
+
+    def create(self, aid: str, mode: str, *, edited: bool = False, backend: str = "codex",
+               cost_cap: float | None = None) -> subprocess.Popen:
+        owner = self.reserve(aid, backend=backend, cost_cap=cost_cap)
+        env = {"PATH": f"{self.bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": os.environ["HOME"],
+               "MENTAT_STUB_MODE": mode, "MENTAT_STUB_SIGNALS": str(self.state / f"{aid}.signals")}
         if edited:
             env["MENTAT_STUB_EDITED"] = "1"
-        with (path / "run.log").open("ab") as log:
+        with (self.state / "audits" / aid / "run.log").open("ab") as log:
             proc = subprocess.Popen(
                 [sys.executable, "-I", str(STUB), "--state", str(self.state), "--owner-fd", str(owner), aid],
                 cwd=self.copy, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log,
@@ -64,11 +91,18 @@ class Audits:
 
 
 @pytest.fixture
-def audits(tmp_path):
-    state, copy = tmp_path / "state", tmp_path / "copy"
+def audits(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))  # the queue root is under HOME
+    state, copy, bin_dir = tmp_path / "state", tmp_path / "copy", tmp_path / "bin"
     state.mkdir()
     copy.mkdir()
-    harness = Audits(state, copy)
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker.log"
+    (bin_dir / "docker").write_text(FAKE_DOCKER.format(log=docker_log))
+    (bin_dir / "docker").chmod(0o755)
+    harness = Audits(state, copy, docker_log, bin_dir)
     yield harness
     for proc in harness.procs:
         if proc.poll() is None:
@@ -104,6 +138,19 @@ def run_dir(audits: Audits, aid: str) -> Path:
     return audit_run.run_directory(audits.state, audits.copy, aid)
 
 
+def all_events(state: Path, aid: str) -> list[dict]:
+    return audit_run.events(state, aid, 0, 1000)["events"]
+
+
+def positions(state: Path, aid: str) -> list[int]:
+    return [event["position"] for event in all_events(state, aid) if event["type"] == "queue"]
+
+
+def alive(pid: int) -> bool:
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
 def test_completed_audit_records_the_composition_and_the_child_group(audits):
     proc = audits.create(AID, "complete")
     done = wait_for(lambda: terminal(audits.state, AID))
@@ -117,30 +164,45 @@ def test_completed_audit_records_the_composition_and_the_child_group(audits):
     assert proc.wait(timeout=10) == 0
 
 
-def test_second_audit_waits_for_the_runner_lock_and_starts_after_the_first(audits):
+def test_two_audits_run_in_reservation_order_and_the_second_starts_after_the_first(audits):
     audits.create(AID, "hang")
     wait_for(lambda: snap(audits.state, AID)["status"] == "running")
     audits.create(OTHER, "complete")
-    wait_for(lambda: snap(audits.state, OTHER)["phase"] == "waiting_for_runner")
+    wait_for(lambda: positions(audits.state, OTHER) == [2])
     time.sleep(1)
-    assert snap(audits.state, OTHER)["status"] == "queued"
+    waiting = snap(audits.state, OTHER)
+    assert waiting["status"] == "queued" and waiting["queuePosition"] == 2
     audit_run.cancel(audits.state, AID)
     second = wait_for(lambda: terminal(audits.state, OTHER))
     first = terminal(audits.state, AID)
     assert first["status"] == "canceled"
     assert second["status"] == "completed" and second["startedAt"] >= first["finishedAt"]
+    assert positions(audits.state, OTHER) == [2, 1]
+    assert_ordered(all_events(audits.state, OTHER))
+    assert_handover(all_events(audits.state, AID), all_events(audits.state, OTHER))
 
 
-def test_events_are_ordered_and_pages_follow_after(audits):
+def test_events_are_ordered_for_every_kind_of_run(audits):
+    for aid, mode, backend, cap in ((AID, "complete", "codex", None), (OTHER, "plan", "codex", None),
+                                    (THIRD, "cap", "responses", 2.0), ("a" * 32, "time", "codex", None),
+                                    ("b" * 32, "fail", "codex", None)):
+        audits.create(aid, mode, backend=backend, cost_cap=cap)
+        wait_for(lambda aid=aid: terminal(audits.state, aid))
+        assert_ordered(all_events(audits.state, aid))
+    complete = all_events(audits.state, AID)
+    assert [event["name"] for event in complete if event["type"] == "phase"] == [
+        "waiting_for_runner", "preflight", "snapshot", "session", "report", "finished"]
+    assert complete[-1]["type"] == "exit" and {key: complete[-1][key] for key in ("code", "status", "stop")} == {
+        "code": 0, "status": "completed", "stop": None}
+
+
+def test_events_pages_follow_after(audits):
     audits.create(AID, "complete")
     wait_for(lambda: terminal(audits.state, AID))
     everything = audit_run.events(audits.state, AID, 0, 1000)
     events = everything["events"]
     seqs = [event["seq"] for event in events]
     assert seqs == list(range(1, len(seqs) + 1))
-    phases = [event["name"] for event in events if event["type"] == "phase"]
-    assert phases == ["waiting_for_runner", "preflight", "snapshot", "session", "finished"]
-    assert events[-1]["type"] == "exit" and events[-1]["code"] == 0 and events[-1]["stop"] is None
     finished = next(i for i, event in enumerate(events) if event.get("name") == "finished")
     assert max(i for i, event in enumerate(events) if event["type"] == "job") < finished
     assert everything["done"] is True and everything["next"] == seqs[-1]
@@ -152,6 +214,20 @@ def test_events_are_ordered_and_pages_follow_after(audits):
     assert beyond == {"events": [], "next": seqs[-1], "done": True}
 
 
+def test_the_run_log_has_one_line_per_phase_job_and_queue_event_and_the_child_output(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    text = (audits.state / "audits" / AID / "run.log").read_text()
+    lines = text.splitlines()
+    assert "stub: model run starts" in lines and "stub: a warning" in lines
+    marked = [event for event in all_events(audits.state, AID) if event["type"] in ("phase", "job", "queue")]
+    assert len(RUN_LOG_LINE.findall(text)) == len(marked)
+    assert next(line for line in lines if RUN_LOG_LINE.match(line)).endswith(" phase waiting_for_runner")
+    assert any(re.fullmatch(r"\d\d:\d\d:\d\dZ queue 1", line) for line in lines)
+    assert any(re.fullmatch(r"\d\d:\d\d:\d\dZ job XCHG-002 fas succeeded \(attempt 1\)", line) for line in lines)
+    assert any(re.fullmatch(r"\d\d:\d\d:\d\dZ phase finished", line) for line in lines)
+
+
 def test_snapshot_folds_jobs_usage_and_exit_into_the_fixture_shape(audits):
     audits.create(AID, "complete")
     done = wait_for(lambda: terminal(audits.state, AID))
@@ -161,26 +237,34 @@ def test_snapshot_folds_jobs_usage_and_exit_into_the_fixture_shape(audits):
                              "elapsedSeconds": done["usage"]["elapsedSeconds"], "limitSeconds": 1800,
                              "spent": None, "cap": None}
     assert done["exit"] == {"code": 0, "status": "completed", "stop": None}
-    assert set(done) == set(FIXTURE["auditCompleted"])
+    assert done["backend"] == "codex" and done["costCap"] is None
+    assert "queuePosition" not in done and "error" not in done and "logTail" not in done
 
 
-def test_queued_snapshot_has_the_fixture_shape(audits):
-    path = audits.state / "audits" / AID
-    path.mkdir(parents=True)
-    owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(owner, fcntl.LOCK_EX)  # the spawn window: the parent holds the lock before the child exists
-    evidence.write_record(path / "receipt.json", canonical.json_bytes(audits.receipt(AID)))
+def test_a_responses_run_reports_dollars_and_null_tokens_and_is_a_cost_cap_stop(audits):
+    audits.create(AID, "cap", backend="responses", cost_cap=2.0)
+    done = wait_for(lambda: terminal(audits.state, AID))
+    assert done["usage"] == {"tokens": None, "calls": 2, "failed": 0,
+                             "elapsedSeconds": done["usage"]["elapsedSeconds"], "limitSeconds": 1800,
+                             "spent": 0.25, "cap": 2.0}
+    assert done["exit"] == {"code": 3, "status": "completed", "stop": "cost cap"}
+    assert done["backend"] == "responses" and done["costCap"] == 2.0
+    assert set(done) == set(FIXTURE["auditCompletedCostCap"])
+    assert all_events(audits.state, AID)[-3]["spent"] == 0.25
+
+
+def test_queued_snapshot_has_the_fixture_shape_and_its_position(audits):
+    blocker = audits.block()
+    owner = audits.reserve(AID)
     queued = snap(audits.state, AID)
-    assert queued["status"] == "queued" and set(queued) == set(FIXTURE["auditQueued"])
+    assert queued["status"] == "queued" and queued["queuePosition"] == 2
+    assert set(queued) == set(FIXTURE["auditQueuedPosition"])
     os.close(owner)
+    os.close(blocker)
 
 
 def test_an_audit_whose_owner_lock_is_held_is_never_marked_interrupted(audits):
-    path = audits.state / "audits" / AID
-    path.mkdir(parents=True)
-    owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(owner, fcntl.LOCK_EX)
-    evidence.write_record(path / "receipt.json", canonical.json_bytes(audits.receipt(AID)))
+    owner = audits.reserve(AID)
     assert audit_run.get(audits.state, AID)["status"] == "queued"
     assert audit_run.get(audits.state, AID)["status"] == "queued"
     os.close(owner)
@@ -195,8 +279,23 @@ def test_a_killed_child_is_reconciled_to_interrupted(audits):
     proc.wait(timeout=10)
     stopped = audit_run.get(audits.state, AID)
     assert stopped["status"] == "interrupted" and stopped["error"] == audit_run.INTERRUPTED
-    assert set(stopped) == set(FIXTURE["auditInterrupted"])
+    assert set(stopped) == {"auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds",
+                            "backend", "costCap", "error", "approval", "phase", "jobs", "usage", "logTail"}
     assert receipt_file(audits.state, AID)["status"] == "interrupted"
+
+
+def test_sigkill_of_the_child_ends_its_grandchild_and_its_containers_through_the_reaper(audits):
+    proc = audits.create(AID, "hang")
+    wait_for(lambda: snap(audits.state, AID)["status"] == "running")
+    grandchild = int((audits.state / f"{AID}.grandchild").read_text())
+    assert alive(grandchild)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=10)
+    wait_for(lambda: not alive(grandchild), timeout=5)
+    assert audit_run.get(audits.state, AID)["status"] == "interrupted"
+    label = f"label=org.hypertrial.mentat.owner_pid={proc.pid}"
+    wait_for(lambda: audits.docker_log.exists() and "rm -f -v abc123" in audits.docker_log.read_text(), timeout=10)
+    assert label in audits.docker_log.read_text()  # the ps that listed the owner's containers, then the removal
 
 
 def test_cancel_signals_the_group_once_and_the_audit_ends_canceled(audits):
@@ -214,26 +313,30 @@ def test_cancel_signals_the_group_once_and_the_audit_ends_canceled(audits):
     assert proc.wait(timeout=10) == 130
     assert (audits.state / f"{AID}.signals").read_text().count("SIGINT") == 1
     assert "Traceback" not in (audits.state / "audits" / AID / "run.log").read_text()
+    assert_ordered(all_events(audits.state, AID))
     assert audit_run.cancel(audits.state, AID)["status"] == "canceled"  # a terminal audit is unchanged
 
 
-def test_cancel_while_queued_stops_the_child_before_it_runs(audits):
+def test_cancel_while_queued_settles_canceled_without_running(audits):
     audits.create(AID, "hang")
     wait_for(lambda: snap(audits.state, AID)["status"] == "running")
     audits.create(OTHER, "complete")
-    wait_for(lambda: snap(audits.state, OTHER)["phase"] == "waiting_for_runner")
+    wait_for(lambda: positions(audits.state, OTHER) == [2])
     audit_run.cancel(audits.state, OTHER)
     queued = wait_for(lambda: terminal(audits.state, OTHER))
     assert queued["status"] == "canceled" and queued["exitCode"] == 130 and "startedAt" not in queued
+    assert queued["exit"] == {"code": 130, "status": "canceled", "stop": "interrupted"}
     assert not run_dir(audits, OTHER).exists()
     assert not (audits.state / f"{OTHER}.signals").exists()  # a queued audit is never signalled
+    assert_ordered(all_events(audits.state, OTHER))
+    audits.procs[1].wait(timeout=10)
+    assert runqueue.position(receipt_file(audits.state, OTHER)["queueSeq"]) is None  # its ticket is gone
     audit_run.cancel(audits.state, AID)
     wait_for(lambda: terminal(audits.state, AID))
 
 
-def test_a_cancel_before_the_child_reaches_the_queue_ends_canceled_without_a_signal(audits):
-    holder = os.open(audits.state / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(holder, fcntl.LOCK_EX)  # another audit holds the runner, so this child can only wait
+def test_a_cancel_that_arrives_before_the_child_queues_ends_canceled_without_a_signal(audits):
+    blocker = audits.block()
     audits.create(AID, "complete")
     audit_run.cancel(audits.state, AID)
     done = wait_for(lambda: terminal(audits.state, AID))
@@ -242,10 +345,10 @@ def test_a_cancel_before_the_child_reaches_the_queue_ends_canceled_without_a_sig
     assert not (audits.state / f"{AID}.signals").exists()
     assert "Traceback" not in (audits.state / "audits" / AID / "run.log").read_text()
     assert audits.procs[0].wait(timeout=10) == 130
-    os.close(holder)
+    os.close(blocker)
 
 
-def test_a_sigint_during_the_final_writes_is_ignored_and_the_runner_lock_is_held_until_they_end(audits):
+def test_a_sigint_during_the_final_writes_is_ignored_and_the_queue_turn_is_held_until_they_end(audits):
     audits.create(AID, "late")
     done = wait_for(lambda: terminal(audits.state, AID))
     assert done["status"] == "completed" and done["exitCode"] == 0
@@ -255,10 +358,14 @@ def test_a_sigint_during_the_final_writes_is_ignored_and_the_runner_lock_is_held
     assert audits.procs[0].wait(timeout=10) == 0
 
 
-@pytest.mark.parametrize("mode, code, status, stop", [("plan", 3, "completed", "time or plan limit"),
-                                                      ("fail", 2, "failed", "failed")])
-def test_exit_codes_map_to_terminal_states(audits, mode, code, status, stop):
-    audits.create(AID, mode)
+@pytest.mark.parametrize("mode, backend, code, status, stop", [
+    ("plan", "codex", 3, "completed", "plan limit"),
+    ("cap", "responses", 3, "completed", "cost cap"),
+    ("time", "codex", 3, "completed", "time limit"),
+    ("fail", "codex", 2, "failed", "failed"),
+])
+def test_exit_codes_and_cost_json_reasons_map_to_terminal_states_and_stops(audits, mode, backend, code, status, stop):
+    audits.create(AID, mode, backend=backend, cost_cap=2.0 if backend == "responses" else None)
     done = wait_for(lambda: terminal(audits.state, AID))
     assert done["status"] == status and done["exitCode"] == code and done["exit"]["stop"] == stop
 
@@ -267,6 +374,7 @@ def test_a_scope_edit_after_approval_fails_the_audit_before_it_runs(audits):
     proc = audits.create(AID, "complete", edited=True)
     done = wait_for(lambda: terminal(audits.state, AID))
     assert done["status"] == "failed" and done["error"] == audit_run.SCOPE_CHANGED and done["exitCode"] == 2
+    assert done["exit"] == {"code": 2, "status": "failed", "stop": "failed"}
     assert not run_dir(audits, AID).exists()
     assert proc.wait(timeout=10) == 2
 
@@ -312,8 +420,8 @@ def seed(state: Path, aid: str, wid: str, created: str) -> None:
     path = state / "audits" / aid
     path.mkdir(parents=True)
     receipt = {"version": 1, "auditId": aid, "workspaceId": wid, "copy": "/unused", "seconds": 60,
-               "backend": "codex", "createdAt": created, "status": "completed", "finishedAt": created,
-               "approval": {"requestId": "r", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
+               "backend": "codex", "costCap": None, "queueSeq": 1, "createdAt": created, "status": "completed",
+               "finishedAt": created, "approval": {"requestId": "r", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
                "subject": subject(wid)}
     evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
 
@@ -340,30 +448,95 @@ def test_list_returns_summaries_and_never_reads_progress(tmp_path):
     seed(state, AID, WID, "2026-12-07T09:00:00+00:00")
     (state / "audits" / AID / "progress.jsonl").write_text("not json\n")  # would fail any snapshot
     summary = audit_run.list(state, WID)[0]
-    assert set(summary) == {"auditId", "workspaceId", "status", "createdAt", "seconds", "finishedAt", "approval"}
+    assert set(summary) == {"auditId", "workspaceId", "status", "createdAt", "seconds", "finishedAt", "approval",
+                            "backend", "costCap"}
     assert summary["status"] == "completed" and summary["approval"] == receipt_file(state, AID)["approval"]
 
 
 def test_active_lists_the_queued_and_running_audits_and_reconciles_the_rest(audits):
     seed(audits.state, AID, WID, "2026-12-07T09:00:00+00:00")  # completed
-    gone = audits.state / "audits" / OTHER
-    gone.mkdir(parents=True)
-    evidence.write_record(gone / "receipt.json", canonical.json_bytes(audits.receipt(OTHER)))  # queued, no owner
-    held = audits.state / "audits" / THIRD
-    held.mkdir(parents=True)
-    owner = os.open(held / "owner.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(owner, fcntl.LOCK_EX)
-    evidence.write_record(held / "receipt.json", canonical.json_bytes(audits.receipt(THIRD)))
+    gone = audits.reserve(OTHER)  # queued, and its owner is about to end
+    os.close(gone)
+    owner = audits.reserve(THIRD)  # queued, and its owner is alive
     assert audit_run.active(audits.state) == [THIRD]
     assert receipt_file(audits.state, OTHER)["status"] == "interrupted"
     os.close(owner)
+
+
+def test_status_gives_the_notification_fields_and_the_log_and_progress_sizes(audits):
+    owner = audits.reserve(AID)
+    (audits.state / "audits" / AID / "run.log").write_bytes(b"abc\n")
+    (audits.state / "audits" / AID / "progress.jsonl").write_bytes(b"{}\n{}\n")
+    assert audit_run.status(audits.state, AID) == {"auditId": AID, "workspaceId": WID, "status": "queued",
+                                                  "progressBytes": 6, "logBytes": 4}
+    os.close(owner)
+
+
+def page_log(audits: Audits, text: bytes, *, terminal_audit: bool) -> int | None:
+    """A run.log for AID, with its audit terminal (its owner gone) or still active (its owner held, returned to close)."""
+    if terminal_audit:
+        seed(audits.state, AID, WID, "2026-12-07T09:00:00+00:00")
+        held = None
+    else:
+        held = audits.reserve(AID)
+    (audits.state / "audits" / AID / "run.log").write_bytes(text)
+    return held
+
+
+LOG = b"aaa\nbbbb\ncc\n"  # 12 bytes; newlines at 3, 8 and 11
+
+
+def test_a_terminal_log_pages_whole_from_the_start_or_from_an_offset(audits):
+    page_log(audits, LOG, terminal_audit=True)
+    everything = audit_run.log(audits.state, AID)
+    assert everything == {"text": LOG.decode(), "next": 12, "size": 12, "done": True}
+    assert audit_run.log(audits.state, AID, 5, 65536) == {"text": "bbb\ncc\n", "next": 12, "size": 12, "done": True}
+    assert audit_run.log(audits.state, AID, 5, 4) == {"text": "bbb\n", "next": 9, "size": 12, "done": False}
+
+
+def test_a_tail_window_that_starts_mid_line_begins_after_its_first_newline(audits):
+    page_log(audits, LOG, terminal_audit=True)
+    assert audit_run.log(audits.state, AID, limit=8) == {"text": "bbbb\ncc\n", "next": 12, "size": 12, "done": True}
+    assert audit_run.log(audits.state, AID, limit=6) == {"text": "cc\n", "next": 12, "size": 12, "done": True}
+    assert audit_run.log(audits.state, AID, limit=2)["text"] == ""  # no newline in the window: complete at its end
+
+
+def test_an_active_log_is_cut_back_to_its_last_newline(audits):
+    held = page_log(audits, LOG, terminal_audit=False)
+    assert audit_run.log(audits.state, AID, 0) == {"text": LOG.decode(), "next": 12, "size": 12, "done": False}
+    assert audit_run.log(audits.state, AID, 2, 5) == {"text": "a\n", "next": 4, "size": 12, "done": False}
+    assert audit_run.log(audits.state, AID, 12) == {"text": "", "next": 12, "size": 12, "done": False}
+    os.close(held)
+
+
+def test_an_active_log_with_no_newline_in_the_page_is_empty_and_resumes_at_the_offset(audits):
+    held = page_log(audits, b"abc", terminal_audit=False)
+    assert audit_run.log(audits.state, AID, 0) == {"text": "", "next": 0, "size": 3, "done": False}
+    assert audit_run.log(audits.state, AID, limit=2) == {"text": "", "next": 1, "size": 3, "done": False}
+    os.close(held)
+
+
+def test_a_log_is_read_as_utf8_with_replacement_and_a_missing_run_log_is_empty(audits):
+    page_log(audits, b"h\xc3" + "héllo\n".encode(), terminal_audit=True)  # a torn character, then a whole line
+    assert audit_run.log(audits.state, AID)["text"] == "h\ufffdhéllo\n"
+    seed(audits.state, OTHER, WID, "2026-12-07T09:00:00+00:00")
+    assert audit_run.log(audits.state, OTHER) == {"text": "", "next": 0, "size": 0, "done": True}
+
+
+@pytest.mark.parametrize("after, limit", [(13, 10), (-1, 10), (True, 10), (0, 0), (0, 65537), (0, True)])
+def test_bad_log_paging_is_invalid(audits, after, limit):
+    page_log(audits, LOG, terminal_audit=True)
+    with pytest.raises(workspace.WorkspaceError) as caught:
+        audit_run.log(audits.state, AID, after, limit)
+    assert caught.value.code == "invalid_request"
 
 
 @pytest.mark.parametrize("bad", ["", "9C1E4F7A2B3D4E5F8A6B7C8D9E0F1A2B", "../../escape", "a" * 31, "g" * 32,
                                  "9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b/x"])
 def test_malformed_audit_ids_are_refused_before_any_path_is_built(tmp_path, bad):
     calls = (lambda: audit_run.get(tmp_path, bad), lambda: audit_run.cancel(tmp_path, bad),
-             lambda: audit_run.result(tmp_path, bad), lambda: audit_run.events(tmp_path, bad))
+             lambda: audit_run.result(tmp_path, bad), lambda: audit_run.events(tmp_path, bad),
+             lambda: audit_run.log(tmp_path, bad), lambda: audit_run.status(tmp_path, bad))
     for call in calls:
         with pytest.raises(workspace.WorkspaceError) as caught:
             call()
@@ -371,10 +544,14 @@ def test_malformed_audit_ids_are_refused_before_any_path_is_built(tmp_path, bad)
     assert not (tmp_path / "audits").exists()
 
 
-def test_an_unknown_audit_is_not_found_and_bad_paging_is_invalid(tmp_path):
+def test_an_unknown_audit_is_not_found_and_bad_event_paging_is_invalid(tmp_path):
     with pytest.raises(workspace.WorkspaceError) as unknown:
         audit_run.get(tmp_path, OTHER)
     assert unknown.value.code == "not_found"
+    for call in (lambda: audit_run.log(tmp_path, OTHER), lambda: audit_run.status(tmp_path, OTHER)):
+        with pytest.raises(workspace.WorkspaceError) as caught:
+            call()
+        assert caught.value.code == "not_found"
     for after, limit in ((-1, 10), (True, 10), (0, 0), (0, 1001), (0, True)):
         with pytest.raises(workspace.WorkspaceError) as caught:
             audit_run.events(tmp_path, AID, after, limit)

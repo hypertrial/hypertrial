@@ -1,8 +1,8 @@
-"""Audit runs: the child that runs one audit under runner.lock, and the reads and cancel that the service calls.
+"""Audit runs: the child that runs one audit in its turn at the runner queue, and the reads and cancel that the service calls.
 
-The service reserves an audit, locks owner.lock and spawns `python -I -m mentat.audit_run`. The child holds owner.lock
-for its whole life, so a dead child is visible as an unlocked owner.lock. Only the child writes progress.jsonl and the
-terminal state of the receipt. This module must not import the journal writer (decisions, decision_store, service,
+The service reserves an audit, enqueues it, locks owner.lock and spawns `python -I -m mentat.audit_run`. The child holds
+owner.lock for its whole life, so a dead child is visible as an unlocked owner.lock. Only the child writes progress.jsonl
+and the terminal state of the receipt. This module must not import the journal writer (decisions, decision_store, service,
 bridge or cli): an audit cannot approve anything.
 """
 
@@ -16,11 +16,12 @@ import signal
 import sys
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import canonical, evidence, local_command, scope, workspace
+from . import canonical, evidence, local_command, reaper, runqueue, scope, workspace
+from .autonomy_runtime import Cancellable
 
 AUDIT_ID = re.compile(r"[a-f0-9]{32}")
 ACTIVE = frozenset({"queued", "running", "cancel_requested"})
@@ -30,8 +31,10 @@ SCOPE_CHANGED = "Scope changed after approval"
 # shortcut: the journal stops at 20,000 lines to bound its size; upgrade with a rotated file if a run needs more.
 _LINE_LIMIT = 20_000
 _FINAL = frozenset({"usage", "exit"})
+_LOGGED = frozenset({"phase", "job", "queue"})  # the events that also get a run.log line
+_LOG_BYTES = 65536
 _SUMMARY = ("auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds", "exitCode",
-            "compositionDigest", "error", "approval")
+            "compositionDigest", "error", "approval", "backend", "costCap")
 _JOB_STATUS = {"job_claimed": "running", "job_retry_limit": "failed", "source_epoch_stale": "stale"}
 _TAIL_BYTES = 4096
 
@@ -118,14 +121,24 @@ def _records(path: Path):
             yield canonical.decode_json(raw, limit=None)
 
 
-def _tail(path: Path) -> str:
+def _size(path: Path) -> int:
     try:
-        with (path / "run.log").open("rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, stream.tell() - _TAIL_BYTES))
-            return stream.read().decode("utf-8", "replace")
+        return path.stat().st_size
     except FileNotFoundError:
-        return ""
+        return 0
+
+
+def _read(path: Path, start: int, end: int) -> bytes:
+    if end <= start:
+        return b""
+    with path.open("rb") as stream:
+        stream.seek(start)
+        return stream.read(end - start)
+
+
+def _tail(path: Path) -> str:
+    size = _size(path / "run.log")
+    return _read(path / "run.log", max(0, size - _TAIL_BYTES), size).decode("utf-8", "replace")
 
 
 def _summary(receipt: dict) -> dict:
@@ -157,7 +170,20 @@ def _snapshot(path: Path, receipt: dict) -> dict:
 def get(state: Path, aid: str) -> dict:
     """The audit snapshot. Reconciles first: an active audit whose owner.lock is free is interrupted."""
     path = _directory(state, aid)
-    return _snapshot(path, _reconcile(path))
+    receipt = _reconcile(path)
+    snapshot = _snapshot(path, receipt)
+    position = runqueue.position(receipt["queueSeq"]) if receipt["status"] == "queued" else None
+    if position is not None:
+        snapshot["queuePosition"] = position
+    return snapshot
+
+
+def status(state: Path, aid: str) -> dict:
+    """What the bridge's watcher compares on each tick: the reconciled status and the sizes of progress.jsonl and run.log."""
+    path = _directory(state, aid)
+    receipt = _reconcile(path)
+    return {"auditId": receipt["auditId"], "workspaceId": receipt["workspaceId"], "status": receipt["status"],
+            "progressBytes": _size(path / "progress.jsonl"), "logBytes": _size(path / "run.log")}
 
 
 def events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
@@ -178,6 +204,31 @@ def events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
         page.append(event)
     return {"events": page, "next": page[-1]["seq"] if page else after,
             "done": status in TERMINAL and not more}
+
+
+def log(state: Path, aid: str, after: int | None = None, limit: int = _LOG_BYTES) -> dict:
+    """A page of run.log: the last limit bytes, or the bytes from offset after. Until the audit is terminal, a page ends
+    at a newline, so a line is never split. The status is read before the file, so a terminal log is whole."""
+    if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
+        raise workspace.WorkspaceError("invalid_request", "after must be a nonnegative integer")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _LOG_BYTES:
+        raise workspace.WorkspaceError("invalid_request", "limit must be between 1 and 65536")
+    path = _directory(state, aid)
+    done = _reconcile(path)["status"] in TERMINAL
+    file, size = path / "run.log", _size(path / "run.log")
+    if after is not None and after > size:
+        raise workspace.WorkspaceError("invalid_request", "after is past the end of the log")
+    start = max(0, size - limit) if after is None else after
+    text = _read(file, start, min(size, start + limit))
+    if after is None and start and _read(file, start - 1, start) != b"\n":  # the window starts mid-line
+        cut = text.find(b"\n")
+        # With no whole line in the window, a live log resumes at the window's start and a terminal one is complete.
+        start, text = (start + cut + 1, text[cut + 1:]) if cut >= 0 else (size if done else start, b"")
+    if not done:
+        text = text[:text.rfind(b"\n") + 1]
+    following = start + len(text)
+    return {"text": text.decode("utf-8", "replace"), "next": following, "size": size,
+            "done": done and following == size}
 
 
 def cancel(state: Path, aid: str) -> dict:
@@ -269,6 +320,22 @@ class _Journal:
             self._seq += 1
             line = {"seq": self._seq, "at": _stamp(), "type": type_, **fields}
             os.write(self._fd, json.dumps(line).encode() + b"\n")
+            if type_ in _LOGGED:
+                _say(f"{line['at'][11:]} {_text(type_, fields)}")
+
+
+def _text(type_: str, fields: dict) -> str:
+    if type_ == "phase":
+        return f"phase {fields['name']}"
+    if type_ == "queue":
+        return f"queue {fields['position']}"
+    return f"job {fields['item']} {fields['kind']} {fields['status']} (attempt {fields['attempt']})"
+
+
+def _say(text: str) -> None:
+    """One line on stdout, which the service sends to run.log. A closed stream must not change the audit."""
+    with suppress(OSError, ValueError):
+        print(text, flush=True)
 
 
 class _Progress:
@@ -286,6 +353,9 @@ class _Progress:
 
     def phase(self, name: str) -> None:
         self._journal.emit("phase", name=name)
+
+    def queue(self, position: int) -> None:
+        self._journal.emit("queue", position=position)
 
     def attach(self, store, meter) -> None:
         self._store, self._meter = store, meter
@@ -346,7 +416,7 @@ class _Progress:
         report = self._meter.report()
         self._journal.emit("usage", tokens=report["tokens"], calls=report["calls"], failed=report["failed"],
                            elapsedSeconds=int(time.monotonic() - self._started), limitSeconds=self._seconds,
-                           spent=None, cap=None)
+                           spent=report.get("spent"), cap=report["cap"])
 
 
 def _quietly(action) -> None:
@@ -378,7 +448,7 @@ def _audit(state: Path, receipt: dict, progress: _Progress) -> tuple[str, int, d
         return "failed", 2, {"error": SCOPE_CHANGED}
     aid = receipt["auditId"]
     code = local_command.run(
-        state, cost_cap=None, seconds=receipt["seconds"], backend="codex", open_report=False,
+        state, cost_cap=receipt["costCap"], seconds=receipt["seconds"], backend=receipt["backend"],
         audit_scope=state / "workspaces" / receipt["workspaceId"] / "scope.json", run_id=f"audit-{aid}",
         progress=progress,
     )
@@ -393,36 +463,31 @@ def _audit(state: Path, receipt: dict, progress: _Progress) -> tuple[str, int, d
     return "failed", 2, {"error": "The audit did not complete; see the run log"}
 
 
-class _Canceled(Exception):
-    """A cancel arrived while the audit waited for runner.lock."""
+def _waiting(path: Path, seq: int, progress: _Progress):
+    """The cancelled() that runqueue.turn polls while the ticket waits: true once the audit is no longer queued. Each
+    change of queue position is reported."""
+    last = None
 
+    def cancelled() -> bool:
+        nonlocal last
+        if _receipt(path)["status"] != "queued":
+            return True
+        position = runqueue.position(seq)
+        if position is not None and position != last:
+            last = position
+            progress.queue(position)
+        return False
 
-@contextmanager
-def _runner(state: Path, path: Path):
-    """Hold runner.lock until the block exits. The wait polls the receipt, so a cancel ends it without running."""
-    fd = os.open(state / "runner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                pass
-            if _receipt(path)["status"] != "queued":
-                raise _Canceled
-            time.sleep(0.1)
-        yield
-    finally:
-        os.close(fd)
+    return cancelled
 
 
 def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner: ExitStack) -> tuple[str, int, dict]:
     progress.phase("waiting_for_runner")
-    if _update(path, _queue)["status"] != "queued":  # cancel was requested before this child reached the queue
-        return "canceled", 130, {}
+    _update(path, _queue)  # records the pid and group; a cancel that came first is seen by the wait below
+    seq = receipt["queueSeq"]
     try:
-        runner.enter_context(_runner(state, path))
-    except _Canceled:
+        runner.enter_context(runqueue.turn(seq, _waiting(path, seq, progress)))
+    except runqueue.Canceled:
         return "canceled", 130, {}
     if _update(path, _start)["status"] != "running":
         return "canceled", 130, {}
@@ -438,12 +503,23 @@ def _settle(status: str, code: int, fields: dict):
     return change
 
 
-def _stop(status: str, code: int) -> str | None:
-    if status == "canceled":
+def _cost_reason(run: Path) -> str | None:
+    """The reason local_command's cost.json records for the run, or None when it wrote none."""
+    try:
+        return json.loads((run / "cost.json").read_bytes()).get("reason")
+    except (OSError, ValueError):
+        return None
+
+
+def _stop(code: int, status: str, reason: str | None) -> str | None:
+    """exit.stop (D16): from the cost.json reason. Exit 130 is always an interrupt; exit 3 with no reason is a timeout."""
+    if code == 130:
         return "interrupted"
-    if status == "failed":
-        return "failed"
-    return "time or plan limit" if code == 3 else None
+    if reason is not None:
+        return local_command.exit_stop(reason)
+    if code == 3:
+        return "time limit"
+    return "failed" if status == "failed" else None
 
 
 def main(argv=None) -> int:
@@ -461,9 +537,12 @@ def main(argv=None) -> int:
         os.chdir(receipt["copy"])  # local_command analyses the working directory
     except (OSError, ValueError, workspace.WorkspaceError):
         return 2
+    guard = reaper.start(os.getpid())  # before any work: if this child dies, the reaper ends what it started
+    Cancellable.tracker = guard.track
     journal = _Journal(path / "progress.jsonl")
     progress = _Progress(journal, receipt["seconds"])
-    with ExitStack() as runner:  # runner.lock is released only after the final receipt is written
+    run = run_directory(state, receipt["copy"], args.auditId)
+    with ExitStack() as runner:  # the queue ticket and runner.lock are released only after the final receipt is written
         try:
             status, code, fields = _execute(state, path, receipt, progress, runner)
         except KeyboardInterrupt:  # a cancel is SIGINT, and it can land anywhere in a running audit
@@ -474,8 +553,9 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGINT, signal.SIG_IGN)  # a late cancel must not cut the final writes
         progress.close()
         progress.phase("finished")
-        journal.emit("exit", code=code, status=status, stop=_stop(status, code))
+        journal.emit("exit", code=code, status=status, stop=_stop(code, status, _cost_reason(run)))
         _update(path, _settle(status, code, fields))
+    guard.finish()  # a clean exit: the reaper kills nothing and removes no containers
     os.close(args.owner_fd)
     return code
 
