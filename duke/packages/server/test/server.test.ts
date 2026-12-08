@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
-import { MentatError, expectedMentatPin } from '../src/bridge';
+import { MentatError, expectedMentatPin, inTreeMentat } from '../src/bridge';
 import { CodexClient } from '../src/codex';
 import { DukeService } from '../src/service';
 import { EventEmitter } from 'node:events';
@@ -45,7 +45,7 @@ describe('local API',()=>{
       expect(body.status).toBe('blocked'); expect(body.detail).toMatch(/not the paired build/);
     } finally {server.close();}
   });
-  it('accepts only scoped doctor results and handles failed or malformed output',async()=>{
+  it.skipIf(!existsSync(inTreeMentat))('accepts only scoped doctor results and handles failed or malformed output',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
     const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
@@ -65,7 +65,7 @@ describe('local API',()=>{
       writeFileSync(bin,`#!/bin/sh\n${identityProbe()}printf broken\n`);chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
     } finally {service.close();}
   });
-  it('lets the active Mentat doctor clean up when Duke stops',async()=>{
+  it.skipIf(!existsSync(inTreeMentat))('lets the active Mentat doctor clean up when Duke stops',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), marker=join(dir,'signal');
     const project={id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     writeFileSync(bin,`#!/usr/bin/env node
@@ -86,7 +86,7 @@ setInterval(() => {}, 1000);
       await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('interrupted'));
     } finally {service.close();}
   });
-  it('does not run the doctor from a binary that is not the paired build',async()=>{
+  it.skipIf(!existsSync(inTreeMentat))('does not run the doctor from a binary that is not the paired build',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), repo=temp();
     const project={id:'p',path:repo,baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     const other={...expectedMentatPin(),packageDigest:'c'.repeat(64)};

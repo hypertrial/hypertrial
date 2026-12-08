@@ -96,7 +96,7 @@ describe('launch socket', () => {
     await expect(listenLaunchSocket({ path, pairSha: PAIR, python, control: control() })).rejects.toThrow(/103 bytes/);
   });
 
-  it('replaces a stale socket file left by a dead process', async () => {
+  it.skipIf(!existsSync(python))('replaces a stale socket file left by a dead process', async () => {
     const path = join(temp(), 'run', 'launch.sock');
     mkdirSync(join(path, '..'), { mode: 0o700 });
     // A bind without a close leaves the socket file behind, as a crashed server would.
