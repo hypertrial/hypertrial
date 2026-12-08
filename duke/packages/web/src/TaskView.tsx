@@ -243,10 +243,12 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
           <thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Exit</th><th scope="col">FAILED Line</th><th scope="col">Output</th></tr></thead>
           <tbody>{dryChecks.map((check, index) => {
             const output = String(check.stdoutTail ?? '');
-            const failed = output.split('\n').find(line => line.startsWith('FAILED'));
+            // Mentat stores the first FAILED line of the whole output as the reason; the tail may have cut it off.
+            const reason = typeof check.reason === 'string' ? check.reason : undefined;
+            const failed = reason?.startsWith('FAILED') ? reason : undefined;
             return <tr key={index}>
               <td><code>{strings(check.command).join(' ')}</code></td>
-              <td><Status value={String(check.status)}/>{typeof check.reason === 'string' && <><br/><small>{check.reason}</small></>}</td>
+              <td><Status value={String(check.status)}/>{reason && !failed && <><br/><small>{reason}</small></>}</td>
               <td>{String(check.exitCode ?? 'None')}</td>
               <td>{failed ? <code>{failed}</code> : 'None'}</td>
               <td><details><summary>Output</summary><pre>{output}</pre></details></td>

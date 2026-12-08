@@ -466,25 +466,22 @@ test('the Gate A dialog predicts each obligation and lists each dry-run check', 
   await expect(first.locator('pre')).toContainText('x001: 214 passed');
 });
 
-// Mentat stores the first FAILED line in checks[].reason. TaskView reads the FAILED line from the output tail.
-test('a failed check shows its reason and the FAILED line of its output', async ({ page }) => {
+// Mentat stores the first FAILED line in checks[].reason; it is shown once, in the FAILED Line column.
+test('a failed check shows the FAILED line Mentat recorded', async ({ page }) => {
   await mockAudit(page, { review: { dryRun: failedDryRun, fas: fasRecord } });
   const dialog = await openScopeReview(page);
   const dryRun = gateSection(dialog, 'Dry Run');
   await expect(dryRun.getByText(dryRunSentence(failedDryRun), { exact: true })).toBeVisible();
   const row = dryRun.getByRole('table', { name: 'Dry Run Checks' }).getByRole('row').nth(2);
   await expect(row.getByRole('cell').nth(1)).toContainText('failed');
-  await expect(row.getByRole('cell').nth(1)).toContainText('FAILED XCHG-002 accepted quantity');
+  await expect(row.getByRole('cell').nth(1)).not.toContainText('FAILED XCHG-002');
   await expect(row.getByRole('cell').nth(2)).toHaveText('1');
   await expect(row.getByRole('cell').nth(3)).toContainText('FAILED XCHG-002 accepted quantity');
   await expect(row.locator('pre')).toContainText('FAILED XCHG-002 accepted quantity');
   await expect(dialog.getByRole('table', { name: 'Obligations' }).getByRole('row', { name: /XCHG-002/ }).getByRole('cell').last()).toContainText(/violation/i);
 });
 
-// Known gap: src/mentat/scope_dry_run.py:20 and :36 take the first FAILED line of the whole output as reason, but
-// duke/packages/web/src/TaskView.tsx:246 reads it from stdoutTail, the last 4096 characters. When the FAILED line is cut
-// off, the reason still names it while the FAILED Line column shows None. Remove test.fail once TaskView reads checks[].reason.
-test.fail('the FAILED Line column names the stored reason when the output tail cuts the FAILED line off', async ({ page }) => {
+test('the FAILED Line column names the stored reason when the output tail cuts the FAILED line off', async ({ page }) => {
   const cut = { ...failedDryRun, checks: [dryRunRecord.checks[0], { ...failedDryRun.checks[1], stdoutTail: '.\n'.repeat(2000) }] };
   await mockAudit(page, { review: { dryRun: cut, fas: fasRecord } });
   const dialog = await openScopeReview(page);
