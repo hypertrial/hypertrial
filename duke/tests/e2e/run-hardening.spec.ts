@@ -40,7 +40,7 @@ test('with a saved key, the API key backend shows Cost Cap, defaulting to $2, an
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'responses', seconds: 3600, costCap: 10 } }]);
 });
 
-// docs/interfaces.md: the browser sends auditId so a retried request keeps its identity. This fails while AuditRun.tsx (line 181) gives a new ID after any RequestError.
+// docs/interfaces.md: the browser sends auditId so a retried request keeps its identity. A 5xx keeps the ID; a 4xx replaces it (next test).
 test('a retried start after a 503 resends the same audit ID', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], startUnavailable: true });
   await page.goto(runRoute);
@@ -49,6 +49,29 @@ test('a retried start after a 503 resends the same audit ID', async ({ page }) =
   await button(page, 'Start Audit').click();
   await expect.poll(() => mock.bodies.length).toBe(2);
   expect(mock.bodies[1].body?.auditId).toBe(mock.bodies[0].body?.auditId);
+  await expect(queuedStatus(page, 2)).toBeVisible();
+});
+
+// A 4xx is a definite refusal, so the retry must not reuse the refused ID: AuditRun.tsx onError gives a new one below 500.
+test('a retried start after a 409 sends a new audit ID', async ({ page }) => {
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [] });
+  const starts: string[] = [];
+  // Routes registered later run first. The first start is refused here; anything else falls through to the mock.
+  await page.route('**/api/v1/audits', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    starts.push(route.request().postDataJSON().auditId);
+    if (starts.length === 1) return route.fulfill({ status: 409, json: { error: 'Audit is already starting.' } });
+    return route.fallback();
+  });
+  await page.goto(runRoute);
+  await button(page, 'Start Audit').click();
+  await expect(page.getByRole('alert')).toContainText('Audit is already starting.');
+  await button(page, 'Start Audit').click();
+  await expect.poll(() => mock.bodies.length).toBe(1);
+  expect(starts).toHaveLength(2);
+  expect(starts[1]).toMatch(idPattern);
+  expect(starts[1]).not.toBe(starts[0]);
+  expect(mock.bodies[0].body?.auditId).toBe(starts[1]);
   await expect(queuedStatus(page, 2)).toBeVisible();
 });
 

@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DukeService } from '../../packages/server/src/service';
 import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { AuditUpdated, OperationReceipt, QueueList, ScopeManifest } from '@hypertrial/contracts';
+import { enterTempHome } from './mentat-home';
 
 // Gate A only: no model session may start. The fake codex on PATH answers the probes and then sleeps in `exec`.
 class NoModelCodex {
@@ -15,10 +16,7 @@ class NoModelCodex {
   constructor() { throw new Error('This test makes no model calls.'); }
 }
 
-// Read once, before any test changes HOME. The runner's Colima profile and Docker context live under it.
-const realHome = homedir();
 const fakeCodexDir = fileURLToPath(new URL('../fixtures/fake-codex', import.meta.url));
-const RUNNER_STATE = ['.colima', '.docker'];
 
 const RULE = 'Negative inputs clamp to zero.';
 const REQUIREMENT_ID = '5c1e0b7a-3d2f-4a6e-9b8c-1f2e3d4c5b6a';
@@ -50,26 +48,17 @@ function makePythonRepo(root: string) {
   git(root, 'commit', '-qm', 'tiny python repo');
 }
 
-// A temporary HOME keeps Mentat's per-user queue out of the real ~/Library. The runner's Colima profile and Docker
-// context are linked in from the real home, read-only in intent, because the bridge child's env is fixed to HOME.
-function linkRunnerState(root: string) {
-  for (const name of RUNNER_STATE) if (existsSync(join(realHome, name))) symlinkSync(join(realHome, name), join(root, name));
-}
-function unlinkRunnerState(root: string) {
-  for (const name of RUNNER_STATE) { try { unlinkSync(join(root, name)); } catch { /* not linked */ } }
-}
-
-let service: DukeService | undefined, dir: string | undefined, home: string | undefined;
+let service: DukeService | undefined, dir: string | undefined, leaveHome: (() => void) | undefined;
 const sources: string[] = [], audits: string[] = [];
-const savedEnv = { HOME: process.env.HOME, PATH: process.env.PATH };
+const savedPath = process.env.PATH;
 afterEach(async () => {
   // Cancel anything a failed test left running, so no fake codex or container outlives the test.
   for (const id of audits.splice(0)) await service?.cancelAudit(id).catch(() => undefined);
   service?.close(); service = undefined;
-  if (home) unlinkRunnerState(home);
-  for (const path of [...sources.splice(0), dir, home]) if (path) rmSync(path, { recursive: true, force: true });
-  dir = undefined; home = undefined;
-  for (const key of ['HOME', 'PATH'] as const) { if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key]; }
+  for (const path of [...sources.splice(0), dir]) if (path) rmSync(path, { recursive: true, force: true });
+  dir = undefined;
+  leaveHome?.(); leaveHome = undefined;
+  if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
 });
 
 // Each workflow step runs to completion before the next starts, as Duke's own runner operations do.
@@ -116,15 +105,38 @@ const queueHeadRunning = (id: string) => notes.some(note => note.name === 'queue
 const queueViews = () => notes.flatMap(note => note.name === 'queue'
   ? [(note.params as QueueList).entries.map(entry => ({ position: entry.position, running: entry.running, ref: entry.local ? entry.ref : undefined }))] : []);
 
+// Mirrors the ordering in tests/audit_events.py (assert_ordered), over what the notifications carry. Each audit's status
+// moves forward (queued, running, cancel_requested, then one terminal state) and its byte counts never shrink. No queue
+// view puts the second audit ahead of the first, or shows two running heads.
+const RANK: Record<string, number> = { queued: 0, running: 1, cancel_requested: 2, completed: 3, failed: 3, canceled: 3, interrupted: 3 };
+function assertOrdered(first: string, second: string) {
+  for (const id of [first, second]) {
+    const seen = auditNotes(id);
+    const statuses = seen.map(update => update.status);
+    expect(statuses.every(status => status in RANK), statuses.join(' ')).toBe(true);
+    expect(isSorted(statuses.map(status => RANK[status]))).toBe(true);
+    // One terminal state: once it appears, only repeats of that same state follow, as the watcher ticks re-send it.
+    const terminal = statuses.findIndex(status => RANK[status] === 3);
+    expect(terminal).toBeGreaterThan(-1);
+    expect(statuses.slice(terminal).every(status => status === statuses.at(-1))).toBe(true);
+    expect(isSorted(seen.map(update => update.progressBytes))).toBe(true);
+    expect(isSorted(seen.map(update => update.logBytes))).toBe(true);
+  }
+  for (const view of queueViews()) {
+    const positionOf = (id: string) => view.find(entry => entry.ref === id)?.position;
+    const [a, b] = [positionOf(first), positionOf(second)];
+    if (a !== undefined && b !== undefined) expect(a).toBeLessThan(b);
+    expect(view.filter(entry => entry.running).length).toBeLessThanOrEqual(1);
+  }
+}
+
 // Needs the Docker runner (Colima). Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
 // Runs the in-tree Mentat build unless MENTAT_BIN overrides it; the bridge checks either one against the in-tree identity.
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat run integration (DUKE_DOCKER_TESTS=1)', () => {
   it('reattaches to a running audit after a restart, queues a second copy behind it, and orders the notifications', async () => {
-    home = realpathSync(mkdtempSync(join(tmpdir(), 'duke-run-home-')));
-    linkRunnerState(home);
+    leaveHome = enterTempHome();
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-run-')));
-    process.env.HOME = home;
-    process.env.PATH = `${fakeCodexDir}${delimiter}${savedEnv.PATH ?? ''}`;
+    process.env.PATH = `${fakeCodexDir}${delimiter}${savedPath ?? ''}`;
     const options = { dataDir: dir, mentatBin: process.env.MENTAT_BIN || inTreeMentat, codex: NoModelCodex as unknown as typeof CodexClient };
 
     let s = new DukeService(options); service = s; watch(s, 1);
@@ -145,7 +157,8 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat run integration (
     const before = await s.auditLog(A);
     s.close();
     s = new DukeService(options); service = s; watch(s, 2);
-    await vi.waitFor(() => expect(auditNotes(A).some(update => update.from === 2 && update.status === 'running')).toBe(true), { timeout: 3000, interval: 100 });
+    // The restart spawns the bridge and checks its identity first, which took 73 s under load (26 s normally).
+    await vi.waitFor(() => expect(auditNotes(A).some(update => update.from === 2 && update.status === 'running')).toBe(true), { timeout: 30000, interval: 100 });
 
     // The restarted service reads the same run, and its log continues from the offset the first service reached.
     expect(await s.getAudit(A)).toMatchObject({ status: 'running' });
@@ -174,18 +187,10 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat run integration (
       expect(auditNotes(B).at(-1)?.status).toBe('canceled');
     }, { timeout: 10000, interval: 100 });
 
-    // Each audit moves forward only: queued, running, cancel_requested, then one terminal state. Byte counts never shrink.
-    const rank: Record<string, number> = { queued: 0, running: 1, cancel_requested: 2, canceled: 3 };
-    for (const id of [A, B]) {
-      const seen = auditNotes(id);
-      const statuses = seen.map(update => update.status);
-      expect(statuses.every(status => status in rank), statuses.join(' ')).toBe(true);
-      expect(isSorted(statuses.map(status => rank[status]))).toBe(true);
-      expect(statuses.at(-1)).toBe('canceled');
-      expect(statuses).not.toContain('interrupted');
-      expect(isSorted(seen.map(update => update.progressBytes))).toBe(true);
-      expect(isSorted(seen.map(update => update.logBytes))).toBe(true);
-    }
+    assertOrdered(A, B);
+    for (const id of [A, B]) expect(auditNotes(id).at(-1)?.status).toBe('canceled');
+    expect(auditNotes(A).map(update => update.status)).not.toContain('interrupted');
+    expect(auditNotes(B).map(update => update.status)).not.toContain('interrupted');
     // The first notification the restarted service sends for A is its reattached running state, not a fresh queue.
     expect(auditNotes(A).find(update => update.from === 2)).toMatchObject({ status: 'running' });
 
@@ -195,7 +200,6 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat run integration (
     expect(aSettled).toBeGreaterThan(-1);
     expect(bRunning).toBeGreaterThan(aSettled);
     expect(queueViews()).toContainEqual([{ position: 1, running: true, ref: A }, { position: 2, running: false, ref: B }]);
-    expect(queueViews().every(view => view.filter(entry => entry.running).length <= 1)).toBe(true);
     expect(notes.findIndex(note => note.name === 'queue' && headRunning(note.params as QueueList, B))).toBeGreaterThan(aSettled);
   }, 1500000);
 });
