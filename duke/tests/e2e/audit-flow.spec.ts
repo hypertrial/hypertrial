@@ -251,11 +251,13 @@ test('a completed audit offers View Results, and notes its stop reason only when
   await expect(page.getByText(/^Stopped at/)).toHaveCount(0);
   await expect(button(page, 'Start Audit')).toBeEnabled();
   mock.audits = [{ ...audits.completed, exitCode: 3, exit: { code: 3, status: 'completed', stop: 'time limit' } }];
+  // Duke records the run in the campaign once it is complete, so Run offers Results instead of Start Audit.
+  mock.campaign = ex.campaignOpen;
   await page.reload();
   await expect(page.getByRole('status').filter({ hasText: 'Stopped at' })).toHaveText('Stopped at the Time Limit');
   await button(page, 'View Results').click();
   await expect(page).toHaveURL(/view=results/);
-  await expect(page.getByRole('region', { name: 'Audit Results' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Audit Rules' })).toBeVisible();
 });
 
 test('a failed audit shows its error and its run log, and offers Start Audit', async ({ page }) => {
@@ -294,11 +296,11 @@ test('results come from the newest completed audit, with gaps, checks and decisi
   const newer = { ...audits.running, auditId: '0'.repeat(32) };
   const gapRule = rule({ obligationId: 'XCHG-002', gaps: [{ unmapped_paths: ['src/engine.rs'] }, { unestablished_requirement: manifest.obligations[0].requirement_id }, { unestablished_dependencies: ['XCHG-001'] }], decision: { status: 'none' } });
   const passRule = rule({ obligationId: 'XCHG-003', statement: 'Cancel leaves no open orders.', status: 'pass', gaps: [], checks: [], decision: { status: 'approve', entry: { ...ex.ruleDecisionEntry, choice: 'approve', reason: undefined } } });
-  await mockAudit(page, { scope: approvedScope(), audits: [newer, audits.completed], result: resultWith([gapRule, passRule]) });
+  await mockAudit(page, { scope: approvedScope(), audits: [newer, audits.completed], campaign: ex.campaignOpen, result: resultWith([gapRule, passRule]) });
   const requested = page.waitForRequest(request => request.url().includes('/result'));
   await page.goto('/projects/p1?view=results');
   expect(new URL((await requested).url()).pathname).toBe(`/api/v1/audits/${auditId}/result`);
-  const table = page.getByRole('region', { name: 'Audit Results' });
+  const table = page.getByRole('region', { name: 'Audit Rules' });
   const gapRow = table.getByRole('row', { name: /XCHG-002/ });
   await expect(gapRow).toContainText('Unmapped: src/engine.rs');
   await expect(gapRow).toContainText('Requirement Not Established');
@@ -325,7 +327,7 @@ test('results come from the newest completed audit, with gaps, checks and decisi
 });
 
 test('an unknown rule decision offers Check Decision, which reconciles it', async ({ page }) => {
-  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], result: resultWith([rule({ decision: { status: 'none' }, unknownDecision: { requestId: 'rule-decision-2' } })]) });
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: resultWith([rule({ decision: { status: 'none' }, unknownDecision: { requestId: 'rule-decision-2' } })]) });
   await page.goto('/projects/p1?view=results');
   const row = page.getByRole('row', { name: /XCHG-002/ });
   await expect(row).toContainText('Decision Unconfirmed');
@@ -338,7 +340,7 @@ test('an unknown rule decision offers Check Decision, which reconciles it', asyn
 // Gate B
 
 test('Suggest a Change needs non-blank feedback, then Record Decision posts the trimmed reason', async ({ page }) => {
-  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], result: resultWith([rule({ decision: { status: 'none' } })]) });
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: resultWith([rule({ decision: { status: 'none' } })]) });
   await page.goto('/projects/p1?view=results');
   await button(page, 'Decide Rule').click();
   const choose = page.getByRole('dialog', { name: 'Decide Rule' });
@@ -364,7 +366,7 @@ test('Suggest a Change needs non-blank feedback, then Record Decision posts the 
 
 for (const [label, action, outcome] of [['Approve', 'approve', 'Approved'], ['Leave Unresolved', 'unresolved', 'Left Unresolved']] as const) {
   test(`${label} records its rule decision without feedback`, async ({ page }) => {
-    const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], result: resultWith([rule({ decision: { status: 'none' } })]) });
+    const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: resultWith([rule({ decision: { status: 'none' } })]) });
     await page.goto('/projects/p1?view=results');
     await button(page, 'Decide Rule').click();
     const choose = page.getByRole('dialog', { name: 'Decide Rule' });
@@ -493,7 +495,7 @@ test('the FAILED Line column names the stored reason when the output tail cuts t
 // Keyboard
 
 test('scope approval, a run and a rule decision complete with only Tab, Enter and Space', async ({ page }) => {
-  const mock = await mockAudit(page, { result: resultWith([rule({ decision: { status: 'none' } })]), startAs: audits.completed });
+  const mock = await mockAudit(page, { campaign: ex.campaignOpen, result: resultWith([rule({ decision: { status: 'none' } })]), startAs: audits.completed });
   await page.goto('/projects/p1?view=scope');
   await tabTo(page, button(page, 'Review Scope'));
   await page.keyboard.press('Enter');
@@ -540,7 +542,7 @@ for (const width of [1280, 1440, 1920]) {
   for (const theme of ['light', 'dark'] as const) {
     test(`${theme} theme at ${width}px keeps every audit view readable`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
-      await mockAudit(page, { theme, scope: approvedScope(), audits: [audits.completed] });
+      await mockAudit(page, { theme, scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen });
       for (const { view, target } of viewChecks) {
         await page.goto(`/projects/p1?view=${view}`);
         await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
