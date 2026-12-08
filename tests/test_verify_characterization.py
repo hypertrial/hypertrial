@@ -299,5 +299,6 @@ def test_proof_campaign_output_budget_record_is_pinned(proof_campaign, monkeypat
 
 PINNED = {
     "formal-violation": "0fd7bed218168748a63b8f019dcfe74df2b70a8011e72e799618eeb05d27d0b4",
-    "proof-campaign-budget": "97cb86b75823e37f76e3df6ff15ab9784e6918ce2c298e72c70864b644f6b3b4",
+    # M11 re-pin: the fixture's saved proof environment is the Lean comparator identity, not synthetic-v1.
+    "proof-campaign-budget": "4aca67e65359d647ade3d9f2ebdde524f6a6481079635f1e42af8fec55bd9521",
 }
