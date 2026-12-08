@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from mentat import audit_run, colima, image, scope_draft, worker_docker
-from mentat.bridge import AuditActive, Bridge, BridgeConflict, serve
+from mentat import colima, image, keychain, runqueue, scope_draft, worker_docker
+from mentat.bridge import Bridge, BridgeConflict, serve
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
 EXAMPLES = FIXTURE["examples"]
@@ -30,7 +30,7 @@ SUMMARY = "Exchange coverage audit"
 IMAGE = "sha256:" + "a" * 64
 REQUIREMENT = {"area": "nonfunctional", "statement": "Each order is acknowledged within 50 milliseconds at the 99th percentile.",
                "origin": "intended"}
-ACTIVE_AUDIT = "An audit is active; cancel it or wait for it to finish before changing the runner"
+ACTIVE_QUEUE = "The runner queue is not empty; wait for queued work to finish before changing the runner"
 
 
 def git(repo, *args):
@@ -146,6 +146,12 @@ class PassingWorker:
 
 
 @pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """The per-user runner queue lives under HOME, so each test has its own."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+@pytest.fixture(autouse=True)
 def fakes(monkeypatch):
     """Fake the image build, the runner checks and the dry-run worker. The runner itself must never be changed."""
     PassingWorker.checks = []
@@ -186,9 +192,10 @@ def agent(monkeypatch):
 
 @pytest.fixture
 def quiet_status(monkeypatch):
-    """Keep system.status off the real Colima and Codex installations."""
+    """Keep system.status off the real Colima, Codex and Keychain."""
     monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
     monkeypatch.setattr("mentat.bridge.codex_status", lambda: {"ready": False, "next": "install_codex"})
+    monkeypatch.setattr(keychain, "key_status", lambda: {"present": False, "source": None, "last4": None})
 
 
 @pytest.fixture
@@ -369,14 +376,17 @@ def test_a_scope_operation_conflicts_with_an_active_runner_kind_operation(state,
 
 
 @pytest.mark.parametrize("method, operation_id", [("scope.draft", "draft-4"), ("scope.dryRun", "dry-4")])
-def test_a_scope_operation_is_refused_while_an_audit_is_active(state, repo, api, method, operation_id, monkeypatch):
+def test_a_scope_operation_is_refused_while_the_queue_holds_a_ticket(state, repo, api, method, operation_id, tmp_path):
     wid = create_workspace(api, repo)
     assert save(api, wid)["status"] == "saved"
-    monkeypatch.setattr(audit_run, "active", lambda state: [AID])
-    with pytest.raises(AuditActive):
-        api.call(method, {"operationId": operation_id, "workspaceId": wid})
-    assert refused(state, method, {"operationId": operation_id, "workspaceId": wid}) == {"code": "conflict",
-                                                                                         "message": ACTIVE_AUDIT}
+    owner = (tmp_path / "owner.lock").open("x+b")
+    fcntl.flock(owner, fcntl.LOCK_EX)
+    runqueue.enqueue("audit", AID, state, str(repo), tmp_path / "owner.lock")
+    try:
+        assert refused(state, method, {"operationId": operation_id, "workspaceId": wid}) == {
+            "code": "conflict", "message": ACTIVE_QUEUE}
+    finally:
+        owner.close()
 
 
 @pytest.mark.parametrize("kind", ["scope.draft", "scope.dryRun"])
@@ -384,7 +394,7 @@ def test_a_running_scope_operation_refuses_audit_start_runner_stop_and_cancel(st
     wid = create_workspace(api, repo)
     owner = running(state, "scope-live", {"kind": kind, "workspaceId": wid})
     try:
-        start = refused(state, "audit.start", {"auditId": AID, "workspaceId": wid})
+        start = refused(state, "audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"})
         stop = refused(state, "runner.stop", {})
         cancel = refused(state, "verification.cancel", {"operationId": "scope-live"})
     finally:

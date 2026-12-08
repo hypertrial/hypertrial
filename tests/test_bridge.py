@@ -20,6 +20,12 @@ from mentat.canonical import json_bytes
 BRIDGE_LAUNCHER = (sys.executable, "-P", "-c", "from mentat.cli import app; app()")
 
 
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """The per-user runner queue lives under HOME, so each test has its own."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 @pytest.fixture
 def quickstart(tmp_path):
     repo = tmp_path / "repo"
@@ -400,10 +406,12 @@ def test_stdio_verification_acknowledged_before_notification(quickstart):
             **scope, "revision": revision, "operationId": "stdio-job"}}
         proc.stdin.write((json.dumps(request) + "\n").encode())
         proc.stdin.flush()
-        assert select.select([proc.stdout], [], [], 15)[0], "missing start response"
-        first = json.loads(proc.stdout.readline())
-        assert select.select([proc.stdout], [], [], 15)[0], "missing operation notification"
-        second = json.loads(proc.stdout.readline())
+        lines = []
+        while not any(line.get("method") == "operation.updated" for line in lines):
+            assert select.select([proc.stdout], [], [], 15)[0], "missing operation notification"
+            lines.append(json.loads(proc.stdout.readline()))  # queue.updated may arrive first
+        first = next(line for line in lines if "id" in line)
+        second = next(line for line in lines if line.get("method") == "operation.updated")
         fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
         assert first == fixture["examples"]["startResponse"]
         assert second["method"] == "operation.updated"
