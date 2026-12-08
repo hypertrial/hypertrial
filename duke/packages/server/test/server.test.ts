@@ -437,10 +437,10 @@ describe('Setup routes',()=>{
 });
 describe('S1 exchange routes',()=>{
   const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId='9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b';
-  const scopeForm={summary:'Exchange order book',plan:[['sh','scripts/run-suite.sh']],manifest:{version:1,notes_path:'openspec/specs/exchange/spec.md',components:[{id:'engine',paths:['src/engine.rs']}],obligations:[]}};
+  const scopeForm={summary:'Exchange order book',plan:[['sh','scripts/run-suite.sh']],manifest:{version:1,notes_path:'openspec/specs/exchange/spec.md',components:[{id:'engine',paths:['src/engine.rs']}],obligations:[]},requirements:[]};
   const withProject=(service:DukeService)=>service.put('project','p',{id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
   const queued=(id:string,seconds=1800)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)}});
-  const mutations:[string,string][]=[['/api/v1/projects/p/workspace',JSON.stringify({template:'rust'})],[`/api/v1/workspaces/${workspaceId}/scope`,JSON.stringify(scopeForm)],['/api/v1/audits',JSON.stringify({workspaceId})],[`/api/v1/audits/${auditId}/cancel`,'']];
+  const mutations:[string,string][]=[['/api/v1/projects/p/workspace',JSON.stringify({template:'rust'})],[`/api/v1/workspaces/${workspaceId}/scope`,JSON.stringify(scopeForm)],[`/api/v1/workspaces/${workspaceId}/scope/draft`,''],[`/api/v1/workspaces/${workspaceId}/scope/dry-run`,''],['/api/v1/audits',JSON.stringify({workspaceId})],[`/api/v1/audits/${auditId}/cancel`,'']];
   it('requires the session, CSRF and an exact origin on every S1 route',async()=>{
     const {server,req}=setup(); try {
       withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
@@ -463,6 +463,7 @@ describe('S1 exchange routes',()=>{
       expect((await req('/api/v1/projects/p/workspace',{method:'POST',headers,body:JSON.stringify({template:'rust',pad})})).status).toBe(413);
       expect((await req(`/api/v1/workspaces/${workspaceId}/scope`,{method:'POST',headers,body:JSON.stringify({...scopeForm,pad})})).status).toBe(413);
       expect((await req('/api/v1/audits',{method:'POST',headers,body:JSON.stringify({workspaceId,pad})})).status).toBe(413);
+      for(const path of [`/api/v1/workspaces/${workspaceId}/scope/draft`,`/api/v1/workspaces/${workspaceId}/scope/dry-run`]) expect((await req(path,{method:'POST',headers:{...headers,'content-length':'70000'}})).status,path).toBe(413);
       expect(call).not.toHaveBeenCalled();
     } finally {server.close();}
   });
@@ -476,6 +477,11 @@ describe('S1 exchange routes',()=>{
       expect((await post('/api/v1/projects/p/workspace',{template:'rust',repo:'/tmp/x'})).status).toBe(400);
       expect((await post(`/api/v1/workspaces/${workspaceId}/scope`,{...scopeForm,extra:true})).status).toBe(400);
       expect((await post(`/api/v1/workspaces/${workspaceId}/scope`,{...scopeForm,summary:'two\nlines'})).status).toBe(400);
+      const {requirements:_omitted,...threeKeys}=scopeForm;
+      expect((await post(`/api/v1/workspaces/${workspaceId}/scope`,threeKeys)).status).toBe(400);
+      expect((await post(`/api/v1/workspaces/${workspaceId}/scope`,{...scopeForm,requirements:[{area:'security',statement:'Orders settle.',origin:'intended'}]})).status).toBe(400);
+      expect((await req('/api/v1/workspaces/not-a-uuid/scope/draft',{method:'POST',headers})).status).toBe(400);
+      expect((await req('/api/v1/workspaces/not-a-uuid/scope/dry-run',{method:'POST',headers})).status).toBe(400);
       expect((await post('/api/v1/audits',{workspaceId:'not-a-uuid'})).status).toBe(400);
       expect((await post('/api/v1/audits',{workspaceId,seconds:30})).status).toBe(400);
       expect((await post('/api/v1/audits',{workspaceId,auditId})).status).toBe(400);
@@ -513,6 +519,46 @@ describe('S1 exchange routes',()=>{
       expect(prepared.status).toBe(200);
       expect(await prepared.json()).toMatchObject({kind:'scope.approval',requestId:expect.any(String)});
       expect(call).toHaveBeenCalledWith('decision.prepare',{kind:'scope.approval',workspaceId,requestId:expect.any(String)});
+    } finally {server.close();}
+  });
+  it('starts a scope draft and dry run with server-made IDs, reads their results, and forwards save exactly',async()=>{
+    const {server,req}=setup(); try {
+      withProject(server.service);
+      const kinds=new Map<string,string>();
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='scope.draft'||method==='scope.dryRun'){kinds.set(params.operationId,method);return {operationId:params.operationId};}
+        if(method==='operation.get'&&kinds.get(params.operationId)==='scope.draft')return {operationId:params.operationId,kind:'scope.draft',status:'completed',result:{workspaceId,status:'valid',errors:[],revision:'c'.repeat(40),tokens:900}};
+        if(method==='operation.get'&&kinds.get(params.operationId)==='scope.dryRun')return {operationId:params.operationId,kind:'scope.dryRun',status:'completed',result:{workspaceId,subjectDigest:'4'.repeat(64),passed:2,failed:0,incomplete:0}};
+        if(method==='scope.save')return {status:'saved',scopeDigest:'1'.repeat(64),revision:'c'.repeat(40),committed:true,fas:{records:7,areas:6},subjectDigest:'4'.repeat(64)};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      const draft=await req(`/api/v1/workspaces/${workspaceId}/scope/draft`,{method:'POST',headers});
+      expect(draft.status).toBe(202);
+      const {operationId}=await draft.json() as {operationId:string};
+      expect(operationId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(call).toHaveBeenCalledWith('scope.draft',{operationId,workspaceId});
+      expect(await (await req(`/api/v1/operations/${operationId}`,{headers:{cookie}})).json()).toMatchObject({status:'completed',kind:'scope.draft',result:{status:'valid',tokens:900}});
+      const dry=await req(`/api/v1/workspaces/${workspaceId}/scope/dry-run`,{method:'POST',headers});
+      expect(dry.status).toBe(202);
+      const dryRun=await dry.json() as {operationId:string};
+      expect(call).toHaveBeenCalledWith('scope.dryRun',{operationId:dryRun.operationId,workspaceId});
+      expect(await (await req(`/api/v1/operations/${dryRun.operationId}`,{headers:{cookie}})).json()).toMatchObject({status:'completed',kind:'scope.dryRun',result:{passed:2,failed:0,incomplete:0}});
+      expect((await req(`/api/v1/workspaces/${workspaceId}/scope`,{method:'POST',headers,body:JSON.stringify(scopeForm)})).status).toBe(200);
+      expect(call).toHaveBeenCalledWith('scope.save',{workspaceId,...scopeForm});
+    } finally {server.close();}
+  });
+  it('maps a refused scope draft or dry run to 409 with Mentat\'s message',async()=>{
+    const {server,req}=setup(); try {
+      withProject(server.service);
+      bridgeAnswers(server.service,()=>{throw new MentatError('An audit is running.','conflict');});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin,'x-csrf-token':csrf};
+      for(const path of ['scope/draft','scope/dry-run']){
+        const response=await req(`/api/v1/workspaces/${workspaceId}/${path}`,{method:'POST',headers});
+        expect(response.status,path).toBe(409);
+        expect(await response.json(),path).toEqual({error:'An audit is running.'});
+      }
     } finally {server.close();}
   });
   it('maps a Mentat not_found on S1 reads to 404 and other refusals to 409',async()=>{
