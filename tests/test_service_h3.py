@@ -6,6 +6,8 @@ It builds on the S1 scope fixtures and the audit child stub. No model, Docker or
 
 import contextlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_service_s1 import (  # noqa: F401
@@ -218,6 +220,47 @@ def test_an_intent_answer_needs_a_completed_audit(tmp_path):
         service.prepare(state, None, INTENT_ANSWER, request_id="answer-1", reason="Yes.",
                         target={"auditId": FAILED, "questionId": QUESTION})
     assert incomplete.value.code == "invalid_request"
+
+
+def test_an_answer_stands_behind_more_than_100_later_members_of_the_campaign(completed):
+    state, wid, _ = completed
+    cid = service.scope_get(state, wid)["approval"]["subjectDigest"]
+    for n in range(1, 102):  # cheap failed members, newer than the completed run
+        aid = f"{n:032x}"
+        (state / "audits" / aid).mkdir(parents=True)
+        evidence.write_record(state / "audits" / aid / "receipt.json", canonical.json_bytes({
+            "version": 1, "auditId": aid, "workspaceId": wid, "status": "failed", "campaignId": cid, "run": n + 1,
+            "againOf": AID, "createdAt": f"2100-01-01T00:{n // 60:02d}:{n % 60:02d}+00:00"}))
+    answer(state, "answer-1", "Yes.")
+    questions = {item["questionId"]: item["answer"] for item in service.audit_result(state, AID)["questions"]}
+    assert (questions[QUESTION]["status"], questions[QUESTION]["auditId"]) == ("answered", AID)
+
+
+def test_two_run_agains_of_one_audit_admit_exactly_one(completed, tmp_path):
+    state, wid, _ = completed
+    decide(state, "rule-1")
+    hang = child(tmp_path, scope.approval_subject(state, wid)["scopeDigest"], "hang")  # stays active until canceled
+    barrier = threading.Barrier(2)
+
+    def attempt(aid):
+        barrier.wait()
+        try:
+            return service.audit_start(state, aid, wid, again_of=AID, runner_guard=contextlib.nullcontext, child=hang)
+        except workspace.WorkspaceError as refused:
+            return refused
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(attempt, [AGAIN, OTHER]))
+    admitted = [item for item in outcomes if isinstance(item, dict)]
+    refused = [item for item in outcomes if isinstance(item, workspace.WorkspaceError)]
+    try:
+        assert len(admitted) == 1 and len(refused) == 1
+        assert (admitted[0]["run"], admitted[0]["againOf"]) == (2, AID)
+        assert refused[0].code == "conflict" and str(refused[0]) == "An audit is already active for this copy"
+    finally:
+        for snapshot in admitted:
+            service.audit_cancel(state, snapshot["auditId"])
+            wait_terminal(state, snapshot["auditId"])
 
 
 def test_campaign_get_reports_the_campaign_of_an_approved_scope(completed):

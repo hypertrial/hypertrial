@@ -184,7 +184,7 @@ def test_run_again_after_the_rules_are_decided_runs_the_next_run_of_the_campaign
 
 def test_two_cutoffs_stop_the_campaign_and_run_again_is_refused_by_the_cli(tmp_path, operator, stub):
     state, wid, _, _ = approved(tmp_path)
-    stub("plan")
+    stub("time")
     assert invoke(state, "audit", "start", wid, "--wait").exit_code == 3
     first = service.audit_list(state, wid)[0]["auditId"]
     assert invoke(state, "rule", "decide", first, OBLIGATION, "approve").exit_code == 0

@@ -61,14 +61,16 @@ def answer(state: Path, aid: str, question_id: str, reason: str) -> dict:
 
 
 def seed(state: Path, results: dict, aid: str, cid: str, run: int, *, status: str = "completed",
-         exit_code: int | None = None, again_of: str | None = None, rules=(), questions=(), wid: str = WID) -> None:
+         exit_code: int | None = None, stop: str | None = None, again_of: str | None = None, rules=(), questions=(),
+         wid: str = WID) -> None:
     """A campaign member as the service writes it. rules are (obligationId, status) and questions are (id, text)."""
     path = state / "audits" / aid
     path.mkdir(parents=True)
+    created = f"2026-12-08T{run // 60:02d}:{run % 60:02d}:00+00:00"
     receipt = {"version": 1, "auditId": aid, "workspaceId": wid, "copy": "/unused", "seconds": 1800,
-               "backend": "codex", "costCap": None, "queueSeq": run, "createdAt": f"2026-12-08T09:{run:02d}:00+00:00",
+               "backend": "codex", "costCap": None, "queueSeq": run, "createdAt": created,
                "status": status, "approval": {"requestId": "scope-1", "entryDigest": "a" * 64, "subjectDigest": cid},
-               "subject": SUBJECT, "campaignId": cid, "run": run, "againOf": again_of}
+               "subject": SUBJECT, "campaignId": cid, "run": run, "againOf": again_of, "stop": stop}
     if exit_code is not None:
         receipt["exitCode"] = exit_code
     evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
@@ -116,6 +118,7 @@ def test_status_matches_the_fixture_examples(world, name, runs):
     for number, exit_code, parent, rules in runs:
         aid = fixture_runs[number - 1]["auditId"]
         seed(state, results, aid, cid, number, exit_code=exit_code,
+             stop="time limit" if exit_code == 3 else None,
              again_of=None if parent is None else fixture_runs[parent - 1]["auditId"],
              rules=[(obligation, status) for obligation, status, _ in rules])
         for obligation, _, choice in rules:
@@ -138,29 +141,73 @@ def test_an_open_campaign_carries_its_suggestion_answer_and_reviewed_fas(world):
     assert campaign.status(state, WID, cid) == {**FIXTURE["campaignOpen"], "campaignId": cid}
 
 
-@pytest.mark.parametrize("exits, last_passes, reason", [
-    ([0], True, "all_pass"),
-    ([0, 0, 0], True, "all_pass"),
-    ([0, 0, 0], False, "run_cap"),
-    ([0, 3, 3], False, "run_cap"),
-    ([3, 3], False, "two_cutoffs"),
-    ([3, 0], False, None),
+@pytest.mark.parametrize("stops, last_passes, reason", [
+    ([(0, None)], True, "all_pass"),
+    ([(0, None)] * 3, True, "all_pass"),
+    ([(0, None)] * 3, False, "run_cap"),
+    ([(0, None), (3, "time limit"), (3, "time limit")], False, "run_cap"),
+    ([(3, "time limit"), (3, "time limit")], False, "two_cutoffs"),
+    ([(3, "time limit"), (0, None)], False, None),
+    ([(3, "cost cap"), (3, "cost cap")], False, None),
+    ([(3, "plan limit"), (3, "plan limit")], False, None),
+    ([(3, "time limit"), (3, "cost cap")], False, None),
+    ([(3, "time limit"), (3, "plan limit")], False, None),
 ])
-def test_the_first_stop_rule_that_applies_is_the_one_reported(world, exits, last_passes, reason):
+def test_the_first_stop_rule_that_applies_is_the_one_reported(world, stops, last_passes, reason):
     state, results = world
     cid = approve(state)
     details = {"all_pass": "Every rule passes.", "run_cap": "Three runs reached.",
                "two_cutoffs": "Two runs in a row stopped at the time limit."}
     previous = None
-    for number, exit_code in enumerate(exits, start=1):
+    for number, (exit_code, stop) in enumerate(stops, start=1):
         aid = audit(number)
-        passes = last_passes and number == len(exits)
-        seed(state, results, aid, cid, number, exit_code=exit_code, again_of=previous,
+        passes = last_passes and number == len(stops)
+        seed(state, results, aid, cid, number, exit_code=exit_code, stop=stop, again_of=previous,
              rules=[("XCHG-002", "pass" if passes else "violation")])
         decide(state, aid, "XCHG-002", "approve")
         previous = aid
     stop = campaign.status(state, WID, cid)["stop"]
     assert stop == (None if reason is None else {"reason": reason, "detail": details[reason]})
+
+
+def test_membership_is_every_receipt_of_the_campaign_not_a_page_of_them(world):
+    state, results = world
+    cid = approve(state)
+    seed(state, results, audit(1), cid, 1, exit_code=0, rules=[("XCHG-002", "violation")])
+    decide(state, audit(1), "XCHG-002", "approve")
+    for number in range(2, 103):  # 101 retries that failed: members newer than the completed run
+        seed(state, results, audit(number), cid, number, status="failed", again_of=audit(1))
+    assert len(audit_run.members(state, WID, cid)) == 102
+    assert len(campaign.status(state, WID, cid)["runs"]) == 102
+    assert campaign.admit(state, WID, cid, audit(1)) == 2
+
+
+def test_the_cap_still_holds_behind_more_than_100_members(world):
+    state, results = world
+    cid = approve(state)
+    previous = None
+    for number in (1, 2, 3):
+        seed(state, results, audit(number), cid, number, exit_code=0, again_of=previous,
+             rules=[("XCHG-002", "violation")])
+        decide(state, audit(number), "XCHG-002", "approve")
+        previous = audit(number)
+    for number in range(4, 105):  # 101 failed retries, after the three completed runs
+        seed(state, results, audit(number), cid, number, status="failed", again_of=audit(3))
+    assert campaign.status(state, WID, cid)["stop"] == {"reason": "run_cap", "detail": "Three runs reached."}
+    assert refused(state, cid, audit(3)) == ("conflict", "Campaign finished: Three runs reached.")
+
+
+def test_two_cost_cap_stops_do_not_stop_the_campaign(world):
+    state, results = world
+    cid = approve(state)
+    previous = None
+    for number in (1, 2):
+        seed(state, results, audit(number), cid, number, exit_code=3, stop="cost cap", again_of=previous,
+             rules=[("XCHG-002", "violation")])
+        decide(state, audit(number), "XCHG-002", "approve")
+        previous = audit(number)
+    assert campaign.status(state, WID, cid)["stop"] is None
+    assert campaign.admit(state, WID, cid, audit(2)) == 3
 
 
 def test_run_again_from_the_latest_completed_run_is_run_two(world):
