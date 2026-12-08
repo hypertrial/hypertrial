@@ -2494,3 +2494,106 @@ def test_progress_reports_phases_in_order_and_attaches_once(project, home, tmp_p
     ((store, meter),) = progress.attached
     assert isinstance(store, Store)
     assert isinstance(meter, local_command._CostCap)
+
+
+def approved_scope(project, tmp_path, source="app.py"):
+    """A scope that approves one obligation, 'behavior', on source at the committed HEAD."""
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1, "source_revision": git(project, "rev-parse", "HEAD").strip(),
+        "components": [{"id": "app", "paths": [source]}],
+        "obligations": [{
+            "id": "behavior", "source": source, "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    return scope_file
+
+
+def test_overlay_replaces_files_in_the_snapshot_commit_and_never_the_source(project, tmp_path):
+    (project / "openspec" / "specs" / "cap").mkdir(parents=True)
+    (project / "openspec" / "specs" / "cap" / "spec.md").write_text("# Cap\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "spec")
+    before = git(project, "rev-parse", "HEAD")
+
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    overlay = {".mentat/fas.json": b'{"reviewed": true}\n', "openspec/specs/cap/spec.md": b"# Reviewed\n"}
+    base = local_command._snapshot(project, target, 1800, overlay)["base"]
+
+    assert git(target, "show", f"{base}:.mentat/fas.json") == '{"reviewed": true}\n'
+    assert git(target, "show", f"{base}:openspec/specs/cap/spec.md") == "# Reviewed\n"
+    assert git(project, "rev-parse", "HEAD") == before
+    assert (project / "openspec" / "specs" / "cap" / "spec.md").read_text() == "# Cap\n"
+    assert not (project / ".mentat").exists()
+
+
+@pytest.mark.parametrize("name", ["app.py", ".mentat/workspace.json", "openspec/specs/cap/notes.md",
+                                  "openspec/specs/../spec.md", "openspec/specs/cap/spec.md/extra"])
+def test_overlay_paths_outside_the_reviewed_grammar_are_refused(project, tmp_path, name):
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="not allowed|unsafe"):
+        local_command._snapshot(project, target, 1800, {name: b"x"})
+
+
+def test_an_overlay_that_changes_an_approved_source_fails_the_source_check(project, home, tmp_path, monkeypatch, capsys):
+    (project / "openspec" / "specs" / "cap").mkdir(parents=True)
+    (project / "openspec" / "specs" / "cap" / "spec.md").write_text("# Cap\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "spec")
+    scope_file = approved_scope(project, tmp_path, source="openspec/specs/cap/spec.md")
+    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
+    owner = local_command.OwnerContext(feedback={}, answers=(),
+                                       overlay={"openspec/specs/cap/spec.md": b"# Changed\n"})
+
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, owner=owner) == 2
+    assert "differs from the pinned Git revision" in capsys.readouterr().err
+
+
+def test_owner_feedback_reaches_the_coordinator_as_owner_feedback(project, home, tmp_path, monkeypatch, capsys):
+    captured = []
+
+    class Recording:
+        def __init__(self, repo, store, meter, worker, github, **kwargs):
+            captured.append(kwargs)
+            self.stop = threading.Event()
+            self.session_id = None
+
+        def run(self):
+            raise ValueError("controller stopped before checkpoint")
+
+        def clock(self):
+            return 0.0
+
+    monkeypatch.setattr(local_command, "Coordinator", Recording)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    owner = local_command.OwnerContext(feedback={"behavior": ("Map app.py to this rule.",)}, answers=(), overlay={})
+
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800,
+                             audit_scope=approved_scope(project, tmp_path), owner=owner) == 2
+    assert captured[0]["owner_feedback"] == {"behavior": ("Map app.py to this rule.",)}
+
+
+def test_an_audit_answers_come_from_the_journal_and_intent_md_is_never_read(project, home, tmp_path, monkeypatch, capsys):
+    state = tmp_path.resolve() / "state"
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "intent.md").write_text("## Q-0123456789\nFile answer.\n")
+    git(project, "add", ".mentat/intent.md")  # a scoped audit needs a clean, committed checkout
+    git(project, "commit", "-qm", "intent")
+    monkeypatch.setattr(local_report, "owner_answers", lambda *args: pytest.fail("intent.md was read"))
+    entry = {"questionId": "Q-0123456789", "question": "Is this intended? Users log in",
+             "answer": "Journal answer.", "auditId": "a" * 32, "entryDigest": "b" * 64}
+    owner = local_command.OwnerContext(feedback={}, answers=(entry,), overlay={})
+    use_agent(monkeypatch, delivering(state, set()))
+
+    local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=approved_scope(project, tmp_path), owner=owner)
+
+    (db,) = state.rglob("state.db")
+    with closing(sqlite3.connect(db)) as link:
+        messages = [json.loads(row[0]).get("message", "") for row in
+                    link.execute("SELECT payload FROM events WHERE kind = 'human_feedback'")]
+    assert any("Journal answer." in message and "from Mentat's decision journal" in message for message in messages)
+    assert not any("File answer" in message for message in messages)

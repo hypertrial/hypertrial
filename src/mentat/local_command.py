@@ -12,7 +12,8 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -31,6 +32,7 @@ from .autonomy_runtime import CodexAgent, GitHub, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
 from .keychain import key_status
+from .project import safe_relative_path
 from .worker_docker import DockerWorker, runner_ready
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -58,6 +60,21 @@ _CODEX_SECRET = re.compile(
     r"|(?<=authorization: \[redacted\] )[A-Za-z0-9._~+/=-]+"
     r"|(?P<key>\"(?:access_token|refresh_token|id_token|api_key|authorization|token|secret|client_secret|password)\")"
     r"\s*:\s*\"(?:[^\"\\]|\\.)*\"", re.IGNORECASE)
+# The files a carried reviewed FAS may overlay: its FAS and the capability specs it cites (the notes_path grammar).
+_OVERLAY_PATH = re.compile(r"\.mentat/fas\.json|openspec/specs/[^/]+/spec\.md")
+
+
+@dataclass(frozen=True)
+class OwnerContext:
+    """The owner's input to one scoped audit run, built by the parent from Mentat's journal.
+
+    feedback maps an obligation ID to the owner's suggestions on it. answers are the campaign's intent answers,
+    each {questionId, question, answer}. overlay maps a carried reviewed file to its bytes; it is written into the
+    private snapshot only, so the copy's commit and its Gate A revision never change.
+    """
+    feedback: Mapping[str, tuple[str, ...]]
+    answers: Sequence[Mapping[str, str]]
+    overlay: Mapping[str, bytes]
 
 
 def _shown(text: object) -> str:
@@ -294,8 +311,25 @@ def _file_identities(source: Path, listing: tuple) -> dict:
     return result
 
 
-def _snapshot(source: Path, target: Path, seconds: int) -> dict:
-    """Commit a private copy of the working tree in target, parented on the checkout's HEAD; return its base and check plan."""
+def _overlay(target: Path, files: Mapping[str, bytes]) -> None:
+    """Write carried reviewed files into the private copy. The copy's commit comes after, so it includes them."""
+    for name, content in files.items():
+        if _OVERLAY_PATH.fullmatch(name) is None:
+            raise ValueError(f"carried reviewed file not allowed: {name}")
+        safe_relative_path(name)
+        _private_tree(target, *Path(name).parent.parts)  # refuses a link in any directory of the copy
+        path = target / name
+        path.unlink(missing_ok=True)  # replaces a copied file or link; never writes through one
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+
+
+def _snapshot(source: Path, target: Path, seconds: int, overlay: Mapping[str, bytes] | None = None) -> dict:
+    """Commit a private copy of the working tree in target, parented on the checkout's HEAD; return its base and check plan.
+
+    overlay files replace the copied ones in the commit only; the source checkout is never written.
+    """
     before = _checkout_identity(source)
     identities = _file_identities(source, before)
     gaps, files, size = _copy_listed(source, target)
@@ -329,6 +363,7 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
     config["session_seconds"] = seconds  # the time limit always governs the session, even for a repository config
     path.unlink(missing_ok=True)  # a read-only copy of the repository's config must not block the rewrite
     path.write_text(json.dumps(validate_config(config), indent=2) + "\n")
+    _overlay(target, overlay or {})
     _git(target, *_SNAPSHOT_FLAGS, "add", "-A", "-f", env=_snapshot_env())
     _git(target, *_SNAPSHOT_FLAGS, "commit", "-q", "--no-verify", "--allow-empty",
          "-m", "Snapshot for local Mentat analysis", env=_snapshot_env())
@@ -572,7 +607,7 @@ class Progress(Protocol):
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
              backend: str = "responses", audit_scope: Path | None = None,
-             run_id: str | None = None, progress: Progress | None = None) -> int:
+             run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None) -> int:
     if progress is not None:
         progress.phase("preflight")
     toplevel = _toplevel()
@@ -606,7 +641,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
             progress.phase("snapshot")
         repo = private_directory(run / "repo")
         store = private_store(run / "state", repo)
-        snapshot = _snapshot(toplevel, repo, seconds)
+        snapshot = _snapshot(toplevel, repo, seconds, None if owner is None else owner.overlay)
         local_retention.size(repo)  # refuse an oversized staged repository before any model calls
         scope = None
         if audit_scope is not None:
@@ -696,14 +731,18 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
 
     try:
         last, previous_gaps = local_report.previous(cache)  # read before this run's report replaces it
-        answers, messages, intent_gaps = local_report.owner_answers(toplevel, last)
+        if owner is None:
+            answers, messages, intent_gaps = local_report.owner_answers(toplevel, last)
+        else:  # an audit's answers are Mentat's journal entries; intent.md is not read
+            answers, messages, intent_gaps = local_report.journal_answers(owner.answers)
         retained_questions = list({q["id"]: q for q in (last or {}).get("questions", [])
                                    if isinstance(q, dict) and isinstance(q.get("id"), str)
                                    and isinstance(q.get("question"), str) and q["id"] in answers}.values())
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
-                                  mapping_share_spent=meter.mapping_share_spent, audit_scope=scope)
+                                  mapping_share_spent=meter.mapping_share_spent, audit_scope=scope,
+                                  owner_feedback=None if owner is None else owner.feedback)
         if progress is not None:
             progress.phase("session")
             progress.attach(store, meter)
@@ -863,13 +902,14 @@ def _describe(exc: BaseException) -> str:
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
         backend: str = "responses", audit_scope: Path | None = None,
-        run_id: str | None = None, progress: Progress | None = None) -> int:
+        run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None) -> int:
     """Analyze the current repository and return the process exit code. Codex runs have no cost cap.
-    run_id names the run directory (default: a generated local-... id); progress records the phases."""
+    run_id names the run directory (default: a generated local-... id); progress records the phases.
+    owner (audits only) replaces intent.md with the journal's answers, and adds the owner's feedback and overlay."""
     try:
         return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
                         backend=backend, audit_scope=audit_scope,
-                        run_id=run_id, progress=progress)
+                        run_id=run_id, progress=progress, owner=owner)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

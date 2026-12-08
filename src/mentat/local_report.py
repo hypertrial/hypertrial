@@ -7,7 +7,7 @@ import re
 import stat
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -265,8 +265,8 @@ def previous(cache: Path) -> tuple[dict | None, list[tuple[str, str]]]:
     return (value, []) if shaped else (None, [("previous", "previous report unreadable")])
 
 
-def _message(qid: str, question: str, answer: str) -> str:
-    return ("This is the repository owner's answer, from the repository's .mentat/intent.md, to the question "
+def _message(qid: str, question: str, answer: str, origin: str) -> str:
+    return (f"This is the repository owner's answer, {origin}, to the question "
             f"{qid} {json.dumps(question, ensure_ascii=False)}. Owner answer: {json.dumps(answer, ensure_ascii=False)}. Treat it as the owner's answer and "
             "record the resulting requirement with origin \"intended\" after normal review.")
 
@@ -365,11 +365,33 @@ def owner_answers(toplevel: Path, last: dict | None) -> tuple[dict[str, tuple[st
         digest = _digest(answer)
         if qid not in asked:
             gaps.append(("unknown_answer", f"answer to unknown question {qid[:64]}"))
-        elif len(_message(qid, asked[qid], answer)) > MESSAGE_LIMIT:
-            gaps.append(("intent", f"answer to {qid[:64]} is too long to send (limit {MESSAGE_LIMIT} characters)"))
         else:
-            answers[qid] = (answer, digest)
-            messages[qid] = _message(qid, asked[qid], answer)
+            message = _message(qid, asked[qid], answer, "from the repository's .mentat/intent.md")
+            if len(message) > MESSAGE_LIMIT:
+                gaps.append(("intent", f"answer to {qid[:64]} is too long to send (limit {MESSAGE_LIMIT} characters)"))
+            else:
+                answers[qid] = (answer, digest)
+                messages[qid] = message
+    return answers, messages, gaps
+
+
+def journal_answers(entries: Iterable[Mapping[str, str]]) -> tuple[dict[str, tuple[str, str]], dict[str, str],
+                                                                    list[tuple[str, str]]]:
+    """The owner's intent answers from Mentat's decision journal, in owner_answers' shape: (answers, messages, gaps).
+
+    Each entry is {questionId, question, answer}; the parent has already checked the IDs against the campaign.
+    """
+    answers: dict[str, tuple[str, str]] = {}
+    messages: dict[str, str] = {}
+    gaps: list[tuple[str, str]] = []
+    for entry in entries:
+        qid, answer = entry["questionId"], entry["answer"]
+        message = _message(qid, entry["question"], answer, "from Mentat's decision journal")
+        if len(message) > MESSAGE_LIMIT:
+            gaps.append(("answer", f"answer to {qid[:64]} is too long to send (limit {MESSAGE_LIMIT} characters)"))
+        else:
+            answers[qid] = (answer, _digest(answer))
+            messages[qid] = message
     return answers, messages, gaps
 
 
