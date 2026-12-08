@@ -2708,68 +2708,87 @@
         "version": 1,
         "claims": [
           {
-            "id": "claim",
-            "title": "Example",
-            "statement": "Example",
+            "id": "clamp",
+            "statement": "Map inputs to 0 through 2 and preserve inputs already in range.",
             "assumptions": [
-              "input is valid"
+              "Inputs are integers from -3 through 3."
             ]
           }
         ],
         "formal": [
           {
-            "id": "formal",
-            "claim": "claim",
+            "id": "clamp-model",
+            "claim": "clamp",
             "engine": "z3",
+            "source": "clamp.smt2",
             "expected": "unsat",
-            "source": "model.smt2"
+            "counterexample": "counterexample.smt2"
           }
         ],
         "behavior": [
           {
-            "id": "behavior",
-            "claim": "claim",
+            "id": "clamp-cli",
+            "claim": "clamp",
             "argv": [
               "/bin/sh",
               "{checks}/check.sh"
+            ],
+            "timeout_seconds": 60,
+            "violation_exit_codes": [
+              1
+            ],
+            "artifacts": [
+              "counterexample.txt"
             ]
           }
-        ]
+        ],
+        "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
+        "base_files": []
       },
       "lean_runs_on_host": false,
       "approved_files": {
-        ".mentat/check.sh": "20f65c28671b40937c5bf23acc7c6f37e5a5ec0622e347b57685725df5ba9e50",
-        ".mentat/contract.json": "cc8321d6375c494d043fdd0260f21bc0ec51dacc9f6abb7f909cdcd3041b78bf"
+        "check.sh": "1111111111111111111111111111111111111111111111111111111111111111",
+        "clamp.smt2": "2222222222222222222222222222222222222222222222222222222222222222",
+        "contract.json": "4444444444444444444444444444444444444444444444444444444444444444",
+        "counterexample.smt2": "3333333333333333333333333333333333333333333333333333333333333333"
       },
       "base_files": {},
       "review": [
         {
-          "id": "claim",
-          "title": "Example",
-          "statement": "Example",
+          "id": "clamp",
+          "title": null,
+          "statement": "Map inputs to 0 through 2 and preserve inputs already in range.",
           "assumptions": [
-            "input is valid"
+            "Inputs are integers from -3 through 3."
           ],
           "formal": [
             {
-              "id": "formal",
-              "claim": "claim",
+              "id": "clamp-model",
+              "claim": "clamp",
               "engine": "z3",
+              "source": "clamp.smt2",
               "expected": "unsat",
-              "source": "model.smt2"
+              "counterexample": "counterexample.smt2"
             }
           ],
           "behavior": [
             {
-              "id": "behavior",
-              "claim": "claim",
+              "id": "clamp-cli",
+              "claim": "clamp",
               "argv": [
                 "/bin/sh",
                 "{checks}/check.sh"
               ],
+              "timeout_seconds": 60,
+              "violation_exit_codes": [
+                1
+              ],
+              "artifacts": [
+                "counterexample.txt"
+              ],
               "effective_argv": [
                 "/bin/sh",
-                ".mentat/check.sh"
+                "{checks}/check.sh"
               ]
             }
           ]
@@ -2785,68 +2804,87 @@
         "version": 1,
         "claims": [
           {
-            "id": "claim",
-            "title": "Example",
-            "statement": "Changed example",
+            "id": "clamp",
+            "statement": "Changed example statement",
             "assumptions": [
-              "input is valid"
+              "Inputs are integers from -3 through 3."
             ]
           }
         ],
         "formal": [
           {
-            "id": "formal",
-            "claim": "claim",
+            "id": "clamp-model",
+            "claim": "clamp",
             "engine": "z3",
+            "source": "clamp.smt2",
             "expected": "unsat",
-            "source": "model.smt2"
+            "counterexample": "counterexample.smt2"
           }
         ],
         "behavior": [
           {
-            "id": "behavior",
-            "claim": "claim",
+            "id": "clamp-cli",
+            "claim": "clamp",
             "argv": [
               "/bin/sh",
               "{checks}/check.sh"
+            ],
+            "timeout_seconds": 60,
+            "violation_exit_codes": [
+              1
+            ],
+            "artifacts": [
+              "counterexample.txt"
             ]
           }
-        ]
+        ],
+        "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
+        "base_files": []
       },
       "lean_runs_on_host": false,
       "approved_files": {
-        ".mentat/check.sh": "20f65c28671b40937c5bf23acc7c6f37e5a5ec0622e347b57685725df5ba9e50",
-        ".mentat/contract.json": "0fe63347276208164e3445d6fdd63d32373015d077743d9735d72e4f9ecee0c0"
+        "check.sh": "1111111111111111111111111111111111111111111111111111111111111111",
+        "clamp.smt2": "2222222222222222222222222222222222222222222222222222222222222222",
+        "contract.json": "5555555555555555555555555555555555555555555555555555555555555555",
+        "counterexample.smt2": "3333333333333333333333333333333333333333333333333333333333333333"
       },
       "base_files": {},
       "review": [
         {
-          "id": "claim",
-          "title": "Example",
-          "statement": "Changed example",
+          "id": "clamp",
+          "title": null,
+          "statement": "Changed example statement",
           "assumptions": [
-            "input is valid"
+            "Inputs are integers from -3 through 3."
           ],
           "formal": [
             {
-              "id": "formal",
-              "claim": "claim",
+              "id": "clamp-model",
+              "claim": "clamp",
               "engine": "z3",
+              "source": "clamp.smt2",
               "expected": "unsat",
-              "source": "model.smt2"
+              "counterexample": "counterexample.smt2"
             }
           ],
           "behavior": [
             {
-              "id": "behavior",
-              "claim": "claim",
+              "id": "clamp-cli",
+              "claim": "clamp",
               "argv": [
                 "/bin/sh",
                 "{checks}/check.sh"
               ],
+              "timeout_seconds": 60,
+              "violation_exit_codes": [
+                1
+              ],
+              "artifacts": [
+                "counterexample.txt"
+              ],
               "effective_argv": [
                 "/bin/sh",
-                ".mentat/check.sh"
+                "{checks}/check.sh"
               ]
             }
           ]
@@ -2858,21 +2896,19 @@
         "base": "cccccccccccccccccccccccccccccccccccccccc",
         "contract_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
         "claims": {
-          "claim": {
+          "clamp": {
             "before": {
-              "id": "claim",
-              "title": "Example",
-              "statement": "Example",
+              "id": "clamp",
+              "statement": "Map inputs to 0 through 2 and preserve inputs already in range.",
               "assumptions": [
-                "input is valid"
+                "Inputs are integers from -3 through 3."
               ]
             },
             "after": {
-              "id": "claim",
-              "title": "Example",
-              "statement": "Changed example",
+              "id": "clamp",
+              "statement": "Changed example statement",
               "assumptions": [
-                "input is valid"
+                "Inputs are integers from -3 through 3."
               ]
             }
           }
@@ -2882,13 +2918,13 @@
         "order": {},
         "settings": {},
         "approved_files": {
-          ".mentat/contract.json": {
-            "before": "cc8321d6375c494d043fdd0260f21bc0ec51dacc9f6abb7f909cdcd3041b78bf",
-            "after": "0fe63347276208164e3445d6fdd63d32373015d077743d9735d72e4f9ecee0c0"
+          "contract.json": {
+            "before": "4444444444444444444444444444444444444444444444444444444444444444",
+            "after": "5555555555555555555555555555555555555555555555555555555555555555"
           }
         },
         "base_files": {},
-        "git_diff": "git -C /project diff --no-ext-diff --no-textconv bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccc -- .mentat"
+        "git_diff": "git --no-replace-objects -C /project diff --no-ext-diff --no-textconv bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccc -- .mentat"
       }
     },
     "openspecDraft": {
@@ -2928,10 +2964,16 @@
     },
     "openspecEmpty": {
       "schema_version": 1,
-      "status": "pass",
-      "revision": "cccccccccccccccccccccccccccccccccccccccc",
+      "status": "incomplete",
+      "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "claims": [],
-      "diagnostics": []
+      "diagnostics": [
+        {
+          "path": "openspec/specs",
+          "line": 1,
+          "detail": "no capability specs found"
+        }
+      ]
     },
     "evidenceExportRunResult": {
       "path": "/Users/example/exports/run",

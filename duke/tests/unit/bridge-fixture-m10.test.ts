@@ -18,7 +18,7 @@ describe('M10 bridge fixture', () => {
     expect(() => validateBridgeResult('spec.check', examples.specCheckFirst)).not.toThrow();
     expect(() => validateBridgeResult('spec.check', examples.specCheckChanged)).not.toThrow();
   });
-  it('validates the OpenSpec draft and the empty draft', () => {
+  it('validates the OpenSpec draft and the draft of a repository with no specs', () => {
     expect(() => validateBridgeResult('spec.importOpenspec', examples.openspecDraft)).not.toThrow();
     expect(() => validateBridgeResult('spec.importOpenspec', examples.openspecEmpty)).not.toThrow();
   });
@@ -40,9 +40,11 @@ describe('M10 bridge strictness', () => {
   });
   it('refuses an OpenSpec draft whose status does not match its diagnostics', () => {
     const diagnostic = { path: 'openspec/specs/exchange/spec.md', line: 1, detail: 'no requirements found' };
-    expect(() => validateBridgeResult('spec.importOpenspec', { ...examples.openspecEmpty, status: 'incomplete' })).toThrow();
-    expect(() => validateBridgeResult('spec.importOpenspec', { ...examples.openspecEmpty, status: 'incomplete', diagnostics: [diagnostic] })).not.toThrow();
-    expect(() => validateBridgeResult('spec.importOpenspec', { ...examples.openspecEmpty, diagnostics: [diagnostic] })).toThrow();
+    const complete = { ...examples.openspecEmpty, status: 'pass', diagnostics: [] };
+    expect(() => validateBridgeResult('spec.importOpenspec', complete)).not.toThrow();
+    expect(() => validateBridgeResult('spec.importOpenspec', { ...complete, status: 'incomplete' })).toThrow();
+    expect(() => validateBridgeResult('spec.importOpenspec', { ...complete, status: 'incomplete', diagnostics: [diagnostic] })).not.toThrow();
+    expect(() => validateBridgeResult('spec.importOpenspec', { ...complete, diagnostics: [diagnostic] })).toThrow();
   });
   it('refuses a run export of another kind, and a verify result whose checks do not belong to its kind', () => {
     expect(() => validateBridgeResult('evidence.export', { ...examples.evidenceExportRunResult, kind: 'campaign' })).toThrow();

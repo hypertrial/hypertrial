@@ -1,8 +1,9 @@
-"""M10 bridge: the method set, strict parameters, Polaris decisions refused over the bridge, and real outputs shaped like
+"""M10 bridge: the method set, strict parameters, Polaris decisions refused over the bridge, and real outputs that match
 the fixture examples. The Polaris journal entry example belongs to the Polaris tests, not to this file.
 """
 
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -17,6 +18,12 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").re
 EXAMPLES = FIXTURE["examples"]
 SHA = "a" * 40
 RUN = "a" * 32
+
+
+def normalized(value, repo):
+    """The value with only the environment-dependent parts replaced: the repository path, and every revision and digest."""
+    text = json.dumps(value).replace(str(repo.resolve()), "/project")
+    return json.loads(re.sub(r"\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b", "<hex>", text))
 
 
 def test_fixture_method_set_equals_the_bridge_methods():
@@ -62,10 +69,10 @@ def test_real_outputs_contain_the_fixture_examples(quickstart, tmp_path):  # noq
     ref = {"runId": run_id, "base": scope["base"], "revision": revision,
            "contractDigest": record["contract_digest"]}
 
-    # The examples name their own claims, files and capabilities, so for spec.check and openspecEmpty only the keys are
-    # compared. The fixture's openspecEmpty is a pass with no diagnostics; a repository without specs is incomplete.
+    # spec.check and openspecEmpty are compared exactly, after normalized(). The openspecDraft example names its own spec
+    # text, so it is compared by shape only.
     first = bridge.call("spec.check", scope)
-    assert set(first) == set(EXAMPLES["specCheckFirst"]) and first["delta"] is None
+    assert normalized(first, repo) == normalized(EXAMPLES["specCheckFirst"], repo) and first["delta"] is None
 
     contract = repo / ".mentat/contract.json"
     document = json.loads(contract.read_text())
@@ -73,14 +80,13 @@ def test_real_outputs_contain_the_fixture_examples(quickstart, tmp_path):  # noq
     contract.write_text(json.dumps(document, indent=2) + "\n")
     changed = commit(repo, "change one claim")
     changes = bridge.call("spec.check", {"repo": str(repo), "base": changed, "against": scope["base"]})
-    assert set(changes) == set(EXAMPLES["specCheckChanged"])
-    assert set(changes["delta"]) == set(EXAMPLES["specCheckChanged"]["delta"])
+    assert normalized(changes, repo) == normalized(EXAMPLES["specCheckChanged"], repo)
     assert changes["delta"]["against"] == scope["base"]
     approved = bridge.call("spec.check", {"repo": str(repo), "base": changed, "against": "approved"})
     assert approved["delta"]["against"] == scope["base"]
 
     empty = bridge.call("spec.importOpenspec", {"repo": str(repo), "base": scope["base"]})
-    assert set(empty) == set(EXAMPLES["openspecEmpty"]) and empty["claims"] == []
+    assert normalized(empty, repo) == normalized(EXAMPLES["openspecEmpty"], repo)
 
     spec = repo / "openspec/specs/exchange/spec.md"
     spec.parent.mkdir(parents=True)

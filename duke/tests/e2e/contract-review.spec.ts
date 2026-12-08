@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { ex, tabTo } from '../fixtures/audit';
-import { againstBase, changed, changedDigest, downloadUrl, drafted, expectReadable, firstApproval, firstDigest, mockContractReview, openspecIncomplete, projectWith, summaryOf, titleCaseProblems, visibleControls } from '../fixtures/contract-review';
+import { againstBase, changed, changedDigest, downloadUrl, drafted, expectReadable, firstApproval, firstDigest, mockContractReview, openspecIncomplete, openspecNoClaims, projectWith, summaryOf, titleCaseProblems, visibleControls } from '../fixtures/contract-review';
 
 // The Contract view compares the committed contract with the last approved base (M10), and the Assurance view exports the
 // candidate's evidence bundle. Every state names its next action.
@@ -41,9 +41,9 @@ test('changes since the approved base count each category, and each disclosure s
 
   const modified = page.locator('details').filter({ has: summaryOf(page, 'Claims Changed · 1') });
   await summaryOf(page, 'Claims Changed · 1').click();
-  await expect(modified.locator('code', { hasText: 'claim' }).first()).toBeVisible();
-  await expect(modified.locator('pre').nth(0)).toContainText('"statement": "Example"');
-  await expect(modified.locator('pre').nth(1)).toContainText('"statement": "Changed example"');
+  await expect(modified.locator('code', { hasText: 'clamp' }).first()).toBeVisible();
+  await expect(modified.locator('pre').nth(0)).toContainText('"statement": "Map inputs to 0 through 2 and preserve inputs already in range."');
+  await expect(modified.locator('pre').nth(1)).toContainText('"statement": "Changed example statement"');
 
   // A category with no change says so, rather than showing an empty list.
   await summaryOf(page, 'Settings Changed · 0').click();
@@ -117,8 +117,20 @@ test('a draft lists each claim with its provenance and behavior check, and write
   await expect(button(page, 'Draft Claims from OpenSpec')).toBeEnabled();
 });
 
-test('an OpenSpec capability without requirements says how to add one, then drafts again', async ({ page }) => {
+test('a repository without OpenSpec specs names the missing directory, then drafts again', async ({ page }) => {
   const mock = await mockContractReview(page, { project: projectWith('unconfigured'), openspec: ex.openspecEmpty });
+  await page.goto(contractPage);
+  await button(page, 'Draft Claims from OpenSpec').click();
+  await expect(heading(page, 'OpenSpec Draft Incomplete')).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Diagnostics', exact: true }).getByRole('listitem')).toHaveText('openspec/specs:1 · no capability specs found');
+  await expect(page.getByText('Fix these lines, commit, then draft again.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Draft Claim/ })).toHaveCount(0);
+  await button(page, 'Draft Claims from OpenSpec').click();
+  await expect.poll(() => mock.reads.length).toBe(2);
+});
+
+test('an OpenSpec draft with no claims and no diagnostics says how to add a capability, then drafts again', async ({ page }) => {
+  const mock = await mockContractReview(page, { project: projectWith('unconfigured'), openspec: openspecNoClaims });
   await page.goto(contractPage);
   await button(page, 'Draft Claims from OpenSpec').click();
   await expect(heading(page, 'No OpenSpec Requirements Found')).toBeVisible();
@@ -293,7 +305,7 @@ test('every heading, button and summary of the contract review is in Chicago tit
   await expect(heading(page, '1 Draft Claim')).toBeVisible();
   await collect('draft');
 
-  mock.openspec = ex.openspecEmpty;
+  mock.openspec = openspecNoClaims;
   await button(page, 'Draft Claims from OpenSpec').click();
   await expect(heading(page, 'No OpenSpec Requirements Found')).toBeVisible();
   await collect('empty');

@@ -17,18 +17,18 @@ export const runId: string = ex.inspectResponse.run.runId;
 export const downloadUrl = '/api/v1/downloads/5e1c0d2a9b7f4e3a8c6d1b0f2e9a7c35';
 export const drafted: Json = ex.openspecDraft.claims[0].claim;
 
-// The claim rows of the last approved contract and of the committed contract, from the spec.check examples.
-const claim = { id: 'claim', title: 'Example', statement: 'Changed example', assumptions: ['input is valid'], plannedChecks: ['behavior'] };
+// The committed claim, from the spec.check example.
+const claim = { ...ex.specCheckChanged.contract.claims[0], plannedChecks: ['clamp-cli'] };
 
 // The changes of the example, with each category populated except Settings Changed, which stays empty.
 export const changedDelta: Json = {
   ...ex.specCheckChanged.delta,
   claims: {
-    claim: { before: { id: 'claim', title: 'Example', statement: 'Example', assumptions: ['input is valid'] }, after: { id: 'claim', title: 'Example', statement: 'Changed example', assumptions: ['input is valid'] } },
+    ...ex.specCheckChanged.delta.claims,
     'added-claim': { before: null, after: { id: 'added-claim', title: 'Added', statement: 'Added claim statement', assumptions: [] } },
     'retired-claim': { before: { id: 'retired-claim', title: 'Retired', statement: 'Retired claim statement', assumptions: [] }, after: null },
   },
-  formal: { formal: { before: { id: 'formal', claim: 'claim', engine: 'z3', expected: 'unsat' }, after: { id: 'formal', claim: 'claim', engine: 'z3', expected: 'sat' } } },
+  formal: { 'clamp-model': { before: { id: 'clamp-model', claim: 'clamp', engine: 'z3', expected: 'unsat' }, after: { id: 'clamp-model', claim: 'clamp', engine: 'z3', expected: 'sat' } } },
   behavior: {},
   order: {},
   settings: {},
@@ -43,6 +43,9 @@ export const openspecIncomplete: Json = {
   schema_version: 1, status: 'incomplete', revision: base, claims: [],
   diagnostics: [{ path: 'openspec/specs/exchange/spec.md', line: 7, detail: 'Requirement has no scenario' }],
 };
+
+// A complete draft with no claims. The bridge answers a repository with no specs as incomplete (openspecEmpty), so this is the Empty state.
+export const openspecNoClaims: Json = { ...ex.openspecEmpty, status: 'pass', diagnostics: [] };
 
 // The project as Mentat reports it. Readiness and the changes are read only when a contract is approved or awaits approval.
 export function projectWith(status: 'unconfigured' | 'needs-approval' | 'approved', digest = changedDigest): Json {
