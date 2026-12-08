@@ -3021,13 +3021,13 @@
       "kind": "polaris.approval",
       "subject": {
         "spec": "/Users/example/mentat/src/mentat/showcases/polaris/pack/contract.json",
-        "contractDigest": "184645e1dce932f9c59879e3e1578912ab3bd0919790089c1fff32e68ab5444e"
+        "contractDigest": "64791676e466795b5b458f98ff7a8c3dea06806c0b954a496ea06b56c050429c"
       },
-      "subjectDigest": "8ee0fc8d21c75928cee252ca895767cc7ad78940452aa969f73aff2324f5e39d",
+      "subjectDigest": "2f71bb3764670cab8317fe7ad5253c2766189ff0a6902effcb0a8566e06a9fa1",
       "choice": "approve",
       "requestId": "polaris-approval-1",
       "actor": "cli_tty",
-      "digest": "673b807f6a9ec069ee852c7334666a13b61f614fd3c9ef00e623ce6a560c0e70"
+      "digest": "cb6c14b2ef05769e26cb0c269b23b2d51d7ff497897cfaaa0a0c9d14cf2c6dfe"
     }
   }
 }

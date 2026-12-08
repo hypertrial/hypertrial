@@ -22,6 +22,8 @@ REVIEW = "review"
 SCOPE_APPROVAL = "scope.approval"
 RULE_DECISION = "rule.decision"
 INTENT_ANSWER = "intent.answers"
+POLARIS_APPROVAL = "polaris.approval"
+POLARIS_ACCEPTANCE = "polaris.acceptance"
 CHOICES = {
     APPROVAL: ("approve",),
     ACCEPTANCE: ("accept",),
@@ -29,6 +31,8 @@ CHOICES = {
     SCOPE_APPROVAL: ("approve",),
     RULE_DECISION: ("approve", "suggest", "unresolved"),
     INTENT_ANSWER: ("answer",),
+    POLARIS_APPROVAL: ("approve",),
+    POLARIS_ACCEPTANCE: ("accept",),
 }
 ACTORS = frozenset({"cli_tty", "duke_local_operator"})
 GENESIS = "0" * 64
@@ -52,6 +56,13 @@ _SCOPE_APPROVAL_PATTERNS = {
 }
 _RULE_DECISION_PATTERNS = {"auditId": _AUDIT_ID, "obligationId": _OBLIGATION_ID, "compositionDigest": _SHA256}
 _INTENT_ANSWER_PATTERNS = {"auditId": _AUDIT_ID, "questionId": _QUESTION_ID, "reportDigest": _SHA256}
+_POLARIS_PATTERNS = {
+    POLARIS_APPROVAL: {"spec": _ABSOLUTE_PATH, "contractDigest": _SHA256},
+    POLARIS_ACCEPTANCE: {"spec": _ABSOLUTE_PATH, "runId": evidence.RUN_ID, "manifest": _SHA256,
+                         "revision": _FULL_COMMIT, "contractDigest": _SHA256, "approval": _SHA256},
+}
+# The target is what a Polaris decision is about. A repeated requestId must name the same target.
+POLARIS_TARGET = {POLARIS_APPROVAL: ("spec",), POLARIS_ACCEPTANCE: ("spec", "runId")}
 # Kinds whose entry carries a reason, and the (kind, choice) pairs that need a non-blank one.
 REASON_KINDS = {REVIEW, RULE_DECISION, INTENT_ANSWER}
 _NEEDS_REASON = {
@@ -115,6 +126,10 @@ def _check_subject(kind: str, subject) -> None:
     if kind == INTENT_ANSWER:
         if not _matches(subject, _INTENT_ANSWER_PATTERNS):
             raise ValueError("invalid intent answer subject")
+        return
+    if kind in _POLARIS_PATTERNS:
+        if not _matches(subject, _POLARIS_PATTERNS[kind]):
+            raise ValueError(f"invalid {kind} subject")
         return
     # Candidate subjects are the reviewed evaluation of one saved run under one approval.
     if not isinstance(subject, dict) or set(subject) != _EVALUATION_KEYS:
@@ -197,6 +212,8 @@ class Chain:
         self.scope_approvals = set()
         self.rule_choices = {}  # the latest choice for each (auditId, obligationId)
         self.answered = set()  # each (auditId, questionId) that has an answer
+        self.polaris_approvals = {}  # each polaris.approval digest, with its contractDigest
+        self.polaris_runs = set()  # each run that has a polaris.acceptance
         self.states = {}
 
     def check(self, entry: dict) -> None:
@@ -227,6 +244,18 @@ class Chain:
             if key in self.answered:
                 raise ValueError("Question already answered for this run")
             self.answered.add(key)
+        elif entry["kind"] == POLARIS_APPROVAL:
+            contract = entry["subject"]["contractDigest"]
+            if contract in self.polaris_approvals.values():
+                raise ValueError("Contract is already approved")
+            self.polaris_approvals[entry["digest"]] = contract
+        elif entry["kind"] == POLARIS_ACCEPTANCE:
+            subject = entry["subject"]
+            if subject["runId"] in self.polaris_runs:
+                raise ValueError("Run is already accepted")
+            if self.polaris_approvals.get(subject["approval"]) != subject["contractDigest"]:
+                raise ValueError("Acceptance does not name the approval of its contract")
+            self.polaris_runs.add(subject["runId"])
         else:
             state = self.states.setdefault(entry["subjectDigest"], _fresh())
             if not _allowed(state, entry["kind"], entry["choice"]):
@@ -274,6 +303,9 @@ def request_identity(kind: str, subject: dict, run_id: str | None, choice: str, 
 def subject_identity(kind: str, subject: dict, choice: str, reason: str | None) -> tuple:
     if kind in (SCOPE_APPROVAL, RULE_DECISION):
         return request_identity(kind, subject, None, choice, reason)
+    if kind in POLARIS_TARGET:
+        target = {key: subject[key] for key in POLARIS_TARGET[kind]}
+        return request_identity(kind, target, subject.get("runId"), choice, reason)
     if kind == INTENT_ANSWER:  # the report digest is not part of the identity
         question = {key: subject[key] for key in ("auditId", "questionId")}
         return request_identity(kind, question, None, choice, reason)
