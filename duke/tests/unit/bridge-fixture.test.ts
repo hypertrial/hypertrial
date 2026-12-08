@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
-  auditStartParamsSchema, bridgeErrorSchema, decisionEntrySchema, s1DecisionPrepareParamsSchema,
-  scopeSaveParamsSchema, validateBridgeResult, workspaceCreateParamsSchema, workspaceCreateResultSchema, workspaceRecordSchema,
+  apiKeyClearResultSchema, apiKeySetResultSchema, apiKeyStatusSchema, auditLogParamsSchema, auditStartParamsSchema, auditUpdatedNotificationSchema,
+  bridgeErrorSchema, decisionEntrySchema, queueBusyErrorSchema, queueStatusSchema, queueUpdatedNotificationSchema, s1DecisionPrepareParamsSchema,
+  scopeSaveParamsSchema, setApiKeyParamsSchema, validateBridgeResult, workspaceCreateParamsSchema, workspaceCreateResultSchema, workspaceRecordSchema,
 } from '../../packages/contracts/src/index.js';
 
 const fixture = JSON.parse(readFileSync(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url), 'utf8'));
@@ -17,7 +18,6 @@ describe('S1 bridge fixture', () => {
     expect(() => workspaceCreateParamsSchema.parse(examples.workspaceCreateRequest.params)).not.toThrow();
     expect(() => scopeSaveParamsSchema.parse(examples.scopeSaveRequest.params)).not.toThrow();
     expect(() => s1DecisionPrepareParamsSchema.parse(examples.scopeApprovalRequest.params)).not.toThrow();
-    expect(() => auditStartParamsSchema.parse(examples.auditStartRequest.params)).not.toThrow();
     expect(() => s1DecisionPrepareParamsSchema.parse(examples.ruleDecisionRequest.params)).not.toThrow();
   });
   it('validates operation results and the workspace record', () => {
@@ -34,10 +34,7 @@ describe('S1 bridge fixture', () => {
   it('validates the scope approval review, whose entry is in the journal', () => {
     expect(() => validateBridgeResult('decision.prepare', examples.scopeApprovalReview)).not.toThrow();
   });
-  it('validates audit snapshots, events and results', () => {
-    for (const name of ['auditQueued', 'auditRunning', 'auditCompleted', 'auditInterrupted']) {
-      expect(() => validateBridgeResult('audit.get', examples[name]), name).not.toThrow();
-    }
+  it('validates audit events and results', () => {
     expect(() => validateBridgeResult('audit.events', examples.auditEvents)).not.toThrow();
     expect(() => validateBridgeResult('audit.result', examples.auditResult)).not.toThrow();
   });
@@ -50,8 +47,62 @@ describe('S1 bridge fixture', () => {
     expect(() => decisionEntrySchema.parse(examples.auditResult.rules[0].decision.entry)).not.toThrow();
   });
   it('rejects unknown params keys', () => {
-    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartRequest.params, extra: 1 }).success).toBe(false);
-    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartRequest.params, seconds: true }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartCodexRequest.params, extra: 1 }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartCodexRequest.params, seconds: true }).success).toBe(false);
+  });
+});
+
+describe('H2 bridge fixture', () => {
+  it('validates audit start requests on each backend', () => {
+    expect(() => auditStartParamsSchema.parse(examples.auditStartCodexRequest.params)).not.toThrow();
+    expect(() => auditStartParamsSchema.parse(examples.auditStartResponsesRequest.params)).not.toThrow();
+  });
+  it('refuses a cost cap on codex, a missing backend and a cap out of range', () => {
+    const { auditId, workspaceId } = examples.auditStartCodexRequest.params;
+    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartCodexRequest.params, costCap: 2 }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ auditId, workspaceId }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartResponsesRequest.params, costCap: 0.1 }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ ...examples.auditStartResponsesRequest.params, costCap: 51 }).success).toBe(false);
+  });
+  it('validates audit snapshots with their backend, cap, usage and queue position', () => {
+    for (const name of ['auditQueuedPosition', 'auditRunningResponses', 'auditCompletedCostCap']) {
+      expect(() => validateBridgeResult('audit.get', examples[name]), name).not.toThrow();
+    }
+    const interrupted = { ...examples.auditRunningResponses, status: 'interrupted', finishedAt: '2026-12-07T09:45:00+00:00', error: 'Mentat stopped before the audit finished; start a new audit' };
+    expect(() => validateBridgeResult('audit.get', interrupted)).not.toThrow();
+  });
+  it('accepts the queue event in the audit journal', () => {
+    const events = { events: [{ seq: 1, at: '2026-12-07T09:31:00Z', type: 'phase', name: 'waiting_for_runner' }, { seq: 2, at: '2026-12-07T09:31:01Z', type: 'queue', position: 2 }], next: 2, done: false };
+    expect(() => validateBridgeResult('audit.events', events)).not.toThrow();
+  });
+  it('validates the audit log request and pages', () => {
+    expect(() => auditLogParamsSchema.parse(examples.auditLogRequest.params)).not.toThrow();
+    expect(() => validateBridgeResult('audit.log', examples.auditLogPage)).not.toThrow();
+    expect(() => validateBridgeResult('audit.log', examples.auditLogTail)).not.toThrow();
+    expect(auditLogParamsSchema.safeParse({ ...examples.auditLogRequest.params, limit: 65537 }).success).toBe(false);
+  });
+  it('validates the queue list and its update notification', () => {
+    expect(() => validateBridgeResult('queue.list', examples.queueList)).not.toThrow();
+    expect(() => queueUpdatedNotificationSchema.parse(examples.queueUpdatedNotification)).not.toThrow();
+  });
+  it('validates the audit update notification', () => {
+    expect(() => auditUpdatedNotificationSchema.parse(examples.auditUpdatedNotification)).not.toThrow();
+  });
+  it('validates the API key request and results', () => {
+    expect(() => setApiKeyParamsSchema.parse(examples.apiKeySetRequest.params)).not.toThrow();
+    expect(() => apiKeySetResultSchema.parse(examples.apiKeySet)).not.toThrow();
+    expect(() => apiKeyClearResultSchema.parse(examples.apiKeyCleared)).not.toThrow();
+    expect(() => bridgeErrorSchema.parse(examples.apiKeyInvalidError.error)).not.toThrow();
+    expect(setApiKeyParamsSchema.safeParse({ key: 'not-a-key' }).success).toBe(false);
+  });
+  it('validates the API key and queue fields of system.status', () => {
+    expect(() => apiKeyStatusSchema.parse(examples.systemStatusWithApiKey.apiKey)).not.toThrow();
+    expect(() => queueStatusSchema.parse(examples.systemStatusWithApiKey.queue)).not.toThrow();
+  });
+  it('validates a queued verification and the queue busy error', () => {
+    expect(() => validateBridgeResult('operation.get', examples.verificationQueued)).not.toThrow();
+    expect(() => queueBusyErrorSchema.parse(examples.queueBusyConflict.error)).not.toThrow();
+    expect(queueBusyErrorSchema.safeParse({ ...examples.queueBusyConflict.error, operationId: 'runner-job' }).success).toBe(false);
   });
 });
 
@@ -66,7 +117,7 @@ describe('S1 scope.get shapes Mentat returns', () => {
 describe('S1 audit job shapes Mentat returns', () => {
   // Found in the live acceptance run: a job's loop is the loop's name, and a queued job has not had an attempt yet.
   it('accepts a named loop and attempt 0', () => {
-    const audit = structuredClone(examples.auditRunning);
+    const audit = structuredClone(examples.auditRunningResponses);
     audit.jobs = [{ jobId: 'j1', kind: 'generate_spec', role: 'implementer', loop: 'scl', item: 'cas.inventory', status: 'queued', attempt: 0 }];
     expect(() => validateBridgeResult('audit.get', audit)).not.toThrow();
   });
