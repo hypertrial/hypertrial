@@ -17,8 +17,8 @@ import threading
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import audit_run, evidence, local_command, reaper, runqueue, workspace
-from .autonomy import Coordinator, load_config, state_path
+from . import audit_run, colima, evidence, local_command, reaper, runqueue, workspace
+from .autonomy import Coordinator, load_config, mark_termination_unconfirmed, state_path
 from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import Cancellable, CodexAgent, GitHub, git
 from .autonomy_state import Store
@@ -157,6 +157,7 @@ def _outcome(path: Path, store: Store, session: str | None, meter: local_command
     when its worker tasks were still running after their wait."""
     current = store.session(session)["status"] if session is not None else None
     if not idle:
+        mark_termination_unconfirmed(store)
         return "failed", 2, {"error": UNCONFIRMED, "sessionStatus": _pause(store, session, current)}
     if _receipt(path)["status"] == "cancel_requested":
         return "canceled", 130, {"stop": "interrupted", "sessionStatus": _pause(store, session, current)}
@@ -196,7 +197,10 @@ def _session(state: Path, path: Path, receipt: dict, progress: audit_run.Progres
         pass
     finally:
         timer.cancel()
-        idle = coordinator.wait_idle(WORKER_WAIT_SECONDS)  # the runner ticket is released only after the workers exit
+        try:
+            idle = coordinator.wait_idle(WORKER_WAIT_SECONDS)  # the runner ticket is released only after the workers exit
+        except KeyboardInterrupt:  # a stop during the wait: the workers are not confirmed to have exited
+            idle = False
     # A resume's session is named by the receipt; a cancel can land before run() adopts it as coordinator.session_id.
     return _outcome(path, store, coordinator.session_id or receipt["sessionId"], meter, timed_out.is_set(), idle)
 
@@ -245,6 +249,8 @@ def main(argv=None) -> int:
             status, code, fields = _execute(state, path, receipt, progress, runner)
         except KeyboardInterrupt:  # a cancel is SIGINT, and it can land anywhere in a running session
             status, code, fields = "canceled", 130, {"stop": "interrupted"}
+        except colima.RunnerError as exc:  # a runner refusal: its next names the operator's next action
+            status, code, fields = "failed", 2, {"error": str(exc), "next": exc.next}
         except ValueError as exc:  # a refusal: its message names the next action
             status, code, fields = "failed", 2, {"error": str(exc)}
         except Exception:  # the receipt keeps the class of failure only; the run log has the detail

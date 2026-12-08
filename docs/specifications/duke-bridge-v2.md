@@ -1018,7 +1018,7 @@ STATE/autonomy/runs/<runId>/receipt.json, receipt.lock, owner.lock, progress.jso
  seconds, backend:"codex"|"responses", costCap:null|number, head, createdAt, queueSeq,
  pid?, pgid?, startedAt?, finishedAt?, cancelRequestedAt?,
  status:"queued"|"running"|"cancel_requested"|"completed"|"failed"|"canceled"|"interrupted",
- exitCode?, stop?, sessionStatus?:null|"paused"|"blocked"|"completed"|"invalidated", error?}
+ exitCode?, stop?, sessionStatus?:null|"paused"|"blocked"|"completed"|"invalidated", error?, next?}
 ```
 - `head` is the repo's HEAD at reservation. The child refuses to start if HEAD moved: `failed`, "The repository changed after the run was queued; start again".
 - `sessionId` is set at reservation for `resume`. For `run` the child sets it once, when the Coordinator creates the session, and it never changes after that.
@@ -1030,6 +1030,8 @@ STATE/autonomy/runs/<runId>/receipt.json, receipt.lock, owner.lock, progress.jso
 - `completed`: `Coordinator.run` returned. The session outcome is `sessionStatus` and the exit code.
 - `canceled`: a cancel was requested before the run finished. A running run has `sessionStatus: paused`.
 - `failed`: a refusal or an exception. `error` is Mentat's `ValueError` text, because those messages name the next action. Any other failure gives "The run stopped unexpectedly".
+- A runner refusal (`RunnerError`) is also `failed`, with its text in `error` and its next action in `next` (the `system.status` next-action values). No other failure has `next`.
+- Worker tasks still running after the cancel wait (60 s), or a second stop during that wait, settle the run `failed` with "Worker termination could not be confirmed; inspect the worker before starting another run" and write the termination marker, so Resume and Start are refused until `runner.start {recreate:true}` clears it.
 - `interrupted`: set by reconcile, as for audits, and its ticket is pruned.
 
 **Exit codes.**

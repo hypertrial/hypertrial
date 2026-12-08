@@ -24,7 +24,7 @@ describe('M9 bridge fixture', () => {
   });
   it('validates queued, running, canceled and completed run snapshots', () => {
     expect(() => validateBridgeResult('autonomy.run', examples.autonomyQueued)).not.toThrow();
-    for (const name of ['autonomyRunning', 'autonomyCanceledPaused', 'autonomyCompletedBlocked']) {
+    for (const name of ['autonomyRunning', 'autonomyCanceledPaused', 'autonomyCompletedBlocked', 'autonomyFailedRunner']) {
       expect(() => validateBridgeResult('autonomy.get', examples[name]), name).not.toThrow();
     }
   });
