@@ -18,7 +18,7 @@ def _write_config(repo, config):
 
 
 def _init(repo, state, *, trust=False):
-    args = ["--state", str(state), "init", "--repo", str(repo)]
+    args = ["--state", str(state), "autonomy", "init", "--repo", str(repo), "--json"]
     if trust:
         args.append("--trust-configured-checks")
     return CliRunner().invoke(app, args)
@@ -26,6 +26,10 @@ def _init(repo, state, *, trust=False):
 
 def _policy_path(repo, state):
     return state_path(repo, state).parent / "policy.json"
+
+
+def _pinned(repo, state):
+    return json.loads(_policy_path(repo, state).read_text())
 
 
 def _config(repo):
@@ -55,14 +59,16 @@ def test_explicit_init_pins_generic_checks_and_enforces_policy(repo, tmp_path):
     state = tmp_path / "opted-in"
     result = _init(repo, state, trust=True)
     assert result.exit_code == 0, result.output
-    policy = json.loads(result.stdout)["local_policy"]
-    assert policy["auto_merge"] is True
-    assert policy["mandatory_local_checks"] == [["python", "-m", "compileall", "src"],
-                                                ["ruff", "check", "."]]
-    assert policy["mandatory_worker_checks"] == [["python", "-m", "pytest", "tests"]]
-    assert policy["mandatory_source_checks"] == config["source_checks"]
+    view = json.loads(result.stdout)["policy"]
+    assert view["autoMerge"] is True
+    assert view["localChecks"] == [["python", "-m", "compileall", "src"], ["ruff", "check", "."]]
+    assert view["workerChecks"] == [["python", "-m", "pytest", "tests"]]
+    assert view["sourceChecks"] == config["source_checks"]
+    policy = _pinned(repo, state)
     assert policy["schema_version"] == 4
-    assert json.loads(_policy_path(repo, state).read_text()) == policy
+    assert policy["mandatory_local_checks"] == view["localChecks"]
+    assert policy["mandatory_worker_checks"] == view["workerChecks"]
+    assert policy["mandatory_source_checks"] == view["sourceChecks"]
     for field in ("local_checks", "worker_checks", "source_checks"):
         changed = copy.deepcopy(config)
         changed[field] = []
@@ -115,7 +121,7 @@ def test_repeat_enrollment_same_gates_preserves_policy_bytes(repo, tmp_path):
     second = _init(repo, state, trust=True)
     assert second.exit_code == 0, second.output
     assert path.read_bytes() == before
-    assert json.loads(first.stdout)["local_policy"] == json.loads(second.stdout)["local_policy"]
+    assert json.loads(first.stdout)["policy"] == json.loads(second.stdout)["policy"]
 
 
 @pytest.mark.parametrize("profile", ["mentat", "titanic"])
@@ -136,9 +142,13 @@ def test_builtin_floors_and_source_checks_survive_opt_in(repo, tmp_path, profile
     _write_config(repo, config)
     result = _init(repo, tmp_path / profile, trust=True)
     assert result.exit_code == 0, result.output
-    policy = json.loads(result.stdout)["local_policy"]
-    assert policy["mandatory_local_checks"] == minimum_local + [["extra", "local"]]
-    assert policy["mandatory_worker_checks"] == minimum_worker + [["extra", "worker"]]
+    view = json.loads(result.stdout)["policy"]
+    assert view["localChecks"] == minimum_local + [["extra", "local"]]
+    assert view["workerChecks"] == minimum_worker + [["extra", "worker"]]
+    assert view["sourceChecks"] == minimum_source
+    policy = _pinned(repo, tmp_path / profile)
+    assert policy["mandatory_local_checks"] == view["localChecks"]
+    assert policy["mandatory_worker_checks"] == view["workerChecks"]
     assert policy["mandatory_source_checks"] == minimum_source
     for field in ("local_checks", "worker_checks"):
         if not config[field]:
@@ -158,9 +168,9 @@ def test_one_nonempty_gate_category_can_authorize(repo, tmp_path, field):
     _write_config(repo, config)
     result = _init(repo, tmp_path / field, trust=True)
     assert result.exit_code == 0, result.output
-    policy = json.loads(result.stdout)["local_policy"]
-    assert policy["auto_merge"] is True
-    assert policy["mandatory_" + field] == config[field]
+    view = json.loads(result.stdout)["policy"]
+    assert view["autoMerge"] is True
+    assert view["localChecks" if field == "local_checks" else "workerChecks"] == config[field]
 
 
 def test_new_configured_gate_cannot_expand_an_existing_enrollment(repo, tmp_path):
