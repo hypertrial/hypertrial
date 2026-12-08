@@ -9,7 +9,6 @@ const identity = { version: '0.2.0', packageDigest: 'a'.repeat(64), codex: '0.17
 const absent = join(tmpdir(), 'duke-no-in-tree-mentat', 'mentat');
 const hasTree = existsSync(inTreeMentat);
 afterEach(() => {
-  delete process.env.DUKE_MENTAT_IDENTITY;
   for (const bridge of bridges.splice(0)) bridge.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -31,27 +30,11 @@ describe('Mentat identity', () => {
     expect(() => mentatIdentity(fakeMentat(JSON.stringify({ version: '0.2.0', packageDigest: 'UNPINNED', codex: '0.174.0' })))).toThrow(/SHA-256 packageDigest/);
     expect(() => mentatIdentity(fakeMentat(JSON.stringify({ version: '0.2.0', packageDigest: 'a'.repeat(64) })))).toThrow(/Codex version/);
   });
-  it('uses the release identity when there is no in-tree build', () => {
-    process.env.DUKE_MENTAT_IDENTITY = JSON.stringify(identity);
-    expect(expectedMentatPin(absent)).toEqual(identity);
-  });
-  it('refuses a malformed release identity', () => {
-    process.env.DUKE_MENTAT_IDENTITY = JSON.stringify({ ...identity, packageDigest: 'UNPINNED' });
-    expect(() => expectedMentatPin(absent)).toThrow(/DUKE_MENTAT_IDENTITY/);
-  });
-  it('names the next step when neither an in-tree build nor a release identity exists', () => {
+  it('names the next step when the in-tree build is missing', () => {
     expect(() => expectedMentatPin(absent)).toThrow(/uv sync --locked/);
   });
   it.skipIf(!hasTree)('expects the in-tree build when no release identity is set', () => {
     expect(expectedMentatPin()).toEqual(mentatIdentity(inTreeMentat));
-  });
-  it.skipIf(!hasTree)('lets the in-tree build win when a release identity agrees with it', () => {
-    process.env.DUKE_MENTAT_IDENTITY = JSON.stringify(mentatIdentity(inTreeMentat));
-    expect(expectedMentatPin()).toEqual(mentatIdentity(inTreeMentat));
-  });
-  it.skipIf(!hasTree)('refuses a release identity that differs from the in-tree build', () => {
-    process.env.DUKE_MENTAT_IDENTITY = JSON.stringify({ ...mentatIdentity(inTreeMentat), packageDigest: 'b'.repeat(64) });
-    expect(() => expectedMentatPin()).toThrow(/does not match the in-tree Mentat build/);
   });
   it.skipIf(!hasTree)('checks a Mentat executable against the expected build before Duke runs it', () => {
     expect(() => assertPairedMentat(inTreeMentat)).not.toThrow();
