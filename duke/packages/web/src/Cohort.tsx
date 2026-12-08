@@ -10,12 +10,12 @@ import './cohort.css';
 
 // Cohort({workspaceId, approved, readOnly}): imports a cohort folder, starts it and follows its cases. The newest cohort is shown,
 // or the import form when there is none or Import Another Cohort is chosen. Query keys: ['cohorts', workspaceId], ['cohort', cohortId].
-// EvidenceExport({campaignId} | {cohortId}) exports the evidence bundle, then shows its verify result.
+// EvidenceExport({campaignId} | {cohortId} | {taskId}) exports the evidence bundle, then shows its verify result.
 
-type EvidenceCheck = { name: 'files' | 'journal' | 'approved_scope' | 'gate_b' | 'inputs' | 'deviations'; status: 'pass' | 'violation'; detail: string };
-type EvidenceVerify = { status: 'pass' | 'violation'; kind: 'campaign' | 'cohort'; id: string; checks: EvidenceCheck[]; counts: { audits: number; entries: number; files: number } };
+type EvidenceCheck = { name: 'files' | 'journal' | 'approved_scope' | 'gate_b' | 'inputs' | 'deviations' | 'run' | 'approved_contract' | 'decisions'; status: 'pass' | 'violation'; detail: string };
+type EvidenceVerify = { status: 'pass' | 'violation'; kind: 'run' | 'campaign' | 'cohort'; id: string; checks: EvidenceCheck[]; counts: { audits: number; entries: number; files: number } };
 type ExportResult = { downloadUrl: string; verify: EvidenceVerify };
-type ExportSubject = { campaignId: string } | { cohortId: string };
+type ExportSubject = { campaignId: string } | { cohortId: string } | { taskId: string };
 
 const backends: { value: AuditBackend; label: string }[] = [{ value: 'codex', label: 'Codex (ChatGPT Plan)' }, { value: 'responses', label: 'OpenAI API Key' }];
 const costCaps = [1, 2, 5, 10];
@@ -23,7 +23,7 @@ const phaseLabels: Record<AuditPhase, string> = { waiting_for_runner: 'Waiting f
 const caseLabels: Record<CohortCase['status'], string> = { not_started: 'Not Started', queued: 'Queued', running: 'Running', cancel_requested: 'Canceling', completed: 'Completed', failed: 'Failed', canceled: 'Canceled', interrupted: 'Interrupted', skipped: 'Skipped' };
 const ruleLabels = { pass: 'Pass', violation: 'Violation', incomplete: 'Incomplete' } as const;
 const statusLabels = { imported: 'Imported', running: 'Running', stopped: 'Stopped', finished: 'Finished' } as const;
-const checkLabels: Record<EvidenceCheck['name'], string> = { files: 'Files', journal: 'Journal', approved_scope: 'Approved Scope', gate_b: 'Gate B', inputs: 'Inputs', deviations: 'Deviations' };
+const checkLabels: Record<EvidenceCheck['name'], string> = { files: 'Files', journal: 'Journal', approved_scope: 'Approved Scope', gate_b: 'Gate B', inputs: 'Inputs', deviations: 'Deviations', run: 'Run', approved_contract: 'Approved Contract', decisions: 'Decisions' };
 
 function caseLabel(item: CohortCase) {
   if (item.status === 'queued') return item.queuePosition ? `Queued · Position ${item.queuePosition}` : 'Queued';
@@ -210,14 +210,20 @@ function CohortCases({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
   </>;
 }
 
-// EvidenceExport({campaignId} | {cohortId}): exports the bundle, then offers the download and its verify result.
-export function EvidenceExport(subject: ExportSubject) {
+// EvidenceExport({campaignId} | {cohortId} | {taskId}): exports the bundle, then offers the download and its verify result.
+export function EvidenceExport(props: ExportSubject & { disabled?: boolean }) {
   const [ready, setReady] = useState<ExportResult>();
-  const exporting = useMutation({ mutationFn: () => post<ExportResult>('/exports', subject), onSuccess: setReady });
+  const exporting = useMutation({
+    mutationFn: () => 'taskId' in props
+      ? post<ExportResult>(`/tasks/${encodeURIComponent(props.taskId)}/export`)
+      : post<ExportResult>('/exports', 'campaignId' in props ? { campaignId: props.campaignId } : { cohortId: props.cohortId }),
+    onSuccess: setReady,
+  });
+  const run = ready?.verify.kind === 'run';
   return <div className="cohort-export">
     <ErrorNotice error={exporting.error}/>
     <div className="cohort-actions">
-      <button className="button secondary" disabled={exporting.isPending} onClick={() => exporting.mutate()}>Export Evidence</button>
+      <button className="button secondary" disabled={props.disabled || exporting.isPending} onClick={() => exporting.mutate()}>Export Evidence</button>
     </div>
     {ready && <div className="cohort-ready" role="status">
       <h3>Export Ready</h3>
@@ -225,8 +231,8 @@ export function EvidenceExport(subject: ExportSubject) {
         <a className="button primary" href={ready.downloadUrl} download>Download Evidence</a>
       </div>
       {ready.verify.status === 'pass'
-        ? <p>Verified: {ready.verify.counts.audits} Runs, {ready.verify.counts.entries} Decisions</p>
-        : <div className="notice"><strong>Verification Failed</strong><ul>{ready.verify.checks.filter(check => check.status === 'violation').map(check => <li key={check.name}><strong>{checkLabels[check.name]}</strong>: {check.detail}</li>)}</ul><p>Export again; if it fails again, the evidence was changed after the run.</p></div>}
+        ? <p>Verified: {run ? `Run, ${ready.verify.counts.entries} Decisions` : `${ready.verify.counts.audits} Runs, ${ready.verify.counts.entries} Decisions`}</p>
+        : <div className="notice"><strong>Verification Failed</strong><ul>{ready.verify.checks.filter(check => check.status === 'violation').map(check => <li key={check.name}><strong>{checkLabels[check.name]}</strong>: {check.detail}</li>)}</ul><p>{run ? 'Inspect the run, then export again.' : 'Export again; if it fails again, the evidence was changed after the run.'}</p></div>}
     </div>}
   </div>;
 }
