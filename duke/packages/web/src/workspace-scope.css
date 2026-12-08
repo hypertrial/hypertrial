@@ -1,0 +1,34 @@
+/* Workspace and Scope views in the project console. Colors come from the theme variables in styles.css. */
+.workspace-view { display: grid; gap: 14px; max-width: 60rem; }
+.workspace-facts { margin: 0; }
+.workspace-facts dd code, .scope-status code, .scope-form code { overflow-wrap: anywhere; word-break: break-word; }
+.workspace-template { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: var(--type-small); }
+.workspace-template select { min-height: 2.375rem; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: var(--type-control); }
+
+.scope-status { display: grid; gap: 10px; justify-items: start; margin: 0 0 18px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.scope-status p { margin: 0; }
+.scope-form { display: grid; gap: 18px; max-width: 60rem; }
+.scope-form > fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 16px; }
+.scope-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 15px; min-width: 0; }
+.scope-field { display: grid; gap: 6px; min-width: 0; }
+.scope-field input, .scope-field select, .scope-field textarea { width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: var(--type-control); }
+.scope-field textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--type-small); resize: vertical; }
+.scope-hint { color: var(--muted); font-size: var(--type-small); margin: 0; overflow-wrap: anywhere; }
+.scope-disclosure { border-block: 1px solid var(--line); padding-block: 8px; }
+.scope-disclosure > summary { cursor: pointer; font-weight: 600; padding-block: 6px; }
+.scope-disclosure > .scope-field { margin-block: 8px; }
+.scope-obligations, .scope-obligation, .scope-checks { border: 1px solid var(--line); border-radius: 8px; padding: 14px; min-width: 0; }
+.scope-obligations { display: grid; gap: 16px; }
+.scope-obligations > .section-actions { margin-top: 0; }
+.scope-obligation { display: grid; gap: 14px; }
+.scope-obligation legend, .scope-obligations legend, .scope-checks legend { font-weight: 650; padding-inline: 4px; }
+.scope-checks { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.scope-check { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.scope-check code { font-size: var(--type-small); }
+.scope-errors { margin: 0; }
+.scope-errors ul { margin: 6px 0 0; padding-inline-start: 1.2em; }
+.scope-form .section-actions { margin-top: 0; }
+
+@media (max-width: 720px) {
+  .scope-grid { grid-template-columns: minmax(0, 1fr); }
+}

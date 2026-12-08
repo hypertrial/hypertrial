@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from mentat import local_command, local_report, report_html
 from mentat.autonomy_cli import private_store
 from mentat.autonomy_config import MODEL, default_config, validate_config
 from mentat.autonomy_policy import pin_local_trial_policy
+from mentat.autonomy_state import Store
 from mentat.cli import app
 
 KEY = "sk-local-fixture-0123456789"
@@ -496,12 +498,129 @@ def test_snapshot_copies_listed_files_and_leaves_the_user_repository_untouched(p
     assert result["gaps"] == ["submodule not copied: vendor"]
     assert result["base"] == git(target, "rev-parse", "HEAD").strip()
     assert git(target, "status", "--porcelain") == ""
-    assert git(target, "log", "--format=%an <%ae>") == "Mentat <mentat@localhost>\n"
+    assert git(target, "log", "-1", "--format=%an <%ae>") == "Mentat <mentat@localhost>\n"
     after = (
         git(project, "status", "--porcelain"), git(project, "count-objects", "-v"),
         (project / ".git" / "index").read_bytes(),
     )
     assert after == before
+
+
+def _git_dir_bytes(repo):
+    return {p.relative_to(repo / ".git"): p.read_bytes() for p in (repo / ".git").rglob("*") if p.is_file()}
+
+
+def cite(repo, revision):
+    (repo / ".mentat").mkdir(exist_ok=True)
+    (repo / ".mentat" / "fas.json").write_text(json.dumps({"requirements": [
+        {"id": "req", "citations": [{"path": "app.py", "revision": revision}]}]}))
+
+
+def test_snapshot_commit_is_a_child_of_the_source_head(project, tmp_path):
+    source_head = git(project, "rev-parse", "HEAD").strip()
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert git(target, "rev-list", "--parents", "-n", "1", "HEAD").split() == [result["base"], source_head]
+
+
+def test_cited_ancestor_of_the_source_head_resolves_in_the_snapshot(project, tmp_path):
+    cited = git(project, "rev-parse", "HEAD").strip()
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    cite(project, cited)
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    git(target, "cat-file", "-e", f"{cited}:app.py")
+    assert git(target, "show", f"{cited}:app.py") == "print('hi')\n"
+    git(target, "merge-base", "--is-ancestor", cited, "HEAD")
+
+
+def test_checkout_without_commits_still_snapshots_as_a_root_commit(tmp_path):
+    empty = new_repo(tmp_path / "empty")
+    (empty / "app.py").write_text("x = 1\n")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(empty, target, 1800)
+    assert git(target, "rev-list", "--parents", "-n", "1", "HEAD").split() == [result["base"]]
+    assert "app.py" in git(target, "ls-files").split()
+
+
+def test_snapshot_never_writes_to_the_source_repository(project, tmp_path):
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    (project / "new.txt").write_text("untracked\n")
+    cite(project, git(project, "rev-parse", "HEAD~1").strip())
+    before = _git_dir_bytes(project)
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    assert _git_dir_bytes(project) == before
+
+
+def _commits(repo, count):
+    """Commit app.py count times on top of the current HEAD; return every commit id, oldest first."""
+    revisions = [git(repo, "rev-parse", "HEAD").strip()]
+    for number in range(count):
+        (repo / "app.py").write_text(f"print({number})\n")
+        git(repo, "commit", "-qam", f"change {number}")
+        revisions.append(git(repo, "rev-parse", "HEAD").strip())
+    return revisions
+
+
+def test_citation_of_head_minus_two_fetches_three_commits_and_resolves(project, tmp_path):
+    revisions = _commits(project, 3)  # revisions[1] is HEAD~2
+    cite(project, revisions[1])
+    before = _git_dir_bytes(project)
+    assert local_command._fetch_depth(project, revisions[3]) == 3
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    assert _git_dir_bytes(project) == before
+    assert git(target, "rev-list", "--count", "HEAD").strip() == "4"  # the snapshot commit and three fetched commits
+    assert git(target, "rev-list", "--count", revisions[1]).strip() == "1"  # the cited commit is the shallow boundary
+    git(target, "cat-file", "-e", f"{revisions[1]}:app.py")
+    git(target, "merge-base", "--is-ancestor", revisions[1], "HEAD")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(target, "cat-file", "-e", revisions[0])  # older than the cited depth
+    assert not (target / ".git" / "FETCH_HEAD").exists()
+    assert str(project).encode() not in b"".join(_git_dir_bytes(target).values())
+
+
+def test_uncited_checkout_fetches_only_head(project, tmp_path):
+    older = git(project, "rev-parse", "HEAD").strip()
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    head = git(project, "rev-parse", "HEAD").strip()
+    assert local_command._fetch_depth(project, head) == 1
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    assert git(target, "rev-parse", "--is-shallow-repository").strip() == "true"
+    assert git(target, "rev-list", "--count", head).strip() == "1"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(target, "cat-file", "-e", older)
+    assert not (target / ".git" / "FETCH_HEAD").exists()
+
+
+@pytest.mark.parametrize("content", [b"{not json", b'{"requirements": []}', json.dumps(["a" * 40]).encode()])
+def test_unparseable_or_uncited_fas_fetches_only_head(project, content):
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "fas.json").write_bytes(content)
+    assert local_command._fetch_depth(project, git(project, "rev-parse", "HEAD").strip()) == 1
+
+
+def test_citation_of_a_revision_outside_head_history_is_not_fetched(project, tmp_path):
+    other = new_repo(tmp_path / "other")
+    (other / "x.py").write_text("x = 1\n")
+    git(other, "add", ".")
+    git(other, "commit", "-qm", "elsewhere")
+    foreign = git(other, "rev-parse", "HEAD").strip()
+    cite(project, foreign)
+    assert local_command._fetch_depth(project, git(project, "rev-parse", "HEAD").strip()) == 1
 
 
 def test_paths_reached_through_a_symlinked_directory_are_not_read(project, tmp_path):
@@ -1301,40 +1420,8 @@ def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
     assert recorded == [(tmp_path, 0.5, 600, True, "responses")]
 
 
-def test_check_passes_the_opt_in_scope_to_local_analysis(home, tmp_path, monkeypatch):
-    calls = []
-
-    def fake(state, **options):
-        calls.append((state, options))
-        return 0
-
-    monkeypatch.setattr(local_command, "run", fake)
-    scope = tmp_path / "scope.json"
-    result = runner.invoke(app, ["check", "--audit-scope", str(scope)])
-    assert result.exit_code == 0, result.output
-    assert calls[0][1]["audit_scope"] == scope
-    assert runner.invoke(app, ["--audit-scope", str(scope)]).exit_code != 0
-
-
-def test_whole_repo_selection_requires_scope_and_reaches_local_analysis(home, tmp_path, monkeypatch):
-    calls = []
-
-    def fake(state, **options):
-        calls.append(options)
-        return 0
-
-    monkeypatch.setattr(local_command, "run", fake)
-    scope = tmp_path / "scope.json"
-    result = runner.invoke(app, ["check", "--audit-scope", str(scope), "--whole-repo"])
-    assert result.exit_code == 0, result.output
-    assert calls[0]["audit_scope"] == scope
-    assert calls[0]["whole_repo"] is True
-
-
-def test_whole_repo_selection_without_scope_is_rejected_before_agent_calls(project, home, monkeypatch, capsys):
-    monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, whole_repo=True) == 2
-    assert "requires --audit-scope" in capsys.readouterr().err
+def test_whole_repo_selection_is_removed_from_local_analysis():
+    assert "whole_repo" not in inspect.signature(local_command.run).parameters
 
 
 def test_scope_inputs_use_captured_regular_committed_files_and_effective_checks(project, tmp_path):
@@ -2094,17 +2181,27 @@ def test_capture_refusal_preserves_previous_report(project, home, tmp_path, monk
     assert list(state.glob("local/*/runs/*")) == []
 
 
-@pytest.mark.parametrize("status,jobs,transitions,unfinished,marker,expected", [
-    ("completed", [], [], False, False, True),
-    ("blocked", [], [], False, False, False),
-    ("paused", [], [], False, False, False),
-    ("completed", [{"status": "queued"}], [], False, False, False),
-    ("completed", [{"status": "running"}], [], False, False, False),
-    ("completed", [], [object()], False, False, False),
-    ("completed", [], [], True, False, False),
-    ("completed", [], [], False, True, False),
+@pytest.mark.parametrize("status,jobs,transitions,unfinished,marker,expected,audit", [
+    ("completed", [], [], False, False, True, False),
+    ("blocked", [], [], False, False, False, False),
+    ("paused", [], [], False, False, False, False),
+    ("completed", [{"status": "queued"}], [], False, False, False, False),
+    ("completed", [{"status": "running"}], [], False, False, False, False),
+    ("completed", [], [object()], False, False, False, False),
+    ("completed", [], [], True, False, False, False),
+    ("completed", [], [], False, True, False, False),
+    # An audit is never resumed: it settles whatever its status or leftover jobs; a live task or a marker holds it.
+    ("blocked", [], [], False, False, True, True),
+    ("completed", [], [], False, False, True, True),
+    ("paused", [], [], False, False, True, True),
+    ("paused", [], [], True, False, False, True),
+    ("blocked", [], [], True, False, False, True),
+    ("paused", [], [], False, True, False, True),
+    ("blocked", [{"status": "queued"}, {"status": "running"}], [object()], False, False, True, True),
+    ("blocked", [], [], False, True, False, True),
 ])
-def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, transitions, unfinished, marker, expected):
+def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, transitions, unfinished, marker, expected,
+                                                   audit):
     class State:
         path = tmp_path / "state.db"
 
@@ -2121,7 +2218,7 @@ def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, trans
         State.path.with_suffix(".termination-unconfirmed").touch()
     task = SimpleNamespace(done=lambda: not unfinished)
     coordinator = SimpleNamespace(_pending_tasks=[task])
-    assert local_command._retention_settled(State(), coordinator, "session") is expected
+    assert local_command._retention_settled(State(), coordinator, "session", audit=audit) is expected
 
 
 @pytest.mark.parametrize("status", ["paused", "blocked"])
@@ -2175,6 +2272,41 @@ def test_timed_out_snapshot_remains_reserved(project, home, tmp_path, monkeypatc
     run = next(state.glob("local/*/runs/*"))
     assert local_retention._metadata(run)["status"] == "active"
     assert (run / "repo").is_dir()
+
+
+def test_audits_that_hit_the_time_limit_release_their_reservations(project, home, tmp_path, monkeypatch):
+    from mentat import local_retention
+
+    class ExpiredTimer:
+        def __init__(self, seconds, callback):
+            self.callback = callback
+
+        def start(self):
+            self.callback()
+
+        def cancel(self):
+            pass
+
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1,
+        "source_revision": git(project, "rev-parse", "HEAD").strip(),
+        "components": [{"id": "app", "paths": ["app.py"]}],
+        "obligations": [{
+            "id": "behavior", "source": "app.py", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    monkeypatch.setattr(local_command.threading, "Timer", ExpiredTimer)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path / "state"
+    for _ in range(3):  # three reservations fill the 2 GiB budget unless audits settle
+        assert local_command.run(state, cost_cap=2, seconds=60, audit_scope=scope_file) == 3
+    cache = next((state / "local").iterdir())
+    with local_retention.locked(cache):
+        fourth = local_retention.admit(cache, "fourth", keep=False, toplevel=project)
+    assert fourth.is_dir()
 
 
 def test_exact_cost_cap_refuses_the_next_call():
@@ -2309,3 +2441,67 @@ def test_omitted_question_remains_recognized_across_fresh_sessions(
     assert not any(gap['source'] == 'unknown_answer' for gap in second['gaps'])
     (second_db,) = set(state.rglob('state.db')) - before
     assert feedback_consumed_in({second_db})
+
+
+AUDIT_RUN_ID = "audit-" + "0" * 32
+
+
+class RecordingProgress:
+    def __init__(self):
+        self.events = []
+        self.attached = []
+
+    def phase(self, name):
+        self.events.append(name)
+
+    def attach(self, store, meter):
+        self.events.append("attach")
+        self.attached.append((store, meter))
+
+
+def test_run_id_names_the_run_directory(project, home, tmp_path, monkeypatch):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID)
+    assert [run.name for run in (state / "local").glob("*/runs/*")] == [AUDIT_RUN_ID]
+
+
+def test_without_progress_the_run_id_is_generated_as_before(project, home, tmp_path, monkeypatch):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    local_command.run(state, cost_cap=2.0, seconds=1800, progress=None)
+    (run,) = (state / "local").glob("*/runs/*")
+    assert re.fullmatch(r"local-\d{8}T\d{6}Z-[0-9a-f]{6}", run.name)
+
+
+@pytest.mark.parametrize("run_id", ["", ".", "..", "../escape", "a/b", "-option", "has space", "a" * 129])
+def test_unsafe_run_id_is_refused_before_anything_is_created(project, home, tmp_path, monkeypatch, capsys, run_id):
+    agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    code = local_command.run(state, cost_cap=2.0, seconds=1800, run_id=run_id)
+    assert code == 2
+    assert "run_id must be" in capsys.readouterr().err
+    assert agent.calls == 0
+    assert not state.exists()
+
+
+def test_existing_run_directory_is_refused_and_never_removed(project, home, tmp_path, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path.resolve() / "state"
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID) in (0, 3)
+    (run,) = (state / "local").glob("*/runs/*")
+    (run / "marker").write_text("evidence")
+    capsys.readouterr()
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID) == 2
+    assert "a run directory with this run_id already exists" in capsys.readouterr().err
+    assert (run / "marker").read_text() == "evidence"
+
+
+def test_progress_reports_phases_in_order_and_attaches_once(project, home, tmp_path, monkeypatch):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    progress = RecordingProgress()
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, progress=progress)
+    assert progress.events == ["preflight", "snapshot", "attach", "session", "report"]
+    ((store, meter),) = progress.attached
+    assert isinstance(store, Store)
+    assert isinstance(meter, local_command._CostCap)

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUp, Check, ChevronLeft, Download, Expand, GitCompare, PanelRightClose, Square, ShieldCheck } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionEvaluation, DecisionScope, PreparedDecision, Project, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
+import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
 import { getTask, getTaskChanges, getTaskLog, post, request } from './api';
 import ContractClaims from './ContractClaims';
 import EvidenceInspector from './EvidenceInspector';
@@ -172,6 +172,74 @@ function readExecutionSummary(content: string) {
   }
 }
 
+const ruleChoiceLabels: Partial<Record<DecisionChoice, string>> = { approve: 'Approve', suggest: 'Suggest a Change', unresolved: 'Leave Unresolved' };
+
+type Json = Record<string, unknown>;
+const isJson = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
+const values = (value: unknown): unknown[] | undefined => Array.isArray(value) ? value : undefined;
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === 'string');
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+const sourceLines = /^lines (\d+-\d+), blob ([0-9a-f]+)$/;
+
+// Gate A tables come from the attached inputs, found by path. A missing, truncated or unparseable input gets a note and keeps its disclosure.
+function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['artifacts']> }) {
+  const notes: string[] = [];
+  const read = (path: string): Json | undefined => {
+    const file = artifacts.find(item => item.path === path);
+    try {
+      const value: unknown = file && !file.truncated ? JSON.parse(file.content) : undefined;
+      return isJson(value) ? value : undefined;
+    } catch { return undefined; }
+  };
+  const readable = <T,>(value: T | undefined, label: string) => {
+    if (value === undefined) notes.push(`The ${label} could not be read. Check the exact input below.`);
+    return value;
+  };
+  const manifest = read('audit-scope.json'), fas = read('.mentat/fas.json'), workspace = read('.mentat/workspace.json');
+  const obligationItems = readable(values(manifest?.obligations)?.filter(isJson), 'obligations');
+  const requirements = readable(values(fas?.requirements)?.filter(isJson), 'seeded requirements');
+  const plan = readable(values(workspace?.worker_checks)?.map(strings), 'check plan');
+  const obligations = obligationItems?.map(item => {
+    const citation = values(requirements?.find(record => record.id === item.requirement_id)?.citations)?.[0];
+    return {
+      id: String(item.id ?? ''), statement: String(item.statement ?? ''), components: strings(item.components),
+      source: isJson(citation) ? sourceLines.exec(String(citation.source ?? '')) : null,
+      checks: values(item.checks)?.map(strings) ?? [], witness: isJson(item.witness) ? item.witness : undefined,
+    };
+  });
+  const areas = requirements && [...new Set(requirements.map(item => String(item.area)))];
+  return <>
+    {notes.map(note => <p className="notice" key={note}>{note}</p>)}
+    {obligations && <section>
+      <h3>Obligations</h3>
+      <div className="audit-scroll">
+        <table className="audit-table" aria-label="Obligations">
+          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Witness</th></tr></thead>
+          <tbody>{obligations.map(item => <tr key={item.id}>
+            <td><code>{item.id}</code></td>
+            <td>{item.statement}</td>
+            <td>{item.source ? <>Lines {item.source[1]}<br/><code>{item.source[2]}</code></> : 'Not reported'}</td>
+            <td>{item.components.join(', ') || 'None'}</td>
+            <td>{item.checks.length ? <ul className="audit-list">{item.checks.map((argv, index) => <li key={index}><code>{argv.join(' ')}</code></li>)}</ul> : 'None'}</td>
+            <td>{item.witness ? <><code>{strings(item.witness.command).join(' ')}</code><br/>Exit {String(item.witness.exit_code)}, line <code>{String(item.witness.stdout_line)}</code></> : 'None'}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </section>}
+    {plan && <section>
+      <h3>Check Plan</h3>
+      {plan.length ? <ul className="audit-list">{plan.map((argv, index) => <li key={index}><code>{argv.join(' ')}</code></li>)}</ul> : <p>No checks are planned.</p>}
+    </section>}
+    {requirements && areas && <section>
+      <h3>Seeded Requirements</h3>
+      <p>{plural(requirements.length, 'requirement')} across {plural(areas.length, 'area')}: {areas.join(', ')}</p>
+    </section>}
+  </>;
+}
+
+// Shared decision dialog for every DecisionSubject kind (contract, scope.approval, rule.decision).
+// `review` is the prepared decision; `confirm` commits it and owns the request; `unavailable` blocks
+// confirmation with a message; `error` shows the last failure; `close` and `returnFocus` handle dismissal.
 export function DecisionDialog({ review, error, close, confirm, returnFocus, unavailable }: {
   returnFocus?: HTMLElement | null; unavailable?: string; review: PreparedDecision; error?: unknown; close: () => void; confirm: () => void | Promise<void>;
 }) {
@@ -182,8 +250,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   useEffect(() => { const check = () => setExpired(expiresAt <= Date.now()); const timer = setInterval(check, 1000); return () => clearInterval(timer); }, [expiresAt]);
   const blocked = unavailable ?? (expired ? 'This review has expired. Close it and review again.' : undefined);
   const approval = review.kind === 'contract.approval';
+  const scopeApproval = review.kind === 'scope.approval';
+  const ruleDecision = review.kind === 'rule.decision';
   const artifacts = review.artifacts ?? [];
-  const incomplete = artifacts.some(file => file.truncated) || (approval && artifacts.length === 0);
+  const incomplete = artifacts.some(file => file.truncated) || ((approval || scopeApproval) && artifacts.length === 0);
   // Mentat appends the derived summary after the committed files.
   const lastArtifact = artifacts.at(-1);
   const execution = approval && lastArtifact?.path === 'Execution summary (derived)' && !lastArtifact.truncated
@@ -193,16 +263,33 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     return input ? { ...claim, ...(input.expectedOutcome ? { expectedOutcome: input.expectedOutcome } : {}) } : claim;
   });
   const inputs = execution ? artifacts.slice(0, -1) : artifacts;
-  const evaluation = 'runId' in review.subject ? review.subject : undefined;
-  const contract = evaluation ? evaluation.scope : review.subject as DecisionScope;
-  const repository = contract.repo.split('/').filter(Boolean).at(-1) ?? contract.repo;
-  const scope = <dl className="review-scope">
+  // Contract subjects are a scope or an evaluation wrapping one. The other kinds have their own subject shapes.
+  const contractReview = review.kind === 'contract.approval' || review.kind === 'acceptance' || review.kind === 'review';
+  const evaluation = contractReview && 'runId' in review.subject ? review.subject : undefined;
+  const contract = contractReview ? (evaluation?.scope ?? review.subject as DecisionScope) : undefined;
+  const repository = contract ? contract.repo.split('/').filter(Boolean).at(-1) ?? contract.repo : '';
+  const scopeSubject = scopeApproval ? review.subject as ScopeApprovalSubject : undefined;
+  const ruleSubject = review.subject as RuleDecisionSubject;
+  const scope = contract ? <dl className="review-scope">
     <div><dt>Repository</dt><dd>{contract.repo}</dd></div>
     <div><dt>Base Revision</dt><dd>{contract.base}</dd></div>
     {evaluation && <div><dt>Run ID</dt><dd>{evaluation.runId}</dd></div>}
     {evaluation && <div><dt>Revision</dt><dd>{evaluation.revision}</dd></div>}
     <div><dt>Contract Digest</dt><dd>{contract.contract_digest}</dd></div>
     <div><dt>Review Expires</dt><dd>{date(review.expiresAt)}</dd></div>
+  </dl> : scopeSubject ? <dl className="review-scope">
+    <div><dt>Copy</dt><dd>{scopeSubject.copy}</dd></div>
+    <div><dt>Revision</dt><dd>{scopeSubject.revision}</dd></div>
+    <div><dt>Scope Digest</dt><dd>{scopeSubject.scopeDigest}</dd></div>
+    <div><dt>FAS Digest</dt><dd>{scopeSubject.fasDigest}</dd></div>
+    <div><dt>Workspace Digest</dt><dd>{scopeSubject.workspaceDigest}</dd></div>
+    <div><dt>Image ID</dt><dd>{scopeSubject.imageId}</dd></div>
+  </dl> : <dl className="review-scope">
+    <div><dt>Audit ID</dt><dd>{ruleSubject.auditId}</dd></div>
+    <div><dt>Rule</dt><dd>{ruleSubject.obligationId}</dd></div>
+    <div><dt>Composition Digest</dt><dd>{ruleSubject.compositionDigest}</dd></div>
+    <div><dt>Choice</dt><dd>{ruleChoiceLabels[review.choice] ?? review.choice}</dd></div>
+    {review.reason?.trim() && <div><dt>Feedback</dt><dd>{review.reason}</dd></div>}
   </dl>;
   const inputFiles = inputs.map(file => <details key={file.path}>
     <summary><code>{file.path}</code></summary>
@@ -220,10 +307,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       setPending(true);
       try { await confirm(); } finally { setPending(false); }
     }}>
-      {pending ? 'Submitting…' : approval ? 'Approve Contract' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
+      {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
     </button>
   </div>;
-  return <Dialog title={approval ? 'Review Contract' : review.kind === 'review' ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
+  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Audit Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
     returnFocus={returnFocus} className="approval-dialog">
     {approval ? <>
       <div className="approval-body">
@@ -260,8 +347,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       <div className="approval-body">
        <p className="dialog-copy">{review.detail}</p>
        {scope}
-       {review.reason && <p>Reason: {review.reason}</p>}
-       {inputs.length > 0 && <section className="review-artifacts"><h3>Exact Committed Verification Inputs</h3>{inputFiles}</section>}
+       {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
+       {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
+       {scopeApproval && <ScopeReadout artifacts={artifacts}/>}
+       {inputs.length > 0 && <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section>}
        {filesInScope}
       </div>
       <div className="approval-footer">

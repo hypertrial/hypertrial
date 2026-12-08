@@ -20,6 +20,8 @@ from mentat.decisions import DecisionError
 SCOPE = {"repo": "/work/repo", "base": "a" * 40, "contract_digest": "b" * 64}
 GENESIS = "0" * 64
 TIME = "2026-01-01T00:00:00+00:00"
+WORKSPACE = "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70"
+AUDIT = "9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b"
 
 
 def _scope(n: int) -> dict:
@@ -135,11 +137,14 @@ def _evaluation(run_id: str = "a" * 32) -> dict:
             "approval": {**SCOPE, "approved_at": TIME}}
 
 
-def _sealed(entries: list[dict], *, kind: str, subject: dict, choice: str, request_id: str) -> bytes:
+def _sealed(entries: list[dict], *, kind: str, subject: dict, choice: str, request_id: str,
+            reason: str | None = None) -> bytes:
     """A journal line at the end of entries, sealed by hand, for tests that write past the writer."""
     body = {"seq": len(entries) + 1, "prev": entries[-1]["digest"] if entries else GENESIS, "at": TIME,
             "kind": kind, "subject": subject, "subjectDigest": digest(json_bytes(subject)), "choice": choice,
             "requestId": request_id, "actor": "cli_tty"}
+    if reason is not None:
+        body["reason"] = reason
     return json_bytes({**body, "digest": digest(json_bytes(body))})
 
 
@@ -387,8 +392,199 @@ def test_separate_processes_append_one_chain(tmp_path):
         f"req-{n}" for index in range(8) for n in range(10 * index, 10 * index + 3))
 
 
-WRITERS = {"service", "decision_store", "bridge", "cli"}
-GUARDED = ("autonomy*.py", "audit*.py", "local_*.py", "verification.py", "runner.py", "evidence.py")
+def _gate_a(n: int = 1) -> dict:
+    return {"workspaceId": WORKSPACE, "copy": f"/assurance-copies/{WORKSPACE}", "revision": "c" * 40,
+            "scopeDigest": f"{n:064x}", "fasDigest": "d" * 64, "workspaceDigest": "e" * 64,
+            "imageId": "sha256:" + "f" * 64}
+
+
+def _gate_b(obligation: str = "XCHG-002", audit: str = AUDIT) -> dict:
+    return {"auditId": audit, "obligationId": obligation, "compositionDigest": "1" * 64}
+
+
+def _scope_approve(state: Path, n: int = 1, request_id: str | None = None) -> dict:
+    return _record(state, kind=decisions.SCOPE_APPROVAL, subject=_gate_a(n), choice="approve",
+                   request_id=request_id or f"scope-{n}")
+
+
+def _rule(state: Path, choice: str, request_id: str, reason: str | None = None, *,
+          obligation: str = "XCHG-002", audit: str = AUDIT) -> dict:
+    return _record(state, kind=decisions.RULE_DECISION, subject=_gate_b(obligation, audit), choice=choice,
+                   request_id=request_id, reason=reason)
+
+
+BASE_KEYS = {"seq", "prev", "at", "kind", "subject", "subjectDigest", "choice", "requestId", "actor", "digest"}
+
+
+def test_scope_and_rule_entries_have_their_exact_keys_and_chain(journal):
+    state, _ = journal
+    _scope_approve(state)
+    _rule(state, "approve", "rule-1")
+    entries = decisions.read(state)
+    assert [entry["seq"] for entry in entries] == [1, 2, 3, 4, 5]
+    assert [entry["prev"] for entry in entries[1:]] == [entry["digest"] for entry in entries[:-1]]
+    scope, rule = entries[3], entries[4]
+    assert set(scope) == BASE_KEYS  # scope.approval never carries a reason
+    assert set(rule) == BASE_KEYS | {"reason"}
+    assert rule["reason"] == ""  # always present, "" when none was given
+    assert scope["subjectDigest"] == digest(json_bytes(scope["subject"]))
+
+
+def test_second_scope_approval_is_a_conflict(journal):
+    state, _ = journal
+    _scope_approve(state)
+    with pytest.raises(DecisionError, match="Scope is already approved") as refused:
+        _scope_approve(state, request_id="scope-other")
+    assert refused.value.code == "conflict"
+    assert [entry["seq"] for entry in decisions.read(state)] == [1, 2, 3, 4]
+
+
+def test_reader_refuses_a_second_scope_approval_written_past_the_writer(journal):
+    state, path = journal
+    _scope_approve(state)
+    line = _sealed(decisions.read(state), kind=decisions.SCOPE_APPROVAL, subject=_gate_a(1), choice="approve",
+                   request_id="scope-dup")
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 5: Scope is already approved$"):
+        decisions.read(state)
+
+
+@pytest.mark.parametrize("reason", [None, "", "   \t"], ids=["omitted", "empty", "blank"])
+def test_suggest_without_a_reason_is_refused(journal, reason):
+    state, _ = journal
+    with pytest.raises(DecisionError, match="invalid reason") as refused:
+        _rule(state, "suggest", "rule-1", reason)
+    assert refused.value.code == "invalid_request"
+    assert len(decisions.read(state)) == 3
+
+
+def test_reason_limit_is_2000_characters_and_applies_to_every_choice(journal):
+    state, _ = journal
+    _rule(state, "suggest", "rule-1", "x" * 2000)  # the limit itself is allowed
+    for choice in ("approve", "suggest", "unresolved"):
+        with pytest.raises(DecisionError) as refused:
+            _rule(state, choice, f"too-long-{choice}", "x" * 2001, obligation=f"B-{choice}")
+        assert refused.value.code == "invalid_request"
+    with pytest.raises(DecisionError):
+        _rule(state, "approve", "nul", "bad\x00reason", obligation="C")
+    assert len(decisions.read(state)) == 4
+
+
+def test_approve_and_unresolved_need_no_reason(journal):
+    state, _ = journal
+    _rule(state, "approve", "rule-1", obligation="A")
+    _rule(state, "unresolved", "rule-2", obligation="B")
+    assert [entry["reason"] for entry in decisions.read(state)[3:]] == ["", ""]
+
+
+def test_reader_refuses_a_blank_suggest_reason_written_past_the_writer(journal):
+    state, path = journal
+    line = _sealed(decisions.read(state), kind=decisions.RULE_DECISION, subject=_gate_b(), choice="suggest",
+                   request_id="rule-1", reason="  ")
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 4: invalid reason$"):
+        decisions.read(state)
+
+
+def test_unresolved_may_be_decided_later(journal):
+    state, _ = journal
+    _rule(state, "unresolved", "rule-1")
+    _rule(state, "suggest", "rule-2", "Add a case where a cancel races a fill.")
+    assert [entry["choice"] for entry in decisions.read(state)[3:]] == ["unresolved", "suggest"]
+
+
+@pytest.mark.parametrize("choice", ["approve", "suggest", "unresolved"])
+def test_a_decided_rule_takes_no_further_decision(journal, choice):
+    state, _ = journal
+    _rule(state, "approve", "rule-1")
+    with pytest.raises(DecisionError, match="Rule already has a decision") as refused:
+        _rule(state, choice, "rule-2", "Add a case where a cancel races a fill.")
+    assert refused.value.code == "conflict"
+    assert len(decisions.read(state)) == 4
+
+
+def test_rule_decisions_are_keyed_by_audit_and_obligation(journal):
+    state, _ = journal
+    _rule(state, "approve", "rule-1", obligation="XCHG-002")
+    _rule(state, "approve", "rule-2", obligation="XCHG-003")
+    _rule(state, "suggest", "rule-3", "Add a case.", audit="a" * 32)
+    assert len(decisions.read(state)) == 6
+
+
+def test_standing_folds_only_review_and_acceptance(journal):
+    state, _ = journal
+    _record(state, kind=decisions.REVIEW, subject=_evaluation(), choice="reject", request_id="rev-1",
+            reason="not ready")
+    _scope_approve(state)
+    _rule(state, "suggest", "rule-1", "Add a case.")
+    entries = decisions.read(state)
+    assert decisions.standing(entries, _evaluation())["entry"]["requestId"] == "rev-1"
+    fresh = {"review": "pending", "entry": None, "acceptance": None}
+    assert decisions.standing(entries, _gate_a(1)) == fresh
+    assert decisions.standing(entries, _gate_b()) == fresh
+
+
+def test_identity_and_replay_for_the_new_kinds(journal):
+    state, _ = journal
+    _rule(state, "suggest", "rule-1", "Add a case.")
+    prior = decisions.find(decisions.read(state), "rule-1")
+    wanted = decisions.subject_identity(decisions.RULE_DECISION, _gate_b(), "suggest", "Add a case.")
+    assert decisions.subject_identity(prior["kind"], prior["subject"], prior["choice"], prior["reason"]) == wanted
+    assert decisions.subject_identity(decisions.RULE_DECISION, _gate_b(), "suggest", "Other.") != wanted
+    assert decisions.subject_identity(decisions.SCOPE_APPROVAL, _gate_a(1), "approve", None) == (
+        decisions.SCOPE_APPROVAL, _gate_a(1), None, "approve", None)
+    with pytest.raises(DecisionError, match="Request ID already used") as reused:
+        _rule(state, "suggest", "rule-1", "Add a case.", obligation="XCHG-009")
+    assert reused.value.code == "conflict"
+    _scope_approve(state, request_id="scope-1")
+    with pytest.raises(DecisionError, match="Request ID already used"):
+        _scope_approve(state, n=2, request_id="scope-1")
+
+
+@pytest.mark.parametrize(
+    ("make", "edit"),
+    [
+        (lambda state: _scope_approve(state), lambda entry: entry["subject"].__setitem__("revision", "2" * 40)),
+        (lambda state: _scope_approve(state), lambda entry: entry.__setitem__("reason", "")),
+        (lambda state: _rule(state, "suggest", "rule-1", "Add a case."),
+         lambda entry: entry.__setitem__("reason", "changed")),
+        (lambda state: _rule(state, "suggest", "rule-1", "Add a case."), lambda entry: entry.pop("reason")),
+        (lambda state: _rule(state, "suggest", "rule-1", "Add a case."),
+         lambda entry: entry["subject"].__setitem__("compositionDigest", "2" * 64)),
+        (lambda state: _rule(state, "suggest", "rule-1", "Add a case."),
+         lambda entry: entry.__setitem__("choice", "approve")),
+    ],
+    ids=["scope-subject", "scope-reason-added", "rule-reason-changed", "rule-reason-removed",
+         "rule-composition", "rule-choice"],
+)
+def test_tampered_new_entry_fails_closed_at_its_line(journal, make, edit):
+    state, path = journal
+    make(state)
+    lines = path.read_bytes().splitlines(keepends=True)
+    entry = decode_json(lines[3])
+    edit(entry)
+    path.write_bytes(b"".join([*lines[:3], json_bytes(entry)]))
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 4:"):
+        decisions.read(state)
+
+
+@pytest.mark.parametrize("kind", ["scopeApprovalEntry", "ruleDecisionEntry"])
+def test_fixture_entries_verify_and_the_writer_reproduces_them(tmp_path, monkeypatch, kind):
+    entry = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())["examples"][kind]
+    assert decisions.parse(json_bytes(entry)) == entry
+    state = evidence.state_directory(tmp_path / "state")
+    monkeypatch.setattr(evidence, "now", lambda: entry["at"])
+    with decision_store.locked(state):
+        decision_store.append(state, [], kind=entry["kind"], subject=entry["subject"], choice=entry["choice"],
+                              request_id=entry["requestId"], actor=entry["actor"], reason=entry.get("reason"))
+    assert (state / "decisions" / decisions.JOURNAL).read_bytes() == json_bytes(entry)
+
+
+WRITERS ={"service", "decision_store", "bridge", "cli"}
+# Modules that must not reach the writer. workspace.py and scope.py are future modules: the guard checks
+# the ones that exist, so each starts being checked as soon as its file is added.
+GUARDED = ("autonomy*.py", "audit*.py", "local_*.py", "verification.py", "runner.py", "evidence.py",
+           "workspace.py", "scope.py")
 
 
 def _imports(package: Path, name: str, modules: set[str]) -> set[str]:

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import type { ImageBuildResult, NextAction, OperationReceipt, Project, RunnerStatus, Snapshot, SystemStatus } from '@hypertrial/contracts';
+import type { CodexLogin, ImageBuildResult, NextAction, OperationReceipt, Project, RunnerStatus, Snapshot, SystemStatus } from '@hypertrial/contracts';
 import { request } from './api';
 import { Dialog, ErrorNotice, Status } from './ui';
 
@@ -16,6 +16,7 @@ const nextAction: Record<NextAction, string> = {
   none: 'Resolve the detail above, then select Check Again.',
 };
 const guidance = (next: NextAction, ready: boolean) => ready && next === 'none' ? 'No action needed.' : nextAction[next];
+const signIn: Record<CodexLogin, string> = { chatgpt: 'Signed in with ChatGPT', 'api key': 'Signed in with an API key', none: 'Not signed in' };
 const mounts: Record<RunnerStatus['mounts'], string> = { unshared: 'Unshared', mounted: 'Mounted', unknown: 'Unknown' };
 const versionNames: Record<string, string> = { colima: 'Colima', docker: 'Docker', buildx: 'Buildx' };
 const active = (receipt?: OperationReceipt) => receipt?.status === 'running' || receipt?.status === 'cancel_requested';
@@ -73,7 +74,7 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
         <dl className="review-scope">
           <div><dt>Pinned Version</dt><dd>{codex.required}</dd></div>
           <div><dt>Found</dt><dd>{codex.found ?? 'Not found'}</dd></div>
-          <div><dt>Sign-In</dt><dd>{codex.login ? 'Signed in' : 'Not signed in'}</dd></div>
+          <div><dt>Sign-In</dt><dd>{signIn[codex.login]}</dd></div>
         </dl>
         <p>{guidance(codex.next, codex.ready)}</p>
       </div>

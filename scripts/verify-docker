@@ -18,4 +18,4 @@ if ! python3 scripts/check-pytest-result.py "$docker_tmp/pytest.xml"; then
 fi
 # Duke's integration test drives the same Docker runner through the in-tree Mentat build.
 (cd duke && pnpm install --frozen-lockfile)
-(cd duke && DUKE_DOCKER_TESTS=1 pnpm exec vitest run tests/unit/mentat-integration.test.ts)
+(cd duke && DUKE_DOCKER_TESTS=1 pnpm exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts)

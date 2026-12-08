@@ -16,6 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
+from typing import Protocol
 
 import typer
 
@@ -35,6 +36,9 @@ _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _CONFIG = ".mentat/workspace.json"
 _SNAPSHOT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false")
 _DRAIN_SECONDS = 30
+# A run directory name: no leading dot or hyphen, so "." and ".." can never name it.
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
+_REVISION = re.compile(r"[0-9a-f]{40}")
 _MAX_FILE_BYTES = 5 * 1024 * 1024
 _MAX_CAPTURE_BYTES = 256 * 1024 * 1024
 _MAX_CAPTURE_ENTRIES = 16_384
@@ -162,8 +166,10 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
             tracked[os.fsdecode(raw)] = None
             if meta.startswith(b"160000 "):
                 gitlinks.add(os.fsdecode(raw))
-    committed = {os.fsdecode(raw) for raw in
-                 _git(source, "ls-tree", "-r", "-z", "--name-only", "HEAD", env=env).split(b"\0") if raw}
+    committed: set[str] = set()
+    if _head(source):
+        committed = {os.fsdecode(raw) for raw in
+                     _git(source, "ls-tree", "-r", "-z", "--name-only", "HEAD", env=env).split(b"\0") if raw}
     untracked = [os.fsdecode(raw) for raw in
                  _git(source, "ls-files", "-z", "--others", "--exclude-standard", env=env).split(b"\0") if raw]
     if len(tracked) + len(untracked) > _MAX_CAPTURE_ENTRIES:
@@ -236,11 +242,55 @@ def _identity(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _head(source: Path) -> bytes:
+    """HEAD's commit id, or b"" when the checkout has no commits yet."""
+    try:
+        return _git(source, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", env=gitio.git_env())
+    except ValueError:  # HEAD names no commit yet
+        return b""
+
+
+def _cited_revisions(source: Path) -> set[str]:
+    """Every 40-hex string under a "revision" key of the checkout's .mentat/fas.json; none if the file is missing or unparseable."""
+    path = source / ".mentat" / "fas.json"
+    try:
+        if (_symlinked_parent(source, ".mentat/fas.json") or path.is_symlink() or not path.is_file()
+                or path.stat().st_size > _MAX_FILE_BYTES):
+            return set()
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return set()
+    found: set[str] = set()
+    pending = [(data, False)]
+    while pending:
+        value, cited = pending.pop()
+        if isinstance(value, dict):
+            pending.extend((item, cited or key == "revision") for key, item in value.items())
+        elif isinstance(value, list):
+            pending.extend((item, cited) for item in value)
+        elif cited and isinstance(value, str) and _REVISION.fullmatch(value):
+            found.add(value)
+    return found
+
+
+def _fetch_depth(source: Path, head: str) -> int:
+    """Commits of history to copy from HEAD: back to the deepest cited revision that is an ancestor of HEAD, else HEAD alone."""
+    env = gitio.git_env()
+    depth = 1
+    for revision in _cited_revisions(source):
+        try:
+            _git(source, "merge-base", "--is-ancestor", revision, head, env=env)
+        except ValueError:  # not an ancestor of HEAD, or not a commit of this repository
+            continue
+        depth = max(depth, 1 + int(_git(source, "rev-list", "--count", f"{revision}..{head}", env=env)))
+    return depth
+
+
 def _checkout_identity(source: Path) -> tuple:
     env = gitio.git_env()
-    commands = (("rev-parse", "HEAD"), ("status", "--porcelain", "-z", "--untracked-files=all"),
+    commands = (("status", "--porcelain", "-z", "--untracked-files=all"),
                 ("ls-files", "-z", "-s"), ("ls-files", "-z", "--others", "--exclude-standard"))
-    return tuple(_git(source, *command, env=env) for command in commands)
+    return (_head(source), *(_git(source, *command, env=env) for command in commands))
 
 
 def _file_identities(source: Path, listing: tuple) -> dict:
@@ -262,7 +312,7 @@ def _file_identities(source: Path, listing: tuple) -> dict:
 
 
 def _snapshot(source: Path, target: Path, seconds: int) -> dict:
-    """Commit a private copy of the working tree in target and return its base and check plan."""
+    """Commit a private copy of the working tree in target, parented on the checkout's HEAD; return its base and check plan."""
     before = _checkout_identity(source)
     identities = _file_identities(source, before)
     gaps, files, size = _copy_listed(source, target)
@@ -273,6 +323,12 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
     if mentat.is_symlink() or (mentat.exists() and not mentat.is_dir()):
         raise ValueError(".mentat must be a real directory in the repository, not a link or a file")
     _git(target, "-c", "init.templateDir=", "init", "-q", env=_snapshot_env())
+    head = before[0].decode().strip()
+    if head:  # objects are copied, never shared, so the source is never written; only the history cited resolves here
+        _git(target, *_SNAPSHOT_FLAGS, "fetch", "--no-tags", "--no-write-fetch-head", "--quiet",
+             f"--depth={_fetch_depth(source, head)}", str(source), head,
+             env={**_snapshot_env(), "GIT_ALLOW_PROTOCOL": "file"})
+        _git(target, "update-ref", "HEAD", head, env=_snapshot_env())
     path = target / _CONFIG
     if os.path.lexists(path):
         if path.is_symlink() or not path.is_file():
@@ -479,13 +535,20 @@ def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: boo
     return (0 if session in {"completed", "blocked"} else 2), None
 
 
-def _retention_settled(store: Store, coordinator: Coordinator, session_id: str) -> bool:
-    """Only a durably terminal session with no remaining work may be pruned."""
+def _retention_settled(store: Store, coordinator: Coordinator, session_id: str, *, audit: bool = False) -> bool:
+    """Only a settled session with no remaining work may be pruned.
+
+    A local session that is not completed keeps its snapshot so it can be resumed. An audit is never resumed (each audit
+    is a new session whose results live in its run directory), so once no worker can still be running it settles,
+    whatever its session status and whatever jobs, transitions or feedback it left unfinished.
+    """
     try:
         if os.path.lexists(store.path.with_suffix(".termination-unconfirmed")):
             return False
         if any(not task.done() for task in coordinator._pending_tasks):
             return False
+        if audit:
+            return True
         current = store.snapshot(session_id)
         return (current["session"]["status"] == "completed"
                 and not any(job["status"] in {"queued", "running"} for job in current["jobs"])
@@ -506,16 +569,27 @@ def _working_config(toplevel: Path) -> dict:
     return validate_config(json.loads(path.read_text()))
 
 
+class Progress(Protocol):
+    """Where a run is, for a caller that records it. Its calls never change the run."""
+
+    def phase(self, name: str) -> None: ...
+
+    def attach(self, store: Store, meter: _CostCap) -> None: ...
+
+
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
-             backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
+             backend: str = "responses", audit_scope: Path | None = None,
+             run_id: str | None = None, progress: Progress | None = None) -> int:
+    if progress is not None:
+        progress.phase("preflight")
     toplevel = _toplevel()
     root = state.expanduser().resolve()
     if root.is_relative_to(toplevel) or any(
         ancestor.exists() and os.path.samefile(ancestor, toplevel) for ancestor in (root, *root.parents)
     ):
         raise ValueError(f"--state must be outside the repository; choose a directory outside {toplevel}")
-    if whole_repo and audit_scope is None:
-        raise ValueError("--whole-repo requires --audit-scope")
+    if run_id is not None and _RUN_ID.fullmatch(run_id) is None:
+        raise ValueError("run_id must be 1 to 128 letters, digits, '.', '_', '~' or '-', starting with a letter or digit")
     if backend == "codex":  # the one check before the snapshot; the API key is neither read nor required
         try:
             codex_ready()
@@ -527,12 +601,16 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     # Before the snapshot, so a missing runner or image spends nothing on model calls. RunnerError is a ValueError.
     runner_ready(_working_config(toplevel))
     project = hashlib.sha256(str(toplevel).encode()).hexdigest()[:16]
-    request_id = f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+    request_id = run_id or f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
     cache = _private_tree(root, "local", project)
     with local_retention.locked(cache):
+        if os.path.lexists(cache / "runs" / request_id):  # the failure cleanup below would remove its evidence
+            raise ValueError("a run directory with this run_id already exists")
         run = local_retention.admit(cache, request_id, keep=keep_snapshot, toplevel=toplevel)
     try:
+        if progress is not None:
+            progress.phase("snapshot")
         repo = private_directory(run / "repo")
         store = private_store(run / "state", repo)
         snapshot = _snapshot(toplevel, repo, seconds)
@@ -585,6 +663,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
 
     def write_report(stop: str | None) -> tuple[bool, bool]:
         nonlocal composition_written
+        if progress is not None:
+            progress.phase("report")
         limit = [("spend", "ChatGPT plan usage or rate limit reached; no further model calls were made")] if meter.plan_limited else []
         with local_retention.locked(cache):
             written = _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
@@ -604,8 +684,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                     except Exception:  # an unavailable ledger cannot establish a composition result
                         pass
                     write_composition(run / "composition.json", scope, snapshot=raw,
-                                      base=snapshot["base"], session_id=session_id, repo=repo,
-                                      selection="whole-repo" if whole_repo else "scoped")
+                                      base=snapshot["base"], session_id=session_id, repo=repo)
                     composition_written = True
                 except Exception as exc:
                     typer.echo(f"mentat: composition evidence not written: {_describe(exc)}", err=True)
@@ -631,13 +710,15 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         gaps = [*gaps, *previous_gaps, *intent_gaps]
         pin_local_trial_policy(store, repo, identity, trust_configured_checks=True)
         coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
-                                  mapping_share_spent=meter.mapping_share_spent,
-                                  **({"audit_scope": scope, "audit_selection": "whole-repo" if whole_repo else "scoped"}
-                                     if scope is not None else {}))
+                                  mapping_share_spent=meter.mapping_share_spent, audit_scope=scope)
+        if progress is not None:
+            progress.attach(store, meter)
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()
         feedback = _deliver(coordinator, messages, done) if messages else None
+        if progress is not None:
+            progress.phase("session")
         try:
             result = coordinator.run()
             finished = coordinator.clock()  # the time limit is judged when the run ended, not after the drain
@@ -666,9 +747,10 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                                             timed_out=timed))
     if scope is not None and not composition_written and code == 0:
         code = 2
-    if wrote and code == 0 and not meter.report()["in_flight"]:
+    # An audit is never resumed, so it settles on any exit code; a local run settles only when it completed.
+    if wrote and (code == 0 or scope is not None) and not meter.report()["in_flight"]:
         with local_retention.locked(cache):
-            if _retention_settled(store, coordinator, session["id"]):
+            if _retention_settled(store, coordinator, session["id"], audit=scope is not None):
                 local_retention.complete(run, snapshot["base"])
     typer.echo(f"Session {status}")
     typer.echo(f"{len(result['requirements'])} requirements; {len(result['claims'])} claims; "
@@ -788,11 +870,14 @@ def _describe(exc: BaseException) -> str:
 
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
-        backend: str = "responses", audit_scope: Path | None = None, whole_repo: bool = False) -> int:
-    """Analyze the current repository and return the process exit code. Codex runs have no cost cap."""
+        backend: str = "responses", audit_scope: Path | None = None,
+        run_id: str | None = None, progress: Progress | None = None) -> int:
+    """Analyze the current repository and return the process exit code. Codex runs have no cost cap.
+    run_id names the run directory (default: a generated local-... id); progress records the phases."""
     try:
         return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
-                        backend=backend, audit_scope=audit_scope, whole_repo=whole_repo)
+                        backend=backend, audit_scope=audit_scope,
+                        run_id=run_id, progress=progress)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

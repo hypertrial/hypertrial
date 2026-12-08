@@ -242,3 +242,213 @@ An unknown mount probe result is non-destructive: `runner.start` re-probes the V
 
 - `operationId`: present only on `conflict` (see above).
 - `next`: present only when the failure has a next action.
+
+## S1 amendment: exchange slice
+
+This amendment adds the workspace, scope, audit and decision surface for milestone S1. It is normative. The wire format, the notification rule and the error codes are unchanged, except that `not_found` also covers unknown workspaces and audits. Every method is strict: an unknown key, or a missing required key, is `invalid_request`. Duke's routes are documented in `duke/docs/interfaces.md`.
+
+**Identifiers.** A `workspaceId` is a lowercase, hyphenated UUID. An `auditId` is 32 lowercase hex characters (`[a-f0-9]{32}`), chosen by the caller. Operation IDs follow M1.
+
+**State layout.** STATE is the `--state` directory. Duke passes `<dataDir>/assurance`.
+
+```
+STATE/runner.lock                              flock held by an audit child from lock acquisition to exit
+STATE/workspaces/<wid>/record.json             0600, written once, last, by workspace.create
+STATE/workspaces/<wid>/scope.json              0600, audit-scope v1; source_revision is the copy HEAD at save
+STATE/audits/.lock                             flock serialising audit.start reservations
+STATE/audits/<aid>/receipt.json                0600, atomic write with fsync (evidence.write_record)
+STATE/audits/<aid>/receipt.lock                flock for every receipt read-modify-write
+STATE/audits/<aid>/owner.lock                  flock taken by the parent before spawn and inherited by the child
+STATE/audits/<aid>/cancel                      O_EXCL marker, written once when a cancel is first requested
+STATE/audits/<aid>/progress.jsonl              events; the child is the only writer
+STATE/audits/<aid>/run.log                     child stdout and stderr (O_APPEND)
+STATE/local/<sha16(copy)>/runs/audit-<aid>/    local_command run directory: composition.json, cost.json, audit-scope.json, report.json, state/
+STATE/bridge-operations/<opId>/                operation receipts, including workspace.create
+<STATE>-copies/.<wid>.partial/                 creation in progress; never read
+<STATE>-copies/<wid>/                          the isolated copy
+```
+
+The copies root is `<STATE>-copies`, a sibling of STATE, so that no copy sits under STATE. For Duke that is `<dataDir>/assurance-copies/<wid>`. `workspace.create` refuses a repo that is inside STATE or the copies root, or that contains either.
+
+**`record.json`:** `{version:1, workspaceId, sourceRepo, sourceHead, copy, branch:"mentat-coverage", template, createdAt, configCommit, pinCommit, imageId, dockerfileSha256}`. Timestamps use the journal's form (`+00:00`).
+
+**Copy commits.** All commits in the copy use the identity from `_snapshot_env`, with `--no-verify` and `commit.gpgsign=false`. The copy has no remotes. Its branch `mentat-coverage` starts at `sourceHead`.
+1. `workspace.create` commit 1 (configuration): `.mentat/workspace.json` and `.mentat/Dockerfile`. The Dockerfile is the `image.init` template, unless the source already has one. `workspace.json` is `default_config`, or the source's file after `validate_config`, with `base_branch` set to `mentat-coverage`, `auto_merge` false, `local_checks`, `source_checks` and `worker_checks` empty, and `scope` set to "Scope not yet defined".
+2. `workspace.create` commit 2 (pin): `image.build(copy, HEAD)`, then `image.pin`, which writes `runner.image` into `.mentat/workspace.json`.
+3. `scope.save` commit 3, only when a byte changed: `.mentat/workspace.json` (with `worker_checks` set to the plan and `scope` set to the summary), `.mentat/fas.json` and `openspec/specs/<cap>/spec.md`.
+
+**Seeded FAS.** `scope.save` writes `.mentat/fas.json` with `claims: []` and `surfaces: []`, and one record per obligation:
+```
+{id: requirement_id (given, else uuid5(UUID(workspaceId), obligation.id)), area: "functional",
+ statement: <verbatim>, origin: "intended", spec_path: notes_path, status: "unattempted",
+ citations: [{path: source, revision: sourceHead, source: "lines A-B, blob <git blob sha at sourceHead>"}]}
+```
+- For each of the six areas that no obligation covers, it adds a placeholder: `{id: uuid5(UUID(workspaceId), "area:" + area), area, statement: "No <area> requirement is stated in the approved scope; this area is unknown.", origin: "uncertain", spec_path: notes_path, status: "unattempted", citations: []}`.
+- `spec_path` of every record is `notes_path`. `spec.md` holds one `<!-- mentat:requirement-id=<uuid>; area=<area> -->` block per record.
+- The statement must occur exactly once in the source file at `sourceHead`. The line range comes from that match. Zero or several matches is an `invalid` result.
+
+**Decision kinds (S1)**
+
+| Kind | Subject params | Choices | Notes |
+| --- | --- | --- | --- |
+| `scope.approval` | `workspaceId` | `approve` | Gate A. Stored with no `reason`. |
+| `rule.decision` | `auditId`, `obligationId` | `approve`, `suggest`, `unresolved` | Gate B. `action` is the choice. |
+
+**`scope.approval` subject:** `{workspaceId, copy, revision, scopeDigest, fasDigest, workspaceDigest, imageId}`, computed by `scope.approval_subject(state, workspaceId)`:
+- `revision` is the copy HEAD. `scopeDigest` is the sha256 of the `scope.json` bytes. `fasDigest` and `workspaceDigest` are the sha256 of the bytes of `HEAD:.mentat/fas.json` and `HEAD:.mentat/workspace.json`. `imageId` is `runner.image`.
+- It refuses when the copy is dirty, when the manifest's `source_revision` is not HEAD, when the image is unpinned, or when `load_scope` fails.
+- Any edit changes `revision` or `scopeDigest`, so an earlier approval no longer matches. No explicit invalidation is needed.
+
+**`rule.decision` subject:** `{auditId, obligationId, compositionDigest}`, where `compositionDigest` is the sha256 of the `composition.json` bytes.
+
+**Chain rules.** These apply to the writer and to readers, in addition to the M1 rules:
+- `scope.approval` is allowed once per `subjectDigest`. A second is `conflict` ("Scope is already approved").
+- `rule.decision` is keyed by `(auditId, obligationId)`. It is allowed when the key has no entry, or when its last entry is `unresolved`. Anything else is `conflict`.
+- `reason` is at most 2000 characters. A `rule.decision` entry always carries `reason`, and it is `""` when none was given. `suggest` requires a non-blank reason.
+- Request identity for both kinds is the kind, the subject, the choice and the reason.
+- `standing()` folds only `review` and `acceptance`, so neither new kind changes review or acceptance status.
+- `decision_store.append` writes `reason` for `review` and `rule.decision`.
+
+**Audit receipt (`receipt.json`):**
+```
+{version:1, auditId, workspaceId, copy, seconds, backend:"codex", createdAt,
+ approval:{requestId, entryDigest, subjectDigest}, subject:<scope.approval subject>,
+ status, pid?, pgid?, startedAt?, finishedAt?, cancelRequestedAt?, exitCode?, runDir?, compositionDigest?, error?}
+```
+`backend` is `codex` in S1. `pid` and `pgid` are used only for signalling, never to judge liveness.
+
+**Receipt states**
+
+| `status` | Meaning | Terminal |
+| --- | --- | --- |
+| `queued` | Reserved and spawned; the child has not yet taken `runner.lock`. | no |
+| `running` | The child holds `runner.lock` and is running. | no |
+| `cancel_requested` | A cancel was accepted and SIGINT was sent once. | no |
+| `completed` | Exit 0 or 3 with `composition.json` present, and the scope digest matches. | yes |
+| `failed` | Exit 2, a spawn failure, a scope changed after approval, or a scope digest mismatch. | yes |
+| `canceled` | Exit 130, or `KeyboardInterrupt`. | yes |
+| `interrupted` | The child exited without a final write. | yes |
+
+**Process model.**
+
+**Start (`audit.start`).**
+1. A replay of an existing `auditId` is checked before preflight. If `{workspaceId, seconds}` match, it returns the current snapshot. Otherwise it is `conflict`.
+2. Preflight writes nothing on failure. It checks, in order: the workspace exists (`not_found`); no runner-kind operation (`runner.start`, `runner.stop`, `runner.image.build`, `workspace.create`) is in progress (`conflict`, "Wait for the runner operation to finish"); `approval_subject` holds and a `scope.approval` entry matches it (`invalid_request`, "Approve the current scope at Gate A"); `worker_docker.runner_ready(config)` passes (`invalid_request`, with `next`); `codex_status()["ready"]` is true (`invalid_request`, with `next` from `colima.RunnerError`).
+3. Under `STATE/audits/.lock`, a copy that already has a `queued`, `running` or `cancel_requested` audit is `conflict` ("An audit is already active for this copy"). Then it creates `audits/<aid>/`, creates and locks `owner.lock`, and writes the receipt as `queued`. A concurrent start that loses this reservation returns the winner's snapshot or `conflict`, by the same comparison as step 1.
+4. It spawns the child with `Popen([sys.executable, "-I", "-m", "mentat.audit_run", "--state", STATE, "--owner-fd", N, auditId], cwd=copy, start_new_session=True, stdin=DEVNULL, stdout=run.log, stderr=run.log, pass_fds=(owner_fd,), env={PATH, HOME, TMPDIR, LANG} plus CODEX_HOME, DOCKER_CONFIG, DOCKER_HOST and XDG_* when set, and never API keys or tokens)`, so the child sees the same Codex and Docker settings as preflight. The child is not `mentat audit _run`, so the journal writer stays out of its import closure.
+5. Under `receipt.lock`, it writes `pid` and `pgid`, then closes the parent's copy of the owner descriptor. The child keeps the lock, because a flock belongs to the open file description.
+6. A spawn failure writes `failed`.
+
+**Child (`mentat.audit_run`).**
+1. It emits `phase waiting_for_runner`, takes `flock(runner.lock)` (blocking) and writes `running` with `startedAt`.
+2. It recomputes `approval_subject`. If the result differs from `receipt.subject`, it exits `failed` with "Scope changed after approval".
+3. It calls `local_command.run(STATE, cost_cap=None, seconds, backend="codex", open_report=False, audit_scope=STATE/workspaces/<wid>/scope.json, run_id="audit-<aid>", progress=Progress(...))`.
+4. It maps the exit code:
+
+   | Exit code | Status |
+   | --- | --- |
+   | 0 or 3, with `composition.json` present | `completed` (3 is a time or plan limit) |
+   | 2 | `failed` |
+   | 130, or `KeyboardInterrupt` | `canceled` |
+
+5. On `completed`, it checks that `composition.scope_digest` equals `subject.scopeDigest`, and marks `failed` otherwise. It then writes `compositionDigest`, `runDir`, `exitCode` and `finishedAt`, and the final `usage` and `exit` events.
+
+**Cancel (`audit.cancel`).** The cancel first reconciles, as `audit.get` does. Then, under `receipt.lock`, for `queued` or `running` only, and only while `owner.lock` is held, it writes `cancel_requested`. Only a `running` audit is also sent `os.killpg(pgid, SIGINT)`, once; a `queued` child polls `runner.lock` without blocking, re-reads the receipt, and settles `canceled` without running. The child maps a `KeyboardInterrupt` anywhere to `canceled` and ignores SIGINT before its final writes. A repeated cancel does not signal again, because a second SIGINT aborts hard. A terminal status returns the snapshot unchanged.
+
+**Reconcile (every `audit.get` and `audit.list`, and the runner guard).** For `queued`, `running` or `cancel_requested`, the bridge tries `flock(owner.lock, LOCK_EX|LOCK_NB)`. If that succeeds, the child is gone without a final write, and the status becomes `interrupted` with the error "Mentat stopped before the audit finished; start a new audit".
+
+**Survival.** The child runs in its own session, so restarts of the bridge or Duke do not affect it.
+
+**Runner guard.** While any audit is `queued`, `running` or `cancel_requested` (after reconcile), `runner.start`, `runner.stop`, `runner.image.build` and `workspace.create` are refused with `conflict`. The error object is `{code: "conflict", message: "An audit is active; cancel it or wait for it to finish before changing the runner"}`, with no `operationId`.
+
+**Events (`progress.jsonl`).** Each line is `{"seq": n, "at": iso8601Z, "type": ...}`. `seq` starts at 1 and increases by one per line.
+
+| `type` | Fields |
+| --- | --- |
+| `phase` | `name`: `waiting_for_runner`, `preflight`, `snapshot`, `session`, `report` or `finished` |
+| `job` | `jobId`, `kind`, `role`, `loop`, `item`, `status` (`queued`, `running`, `succeeded`, `failed`, `retrying` or `stale`), `attempt` |
+| `usage` | `tokens`, `calls`, `failed`, `elapsedSeconds`, `limitSeconds`, `spent`, `cap` (`spent` and `cap` are null on Codex) |
+| `exit` | `code`, `status`, `stop` (null, or `"time or plan limit"`, `"interrupted"` or `"failed"`) |
+| `truncated` | Written once, as the 20,000th line. After it, only `usage` and `exit` are written. |
+
+Job events come from `Progress.attach(store, meter)`, which reads store events every 1 s and maps them to job statuses (`job_enqueued` to queued, `job_claimed` to running, `job_finished` to its own status, and so on). A `usage` event is written every 5 s from the meter.
+
+**Snapshot (`audit.get`, `audit.start`, `audit.cancel`).** The snapshot is folded from the receipt and `progress.jsonl`:
+- `phase` is the latest phase name, or null before the first one.
+- `jobs` holds the latest status per `jobId`, at most 500 entries.
+- `usage` is the latest usage event without its `type`, `seq` and `at` fields, or null before the first.
+- `exit` is the `exit` event, when one exists.
+- `logTail` is the last 4 KiB of `run.log`, only when the status is `failed` or `interrupted`.
+
+**Bridge methods.** Each method below is added to the wire.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `workspace.create` | `operationId`, `repo` (absolute), `template` (`rust`, `python` or `node`) | `{operationId}` |
+| `workspace.get` | `workspaceId` | the record plus `{head, clean, imageId}` |
+| `workspace.list` | optional `repo` (absolute) | `{workspaces, creating}` |
+| `scope.get` | `workspaceId` | `{status, summary?, plan?, manifest?, scopeDigest?, revision?, fas?, approval, detail?}` |
+| `scope.save` | `workspaceId`, `summary`, `plan`, `manifest` | `{status:"saved", scopeDigest, revision, committed, fas, subjectDigest}` or `{status:"invalid", errors}` |
+| `audit.start` | `auditId`, `workspaceId`, optional `seconds` | audit snapshot |
+| `audit.get` | `auditId` | audit snapshot |
+| `audit.events` | `auditId`, optional `after`, optional `limit` | `{events, next, done}` |
+| `audit.cancel` | `auditId` | audit snapshot |
+| `audit.result` | `auditId` | the result below |
+| `audit.list` | `workspaceId` | `{audits}` |
+| `decision.prepare` | amended: `scope.approval` and `rule.decision` params below; contract kinds unchanged | `DecisionReview`, or `{entry}` on replay |
+
+**`workspace.create`** is an operation, so it uses receipts, `operation.get` and `operation.updated`. Its binding is `{kind, state, repo (realpath), template}`. Replaying the same `operationId` returns its snapshot. A different binding is `invalid_request`, as in M1.
+- It is added to `_RUNNER_KINDS`. It cannot be cancelled, it gates the runner changes listed under the runner guard, and it appears as `operations.image` (`{operationId, repo}`) in `system.status`.
+- Refused before an operation exists, with `invalid_request` and nothing written: the repo has no commits, or the repo is inside STATE or the copies root, or contains either.
+- If the runner is not ready, the operation ends `failed` with `error` and `next`.
+- Its result is `{workspaceId, copy, sourceRepo, sourceHead, branch, head, imageId, dockerfileSha256, logTail}`.
+- It builds the copy in `<STATE>-copies/.<wid>.partial/`, renames the directory to `<STATE>-copies/<wid>/`, and only then writes `record.json`. A failure leaves no final directory and no record. The source repo is never written.
+
+**`workspace.get`** returns the record, with `head` (the copy HEAD), `clean` (no uncommitted or untracked changes) and `imageId` (the `runner.image` in HEAD's `.mentat/workspace.json`, or null when unpinned). `not_found` for an unknown workspace.
+
+**`workspace.list`** returns `workspaces`, the records newest first, filtered by `sourceRepo` when `repo` is given. `creating` lists the running `workspace.create` operations as `{operationId, repo}`.
+
+**`scope.get`** returns:
+- `status`: `empty` (no `scope.json`), `saved`, or `stale` (the copy is dirty, or `source_revision` is not HEAD). When stale, `detail` names the next action.
+- `manifest`: the stored `scope.json` without `source_revision`, with `requirement_id` on every obligation.
+- `fas`: `{records, areas}` counts from HEAD's `.mentat/fas.json`.
+- `approval`: `{status, subject?, subjectDigest?, entry?}`. `status` is `approved` (a `scope.approval` entry matches; `entry` is included), `needs-approval`, or `unavailable` (`approval_subject` refuses; `detail` says why).
+
+**`scope.save`**
+- `summary` is 1–500 characters on one line. `plan` is 1–32 argv lists that satisfy the `validate_config` rules. `manifest` is audit-scope v1 without `source_revision`. `requirement_id` is optional; when absent it is the uuid5 used for its FAS record, so the stored manifest always has one. `notes_path` is required.
+- A param that fails these checks is `invalid_request`, as is a dirty copy.
+- Validation runs in this order and writes nothing on failure: (1) `load_scope` against the current HEAD; (2) the verbatim search; (3) `validate_specification` on a temporary directory. Any failure returns `{status:"invalid", errors}`.
+- On success it writes the seeded FAS and `spec.md`, commits when any bytes changed, and writes `scope.json` with `source_revision` set to the new HEAD, re-checked by `load_scope`.
+- It has no `requestId` and is idempotent by content. An identical save makes no commit and returns the same `scopeDigest`, with `committed: false`.
+
+**`audit.start`**
+- `seconds` is an integer from 60 to 3600, default 1800. A boolean is `invalid_request`.
+- A runner or Codex preflight failure is `invalid_request` with `next`. The `auditId` may be retried, because nothing was written.
+- The result is the snapshot, normally `queued`.
+
+**`audit.get`** returns the snapshot: `{auditId, workspaceId, status, createdAt, startedAt?, finishedAt?, seconds, phase, jobs, usage, exit?, exitCode?, compositionDigest?, error?, logTail?, approval}`. It reconciles first. `not_found` for an unknown audit.
+
+**`audit.events`** returns the events with `seq` greater than `after` (default 0), at most `limit` (1–1000, default 1000). `next` is the last returned `seq`, or `after` when none is returned. `done` is true when the status is terminal and no event follows `next`. `not_found` for an unknown audit.
+
+**`audit.cancel`** returns the snapshot, and is idempotent (see Cancel above). `not_found` for an unknown audit.
+
+**`audit.result`** returns:
+```
+{auditId, compositionDigest, scopeDigest, sourceRevision, checkpoint, exitCode,
+ rules: [{obligationId, requirementId, statement, source, components, status, gaps, checks, decision}]}
+```
+- `status` is `pass`, `violation` or `incomplete`. `gaps` and `checks` (`[{command, status}]`) come from `composition.json`.
+- `decision` is `{status, entry?}`. `status` is `none`, or the choice of the latest `rule.decision` entry for `(auditId, obligationId)`; `entry` is that entry.
+- `invalid_request` ("No results yet") when `composition.json` is absent. `not_found` for an unknown audit.
+
+**`audit.list`** returns `{audits}`, summaries of the workspace's audits newest first, at most 100 and reconciled as in `audit.get`. A summary is the snapshot without `phase`, `jobs`, `usage`, `exit` and `logTail`, so the response stays within the message limit. `audit.result` reads statements from the run's own `audit-scope.json`, whose digest must equal the composition's `scope_digest`. `not_found` for an unknown workspace.
+
+**`decision.prepare` (S1 kinds).** Params are strict per kind. `contract.approval`, `acceptance` and `review` are unchanged.
+- `scope.approval`: `{kind, workspaceId, requestId}`. The result is a `DecisionReview` with `choice: "approve"` and `detail: "Approve the audit scope for this copy"`. Its `artifacts` are, in order: the manifest as pretty JSON (path `audit-scope.json`), `.mentat/fas.json`, `.mentat/workspace.json`, and the `notes_path` spec file. `files` is `[]`. Refused with `invalid_request` when `approval_subject` refuses, and with `conflict` ("Scope is already approved") when the subject already has an approval.
+- `rule.decision`: `{kind, auditId, obligationId, action, reason?, requestId}`, where `action` is `approve`, `suggest` or `unresolved`. The result is a `DecisionReview` with `detail: "Record the decision for this rule of the completed audit"`, and `artifacts` and `files` both `[]`. Refused with `not_found` for an unknown audit, and with `invalid_request` when the audit is not `completed`, the obligation is not in the composition, `suggest` has a blank reason, or the reason is over 2000 characters.
+- Both kinds replay as in M1: a `requestId` with an entry of identical identity returns `{entry}`; otherwise `conflict`.
+- `decision.commit` revalidates by rebuilding the subject from the pending one. Any difference is `stale`.
+
+**Notifications.** The only notification is still `operation.updated`. Audits are polled, and no new notification is added.
+
+**Verification.** The S1 examples in `tests/fixtures/duke-bridge-v2.json` are valid requests and responses. Their digests are real: `subjectDigest` is the sha256 of the canonical JSON of `subject`, and `digest` is `mentat.decisions.digest_of(entry)`. The fixture's method list must equal `METHODS`.

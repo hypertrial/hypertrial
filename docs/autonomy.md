@@ -109,17 +109,28 @@ Known limitations of the Codex backend:
 
 ## Module-scoped local Audit
 
-Run `mentat check --audit-scope PATH` from a clean Git checkout to use a
-reviewed module scope. The manifest selects source groups and native
-obligations. Mentat still inventories the whole repository and reports
-unexamined paths. The flag is optional.
+Module-scoped Audit runs on a workspace: a copy of a repository, made by
+`mentat workspace create`, with its runner image pinned. Save the scope as a
+JSON object with `summary`, `plan` and `manifest`, approve it in a terminal,
+then start the audit and read its result:
+
+```sh
+uv run --locked mentat workspace create /absolute/path/to/application --template rust
+uv run --locked mentat scope save WID FORM.json
+uv run --locked mentat scope approve WID
+uv run --locked mentat audit start WID --wait
+uv run --locked mentat audit result AID
+```
+
+The manifest selects source groups and native obligations. Mentat still
+inventories the whole repository and reports unexamined paths. Any change to a
+saved scope needs a new approval. Record a decision for each rule of a
+completed audit with `mentat rule decide AID OBLIGATION approve|suggest|unresolved`.
 
 Set the manifest's `notes_path` to an OpenSpec capability document when
 generation needs to record observations separately from a pinned contract.
 The approved source is read-only throughout the run. Mentat checks the
 configured destination and pinned source contents before starting the audit.
-Use `--whole-repo` with the same manifest to keep its contracts, notes,
-and checks while using standard repository-wide source selection.
 
 The private run directory contains `audit-scope.json` and
 `composition.json`. Read the obligations in `composition.json` for

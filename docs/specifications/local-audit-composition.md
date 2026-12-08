@@ -2,7 +2,7 @@
 
 ## Intended behavior
 
-`mentat check --audit-scope PATH` accepts a reviewed JSON manifest for a clean, pinned source checkout. The manifest groups tracked regular files into components and records obligations, their source files, dependencies, and commands drawn from the existing configured checks. Scope controls which source groups Mentat works through. The accepted FAS continues to account for the whole repository, including unexamined paths.
+`mentat scope save` accepts a reviewed JSON manifest for a workspace: a clean, pinned copy of a source checkout. `mentat audit start` runs it. The manifest groups tracked regular files into components and records obligations, their source files, dependencies, and commands drawn from the existing configured checks. Scope controls which source groups Mentat works through. The accepted FAS continues to account for the whole repository, including unexamined paths.
 
 The local run pins the manifest and ordered check plan. It retains `composition.json` alongside the ordinary report. Each outcome is scoped to the named obligation and the latest accepted checkpoint. A boundary obligation depends on current component evidence and its own configured check. An incomplete dependency or absent or stale check leaves an inconclusive outcome. A failed check is a reproducible native violation only when its result matches a registered exit code and exact witness line. Other failures remain inconclusive for that obligation. The report retains evidence IDs for inspection without copying application output or treating model proofs as native execution evidence.
 
@@ -53,11 +53,9 @@ and verifies the snapshot contains the pinned approved Git bytes. Proposals
 preserve those files, and Mentat compares the approved bytes again at the
 accepted checkpoint before granting credit.
 
-Use the same manifest with `--whole-repo` to register the same obligations,
-notes destination and check plan while retaining standard source selection.
-Record the selection mode with the run so it remains distinguishable during
-resume and comparison. Existing manifests and unregistered Audit runs keep
-their default behavior.
+Each run records its selection mode (`scoped`) in `composition.json`, so it
+remains distinguishable during resume and comparison. Whole-repository
+selection is not exposed by the CLI in S1; it returns with local trial.
 
 The `expression` pilot pins `docs/contract.md` and checks three concrete cases
 drawn from R2, Evaluation and EXPR-002. In isolated checkouts verify that adding
@@ -68,10 +66,10 @@ matched whole-repo and scoped results separately from token savings.
 
 ## Compare retained runs
 
-Run the arms in separate clean checkouts of the same revision. Pass the same
-manifest and `--keep-snapshot` to both. Use `mentat check --audit-scope PATH
---whole-repo --keep-snapshot` for the whole-repository arm and `mentat check
---audit-scope PATH --keep-snapshot` for the scoped arm. Keep the Mentat build,
+Run the arms in separate clean workspaces of the same revision, with the same
+manifest. The scoped arm is `mentat audit start WID --wait` on a workspace whose
+scope is approved. The whole-repository arm has no CLI command in S1, so compare
+against retained run directories from an earlier build. Keep the Mentat build,
 backend, model, check plan, and time limit matched.
 
 Use the comparator on the retained private run directories. Supply

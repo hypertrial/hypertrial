@@ -19,7 +19,15 @@ from .canonical import decode_json, digest, json_bytes
 APPROVAL = "contract.approval"
 ACCEPTANCE = "acceptance"
 REVIEW = "review"
-CHOICES = {APPROVAL: ("approve",), ACCEPTANCE: ("accept",), REVIEW: ("reject", "defer", "resume")}
+SCOPE_APPROVAL = "scope.approval"
+RULE_DECISION = "rule.decision"
+CHOICES = {
+    APPROVAL: ("approve",),
+    ACCEPTANCE: ("accept",),
+    REVIEW: ("reject", "defer", "resume"),
+    SCOPE_APPROVAL: ("approve",),
+    RULE_DECISION: ("approve", "suggest", "unresolved"),
+}
 ACTORS = frozenset({"cli_tty", "duke_local_operator"})
 GENESIS = "0" * 64
 JOURNAL = "journal.jsonl"
@@ -30,6 +38,19 @@ _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _EVALUATION_KEYS = {"runId", "manifest", "revision", "scope", "approval"}
 _BASE_KEYS = {"seq", "prev", "at", "kind", "subject", "subjectDigest", "choice", "requestId", "actor", "digest"}
 _REVIEW_STATE = {"reject": "reject", "defer": "defer", "resume": "pending"}
+_ABSOLUTE_PATH = re.compile(r"/[^\x00]*")
+_WORKSPACE_ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
+_AUDIT_ID = re.compile(r"[a-f0-9]{32}")
+_IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+_OBLIGATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+_SCOPE_APPROVAL_PATTERNS = {
+    "workspaceId": _WORKSPACE_ID, "copy": _ABSOLUTE_PATH, "revision": _FULL_COMMIT, "scopeDigest": _SHA256,
+    "fasDigest": _SHA256, "workspaceDigest": _SHA256, "imageId": _IMAGE_ID,
+}
+_RULE_DECISION_PATTERNS = {"auditId": _AUDIT_ID, "obligationId": _OBLIGATION_ID, "compositionDigest": _SHA256}
+# Kinds whose entry carries a reason, and the (kind, choice) pairs that need a non-blank one.
+_REASON_KINDS = {REVIEW, RULE_DECISION}
+_NEEDS_REASON = {(REVIEW, "reject"), (REVIEW, "defer"), (RULE_DECISION, "suggest")}
 
 
 class DecisionError(ValueError):
@@ -61,6 +82,13 @@ def _scope_ok(scope) -> bool:
     )
 
 
+def _matches(value, patterns: dict) -> bool:
+    """True when value is a dict with exactly the keys of patterns and each value is a string that fully matches."""
+    return (isinstance(value, dict) and set(value) == set(patterns)
+            and all(isinstance(value[key], str) and pattern.fullmatch(value[key]) is not None
+                    for key, pattern in patterns.items()))
+
+
 def _check_subject(kind: str, subject) -> None:
     if kind == APPROVAL:
         # The subject is the approval payload (records.Approval) for one project scope.
@@ -69,6 +97,14 @@ def _check_subject(kind: str, subject) -> None:
         records.check(records.Approval, subject)
         if not _scope_ok({key: subject[key] for key in _SCOPE_KEYS}):
             raise ValueError("invalid approval scope")
+        return
+    if kind == SCOPE_APPROVAL:
+        if not _matches(subject, _SCOPE_APPROVAL_PATTERNS):
+            raise ValueError("invalid scope approval subject")
+        return
+    if kind == RULE_DECISION:
+        if not _matches(subject, _RULE_DECISION_PATTERNS):
+            raise ValueError("invalid rule decision subject")
         return
     # Candidate subjects are the reviewed evaluation of one saved run under one approval.
     if not isinstance(subject, dict) or set(subject) != _EVALUATION_KEYS:
@@ -96,7 +132,7 @@ def parse(line: bytes) -> dict:
     kind, choice = entry.get("kind"), entry.get("choice")
     if kind not in CHOICES or choice not in CHOICES[kind]:
         raise ValueError("unknown kind or choice")
-    if set(entry) != _BASE_KEYS | ({"reason"} if kind == REVIEW else set()):
+    if set(entry) != _BASE_KEYS | ({"reason"} if kind in _REASON_KINDS else set()):
         raise ValueError("unexpected entry keys")
     if type(entry["seq"]) is not int or not isinstance(entry["prev"], str):
         raise ValueError("invalid sequence or previous hash")
@@ -111,11 +147,11 @@ def parse(line: bytes) -> dict:
         raise ValueError("subject digest mismatch")
     if entry["digest"] != digest_of(entry):
         raise ValueError("entry digest mismatch")
-    if kind == REVIEW:
+    if kind in _REASON_KINDS:
         reason = entry["reason"]
         if (not isinstance(reason, str) or len(reason) > 2000 or "\x00" in reason
-                or (choice != "resume" and not reason.strip())):
-            raise ValueError("invalid review reason")
+                or ((kind, choice) in _NEEDS_REASON and not reason.strip())):
+            raise ValueError("invalid reason")
     return entry
 
 
@@ -148,6 +184,8 @@ class Chain:
         self.prev = GENESIS
         self.request_ids = set()
         self.approved_scopes = set()
+        self.scope_approvals = set()
+        self.rule_choices = {}  # the latest choice for each (auditId, obligationId)
         self.states = {}
 
     def check(self, entry: dict) -> None:
@@ -163,6 +201,16 @@ class Chain:
             if scope in self.approved_scopes:
                 raise ValueError("Contract is already approved")
             self.approved_scopes.add(scope)
+        elif entry["kind"] == SCOPE_APPROVAL:
+            if entry["subjectDigest"] in self.scope_approvals:
+                raise ValueError("Scope is already approved")
+            self.scope_approvals.add(entry["subjectDigest"])
+        elif entry["kind"] == RULE_DECISION:
+            key = (entry["subject"]["auditId"], entry["subject"]["obligationId"])
+            last = self.rule_choices.get(key)
+            if last not in (None, "unresolved"):
+                raise ValueError("Rule already has a decision")
+            self.rule_choices[key] = entry["choice"]
         else:
             state = self.states.setdefault(entry["subjectDigest"], _fresh())
             if not _allowed(state, entry["kind"], entry["choice"]):
@@ -202,12 +250,14 @@ def find(entries: list[dict], request_id: str) -> dict | None:
     return next((entry for entry in entries if entry["requestId"] == request_id), None)
 
 
-def request_identity(kind: str, scope: dict, run_id: str | None, choice: str, reason: str | None) -> tuple:
+def request_identity(kind: str, subject: dict, run_id: str | None, choice: str, reason: str | None) -> tuple:
     """What a repeated requestId must match. An approval's approved_at is time, not identity."""
-    return (kind, scope, run_id, choice, reason)
+    return (kind, subject, run_id, choice, reason)
 
 
 def subject_identity(kind: str, subject: dict, choice: str, reason: str | None) -> tuple:
+    if kind in (SCOPE_APPROVAL, RULE_DECISION):
+        return request_identity(kind, subject, None, choice, reason)
     scope = {key: subject[key] for key in _SCOPE_KEYS} if kind == APPROVAL else subject["scope"]
     return request_identity(kind, scope, subject.get("runId"), choice, reason)
 
@@ -217,7 +267,7 @@ def standing(entries: list[dict], subject: dict) -> dict:
     key = digest(json_bytes(subject))
     state = _fresh()
     for entry in entries:
-        if entry["kind"] != APPROVAL and entry["subjectDigest"] == key:
+        if entry["kind"] in (REVIEW, ACCEPTANCE) and entry["subjectDigest"] == key:
             _advance(state, entry)
     return state
 

@@ -151,7 +151,8 @@ def build(repo: Path, rev: str) -> dict:
             )
         log = (out + err)[-_LOG_TAIL:].decode("utf-8", "replace")
         if code:
-            raise ValueError(f"image build failed:\n{log}")
+            # Operation errors keep only their first 1000 characters, and the cause is at the end of the log.
+            raise ValueError(f"image build failed:\n{log[-900:]}")
         image_id = iidfile.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise ValueError("build did not report an image ID")

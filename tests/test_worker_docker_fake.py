@@ -272,3 +272,14 @@ def test_image_probe_carries_the_worker_labels_so_a_timed_out_probe_is_swept(rep
     labels = [probe[i + 1] for i, arg in enumerate(probe) if arg == "--label"]
     assert f"org.hypertrial.mentat.owner_pid={os.getpid()}" in labels
     assert any(label.startswith("org.hypertrial.mentat.worker=") for label in labels)
+
+
+def test_image_build_failure_keeps_the_end_of_the_log(repo, monkeypatch):
+    # Bridge operation errors keep their first 1000 characters; the build's cause is the last log line.
+    (repo / ".mentat").mkdir()
+    (repo / image.DOCKERFILE).write_text(image.TEMPLATES["python"], encoding="utf-8")
+    rev = commit(repo)
+    monkeypatch.setattr(image, "docker", lambda *a, **k: (1, b"", b"#6 CACHED\n" * 5000 + b"ERROR: uv.lock not found"))
+    with pytest.raises(ValueError) as failed:
+        image.build(repo, rev)
+    assert len(str(failed.value)) < 1000 and str(failed.value).endswith("ERROR: uv.lock not found")
