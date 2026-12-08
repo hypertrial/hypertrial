@@ -2,7 +2,7 @@
 
 Source: [Hypertrial — Mentat](https://app.notion.com/p/Hypertrial-Mentat-419fbf156f898000ae6cf59282e35137), versioned baseline read 2026-11-23. Later source changes are proposals, not silent specification updates.
 
-Accepted amendment, 2026-11-24: the independent AI Cockpit owns all presentation; Mentat is a headless assurance engine. This explicitly revises the earlier in-engine live UI placement. See [the product decision](decisions/headless-engine.md) and [local integration v1](integration-v1.md).
+Accepted amendment, 2026-11-24: the independent AI Cockpit owns all presentation; Mentat is a headless assurance engine. This explicitly revises the earlier in-engine live UI placement. See [the product decision](decisions/headless-engine.md) and the [Duke bridge](specifications/duke-bridge-v2.md).
 
 Mentat continuously specifies, verifies, and improves an application during an active coding session. Humans can monitor it through the independent Duke and may provide optional feedback; no human approval is a required loop transition. Unresolved intent and unavailable capabilities are reported while independent useful work continues. Session limits, permissions, and configured automated controls remain enforced.
 

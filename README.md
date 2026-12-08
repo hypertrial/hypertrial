@@ -2,7 +2,7 @@
 
 The development checkout is adding session-scoped, agent-operated specification,
 verification, and improvement loops as a headless assurance engine. An independent
-Duke owns presentation; Mentat exposes a [versioned local JSON integration](docs/integration-v1.md). See the
+Duke owns presentation; Mentat exposes a [versioned bridge](docs/specifications/duke-bridge-v2.md). See the
 [autonomous workflow](docs/autonomy.md), [versioned product vision](docs/vision.md),
 and [implementation readiness gate](docs/implementation-plan.md). Formal results
 retain their stated assumptions and implementation boundaries; unsupported and
@@ -78,7 +78,7 @@ PASSING_RUN='paste the passing run ID'
 mentat --state "$STATE" accept "$PASSING_RUN" --repo "$DEMO" --base "$BASE"
 ```
 
-Development checkouts use machine-readable evidence and the [headless integration contract](docs/integration-v1.md). The former HTML/UI/report commands have been removed; historical evidence stays intact. These development interfaces are not part of the v0.1.2 tag used above.
+Development checkouts use machine-readable evidence and the [Duke bridge contract](docs/specifications/duke-bridge-v2.md). The former HTML/UI/report commands have been removed; historical evidence stays intact. These development interfaces are not part of the v0.1.2 tag used above.
 
 Duke uses the separate [project verification bridge v2](docs/specifications/duke-bridge-v2.md) for approved contracts, Git candidate verification, evidence and operator decisions. Duke starts the in-tree Mentat by default, and the bridge refuses any Mentat whose identity differs from that build. The bridge runs as `mentat --state PATH bridge --stdio` over a private subprocess connection.
 

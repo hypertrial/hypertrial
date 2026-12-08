@@ -1593,11 +1593,6 @@
       "requirement_ids": []
     },
     {
-      "path": "docs/integration-v1.md",
-      "status": "unexamined",
-      "requirement_ids": []
-    },
-    {
       "path": "src/mentat/autonomy_integration.py",
       "status": "unexamined",
       "requirement_ids": []
