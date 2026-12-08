@@ -517,6 +517,11 @@ class Coordinator:
                 for future in pending:
                     future.add_done_callback(release_when_finished)
 
+    def wait_idle(self, timeout: float) -> bool:
+        """Wait up to timeout seconds for the worker tasks that outlived run(). True when none is still running."""
+        _, pending = wait(self._pending_tasks, timeout=timeout)
+        return not pending
+
     def run(self, *, resume: str | None = None, spec_surface: str | None = None) -> dict:
         with self._exclusive():
             if resume and spec_surface is not None:

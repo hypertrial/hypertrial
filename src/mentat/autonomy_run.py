@@ -27,7 +27,8 @@ from .worker_docker import DockerWorker, runner_ready
 RUN_ID = re.compile(r"[a-f0-9]{32}")
 ACTIVE = audit_run.ACTIVE
 TERMINAL = audit_run.TERMINAL
-SETTLED = frozenset({"completed", "invalidated"})  # session statuses that a stop does not pause
+SETTLED = frozenset({"completed", "blocked", "invalidated"})  # session statuses that a stop does not pause
+WORKER_WAIT_SECONDS = 60  # how long the child waits for the Coordinator's worker tasks before it releases the runner
 _INTERNAL = ("version", "pid", "pgid", "queueSeq", "cancelRequestedAt")
 _PROGRESS = ("phase", "jobs", "usage", "exit", "logTail", "queuePosition")
 INTERRUPTED = "Mentat stopped before the run finished; resume the session"
@@ -35,6 +36,7 @@ HEAD_MOVED = "The repository changed after the run was queued; start again"
 INVALIDATED = "The session is invalidated; start a new session"
 UNMETERED = "A model call could not be metered; spend may be understated"
 UNEXPECTED = "The run stopped unexpectedly"
+UNCONFIRMED = "Worker termination could not be confirmed; inspect the worker before starting another run"
 
 
 def directory(state: Path, rid: str) -> Path:
@@ -150,9 +152,12 @@ def _pause(store: Store, session: str | None, status: str | None) -> str | None:
 
 
 def _outcome(path: Path, store: Store, session: str | None, meter: local_command.CostCap,
-             timed_out: bool) -> tuple[str, int, dict]:
-    """The run's status, exit code and receipt fields once the Coordinator has returned or was interrupted."""
+             timed_out: bool, idle: bool) -> tuple[str, int, dict]:
+    """The run's status, exit code and receipt fields once the Coordinator has returned or was interrupted. idle is False
+    when its worker tasks were still running after their wait."""
     current = store.session(session)["status"] if session is not None else None
+    if not idle:
+        return "failed", 2, {"error": UNCONFIRMED, "sessionStatus": _pause(store, session, current)}
     if _receipt(path)["status"] == "cancel_requested":
         return "canceled", 130, {"stop": "interrupted", "sessionStatus": _pause(store, session, current)}
     if meter.unmetered:
@@ -191,7 +196,8 @@ def _session(state: Path, path: Path, receipt: dict, progress: audit_run.Progres
         pass
     finally:
         timer.cancel()
-    return _outcome(path, store, coordinator.session_id, meter, timed_out.is_set())
+        idle = coordinator.wait_idle(WORKER_WAIT_SECONDS)  # the runner ticket is released only after the workers exit
+    return _outcome(path, store, coordinator.session_id, meter, timed_out.is_set(), idle)
 
 
 def _execute(state: Path, path: Path, receipt: dict, progress: audit_run.Progress,

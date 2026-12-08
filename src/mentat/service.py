@@ -77,6 +77,7 @@ _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId"),
            INTENT_ANSWER: ("auditId", "questionId")}
 _CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME", "DOCKER_CONFIG", "DOCKER_HOST")
+_AUTONOMY_ENV = (*_CHILD_ENV, "SSH_AUTH_SOCK")  # git push and the controller-private merge authenticate over SSH
 _CHILD_ENV_PREFIX = "XDG_"  # the XDG base directories, which Codex reads
 _DETAIL = {
     APPROVAL: "Approve the reviewed contract and execution scope",
@@ -827,10 +828,11 @@ def _spawn_failed(receipt: dict) -> None:
     receipt.update(status="failed", finishedAt=evidence.now(), error=f"The {what} process could not be started")
 
 
-def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child) -> None:
-    """Start the child for the run directory path, in its own session, holding owner.lock, and record its process group."""
+def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child, env_keys: tuple[str, ...]) -> None:
+    """Start the child for the run directory path, in its own session, holding owner.lock, and record its process group.
+    The child's environment is the variables named in env_keys, and the XDG ones."""
     env = {key: value for key, value in os.environ.items()
-           if key in _CHILD_ENV or key.startswith(_CHILD_ENV_PREFIX)}
+           if key in env_keys or key.startswith(_CHILD_ENV_PREFIX)}
     try:
         with (path / "run.log").open("ab") as log:
             proc = subprocess.Popen(
@@ -940,7 +942,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
                 "againOf": again_of, "ownerContextDigest": digest(context),
             }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock), context)
         try:
-            _spawn(state, audits / aid, info["copy"], owner, child)
+            _spawn(state, audits / aid, info["copy"], owner, child, _CHILD_ENV)
         finally:
             os.close(owner)
     return audit_run.get(state, aid)
@@ -1043,7 +1045,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
             reserved = list(zip(missing, paths, owners, strict=True))
         try:
             for case, path, owner in reserved:
-                _spawn(state, path, subjects[case["slot"]]["copy"], owner, child)
+                _spawn(state, path, subjects[case["slot"]]["copy"], owner, child, _CHILD_ENV)
         finally:
             for _, _, owner in reserved:
                 os.close(owner)
@@ -1272,10 +1274,10 @@ def autonomy_start(state: Path, rid: str, repo: Path, *, session: str | None = N
                        "specSurface": spec_surface, "seconds": seconds, "backend": backend, "costCap": cost_cap,
                        "head": head, "createdAt": evidence.now(), "status": "queued"}
             owner = _reserve(path, receipt, lambda owner_lock: runqueue.enqueue("autonomy", rid, state, str(repo), owner_lock), None)
-    try:
-        _spawn(state, path, repo, owner, child)
-    finally:
-        os.close(owner)
+        try:
+            _spawn(state, path, repo, owner, child, _AUTONOMY_ENV)
+        finally:
+            os.close(owner)
     return autonomy_run.get(state, rid)
 
 
