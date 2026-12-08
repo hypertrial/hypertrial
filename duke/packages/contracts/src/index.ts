@@ -391,6 +391,10 @@ export const openspecDraftSchema = z.object({ schema_version: z.literal(1), stat
 const evidencePinSchema = z.object({ runId: runIdSchema, base: revisionSchema, revision: revisionSchema, contractDigest: sha256Schema }).strict();
 export const evidenceCompareParamsSchema = z.object({ repo: absolutePathSchema, before: evidencePinSchema, after: evidencePinSchema, acrossContracts: z.boolean().optional() }).strict();
 export const evidenceCompareResultSchema = z.object({ mode: z.string(), status: z.string(), before: projectedRun, after: projectedRun, scopeDifferences: z.array(z.string()), environmentChanged: z.boolean(), inputChanges: z.record(z.string(), z.string()).optional(), claims: z.array(z.object({ id: z.string(), statement: z.string().optional(), definition: z.string().optional(), checks: z.array(comparedCheck).optional(), before: comparedSide, after: comparedSide })), omissions: z.array(z.string()) });
+export type SpecCheckChange = z.infer<typeof specCheckChangeSchema>;
+export type SpecCheckDelta = z.infer<typeof specCheckDeltaSchema>;
+export type OpenspecDraftResult = z.infer<typeof openspecDraftSchema>;
+export type EvidenceVerifyResult = z.infer<typeof evidenceVerifyResultSchema>;
 // M9 autonomy runs and sessions. Params are strict; results and the notification are checked as Mentat returns them.
 const utf8 = new TextEncoder();
 const bytesAtMost = (limit: number) => (value: string) => utf8.encode(value).byteLength <= limit;

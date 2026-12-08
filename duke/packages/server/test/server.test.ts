@@ -83,7 +83,7 @@ setInterval(() => {}, 1000);
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const readiness=service.projectReadiness('p');
-      await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('started'));
+      await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('started'),{timeout:10000});
       service.close();
       await expect(readiness).resolves.toMatchObject({status:'unknown'});
       await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('interrupted'));

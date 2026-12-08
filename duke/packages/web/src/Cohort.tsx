@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import type { AuditBackend, AuditList, AuditPhase, CohortCase, CohortList, CohortResult, SystemStatus } from '@hypertrial/contracts';
+import type { AuditBackend, AuditList, AuditPhase, CohortCase, CohortList, CohortResult, EvidenceVerifyResult, SystemStatus } from '@hypertrial/contracts';
 import { post, request, RequestError } from './api';
 import { limits, newAuditId } from './AuditRun';
 import { RunLog } from './RunLog';
@@ -12,9 +12,7 @@ import './cohort.css';
 // or the import form when there is none or Import Another Cohort is chosen. Query keys: ['cohorts', workspaceId], ['cohort', cohortId].
 // EvidenceExport({campaignId} | {cohortId} | {taskId}) exports the evidence bundle, then shows its verify result.
 
-type EvidenceCheck = { name: 'files' | 'journal' | 'approved_scope' | 'gate_b' | 'inputs' | 'deviations' | 'run' | 'approved_contract' | 'decisions'; status: 'pass' | 'violation'; detail: string };
-type EvidenceVerify = { status: 'pass' | 'violation'; kind: 'run' | 'campaign' | 'cohort'; id: string; checks: EvidenceCheck[]; counts: { audits: number; entries: number; files: number } };
-type ExportResult = { downloadUrl: string; verify: EvidenceVerify };
+type ExportResult = { downloadUrl: string; verify: EvidenceVerifyResult };
 type ExportSubject = { campaignId: string } | { cohortId: string } | { taskId: string };
 
 const backends: { value: AuditBackend; label: string }[] = [{ value: 'codex', label: 'Codex (ChatGPT Plan)' }, { value: 'responses', label: 'OpenAI API Key' }];
@@ -23,7 +21,7 @@ const phaseLabels: Record<AuditPhase, string> = { waiting_for_runner: 'Waiting f
 const caseLabels: Record<CohortCase['status'], string> = { not_started: 'Not Started', queued: 'Queued', running: 'Running', cancel_requested: 'Canceling', completed: 'Completed', failed: 'Failed', canceled: 'Canceled', interrupted: 'Interrupted', skipped: 'Skipped' };
 const ruleLabels = { pass: 'Pass', violation: 'Violation', incomplete: 'Incomplete' } as const;
 const statusLabels = { imported: 'Imported', running: 'Running', stopped: 'Stopped', finished: 'Finished' } as const;
-const checkLabels: Record<EvidenceCheck['name'], string> = { files: 'Files', journal: 'Journal', approved_scope: 'Approved Scope', gate_b: 'Gate B', inputs: 'Inputs', deviations: 'Deviations', run: 'Run', approved_contract: 'Approved Contract', decisions: 'Decisions' };
+const checkLabels: Record<EvidenceVerifyResult['checks'][number]['name'], string> ={ files: 'Files', journal: 'Journal', approved_scope: 'Approved Scope', gate_b: 'Gate B', inputs: 'Inputs', deviations: 'Deviations', run: 'Run', approved_contract: 'Approved Contract', decisions: 'Decisions' };
 
 function caseLabel(item: CohortCase) {
   if (item.status === 'queued') return item.queuePosition ? `Queued · Position ${item.queuePosition}` : 'Queued';

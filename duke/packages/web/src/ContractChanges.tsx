@@ -1,22 +1,19 @@
 import { useQuery } from '@tanstack/react-query';
-import type { Project } from '@hypertrial/contracts';
+import type { Project, SpecCheckChange, SpecCheckDelta } from '@hypertrial/contracts';
 import { request } from './api';
 import { ErrorNotice, short } from './ui';
 import './contract-review.css';
 
 // ContractChanges({project}): the committed contract compared with the last approved base of this repository (spec.check, against "approved").
 // Query key: ['project-contract-changes', id, base, digest]. The route answers 409 when the base or digest moved during the call.
-type Change = { before: unknown; after: unknown };
-type Changes = Record<string, Change>;
-type Delta = { against: string; claims: Changes; formal: Changes; behavior: Changes; order: Changes; settings: Changes; approved_files: Changes; base_files: Changes };
-type ContractChangesResult = { base: string; contractDigest: string; delta: Delta | null };
-type Row = [string, Change];
+type ContractChangesResult = { base: string; contractDigest: string; delta: SpecCheckDelta | null };
+type Row = [string, SpecCheckChange];
 
-const rows = (changes: Changes, prefix = ''): Row[] => Object.entries(changes).map(([key, change]): Row => [prefix + key, change]);
+const rows = (changes: Record<string, SpecCheckChange>, prefix = ''): Row[] => Object.entries(changes).map(([key, change]): Row => [prefix + key, change]);
 const show = (value: unknown) => value === null ? 'None' : JSON.stringify(value, null, 2);
 
 // A claim has no before side when it was added, and no after side when it was removed.
-function categories(delta: Delta): [string, Row[]][] {
+function categories(delta: SpecCheckDelta): [string, Row[]][] {
   const claims = rows(delta.claims);
   return [
     ['Claims Added', claims.filter(([, change]) => change.before === null)],

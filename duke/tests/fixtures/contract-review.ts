@@ -44,9 +44,6 @@ export const openspecIncomplete: Json = {
   diagnostics: [{ path: 'openspec/specs/exchange/spec.md', line: 7, detail: 'Requirement has no scenario' }],
 };
 
-// A complete draft with no claims. The bridge answers a repository with no specs as incomplete (openspecEmpty), so this is the Empty state.
-export const openspecNoClaims: Json = { ...ex.openspecEmpty, status: 'pass', diagnostics: [] };
-
 // The project as Mentat reports it. Readiness and the changes are read only when a contract is approved or awaits approval.
 export function projectWith(status: 'unconfigured' | 'needs-approval' | 'approved', digest = changedDigest): Json {
   const contract: Json = status === 'unconfigured' ? { status, claims: [] }
