@@ -44,4 +44,3 @@ else:
 '''
     _python(drift, package_root=tmp_path)
     assert _python(identity, package_root=tmp_path) != before
-
