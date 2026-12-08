@@ -56,7 +56,7 @@ test('a suggested change makes Run Again available, Run shows the new run, and r
   await button(page.getByRole('dialog', { name: 'Review Decision' }), 'Record Decision').click();
   await expect(row).toContainText('Suggested a Change');
   await expect(row).toContainText('Recorded');
-  await expect(page.getByRole('status').filter({ hasText: 'Run Again starts run 2 of 3' })).toHaveText('Run Again starts run 2 of 3 with a fresh state. It carries 1 suggestion, 1 answer and the reviewed requirements from run 1.');
+  await expect(page.getByRole('status').filter({ hasText: 'Run Again starts run 2 of 3' })).toHaveText('Run Again starts run 2 of 3 with a fresh state. It carries 1 suggestion, 1 answer and the reviewed file mappings from run 1.');
   await expect(button(page, 'Run Again')).toBeEnabled();
   await page.getByLabel('Time Limit', { exact: true }).selectOption({ label: '60 Minutes' });
   await button(page, 'Run Again').click();
