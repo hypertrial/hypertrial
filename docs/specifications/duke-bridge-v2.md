@@ -1258,3 +1258,78 @@ A command refuses without an interactive terminal before anything is written, so
 - The fixture's `methods` equals `METHODS`, and includes `spec.check`, `spec.importOpenspec`, `evidence.export`, `evidence.verify`, `evidence.compare` and `evidence.inspect`.
 - The examples are `specCheckFirst`, `specCheckChanged`, `openspecDraft`, `openspecEmpty`, `evidenceExportRunResult`, `evidenceVerifyRunPass`, `evidenceVerifyRunViolation`, `evidenceCompareRequest`, `evidenceCompare` and `polarisApprovalEntry`. `evidenceCompare` replaces `compareScopedResponse`, and `evidenceCompareRequest` replaces `compareScopedRequest`.
 - The M8 examples `evidenceExportCampaignRequest`, `evidenceExportCohortResult`, `evidenceVerifyPass` and `evidenceVerifyViolation` are unchanged.
+
+## M11 amendment: Lean proofs in the Docker runner
+
+This amendment moves proof checking into the Docker runner for milestone M11. Each Lean step runs in its own container from a Mentat-owned Lean image, and the bubblewrap, systemd and Linux VM checker is removed. It is normative. It supersedes the statements that protected proof checks run under systemd-run and bubblewrap on a Linux VM, and the checker identity keys that describe them. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in H2. Duke's routes are in `duke/docs/interfaces.md` (M11 section).
+
+### State (M11)
+
+- `STATE/proof-campaigns/<id>/manifest.json` gains `task_directory`, an absolute path: the `out` the campaign was prepared into.
+- Nothing else is added to STATE. The Lean image is found by its tag, `mentat-lean:4.35.0`, and its label. Its image ID is recorded in each campaign's `checker_identity`.
+- Campaigns and saved proofs made by the bubblewrap checker stop validating. They are not migrated: prepare a new campaign and check it again, and verify again any run that cited one.
+
+### Lean image (M11)
+
+`proof.image.build` builds the image from a Dockerfile that Mentat owns, so the Dockerfile is part of the Mentat package. It fetches the official Lean 4.35.0 release archive from `github.com/leanprover/lean4/releases`, and checks its sha256 before use. Network is available only during the build. The image has no toolchain manager and runs as user 65534. Rebuilding replaces the tag. The image label holds the sha256 of the Dockerfile. A missing tag or a label that differs from the Dockerfile's sha256 is refused with "Build the Lean image: mentat proof build-image" and `next: build_lean_image`.
+
+### Methods (M11)
+
+Params are strict. Each refusal writes nothing.
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `system.status` (amended) | none | adds `lean: {version: "4.35.0", imageId: string or null, next: "build_lean_image"\|"start_runner"\|"recreate_runner"\|"none"}` and `operations.leanImage: operationId` while the build runs | none |
+| `proof.image.build` (new; operation, runner kind) | `operationId` | the snapshot result `{imageId, version, archiveSha256, dockerfileSha256}` | `conflict` as for `runner.image.build`, and "The runner queue is not empty; wait for queued work to finish before changing the runner" while the queue is not empty. A runner failure fails the operation with `next` |
+| `proof.prepare` (new; operation, queue ticket) | `operationId`, `repo`, `base`, `revision`, `out` (absolute, must not exist), `targets?` (distinct `lean-comparator` check IDs) | the CLI `proof prepare --json` result `{schema_version, status, campaign_id, targets, task_directory}` | `invalid_request`: `out` is inside the repository or Mentat state; no `lean-comparator` target; the targets are not distinct declared IDs; no current approval. A failed operation with `next: build_lean_image` when the image is missing |
+| `proof.check` (new; operation, queue ticket) | `operationId`, `campaignId`, `submission` (an absolute directory) | the CLI `proof check --json` result, unchanged | `invalid_request`: the submission grammar, or an invalid campaign. `not_found`: the campaign |
+| `proof.get` (new) | `campaignId` | the shape under Proof results (M11) | `not_found`; `invalid_request` with the integrity message |
+| `proof.list` (new) | `repo`, `base?`, `revision?` | `{campaigns:[{campaignId, base, revision, targets, status:"open"\|"invalid", detail?}]}`. An invalid campaign is listed with its `detail`, not refused | the repository rule (M9) |
+| `verification.start` (amended) | adds `proofCampaigns?`: 1 to 8 distinct campaign IDs | `{operationId}`, unchanged | the existing `proof.recheck` errors |
+
+**Operations.** `proof.image.build`, `proof.prepare` and `proof.check` reuse the receipts, `operation.get`, `verification.cancel` (the cancel of a non-runner operation) and `operation.updated`. `proof.image.build` is a runner kind. `proof.prepare` and `proof.check` take the runner queue turn through the operation's `queueSeq`, as `verification.start` does, and the service takes none.
+- A cancel while waiting for a turn settles `canceled` and writes nothing.
+- A cancel while running removes the step containers by name. The reserved attempt is charged 120 seconds, as today.
+- `next` gains the value `build_lean_image`, meaning the Lean image is missing or its label does not match.
+
+**Locks (M11).** The per-operator host lock in `/tmp` is removed. The runner queue turn serializes proof work across states. The per-state `proof-build.lock` and `ledger.lock` stay.
+
+### Proof results (M11)
+
+`proof.get` returns:
+```
+{campaignId, repo, base, revision, taskDirectory, checker:{version, imageId, current: bool},
+ targets:[{id, claim, theorem, selected, rounds, latest: null|{attempt, status, detail, durationSeconds}}],
+ usage:{seconds, limitSeconds:1800, attemptSeconds:120, maxRounds:3}}
+```
+- `latest.status` is `accepted`, `rejected` or `incomplete`. `latest` is null when the target has no attempt.
+- `rounds` is the target's round count, as the round limit uses it. `usage.seconds` is the checking time the campaign budget has charged.
+- `checker.current` is false when `checker.imageId` differs from the current Lean image. Duke then says "Prepare a new campaign".
+
+The CLI `proof check` result keeps the statuses `pass`, `violation` and `incomplete`, and each target keeps `accepted`, `rejected` or `incomplete`.
+
+### CLI parity (M11)
+
+Every bridge method has a CLI command that calls the same service function. The commands are as follows.
+
+| Command | Service or bridge |
+| --- | --- |
+| `mentat proof build-image [--json]` | `lean_image_build` / `proof.image.build` |
+| `mentat proof prepare --repo R --base B --rev C --out DIR [--target ID]... [--json]` | `proof_prepare` / `proof.prepare`, inside the queue turn |
+| `mentat proof check CAMPAIGN_ID --submission DIR [--json]` | `proof_check` / `proof.check`, inside the queue turn. Exit 0 for accepted, 1 for rejected and 2 for incomplete. |
+| `mentat proof get CAMPAIGN_ID [--json]` | `proof_get` / `proof.get` |
+| `mentat proof list --repo R [--base B] [--rev C] [--json]` | `proof_list` / `proof.list` |
+| `mentat verify ... --proof-campaign CAMPAIGN_ID` | `verification.start` with `proofCampaigns`, unchanged |
+
+### Supersedes (M11)
+
+- The statements that protected proof checks run under systemd-run and bubblewrap on a Linux VM, and that the checker needs a root-owned toolchain under `/opt`, are removed. The Lean image replaces them.
+- The checker identity keys `toolchain_sha256`, `bwrap_sha256`, `python_sha256`, `systemd_*`, `apparmor_profile_sha256`, `userns_restriction` and `kernel` are removed. The identity records `engine`, `version`, `image_id`, `dockerfile_sha256`, `archive_sha256`, `policy_sha256`, `limits`, `network` and `runner`.
+- The per-operator host lock in `/tmp` is removed, as described under Locks (M11).
+- `verification.start` forwards `proofCampaigns` to the verifier, where it previously passed none.
+
+### Verification (M11)
+
+- Every M11 example is a wire value. The fixture's `methods` equals `METHODS`, and includes `proof.image.build`, `proof.prepare`, `proof.check`, `proof.get` and `proof.list`.
+- The examples are `leanImageBuilt`, `systemStatusLean`, `proofPrepareRequest`, `proofPrepared`, `proofCheckAccepted`, `proofCheckRejected`, `proofGet`, `proofList` and `verificationStartWithProofs`.
+- The proof examples follow one campaign. `proofCheckAccepted` accepts `offers.capacity-proof`, `proofCheckRejected` rejects `offers.fee-proof`, and `proofGet` shows both latest attempts.

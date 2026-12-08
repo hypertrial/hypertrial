@@ -35,7 +35,7 @@ GET `/projects/:id/requirements?base=...` projects the committed `.mentat/fas.js
 
 GET `/tasks/:id/evidence` projects the current task's exact validated Mentat run. It exposes bounded provenance such as artifact names and recorded tool versions. Per-method details absent from the producer remain unreported. The browser can inspect the recorded export separately. `TaskDetail.runHistory` records runs Duke observed, preserving exact revision and historical acceptance independently of current eligibility. Errors are `{error:string}` with meaningful HTTP status.
 
-Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `spec.check`, `spec.importOpenspec`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.verify`, `evidence.compare`, `evidence.inspect`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `campaign.get`, `cohort.import`, `cohort.start`, `cohort.get`, `cohort.list`, `queue.list`, `settings.setApiKey`, `settings.clearApiKey`, `autonomy.init`, `autonomy.run`, `autonomy.resume`, `autonomy.get`, `autonomy.events`, `autonomy.log`, `autonomy.cancel`, `autonomy.list`, `autonomy.status`, `autonomy.records` and `autonomy.feedback`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
+Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `spec.check`, `spec.importOpenspec`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.verify`, `evidence.compare`, `evidence.inspect`, `proof.image.build`, `proof.prepare`, `proof.check`, `proof.get`, `proof.list`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `campaign.get`, `cohort.import`, `cohort.start`, `cohort.get`, `cohort.list`, `queue.list`, `settings.setApiKey`, `settings.clearApiKey`, `autonomy.init`, `autonomy.run`, `autonomy.resume`, `autonomy.get`, `autonomy.events`, `autonomy.log`, `autonomy.cancel`, `autonomy.list`, `autonomy.status`, `autonomy.records` and `autonomy.feedback`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
 
 The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
 
@@ -67,7 +67,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | project.inspect | none | `ContractSummary` directly, with approval read from the journal |
 | spec.check | `{repo,base,against?}`, where `against` is a full commit or `approved` (M10) | `{repo,base,contract_digest,contract,lean_runs_on_host,approved_files,base_files,review,delta}` (M10) |
 | spec.importOpenspec | `{repo,base}` (M10) | `{schema_version,status,revision,claims,diagnostics}` (M10) |
-| verification.start | `{operationId,revision}` | `{operationId}` |
+| verification.start | `{operationId,revision,proofCampaigns?}` (`proofCampaigns` is M11) | `{operationId}` |
 | verification.cancel | `{operationId}` | operation snapshot |
 | operation.get | `{operationId}` | `{operationId,kind?,status,runId?,assurance?,result?,error?}` |
 | runs.list | optional repository scope | `{runs:[{runId,revision,status}]}` |
@@ -75,6 +75,11 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | evidence.export | exactly one of `{runId,out}`, `{campaignId,out}` or `{cohortId,out}`, with `out` a new server-owned directory (M8; `repo` and `base` removed in M10) | `{path,kind,id,manifestDigest,files}` for every kind (M10) |
 | evidence.verify | `{path}` absolute bundle directory (M8); `kind` may be `run` (M10) | `{status,kind,id,checks,counts}` |
 | evidence.compare | `{repo,before,after,acrossContracts?}`, where `before` and `after` are pinned refs `{runId,base,revision,contractDigest}` (M10) | path-free comparison projection (M10) |
+| proof.image.build | `{operationId}` (M11) | `{operationId}`; the operation result is `{imageId,version,archiveSha256,dockerfileSha256}` |
+| proof.prepare | `{operationId,repo,base,revision,out,targets?}` (M11) | `{operationId}`; the operation result is the CLI prepare result `{schema_version,status,campaign_id,targets,task_directory}` |
+| proof.check | `{operationId,campaignId,submission}` (M11) | `{operationId}`; the operation result is the CLI check result |
+| proof.get | `{campaignId}` (M11) | campaign with `checker`, `targets` and `usage` |
+| proof.list | `{repo,base?,revision?}` (M11) | `{campaigns}` |
 | decision.prepare | `{kind,...kind subject params,requestId}` | `DecisionReview`, or `{entry}` when this `requestId` is already committed with identical content |
 | decision.commit | `{token,requestId}` | `{entry}` |
 | decision.get | `{requestId}` | `{entry}`, or `not_found` |
@@ -114,7 +119,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | settings.setApiKey | `{key}` | `{set,last4}` |
 | settings.clearApiKey | none | `{set:false,last4:null}` |
 
-The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1, H1, H2, H3, M8, M9 and M10 amendments.
+The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1, H1, H2, H3, M8, M9, M10 and M11 amendments.
 
 Decision kinds: `contract.approval` takes repository scope and chooses `approve`; `acceptance` takes candidate scope and `runId` and chooses `accept`; `review` takes candidate scope, `runId`, `action` and `reason`, and chooses `reject`, `defer` or `resume`. Reject and defer need a nonblank reason of at most 2000 characters. Mentat's decision journal is the authority for approval, acceptance and review status. The H3 kind `intent.answers` takes `auditId`, `questionId` and `reason`, and chooses `answer`.
 
@@ -278,3 +283,20 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 | `POST /api/v1/tasks/:id/export` | `evidence.export {runId, out}`, then `evidence.verify` | Returns `{downloadUrl, verify}`, through the M8 `exportEvidence` path. |
 | `GET /api/v1/tasks/:id/evidence/compare` | `evidence.compare` (renamed from `evidence.compareScoped`) | Unchanged otherwise |
 | `GET /api/v1/tasks/:id/compare` | deleted | Removed with `service.compare` |
+
+## Proofs (M11)
+
+Every mutation below needs the session and `X-CSRF-Token`. Each route calls the bridge method of the same purpose, whose shape is in `docs/specifications/duke-bridge-v2.md` (M11 amendment). Campaign IDs are checked against `^[a-f0-9]{32}$`. The browser never sends a task path: Duke sets `out` to `dataDir/proof-tasks/<uuid>`, and `submission` is the absolute folder the user types.
+
+| Route | Bridge | Notes |
+| --- | --- | --- |
+| `POST /api/v1/proof/image` | `proof.image.build` | 202 `{operationId}` through `startOperation` and `followOperation` |
+| `GET /api/v1/projects/:id/proofs?revision=` | `proof.list {repo, base}` | `repo` and `base` come from the project |
+| `POST /api/v1/projects/:id/proofs {revision, targets?}` | `proof.prepare` with `out = dataDir/proof-tasks/<uuid>` | 202 `{operationId}` |
+| `GET /api/v1/proofs/:campaignId` | `proof.get` | |
+| `POST /api/v1/proofs/:campaignId/check {submission}` | `proof.check` | 202 `{operationId}` |
+| `POST /api/v1/tasks/:id/verify {proofCampaigns?}` (amended) | `verification.start` with `proofCampaigns` | `proofCampaigns` is optional, with 1 to 8 distinct campaign IDs |
+
+`GET /api/v1/operations/:id` also allows kinds `proof.image.build`, `proof.prepare` and `proof.check`. `GET /api/v1/system` includes `lean: {version, imageId, next}` from `system.status`.
+
+SQLite stores nothing new. Campaigns are always read from Mentat.

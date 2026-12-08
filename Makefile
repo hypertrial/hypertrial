@@ -20,7 +20,7 @@ help:
 	@echo '  mentat      Run Mentat local analysis on this repo (spends OpenAI API credit; not part of ci).'
 	@echo '              Needs mentat on PATH: uv tool install <path-to-pinned-mentat-wheel>.'
 	@echo ''
-	@echo 'Not wrapped: scripts/verify-worker (only for changes to the five checker inputs, blocked until M11) and scripts/verify-release (needs the Linux proof-checker worker and Nano ID and Iceberg Go mirrors).'
+	@echo 'Not wrapped: scripts/verify-docker (needs the running Docker runner) and scripts/verify-release (needs the Nano ID and Iceberg Go mirrors).'
 
 setup:
 	uv sync --locked --extra polaris

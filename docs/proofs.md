@@ -3,42 +3,32 @@
 The opt-in `lean-comparator` engine checks proofs of approved models. A model proof
 does not prove that an application implements the model. Keep tested implementation
 correspondence, witnesses, source mutations and operational assumptions separate.
-Existing `lean` checks still use Lean 4.31; Z3 behavior is unchanged.
+Existing `lean` checks still use Lean 4.31 on the host; Z3 behavior is unchanged.
 
 ## Environment and contract
 
-Use a dedicated Linux VM with cgroup v2, systemd, Python, bubblewrap and the official
-Lean 4.35.0 distribution at `/opt/lean-4.35.0`. The toolchain must be root-owned
-and not writable by proof authors. Mentat refuses a toolchain whose files or links
-differ from the official x86_64 or aarch64 archive that
-`scripts/install-proof-checker` installs, before running any of its programs. The
-expected digests are part of the verifier source. The operator account runs `systemd-run`,
-`systemctl`, `chown` and `rm` through `sudo -n`. That grant is root-equivalent:
-`systemd-run` can start any command as root. Grant it only in a dedicated VM
-whose operator account you already trust with root. Do not mount host directories,
-forward credentials or put readable secrets in the guest filesystem. The source
-sandbox can read the guest system; read-only access does not hide secrets.
+Proofs are checked in the Docker runner on Apple silicon, under Colima. The runner
+must be running (`mentat runner start`). Lean 4.35.0 exists only inside the Mentat
+Lean image, `mentat-lean:4.35.0`. Build it once with `mentat proof build-image`. The
+image's Dockerfile is part of Mentat. It downloads the official Lean 4.35.0 release
+archive from `github.com/leanprover/lean4/releases`, checks the archive's sha256 before
+unpacking it, and runs as user 65534. Network is available only during that build.
+Nothing is installed into your home directory, `PATH` or Homebrew.
 
-Keep the distribution's namespace protections enabled. Install any required
-bubblewrap AppArmor exception only through the operator's normal reviewed setup.
-Missing tools, namespace support or service permissions produce an actionable
-incomplete result. Mentat does not alter the machine's security policy.
+Each Lean step runs in its own fresh container with no network, a read-only root
+filesystem, no host mounts and no environment beyond the image's. A step sees only
+the files it declares. Limits are 120 seconds per attempt, 2 CPUs, 3 GiB of memory,
+128 processes, a 384 MiB `/work` tmpfs and a 128 MiB `/tmp` tmpfs. The host driver
+reads only the exit codes of the steps that decide the verdict. Other step output is
+bounded and treated as untrusted data. Preparation, checks and verification run one at
+a time across all state folders, through the runner queue.
 
-On a fresh Ubuntu machine, `bash scripts/install-proof-checker` installs the
-distribution tools and the checksum-pinned official Linux archive. It refuses to
-replace an existing toolchain and makes no AppArmor or sysctl changes by default.
-`--ci-profile` loads a checksum-pinned upstream bubblewrap profile on disposable
-GitHub-hosted Linux runners. The hosted check is now syntax/whitespace only and does not
-run the checker; the gate is local `scripts/verify`.
-It refuses existing policy or local overrides, verifies enforcement, and preserves
-the global namespace restriction. The profile permits bubblewrap setup and denies
-capabilities to its children; the checker supplies network and filesystem isolation.
-The CI environment guard prevents accidental use, rather than attesting host identity.
-CI sets `MENTAT_REQUIRE_PROOF_CHECKER=1`; missing
-checker prerequisites then fail the real fixtures instead of skipping them.
-The existing release matrix requires the checker on Linux and excludes only its
-Linux-only fixture module on macOS; all selected release tests retain their
-no-skip prerequisite gate. Lean 4.31 stays on `PATH` for legacy checks.
+A campaign records the image ID it was prepared with. A missing image, a label that
+does not match the Dockerfile, or a stopped runner is refused with its next action:
+`build_lean_image` or `start_runner`. After a rebuild, `mentat proof get` shows
+`checker.current` as false, and the campaign must be prepared again.
+Campaigns and saved proofs made by the earlier bubblewrap checker do not validate.
+Prepare them again, and verify again any run that cited one.
 
 Declare each target with explicit import and axiom policy:
 
@@ -68,20 +58,23 @@ Review and approve the final contract digest using `mentat spec approve`. A chan
 to the verifier, base, repository location or runner requires renewed approval.
 
 ```sh
+mentat --state "$STATE" proof build-image
 mentat --state "$STATE" proof prepare --repo "$REPO" --base "$BASE" \
   --rev "$CANDIDATE" --out "$TASKS"
 mentat --state "$STATE" proof check "$CAMPAIGN" --submission "$SUBMISSION" --json
+mentat --state "$STATE" proof get "$CAMPAIGN" --json
+mentat --state "$STATE" proof list --repo "$REPO" --json
 mentat --state "$STATE" verify --repo "$REPO" --base "$BASE" \
   --rev "$CANDIDATE" --proof-campaign "$CAMPAIGN" --json
 ```
 
-Behavior checks run only in the Docker runner, which is the place for untrusted
-candidates. Lean runs on the host as the operator account. Reviewed Lean code, or a
-process it leaves running, can rewrite approvals, campaigns, ledgers and saved runs in
-the operator state.
+Duke runs the same operations: its Proofs view builds the image, prepares campaigns,
+submits checks and lists campaigns for verification. Each is the same service call as
+the command above.
 
 Preparation freezes every declared target and creates a new task directory outside
-the repository and operator state. Repeat `--target FORMAL_ID` to select a subset
+the repository and operator state. Its result includes `task_directory`, and the
+campaign manifest records the same path. Repeat `--target FORMAL_ID` to select a subset
 of obligations for one campaign. The task directory holds the review copies
 `TASK.md` and `manifest.json` and a `targets/` folder with one directory per
 selected target. A submission directory contains one or more selected target directories,
@@ -91,16 +84,15 @@ files, compiled objects, toolchain/configuration files, symlinks and escaping pa
 are rejected. Proofs may add helper lemmas without changing approved statements
 or their supporting definitions.
 
-Protected proof preparation, submission checks, and verification rechecks share
-one host lock per operator account across state directories and `TMPDIR` settings.
-A concurrent check stops before recording a proof attempt.
-
 `proof check` exits zero for accepted submissions, one for a definitive rejection,
 and two when checking cannot complete. A failed attempt is retained. Only the
 latest submission for a target is eligible; a later failure cannot fall back to an
 earlier accepted proof. The latest-submission rule holds for an intact ledger. A
 rolled-back ledger can at most re-select an earlier submission, which is still
 rechecked against the approved contract. `proof check` results are advisory.
+If the runner cannot stop a step's container by its deadline or cancel, the container
+is removed by name. If any container is still present afterwards, the attempt is
+`incomplete` with "cleanup did not complete", and nothing is accepted.
 Ordinary verification checks an accepted latest submission again against the
 approved source from the base commit. Missing or rejected proofs make formal
 obligations incomplete, and the formal gate skips behavior checks. They do not
@@ -109,7 +101,8 @@ demonstrate a product defect.
 Repeat `--proof-campaign` to combine campaigns with disjoint targets and identical
 candidate, contract, approval, verifier and checker identity. Verification records
 the proof source as an artifact, its hash, the approved source hash, theorem,
-campaign and toolchain/environment identity. Verification binds each campaign to
+campaign and checker identity, which includes the image ID and the archive and policy
+digests. Verification binds each campaign to
 the repository, base, runner and candidate it was given. A campaign is used only
 if its targets, theorems, import and axiom policies and approved-source hashes
 equal those in that base contract. The checker receives approved source bytes
@@ -119,7 +112,7 @@ manifests have local receipts; ledgers, submissions and logs are only hash-linke
 and can be rewritten together. Receipts are not signatures and cannot protect
 state, including approval records, from an actor controlling the account.
 
-The checker uses fresh, separate approved and submission caches. A submission may
+Lean accepts only the declarative fragment described above. A submission may
 contain declarations of any kind, `namespace`, `section`, `end`, `open`, `universe`,
 `variable`, `mutual` blocks, and `set_option` for `maxHeartbeats` or `maxRecDepth`,
 optionally combined with `in`. Any other command is rejected, including evaluation,
@@ -132,9 +125,7 @@ screen is a list of known code-running forms, not a full allowlist. `decide +nat
 is not screened; it runs only safe code reachable from the submission, and the audit
 rejects the local axiom it adds.
 The screen parses with the full `Lean` syntax whatever the submission's imports. The
-exporter reads only the single compiled module from a fresh folder, never the writable
-build directory; that boundary relies on safe compile-time code having no file-write or
-process-spawn primitive once the rejected forms are excluded. The builtin comparator and
+container boundary limits what a compile step can reach. The builtin comparator and
 kernel remain the acceptance authority, and the environment audit decides axioms and
 holes. Proof-source hashing identifies submitted input; it does not certify how the
 exported proof was constructed.
