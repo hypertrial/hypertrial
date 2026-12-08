@@ -55,6 +55,9 @@ class _Coordinator:
     def __init__(self, repo, store, agents, worker, github, *, mapping_share_spent=None) -> None:
         self.store, self.stop, self.session_id = store, threading.Event(), None
 
+    def wait_idle(self, timeout):
+        return True
+
     def run(self, *, resume=None, spec_surface=None):
         mode = os.environ["MENTAT_STUB_MODE"]
         if mode == "refuse":

@@ -1144,10 +1144,13 @@ class Store:
 
     @staticmethod
     def _recover(db: sqlite3.Connection, session_id: str, now: float, max_attempts: int, *, all_leases: bool = False) -> int:
+        """Requeue the running jobs whose leases expired, or all of them when the owner stopped the session. An expired
+        attempt counts against max_attempts; a stopped one is refunded, so a stop never fails a job."""
         rows = db.execute("SELECT id, attempt FROM jobs WHERE session_id=? AND status='running' AND (lease_until<=? OR ?)", (session_id, now, all_leases)).fetchall()
         for row in rows:
-            status = "failed" if row["attempt"] >= max_attempts else "queued"
-            db.execute("UPDATE jobs SET status=?, worker_id=NULL, lease_token=NULL, lease_until=NULL WHERE id=?", (status, row["id"]))
+            status = "queued" if all_leases or row["attempt"] < max_attempts else "failed"
+            refund = 1 if all_leases else 0
+            db.execute("UPDATE jobs SET status=?, attempt=attempt-?, worker_id=NULL, lease_token=NULL, lease_until=NULL WHERE id=?", (status, refund, row["id"]))
             Store._event(db, session_id, "job_lease_expired", {"job_id": row["id"], "attempt": row["attempt"], "status": status, "now": now})
         return len(rows)
 
