@@ -197,7 +197,8 @@ def _session(state: Path, path: Path, receipt: dict, progress: audit_run.Progres
     finally:
         timer.cancel()
         idle = coordinator.wait_idle(WORKER_WAIT_SECONDS)  # the runner ticket is released only after the workers exit
-    return _outcome(path, store, coordinator.session_id, meter, timed_out.is_set(), idle)
+    # A resume's session is named by the receipt; a cancel can land before run() adopts it as coordinator.session_id.
+    return _outcome(path, store, coordinator.session_id or receipt["sessionId"], meter, timed_out.is_set(), idle)
 
 
 def _execute(state: Path, path: Path, receipt: dict, progress: audit_run.Progress,
