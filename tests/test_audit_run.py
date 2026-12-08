@@ -919,6 +919,17 @@ def test_a_cohort_owner_context_that_does_not_match_its_receipt_fails_before_the
     assert not run_dir(harness, aid).exists()
 
 
+def test_a_cohort_case_whose_copy_changed_settles_with_the_cohort_copy_message(cohorted):
+    cohorted.create(cohort.CONTROL, "pass")
+    harness, aid, owner = cohorted.reserve(SLOT_A)
+    (harness.copy / "stray.txt").write_text("uncommitted\n")
+    proc = harness.spawn(aid, "complete", owner)
+    done = wait_for(lambda: terminal(cohorted.state, aid))
+    assert done["status"] == "failed" and done["error"] == cohort.COPY_CHANGED and done["exitCode"] == 2
+    assert proc.wait(timeout=10) == 2
+    assert not run_dir(harness, aid).exists()
+
+
 @pytest.mark.parametrize("control", ["failing", "failed", "canceled", "interrupted"])
 def test_a_cohort_case_after_a_control_that_did_not_pass_is_canceled_and_never_runs(cohorted, control):
     state = cohorted.state

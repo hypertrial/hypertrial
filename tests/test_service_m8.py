@@ -31,6 +31,7 @@ from mentat import (
     colima,
     decisions,
     evidence,
+    runqueue,
     scope,
     service,
     worker_docker,
@@ -120,6 +121,45 @@ def test_import_needs_the_current_approval(tmp_path):
     with pytest.raises(workspace.WorkspaceError, match="Approve the current scope at Gate A") as moved:
         service.cohort_import(state, "0" * 31 + "1", wid, folder)
     assert moved.value.code == "invalid_request"
+
+
+def test_a_replayed_import_returns_the_stored_cohort_after_the_scope_moves_on(tmp_path):
+    state, wid = imported(tmp_path)
+    stored = service.cohort_get(state, COHORT)
+    git(Path(workspace.get(state, wid)["copy"]), "commit", "--allow-empty", "-qm", "Move HEAD")
+    with pytest.raises(workspace.WorkspaceError):
+        scope.approval_subject(state, wid)
+
+    assert service.cohort_import(state, COHORT, wid, tmp_path / "cohort") == stored
+    with pytest.raises(workspace.WorkspaceError, match="already used for another cohort") as other:
+        service.cohort_import(state, COHORT, wid, tmp_path / "elsewhere")
+    assert other.value.code == "conflict"
+
+
+def test_a_start_that_fails_after_the_first_ticket_is_completed_by_its_replay(tmp_path, monkeypatch):
+    state, wid = imported(tmp_path)
+    enqueue, calls = runqueue.enqueue, []
+
+    def failing(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError("the second ticket failed")
+        return enqueue(*args)
+
+    monkeypatch.setattr(runqueue, "enqueue", failing)
+    with pytest.raises(RuntimeError, match="second ticket failed"):
+        begin(state, wid, tmp_path, "hang")
+    assert not any((state / "audits" / cohort.audit_id(COHORT, slot)).exists() for slot in SLOTS)
+
+    monkeypatch.setattr(runqueue, "enqueue", enqueue)
+    begin(state, wid, tmp_path, "hang")
+    try:
+        receipts = {slot: receipt_of(state, slot) for slot in SLOTS}
+        assert all(receipt["pid"] for receipt in receipts.values())
+        assert receipts[cohort.CONTROL]["queueSeq"] == min(receipt["queueSeq"] for receipt in receipts.values())
+        assert service.cohort_get(state, COHORT)["status"] == "running"
+    finally:
+        stop(state)
 
 
 def test_start_reserves_the_control_first_and_spawns_one_child_per_slot(tmp_path):

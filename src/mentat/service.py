@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -763,20 +764,38 @@ def _campaign_record(state: Path, campaign_id: str, wid: str, entry: dict) -> No
     }))
 
 
-def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int], context: bytes) -> int:
-    """Create the audit's directory, lock its owner.lock, write its owner context, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
+def _claim(path: Path, context: bytes) -> int:
+    """Create the audit's directory, lock its owner.lock and write its owner context. Returns the locked descriptor. An
+    audit with a receipt is refused."""
+    if (path / "receipt.json").is_file():
+        raise workspace.WorkspaceError("conflict", "Audit ID is already used for another audit")
     path.mkdir(mode=0o700, exist_ok=True)
     owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         # Locked before the ticket and the receipt exist: a ticket is live only while its owner lock is held.
         fcntl.flock(owner, fcntl.LOCK_EX)
         evidence.write_record(path / "owner-context.json", context)
+    except BaseException:
+        os.close(owner)
+        raise
+    return owner
+
+
+def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int], context: bytes) -> int:
+    """Claim the audit, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
+    owner = _claim(path, context)
+    try:
         receipt["queueSeq"] = enqueue(path / "owner.lock")
         evidence.write_record(path / "receipt.json", json_bytes(receipt))
     except BaseException:
         os.close(owner)
         raise
     return owner
+
+
+def _queue(path: Path, enqueue: Callable[[Path], int]) -> None:
+    """Take the queue ticket of a claimed audit and record its seq on its receipt."""
+    _amend(path, lambda receipt: receipt.update(queueSeq=enqueue(path / "owner.lock")))
 
 
 def _amend(path: Path, change: Callable[[dict], object]) -> None:
@@ -906,8 +925,12 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
 
 
 def cohort_import(state: Path, cid: str, wid: str, folder: Path) -> dict:
-    """Import a cohort folder for the workspace's current approved scope, and return the cohort."""
+    """Import a cohort folder for the workspace's current approved scope, and return the cohort. A stored cohort is
+    replayed before the scope's current approval is looked at."""
     state = Path(state).expanduser().resolve()
+    replayed = cohort.replay(state, cid, wid, folder)
+    if replayed is not None:
+        return replayed
     entry = _scope_entry(decisions.read(state), digest(json_bytes(scope.approval_subject(state, wid))))
     return cohort.create(state, cid, wid, folder, entry)
 
@@ -925,11 +948,18 @@ def _cohort_context(aid: str, cid: str, slot: str, applied: dict) -> bytes:
                        "carried": None, "applied": {"config": applied["config"]["sha256"], "files": applied["files"]}})
 
 
+def _unreserved(state: Path, cid: str, record: dict) -> list[dict]:
+    """The cases of a cohort that have no audit receipt yet, control first."""
+    return [case for case in record["cases"]
+            if not (state / "audits" / cohort.audit_id(cid, case["slot"]) / "receipt.json").is_file()]
+
+
 def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None, cost_cap: float | None = None, *,
                  runner_guard: Callable[[], AbstractContextManager], child=CHILD) -> dict:
-    """Preflight, then reserve every slot of the cohort in order, the control first, and spawn one audit child per slot.
+    """Preflight, then reserve the slots that have no receipt, the control first, and spawn one audit child per slot reserved.
 
     A refusal writes nothing. A start with the same backend, seconds and costCap returns the cohort; other values conflict.
+    A replay reserves and spawns only the slots with no receipt, so a start interrupted part way is completed by its replay.
     runner_guard() is entered for the preflight and the reservation, as for audit_start.
     """
     state = Path(state).expanduser().resolve()
@@ -938,10 +968,13 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
     wanted = {"backend": backend, "seconds": seconds, "costCap": cost_cap}
     started = cohort.status(state, cid)
     if started["start"] is not None:
-        return _cohort_replay(started, wanted)
+        _cohort_replay(started, wanted)
     record = evidence.read_json(state / "cohorts" / cid / "cohort.json")
+    if not _unreserved(state, cid, record):
+        return started
     with runner_guard():
-        subjects = {case["slot"]: cohort.case_subject(state, cid, case["slot"]) for case in record["cases"]}
+        subjects = {case["slot"]: cohort.case_subject(state, cid, case["slot"])
+                    for case in _unreserved(state, cid, record)}
         config = validate_config(decode_json(
             (state / "cohorts" / cid / "files" / record["applied"]["config"]["sha256"]).read_bytes()))
         worker_docker.runner_ready(config)
@@ -951,29 +984,40 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
         with _locked(audits / ".lock"):
             started = cohort.status(state, cid)
             if started["start"] is not None:
-                return _cohort_replay(started, wanted)
-            reserved = []  # (auditId, copy, owner descriptor) for each slot, control first
+                _cohort_replay(started, wanted)
+            missing = _unreserved(state, cid, record)
+            if not missing:
+                return started
+            paths = [audits / cohort.audit_id(cid, case["slot"]) for case in missing]
+            owners = []
             try:
-                for case in record["cases"]:
+                # Every receipt is written before any queue ticket, and the tickets follow in slot order, so the control
+                # has the lowest seq. A failure part way removes the receipts it wrote, and a replay starts them again.
+                for case, path in zip(missing, paths, strict=True):
                     slot, subject = case["slot"], subjects[case["slot"]]
-                    aid = cohort.audit_id(cid, slot)
-                    context = _cohort_context(aid, cid, slot, record["applied"])
-                    enqueue = functools.partial(runqueue.enqueue, "audit", aid, state, subject["copy"])
-                    owner = _reserve(audits / aid, {
-                        "version": 1, "auditId": aid, "workspaceId": record["workspaceId"], "cohortId": cid,
+                    context = _cohort_context(path.name, cid, slot, record["applied"])
+                    owners.append(_claim(path, context))
+                    evidence.write_record(path / "receipt.json", json_bytes({
+                        "version": 1, "auditId": path.name, "workspaceId": record["workspaceId"], "cohortId": cid,
                         "slot": slot, "copy": subject["copy"], "seconds": seconds, "backend": backend,
                         "costCap": cost_cap, "createdAt": evidence.now(), "approval": record["approval"],
-                        "subject": subject, "status": "queued", "campaignId": None, "run": None, "againOf": None,
-                        "ownerContextDigest": digest(context),
-                    }, enqueue, context)
-                    reserved.append((aid, subject["copy"], owner))
+                        "subject": subject, "status": "queued", "queueSeq": None, "campaignId": None, "run": None,
+                        "againOf": None, "ownerContextDigest": digest(context),
+                    }))
+                for case, path in zip(missing, paths, strict=True):
+                    enqueue = functools.partial(runqueue.enqueue, "audit", path.name, state,
+                                                subjects[case["slot"]]["copy"])
+                    _queue(path, enqueue)
             except BaseException:
-                for _, _, owner in reserved:
+                for owner in owners:
                     os.close(owner)
+                for path in paths:
+                    shutil.rmtree(path, ignore_errors=True)
                 raise
+            reserved = list(zip(missing, paths, owners, strict=True))
         try:
-            for aid, copy, owner in reserved:
-                _spawn(state, aid, copy, owner, child)
+            for case, path, owner in reserved:
+                _spawn(state, path.name, subjects[case["slot"]]["copy"], owner, child)
         finally:
             for _, _, owner in reserved:
                 os.close(owner)

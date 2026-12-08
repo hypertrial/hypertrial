@@ -9,6 +9,9 @@ import fcntl
 import hashlib
 import os
 import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -431,11 +434,36 @@ def test_a_passing_control_with_every_case_terminal_is_finished(world):
     assert result["cases"][1]["rules"][1] == {"obligationId": "XCHG-002", "status": "violation"}
 
 
-def test_a_replayed_start_that_did_not_finish_is_running_not_finished(world):
+def test_a_partly_started_cohort_is_running_until_its_replay_reserves_the_rest(world):
     state, wid, entry, folder = world
     imported(state, wid, entry, folder)
     put(state, "control", "completed", [("XCHG-001", "pass"), ("XCHG-002", "pass")], exitCode=0)
-    assert cohort.status(state, COHORT)["status"] == "running"
+    result = cohort.status(state, COHORT)
+    assert result["status"] == "running" and result["stop"] is None
+    assert [case["status"] for case in result["cases"]] == ["completed", "not_started", "not_started"]
+
+
+def test_concurrent_imports_of_one_cohort_return_the_same_cohort_and_keep_its_copies(world, monkeypatch):
+    state, wid, entry, folder = world
+    clone = workspace.clone
+
+    def slow_clone(source, copy):
+        time.sleep(0.05)  # widens the window in which an unlocked import would remove the other's copies
+        clone(source, copy)
+
+    monkeypatch.setattr(workspace, "clone", slow_clone)
+    barrier = threading.Barrier(2)
+
+    def run():
+        barrier.wait()
+        return imported(state, wid, entry, folder)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run) for _ in range(2)]
+        first, second = [future.result() for future in futures]
+
+    assert first == second and first["status"] == "imported"
+    assert [cohort.case_subject(state, COHORT, slot)["slot"] for slot in SLOTS] == SLOTS
 
 
 def test_status_refuses_a_malformed_or_unknown_cohort(tmp_path):

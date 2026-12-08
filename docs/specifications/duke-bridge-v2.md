@@ -921,13 +921,15 @@ audits/<aid>/{receipt.json, owner-context.json, composition.json, audit-scope.js
 
 `evidence.verify` runs these checks in order. Each check is pass or violation with a detail. A failure does not stop later checks. The bundle passes only when checks 1-5 all pass.
 
-1. **`files`**: the manifest lists exactly the regular files of the bundle, except `manifest.json`, with matching sha256 and byte counts. A symlink is a violation and is not followed. Each `files/<sha256>` and `reviewed/<sha256>` hashes to its name.
-2. **`journal`**: `decisions.read(bundle)` succeeds, which validates the hash chain, kind schemas and transitions.
+1. **`files`**: the manifest lists exactly the regular files of the bundle, except `manifest.json`, with matching sha256 and byte counts. A symlink is a violation and is not followed. A file that cannot be read is a violation, `unreadable <path>`, and the other checks still run. Each `files/<sha256>` and `reviewed/<sha256>` hashes to its name.
+2. **`journal`**: `decisions.read(bundle)` succeeds, which validates the hash chain, kind schemas and transitions. A journal that cannot be read is a violation with the read error.
 3. **`approved_scope`**:
    - Every receipt's `approval` names the `scope.approval` journal entry with its `requestId`, whose `digest` is `entryDigest` and whose `subjectDigest` is `subjectDigest`. The approved subject is that entry's `subject`.
    - The approved subject's `scopeDigest` equals `digest(json_bytes({**form.manifest, source_revision: subject.revision}))`. Its `fasDigest` and `workspaceDigest` equal the sha256 of the approval's `fas.json` and `workspace.json`. Its `imageId` equals `runner.image` in `workspace.json`.
    - For a campaign audit, `digest(receipt.subject) == approval.subjectDigest`.
    - For a cohort audit, the case subject's `workspaceDigest` and `imageId` equal the approved subject's, and the receipt's `workspaceId` equals the approved subject's. `cases/<slot>/scope.json` minus `source_revision` equals `form.manifest`, and `source_revision == subject.revision`.
+   - The approved subject's `imageId` equals `runner.image` in the approval's `workspace.json`.
+   - `cohort.json` names a scope approval entry, and its `approval` equals each case receipt's `approval`. For each case, `revision` and `scopeDigest` equal its receipt's `subject.revision` and `subject.scopeDigest`, and `scopeDigest` is the sha256 of `cases/<slot>/scope.json`, which must be in the bundle. Its `obligations` equal the approved form manifest's obligation `id`s, in order.
 4. **`gate_b`**: an audit is bundled when its `composition.json` is in the bundle.
    - Every `rule.decision` for a bundled audit has `compositionDigest` equal to `sha256(composition.json)`, and an `obligationId` that is in that composition.
    - Every `intent.answers` entry for a bundled audit has a `reportDigest` equal to `sha256(report.json)`.
@@ -938,6 +940,8 @@ audits/<aid>/{receipt.json, owner-context.json, composition.json, audit-scope.js
    - Every carried or applied file exists at its bundle path with its sha256. The applied config is one of them.
    - The FAS a run used is the `.mentat/fas.json` of its carried files (campaign) or of its applied files (cohort), or the approved `fas.json` when there is none. It must match the `reviewed/` file of the audit the run names (`carried.fromAudit`, or the cohort's `applied.fas.fromAudit`), or the approved `fas.json`. For a cohort case it must also equal `subject.fasDigest`.
    - Every receipt's `imageId` equals the approved one.
+   - Every receipt has `owner-context.json`, except a cohort's `applied.fas.fromAudit` provenance member, which has only its receipt and `reviewed/`.
+   - For a cohort case, the owner context's `applied` equals `cohort.json`'s `applied.config.sha256` and `applied.files`.
 6. **`deviations`**: informational, and always passes. A cohort bundle lists `source_revision_replaced` for every case, the control included. A campaign bundle reports "No deviations."
 
 The `counts` are these. `audits` is the number of audit directories that hold a receipt. `entries` is the number of journal entries `decisions.read` returns, and it is 0 when the journal check fails. `files` is the number of manifest entries. When the journal check fails, `approved_scope` and `gate_b` report violation with "Not checked: the journal did not verify."
@@ -951,7 +955,7 @@ These are the gaps found in the M8 draft, and how this amendment settles each on
 4. The approved subject is the journal entry's `subject`, found by `requestId` (see `approved_scope`).
 5. A case subject has no `workspaceId`. The "equal apart from" comparison therefore covers `workspaceDigest` and `imageId`, and the receipt's `workspaceId` is compared with the approved subject's.
 6. A case's `auditId` is derived from `<cohortId>/<slot>`, and no start state is stored. The start parameters are read from the slot receipts.
-7. A replayed `cohort.start` creates receipts only for slots that have none, in slot order, so a start interrupted part way is completed by its replay.
+7. A replayed `cohort.start` creates receipts only for slots that have none, in slot order, so a start that fails part way is completed by its replay. Every receipt of a start is written before any queue ticket, and a failure part way removes the receipts that start wrote, so the replay reserves them again.
 8. When one slot's spawn fails, its receipt is `failed`, and the other slots still take their turns. A stopped control makes every later case `skipped`.
 9. `cohort.start` parameters follow `audit.start`: `backend` is required, `seconds` defaults to 1800, `costCap` is refused on `codex`, and on `responses` it defaults to 2.00.
 10. The `status` rules are checked in the order listed, and the first that holds applies. Without the order, a cohort with a stopped control and a queued case would match two rules.

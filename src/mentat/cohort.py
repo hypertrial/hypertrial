@@ -101,21 +101,35 @@ def _applied(state: Path, campaign_id: str, subject: dict, form: dict) -> tuple[
     return applied, blobs
 
 
+def replay(state: Path, cohort_id: str, workspace_id: str, folder: Path) -> dict | None:
+    """The stored cohort's result when one is stored under cohort_id, or None when none is. A stored cohort is returned
+    only for the same workspaceId and folder, and conflicts otherwise. It is checked before the current approval, so a
+    replay returns the cohort whatever the scope is now."""
+    state = Path(state).expanduser().resolve()
+    root = _root(state, cohort_id)
+    folder = Path(folder).expanduser().resolve()
+    if not (root / "cohort.json").is_file():
+        return None
+    stored = evidence.read_json(root / "cohort.json")
+    if (stored["workspaceId"], stored["folder"]) != (workspace_id, str(folder)):
+        raise workspace.WorkspaceError("conflict", "Cohort ID is already used for another cohort")
+    return status(state, cohort_id)
+
+
 def create(state: Path, cohort_id: str, workspace_id: str, folder: Path, approval_entry: dict | None) -> dict:
     """Import a cohort folder for the workspace's current approved scope, and return its cohort result.
 
     approval_entry is the workspace's scope.approval entry for the current subject, or None when there is none. A replay of
-    a stored cohort returns it when workspaceId and folder match, and conflicts otherwise. A refusal writes nothing. A
-    failed clone or write removes what the import wrote.
+    a stored cohort returns it (see replay) and ignores approval_entry. A refusal writes nothing. A failed clone or write
+    removes what the import wrote. The import holds STATE/cohorts/<cohortId>.lock, so a concurrent import of the same
+    cohortId replays the cohort the other one stored.
     """
     state = Path(state).expanduser().resolve()
     root = _root(state, cohort_id)
     folder = Path(folder).expanduser().resolve()
-    if (root / "cohort.json").is_file():
-        stored = evidence.read_json(root / "cohort.json")
-        if (stored["workspaceId"], stored["folder"]) != (workspace_id, str(folder)):
-            raise workspace.WorkspaceError("conflict", "Cohort ID is already used for another cohort")
-        return status(state, cohort_id)
+    replayed = replay(state, cohort_id, workspace_id, folder)
+    if replayed is not None:
+        return replayed
 
     subject = scope.approval_subject(state, workspace_id)
     if approval_entry is None or approval_entry["subjectDigest"] != canonical.digest(canonical.json_bytes(subject)):
@@ -133,40 +147,46 @@ def create(state: Path, cohort_id: str, workspace_id: str, folder: Path, approva
     applied, blobs = _applied(state, approval_entry["subjectDigest"], subject, form)
 
     copies = workspace.copies_root(state) / "cohorts" / cohort_id
-    try:
-        shutil.rmtree(root, ignore_errors=True)  # leftovers of an interrupted import
-        shutil.rmtree(copies, ignore_errors=True)
-        evidence.durable_directory(copies)
-        cases, scopes = [], {}
-        for slot in slots:
-            repo, head = sources[slot]
-            copy = copies / slot
-            workspace.clone(repo, copy)
-            for name in git(copy, "remote").split():
-                git(copy, "remote", "remove", name)
-            revision = git(copy, "rev-parse", "--verify", "HEAD^{commit}")
-            if revision != head:
-                raise ValueError("The cohort copy does not match its source")
-            scopes[slot] = canonical.json_bytes({**form["manifest"], "source_revision": revision})
-            cases.append({"slot": slot, "copy": str(copy), "revision": revision,
-                          "scopeDigest": canonical.digest(scopes[slot])})
-        for name, data in blobs.items():
-            evidence.write_record(root / "files" / name, data)
-        for slot, data in scopes.items():
-            evidence.write_record(root / "cases" / slot / "scope.json", data)
-        record = {
-            "version": 1, "cohortId": cohort_id, "workspaceId": workspace_id, "folder": str(folder),
-            "createdAt": evidence.now(),
-            "approval": {"requestId": approval_entry["requestId"], "entryDigest": approval_entry["digest"],
-                         "subjectDigest": approval_entry["subjectDigest"]},
-            "applied": applied, "obligations": [item["id"] for item in form["manifest"]["obligations"]],
-            "cases": cases, "deviations": [DEVIATION],
-        }
-        evidence.write_record(root / "cohort.json", canonical.json_bytes(record))
-    except BaseException:
-        shutil.rmtree(root, ignore_errors=True)
-        shutil.rmtree(copies, ignore_errors=True)
-        raise
+    (state / "cohorts").mkdir(parents=True, exist_ok=True)
+    with audit_run._locked(state / "cohorts" / f"{cohort_id}.lock"):
+        # A concurrent import of this cohortId may have stored the cohort while this one waited for the lock.
+        replayed = replay(state, cohort_id, workspace_id, folder)
+        if replayed is not None:
+            return replayed
+        try:
+            shutil.rmtree(root, ignore_errors=True)  # leftovers of an interrupted import
+            shutil.rmtree(copies, ignore_errors=True)
+            evidence.durable_directory(copies)
+            cases, scopes = [], {}
+            for slot in slots:
+                repo, head = sources[slot]
+                copy = copies / slot
+                workspace.clone(repo, copy)
+                for name in git(copy, "remote").split():
+                    git(copy, "remote", "remove", name)
+                revision = git(copy, "rev-parse", "--verify", "HEAD^{commit}")
+                if revision != head:
+                    raise ValueError("The cohort copy does not match its source")
+                scopes[slot] = canonical.json_bytes({**form["manifest"], "source_revision": revision})
+                cases.append({"slot": slot, "copy": str(copy), "revision": revision,
+                              "scopeDigest": canonical.digest(scopes[slot])})
+            for name, data in blobs.items():
+                evidence.write_record(root / "files" / name, data)
+            for slot, data in scopes.items():
+                evidence.write_record(root / "cases" / slot / "scope.json", data)
+            record = {
+                "version": 1, "cohortId": cohort_id, "workspaceId": workspace_id, "folder": str(folder),
+                "createdAt": evidence.now(),
+                "approval": {"requestId": approval_entry["requestId"], "entryDigest": approval_entry["digest"],
+                             "subjectDigest": approval_entry["subjectDigest"]},
+                "applied": applied, "obligations": [item["id"] for item in form["manifest"]["obligations"]],
+                "cases": cases, "deviations": [DEVIATION],
+            }
+            evidence.write_record(root / "cohort.json", canonical.json_bytes(record))
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(copies, ignore_errors=True)
+            raise
     return status(state, cohort_id)
 
 

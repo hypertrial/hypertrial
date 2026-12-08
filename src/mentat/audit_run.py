@@ -579,17 +579,16 @@ def _control_passed(state: Path, aid: str) -> bool:
 def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
     """Check the approved scope and the owner context, run the audit and return its outcome as (status, exit code,
     receipt fields)."""
-    try:
-        if receipt.get("cohortId") is None:
-            current = scope.approval_subject(state, receipt["workspaceId"])
-        else:
-            from . import cohort  # cohort imports this module, so it is imported here
+    from . import cohort  # cohort imports this module, so it is imported here
 
-            current = cohort.case_subject(state, receipt["cohortId"], receipt["slot"])
+    cohorted = receipt.get("cohortId") is not None
+    try:
+        current = (cohort.case_subject(state, receipt["cohortId"], receipt["slot"]) if cohorted
+                   else scope.approval_subject(state, receipt["workspaceId"]))
     except (ValueError, workspace.WorkspaceError):
         current = None
     if current != receipt["subject"]:
-        return "failed", 2, {"error": SCOPE_CHANGED}
+        return "failed", 2, {"error": cohort.COPY_CHANGED if cohorted else SCOPE_CHANGED}
     owner = _owner_context(state, path, receipt)
     if owner is None:
         return "failed", 2, {"error": OWNER_MISMATCH}
