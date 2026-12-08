@@ -79,11 +79,13 @@ describe('H1 scope operations', () => {
     await expect(s.operation(operationId)).rejects.toMatchObject({ status: 404 });
   });
 
-  it('follows the operation that a conflicting draft or dry run names', async () => {
+  it('refuses a conflicting draft or dry run with Mentat\'s message, without following the operation it names', async () => {
     const { s, bridge } = setup();
-    bridge.errors.set('scope.draft', new MentatError('A scope draft is already running.', 'conflict', operationId));
-    await expect(s.scopeDraft(workspaceId)).resolves.toEqual({ operationId });
-    // A conflict without an operation ID is a refusal, so it reaches the route as a 409.
+    const runnerOperationId = '7a1e2f3d-4c5b-4a6f-8e9d-0c1b2a3f4e5d';
+    bridge.errors.set('scope.draft', new MentatError('A runner start is in progress. Wait for it to finish.', 'conflict', runnerOperationId));
+    await expect(s.scopeDraft(workspaceId)).rejects.toMatchObject({ code: 'conflict', message: 'A runner start is in progress. Wait for it to finish.', operationId: runnerOperationId });
+    expect(bridge.calls.some(call => call.method === 'operation.get')).toBe(false);
+    // A conflict without an operation ID is a refusal too, so it reaches the route as a 409.
     bridge.errors.set('scope.dryRun', new MentatError('An audit is running.', 'conflict'));
     await expect(s.scopeDryRun(workspaceId)).rejects.toMatchObject({ code: 'conflict', message: 'An audit is running.' });
     expect(bridge.calls.filter(call => call.method === 'scope.draft')).toHaveLength(1);

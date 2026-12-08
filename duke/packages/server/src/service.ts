@@ -179,7 +179,8 @@ export class DukeService {
       this.followOperation(params.operationId); return started;
     } catch (error) {
       // Mentat refuses a second runner or image operation and names the one in progress, so Duke attaches to it.
-      if (error instanceof MentatError && error.code === 'conflict' && error.operationId) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
+      // A refused scope draft or dry run names some other operation, so it is surfaced as a 409 instead.
+      if (error instanceof MentatError && error.code === 'conflict' && error.operationId && !method.startsWith('scope.')) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
       throw error;
     }
   }

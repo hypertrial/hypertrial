@@ -53,6 +53,26 @@ for (const [next, link] of [['sign_in_codex', true], ['none', false]] as const) 
   });
 }
 
+test('a draft refused as a conflict shows Mentat\'s 409 message, and Draft Scope stays usable', async ({ page }) => {
+  await mockScope(page, emptyScope(), { refuse: { draft: 'A runner start is in progress. Wait for it to finish.' } });
+  await openScope(page);
+  const draft = panel(page, 'Draft');
+  await button(draft, 'Draft Scope').click();
+  await expect(page.getByRole('alert')).toHaveText('A runner start is in progress. Wait for it to finish.');
+  await expect(draft.getByRole('status')).toHaveCount(0);
+  await expect(button(draft, 'Draft Scope')).toBeEnabled();
+});
+
+test('a draft answered with another kind of receipt shows no draft progress or failure', async ({ page }) => {
+  await mockScope(page, emptyScope(), { start: { draft: { operationId: draftId, kind: 'runner.start', status: 'failed', error: 'Runner failed to start.' } } });
+  await openScope(page);
+  const draft = panel(page, 'Draft');
+  await Promise.all([page.waitForResponse(response => response.url().includes(`/operations/${draftId}`)), button(draft, 'Draft Scope').click()]);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(draft.getByRole('status')).toHaveCount(0);
+  await expect(button(draft, 'Draft Scope')).toBeEnabled();
+});
+
 test('a valid draft shows its revision, validity, tokens and changes from the saved scope', async ({ page }) => {
   await mockScope(page, draftedScope());
   await openScope(page);
@@ -222,6 +242,13 @@ test('Review Scope is disabled until a Dry Run for this scope passes, and gives 
 
 test('Review Scope waits while the Dry Run runs', async ({ page }) => {
   await mockScope(page, savedScope({ running: { dryRun: dryRunId } }), { receipts: { [dryRunId]: dryRunReceipt('running') } });
+  await openScope(page);
+  await expect(button(page, 'Review Scope')).toBeDisabled();
+  await expect(page.getByText('Wait for the Dry Run to finish before review.')).toBeVisible();
+});
+
+test('Review Scope waits while a new Dry Run runs, even after an earlier one passed', async ({ page }) => {
+  await mockScope(page, savedScope({ dryRun: { status: 'done', record: dryRunRecord }, running: { dryRun: dryRunId } }), { receipts: { [dryRunId]: dryRunReceipt('running') } });
   await openScope(page);
   await expect(button(page, 'Review Scope')).toBeDisabled();
   await expect(page.getByText('Wait for the Dry Run to finish before review.')).toBeVisible();

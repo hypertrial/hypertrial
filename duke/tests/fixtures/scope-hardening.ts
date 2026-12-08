@@ -25,7 +25,8 @@ export const savedScope = (fields: Json = {}): Json => ({ ...needsApproval(unsav
 export const draftedScope = (fields: Json = {}): Json => ({ ...emptyScope(), draft: validDraft, changes: { draft: draftChanges, approved: null }, ...fields });
 export const approvedWithChanges = (changes: Json[]): Json => ({ ...approvedScope(), changes: { draft: null, approved: changes } });
 
-export async function mockScope(page: Page, scope: Json, options: { theme?: 'light' | 'dark'; receipts?: Record<string, Json>; start?: Partial<Record<Start, Json>> } = {}): Promise<AuditMock> {
+// refuse holds the 409 message Mentat gives for a draft or dry run that it will not start.
+export async function mockScope(page: Page, scope: Json, options: { theme?: 'light' | 'dark'; receipts?: Record<string, Json>; start?: Partial<Record<Start, Json>>; refuse?: Partial<Record<Start, string>> } = {}): Promise<AuditMock> {
   // mockAudit spreads its patch over the defaults, so an option the test leaves out must not be passed as undefined.
   const mock = await mockAudit(page, { scope, ...(options.theme && { theme: options.theme }), ...(options.receipts && { receipts: options.receipts }) });
   // Registered after mockAudit, so this layer sees each scope POST first and falls back for everything else.
@@ -40,6 +41,7 @@ export async function mockScope(page: Page, scope: Json, options: { theme?: 'lig
       return route.fulfill({ json: ex.scopeSaved });
     }
     const kind: Start = path.endsWith('/draft') ? 'draft' : 'dryRun';
+    if (options.refuse?.[kind]) return route.fulfill({ status: 409, json: { error: options.refuse[kind] } });
     const id = kind === 'draft' ? draftId : dryRunId;
     const receipt = options.start?.[kind] ?? { operationId: id, kind: kind === 'draft' ? 'scope.draft' : 'scope.dryRun', status: 'completed' };
     mock.receipts[id] = receipt;

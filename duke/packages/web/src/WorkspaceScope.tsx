@@ -42,19 +42,21 @@ function useProjectWorkspace(project: Project) {
 }
 
 // Mentat runs the copy, the draft and the dry run as operations, so each is polled every 2 s until it settles.
-function useOperation(operationId?: string) {
+// A receipt of another kind is not the operation the view asked for, so polling stops on it.
+function useOperation(operationId?: string, kind?: string) {
   return useQuery({
     queryKey: ['operation', operationId],
     queryFn: () => request<ReceiptWithNext>('/operations/' + encodeURIComponent(operationId!)),
     enabled: !!operationId,
     retry: false,
-    refetchInterval: ({ state }) => state.error || (state.data && !active(state.data)) ? false : 2000,
+    refetchInterval: ({ state }) => state.error || (state.data && (!active(state.data) || (kind !== undefined && state.data.kind !== kind))) ? false : 2000,
   });
 }
 
-// Where an operation stands: still running, or failed with the reason Mentat gave.
-function runState(query: { data?: ReceiptWithNext; isError: boolean; error: unknown }, operationId: string | undefined, fallback: string) {
+// Where an operation stands: still running, or failed with the reason Mentat gave. A receipt of another kind is not this operation.
+function runState(query: { data?: ReceiptWithNext; isError: boolean; error: unknown }, operationId: string | undefined, kind: string, fallback: string) {
   const { data } = query;
+  if (data && data.kind !== kind) return { running: false, failure: undefined, next: undefined };
   const running = !!operationId && !query.isError && (!data || active(data));
   const outcome = !running && data && data.status !== 'completed' ? data : undefined;
   return { running, failure: query.isError ? query.error : outcome ? (outcome.error ?? fallback) : undefined, next: outcome?.next };
@@ -154,7 +156,8 @@ function ScopeStatus({ scope, onReviewScope }: { scope: ScopeState; onReviewScop
   if (scope.status === 'stale') return <div className="scope-status" role="status"><p>The copy changed since this scope was saved. Save the scope again.</p></div>;
   if (scope.approval.status === 'approved') return <div className="scope-status" role="status"><p>Scope Approved · Next: Start the Audit</p></div>;
   if (scope.approval.status === 'needs-approval') {
-    const reviewable = !!currentDryRun(scope);
+    // An earlier Dry Run does not count while a new one runs, since its result may change.
+    const reviewable = !scope.running.dryRun && !!currentDryRun(scope);
     const reason = reviewable ? undefined : scope.running.dryRun ? 'Wait for the Dry Run to finish before review.' : 'Run the Dry Run before Review.';
     return <div className="scope-status" role="status">
       <p>Review the saved scope before the audit starts.</p>
@@ -250,10 +253,10 @@ function ScopeSections({ workspaceId, scope, onReviewScope }: { workspaceId: str
   const [startFailure, setStartFailure] = useState<{ draft?: unknown; dryRun?: unknown }>({});
   const draftId = scope.running.draft ?? started.draft;
   const dryRunId = scope.running.dryRun ?? started.dryRun;
-  const draftQuery = useOperation(draftId);
-  const dryRunQuery = useOperation(dryRunId);
-  const draftRun = runState(draftQuery, draftId, 'Mentat did not finish the Scope draft.');
-  const dryRunRun = runState(dryRunQuery, dryRunId, 'Mentat did not finish the Dry Run.');
+  const draftQuery = useOperation(draftId, 'scope.draft');
+  const dryRunQuery = useOperation(dryRunId, 'scope.dryRun');
+  const draftRun = runState(draftQuery, draftId, 'scope.draft', 'Mentat did not finish the Scope draft.');
+  const dryRunRun = runState(dryRunQuery, dryRunId, 'scope.dryRun', 'Mentat did not finish the Dry Run.');
   // Refresh the scope when an operation ends, so its draft or dry run and the running IDs are current.
   const draftDone = !!draftQuery.data && !active(draftQuery.data);
   const dryRunDone = !!dryRunQuery.data && !active(dryRunQuery.data);
