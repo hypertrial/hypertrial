@@ -32,6 +32,9 @@
     "workspace.list",
     "scope.get",
     "scope.save",
+    "scope.draft",
+    "scope.dryRun",
+    "scope.diff",
     "audit.start",
     "audit.get",
     "audit.events",
@@ -360,7 +363,8 @@
               ]
             }
           ]
-        }
+        },
+        "requirements": []
       }
     },
     "scopeSaved": {
@@ -813,6 +817,502 @@
       "error": {
         "code": "conflict",
         "message": "An audit is active; cancel it or wait for it to finish before changing the runner"
+      }
+    },
+    "scopeDraftRequest": {
+      "id": 26,
+      "method": "scope.draft",
+      "params": {
+        "operationId": "draft-1",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70"
+      }
+    },
+    "scopeDraftCompleted": {
+      "method": "operation.updated",
+      "params": {
+        "operationId": "draft-1",
+        "kind": "scope.draft",
+        "status": "completed",
+        "result": {
+          "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+          "status": "valid",
+          "errors": [],
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "tokens": 9120
+        }
+      }
+    },
+    "scopeDraftInvalidCompleted": {
+      "method": "operation.updated",
+      "params": {
+        "operationId": "draft-2",
+        "kind": "scope.draft",
+        "status": "completed",
+        "result": {
+          "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+          "status": "invalid",
+          "errors": [
+            "XCHG-002: statement must occur exactly once in docs/contract.md at d790d022fa97563e2e773d030c3d6e85f97f5a03"
+          ],
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "tokens": 8710
+        }
+      }
+    },
+    "scopeDraftFailed": {
+      "method": "operation.updated",
+      "params": {
+        "operationId": "draft-3",
+        "kind": "scope.draft",
+        "status": "failed",
+        "error": "Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)",
+        "next": "sign_in_codex"
+      }
+    },
+    "scopeDraftConflict": {
+      "id": 27,
+      "error": {
+        "code": "conflict",
+        "message": "An audit is active; cancel it or wait for it to finish before drafting a scope"
+      }
+    },
+    "scopeDryRunRequest": {
+      "id": 28,
+      "method": "scope.dryRun",
+      "params": {
+        "operationId": "dryrun-1",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70"
+      }
+    },
+    "scopeDryRunCompleted": {
+      "method": "operation.updated",
+      "params": {
+        "operationId": "dryrun-1",
+        "kind": "scope.dryRun",
+        "status": "completed",
+        "result": {
+          "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+          "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+          "passed": 2,
+          "failed": 0,
+          "incomplete": 0
+        }
+      }
+    },
+    "scopeDryRunInvalid": {
+      "id": 29,
+      "error": {
+        "code": "invalid_request",
+        "message": "Save the current scope before the dry run"
+      }
+    },
+    "scopeDryRunNotReady": {
+      "method": "operation.updated",
+      "params": {
+        "operationId": "dryrun-2",
+        "kind": "scope.dryRun",
+        "status": "failed",
+        "error": "Runner is not created: mentat runner start",
+        "next": "start_runner"
+      }
+    },
+    "scopeDryRunApprovedConflict": {
+      "id": 30,
+      "error": {
+        "code": "conflict",
+        "message": "Scope is already approved; its dry run is final"
+      }
+    },
+    "scopeDiffRequest": {
+      "id": 31,
+      "method": "scope.diff",
+      "params": {
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "against": "draft"
+      }
+    },
+    "scopeDiffResult": {
+      "id": 31,
+      "result": {
+        "changes": [
+          {
+            "path": "requirements/24de0395-9a01-5e00-ab69-c564ba444e57",
+            "before": null,
+            "after": {
+              "id": "24de0395-9a01-5e00-ab69-c564ba444e57",
+              "area": "nonfunctional",
+              "statement": "Each order is acknowledged within 50 milliseconds at the 99th percentile.",
+              "origin": "intended"
+            }
+          }
+        ]
+      }
+    },
+    "scopeDiffInvalid": {
+      "id": 32,
+      "error": {
+        "code": "invalid_request",
+        "message": "There is no approved scope to compare with"
+      }
+    },
+    "scopeGetH1": {
+      "status": "saved",
+      "summary": "Exchange order book: matching, fills and accounting",
+      "plan": [
+        [
+          "sh",
+          "scripts/run-suite.sh",
+          "x001",
+          "--locked"
+        ],
+        [
+          "sh",
+          "scripts/run-suite.sh",
+          "x002",
+          "--locked"
+        ]
+      ],
+      "manifest": {
+        "version": 1,
+        "notes_path": "openspec/specs/exchange/spec.md",
+        "components": [
+          {
+            "id": "engine",
+            "paths": [
+              "src/engine.rs"
+            ]
+          },
+          {
+            "id": "contract",
+            "paths": [
+              "docs/contract.md"
+            ]
+          }
+        ],
+        "obligations": [
+          {
+            "id": "XCHG-002",
+            "requirement_id": "82abed55-c424-4fd7-a0d2-3962cdb773df",
+            "statement": "Each order's accepted quantity equals its filled, cancelled and remaining quantity.",
+            "source": "docs/contract.md",
+            "components": [
+              "engine"
+            ],
+            "depends_on": [],
+            "assumptions": [],
+            "checks": [
+              [
+                "sh",
+                "scripts/run-suite.sh",
+                "x002",
+                "--locked"
+              ]
+            ]
+          }
+        ]
+      },
+      "requirements": [],
+      "scopeDigest": "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a",
+      "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+      "fas": {
+        "records": 6,
+        "areas": 6
+      },
+      "approval": {
+        "status": "approved",
+        "subject": {
+          "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+          "copy": "/assurance-copies/5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "scopeDigest": "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a",
+          "fasDigest": "dd7ecc300e73bf1aa231a3e4f6e72ada6639b34646dd5c75f423b02afafff88c",
+          "workspaceDigest": "8615bf67663730c68237b51aa01c74d409e3ebfa0ddb23cde704c9a2e97779fd",
+          "imageId": "sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf"
+        },
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+        "entry": {
+          "seq": 1,
+          "prev": "0000000000000000000000000000000000000000000000000000000000000000",
+          "at": "2026-12-07T09:20:00+00:00",
+          "kind": "scope.approval",
+          "subject": {
+            "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+            "copy": "/assurance-copies/5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+            "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+            "scopeDigest": "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a",
+            "fasDigest": "dd7ecc300e73bf1aa231a3e4f6e72ada6639b34646dd5c75f423b02afafff88c",
+            "workspaceDigest": "8615bf67663730c68237b51aa01c74d409e3ebfa0ddb23cde704c9a2e97779fd",
+            "imageId": "sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf"
+          },
+          "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+          "choice": "approve",
+          "requestId": "scope-approval-1",
+          "actor": "duke_local_operator",
+          "digest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8"
+        }
+      },
+      "approved": {
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+        "requestId": "scope-approval-1",
+        "form": {
+          "summary": "Exchange order book: matching, fills and accounting",
+          "plan": [
+            [
+              "sh",
+              "scripts/run-suite.sh",
+              "x001",
+              "--locked"
+            ],
+            [
+              "sh",
+              "scripts/run-suite.sh",
+              "x002",
+              "--locked"
+            ]
+          ],
+          "manifest": {
+            "version": 1,
+            "notes_path": "openspec/specs/exchange/spec.md",
+            "components": [
+              {
+                "id": "engine",
+                "paths": [
+                  "src/engine.rs"
+                ]
+              },
+              {
+                "id": "contract",
+                "paths": [
+                  "docs/contract.md"
+                ]
+              }
+            ],
+            "obligations": [
+              {
+                "id": "XCHG-002",
+                "requirement_id": "82abed55-c424-4fd7-a0d2-3962cdb773df",
+                "statement": "Each order's accepted quantity equals its filled, cancelled and remaining quantity.",
+                "source": "docs/contract.md",
+                "components": [
+                  "engine"
+                ],
+                "depends_on": [],
+                "assumptions": [],
+                "checks": [
+                  [
+                    "sh",
+                    "scripts/run-suite.sh",
+                    "x002",
+                    "--locked"
+                  ]
+                ]
+              }
+            ]
+          },
+          "requirements": []
+        }
+      },
+      "draft": {
+        "version": 1,
+        "operationId": "draft-1",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "createdAt": "2026-12-07T08:55:00+00:00",
+        "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+        "status": "valid",
+        "form": {
+          "summary": "Exchange order book: matching, fills and accounting",
+          "plan": [
+            [
+              "sh",
+              "scripts/run-suite.sh",
+              "x001",
+              "--locked"
+            ],
+            [
+              "sh",
+              "scripts/run-suite.sh",
+              "x002",
+              "--locked"
+            ]
+          ],
+          "manifest": {
+            "version": 1,
+            "notes_path": "openspec/specs/exchange/spec.md",
+            "components": [
+              {
+                "id": "engine",
+                "paths": [
+                  "src/engine.rs"
+                ]
+              },
+              {
+                "id": "contract",
+                "paths": [
+                  "docs/contract.md"
+                ]
+              }
+            ],
+            "obligations": [
+              {
+                "id": "XCHG-002",
+                "requirement_id": "82abed55-c424-4fd7-a0d2-3962cdb773df",
+                "statement": "Each order's accepted quantity equals its filled, cancelled and remaining quantity.",
+                "source": "docs/contract.md",
+                "components": [
+                  "engine"
+                ],
+                "depends_on": [],
+                "assumptions": [],
+                "checks": [
+                  [
+                    "sh",
+                    "scripts/run-suite.sh",
+                    "x002",
+                    "--locked"
+                  ]
+                ]
+              }
+            ]
+          },
+          "requirements": [
+            {
+              "id": "24de0395-9a01-5e00-ab69-c564ba444e57",
+              "area": "nonfunctional",
+              "statement": "Each order is acknowledged within 50 milliseconds at the 99th percentile.",
+              "origin": "intended"
+            }
+          ]
+        },
+        "errors": [],
+        "agent": {
+          "backend": "codex",
+          "model": "gpt-6.1-terra",
+          "tokens": 9120,
+          "seconds": 212
+        }
+      },
+      "dryRun": {
+        "status": "done",
+        "record": {
+          "version": 1,
+          "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+          "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "imageId": "sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf",
+          "scopeDigest": "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a",
+          "startedAt": "2026-12-07T09:10:00+00:00",
+          "finishedAt": "2026-12-07T09:12:00+00:00",
+          "checks": [
+            {
+              "command": [
+                "sh",
+                "scripts/run-suite.sh",
+                "x001",
+                "--locked"
+              ],
+              "status": "passed",
+              "exitCode": 0,
+              "stdoutTail": "x001: 214 passed\n"
+            },
+            {
+              "command": [
+                "sh",
+                "scripts/run-suite.sh",
+                "x002",
+                "--locked"
+              ],
+              "status": "passed",
+              "exitCode": 0,
+              "stdoutTail": "x002: 97 passed\n"
+            }
+          ],
+          "obligations": [
+            {
+              "id": "XCHG-002",
+              "checks": [
+                {
+                  "command": [
+                    "sh",
+                    "scripts/run-suite.sh",
+                    "x002",
+                    "--locked"
+                  ],
+                  "predicted": "pass"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "changes": {
+        "draft": [
+          {
+            "path": "requirements/24de0395-9a01-5e00-ab69-c564ba444e57",
+            "before": null,
+            "after": {
+              "id": "24de0395-9a01-5e00-ab69-c564ba444e57",
+              "area": "nonfunctional",
+              "statement": "Each order is acknowledged within 50 milliseconds at the 99th percentile.",
+              "origin": "intended"
+            }
+          }
+        ],
+        "approved": []
+      },
+      "running": {}
+    },
+    "scopeApprovalReviewH1": {
+      "token": "example-scope-approval-token",
+      "kind": "scope.approval",
+      "subject": {
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "copy": "/assurance-copies/5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+        "scopeDigest": "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a",
+        "fasDigest": "dd7ecc300e73bf1aa231a3e4f6e72ada6639b34646dd5c75f423b02afafff88c",
+        "workspaceDigest": "8615bf67663730c68237b51aa01c74d409e3ebfa0ddb23cde704c9a2e97779fd",
+        "imageId": "sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf"
+      },
+      "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+      "choice": "approve",
+      "detail": "Approve the audit scope for this copy",
+      "artifacts": [
+        {
+          "path": "audit-scope.json",
+          "content": "{\n  \"version\": 1,\n  \"notes_path\": \"openspec/specs/exchange/spec.md\",\n  \"components\": [\n    {\n      \"id\": \"engine\",\n      \"paths\": [\n        \"src/engine.rs\"\n      ]\n    },\n    {\n      \"id\": \"contract\",\n      \"paths\": [\n        \"docs/contract.md\"\n      ]\n    }\n  ],\n  \"obligations\": [\n    {\n      \"id\": \"XCHG-002\",\n      \"requirement_id\": \"82abed55-c424-4fd7-a0d2-3962cdb773df\",\n      \"statement\": \"Each order's accepted quantity equals its filled, cancelled and remaining quantity.\",\n      \"source\": \"docs/contract.md\",\n      \"components\": [\n        \"engine\"\n      ],\n      \"depends_on\": [],\n      \"assumptions\": [],\n      \"checks\": [\n        [\n          \"sh\",\n          \"scripts/run-suite.sh\",\n          \"x002\",\n          \"--locked\"\n        ]\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "path": ".mentat/fas.json",
+          "content": "{\n  \"requirements\": [\n    {\n      \"id\": \"82abed55-c424-4fd7-a0d2-3962cdb773df\",\n      \"area\": \"functional\",\n      \"statement\": \"Each order's accepted quantity equals its filled, cancelled and remaining quantity.\",\n      \"origin\": \"intended\",\n      \"spec_path\": \"openspec/specs/exchange/spec.md\",\n      \"status\": \"unattempted\",\n      \"citations\": [\n        {\n          \"path\": \"docs/contract.md\",\n          \"revision\": \"d790d022fa97563e2e773d030c3d6e85f97f5a03\",\n          \"source\": \"lines 12-12, blob 51b48177031c0fc93554782289adaddefd75cfd8\"\n        }\n      ]\n    }\n  ],\n  \"claims\": [],\n  \"surfaces\": []\n}\n"
+        },
+        {
+          "path": ".mentat/workspace.json",
+          "content": "{\n  \"base_branch\": \"mentat-coverage\",\n  \"auto_merge\": false,\n  \"local_checks\": [],\n  \"source_checks\": [],\n  \"worker_checks\": [\n    [\n      \"sh\",\n      \"scripts/run-suite.sh\",\n      \"x001\",\n      \"--locked\"\n    ],\n    [\n      \"sh\",\n      \"scripts/run-suite.sh\",\n      \"x002\",\n      \"--locked\"\n    ]\n  ],\n  \"scope\": \"Exchange order book: matching, fills and accounting\"\n}\n"
+        },
+        {
+          "path": "openspec/specs/exchange/spec.md",
+          "content": "<!-- mentat:requirement-id=82abed55-c424-4fd7-a0d2-3962cdb773df; area=functional -->\nEach order's accepted quantity equals its filled, cancelled and remaining quantity.\n"
+        },
+        {
+          "path": "dry-run.json",
+          "content": "{\n  \"version\": 1,\n  \"workspaceId\": \"5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70\",\n  \"subjectDigest\": \"e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc\",\n  \"revision\": \"c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0\",\n  \"imageId\": \"sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf\",\n  \"scopeDigest\": \"c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a\",\n  \"startedAt\": \"2026-12-07T09:10:00+00:00\",\n  \"finishedAt\": \"2026-12-07T09:12:00+00:00\",\n  \"checks\": [\n    {\n      \"command\": [\n        \"sh\",\n        \"scripts/run-suite.sh\",\n        \"x001\",\n        \"--locked\"\n      ],\n      \"status\": \"passed\",\n      \"exitCode\": 0,\n      \"stdoutTail\": \"x001: 214 passed\\n\"\n    },\n    {\n      \"command\": [\n        \"sh\",\n        \"scripts/run-suite.sh\",\n        \"x002\",\n        \"--locked\"\n      ],\n      \"status\": \"passed\",\n      \"exitCode\": 0,\n      \"stdoutTail\": \"x002: 97 passed\\n\"\n    }\n  ],\n  \"obligations\": [\n    {\n      \"id\": \"XCHG-002\",\n      \"checks\": [\n        {\n          \"command\": [\n            \"sh\",\n            \"scripts/run-suite.sh\",\n            \"x002\",\n            \"--locked\"\n          ],\n          \"predicted\": \"pass\"\n        }\n      ]\n    }\n  ]\n}\n"
+        }
+      ],
+      "files": [],
+      "expiresAt": "2026-12-07T09:25:00+00:00"
+    },
+    "scopeApprovalNoDryRun": {
+      "id": 33,
+      "error": {
+        "code": "invalid_request",
+        "message": "Run the dry run before approving this scope"
+      }
+    },
+    "scopeApprovalStale": {
+      "id": 34,
+      "error": {
+        "code": "stale",
+        "message": "The reviewed scope changed between prepare and commit; prepare again"
       }
     }
   }
