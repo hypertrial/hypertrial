@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import (
     audit_run,
+    autonomy_run,
     colima,
     decision,
     decisions,
@@ -73,6 +74,13 @@ _ALLOWED = {
     "cohort.import": {"cohortId", "workspaceId", "folder"}, "cohort.start": {"cohortId", "backend", "seconds", "costCap"},
     "cohort.get": {"cohortId"}, "cohort.list": {"workspaceId"},
     "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
+    "autonomy.init": {"repo", "mergePolicy", "trustConfiguredChecks"},
+    "autonomy.run": {"runId", "repo", "backend", "seconds", "costCap", "specSurface"},
+    "autonomy.resume": {"runId", "repo", "sessionId", "backend", "seconds", "costCap"},
+    "autonomy.get": {"runId"}, "autonomy.events": {"runId", "after", "limit"}, "autonomy.log": {"runId", "after", "limit"},
+    "autonomy.cancel": {"runId"}, "autonomy.list": {"repo"}, "autonomy.status": {"repo", "sessionId"},
+    "autonomy.records": {"repo", "sessionId", "resource", "offset", "limit", "revision"},
+    "autonomy.feedback": {"repo", "sessionId", "requestId", "message"},
 }
 # The keys of each decision kind that names a target. reason is optional, except for intent.answers, where the service
 # refuses a missing reason.
@@ -179,6 +187,12 @@ def _workspace_source(params, state):
     if template not in TEMPLATES:
         raise ValueError("template must be rust, python or node")
     return workspace.check_source(state, _path(params, "repo")), template
+
+
+def _clear_termination_markers(state):
+    """A recreated runner has no containers left, so the markers that refuse autonomy runs are cleared."""
+    for marker in (state / "workspaces").glob("*/state.termination-unconfirmed"):
+        marker.unlink(missing_ok=True)
 
 
 def _queued_position(seq):
@@ -530,7 +544,10 @@ class Bridge:
 
         try:
             if scope["kind"] == "runner.start":
-                outcome = {"status": "completed", "result": colima.start(recreate=scope["recreate"])}
+                result = colima.start(recreate=scope["recreate"])
+                if scope["recreate"]:
+                    _clear_termination_markers(state)
+                outcome = {"status": "completed", "result": result}
             elif scope["kind"] == "runner.image.build":
                 outcome = {"status": "completed", "result": image.build(Path(scope["repo"]), scope["revision"])}
             elif scope["kind"] == "workspace.create":
@@ -712,6 +729,47 @@ class Bridge:
             return service.audit_cancel(self.state_directory(), _string(params, "auditId", maximum=64))
         if method == "audit.result":
             return service.audit_result(self.state_directory(), _string(params, "auditId", maximum=64))
+        if method == "autonomy.init":
+            trust = params.get("trustConfiguredChecks", False)
+            if type(trust) is not bool:
+                raise ValueError("trustConfiguredChecks must be boolean")
+            with self.audit_guard():
+                return service.autonomy_init(self.state_directory(), _path(params, "repo"),
+                                             params.get("mergePolicy", "github-protected"), trust)
+        if method in ("autonomy.run", "autonomy.resume"):
+            session = _string(params, "sessionId", maximum=32) if method == "autonomy.resume" else None
+            return service.autonomy_start(self.state_directory(), _string(params, "runId", maximum=32), _path(params, "repo"),
+                                          session=session, spec_surface=params.get("specSurface"),
+                                          seconds=params.get("seconds"), backend=params.get("backend"),
+                                          cost_cap=params.get("costCap"), runner_guard=self.audit_guard)
+        if method == "autonomy.get":
+            return service.autonomy_get(self.state_directory(), _string(params, "runId", maximum=32))
+        if method == "autonomy.events":
+            return service.autonomy_events(self.state_directory(), _string(params, "runId", maximum=32),
+                                           params.get("after", 0), params.get("limit", 1000))
+        if method == "autonomy.log":
+            return service.autonomy_log(self.state_directory(), _string(params, "runId", maximum=32),
+                                        params.get("after"), params.get("limit", 65536))
+        if method == "autonomy.cancel":
+            return service.autonomy_cancel(self.state_directory(), _string(params, "runId", maximum=32))
+        if method == "autonomy.list":
+            return service.autonomy_list(self.state_directory(), _path(params, "repo"))
+        if method == "autonomy.status":
+            return service.autonomy_status(self.state_directory(), _path(params, "repo"),
+                                           _string(params, "sessionId", maximum=32))
+        if method == "autonomy.records":
+            revision = params.get("revision")
+            if revision is not None and (isinstance(revision, bool) or type(revision) is not int):
+                raise ValueError("revision must be an integer")
+            return service.autonomy_records(self.state_directory(), _path(params, "repo"),
+                                            _string(params, "sessionId", maximum=32),
+                                            _string(params, "resource", maximum=32), params.get("offset", 0),
+                                            params.get("limit", 25), revision)
+        if method == "autonomy.feedback":
+            return service.autonomy_feedback(self.state_directory(), _path(params, "repo"),
+                                             _string(params, "sessionId", maximum=32),
+                                             _string(params, "requestId", maximum=128),
+                                             _string(params, "message", maximum=32768))
         if method == "verification.cancel":
             return self.operation_cancel(params)
         if method == "operation.get":
@@ -805,35 +863,41 @@ class Bridge:
 
 
 class AuditWatcher:
-    """Pushes audit.updated and queue.updated from stat polls. Only serve() runs one; Bridge itself never pushes these."""
+    """Pushes audit.updated, autonomy.updated and queue.updated from stat polls. Only serve() runs one; Bridge itself never
+    pushes these."""
 
     def __init__(self, bridge, push, interval=0.5):
         self.bridge = bridge
         self.push = push
         self.interval = interval
-        self.sent = {}  # auditId -> (status, progressBytes, logBytes) of the last push
-        self.active = set()  # the audits active on the previous tick
+        self.sent = {}  # (method, runId) -> the fields of its last push
+        self.active = {}  # method -> the run IDs active on the previous tick
         self.queue = {"entries": []}  # the queue as an empty bridge starts, so an empty queue is not pushed
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
-    def tick(self):
-        state = self.bridge.state_directory()
+    def push_runs(self, state, method, listed, status):
+        previous = self.active.get(method, set())
         try:
-            active = set(audit_run.active(state))
-        except Exception:  # a bad receipt among the audits: keep the last set and list again on the next tick
-            active = self.active
-        # The first tick pushes every active audit, which is how a restarted bridge reattaches.
-        for aid in sorted(active | self.active):
+            active = set(listed(state))
+        except Exception:  # a bad receipt among the runs: keep the last set and list again on the next tick
+            active = previous
+        # The first tick pushes every active run, which is how a restarted bridge reattaches.
+        for run_id in sorted(active | previous):
             try:
-                snapshot = audit_run.status(state, aid)
-                key = (snapshot["status"], snapshot["progressBytes"], snapshot["logBytes"])
-                if self.sent.get(aid) != key:
-                    self.sent[aid] = key
-                    self.push({"method": "audit.updated", "params": snapshot})
+                snapshot = status(state, run_id)
+                key = tuple(snapshot.get(field) for field in ("status", "sessionId", "progressBytes", "logBytes"))
+                if self.sent.get((method, run_id)) != key:
+                    self.sent[(method, run_id)] = key
+                    self.push({"method": method, "params": snapshot})
             except Exception:  # one bad receipt is skipped; it is polled again on the next tick
                 continue
-        self.active = active
+        self.active[method] = active
+
+    def tick(self):
+        state = self.bridge.state_directory()
+        self.push_runs(state, "audit.updated", audit_run.active, audit_run.status)
+        self.push_runs(state, "autonomy.updated", autonomy_run.active, autonomy_run.status)
         try:
             queue = service.queue_list(state)
             if queue != self.queue:

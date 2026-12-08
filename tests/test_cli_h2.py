@@ -19,7 +19,6 @@ from test_service_s1 import IMAGE, source_repo
 from typer.testing import CliRunner
 
 from mentat import (
-    autonomy_cli,
     cli,
     image,
     keychain,
@@ -146,7 +145,7 @@ def test_queue_turn_runs_a_reaper_for_the_block_and_finishes_it_on_a_clean_exit(
             events.append("finish")
 
     monkeypatch.setattr(reaper, "start", lambda pid: events.append(("start", pid)) or Guard())
-    with autonomy_cli.queue_turn("audit", "mentat check", tmp_path, "/repo"):
+    with cli.queue_turn("audit", "mentat check", tmp_path, "/repo"):
         assert Cancellable.tracker is not None
         Cancellable.tracker("+7")
     assert Cancellable.tracker is None

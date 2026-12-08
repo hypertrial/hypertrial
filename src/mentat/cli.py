@@ -8,10 +8,11 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NoReturn
 from uuid import uuid4
 
 import typer
@@ -23,14 +24,13 @@ from . import (
     evidence,
     image,
     local_command,
+    reaper,
+    runqueue,
     service,
     spec_review,
     verification,
 )
-from .autonomy_cli import AgentBackend, queue_turn
-from .autonomy_cli import agent_backend as selected_backend
-from .autonomy_cli import register as register_autonomy
-from .autonomy_runtime import codex_status
+from .autonomy_runtime import Cancellable, codex_status
 from .canonical import decode_json, json_bytes
 from .claims import checked_claims, provenance_lines, write_claims
 from .claims_notion import notion_claims
@@ -42,9 +42,9 @@ from .project import Project, load_project, snapshot
 from .project_formal import run_formal, tool_info
 from .runner import run_behavior, runner_info
 from .showcases.polaris.cli import app as polaris_app
+from .source_verify import verify_source
 
 app = typer.Typer(pretty_exceptions_enable=False)
-register_autonomy(app)
 spec_app = typer.Typer(no_args_is_help=True)
 claims_app = typer.Typer(no_args_is_help=True)
 evidence_app = typer.Typer(no_args_is_help=True)
@@ -68,6 +68,7 @@ app.add_typer(image_app, name="image", help="Create, build and pin a repository'
 workspace_app = typer.Typer(no_args_is_help=True)
 scope_app = typer.Typer(no_args_is_help=True)
 audit_app = typer.Typer(no_args_is_help=True)
+autonomy_app = typer.Typer(no_args_is_help=True)
 cohort_app = typer.Typer(no_args_is_help=True)
 rule_app = typer.Typer(no_args_is_help=True)
 intent_app = typer.Typer(no_args_is_help=True)
@@ -77,6 +78,7 @@ api_key_app = typer.Typer(no_args_is_help=True)
 app.add_typer(workspace_app, name="workspace", help="Create and inspect workspaces.")
 app.add_typer(scope_app, name="scope", help="Save and approve the audit scope of a workspace.")
 app.add_typer(audit_app, name="audit", help="Start, inspect and cancel module-scoped audits.")
+app.add_typer(autonomy_app, name="autonomy", help="Start, follow, stop and resume autonomous sessions on a repository.")
 app.add_typer(cohort_app, name="cohort", help="Import and start a blind cohort of case folders, and inspect it.")
 app.add_typer(rule_app, name="rule", help="Decide one rule of a completed audit.")
 app.add_typer(intent_app, name="intent", help="Answer one question of a completed audit.")
@@ -91,7 +93,59 @@ Against = Annotated[str | None, typer.Option(help="Full commit ID to compare wit
 JsonOutput = Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")]
 Reason = Annotated[str | None, typer.Option(help="Why. Required for reject and defer.")]
 _USER_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _CLI_ACTOR = "cli_tty"
+
+
+def _emit(value: dict) -> None:
+    typer.echo(json.dumps(value, sort_keys=True, allow_nan=False))
+
+
+def _failure(exc: Exception) -> NoReturn:
+    _emit({"schema_version": 1, "status": "incomplete", "detail": str(exc)})
+    raise typer.Exit(2)
+
+
+@contextmanager
+def queue_turn(kind: str, ref: str, state: Path, label: str) -> Iterator[None]:
+    """Hold a CLI ticket in the per-user runner queue for the whole block, so the command waits behind queued work.
+    A reaper ends this process's grandchildren if it is killed, and a clean exit tells it to kill nothing."""
+    guard = reaper.start(os.getpid())
+    Cancellable.tracker = guard.track
+    try:
+        seq = runqueue.enqueue(kind, ref, state, label, None)
+        with runqueue.turn(seq, cancelled=lambda: False):
+            yield
+    finally:
+        Cancellable.tracker = None
+        guard.finish()
+
+
+AgentBackend = Annotated[str | None, typer.Option("--agent-backend", help="Agent backend: responses (default, API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]
+
+
+def selected_backend(value: str | None) -> str:
+    chosen = value or os.environ.get("MENTAT_AGENT_BACKEND") or "responses"
+    if chosen not in ("responses", "codex"):
+        raise ValueError(f"unknown agent backend: {chosen}; use responses or codex")
+    return chosen
+
+
+@app.command("source-verify")
+def source_verification(repo: Repo, rev: str, path: str, function: str,
+                        spec: Annotated[Path, typer.Option(exists=True, dir_okay=False)]) -> None:
+    """Prove a supported committed Python function under an explicit sidecar contract."""
+    try:
+        if spec.stat().st_size > 16384:
+            raise ValueError("source contract is too large")
+        contract = json.loads(spec.read_text())
+        if not isinstance(contract, dict) or set(contract) != {"inputs", "requires", "ensures"}:
+            raise ValueError("source contract needs inputs, requires, and ensures")
+        result = verify_source(repo, rev, path, function, **contract)
+    except _ERRORS as exc:
+        _failure(exc)
+    _emit(result)
+    raise typer.Exit({"proved": 0, "counterexample": 1, "incomplete": 2}[result["status"]])
 
 
 def _cost_cap_value(value: float) -> float:
@@ -968,12 +1022,14 @@ def _require_terminal() -> None:
         raise ValueError("Operator approval or acceptance requires an interactive terminal")
 
 
-def _wait(state: Path, aid: str, output_json: bool) -> int:
-    """Print the audit's events until it ends, and return its exit code. Ctrl-C requests a cancel and keeps waiting."""
+def _wait(state: Path, aid: str, output_json: bool, *, autonomy: bool = False) -> int:
+    """Print the events until the audit or autonomy run ends, and return its exit code. Ctrl-C requests an audit's cancel
+    and keeps waiting; an autonomy run is detached, so Ctrl-C only stops following it."""
+    events, get = (service.autonomy_events, service.autonomy_get) if autonomy else (service.audit_events, service.audit_get)
     cursor = 0
     while True:
         try:
-            page = service.audit_events(state, aid, cursor)
+            page = events(state, aid, cursor)
             for event in page["events"]:
                 typer.echo(json_bytes(event).decode().rstrip())
             cursor = page["next"]
@@ -981,8 +1037,11 @@ def _wait(state: Path, aid: str, output_json: bool) -> int:
                 break
             time.sleep(1)
         except KeyboardInterrupt:
+            if autonomy:
+                typer.echo(f"Stopped following; run {aid} keeps going.", err=True)
+                raise typer.Exit(130) from None
             service.audit_cancel(state, aid)
-    snapshot = service.audit_get(state, aid)
+    snapshot = get(state, aid)
     _report(snapshot, output_json)
     return 2 if snapshot.get("exitCode") is None else snapshot["exitCode"]
 
@@ -1117,6 +1176,161 @@ def audit_compare(ctx: typer.Context, a: str, b: str, output_json: JsonOutput = 
         if result["inputs"]["differences"]:
             typer.echo(f"Inputs differ  {', '.join(result['inputs']['differences'])}")
     finish({"status": "pass" if same else "violation", **result}, output_json)
+
+
+def _newest_session(state: Path, repo: Path) -> str:
+    sessions = service.autonomy_list(state, repo)["sessions"]
+    if not sessions:
+        raise ValueError("Session not found")
+    return sessions[0]["sessionId"]
+
+
+@autonomy_app.command("init")
+def autonomy_init(
+    ctx: typer.Context,
+    repo: Repo,
+    merge_policy: Annotated[str, typer.Option(help="Merge enforcement: github-protected or controller-private.")] = "github-protected",
+    trust_configured_checks: Annotated[bool, typer.Option(help="Trust the reviewed configured checks as mandatory gates.")] = False,
+    output_json: JsonOutput = False,
+) -> None:
+    """Pin this repository's autonomy policy once, and write .mentat/workspace.json when it is missing."""
+    from .bridge import Bridge
+
+    def action() -> dict:
+        state = _mentat_state(ctx)
+        with Bridge(state).audit_guard():
+            return service.autonomy_init(state, repo, merge_policy, trust_configured_checks)
+
+    _show(output_json, action)
+
+
+def _start(ctx: typer.Context, repo: Path, session: str | None, *, resume: bool, backend: str, time_limit: int,
+           cost_cap: float | None, spec_surface: str | None, wait: bool, output_json: bool) -> None:
+    """Queue one run, or resume a session, and print its snapshot; with --wait, follow it to its exit code."""
+    from .bridge import Bridge
+
+    try:
+        state = _mentat_state(ctx)
+        if resume and session is None:
+            session = _newest_session(state, repo)
+        rid = uuid4().hex
+        snapshot = service.autonomy_start(state, rid, repo, session=session, spec_surface=spec_surface, seconds=time_limit,
+                                          backend=backend, cost_cap=cost_cap, runner_guard=Bridge(state).audit_guard)
+        if not wait:
+            _report(snapshot, output_json)
+            return
+        code = _wait(state, rid, output_json, autonomy=True)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    raise typer.Exit(code)
+
+
+@autonomy_app.command("run")
+def autonomy_run(
+    ctx: typer.Context,
+    repo: Repo,
+    backend: Annotated[Literal["codex", "responses"],
+                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    time_limit: Annotated[int, typer.Option("--time", help="Time limit in seconds, 60 to 7200.")] = 3600,
+    cost_cap: Annotated[float | None,
+                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+    spec_surface: Annotated[str | None,
+                            typer.Option(help="Repo-relative tracked path of a spec surface to review without agent file edits.")] = None,
+    wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the run's exit code.")] = False,
+    output_json: JsonOutput = False,
+) -> None:
+    """Start an autonomous session on the repository. The run is queued and keeps going after this command exits."""
+    _start(ctx, repo, None, resume=False, backend=backend, time_limit=time_limit, cost_cap=cost_cap,
+           spec_surface=spec_surface, wait=wait, output_json=output_json)
+
+
+@autonomy_app.command("resume")
+def autonomy_resume(
+    ctx: typer.Context,
+    repo: Repo,
+    session: Annotated[str | None, typer.Option(help="Session to resume. Defaults to the newest.")] = None,
+    backend: Annotated[Literal["codex", "responses"],
+                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    time_limit: Annotated[int, typer.Option("--time", help="Time limit in seconds, 60 to 7200.")] = 3600,
+    cost_cap: Annotated[float | None,
+                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+    wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the run's exit code.")] = False,
+    output_json: JsonOutput = False,
+) -> None:
+    """Resume a session on its pinned source and policy. Its earlier attempts and findings are kept."""
+    _start(ctx, repo, session, resume=True, backend=backend, time_limit=time_limit, cost_cap=cost_cap,
+           spec_surface=None, wait=wait, output_json=output_json)
+
+
+@autonomy_app.command("status")
+def autonomy_status(
+    ctx: typer.Context,
+    repo: Repo,
+    session: Annotated[str | None, typer.Option(help="Session ID. Defaults to the newest.")] = None,
+    resource: Annotated[str | None,
+                        typer.Option(help="Page one record kind: requirements, claims, jobs, findings, decisions, evidence or inventory.")] = None,
+    offset: Annotated[int, typer.Option(help="First record of the page, with --resource.")] = 0,
+    output_json: JsonOutput = False,
+) -> None:
+    """Show a session's status and counts, or with --resource, one page of its records."""
+    if resource is None and offset:
+        raise typer.BadParameter("--offset applies to --resource")
+
+    def action() -> dict:
+        state = _mentat_state(ctx)
+        selected = session or _newest_session(state, repo)
+        if resource is None:
+            return service.autonomy_status(state, repo, selected)
+        return service.autonomy_records(state, repo, selected, resource, offset)
+
+    _show(output_json, action)
+
+
+@autonomy_app.command("list")
+def autonomy_list(ctx: typer.Context, repo: Repo, output_json: JsonOutput = False) -> None:
+    """List a repository's runs and sessions, newest first."""
+    _show(output_json, lambda: service.autonomy_list(_mentat_state(ctx), repo))
+
+
+@autonomy_app.command("log")
+def autonomy_log(
+    ctx: typer.Context,
+    rid: Annotated[str, typer.Argument(help="Run ID.")],
+    follow: Annotated[bool, typer.Option("--follow", help="Keep printing until the run ends. Ctrl-C stops following only.")] = False,
+) -> None:
+    """Print a run's log: its last 64 KiB, or with --follow, everything as it is written."""
+    cursor = None
+    try:
+        state = _mentat_state(ctx)
+        while True:
+            page = service.autonomy_log(state, rid, cursor)
+            typer.echo(page["text"], nl=False)
+            cursor = page["next"]
+            if page["done"] or not follow:
+                return
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+
+
+@autonomy_app.command("cancel")
+def autonomy_cancel(ctx: typer.Context, rid: Annotated[str, typer.Argument(help="Run ID.")]) -> None:
+    """Stop a run. A running run is interrupted once and its session pauses; a queued run is canceled."""
+    _show(False, lambda: service.autonomy_cancel(_mentat_state(ctx), rid))
+
+
+@autonomy_app.command("feedback")
+def autonomy_feedback(
+    ctx: typer.Context,
+    repo: Repo,
+    session: Annotated[str, typer.Option(help="Session ID.")],
+    message: Annotated[str, typer.Argument(help="Feedback for the session's next resume.")],
+) -> None:
+    """Record feedback in a session's ledger for its next resume. It never changes the decision journal."""
+    _show(False, lambda: service.autonomy_feedback(_mentat_state(ctx), repo, session, uuid4().hex, message))
 
 
 @cohort_app.command("import")
