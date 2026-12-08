@@ -42,6 +42,17 @@ accepted specification checkpoint in the session:
    controller queues nothing and records one finding that the checkpoint
    could not be validated.
 
+   A source correction that blocks ends its cycle, and the block fences the head it
+   targeted. When that fence belongs to the blocked cycle
+   (`autonomy_audit.blocked_cycle_fences`), the early stop queues the configured
+   checks on that accepted head and no verification there. The fence admits only
+   that check job. It still refuses other jobs on that head that carry a source
+   cycle or target it, except that kinds without a cycle in the enqueue allowlist
+   (`enqueue_job`, `autonomy_state.py`) may still be queued,
+   and `review_fix`, `adjudicate_*` and `investigate_defect` transitions are not
+   staled by the fence (`source_transition_ready`). Both exemptions predate this
+   rule.
+
 ## Invariants
 
 - The final-batch path is unchanged: every accepted final batch queues checks
@@ -111,7 +122,7 @@ Found in review and not fixed here:
 
 - Owner feedback after an early stop starts from the session base, so its checkpoint is a sibling of the verified one. The engine does not validate a sibling, so that checkpoint gets the unvalidated finding and no verification.
 - The mapping share is checked between batches. Revise rounds inside one batch are not limited by it and can use part of the reserve. The cost cap still applies.
+- A correction opened by the final source review after an early stop is not seen by the early-stop gate while its cycle is active; an active cycle's head is still under correction. The final-batch path behaves the same way.
 - Checks are queued together with verification. When verification is queued again for a head, its checks run again even if they passed. A stop and the final path on one identical head queue verification twice.
-- A correction opened by the final source review after an early stop is not seen by the early-stop gate. The final-batch path behaves the same way.
 - A crash between queuing verification and writing the gap loses the gap. Queued specification jobs left at the deadline, and a specification job whose lease expires at its attempt limit, produce no early stop. After an exception in a transition the gap states the generic reason.
 - A checkpoint written by an earlier engine has no review chain recorded and cannot be verified by an early stop. Sessions restart on an engine change, so this needs a resumed session across versions.
