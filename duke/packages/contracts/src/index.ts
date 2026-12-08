@@ -44,9 +44,6 @@ export interface ImageBuildResult { imageId: string; dockerfileSha256: string; r
 // Runner and image operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string; next?: NextAction; queuePosition?: number }
 export interface AttentionItem { id: string; taskId?: string; projectId: string; title: string; detail: string; kind: 'permission' | 'violation' | 'incomplete' | 'interrupted' | 'unconfigured' | 'review'; severity: 'high' | 'medium' | 'low'; createdAt: string }
-export type MentatResource = 'jobs' | 'findings' | 'evidence';
-export type MentatSession = { status:'not-configured' | 'unavailable'; detail:string } | { status:'available'; snapshotId:string; serverId:string; storeId:string; sessionId:string|null; observedAt:number; revision:string|null; base:string|null; lifecycle:string; controller:string; freshness:string; counts:Record<MentatResource,number>; expiresAt:number };
-export interface MentatSessionPage { snapshotId:string; resource:MentatResource; offset:number; total:number; nextOffset:number|null; omissions?:number|null; items:{id:string; status?:string; freshness?:string; summary?:string; role?:string; loop?:string; severity?:string; method?:string; reason?:string; unavailableFields:string[]}[] }
 export interface RequirementCitation { path: string; revision: string; source: string }
 export interface Requirement { id: string; area: string; statement: string; origin: string; specPath: string; citations: RequirementCitation[]; status: string; claims: { id: string; statement: string; active: boolean; gap?: string }[] }
 export interface ProjectRequirements { projectId: string; base: string; status: 'available' | 'missing' | 'invalid' | 'unavailable'; requirements: Requirement[]; unmatchedClaims: { id: string; statement: string; reason: string }[] }
@@ -54,7 +51,7 @@ export interface TaskEvidence { taskId: string; runId?: string; revision?: strin
 export interface EvidenceRunRef { runId: string; base: string; revision: string; runner: string; contractDigest: string }
 export interface EvidenceProjection { run: EvidenceRunRef & { manifestDigest: string; status: string; qualificationStatus?: string }; claims: { id: string; statement: string; assumptions: string[]; locations?: {commit:string;blob:string;path:string;start_line:number;end_line:number}[]; assurance?: {implementation_checks?:{check_id:string;case_ids?:string[]}[];witness_checks?:{check_id:string;case_ids?:string[]}[];bounds?:{id:string;statement:string;kind:string;assumption?:string;checks?:{check_id:string;case_ids?:string[]}[]}[];exclusions?:{scenario:string;reason:string;effect:string;affected_claims:string[]}[];deviations?:{citation:{commit:string;blob:string;path:string;start_line:number;end_line:number};rationale:string;effect:string}[]}; checks: {id:string;method:string;status:string;engine?:string;artifacts:Record<string,{name:string;sha256:string}>;artifactOmissions:string[];logOmissions:string[];outcome?:string;qualified?:boolean;requiredCases?:string[];caseResults?:Record<string,string>}[] }[]; environment: {runner:string;tools:Record<string,string>;platform?:string;image?:string;image_id?:string}; omissions:string[] }
 export interface ScopedComparison { mode: string; status: string; before: EvidenceProjection['run']; after: EvidenceProjection['run']; scopeDifferences:string[]; environmentChanged:boolean; inputChanges?:Record<string,string>; claims: {id:string;definition?:string;checks?:{id:string;kind?:string;before?:{status:string};after?:{status:string}}[];before?:{checks:{id:string;kind:string;status:string}[]}|null;after?:{checks:{id:string;kind:string;status:string}[]}|null}[]; omissions:string[] }
-export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number; mentatSessionMonitoring?:true }
+export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number }
 // S1 exchange slice: bridge results for workspaces, scope, audit runs and rule decisions (bridge S1 amendment).
 export type WorkspaceTemplate = 'rust' | 'python' | 'node';
 export interface WorkspaceRecord { version: 1; workspaceId: string; sourceRepo: string; sourceHead: string; copy: string; branch: 'mentat-coverage'; template: WorkspaceTemplate; createdAt: string; configCommit: string; pinCommit: string; imageId: string; dockerfileSha256: string }
@@ -253,7 +250,8 @@ const auditStatusSchema = z.enum(['queued', 'running', 'cancel_requested', 'comp
 const auditPhaseSchema = z.enum(['waiting_for_runner', 'preflight', 'snapshot', 'session', 'report', 'finished']);
 const auditJobSchema = z.object({ jobId: z.string().min(1), kind: z.string().min(1), role: z.string().min(1), loop: z.string().min(1), item: z.string().min(1), status: z.enum(['queued', 'running', 'succeeded', 'failed', 'retrying', 'stale']), attempt: z.number().int().min(0) }).strict();
 const auditUsageSchema = z.object({ tokens: z.number().int().min(0).nullable(), calls: z.number().int().min(0), failed: z.number().int().min(0), elapsedSeconds: z.number().min(0), limitSeconds: z.number().min(0), spent: z.number().nullable(), cap: z.number().nullable() }).strict();
-const auditExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: z.enum(['time limit', 'plan limit', 'cost cap', 'interrupted', 'failed']).nullable() }).strict();
+const auditStopSchema = z.enum(['time limit', 'plan limit', 'cost cap', 'interrupted', 'failed']);
+const auditExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: auditStopSchema.nullable() }).strict();
 // A cohort audit is not a campaign member, so its campaignId and run are null (M8).
 const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), backend: auditBackendSchema, costCap: costCapSchema.nullable(), queuePosition: z.number().int().min(1).optional(), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict(), campaignId: campaignIdSchema.nullable(), run: z.number().int().min(1).nullable(), againOf: auditIdSchema.nullable() }).strict();
 const auditSummarySchema = auditSnapshotSchema.omit({ phase: true, jobs: true, usage: true, exit: true, logTail: true });
@@ -374,6 +372,61 @@ export type CohortStop = z.infer<typeof cohortStopSchema>;
 export type CohortList = z.infer<typeof cohortListResultSchema>;
 export type CohortImportParams = z.infer<typeof cohortImportParamsSchema>;
 export type CohortStartParams = z.infer<typeof cohortStartParamsSchema>;
+// M9 autonomy runs and sessions. Params are strict; results and the notification are checked as Mentat returns them.
+const utf8 = new TextEncoder();
+const bytesAtMost = (limit: number) => (value: string) => utf8.encode(value).byteLength <= limit;
+const sessionIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
+const autonomyRequestIdSchema = z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/);
+const autonomySecondsSchema = z.number().int().min(60).max(7200);
+const specSurfaceSchema = z.string().min(1).refine(bytesAtMost(1024)).refine(value => !value.startsWith('/') && !value.includes('\0') && !value.split('/').includes('..'), { message: 'specSurface must be a repo-relative path.' });
+const autonomyModeSchema = z.enum(['run', 'resume']);
+const autonomySessionStatusSchema = z.enum(['queued', 'running', 'paused', 'completed', 'blocked', 'failed', 'stopped', 'invalidated']);
+const autonomySessionEndSchema = z.enum(['paused', 'blocked', 'completed', 'invalidated']);
+const autonomyPhaseSchema = z.enum(['waiting_for_runner', 'preflight', 'session', 'finished']);
+const autonomyResourceSchema = z.enum(['requirements', 'claims', 'jobs', 'findings', 'decisions', 'evidence', 'inventory']);
+const autonomyCostCapRule = (value: { backend: string; costCap?: number }) => value.backend === 'responses' || value.costCap === undefined;
+const autonomyCostCapMessage = { message: 'costCap is only valid with the responses backend.' };
+const autonomyText = z.string().max(4096);
+const autonomyRunFields = { runId: runIdSchema, repo: absolutePathSchema, mode: autonomyModeSchema, sessionId: sessionIdSchema.nullable(), specSurface: specSurfaceSchema.nullable(), seconds: autonomySecondsSchema, backend: auditBackendSchema, costCap: costCapSchema.nullable(), head: revisionSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), status: auditStatusSchema, exitCode: z.number().int().nullable().optional(), stop: auditStopSchema.nullable().optional(), sessionStatus: autonomySessionEndSchema.nullable().optional(), error: z.string().min(1).optional() };
+const autonomyExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: auditStopSchema.nullable(), sessionStatus: autonomySessionEndSchema.nullable() }).strict();
+// A resume names its session. Replays and the child's own write fill in the session of a run.
+export const autonomyRunSummarySchema = z.object(autonomyRunFields).strict()
+  .refine(run => run.mode === 'run' || run.sessionId !== null, { message: 'A resume names its session.' });
+// The run snapshot: the receipt summary, plus the progress that the run's events carry.
+export const autonomyRunSnapshotSchema = z.object({ ...autonomyRunFields, phase: autonomyPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: autonomyExitSchema.optional(), queuePosition: z.number().int().min(1).optional(), logTail: z.string().max(4096).refine(bytesAtMost(4096)).optional() }).strict()
+  .refine(run => run.queuePosition === undefined || run.status === 'queued', { message: 'Only a queued run has a queue position.' })
+  .refine(run => run.logTail === undefined || run.status === 'failed' || run.status === 'interrupted', { message: 'Only a failed or interrupted run has a log tail.' });
+const autonomyEventSchema = z.discriminatedUnion('type', [
+  z.object({ ...auditEventBase, type: z.literal('phase'), name: autonomyPhaseSchema }).strict(),
+  z.object({ ...auditEventBase, type: z.literal('job') }).extend(auditJobSchema.shape).strict(),
+  z.object({ ...auditEventBase, type: z.literal('usage') }).extend(auditUsageSchema.shape).strict(),
+  z.object({ ...auditEventBase, type: z.literal('exit') }).extend(autonomyExitSchema.shape).strict(),
+  z.object({ ...auditEventBase, type: z.literal('queue'), position: z.number().int().min(1) }).strict(),
+  z.object({ ...auditEventBase, type: z.literal('truncated') }).strict(),
+]);
+export const autonomyEventsSchema = z.object({ events: z.array(autonomyEventSchema).max(1000), next: z.number().int().min(0), done: z.boolean() }).strict();
+export const autonomyInitParamsSchema = z.object({ repo: absolutePathSchema, mergePolicy: z.enum(['github-protected', 'controller-private']).optional(), trustConfiguredChecks: z.boolean().optional() }).strict();
+export const autonomyInitResultSchema = z.object({ repo: absolutePathSchema, configCommitted: z.boolean(), policy: z.object({ mergePolicy: z.enum(['github-protected', 'controller-private']), autoMerge: z.boolean(), sessionSeconds: z.number().int().min(1), concurrency: z.number().int().min(1), maxAttempts: z.number().int().min(1), reviewRounds: z.number().int().min(0), localChecks: z.array(argvSchema), workerChecks: z.array(argvSchema), sourceChecks: z.array(argvSchema), imageId: imageIdSchema }).strict() }).strict();
+export const autonomyRunParamsSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, backend: auditBackendSchema, seconds: autonomySecondsSchema.optional(), costCap: costCapSchema.optional(), specSurface: specSurfaceSchema.optional() }).strict()
+  .refine(autonomyCostCapRule, autonomyCostCapMessage);
+export const autonomyResumeParamsSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, sessionId: sessionIdSchema, backend: auditBackendSchema, seconds: autonomySecondsSchema.optional(), costCap: costCapSchema.optional() }).strict()
+  .refine(autonomyCostCapRule, autonomyCostCapMessage);
+export const autonomyRunIdParamsSchema = z.object({ runId: runIdSchema }).strict();
+export const autonomyEventsParamsSchema = z.object({ runId: runIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(1000).optional() }).strict();
+export const autonomyLogParamsSchema = z.object({ runId: runIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(65536).optional() }).strict();
+export const autonomyListParamsSchema = z.object({ repo: absolutePathSchema }).strict();
+export const autonomyListResultSchema = z.object({ initialized: z.boolean(), configCommitted: z.boolean(), runs: z.array(autonomyRunSummarySchema).max(100), sessions: z.array(z.object({ sessionId: sessionIdSchema, status: autonomySessionStatusSchema, head: revisionSchema, base: revisionSchema, createdAt: datetimeSchema, deadline: datetimeSchema }).strict()).max(100) }).strict();
+export const autonomyStatusParamsSchema = z.object({ repo: absolutePathSchema, sessionId: sessionIdSchema }).strict();
+const autonomyCountsSchema = z.object({ requirements: z.number().int().min(0), claims: z.number().int().min(0), jobs: z.number().int().min(0), findings: z.number().int().min(0), decisions: z.number().int().min(0), evidence: z.number().int().min(0), inventory: z.number().int().min(0) }).strict();
+export const autonomyStatusResultSchema = z.object({ sessionId: sessionIdSchema, status: autonomySessionStatusSchema, head: revisionSchema, base: revisionSchema, revision: z.number().int().min(0), freshness: z.object({ status: z.enum(['current', 'unknown']), observed_at: z.number().min(0) }).strict(), counts: autonomyCountsSchema, blockedBy: z.array(z.enum(['failed_jobs', 'deferred_decisions', 'gap_findings', 'unresolved_claims'])), publications: z.array(z.object({ head: revisionSchema, status: z.string().min(1), url: z.string().min(1).max(2048).optional() }).strict()), merges: z.array(z.object({ head: revisionSchema, status: z.string().min(1) }).strict()), pendingFeedback: z.number().int().min(0).max(100) }).strict();
+export const autonomyRecordsParamsSchema = z.object({ repo: absolutePathSchema, sessionId: sessionIdSchema, resource: autonomyResourceSchema, offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional(), revision: z.number().int().min(0).optional() }).strict();
+// Record items keep the projection's names. Other fields are dropped, as the Duke view never reads them.
+const autonomyRecordSchema = z.object({ id: z.string().min(1).max(256), unavailable_fields: z.array(z.string().max(128)).max(64).optional(), status: autonomyText.optional(), freshness: autonomyText.optional(), summary: autonomyText.optional(), statement: autonomyText.optional(), role: autonomyText.optional(), loop: autonomyText.optional(), severity: autonomyText.optional(), method: autonomyText.optional(), reason: autonomyText.optional() });
+export const autonomyRecordsResultSchema = z.object({ resource: autonomyResourceSchema, offset: z.number().int().min(0), total: z.number().int().min(0), next: z.number().int().min(0).nullable(), revision: z.number().int().min(0), items: z.array(autonomyRecordSchema).max(100) }).strict();
+export const autonomyFeedbackParamsSchema = z.object({ repo: absolutePathSchema, sessionId: sessionIdSchema, requestId: autonomyRequestIdSchema, message: z.string().refine(value => value.trim().length > 0 && bytesAtMost(8192)(value), { message: 'message must be non-blank and at most 8192 bytes.' }) }).strict();
+export const autonomyFeedbackResultSchema = z.object({ status: z.literal('recorded'), seq: z.number().int().min(1) }).strict();
+export const autonomyUpdatedSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, sessionId: sessionIdSchema.nullable(), status: auditStatusSchema, progressBytes: z.number().int().min(0), logBytes: z.number().int().min(0) }).strict();
+export const autonomyUpdatedNotificationSchema = z.object({ method: z.literal('autonomy.updated'), params: autonomyUpdatedSchema }).strict();
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'evidence.inspect') return z.object({run:projectedRun,claims:z.array(z.object({id:z.string(),statement:z.string(),assumptions:z.array(z.string()),locations:z.array(citation).optional(),assurance:projectedAssurance.optional(),checks:z.array(projectedCheck)})),environment:z.object({runner:z.string(),tools:z.record(z.string(),z.string()),platform:z.string().optional(),image:z.string().optional(),image_id:z.string().optional()}),omissions:z.array(z.string())}).parse(value);
   if (method === 'evidence.compareScoped') return z.object({mode:z.string(),status:z.string(),before:projectedRun,after:projectedRun,scopeDifferences:z.array(z.string()),environmentChanged:z.boolean(),inputChanges:z.record(z.string(),z.string()).optional(),claims:z.array(z.object({id:z.string(),definition:z.string().optional(),checks:z.array(comparedCheck).optional(),before:comparedSide,after:comparedSide})),omissions:z.array(z.string())}).parse(value);
@@ -407,6 +460,14 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'queue.list') return queueListSchema.parse(value);
   if (method === 'settings.setApiKey') return apiKeySetResultSchema.parse(value);
   if (method === 'settings.clearApiKey') return apiKeyClearResultSchema.parse(value);
+  if (method === 'autonomy.init') return autonomyInitResultSchema.parse(value);
+  if (method === 'autonomy.run' || method === 'autonomy.resume' || method === 'autonomy.get' || method === 'autonomy.cancel') return autonomyRunSnapshotSchema.parse(value);
+  if (method === 'autonomy.events') return autonomyEventsSchema.parse(value);
+  if (method === 'autonomy.log') return auditLogPageSchema.parse(value);
+  if (method === 'autonomy.list') return autonomyListResultSchema.parse(value);
+  if (method === 'autonomy.status') return autonomyStatusResultSchema.parse(value);
+  if (method === 'autonomy.records') return autonomyRecordsResultSchema.parse(value);
+  if (method === 'autonomy.feedback') return autonomyFeedbackResultSchema.parse(value);
   if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
   return value;
 }
