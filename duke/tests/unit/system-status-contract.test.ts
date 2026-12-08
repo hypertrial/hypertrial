@@ -6,6 +6,7 @@ const status = {
   codex: { required: '0.174.0', found: '0.174.0', login: 'chatgpt', ready: true, detail: 'Codex is ready.', next: 'none' },
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
+  notionToken: { set: false, last4: null },
   queue: { length: 0 },
 };
 
@@ -34,10 +35,20 @@ describe('system.status contract', () => {
     expect(() => validateBridgeResult('system.status', { ...status, apiKey: { set: false, last4: null, error: '' } })).toThrow();
     expect(() => validateBridgeResult('system.status', { ...status, apiKey: { set: false, last4: null, detail: 'locked' } })).toThrow();
   });
-  it('rejects a status without the API key or the queue', () => {
+  it('accepts a set Notion token with its last four characters', () => {
+    const notionToken = { set: true, last4: 'Q7vX' };
+    expect(validateBridgeResult('system.status', { ...status, notionToken }).notionToken).toEqual(notionToken);
+  });
+  it('rejects an unset Notion token that reports last four characters, or an error field', () => {
+    expect(() => validateBridgeResult('system.status', { ...status, notionToken: { set: false, last4: 'Q7vX' } })).toThrow();
+    expect(() => validateBridgeResult('system.status', { ...status, notionToken: { set: false, last4: null, error: 'locked' } })).toThrow();
+  });
+  it('rejects a status without the API key, the Notion token or the queue', () => {
     const { apiKey: _apiKey, ...withoutApiKey } = status;
+    const { notionToken: _notionToken, ...withoutNotionToken } = status;
     const { queue: _queue, ...withoutQueue } = status;
     expect(() => validateBridgeResult('system.status', withoutApiKey)).toThrow();
+    expect(() => validateBridgeResult('system.status', withoutNotionToken)).toThrow();
     expect(() => validateBridgeResult('system.status', withoutQueue)).toThrow();
   });
 });
