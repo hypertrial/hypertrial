@@ -84,7 +84,7 @@ def status() -> dict:
     }
     profiles = _profiles()
     if profiles is None:
-        return _state("Colima is unavailable: install it with Homebrew", "error", "unknown", versions, next_action="install_colima")
+        return _state("Colima is unavailable: run scripts/install", "error", "unknown", versions, next_action="install_colima")
     entry = next((item for item in profiles if item.get("name") == PROFILE), None)
     if entry is None:
         return _state("Runner is not created: mentat runner start", "missing", "unknown", versions, next_action="start_runner")
