@@ -40,7 +40,11 @@
     "audit.events",
     "audit.cancel",
     "audit.result",
-    "audit.list"
+    "audit.list",
+    "audit.log",
+    "queue.list",
+    "settings.setApiKey",
+    "settings.clearApiKey"
   ],
   "examples": {
     "startResponse": {
@@ -1322,6 +1326,295 @@
       "error": {
         "code": "stale",
         "message": "The reviewed scope changed between prepare and commit; prepare again"
+      }
+    },
+    "auditStartCodexRequest": {
+      "id": 35,
+      "method": "audit.start",
+      "params": {
+        "auditId": "7d2a9c4e1b6f4a08b3e5d9c2f8a1b604",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "backend": "codex",
+        "seconds": 1800
+      }
+    },
+    "auditStartResponsesRequest": {
+      "id": 36,
+      "method": "audit.start",
+      "params": {
+        "auditId": "4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "backend": "responses",
+        "seconds": 1800,
+        "costCap": 2.0
+      }
+    },
+    "auditQueuedPosition": {
+      "auditId": "7d2a9c4e1b6f4a08b3e5d9c2f8a1b604",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "status": "queued",
+      "createdAt": "2026-12-07T09:32:00+00:00",
+      "seconds": 1800,
+      "phase": "waiting_for_runner",
+      "jobs": [],
+      "usage": null,
+      "backend": "codex",
+      "costCap": null,
+      "queuePosition": 2,
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      }
+    },
+    "auditRunningResponses": {
+      "auditId": "4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "status": "running",
+      "createdAt": "2026-12-07T09:30:00+00:00",
+      "startedAt": "2026-12-07T09:31:00+00:00",
+      "seconds": 1800,
+      "phase": "session",
+      "jobs": [
+        {
+          "jobId": "job-1",
+          "kind": "fas",
+          "role": "reviewer",
+          "loop": "scl",
+          "item": "XCHG-002",
+          "status": "succeeded",
+          "attempt": 1
+        },
+        {
+          "jobId": "job-2",
+          "kind": "check",
+          "role": "auditor",
+          "loop": "scl",
+          "item": "XCHG-002",
+          "status": "running",
+          "attempt": 1
+        }
+      ],
+      "usage": {
+        "tokens": null,
+        "calls": 3,
+        "failed": 0,
+        "elapsedSeconds": 95,
+        "limitSeconds": 1800,
+        "spent": 0.42,
+        "cap": 2.0
+      },
+      "backend": "responses",
+      "costCap": 2.0,
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      }
+    },
+    "auditCompletedCostCap": {
+      "auditId": "1f6c3b8e5a2d4c9f7e0b1a4d6c8e2f35",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "status": "completed",
+      "createdAt": "2026-12-07T08:10:00+00:00",
+      "startedAt": "2026-12-07T08:11:00+00:00",
+      "finishedAt": "2026-12-07T08:26:00+00:00",
+      "seconds": 1800,
+      "phase": "finished",
+      "jobs": [
+        {
+          "jobId": "job-1",
+          "kind": "fas",
+          "role": "reviewer",
+          "loop": "scl",
+          "item": "XCHG-002",
+          "status": "succeeded",
+          "attempt": 1
+        },
+        {
+          "jobId": "job-2",
+          "kind": "check",
+          "role": "auditor",
+          "loop": "scl",
+          "item": "XCHG-002",
+          "status": "succeeded",
+          "attempt": 1
+        }
+      ],
+      "usage": {
+        "tokens": null,
+        "calls": 5,
+        "failed": 0,
+        "elapsedSeconds": 900,
+        "limitSeconds": 1800,
+        "spent": 1.0,
+        "cap": 1.0
+      },
+      "exit": {
+        "code": 3,
+        "status": "completed",
+        "stop": "cost cap"
+      },
+      "exitCode": 3,
+      "compositionDigest": "ed2d632f04989dba4be37a05d3c3f7d7a9f98ec13af8bc346502253e7eb52a29",
+      "backend": "responses",
+      "costCap": 1.0,
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      }
+    },
+    "auditLogRequest": {
+      "id": 37,
+      "method": "audit.log",
+      "params": {
+        "auditId": "4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14",
+        "after": 1210,
+        "limit": 4096
+      }
+    },
+    "auditLogPage": {
+      "text": "09:31:20Z job XCHG-002 fas succeeded (attempt 1)\n09:31:21Z job XCHG-002 check running (attempt 1)\n",
+      "next": 1308,
+      "size": 1404,
+      "done": false
+    },
+    "auditLogTail": {
+      "text": "08:11:00Z phase waiting_for_runner\n08:11:04Z phase preflight\n08:11:05Z phase snapshot\n08:11:06Z phase session\n08:11:50Z job XCHG-002 fas succeeded (attempt 1)\n08:11:51Z job XCHG-002 check running (attempt 1)\n08:25:50Z job XCHG-002 check succeeded (attempt 1)\n08:25:55Z phase report\n08:26:00Z phase finished\n",
+      "next": 307,
+      "size": 307,
+      "done": true
+    },
+    "queueList": {
+      "entries": [
+        {
+          "position": 1,
+          "kind": "audit",
+          "ref": "4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14",
+          "label": "/repo-copy",
+          "local": true,
+          "running": true,
+          "createdAt": "2026-12-07T09:31:00+00:00"
+        },
+        {
+          "position": 2,
+          "kind": "audit",
+          "ref": "7d2a9c4e1b6f4a08b3e5d9c2f8a1b604",
+          "label": "/repo-copy-2",
+          "local": true,
+          "running": false,
+          "createdAt": "2026-12-07T09:32:00+00:00"
+        },
+        {
+          "position": 3,
+          "kind": "verification",
+          "ref": "verify-2",
+          "label": "/repo-copy",
+          "local": true,
+          "running": false,
+          "createdAt": "2026-12-07T09:33:00+00:00"
+        },
+        {
+          "position": 4,
+          "kind": "autonomy",
+          "local": false,
+          "running": false
+        }
+      ]
+    },
+    "auditUpdatedNotification": {
+      "method": "audit.updated",
+      "params": {
+        "auditId": "4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "status": "running",
+        "progressBytes": 2048,
+        "logBytes": 1404
+      }
+    },
+    "queueUpdatedNotification": {
+      "method": "queue.updated",
+      "params": {
+        "entries": [
+          {
+            "position": 1,
+            "kind": "audit",
+            "ref": "4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14",
+            "label": "/repo-copy",
+            "local": true,
+            "running": true,
+            "createdAt": "2026-12-07T09:31:00+00:00"
+          },
+          {
+            "position": 2,
+            "kind": "audit",
+            "ref": "7d2a9c4e1b6f4a08b3e5d9c2f8a1b604",
+            "label": "/repo-copy-2",
+            "local": true,
+            "running": false,
+            "createdAt": "2026-12-07T09:32:00+00:00"
+          },
+          {
+            "position": 3,
+            "kind": "verification",
+            "ref": "verify-2",
+            "label": "/repo-copy",
+            "local": true,
+            "running": false,
+            "createdAt": "2026-12-07T09:33:00+00:00"
+          },
+          {
+            "position": 4,
+            "kind": "autonomy",
+            "local": false,
+            "running": false
+          }
+        ]
+      }
+    },
+    "apiKeySetRequest": {
+      "id": 38,
+      "method": "settings.setApiKey",
+      "params": {
+        "key": "sk-fixture-not-a-real-key-0001"
+      }
+    },
+    "apiKeySet": {
+      "set": true,
+      "last4": "0001"
+    },
+    "apiKeyCleared": {
+      "set": false,
+      "last4": null
+    },
+    "apiKeyInvalidError": {
+      "id": 39,
+      "error": {
+        "code": "invalid_request",
+        "message": "The key must be sk- followed by 20 to 200 letters, digits, - or _"
+      }
+    },
+    "systemStatusWithApiKey": {
+      "apiKey": {
+        "set": true,
+        "last4": "0001"
+      },
+      "queue": {
+        "length": 4
+      }
+    },
+    "verificationQueued": {
+      "operationId": "verify-2",
+      "kind": "verification",
+      "status": "running",
+      "queuePosition": 3
+    },
+    "queueBusyConflict": {
+      "id": 40,
+      "error": {
+        "code": "conflict",
+        "message": "The runner queue is not empty; wait for queued work to finish before changing the runner"
       }
     }
   }
