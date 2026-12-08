@@ -546,7 +546,7 @@ def test_import_checks_deadline_before_retrying_bad_batch(repo, monkeypatch):
 
     def fail(root, entries):
         attempts.append(entries)
-        clock[0] = 61
+        clock[0] = 26
         raise ValueError("bad object")
 
     monkeypatch.setattr(openspec, "read_blobs", fail)
@@ -572,7 +572,7 @@ def test_import_checks_deadline_between_successfully_read_files(repo, monkeypatc
 
         class AdvanceOnDecode(bytes):
             def decode(self, *args, **kwargs):
-                clock[0] = 61
+                clock[0] = 26
                 return super().decode(*args, **kwargs)
 
         blobs[first] = (mode, AdvanceOnDecode(data))
