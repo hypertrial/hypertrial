@@ -1,4 +1,5 @@
 import concurrent.futures
+import json
 import threading
 from pathlib import Path
 
@@ -143,8 +144,8 @@ def test_export_of_missing_run_does_not_create_state(tmp_path):
     assert not state.exists()
 
 
-def test_export_of_saved_polaris_run_copies_its_bundle(tmp_path):
-    # Polaris verify saves a schema-1 "verification" record; export must keep accepting it.
+def test_export_of_saved_polaris_run_is_refused(tmp_path):
+    # Polaris verify saves a schema-1 "verification" record; only project verification runs export.
     state = evidence.state_directory(tmp_path / "state")
     run_id = "d" * 32
     evidence.save_run(
@@ -168,8 +169,9 @@ def test_export_of_saved_polaris_run_copies_its_bundle(tmp_path):
     result = CliRunner().invoke(
         app, ["--state", str(state), "evidence", "export", run_id, "--out", str(out), "--json"]
     )
-    assert result.exit_code == 0, result.output
-    assert (out / "manifest.json").is_file()
+    assert result.exit_code == 2, result.output
+    assert "Only a project verification run can be exported" in json.loads(result.output)["detail"]
+    assert not out.exists()
 
 
 def test_publication_syncs_receipt_before_publishing_bundle(tmp_path, monkeypatch):

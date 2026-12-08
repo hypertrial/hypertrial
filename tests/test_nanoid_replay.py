@@ -158,9 +158,11 @@ def test_nanoid_fresh_checkout_replay(tmp_path, monkeypatch):
 
     exported = tmp_path / "exported evidence with spaces"
     invoke(state, ["evidence", "export", before["run_id"], "--out", str(exported), "--json"])
+    assert json.loads((exported / "manifest.json").read_text())["kind"] == "run"
+    run_directory = exported / "runs" / before["run_id"]
     artifact, original = witness(before)
-    assert (exported / artifact).read_bytes() == original
-    manifest = json.loads((exported / "manifest.json").read_text())
+    assert (run_directory / artifact).read_bytes() == original
+    manifest = json.loads((run_directory / "manifest.json").read_text())
     assert hashlib.sha256(original).hexdigest() == manifest["artifacts"][artifact]
     reproduced = json.loads(
         command("/bin/sh", "-c", manifest["host_reproduce"], cwd=tmp_path, expected=1)

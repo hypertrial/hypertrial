@@ -238,7 +238,7 @@ def show(review: dict) -> None:
     _line("approved .mentat files", review["approved_files"])
     if review["base_files"]:
         _line("approved base files", review["base_files"])
-    if "delta" in review:
+    if review.get("delta") is not None:
         typer.echo("Changes since comparison base")
         for key, value in review["delta"].items():
             if value:
