@@ -274,7 +274,11 @@ def test_rule_decision_refusals(tmp_path, completed):
     assert missing.value.code == "invalid_request"
 
     failed = "fedcba9876543210fedcba9876543210"
-    start(state, wid, failed, tmp_path, mode="fail")
+    # A scope with a completed run takes only Run Again, which needs its rules decided first.
+    review = service.prepare(state, None, RULE_DECISION, request_id="b-0", action="unresolved", target=TARGET)
+    service.commit(state, review["token"], "b-0", actor=ACTOR)
+    service.audit_start(state, failed, wid, again_of=AID, runner_guard=contextlib.nullcontext,
+                        child=child(tmp_path, scope.approval_subject(state, wid)["scopeDigest"], "fail"))
     assert wait_terminal(state, failed)["status"] == "failed"
     with pytest.raises(workspace.WorkspaceError, match="not completed") as incomplete:
         service.prepare(state, None, RULE_DECISION, request_id="b-3", action="approve",

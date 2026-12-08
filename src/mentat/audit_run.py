@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -20,8 +21,9 @@ from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import canonical, evidence, local_command, reaper, runqueue, scope, workspace
+from . import canonical, evidence, gitio, local_command, reaper, runqueue, scope, workspace
 from .autonomy_runtime import Cancellable
+from .project import safe_relative_path
 
 AUDIT_ID = re.compile(r"[a-f0-9]{32}")
 ACTIVE = frozenset({"queued", "running", "cancel_requested"})
@@ -34,9 +36,15 @@ _FINAL = frozenset({"usage", "exit"})
 _LOGGED = frozenset({"phase", "job", "queue"})  # the events that also get a run.log line
 _LOG_BYTES = 65536
 _SUMMARY = ("auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds", "exitCode",
-            "compositionDigest", "error", "approval", "backend", "costCap")
+            "compositionDigest", "error", "approval", "backend", "costCap", "campaignId", "run", "againOf")
 _JOB_STATUS = {"job_claimed": "running", "job_retry_limit": "failed", "source_epoch_stale": "stale"}
 _TAIL_BYTES = 4096
+OWNER_MISMATCH = "Owner context does not match its receipt"
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+_FAS = ".mentat/fas.json"
+# A carried reviewed file: the FAS and the capability specs it cites (the notes_path grammar). local_command checks the overlay too.
+_CARRIED = re.compile(r"\.mentat/fas\.json|openspec/specs/[^/]+/spec\.md")
+_CARRY_FILES, _CARRY_BYTES = 32, gitio.MAX_FILE  # gitio's committed-file read refuses anything larger
 
 
 def run_directory(state: Path, copy: str | Path, aid: str) -> Path:
@@ -262,6 +270,12 @@ def _reconciled(state: Path):
 
 
 # Defined before list: list shadows the builtin, so the annotation below must be evaluated before that name is bound.
+def members(state: Path, wid: str, campaign: str) -> list[dict]:
+    """Every receipt of the workspace whose campaignId is campaign, reconciled and unbounded. Reads no progress.jsonl."""
+    return [receipt for receipt in _reconciled(state)
+            if receipt["workspaceId"] == wid and receipt.get("campaignId") == campaign]
+
+
 def active(state: Path) -> list[str]:
     """The IDs of audits that are queued, running or cancel_requested, after reconcile. Builds no snapshots."""
     return [receipt["auditId"] for receipt in _reconciled(state) if receipt["status"] in ACTIVE]
@@ -293,10 +307,21 @@ def result(state: Path, aid: str) -> dict:
     if canonical.digest(scope_raw) != report["scope_digest"]:
         raise workspace.WorkspaceError("internal", "The run's approved scope does not match its composition")
     statements = {item["id"]: item["statement"] for item in canonical.decode_json(scope_raw, limit=None)["obligations"]}
+    questions = canonical.decode_json((run / "report.json").read_bytes(), limit=None)
+    carried = canonical.decode_json((path / "owner-context.json").read_bytes(), limit=None)["carried"]
     return {
-        "auditId": aid, "compositionDigest": canonical.digest(raw), "scopeDigest": report["scope_digest"],
+        "auditId": aid, "campaignId": receipt["campaignId"], "run": receipt["run"],
+        # The FAS this run was given in place of the seeded one, or None. The run used it because the overlay replaced it.
+        "carried": None if carried is None else {
+            "fromAudit": carried["fromAudit"],
+            "fasSha256": next(item["sha256"] for item in carried["files"] if item["path"] == _FAS)},
+        "compositionDigest": canonical.digest(raw), "scopeDigest": report["scope_digest"],
         "sourceRevision": report["source_revision"], "checkpoint": report["checkpoint"],
         "exitCode": receipt.get("exitCode"),
+        "reportDigest": canonical.digest((json.dumps(questions, indent=2, sort_keys=True) + "\n").encode()),
+        # The service adds each question's answer from the campaign's intent.answers, as it adds each rule's decision.
+        "questions": [{"questionId": item["id"], "question": item["question"], "source": item["source"],
+                       "requirementId": item["requirement_id"]} for item in questions["questions"]],
         "rules": [{"obligationId": item["id"], "requirementId": item["requirement_id"],
                    "statement": statements[item["id"]], "source": item["source"], "components": item["components"],
                    "status": item["status"], "gaps": item["gaps"], "checks": item["checks"]}
@@ -439,27 +464,104 @@ def _start(receipt: dict):
     receipt.update(status="running", startedAt=evidence.now())
 
 
-def _audit(state: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
-    """Check the approved scope, run the audit and return its outcome as (status, exit code, receipt fields)."""
+def _carried(name: str) -> bool:
+    """Whether name may be carried: a safe relative path in the carried grammar."""
+    try:
+        safe_relative_path(name)
+    except ValueError:
+        return False
+    return _CARRIED.fullmatch(name) is not None
+
+
+def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.OwnerContext | None:
+    """The owner context the service wrote before the spawn, with the carried files it names. None when the file or any
+    carried file does not have the digest it is named by, so the run is refused before any model call."""
+    try:
+        raw = (path / "owner-context.json").read_bytes()
+        if canonical.digest(raw) != receipt["ownerContextDigest"]:
+            return None
+        context = canonical.decode_json(raw, limit=None)
+        overlay = {}
+        if context["carried"] is not None:
+            source = _directory(state, context["carried"]["fromAudit"]) / "reviewed"
+            for item in context["carried"]["files"]:
+                if not _carried(item["path"]) or _SHA256.fullmatch(item["sha256"]) is None:
+                    return None
+                content = (source / item["sha256"]).read_bytes()
+                if canonical.digest(content) != item["sha256"]:
+                    return None
+                overlay[item["path"]] = content
+        return local_command.OwnerContext(
+            feedback={item["obligationId"]: (item["feedback"],) for item in context["suggestions"]},
+            answers=[{"questionId": item["questionId"], "question": item["question"], "answer": item["answer"]}
+                     for item in context["answers"]],
+            overlay=overlay,
+        )
+    except (OSError, KeyError, TypeError, ValueError, workspace.WorkspaceError):
+        return None
+
+
+def _carry(path: Path, repo: Path, checkpoint: str) -> bool:
+    """Copy the checkpoint's FAS and the specs it cites into reviewed/, each named by its sha256, then the manifest. The
+    copy is staged in reviewed.partial and renamed once whole, so reviewed/ is never partial. A refusal writes nothing
+    and returns False; the run's status does not change."""
+    try:
+        fas = canonical.decode_json(gitio.read_file(repo, checkpoint, _FAS))
+        names = {_FAS, *(item["spec_path"] for item in [*fas["requirements"], *fas["claims"]] if "spec_path" in item)}
+        if len(names) > _CARRY_FILES or not all(_carried(name) for name in names):
+            return False
+        files = {name: gitio.read_file(repo, checkpoint, name) for name in sorted(names)}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return False
+    if any(len(content) > _CARRY_BYTES for content in files.values()):
+        return False
+    entries = [{"path": name, "sha256": canonical.digest(content), "bytes": len(content)}
+               for name, content in files.items()]
+    staging = path / "reviewed.partial"
+    try:
+        staging.mkdir(mode=0o700)
+        for entry in entries:
+            evidence.write_record(staging / entry["sha256"], files[entry["path"]])
+        evidence.write_record(staging / "manifest.json",
+                              canonical.json_bytes({"version": 1, "checkpoint": checkpoint, "files": entries}))
+        staging.rename(path / "reviewed")
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        return False
+    return True
+
+
+def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
+    """Check the approved scope and the owner context, run the audit and return its outcome as (status, exit code,
+    receipt fields)."""
     try:
         current = scope.approval_subject(state, receipt["workspaceId"])
     except ValueError:
         current = None
     if current != receipt["subject"]:
         return "failed", 2, {"error": SCOPE_CHANGED}
+    owner = _owner_context(state, path, receipt)
+    if owner is None:
+        return "failed", 2, {"error": OWNER_MISMATCH}
     aid = receipt["auditId"]
     code = local_command.run(
         state, cost_cap=receipt["costCap"], seconds=receipt["seconds"], backend=receipt["backend"],
         audit_scope=state / "workspaces" / receipt["workspaceId"] / "scope.json", run_id=f"audit-{aid}",
-        progress=progress,
+        progress=progress, owner=owner,
     )
     run = run_directory(state, receipt["copy"], aid)
     if code == 130:
         return "canceled", 130, {}
     if code in (0, 3) and (run / "composition.json").is_file():
         raw = (run / "composition.json").read_bytes()
-        if canonical.decode_json(raw, limit=None)["scope_digest"] == receipt["subject"]["scopeDigest"]:
-            return "completed", code, {"compositionDigest": canonical.digest(raw), "runDir": str(run)}
+        composition = canonical.decode_json(raw, limit=None)
+        if composition["scope_digest"] == receipt["subject"]["scopeDigest"]:
+            fields: dict[str, object] = {"compositionDigest": canonical.digest(raw), "runDir": str(run)}
+            if composition["checkpoint"] is not None:
+                # shortcut: local_command.run has returned, so a retention prune in the gap loses the carry (reviewed false);
+                # carry inside local_command, before its run is pruned, to close it.
+                fields["reviewed"] = _carry(path, run / "repo", composition["checkpoint"])
+            return "completed", code, fields
         return "failed", 2, {"error": "Composition does not match the approved scope"}
     return "failed", 2, {"error": "The audit did not complete; see the run log"}
 
@@ -492,7 +594,7 @@ def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner
         return "canceled", 130, {}
     if _update(path, _start)["status"] != "running":
         return "canceled", 130, {}
-    return _audit(state, receipt, progress)
+    return _audit(state, path, receipt, progress)
 
 
 def _settle(status: str, code: int, fields: dict):
@@ -554,8 +656,9 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGINT, signal.SIG_IGN)  # a late cancel must not cut the final writes
         progress.close()
         progress.phase("finished")
-        journal.emit("exit", code=code, status=status, stop=_stop(code, status, _cost_reason(run)))
-        _update(path, _settle(status, code, fields))
+        stop = _stop(code, status, _cost_reason(run))
+        journal.emit("exit", code=code, status=status, stop=stop)
+        _update(path, _settle(status, code, {**fields, "stop": stop}))
     guard.finish()  # a clean exit: the reaper kills nothing and removes no containers
     os.close(args.owner_fd)
     return code

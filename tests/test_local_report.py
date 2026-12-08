@@ -361,7 +361,8 @@ def test_an_answer_counts_as_delivered_only_when_this_runs_session_consumed_it(c
     projection = {"requirements": [{"id": "R-1", "area": "functional", "statement": "Users log in",
                                     "origin": "uncertain", "citations": []}]}
     qid = "Q-" + digest("R-1\nis this intended? users log in")
-    message = local_report._message(qid, "Is this intended? Users log in", "Yes, email only.")
+    message = local_report._message(qid, "Is this intended? Users log in", "Yes, email only.",
+                                    "from the repository's .mentat/intent.md")
     answers = {qid: ("Yes, email only.", YES_DIGEST)}
     events = [{"seq": 2, "kind": "human_feedback", "payload": {"message": message}}]
 
@@ -467,6 +468,29 @@ def test_duplicate_answers_keep_the_last_non_empty_body(tmp_path):
     answers, messages, _ = local_report.owner_answers(project, LAST)
 
     assert answers["Q-aaaaaaaaaa"][0] == "second" and "second" in messages["Q-aaaaaaaaaa"]
+
+
+def test_a_journal_answer_names_its_origin_and_keeps_its_question_id():
+    entries = [{"questionId": "Q-aaaaaaaaaa", "question": "Is this intended? Users log in", "answer": "Yes, email only.",
+                "auditId": "a" * 32, "entryDigest": "b" * 64}]
+
+    answers, messages, gaps = local_report.journal_answers(entries)
+
+    assert answers == {"Q-aaaaaaaaaa": ("Yes, email only.", YES_DIGEST)}
+    message = messages["Q-aaaaaaaaaa"]
+    assert "to the question Q-aaaaaaaaaa " in message and "from Mentat's decision journal" in message
+    assert "intent.md" not in message
+    assert gaps == []
+
+
+def test_a_journal_answer_too_long_to_send_is_a_gap():
+    entries = [{"questionId": "Q-aaaaaaaaaa", "question": "q" * local_report.MESSAGE_LIMIT, "answer": "Yes",
+                "auditId": "a" * 32, "entryDigest": "b" * 64}]
+
+    answers, messages, gaps = local_report.journal_answers(entries)
+
+    assert answers == {} and messages == {}
+    assert gaps == [("answer", f"answer to Q-aaaaaaaaaa is too long to send (limit {local_report.MESSAGE_LIMIT} characters)")]
 
 
 def test_unknown_ids_are_capped_in_their_gap(tmp_path):

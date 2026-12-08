@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
-  apiKeyClearResultSchema, apiKeySetResultSchema, apiKeyStatusSchema, auditLogParamsSchema, auditStartParamsSchema, auditUpdatedNotificationSchema,
-  bridgeErrorSchema, decisionEntrySchema, queueBusyErrorSchema, queueStatusSchema, queueUpdatedNotificationSchema, s1DecisionPrepareParamsSchema,
-  scopeSaveParamsSchema, setApiKeyParamsSchema, validateBridgeResult, workspaceCreateParamsSchema, workspaceCreateResultSchema, workspaceRecordSchema,
+  againBlockedErrorSchema, apiKeyClearResultSchema, apiKeySetResultSchema, apiKeyStatusSchema, auditLogParamsSchema, auditStartParamsSchema, auditUpdatedNotificationSchema,
+  bridgeErrorSchema, campaignCapConflictErrorSchema, campaignGetParamsSchema, decisionEntrySchema, decisionPrepareSchema, queueBusyErrorSchema, queueStatusSchema,
+  queueUpdatedNotificationSchema, s1DecisionPrepareParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, validateBridgeResult, workspaceCreateParamsSchema,
+  workspaceCreateResultSchema, workspaceRecordSchema,
 } from '../../packages/contracts/src/index.js';
 
 const fixture = JSON.parse(readFileSync(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url), 'utf8'));
@@ -120,5 +121,49 @@ describe('S1 audit job shapes Mentat returns', () => {
     const audit = structuredClone(examples.auditRunningResponses);
     audit.jobs = [{ jobId: 'j1', kind: 'generate_spec', role: 'implementer', loop: 'scl', item: 'cas.inventory', status: 'queued', attempt: 0 }];
     expect(() => validateBridgeResult('audit.get', audit)).not.toThrow();
+  });
+});
+
+describe('H3 bridge fixture', () => {
+  it('lists campaign.get', () => {
+    expect(fixture.methods).toContain('campaign.get');
+  });
+  it('validates Run Again requests and the queued Run Again snapshot', () => {
+    const { params } = examples.auditAgainRequest;
+    expect(auditStartParamsSchema.safeParse(params).success).toBe(true);
+    expect(auditStartParamsSchema.safeParse({ ...params, seconds: 1800 }).success).toBe(true);
+    expect(auditStartParamsSchema.safeParse({ ...params, backend: 'codex' }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ ...params, costCap: 1 }).success).toBe(false);
+    expect(auditStartParamsSchema.safeParse({ auditId: params.auditId, workspaceId: params.workspaceId }).success).toBe(false);
+    expect(() => validateBridgeResult('audit.start', examples.auditAgainQueued)).not.toThrow();
+  });
+  it('validates the Run Again refusals', () => {
+    expect(() => campaignCapConflictErrorSchema.parse(examples.auditAgainCapConflict.error)).not.toThrow();
+    expect(() => campaignCapConflictErrorSchema.parse({ code: 'conflict', message: examples.campaignStopped.again.detail })).not.toThrow();
+    expect(() => againBlockedErrorSchema.parse({ code: 'conflict', message: examples.campaignAgainBlocked.again.detail })).not.toThrow();
+    expect(againBlockedErrorSchema.safeParse({ code: 'conflict', message: 'Run Again starts from the latest completed run (run 2).' }).success).toBe(false);
+  });
+  it('validates campaign.get requests and results', () => {
+    expect(() => campaignGetParamsSchema.parse(examples.campaignGetRequest.params)).not.toThrow();
+    expect(campaignGetParamsSchema.safeParse({ campaignId: 'short' }).success).toBe(false);
+    for (const name of ['campaignEmpty', 'campaignOpen', 'campaignStopped', 'campaignAgainBlocked']) {
+      expect(() => validateBridgeResult('campaign.get', examples[name]), name).not.toThrow();
+    }
+    expect(() => validateBridgeResult('campaign.get', { ...examples.campaignStopped, stop: { reason: 'run_cap', detail: 'Every rule passes.' } })).toThrow();
+    expect(() => validateBridgeResult('campaign.get', { ...examples.campaignOpen, runs: [{ ...examples.campaignOpen.runs[0], passed: true }] })).toThrow();
+  });
+  it('validates the audit list', () => {
+    expect(() => validateBridgeResult('audit.list', examples.auditList)).not.toThrow();
+  });
+  it('validates intent answers at the route boundary and as a review and entry', () => {
+    const { requestId: _requestId, ...route } = examples.intentAnswerRequest.params;
+    expect(decisionPrepareSchema.safeParse(route).success).toBe(true);
+    expect(() => s1DecisionPrepareParamsSchema.parse(examples.intentAnswerRequest.params)).not.toThrow();
+    expect(() => validateBridgeResult('decision.prepare', examples.intentAnswerReview)).not.toThrow();
+    expect(() => decisionEntrySchema.parse(examples.intentAnswerEntry)).not.toThrow();
+  });
+  it('validates the audit result with its campaign and questions', () => {
+    expect(() => validateBridgeResult('audit.result', examples.auditResultWithQuestions)).not.toThrow();
+    expect(() => validateBridgeResult('audit.result', { ...examples.auditResult, campaignId: examples.auditResultWithQuestions.campaignId })).toThrow();
   });
 });

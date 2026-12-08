@@ -108,3 +108,58 @@ describe('S1 decision kinds', () => {
     expect(() => validateBridgeResult('audit.result', { ...result, rules: [{ ...result.rules[0], decision: { status: 'none', entry: ruleEntry } }] })).toThrow();
   });
 });
+
+describe('intent.answers decision kind', () => {
+  const questionId = 'Q-3f9a1c2b7d';
+  const answerSubject = { auditId, questionId, reportDigest: '6'.repeat(64) };
+  const answerReview = { token: 'w'.repeat(32), kind: 'intent.answers', subject: answerSubject, subjectDigest: digest, choice: 'answer', detail: 'Record the answer to this question of the completed audit', artifacts: [], files: [], expiresAt: '2026-11-26T00:05:00Z' };
+  const answerEntry = { ...base, kind: 'intent.answers', subject: answerSubject, choice: 'answer', reason: 'Yes. A cancel that races a fill must leave the accepted quantity unchanged.' };
+  const answer = { kind: 'intent.answers', auditId, questionId, reason: 'Yes.' };
+  const { reason: _answerReason, ...answerWithoutReason } = answer;
+  const { reason: _entryReason, ...entryWithoutReason } = answerEntry;
+
+  it('accepts intent.answers at the route boundary and enforces its reason rule', () => {
+    expect(decisionPrepareSchema.safeParse(answer).success).toBe(true);
+    expect(decisionPrepareSchema.safeParse({ ...answer, reason: '' }).success).toBe(false);
+    expect(decisionPrepareSchema.safeParse({ ...answer, reason: '   ' }).success).toBe(false);
+    expect(decisionPrepareSchema.safeParse(answerWithoutReason).success).toBe(false);
+    expect(decisionPrepareSchema.safeParse({ ...answer, reason: 'x'.repeat(2001) }).success).toBe(false);
+    expect(decisionPrepareSchema.safeParse({ ...answer, reason: 'a\0b' }).success).toBe(false);
+    expect(decisionPrepareSchema.safeParse({ ...answer, questionId: 'Q-XYZ' }).success).toBe(false);
+    expect(decisionPrepareSchema.safeParse({ ...answer, extra: 1 }).success).toBe(false);
+    // Duke generates the requestId; the browser never sends one.
+    expect(decisionPrepareSchema.safeParse({ ...answer, requestId: 'intent-answer-1' }).success).toBe(false);
+  });
+  it('accepts the bridge decision.prepare params for intent.answers, which carry a requestId', () => {
+    expect(s1DecisionPrepareParamsSchema.safeParse({ ...answer, requestId: 'intent-answer-1' }).success).toBe(true);
+    expect(s1DecisionPrepareParamsSchema.safeParse(answer).success).toBe(false);
+    expect(s1DecisionPrepareParamsSchema.safeParse({ ...answer, reason: ' ', requestId: 'intent-answer-1' }).success).toBe(false);
+  });
+  it('validates intent.answers reviews against their subject', () => {
+    expect(validateBridgeResult('decision.prepare', answerReview)).toMatchObject({ kind: 'intent.answers', choice: 'answer' });
+    expect(() => validateBridgeResult('decision.prepare', { ...answerReview, choice: 'suggest' })).toThrow();
+    expect(() => validateBridgeResult('decision.prepare', { ...answerReview, kind: 'rule.decision', choice: 'suggest' })).toThrow();
+    expect(() => validateBridgeResult('decision.prepare', { ...answerReview, subject: { ...answerSubject, reportDigest: 'short' } })).toThrow();
+  });
+  it('checks intent.answers entries', () => {
+    expect(passes(answerEntry)).toBe(true);
+    expect(passes(entryWithoutReason)).toBe(false);
+    expect(passes({ ...answerEntry, reason: '   ' })).toBe(false);
+    expect(passes({ ...answerEntry, choice: 'suggest' })).toBe(false);
+    expect(passes({ ...answerEntry, subject: ruleSubject })).toBe(false);
+    expect(passes({ ...answerEntry, subject: { ...answerSubject, extra: 1 } })).toBe(false);
+  });
+  it('requires an audit answer to match its question and run', () => {
+    const result = { auditId, compositionDigest: '5'.repeat(64), scopeDigest: '1'.repeat(64), sourceRevision: 'c'.repeat(40), checkpoint: 'c'.repeat(40), exitCode: 0, rules: [], campaignId: '7'.repeat(64), run: 1, reportDigest: '6'.repeat(64) };
+    const question = { questionId, question: 'Is this intended?', source: 'uncertain_requirement', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', answer: { status: 'none' } };
+    const answered = { status: 'answered', auditId, entry: answerEntry };
+    const withQuestions = (questions: object[]) => ({ ...result, questions });
+    expect(() => validateBridgeResult('audit.result', withQuestions([question]))).not.toThrow();
+    expect(() => validateBridgeResult('audit.result', withQuestions([{ ...question, answer: answered }]))).not.toThrow();
+    expect(() => validateBridgeResult('audit.result', withQuestions([{ ...question, questionId: 'Q-7c2e9d4a1b', answer: answered }]))).toThrow();
+    expect(() => validateBridgeResult('audit.result', withQuestions([{ ...question, answer: { ...answered, auditId: 'f'.repeat(32) } }]))).toThrow();
+    // The H3 fields arrive together.
+    const { campaignId: _campaignId, ...withoutCampaign } = result;
+    expect(() => validateBridgeResult('audit.result', { ...withoutCampaign, questions: [question] })).toThrow();
+  });
+});

@@ -508,7 +508,7 @@ describe('S1 exchange routes',()=>{
   const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId='9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b';
   const scopeForm={summary:'Exchange order book',plan:[['sh','scripts/run-suite.sh']],manifest:{version:1,notes_path:'openspec/specs/exchange/spec.md',components:[{id:'engine',paths:['src/engine.rs']}],obligations:[]},requirements:[]};
   const withProject=(service:DukeService)=>service.put('project','p',{id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
-  const queued=(id:string,seconds=1800)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds,backend:'codex',costCap:null,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)}});
+  const queued=(id:string,seconds=1800)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds,backend:'codex',costCap:null,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)},campaignId:'c'.repeat(64),run:1,againOf:null});
   const mutations:[string,string][]=[['/api/v1/projects/p/workspace',JSON.stringify({template:'rust'})],[`/api/v1/workspaces/${workspaceId}/scope`,JSON.stringify(scopeForm)],[`/api/v1/workspaces/${workspaceId}/scope/draft`,''],[`/api/v1/workspaces/${workspaceId}/scope/dry-run`,''],['/api/v1/audits',JSON.stringify({auditId,workspaceId,backend:'codex'})],[`/api/v1/audits/${auditId}/cancel`,'']];
   it('requires the session, CSRF and an exact origin on every S1 route',async()=>{
     const {server,req}=setup(); try {
@@ -645,6 +645,105 @@ describe('S1 exchange routes',()=>{
       expect(missing.status).toBe(404);
       expect(await missing.json()).toEqual({error:'Audit was not found.'});
       expect((await req('/api/v1/audits',{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'},body:JSON.stringify({auditId,workspaceId,backend:'codex'})})).status).toBe(409);
+    } finally {server.close();}
+  });
+});
+describe('H3 results routes',()=>{
+  const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId='9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b', nextId='4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14', campaignId='c'.repeat(64), questionId='Q-0123456789';
+  const snapshot=(id:string,againOf:string|null=null)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds:1800,backend:'codex',costCap:null,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)},campaignId,run:againOf?2:1,againOf});
+  const result={auditId,compositionDigest:'4'.repeat(64),scopeDigest:'1'.repeat(64),sourceRevision:'c'.repeat(40),checkpoint:'c'.repeat(40),exitCode:0,rules:[],campaignId,run:1,reportDigest:'5'.repeat(64),questions:[{questionId,question:'Does a partial fill settle at the maker price?',source:'deferral',requirementId:null,answer:{status:'none'}}]};
+  const headersFor=(cookie:string,csrf:string)=>({cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'});
+  it('runs again from the parent workspace with the browser-named audit and maps refusals to 409',async()=>{
+    const {server,req}=setup(); try {
+      let refusal:MentatError|undefined;
+      const call=bridgeAnswers(server.service,async(method,params)=>{
+        if(method==='audit.get')return snapshot(auditId);
+        if(method==='audit.start'){if(refusal)throw refusal;return snapshot(params.auditId,params.againOf);}
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const again=await req(`/api/v1/audits/${auditId}/again`,{method:'POST',headers:headersFor(cookie,csrf),body:JSON.stringify({auditId:nextId,seconds:900})});
+      expect(again.status).toBe(202);
+      expect(await again.json()).toMatchObject({auditId:nextId,run:2,againOf:auditId});
+      expect(call).toHaveBeenNthCalledWith(1,'audit.get',{auditId});
+      expect(call).toHaveBeenLastCalledWith('audit.start',{auditId:nextId,workspaceId,againOf:auditId,seconds:900});
+      refusal=new MentatError('Campaign finished: Three runs reached.','conflict');
+      const capped=await req(`/api/v1/audits/${auditId}/again`,{method:'POST',headers:headersFor(cookie,csrf),body:JSON.stringify({auditId:nextId})});
+      expect(capped.status).toBe(409);
+      expect(await capped.json()).toEqual({error:'Campaign finished: Three runs reached.'});
+    } finally {server.close();}
+  });
+  it('rejects a malformed Run Again or an unknown parent before a start is sent',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,(method)=>{
+        if(method==='audit.get')throw new MentatError('Audit not found','not_found');
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf), again=(id:string,body:unknown)=>req(`/api/v1/audits/${id}/again`,{method:'POST',headers,body:JSON.stringify(body)});
+      expect((await again('not-hex',{auditId:nextId})).status).toBe(400);
+      for(const body of [{},{auditId:'not-hex'},{auditId:nextId,seconds:30},{auditId:nextId,backend:'codex'},{auditId:nextId,workspaceId},{auditId:nextId,againOf:auditId}]) expect((await again(auditId,body)).status,JSON.stringify(body)).toBe(400);
+      expect(call.mock.calls.map(([method])=>method)).toEqual([]);
+      expect((await again(auditId,{auditId:nextId})).status).toBe(404);
+      expect(call.mock.calls.map(([method])=>method)).toEqual(['audit.get']);
+      expect((await req(`/api/v1/audits/${auditId}/again`,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({auditId:nextId})})).status).toBe(401);
+    } finally {server.close();}
+  });
+  it('reads a campaign by its 64-hex ID behind the session and maps not_found to 404',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='campaign.get')return {campaignId:params.campaignId,workspaceId,cap:3,runs:[],stop:null,again:{allowed:false,from:null}};
+        throw new Error(`Unexpected ${method}`);});
+      expect((await req(`/api/v1/campaigns/${campaignId}`)).status).toBe(401);
+      const {cookie}=await login(server,req);
+      const response=await req(`/api/v1/campaigns/${campaignId}`,{headers:{cookie}});
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({campaignId,cap:3,stop:null});
+      expect(call).toHaveBeenCalledWith('campaign.get',{campaignId});
+      expect((await req('/api/v1/campaigns/not-hex',{headers:{cookie}})).status).toBe(400);
+      expect(call).toHaveBeenCalledTimes(1);
+      call.mockImplementation(async()=>{throw new MentatError('Campaign not found','not_found');});
+      expect((await req(`/api/v1/campaigns/${'d'.repeat(64)}`,{headers:{cookie}})).status).toBe(404);
+    } finally {server.close();}
+  });
+  it('carries audit questions, rejects unknown or blank answers, and records an answer through prepare, commit and reconcile',async()=>{
+    const {server,req}=setup(); try {
+      const subject={auditId,questionId,reportDigest:'5'.repeat(64)}, journal:any[]=[];
+      let lost=true;
+      const call=bridgeAnswers(server.service,async(method,params)=>{
+        if(method==='audit.result')return result;
+        if(method==='decision.prepare'){
+          if(params.questionId!==questionId)throw new MentatError("Question is not in this run's report.",'invalid_request');
+          return {token:'t'.repeat(32),kind:'intent.answers',subject,subjectDigest:'6'.repeat(64),choice:'answer',detail:'Review this answer.',expiresAt:'2099-01-01T00:00:00Z'};}
+        if(method==='decision.commit'){
+          const entry={seq:journal.length+1,prev:'0'.repeat(64),digest:'1'.repeat(64),at:'2026-12-07T09:20:00+00:00',kind:'intent.answers',subject,subjectDigest:'6'.repeat(64),choice:'answer',reason:'Orders settle at the maker price.',requestId:params.requestId,actor:'duke_local_operator'};
+          journal.push(entry);
+          if(lost)throw new Error('reply lost');
+          return {entry};}
+        if(method==='decision.get'){const entry=journal.find(item=>item.requestId===params.requestId);if(!entry)throw new MentatError('Decision request not found','not_found');return {entry};}
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf), prepare=(body:unknown)=>req('/api/v1/decisions/prepare',{method:'POST',headers,body:JSON.stringify(body)});
+      const answer={kind:'intent.answers',auditId,questionId,reason:'Orders settle at the maker price.'};
+      expect((await prepare({...answer,reason:'  '})).status).toBe(400);
+      expect((await prepare({kind:'intent.answers',auditId,questionId})).status).toBe(400);
+      expect((await prepare({...answer,questionId:'Q-zzzzzzzzzz'})).status).toBe(400);
+      const unknown=await prepare({...answer,questionId:'Q-ffffffffff'});
+      expect(unknown.status).toBe(409);
+      expect(await unknown.json()).toEqual({error:"Question is not in this run's report."});
+      const audit=await (await req(`/api/v1/audits/${auditId}/result`,{headers:{cookie}})).json() as any;
+      expect(audit).toMatchObject({campaignId,run:1,reportDigest:'5'.repeat(64),questions:[{questionId,source:'deferral',answer:{status:'none'}}]});
+      expect(audit.questions[0]).not.toHaveProperty('unknownDecision');
+      const review=await (await prepare(answer)).json() as {requestId:string;token:string;reason:string};
+      expect(review).toMatchObject({kind:'intent.answers',choice:'answer',reason:'Orders settle at the maker price.'});
+      expect((await req('/api/v1/decisions/commit',{method:'POST',headers,body:JSON.stringify({requestId:review.requestId,token:review.token})})).status).toBe(500);
+      const pending=await (await req(`/api/v1/audits/${auditId}/result`,{headers:{cookie}})).json() as any;
+      expect(pending.questions[0]).toMatchObject({unknownDecision:{requestId:review.requestId}});
+      lost=false;
+      const reconciled=await req('/api/v1/decisions/reconcile',{method:'POST',headers,body:JSON.stringify({requestId:review.requestId})});
+      expect(reconciled.status).toBe(200);
+      expect(await reconciled.json()).toMatchObject({entry:{kind:'intent.answers',choice:'answer',requestId:review.requestId}});
+      const settled=await (await req(`/api/v1/audits/${auditId}/result`,{headers:{cookie}})).json() as any;
+      expect(settled.questions[0]).not.toHaveProperty('unknownDecision');
+      expect(call.mock.calls.filter(([method])=>method==='decision.commit')).toHaveLength(1);
     } finally {server.close();}
   });
 });

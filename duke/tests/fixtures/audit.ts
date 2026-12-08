@@ -46,6 +46,8 @@ export const audits = {
 
 export const rule = (fields: Json = {}): Json => ({ ...ex.auditResult.rules[0], ...fields });
 export const resultWith = (rules: Json[]): Json => ({ ...ex.auditResult, rules });
+// The H3 result carries the run's questions. By default one is answered in this run and one is not.
+export const resultWithQuestions = (rules: Json[], questions: Json[] = ex.auditResultWithQuestions.questions): Json => ({ ...ex.auditResultWithQuestions, rules, questions });
 
 // Pending decisions are keyed by token and consumed by commit, as the server journal does.
 // The Gate A review carries dry-run.json and .mentat/fas.json, which the dialog reads by path.
@@ -68,6 +70,34 @@ function ruleReview(body: Json): Json {
   };
 }
 
+function intentReview(body: Json): Json {
+  return {
+    ...ex.intentAnswerReview,
+    requestId: ex.intentAnswerRequest.params.requestId,
+    subject: { auditId: body.auditId, questionId: body.questionId, reportDigest: ex.intentAnswerReview.subject.reportDigest },
+    reason: body.reason,
+    expiresAt: '2099-01-01T00:00:00+00:00',
+  };
+}
+
+// Results by audit ID. A run without its own entry is served the shared `result`, as Duke serves each run's report.
+function resultFor(mock: AuditMock, auditId: string): Json {
+  return mock.results[auditId] ?? { ...mock.result, auditId };
+}
+
+// Run Again follows the H3 amendment: no member is active, no stop rule applies, and every rule of the latest completed run is decided.
+function campaignNow(mock: AuditMock): Json {
+  const latest = mock.campaign.runs.filter((run: Json) => run.status === 'completed').at(-1);
+  if (mock.campaign.stop || !latest) return mock.campaign;
+  const result = resultFor(mock, latest.auditId);
+  const questions: Json[] = result.questions ?? [];
+  const active = mock.campaign.runs.some((run: Json) => ['queued', 'running', 'cancel_requested'].includes(run.status));
+  const again = active ? { allowed: false, from: latest.auditId, detail: 'An audit is already active for this copy' }
+    : result.rules.some((item: Json) => item.decision.status === 'none') ? { allowed: false, from: latest.auditId, detail: `Decide every rule of run ${latest.run} before running again.` }
+    : { allowed: true, from: latest.auditId, carries: { suggestions: result.rules.filter((item: Json) => item.decision.status === 'suggest').length, answers: questions.filter(item => item.answer.status === 'answered').length, fasFrom: latest.auditId } };
+  return { ...mock.campaign, again };
+}
+
 export interface AuditMock {
   theme: 'light' | 'dark';
   workspace: Json | null;
@@ -87,6 +117,12 @@ export interface AuditMock {
   queue: Json[];
   // The run log by audit ID. Without an entry, a failed or interrupted audit serves its logTail, as Duke does.
   logs: Record<string, string>;
+  // The campaign.get result. Its `again` is recomputed on each read from the runs and their results, as Duke does.
+  campaign: Json;
+  // Results that differ from `result`, by audit ID.
+  results: Record<string, Json>;
+  // Run Again responses that fail, in order, before one succeeds.
+  againFailures: { status: number; error: string }[];
   startUnavailable: boolean;
   // While down, every request and the events stream fail, as they do when Duke is stopped.
   down: boolean;
@@ -101,7 +137,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
   const mock: AuditMock = {
     theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
     reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueuedPosition, audits: [], result: ex.auditResult, pending: {}, bodies: [],
-    apiKey: { set: false, last4: null }, queue: [], logs: {}, startUnavailable: false, down: false,
+    apiKey: { set: false, last4: null }, queue: [], logs: {}, campaign: ex.campaignEmpty, results: {}, againFailures: [], startUnavailable: false, down: false,
     emit: async (...frames) => {
       const stream = await held();
       await stream.fulfill({ status: 200, contentType: 'text/event-stream', body: frames.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('') });
@@ -146,6 +182,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       return route.fulfill({ json: mock.scope });
     }
     if (path === `/workspaces/${workspaceId}/audits`) return route.fulfill({ json: { audits: mock.audits } });
+    if (path === `/campaigns/${ex.campaignOpen.campaignId}`) return route.fulfill({ json: campaignNow(mock) });
     if (path === '/audits' && method === 'POST') {
       if (mock.startUnavailable) {
         mock.startUnavailable = false;
@@ -159,11 +196,11 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       mock.queue = [...mock.queue, { position, kind: 'audit', ref: body.auditId, label: `/repo-copy-${position}`, local: true, running: false }];
       return route.fulfill({ status: 202, json: started });
     }
-    const audit = /^\/audits\/([^/]+)(\/cancel|\/result|\/log)?$/.exec(path);
+    const audit = /^\/audits\/([^/]+)(\/cancel|\/result|\/log|\/again)?$/.exec(path);
     if (audit) {
       const [, id, action] = audit;
       // The result names the audit it was requested for, as Duke's does.
-      if (action === '/result') return route.fulfill({ json: { ...mock.result, auditId: id } });
+      if (action === '/result') return route.fulfill({ json: resultFor(mock, id) });
       const current = mock.audits.find(item => item.auditId === id);
       if (!current) return route.fulfill({ status: 404, json: { error: 'Unknown audit' } });
       if (action === '/log') {
@@ -178,6 +215,15 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
         mock.audits = mock.audits.map(item => item === current ? canceled : item);
         return route.fulfill({ json: canceled });
       }
+      if (action === '/again') {
+        const failure = mock.againFailures.shift();
+        if (failure) return route.fulfill({ status: failure.status, json: { error: failure.error } });
+        // Run Again queues the next member of the campaign, as audit.start does, and the browser sees it in the list and the campaign.
+        const started: Json = { ...ex.auditAgainQueued, auditId: body.auditId, seconds: body.seconds };
+        mock.audits = [started, ...mock.audits];
+        mock.campaign = { ...mock.campaign, runs: [...mock.campaign.runs, { auditId: started.auditId, run: started.run, againOf: id, status: 'queued', passed: false, rules: [] }] };
+        return route.fulfill({ status: 202, json: started });
+      }
       return route.fulfill({ json: current });
     }
     if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, queue: { length: mock.queue.length } } });
@@ -188,7 +234,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       return route.fulfill({ json: mock.apiKey });
     }
     if (path === '/decisions/prepare') {
-      const prepared = body.kind === 'scope.approval' ? scopeReview(mock) : ruleReview(body);
+      const prepared = body.kind === 'scope.approval' ? scopeReview(mock) : body.kind === 'intent.answers' ? intentReview(body) : ruleReview(body);
       mock.pending[prepared.token] = prepared;
       return route.fulfill({ json: prepared });
     }
@@ -200,8 +246,15 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
         mock.scope = approvedScope();
         return route.fulfill({ json: { entry: ex.scopeApprovalEntry } });
       }
+      if (prepared.kind === 'intent.answers') {
+        const current = resultFor(mock, prepared.subject.auditId);
+        const entry = { ...ex.intentAnswerEntry, subject: prepared.subject, reason: prepared.reason };
+        mock.results[prepared.subject.auditId] = { ...current, questions: current.questions.map((item: Json) => item.questionId === prepared.subject.questionId ? { ...item, answer: { status: 'answered', entry, auditId: prepared.subject.auditId } } : item) };
+        return route.fulfill({ json: { entry } });
+      }
       const decision = { status: prepared.choice, entry: { ...ex.ruleDecisionEntry, choice: prepared.choice, subject: prepared.subject, reason: prepared.reason } };
-      mock.result = { ...mock.result, rules: mock.result.rules.map((item: Json) => item.obligationId === prepared.subject.obligationId ? { ...item, decision } : item) };
+      const current = resultFor(mock, prepared.subject.auditId);
+      mock.results[prepared.subject.auditId] = { ...current, rules: current.rules.map((item: Json) => item.obligationId === prepared.subject.obligationId ? { ...item, decision } : item) };
       return route.fulfill({ json: { entry: decision.entry } });
     }
     if (path === '/decisions/reconcile') {

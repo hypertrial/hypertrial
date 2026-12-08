@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, FolderGit2, GitCompare, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
-import type { DecisionAttempt, DecisionScope, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
+import type { AuditList, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
-import { ResultsView, RunView, type RuleDecisionRequest } from './AuditRun';
+import { RunView } from './AuditRun';
+import { ResultsView, type QuestionAnswerRequest, type RuleDecisionRequest } from './AuditResults';
 import { ScopeView, WorkspaceView } from './WorkspaceScope';
 import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
 import { date, Dialog, Empty, ErrorNotice, short } from './ui';
@@ -319,12 +320,23 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
  const client = useQueryClient();
  const navigate = useNavigate();
  const [scopeReview, setScopeReview] = useState<PreparedDecision>();
- const [ruleReview, setRuleReview] = useState<PreparedDecision>();
+ const [auditReview, setAuditReview] = useState<PreparedDecision>();
  const workspace = useQuery({ queryKey: ['project-workspace', project.id], queryFn: () => request<ProjectWorkspace>(`/projects/${encodeURIComponent(project.id)}/workspace`), retry: false });
  const workspaceId = workspace.data?.workspace?.workspaceId;
  const scope = useQuery({ queryKey: ['workspace-scope', workspaceId], queryFn: () => request<ScopeState>(`/workspaces/${encodeURIComponent(workspaceId!)}/scope`), enabled: !!workspaceId, retry: false });
  const scopeData = scope.data;
  const unknownScope = scopeData?.unknownDecision;
+ // The campaign is keyed by the Gate A approval's subject digest.
+ const campaignId = scopeData?.approval.subjectDigest;
+ const campaign = useQuery({ queryKey: ['campaign', campaignId], queryFn: () => request<CampaignGetResult>(`/campaigns/${encodeURIComponent(campaignId!)}`), enabled: !!campaignId, retry: false });
+ // App invalidates ['audits', wid] on each audit event. A run that starts or finishes changes the campaign, so its status list is watched here.
+ const runStates = useQuery({ queryKey: ['audits', workspaceId], queryFn: () => request<AuditList>(`/workspaces/${encodeURIComponent(workspaceId!)}/audits`), enabled: !!campaignId, select: list => list.audits.map(item => item.status).join() });
+ const lastRunStates = useRef<string | undefined>(undefined);
+ useEffect(() => {
+  if (runStates.data === undefined) return;
+  if (lastRunStates.current !== undefined && lastRunStates.current !== runStates.data && campaignId) void client.invalidateQueries({queryKey: ['campaign', campaignId]});
+  lastRunStates.current = runStates.data;
+ }, [client, campaignId, runStates.data]);
  // The review leaves the dialog once Mentat is unsure whether it was recorded; Check Decision then reads the journal.
  useEffect(() => { if (scopeReview && unknownScope?.requestId === scopeReview.requestId) setScopeReview(undefined); }, [scopeReview, unknownScope?.requestId]);
  const reviewScope = async () => {
@@ -333,10 +345,13 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
   // An identical committed request returns its entry instead of a review.
   if (result && 'token' in result) setScopeReview(result);
  };
- const decideRule = async (decision: RuleDecisionRequest) => {
-  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'rule.decision', ...decision});
-  if (result && 'token' in result) setRuleReview(result);
+ // Gate B (rule.decision) and intent answers share one review step, so both prepare through here.
+ const prepareAudit = async (body: object) => {
+  const result = await act<PreparedDecision>('/decisions/prepare', body);
+  if (result && 'token' in result) setAuditReview(result);
  };
+ const decideRule = (decision: RuleDecisionRequest) => prepareAudit({kind: 'rule.decision', ...decision});
+ const answerQuestion = (answer: QuestionAnswerRequest) => prepareAudit({kind: 'intent.answers', ...answer});
  const noAuditCopy = <Empty title="No Audit Copy Yet">Create an Audit Copy in <Link to={href('workspace')}>Workspace</Link>, then return here.</Empty>;
  const body = view === 'workspace' ? <WorkspaceView project={project}/>
   : view === 'scope' ? <>
@@ -349,13 +364,22 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
   </>
   : !workspace.data ? <p className="page-description" role="status">Checking the Audit Copy…</p>
   : !workspaceId ? noAuditCopy
-  : view === 'results' ? <ResultsView workspaceId={workspaceId} onDecideRule={decideRule}/>
   : scope.isError ? <>
    <ErrorNotice error={scope.error}/>
    <button className="button secondary" onClick={() => void scope.refetch()}>Retry Loading Scope</button>
   </>
   : scope.isPending ? <p className="page-description" role="status">Loading the scope…</p>
-  : <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} onViewResults={() => navigate(href('results'))}/>;
+  : view === 'results' ? (!campaignId ? <Empty title="No Results Yet">Approve the scope before auditing.</Empty>
+   : campaign.isError ? <>
+    <ErrorNotice error={campaign.error}/>
+    <button className="button secondary" onClick={() => void campaign.refetch()}>Retry Loading Results</button>
+   </>
+   : !campaign.data ? <p className="page-description" role="status">Loading results…</p>
+   : <ResultsView workspaceId={workspaceId} campaign={campaign.data} onDecideRule={decideRule} onAnswerQuestion={answerQuestion} onRunAgain={() => navigate(href('run'))}/>)
+  : <>
+   {campaign.isError && <ErrorNotice error={campaign.error}/>}
+   <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} onViewResults={() => navigate(href('results'))}/>
+  </>;
  return <>
   {body}
   {scopeReview && <DecisionDialog review={scopeReview} error={error} close={() => setScopeReview(undefined)}
@@ -366,16 +390,18 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
     void client.invalidateQueries({queryKey: ['project-workspace', project.id]});
     if (result !== undefined) setScopeReview(undefined);
    }}/>}
-  {ruleReview && <DecisionDialog review={ruleReview} error={error} close={() => setRuleReview(undefined)}
+  {auditReview && <DecisionDialog review={auditReview} error={error} close={() => setAuditReview(undefined)}
    unavailable={readOnly ? 'Duke is offline. Reconnect before recording a decision.' : undefined}
    confirm={async () => {
-    const {auditId} = ruleReview.subject as RuleDecisionSubject;
-    await act('/decisions/commit', {requestId: ruleReview.requestId, token: ruleReview.token});
-    // The outcome may be unknown after a failed commit; Results shows Check Decision for that rule.
+    const {auditId} = auditReview.subject as RuleDecisionSubject | IntentAnswersSubject;
+    const result = await act('/decisions/commit', {requestId: auditReview.requestId, token: auditReview.token});
+    // The outcome may be unknown after a failed commit; Results shows Check Decision for that rule or question.
     void client.invalidateQueries({queryKey: ['audits', workspaceId]});
     void client.invalidateQueries({queryKey: ['audit', auditId]});
     void client.invalidateQueries({queryKey: ['audit-result', auditId]});
-    setRuleReview(undefined);
+    void client.invalidateQueries({queryKey: ['campaign', campaignId]});
+    // A failed commit keeps the review open with its error, as the other reviews do.
+    if (result !== undefined) setAuditReview(undefined);
    }}/>}
  </>;
 }

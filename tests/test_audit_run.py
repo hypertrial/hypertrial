@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import time
 from pathlib import Path
 
 import pytest
-from audit_child_stub import SCOPE_DIGEST, STATEMENT, subject
+from audit_child_stub import REQUIREMENT, SCOPE_DIGEST, SPEC, STATEMENT, _commit, subject
 from audit_events import assert_handover, assert_ordered
 
 from mentat import audit_run, canonical, evidence, runqueue, workspace
@@ -30,6 +31,8 @@ OTHER_WID = "6a1d2b3c-4d5e-4f60-8a71-92b3c4d5e6f7"
 AID = "9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b"
 OTHER = "0123456789abcdef0123456789abcdef"
 THIRD = "fedcba9876543210fedcba9876543210"
+CAMPAIGN = FIXTURE["auditResultWithQuestions"]["campaignId"]
+FEEDBACK = "Add a case where a cancel races a fill."
 TERMINAL = audit_run.TERMINAL
 RUN_LOG_LINE = re.compile(r"^\d\d:\d\d:\d\dZ (phase|job|queue) ", re.M)
 FAKE_DOCKER = """#!/bin/sh
@@ -38,30 +41,53 @@ case "$*" in *" ps "*) echo abc123 ;; esac
 """
 
 
+def owner_context(aid: str, *, run: int = 1, again_of: str | None = None, suggestions=(), answers=(),
+                  carried=None) -> dict:
+    """The owner context the service writes before the spawn (duke-bridge-v2 H3 amendment)."""
+    return {"version": 1, "auditId": aid, "campaignId": CAMPAIGN, "run": run, "againOf": again_of,
+            "suggestions": list(suggestions), "answers": list(answers), "carried": carried}
+
+
+def carried_from(state: Path, aid: str, next_aid: str) -> dict:
+    """The owner context for Run Again of aid as next_aid: its suggestion, its answer and the reviewed/ files aid carried."""
+    manifest = json.loads((state / "audits" / aid / "reviewed" / "manifest.json").read_text())
+    carried = {"fromAudit": aid, "checkpoint": manifest["checkpoint"],
+               "files": [{"path": item["path"], "sha256": item["sha256"]} for item in manifest["files"]]}
+    suggestion = {"obligationId": "XCHG-002", "feedback": FEEDBACK, "entryDigest": "b" * 64}
+    answer = {"questionId": "Q-3f9a1c2b7d", "question": "Is this intended?", "answer": "Yes.", "auditId": aid,
+              "entryDigest": "c" * 64}
+    return owner_context(next_aid, run=2, again_of=aid, suggestions=[suggestion], answers=[answer], carried=carried)
+
+
 class Audits:
     """The parent side: reserved audits (queued receipt, owner.lock held, queue ticket) and their spawned stub children."""
 
     def __init__(self, state: Path, copy: Path, docker_log: Path, bin_dir: Path) -> None:
         self.state, self.copy, self.docker_log, self.bin_dir, self.procs = state, copy, docker_log, bin_dir, []
 
-    def receipt(self, aid: str, seq: int, *, wid: str = WID, backend: str = "codex", cost_cap: float | None = None,
-                created: str = "2026-12-07T09:30:00+00:00") -> dict:
+    def receipt(self, aid: str, seq: int, context: dict, *, wid: str = WID, backend: str = "codex",
+                cost_cap: float | None = None, created: str = "2026-12-07T09:30:00+00:00") -> dict:
         return {"version": 1, "auditId": aid, "workspaceId": wid, "copy": str(self.copy), "seconds": 1800,
                 "backend": backend, "costCap": cost_cap, "queueSeq": seq, "createdAt": created,
                 "approval": {"requestId": "scope-approval-1", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
-                "subject": subject(wid), "status": "queued"}
+                "subject": subject(wid), "status": "queued", "campaignId": context["campaignId"],
+                "run": context["run"], "againOf": context["againOf"],
+                "ownerContextDigest": canonical.digest(canonical.json_bytes(context))}
 
-    def reserve(self, aid: str, *, backend: str = "codex", cost_cap: float | None = None) -> int:
-        """What the service does before the spawn: the audit directory, owner.lock held, the queue ticket and the queued
-        receipt. Returns the held owner descriptor; closing it lets the ticket die."""
+    def reserve(self, aid: str, *, backend: str = "codex", cost_cap: float | None = None,
+                context: dict | None = None) -> int:
+        """What the service does before the spawn: the audit directory, owner-context.json, owner.lock held, the queue
+        ticket and the queued receipt. Returns the held owner descriptor; closing it lets the ticket die."""
+        context = owner_context(aid) if context is None else context
         path = self.state / "audits" / aid
         path.mkdir(parents=True)
+        evidence.write_record(path / "owner-context.json", canonical.json_bytes(context))
         owner_path = path / "owner.lock"
         owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(owner, fcntl.LOCK_EX)
         seq = runqueue.enqueue("audit", aid, self.state, str(self.copy), owner_path)
-        evidence.write_record(path / "receipt.json", canonical.json_bytes(self.receipt(aid, seq, backend=backend,
-                                                                                      cost_cap=cost_cap)))
+        evidence.write_record(path / "receipt.json", canonical.json_bytes(self.receipt(
+            aid, seq, context, backend=backend, cost_cap=cost_cap)))
         return owner
 
     def block(self) -> int:
@@ -73,8 +99,12 @@ class Audits:
         return owner
 
     def create(self, aid: str, mode: str, *, edited: bool = False, backend: str = "codex",
-               cost_cap: float | None = None) -> subprocess.Popen:
-        owner = self.reserve(aid, backend=backend, cost_cap=cost_cap)
+               cost_cap: float | None = None, context: dict | None = None) -> subprocess.Popen:
+        return self.spawn(aid, mode, self.reserve(aid, backend=backend, cost_cap=cost_cap, context=context),
+                          edited=edited)
+
+    def spawn(self, aid: str, mode: str, owner: int, *, edited: bool = False) -> subprocess.Popen:
+        """The spawn of a reserved audit's child, which keeps owner.lock. Closes nothing but the parent's copy."""
         env = {"PATH": f"{self.bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": os.environ["HOME"],
                "MENTAT_STUB_MODE": mode, "MENTAT_STUB_SIGNALS": str(self.state / f"{aid}.signals")}
         if edited:
@@ -280,14 +310,16 @@ def test_a_killed_child_is_reconciled_to_interrupted(audits):
     stopped = audit_run.get(audits.state, AID)
     assert stopped["status"] == "interrupted" and stopped["error"] == audit_run.INTERRUPTED
     assert set(stopped) == {"auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds",
-                            "backend", "costCap", "error", "approval", "phase", "jobs", "usage", "logTail"}
+                            "backend", "costCap", "error", "approval", "campaignId", "run", "againOf", "phase", "jobs",
+                            "usage", "logTail"}
     assert receipt_file(audits.state, AID)["status"] == "interrupted"
 
 
 def test_sigkill_of_the_child_ends_its_grandchild_and_its_containers_through_the_reaper(audits):
     proc = audits.create(AID, "hang")
     wait_for(lambda: snap(audits.state, AID)["status"] == "running")
-    grandchild = int((audits.state / f"{AID}.grandchild").read_text())
+    pid_file = audits.state / f"{AID}.grandchild"  # written by the child just after it reports running
+    grandchild = int(wait_for(lambda: pid_file.exists() and pid_file.read_text() or None))
     assert alive(grandchild)
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait(timeout=10)
@@ -368,6 +400,7 @@ def test_exit_codes_and_cost_json_reasons_map_to_terminal_states_and_stops(audit
     audits.create(AID, mode, backend=backend, cost_cap=2.0 if backend == "responses" else None)
     done = wait_for(lambda: terminal(audits.state, AID))
     assert done["status"] == status and done["exitCode"] == code and done["exit"]["stop"] == stop
+    assert receipt_file(audits.state, AID)["stop"] == stop
 
 
 def test_a_scope_edit_after_approval_fails_the_audit_before_it_runs(audits):
@@ -384,11 +417,23 @@ def test_result_has_the_fixture_shape_and_each_rule_carries_its_statement(audits
     done = wait_for(lambda: terminal(audits.state, AID))
     result = audit_run.result(audits.state, AID)
     expected = FIXTURE["auditResult"]
-    assert set(result) == set(expected)
+    assert set(expected) <= set(result)  # the S1 example is a subset of the H3 result
     assert set(result["rules"][0]) == set(expected["rules"][0]) - {"decision"}
     assert result["rules"][0]["statement"] == STATEMENT and result["rules"][0]["status"] == "violation"
     assert result["compositionDigest"] == done["compositionDigest"]
     assert result["scopeDigest"] == SCOPE_DIGEST
+
+
+def test_result_carries_the_campaign_run_report_digest_and_questions_of_report_json(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    result = audit_run.result(audits.state, AID)
+    expected = FIXTURE["auditResultWithQuestions"]
+    assert set(result) == set(expected) | {"carried"}
+    assert result["carried"] is None and result["campaignId"] == CAMPAIGN and result["run"] == 1
+    assert result["reportDigest"] == expected["reportDigest"]
+    assert result["questions"] == [{key: item[key] for key in ("questionId", "question", "source", "requirementId")}
+                                   for item in expected["questions"]]
 
 
 def test_result_shows_the_statement_the_audit_ran_against_after_the_scope_changed(audits):
@@ -416,13 +461,97 @@ def test_result_before_a_composition_exists_says_no_results_yet(audits):
     assert caught.value.code == "invalid_request" and str(caught.value) == "No results yet"
 
 
+def test_a_completed_run_carries_its_checkpoint_fas_and_specs_before_its_snapshot_can_be_pruned(audits):
+    audits.create(AID, "complete")
+    done = wait_for(lambda: terminal(audits.state, AID))
+    assert done["status"] == "completed" and receipt_file(audits.state, AID)["reviewed"] is True
+    reviewed = audits.state / "audits" / AID / "reviewed"
+    manifest = json.loads((reviewed / "manifest.json").read_text())
+    composition = json.loads((run_dir(audits, AID) / "composition.json").read_text())
+    assert manifest["checkpoint"] == composition["checkpoint"]
+    assert [item["path"] for item in manifest["files"]] == [".mentat/fas.json", SPEC]
+    for item in manifest["files"]:
+        content = (reviewed / item["sha256"]).read_bytes()
+        assert canonical.digest(content) == item["sha256"] and len(content) == item["bytes"]
+    assert (reviewed / manifest["files"][1]["sha256"]).read_bytes() == b"# Engine\n"
+    shutil.rmtree(run_dir(audits, AID))  # the snapshot is gone; the carried copies are not
+    assert (reviewed / manifest["files"][0]["sha256"]).is_file()
+
+
+@pytest.mark.parametrize("mode", ["unreviewed", "badpath"])
+def test_a_carry_that_is_refused_writes_nothing_and_the_run_stays_completed(audits, mode):
+    audits.create(AID, mode)
+    done = wait_for(lambda: terminal(audits.state, AID))
+    assert done["status"] == "completed" and done["exitCode"] == 0
+    assert receipt_file(audits.state, AID)["reviewed"] is False
+    assert not (audits.state / "audits" / AID / "reviewed").exists()
+
+
+def test_a_run_without_a_checkpoint_carries_nothing_and_has_no_reviewed_field(audits):
+    audits.create(AID, "nocheckpoint")
+    done = wait_for(lambda: terminal(audits.state, AID))
+    assert done["status"] == "completed" and "reviewed" not in receipt_file(audits.state, AID)
+    assert not (audits.state / "audits" / AID / "reviewed").exists()
+
+
+def test_run_again_hands_the_child_the_feedback_the_answers_and_the_carried_fas(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    manifest = json.loads((audits.state / "audits" / AID / "reviewed" / "manifest.json").read_text())
+    audits.create(OTHER, "complete", context=carried_from(audits.state, AID, OTHER))
+    done = wait_for(lambda: terminal(audits.state, OTHER))
+    assert done["status"] == "completed" and done["run"] == 2 and done["againOf"] == AID
+    assert done["campaignId"] == CAMPAIGN
+    fas = manifest["files"][0]
+    assert audit_run.result(audits.state, OTHER)["carried"] == {"fromAudit": AID, "fasSha256": fas["sha256"]}
+    recorded = json.loads((audits.state / f"{OTHER}.owner").read_text())
+    assert recorded == {
+        "feedback": {"XCHG-002": [FEEDBACK]},
+        "answers": [{"questionId": "Q-3f9a1c2b7d", "question": "Is this intended?", "answer": "Yes."}],
+        "overlay": {item["path"]: item["sha256"] for item in manifest["files"]},
+    }
+
+
+def test_an_owner_context_whose_carried_path_is_not_a_safe_relative_path_is_refused(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    context = carried_from(audits.state, AID, OTHER)
+    context["carried"]["files"][0]["path"] = "openspec/specs/../spec.md"  # matches the carried grammar, not a safe path
+    path = audits.state / "audits" / OTHER
+    path.mkdir()
+    raw = canonical.json_bytes(context)
+    (path / "owner-context.json").write_bytes(raw)
+    assert audit_run._owner_context(audits.state, path, {"ownerContextDigest": canonical.digest(raw)}) is None
+
+
+@pytest.mark.parametrize("damage", ["owner-context", "carried-bytes", "carried-missing"])
+def test_an_owner_context_that_does_not_match_its_receipt_fails_before_the_model_run(audits, damage):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    context = carried_from(audits.state, AID, OTHER)
+    owner = audits.reserve(OTHER, context=context)
+    carried = audits.state / "audits" / AID / "reviewed" / context["carried"]["files"][0]["sha256"]
+    if damage == "owner-context":
+        (audits.state / "audits" / OTHER / "owner-context.json").write_bytes(canonical.json_bytes({**context, "run": 3}))
+    elif damage == "carried-bytes":
+        carried.write_bytes(b"edited")
+    else:
+        carried.unlink()
+    proc = audits.spawn(OTHER, "complete", owner)
+    done = wait_for(lambda: terminal(audits.state, OTHER))
+    assert done["status"] == "failed" and done["error"] == audit_run.OWNER_MISMATCH and done["exitCode"] == 2
+    assert proc.wait(timeout=10) == 2
+    assert not (audits.state / f"{OTHER}.owner").exists()  # local_command never ran
+    assert not run_dir(audits, OTHER).exists()
+
+
 def seed(state: Path, aid: str, wid: str, created: str) -> None:
     path = state / "audits" / aid
     path.mkdir(parents=True)
     receipt = {"version": 1, "auditId": aid, "workspaceId": wid, "copy": "/unused", "seconds": 60,
                "backend": "codex", "costCap": None, "queueSeq": 1, "createdAt": created, "status": "completed",
                "finishedAt": created, "approval": {"requestId": "r", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
-               "subject": subject(wid)}
+               "subject": subject(wid), "campaignId": CAMPAIGN, "run": 1, "againOf": None}
     evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
 
 
@@ -442,6 +571,66 @@ def test_list_filters_by_workspace_and_lists_the_newest_first(tmp_path):
     assert unknown.value.code == malformed.value.code == "not_found"
 
 
+def test_members_reads_every_receipt_of_the_campaign_while_list_stops_at_100(tmp_path):
+    state = tmp_path / "state"
+    evidence.write_record(workspace.record_path(state, WID), b"{}")
+    for n in range(1, 102):
+        seed(state, f"{n:032x}", WID, f"2026-12-07T09:{n // 60:02d}:{n % 60:02d}+00:00")
+    assert len(audit_run.list(state, WID)) == 100
+    assert len(audit_run.members(state, WID, CAMPAIGN)) == 101
+    assert audit_run.members(state, WID, "f" * 64) == []
+
+
+def carry_repo(tmp_path: Path, specs: dict[str, bytes]) -> tuple[Path, str]:
+    """A snapshot repository whose checkpoint has a FAS that cites each spec, as a completed run leaves it."""
+    fas = canonical.json_bytes({"schema_version": 1, "claims": [], "surfaces": [],
+                                "requirements": [{"id": REQUIREMENT, "spec_path": name} for name in specs]})
+    repo = tmp_path / "repo"
+    return repo, _commit(repo, {".mentat/fas.json": fas, **specs})
+
+
+@pytest.mark.parametrize("count, carried", [(31, True), (32, False)])  # with the FAS, 32 files is the limit
+def test_a_carry_takes_at_most_32_files(tmp_path, count, carried):
+    repo, checkpoint = carry_repo(tmp_path, {f"openspec/specs/s{n}/spec.md": b"# S\n" for n in range(count)})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert (path / "reviewed").is_dir() is carried
+
+
+@pytest.mark.parametrize("size, carried", [(1_000_000, True), (1_000_001, False)])  # gitio's committed-file limit
+def test_a_carried_file_is_at_most_the_committed_file_limit(tmp_path, size, carried):
+    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"x" * size})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert (path / "reviewed").is_dir() is carried
+
+
+def test_a_carry_refuses_a_spec_path_that_is_not_a_safe_relative_path(tmp_path):
+    repo, checkpoint = carry_repo(tmp_path, {"openspec/specs/../spec.md": b"# Engine\n"})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, checkpoint) is False
+    assert list(path.iterdir()) == []
+
+
+def test_a_carry_that_fails_midway_leaves_no_reviewed_directory(tmp_path, monkeypatch):
+    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"# Engine\n"})
+    path = tmp_path / "audit"
+    path.mkdir()
+    write = evidence.write_record
+
+    def fail_on_manifest(target, data, **options):
+        if target.name == "manifest.json":
+            raise OSError("disk full")
+        write(target, data, **options)
+
+    monkeypatch.setattr(evidence, "write_record", fail_on_manifest)
+    assert audit_run._carry(path, repo, checkpoint) is False
+    assert list(path.iterdir()) == []  # no reviewed/ and no reviewed.partial
+
+
 def test_list_returns_summaries_and_never_reads_progress(tmp_path):
     state = tmp_path / "state"
     evidence.write_record(workspace.record_path(state, WID), b"{}")
@@ -449,7 +638,7 @@ def test_list_returns_summaries_and_never_reads_progress(tmp_path):
     (state / "audits" / AID / "progress.jsonl").write_text("not json\n")  # would fail any snapshot
     summary = audit_run.list(state, WID)[0]
     assert set(summary) == {"auditId", "workspaceId", "status", "createdAt", "seconds", "finishedAt", "approval",
-                            "backend", "costCap"}
+                            "backend", "costCap", "campaignId", "run", "againOf"}
     assert summary["status"] == "completed" and summary["approval"] == receipt_file(state, AID)["approval"]
 
 

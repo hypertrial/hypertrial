@@ -7,7 +7,7 @@ import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
-import { auditIdParamsSchema, auditStartParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
+import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
@@ -23,6 +23,10 @@ export function createApp(config: Config) {
  const eventStreams=new Set<()=>void>(); let closed=false;
  // Slides the idle expiry and re-sets the cookie when auth.ts asks, at most once a minute.
  const authenticate=(c:Context)=>{const id=getCookie(c,'duke_session'), touched=id?sessions.touch(id):undefined; if(touched?.renewCookie) setCookie(c,'duke_session',id!,COOKIE); return touched;};
+ // Run Again's body is the new audit ID and optional seconds; the parent run supplies the workspace.
+ // The againOf branch is found by its key, so reordering the contract union cannot break it.
+ type AgainOfStart=Extract<(typeof auditStartParamsSchema.options)[number],{shape:{againOf:unknown}}>;
+ const runAgainSchema=auditStartParamsSchema.options.find((option): option is AgainOfStart=>'againOf' in option.shape)!.omit({workspaceId:true,againOf:true});
  app.use('*',async(c,next)=>{
   c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer');
   c.header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -129,7 +133,9 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.delete('/api/v1/settings/api-key',async c=>c.json(await service.clearApiKey()));
  app.get('/api/v1/audits/:id',async c=>c.json(await service.getAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
+ app.post('/api/v1/audits/:id/again',async c=>c.json(await service.runAgain(auditParam(c),await body<Parameters<typeof service.runAgain>[1]>(c,runAgainSchema)),202));
  app.get('/api/v1/audits/:id/result',async c=>c.json(await service.getAuditResult(auditParam(c))));
+ app.get('/api/v1/campaigns/:id',async c=>{const campaignId=c.req.param('id');if(!campaignGetParamsSchema.safeParse({campaignId}).success)throw new ServiceError('Provide a campaign ID.');return c.json(await service.getCampaign(campaignId));});
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{

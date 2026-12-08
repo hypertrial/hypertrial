@@ -239,8 +239,16 @@ export class DukeService {
     return validateBridgeResult('audit.list', await this.bridge.call('audit.list', { workspaceId }));
   }
   // The browser names the audit, so a retried start keeps its identity.
-  async startAudit(input: { auditId: string; workspaceId: string; backend: AuditBackend; seconds?: number; costCap?: number }) {
+  async startAudit(input: { auditId: string; workspaceId: string; seconds?: number } & ({ backend: AuditBackend; costCap?: number } | { againOf: string })) {
     return validateBridgeResult('audit.start', await this.bridge.call('audit.start', input));
+  }
+  // Run Again takes its workspace from the parent run, so the browser names only the new audit and its time limit.
+  async runAgain(againOf: string, input: { auditId: string; seconds?: number }) {
+    const parent = await this.getAudit(againOf);
+    return this.startAudit({ ...input, workspaceId: parent.workspaceId, againOf });
+  }
+  async getCampaign(campaignId: string) {
+    return validateBridgeResult('campaign.get', await this.bridge.call('campaign.get', { campaignId }));
   }
   async auditLog(auditId: string, after?: number) {
     return validateBridgeResult('audit.log', await this.bridge.call('audit.log', { auditId, after }));
@@ -267,7 +275,11 @@ export class DukeService {
   }
   async getAuditResult(auditId: string) {
     const result = validateBridgeResult('audit.result', await this.bridge.call('audit.result', { auditId }));
-    return { ...result, rules: result.rules.map((rule: { obligationId: string }) => this.withUnknown(rule, `${auditId}:${rule.obligationId}`)) };
+    return {
+      ...result,
+      rules: result.rules.map((rule: { obligationId: string }) => this.withUnknown(rule, `${auditId}:${rule.obligationId}`)),
+      questions: result.questions?.map((question: { questionId: string }) => this.withUnknown(question, `${auditId}:${question.questionId}`)),
+    };
   }
   // Names the unknown decision for a target, so the browser can offer Check Decision.
   private withUnknown<T extends object>(value: T, target: string): T & { unknownDecision?: { requestId: string } } {
@@ -823,7 +835,7 @@ export class DukeService {
   private decisionCurrent(attempt: DecisionAttempt) {
     if (attempt.kind === 'contract.approval') return this.subjectMatches(attempt.kind, attempt.subject, this.project(attempt.target));
     // Mentat rebuilds these subjects at commit, so Duke has nothing else to recheck.
-    if (attempt.kind === 'scope.approval' || attempt.kind === 'rule.decision') return true;
+    if (attempt.kind === 'scope.approval' || attempt.kind === 'rule.decision' || attempt.kind === 'intent.answers') return true;
     const task = this.task(attempt.target), project = this.project(task.projectId);
     return this.decisionPermitted(attempt.kind, attempt.choice, task) && this.subjectMatches(attempt.kind, attempt.subject, project, task);
   }
@@ -850,6 +862,11 @@ export class DukeService {
       target = input.kind === 'scope.approval' ? input.workspaceId : `${input.auditId}:${input.obligationId}`;
       if (this.decisionUnknown(target)) throw new ServiceError(unknownDecisionTarget, 409);
       params = input;
+    } else if (input.kind === 'intent.answers') {
+      // A question is answered once per run; Mentat refuses an unknown question or audit that is not completed.
+      choice = 'answer'; target = `${input.auditId}:${input.questionId}`;
+      if (this.decisionUnknown(target)) throw new ServiceError(unknownDecisionTarget, 409);
+      params = input;
     } else {
       task = this.task(input.taskId); project = this.project(task.projectId); target = task.id;
       choice = input.kind === 'acceptance' ? 'accept' : input.action;
@@ -869,7 +886,7 @@ export class DukeService {
     const review: DecisionReview = result;
     if (review.kind !== input.kind || review.choice !== choice) throw new ServiceError('Mentat returned a different decision.', 409);
     if ((input.kind === 'contract.approval' || input.kind === 'scope.approval') && (!review.artifacts?.length || review.artifacts.some(file => file.truncated))) throw new ServiceError(`Mentat must provide complete committed verification inputs before ${input.kind === 'contract.approval' ? 'contract adoption' : 'scope approval'}. Upgrade the bridge or inspect this scope externally.`, 409);
-    const reason = input.kind === 'review' ? input.reason ?? '' : input.kind === 'rule.decision' ? input.reason : undefined;
+    const reason = input.kind === 'review' ? input.reason ?? '' : input.kind === 'rule.decision' || input.kind === 'intent.answers' ? input.reason : undefined;
     const attempt: DecisionRecord = { requestId, kind: input.kind, target, subject: review.subject, subjectDigest: review.subjectDigest, choice, ...(reason !== undefined ? { reason } : {}), expiresAt: review.expiresAt, outcome: 'prepared', tokenDigest: tokenDigest(review.token) };
     if (!this.decisionCurrent(attempt)) throw new ServiceError('The reviewed scope changed. Review the current scope again.', 409);
     this.put('decision', requestId, attempt); this.changed();
@@ -956,7 +973,7 @@ export class DukeService {
   }
   // The journal entry is authoritative, so evidence refresh failures never undo a confirmed decision.
   private async refreshDecided(attempt: DecisionRecord) {
-    if (attempt.kind === 'scope.approval' || attempt.kind === 'rule.decision') return;
+    if (attempt.kind === 'scope.approval' || attempt.kind === 'rule.decision' || attempt.kind === 'intent.answers') return;
     try {
       if (attempt.kind === 'contract.approval') {
         const project = this.project(attempt.target);

@@ -16,7 +16,17 @@ from uuid import uuid4
 
 import typer
 
-from . import colima, decisions, evidence, image, local_command, service, spec_review, verification
+from . import (
+    campaign,
+    colima,
+    decisions,
+    evidence,
+    image,
+    local_command,
+    service,
+    spec_review,
+    verification,
+)
 from .autonomy_cli import AgentBackend, queue_turn
 from .autonomy_cli import agent_backend as selected_backend
 from .autonomy_cli import register as register_autonomy
@@ -59,12 +69,16 @@ workspace_app = typer.Typer(no_args_is_help=True)
 scope_app = typer.Typer(no_args_is_help=True)
 audit_app = typer.Typer(no_args_is_help=True)
 rule_app = typer.Typer(no_args_is_help=True)
+intent_app = typer.Typer(no_args_is_help=True)
+campaign_app = typer.Typer(no_args_is_help=True)
 settings_app = typer.Typer(no_args_is_help=True)
 api_key_app = typer.Typer(no_args_is_help=True)
 app.add_typer(workspace_app, name="workspace", help="Create and inspect workspaces.")
 app.add_typer(scope_app, name="scope", help="Save and approve the audit scope of a workspace.")
 app.add_typer(audit_app, name="audit", help="Start, inspect and cancel module-scoped audits.")
 app.add_typer(rule_app, name="rule", help="Decide one rule of a completed audit.")
+app.add_typer(intent_app, name="intent", help="Answer one question of a completed audit.")
+app.add_typer(campaign_app, name="campaign", help="Show the Run Again campaign of an approved scope.")
 app.add_typer(settings_app, name="settings", help="Set the OpenAI API key and other local settings.")
 settings_app.add_typer(api_key_app, name="api-key", help="Keep the OpenAI API key in the macOS Keychain.")
 showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris configuration bug.")
@@ -973,6 +987,36 @@ def audit_start(
     raise typer.Exit(code)
 
 
+@audit_app.command("again")
+def audit_again(
+    ctx: typer.Context,
+    aid: str,
+    time_limit: Annotated[int | None, typer.Option("--time", help="Time limit in seconds, 60 to 3600. Defaults to AID's.")] = None,
+    wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the audit's exit code.")] = False,
+    output_json: JsonOutput = False,
+) -> None:
+    """Run again from AID, the latest completed run of its scope: the next run of the campaign, at most 3."""
+    from .bridge import Bridge
+
+    try:
+        state = _mentat_state(ctx)
+        new = uuid4().hex
+        wid = service.audit_get(state, aid)["workspaceId"]
+        snapshot = service.audit_start(state, new, wid, time_limit, again_of=aid, runner_guard=Bridge(state).audit_guard)
+        if not wait:
+            if output_json:
+                _print(snapshot)
+            else:
+                typer.echo(f"auditId  {snapshot['auditId']}")
+                typer.echo(f"Run  {snapshot['run']} of {campaign.CAP}")
+            return
+        code = _wait(state, new, output_json)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    raise typer.Exit(code)
+
+
 @audit_app.command("log")
 def audit_log(
     ctx: typer.Context,
@@ -1049,6 +1093,55 @@ def rule_decide(
         _error(exc, False)
         return
     finish({"status": "pass", "detail": f"Rule {obligation} of audit {aid} recorded as {choice}"}, False)
+
+
+@intent_app.command("answer")
+def intent_answer(
+    ctx: typer.Context,
+    aid: str,
+    question_id: str,
+    answer: Annotated[str, typer.Option(help="The answer. Required, at most 2000 characters.")],
+) -> None:
+    """Record the answer to one question of a completed audit. Needs a terminal."""
+    try:
+        _require_terminal()
+        state = _mentat_state(ctx)
+        request = uuid4().hex
+        review = service.prepare(state, None, decisions.INTENT_ANSWER, request_id=request, reason=answer,
+                                 target={"auditId": aid, "questionId": question_id})
+        found = next(item for item in service.audit_result(state, aid)["questions"] if item["questionId"] == question_id)
+        typer.echo(f"{question_id}  {found['source']}  {found['question']}")
+        typer.echo(f"Answer  {answer}")
+        operator_confirm(f"Record this answer to {question_id} in audit {aid}?")
+        service.commit(state, review["token"], request, actor=_CLI_ACTOR)
+    except _USER_ERRORS as exc:
+        _error(exc, False)
+        return
+    finish({"status": "pass", "detail": f"Answer recorded for {question_id} of audit {aid}"}, False)
+
+
+@campaign_app.command("show")
+def campaign_show(ctx: typer.Context, campaign_id: str, output_json: JsonOutput = False) -> None:
+    """Show a campaign's runs, its stop rule and whether Run Again is allowed, with the reason."""
+    try:
+        result = service.campaign_get(_mentat_state(ctx), campaign_id)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    if output_json:
+        _print(result)
+        return
+    typer.echo(f"Campaign  {result['campaignId']}")
+    for run in result["runs"]:
+        exit_code = f"  exitCode {run['exitCode']}" if "exitCode" in run else ""
+        typer.echo(f"Run {run['run']}  {run['auditId']}  {run['status']}{exit_code}")
+    stop = result["stop"]
+    typer.echo("Stop  none" if stop is None else f"Stop  {stop['reason']}  {stop['detail']}")
+    again = result["again"]
+    if again["allowed"]:
+        typer.echo(f"Run Again  allowed, from {again['from']}")
+    else:
+        typer.echo(f"Run Again  refused  {again.get('detail', 'No run has completed yet.')}")
 
 
 @app.command("queue")

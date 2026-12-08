@@ -21,12 +21,14 @@ ACCEPTANCE = "acceptance"
 REVIEW = "review"
 SCOPE_APPROVAL = "scope.approval"
 RULE_DECISION = "rule.decision"
+INTENT_ANSWER = "intent.answers"
 CHOICES = {
     APPROVAL: ("approve",),
     ACCEPTANCE: ("accept",),
     REVIEW: ("reject", "defer", "resume"),
     SCOPE_APPROVAL: ("approve",),
     RULE_DECISION: ("approve", "suggest", "unresolved"),
+    INTENT_ANSWER: ("answer",),
 }
 ACTORS = frozenset({"cli_tty", "duke_local_operator"})
 GENESIS = "0" * 64
@@ -42,15 +44,19 @@ _ABSOLUTE_PATH = re.compile(r"/[^\x00]*")
 _WORKSPACE_ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
 _AUDIT_ID = re.compile(r"[a-f0-9]{32}")
 _IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+_QUESTION_ID = re.compile(r"Q-[a-f0-9]{10}")
 _OBLIGATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _SCOPE_APPROVAL_PATTERNS = {
     "workspaceId": _WORKSPACE_ID, "copy": _ABSOLUTE_PATH, "revision": _FULL_COMMIT, "scopeDigest": _SHA256,
     "fasDigest": _SHA256, "workspaceDigest": _SHA256, "imageId": _IMAGE_ID,
 }
 _RULE_DECISION_PATTERNS = {"auditId": _AUDIT_ID, "obligationId": _OBLIGATION_ID, "compositionDigest": _SHA256}
+_INTENT_ANSWER_PATTERNS = {"auditId": _AUDIT_ID, "questionId": _QUESTION_ID, "reportDigest": _SHA256}
 # Kinds whose entry carries a reason, and the (kind, choice) pairs that need a non-blank one.
-_REASON_KINDS = {REVIEW, RULE_DECISION}
-_NEEDS_REASON = {(REVIEW, "reject"), (REVIEW, "defer"), (RULE_DECISION, "suggest")}
+REASON_KINDS = {REVIEW, RULE_DECISION, INTENT_ANSWER}
+_NEEDS_REASON = {
+    (REVIEW, "reject"), (REVIEW, "defer"), (RULE_DECISION, "suggest"), (INTENT_ANSWER, "answer"),
+}
 
 
 class DecisionError(ValueError):
@@ -106,6 +112,10 @@ def _check_subject(kind: str, subject) -> None:
         if not _matches(subject, _RULE_DECISION_PATTERNS):
             raise ValueError("invalid rule decision subject")
         return
+    if kind == INTENT_ANSWER:
+        if not _matches(subject, _INTENT_ANSWER_PATTERNS):
+            raise ValueError("invalid intent answer subject")
+        return
     # Candidate subjects are the reviewed evaluation of one saved run under one approval.
     if not isinstance(subject, dict) or set(subject) != _EVALUATION_KEYS:
         raise ValueError("invalid evaluation subject")
@@ -132,7 +142,7 @@ def parse(line: bytes) -> dict:
     kind, choice = entry.get("kind"), entry.get("choice")
     if kind not in CHOICES or choice not in CHOICES[kind]:
         raise ValueError("unknown kind or choice")
-    if set(entry) != _BASE_KEYS | ({"reason"} if kind in _REASON_KINDS else set()):
+    if set(entry) != _BASE_KEYS | ({"reason"} if kind in REASON_KINDS else set()):
         raise ValueError("unexpected entry keys")
     if type(entry["seq"]) is not int or not isinstance(entry["prev"], str):
         raise ValueError("invalid sequence or previous hash")
@@ -147,7 +157,7 @@ def parse(line: bytes) -> dict:
         raise ValueError("subject digest mismatch")
     if entry["digest"] != digest_of(entry):
         raise ValueError("entry digest mismatch")
-    if kind in _REASON_KINDS:
+    if kind in REASON_KINDS:
         reason = entry["reason"]
         if (not isinstance(reason, str) or len(reason) > 2000 or "\x00" in reason
                 or ((kind, choice) in _NEEDS_REASON and not reason.strip())):
@@ -186,6 +196,7 @@ class Chain:
         self.approved_scopes = set()
         self.scope_approvals = set()
         self.rule_choices = {}  # the latest choice for each (auditId, obligationId)
+        self.answered = set()  # each (auditId, questionId) that has an answer
         self.states = {}
 
     def check(self, entry: dict) -> None:
@@ -211,6 +222,11 @@ class Chain:
             if last not in (None, "unresolved"):
                 raise ValueError("Rule already has a decision")
             self.rule_choices[key] = entry["choice"]
+        elif entry["kind"] == INTENT_ANSWER:
+            key = (entry["subject"]["auditId"], entry["subject"]["questionId"])
+            if key in self.answered:
+                raise ValueError("Question already answered for this run")
+            self.answered.add(key)
         else:
             state = self.states.setdefault(entry["subjectDigest"], _fresh())
             if not _allowed(state, entry["kind"], entry["choice"]):
@@ -258,6 +274,9 @@ def request_identity(kind: str, subject: dict, run_id: str | None, choice: str, 
 def subject_identity(kind: str, subject: dict, choice: str, reason: str | None) -> tuple:
     if kind in (SCOPE_APPROVAL, RULE_DECISION):
         return request_identity(kind, subject, None, choice, reason)
+    if kind == INTENT_ANSWER:  # the report digest is not part of the identity
+        question = {key: subject[key] for key in ("auditId", "questionId")}
+        return request_identity(kind, question, None, choice, reason)
     scope = {key: subject[key] for key in _SCOPE_KEYS} if kind == APPROVAL else subject["scope"]
     return request_identity(kind, scope, subject.get("runId"), choice, reason)
 

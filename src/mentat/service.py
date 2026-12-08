@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import (
     audit_run,
+    campaign,
     colima,
     decision,
     decision_store,
@@ -40,7 +41,15 @@ from .autonomy_config import validate_config
 from .autonomy_runtime import CODEX_VERSION, CodexAgent, codex_status
 from .autonomy_spec_scope import FAS_PATH
 from .canonical import decode_json, digest, json_bytes
-from .decisions import ACCEPTANCE, APPROVAL, REVIEW, RULE_DECISION, SCOPE_APPROVAL, DecisionError
+from .decisions import (
+    ACCEPTANCE,
+    APPROVAL,
+    INTENT_ANSWER,
+    REVIEW,
+    RULE_DECISION,
+    SCOPE_APPROVAL,
+    DecisionError,
+)
 from .gitio import verify_revision
 from .project import Project, load_project
 
@@ -48,7 +57,8 @@ MAX_MESSAGE = 1_000_000
 PACKAGE = Path(__file__).resolve().parent
 CHILD = (sys.executable, "-I", "-m", "mentat.audit_run")
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
-_TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId")}
+_TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId"),
+           INTENT_ANSWER: ("auditId", "questionId")}
 _CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME", "DOCKER_CONFIG", "DOCKER_HOST")
 _CHILD_ENV_PREFIX = "XDG_"  # the XDG base directories, which Codex reads
 _DETAIL = {
@@ -56,6 +66,7 @@ _DETAIL = {
     ACCEPTANCE: "Accept the reviewed saved verification run",
     SCOPE_APPROVAL: "Approve the audit scope for this copy",
     RULE_DECISION: "Record the decision for this rule of the completed audit",
+    INTENT_ANSWER: "Record the answer to this question of the completed audit",
 }
 _STALE = "Reviewed scope, evidence or approval changed"
 
@@ -141,6 +152,12 @@ def _choice(kind, run_id, revision, action, reason) -> tuple[str, str | None]:
                 or (action == "suggest" and not reason.strip())):
             raise ValueError("Invalid rule decision reason")
         return action, reason
+    if kind == INTENT_ANSWER:
+        if any(value is not None for value in (run_id, revision, action)):
+            raise ValueError("intent.answers takes no runId, revision or action")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000 or "\x00" in reason:
+            raise ValueError("Invalid answer reason")
+        return "answer", reason
     if kind not in (ACCEPTANCE, REVIEW):
         raise ValueError("Unknown decision kind")
     if run_id is None:
@@ -215,6 +232,17 @@ def _rule_subject(state: Path, target: dict) -> dict:
     return {"auditId": aid, "obligationId": target["obligationId"], "compositionDigest": found["compositionDigest"]}
 
 
+def _answer_subject(state: Path, target: dict) -> dict:
+    """The intent.answers subject: one question of a completed audit, bound to the digest of its report.json."""
+    aid = target["auditId"]
+    if audit_run.get(state, aid)["status"] != "completed":
+        raise workspace.WorkspaceError("invalid_request", "The audit is not completed")
+    found = audit_run.result(state, aid)
+    if target["questionId"] not in {question["questionId"] for question in found["questions"]}:
+        raise workspace.WorkspaceError("invalid_request", "The question is not in this audit's report")
+    return {"auditId": aid, "questionId": target["questionId"], "reportDigest": found["reportDigest"]}
+
+
 def _require_project(project: Project | None) -> Project:
     """The project a contract or review decision reviews. Only the workspace and audit kinds run without one."""
     if project is None:
@@ -233,6 +261,8 @@ def _build(state: Path, project: Project | None, kind: str, entries: list[dict],
             if record is None:
                 raise workspace.WorkspaceError("invalid_request", "Run the dry run before approving this scope")
             return {"subject": subject, "revalidate": {"dryRun": digest(json_bytes(record))}}
+        if kind == INTENT_ANSWER:
+            return {"subject": _answer_subject(state, target), "revalidate": {}}
         return {"subject": _rule_subject(state, target), "revalidate": {}}
     project = _require_project(project)
     revalidate = {"head": _head(project.root), "base": project.base,
@@ -303,6 +333,11 @@ def _check_under_lock(entries: list[dict], project: Project | None, kind: str, s
         if last is not None and last["choice"] != "unresolved":
             raise DecisionError("conflict", "Rule already has a decision")
         return
+    if kind == INTENT_ANSWER:
+        if any(entry["kind"] == INTENT_ANSWER and entry["subject"]["auditId"] == subject["auditId"]
+               and entry["subject"]["questionId"] == subject["questionId"] for entry in entries):
+            raise DecisionError("conflict", "Question already answered for this run")
+        return
     standing_approval = decision.current_approval(entries, _require_project(project))
     if kind == APPROVAL:
         if standing_approval is not None:
@@ -354,7 +389,7 @@ def prepare(state: Path, project: Project | None, kind: str, *, request_id: str,
     pending = {"kind": kind, "subject": subject, "subjectDigest": result["subjectDigest"],
                "choice": choice, "requestId": request_id, "expiresAt": expires,
                "revalidate": built["revalidate"]}
-    if kind in (REVIEW, RULE_DECISION):
+    if kind in decisions.REASON_KINDS:
         pending["reason"] = reason
     with decision_store.locked(state):
         entries = decisions.read(state)
@@ -644,13 +679,38 @@ def audit_list(state: Path, wid: str) -> list[dict]:
 
 
 def audit_result(state: Path, aid: str) -> dict:
-    """The composition, with each rule's latest rule.decision ("none" when it has none)."""
+    """The composition, with each rule's latest rule.decision ("none" when it has none), and each question's answer.
+
+    A question's answer is the campaign's latest intent.answers for its questionId, so it stands across the campaign's runs.
+    """
     result = audit_run.result(state, aid)
+    # shortcut: Duke's auditResult schema is strict and has no carried field yet, so it stays off the wire until duke/ accepts it.
+    result.pop("carried")
     entries = decisions.read(state)
     for rule in result["rules"]:
         entry = _rule_entry(entries, {"auditId": aid, "obligationId": rule["obligationId"]})
         rule["decision"] = {"status": entry["choice"], "entry": entry} if entry is not None else {"status": "none"}
+    wid = audit_run.get(state, aid)["workspaceId"]
+    members = {item["auditId"] for item in audit_run.members(state, wid, result["campaignId"])}
+    answers = {}
+    for entry in reversed(entries):
+        if entry["kind"] == INTENT_ANSWER and entry["subject"]["auditId"] in members:
+            answers.setdefault(entry["subject"]["questionId"], entry)
+    for question in result["questions"]:
+        entry = answers.get(question["questionId"])
+        question["answer"] = ({"status": "answered", "entry": entry, "auditId": entry["subject"]["auditId"]}
+                              if entry is not None else {"status": "none"})
     return result
+
+
+def campaign_get(state: Path, campaign_id: str) -> dict:
+    """The campaign of one approved scope, found by its subject digest in the journal."""
+    if not isinstance(campaign_id, str) or re.fullmatch(r"[a-f0-9]{64}", campaign_id) is None:
+        raise workspace.WorkspaceError("invalid_request", "campaignId must be 64 lowercase hexadecimal characters")
+    entry = _scope_entry(decisions.read(state), campaign_id)
+    if entry is None:
+        raise workspace.WorkspaceError("not_found", "Campaign not found")
+    return campaign.status(state, entry["subject"]["workspaceId"], campaign_id)
 
 
 @contextmanager
@@ -663,25 +723,49 @@ def _locked(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _replays(state: Path, aid: str, wid: str, seconds: int, backend: str, cost_cap: float | None) -> bool:
-    """True when aid is already reserved with the same workspace, limits and backend. A different reservation is a conflict."""
+def _replays(state: Path, aid: str, wid: str, seconds: int, backend: str, cost_cap: float | None,
+             again_of: str | None) -> bool:
+    """True when aid is already reserved with the same workspace, limits, backend and run. A different reservation is a conflict."""
     path = state / "audits" / aid / "receipt.json"
     if not path.is_file():
         return False
     receipt = evidence.read_json(path)
-    if (receipt["workspaceId"], receipt["seconds"], receipt["backend"], receipt["costCap"]) != (
-            wid, seconds, backend, cost_cap):
+    if (receipt["workspaceId"], receipt["seconds"], receipt["backend"], receipt["costCap"], receipt["againOf"]) != (
+            wid, seconds, backend, cost_cap, again_of):
         raise workspace.WorkspaceError("conflict", "Audit ID is already used for another audit")
     return True
 
 
-def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int]) -> int:
-    """Create the audit's directory, lock its owner.lock, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
+def _owner_context(state: Path, campaign_id: str, aid: str, run: int, again_of: str | None) -> bytes:
+    """owner-context.json for one run. Run 1 has no earlier run to carry from, so its lists are empty."""
+    if again_of is None:
+        body = {"version": 1, "campaignId": campaign_id, "againOf": None, "suggestions": [], "answers": [],
+                "carried": None}
+    else:
+        body = campaign.owner_context(state, campaign_id, again_of)
+    return json_bytes({**body, "auditId": aid, "run": run})
+
+
+def _campaign_record(state: Path, campaign_id: str, wid: str, entry: dict) -> None:
+    """campaign.json, written once with the campaign's first audit."""
+    path = state / "campaigns" / campaign_id / "campaign.json"
+    if path.is_file():
+        return
+    evidence.write_record(path, json_bytes({
+        "version": 1, "campaignId": campaign_id, "workspaceId": wid,
+        "approval": {"requestId": entry["requestId"], "entryDigest": entry["digest"], "subjectDigest": campaign_id},
+        "cap": campaign.CAP, "createdAt": evidence.now(),
+    }))
+
+
+def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int], context: bytes) -> int:
+    """Create the audit's directory, lock its owner.lock, write its owner context, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
     path.mkdir(mode=0o700, exist_ok=True)
     owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         # Locked before the ticket and the receipt exist: a ticket is live only while its owner lock is held.
         fcntl.flock(owner, fcntl.LOCK_EX)
+        evidence.write_record(path / "owner-context.json", context)
         receipt["queueSeq"] = enqueue(path / "owner.lock")
         evidence.write_record(path / "receipt.json", json_bytes(receipt))
     except BaseException:
@@ -753,22 +837,32 @@ def _key_preflight(backend: str) -> None:
         raise workspace.WorkspaceError("invalid_request", "Set the OpenAI API key in Setup")
 
 
-def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *, backend: str,
-                cost_cap: float | None = None, runner_guard: Callable[[], AbstractContextManager], child=CHILD) -> dict:
+def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, backend: str | None = None,
+                cost_cap: float | None = None, again_of: str | None = None,
+                runner_guard: Callable[[], AbstractContextManager], child=CHILD) -> dict:
     """Preflight, reserve, queue and spawn one audit, and return its snapshot. A refusal writes nothing.
 
-    runner_guard() is entered for the preflight and the reservation. The bridge passes the context that refuses
-    while a runner-kind operation runs. child is the argv that runs mentat.audit_run.
+    again_of is the audit to run again from. It takes its backend and cost cap from that audit, and seconds defaults to
+    its value; otherwise seconds defaults to 1800. runner_guard() is entered for the preflight and the reservation. The
+    bridge passes the context that refuses while a runner-kind operation runs. child is the argv that runs mentat.audit_run.
     """
     state = Path(state).expanduser().resolve()
     if not isinstance(aid, str) or audit_run.AUDIT_ID.fullmatch(aid) is None:
         raise workspace.WorkspaceError("invalid_request", "auditId must be 32 lowercase hexadecimal characters")
+    if again_of is None:
+        seconds = 1800 if seconds is None else seconds
+    else:
+        if backend is not None or cost_cap is not None:
+            raise workspace.WorkspaceError("invalid_request", "Run Again takes its backend and costCap from the audit")
+        parent = audit_run.get(state, again_of)
+        backend, cost_cap = parent["backend"], parent["costCap"]
+        seconds = parent["seconds"] if seconds is None else seconds
     if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= 3600:
         raise workspace.WorkspaceError("invalid_request", "seconds must be an integer from 60 to 3600")
     if backend not in ("codex", "responses"):
         raise workspace.WorkspaceError("invalid_request", "backend must be codex or responses")
     cost_cap = _cost_cap(backend, cost_cap)
-    if _replays(state, aid, wid, seconds, backend, cost_cap):
+    if _replays(state, aid, wid, seconds, backend, cost_cap, again_of):
         return audit_run.get(state, aid)
     info = workspace.get(state, wid)
     _key_preflight(backend)
@@ -784,18 +878,22 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *, backend
         audits = state / "audits"
         audits.mkdir(parents=True, exist_ok=True)
         with _locked(audits / ".lock"):
-            if _replays(state, aid, wid, seconds, backend, cost_cap):
+            if _replays(state, aid, wid, seconds, backend, cost_cap, again_of):
                 return audit_run.get(state, aid)
             # A retry under a new auditId, after a timeout or error, must not start a second audit for this copy.
             if any(audit["status"] in audit_run.ACTIVE for audit in audit_run.list(state, wid)):
                 raise workspace.WorkspaceError("conflict", "An audit is already active for this copy")
+            run = campaign.admit(state, wid, subject_digest, again_of)
+            _campaign_record(state, subject_digest, wid, entry)
+            context = _owner_context(state, subject_digest, aid, run, again_of)
             owner = _reserve(audits / aid, {
                 "version": 1, "auditId": aid, "workspaceId": wid, "copy": info["copy"], "seconds": seconds,
                 "backend": backend, "costCap": cost_cap, "createdAt": evidence.now(),
                 "approval": {"requestId": entry["requestId"], "entryDigest": entry["digest"],
                              "subjectDigest": subject_digest},
-                "subject": subject, "status": "queued",
-            }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock))
+                "subject": subject, "status": "queued", "campaignId": subject_digest, "run": run,
+                "againOf": again_of, "ownerContextDigest": digest(context),
+            }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock), context)
         try:
             _spawn(state, aid, info["copy"], owner, child)
         finally:

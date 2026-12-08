@@ -157,7 +157,7 @@ class Coordinator:
     """One active controller owns a workspace; adapters are injectable for acceptance tests."""
 
     def __init__(self, repo: Path, store: Store, agents, worker, github, *, clock=time.time, local_trial: dict | None = None,
-                 mapping_share_spent=None, audit_scope=None, audit_selection="scoped"):
+                 mapping_share_spent=None, audit_scope=None, audit_selection="scoped", owner_feedback=None):
         self.repo = repo.resolve()
         self.store, self.agents, self.worker, self.github = store, agents, worker, github
         self.clock = clock
@@ -168,6 +168,13 @@ class Coordinator:
             raise ValueError("whole-repo selection requires an Audit scope")
         self.audit_scope = audit_scope
         self.audit_selection = audit_selection
+        # Owner Suggest a Change feedback on the previous run, keyed by obligation ID.
+        self.owner_feedback = {key: tuple(texts) for key, texts in (owner_feedback or {}).items()}
+        known = {obligation.id for obligation in getattr(audit_scope, "obligations", ())}
+        if not set(self.owner_feedback) <= known:
+            raise ValueError("owner feedback must name obligations of the Audit scope")
+        if any(not isinstance(text, str) or not 1 <= len(text) <= 2000 for texts in self.owner_feedback.values() for text in texts):
+            raise ValueError("owner feedback must be 1 to 2000 characters")
         self.mapping_share_spent = mapping_share_spent  # whether metered spend has reached the mapping share
         self.stop = threading.Event()
         self.session_id: str | None = None
@@ -624,6 +631,8 @@ class Coordinator:
             assert self.session_id
             deadline = self.store.session(self.session_id)["deadline"]
             self._event("capabilities", {"worker": self.worker.diagnostics()})
+            if self.owner_feedback:
+                self._event("owner_context", {"feedback": {key: list(texts) for key, texts in self.owner_feedback.items()}})
             active = {}
             try:
                 pool = ThreadPoolExecutor(max_workers=self.config["concurrency"])
@@ -2473,7 +2482,9 @@ class Coordinator:
                                  "components": list(obligation.components),
                                  "depends_on": list(obligation.dependencies),
                                  "assumptions": list(obligation.assumptions),
-                                 "checks": [list(command) for command in obligation.checks]}
+                                 "checks": [list(command) for command in obligation.checks],
+                                 **({"owner_feedback": list(self.owner_feedback[obligation.id])}
+                                    if obligation.id in self.owner_feedback else {})}
                                 for obligation in getattr(self.audit_scope, "obligations", ())],
             }
         if scope is not None:
@@ -2615,6 +2626,8 @@ class Coordinator:
         common = f"Mentat {job['loop'].upper()} {kind}. Session head {session['head']}; session base {session['base']}; task input revision {input_revision}. {_OUTPUT_INSTRUCTIONS}\n{autonomy_final_review.prompt_task(prompt_payload)}"
         if scope is not None:
             common += f"The correction_scope in SOURCE_CONTEXT_JSON is the editable envelope: its files, and in {FAS_PATH} only the records it lists. All other context is read-only and outside dependencies must be deferred.\n"
+        if self.owner_feedback:
+            common += ("SOURCE_CONTEXT_JSON.audit_scope.obligations[].owner_feedback is the repository owner's feedback on the previous run of this audit for that rule; address it within the approved scope. It does not change approved statements.\n")
         common += autonomy_final_review.reviewer_note(kind, local)
         if kind in autonomy_audit.JOBS:
             return common + autonomy_audit.prompt(kind)
