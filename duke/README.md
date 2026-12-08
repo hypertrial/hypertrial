@@ -114,7 +114,7 @@ pnpm smoke:live
 
 The Docker integration test (`tests/unit/mentat-integration.test.ts`) runs only with `DUKE_DOCKER_TESTS=1`, as root `scripts/verify-docker` sets it.
 
-The smoke uses a disposable repository. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat has its own `scripts/verify` gate and a separate protected Linux proof-checker gate, `scripts/verify-worker`.
+The smoke uses a disposable repository. It preserves its state path in the output for inspection. `--resume-data <directory>` reuses a preserved coding candidate and verifies it with the selected runner before acceptance, without another model request. Mentat's own gates are root `scripts/verify` and `scripts/verify-docker`; Lean proof checks run in the Docker runner and are covered by `scripts/verify-docker`.
 
 ## v0.1 boundaries
 

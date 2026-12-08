@@ -84,8 +84,8 @@ Duke uses the separate [project verification bridge v2](docs/specifications/duke
 
 Operator decisions are recorded in one append-only journal. List and verify it with `mentat decisions list` and `mentat decisions verify`; reject, defer or resume a run's review with `mentat review reject|defer|resume RUN_ID --reason TEXT`.
 
-Development checkouts support [approved Lean proof campaigns](docs/proofs.md) on a
-dedicated Linux checker, plus explicit claim assurance and source-mutation
+Development checkouts support [approved Lean proof campaigns](docs/proofs.md) in
+the Docker runner's pinned Lean image, plus explicit claim assurance and source-mutation
 qualification. Proofs establish model properties; implementation checks remain
 separate evidence.
 
