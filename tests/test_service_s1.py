@@ -71,11 +71,13 @@ def manifest() -> dict:
 
 
 @pytest.fixture(autouse=True)
-def fakes(monkeypatch):
-    """Fake the image build, and make the runner and Codex preflights pass. Tests that refuse patch them again."""
+def fakes(monkeypatch, tmp_path):
+    """Fake the image build, and make the runner and Codex preflights pass. Tests that refuse patch them again.
+    HOME is temporary, so the per-user runner queue is private to each test."""
     def fake_build(repo, rev):
         return {"imageId": IMAGE, "dockerfileSha256": "b" * 64, "revision": rev, "logTail": "fake build"}
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(image, "build", fake_build)
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
@@ -148,7 +150,7 @@ def child(tmp_path: Path, scope_digest: str, mode: str = "complete") -> list[str
 
 def start(state: Path, wid: str, aid: str, tmp_path: Path, mode: str = "complete") -> dict:
     scope_digest = scope.approval_subject(state, wid)["scopeDigest"]
-    return service.audit_start(state, aid, wid, runner_guard=contextlib.nullcontext,
+    return service.audit_start(state, aid, wid, backend="codex", runner_guard=contextlib.nullcontext,
                                child=child(tmp_path, scope_digest, mode))
 
 
@@ -339,7 +341,7 @@ def test_audit_start_refusals_write_nothing(tmp_path, monkeypatch, case):
     before = tree(state)
 
     with pytest.raises((workspace.WorkspaceError, colima.RunnerError)) as error:
-        service.audit_start(state, AID, wid, runner_guard=guard, child=["/nonexistent"])
+        service.audit_start(state, AID, wid, backend="codex", runner_guard=guard, child=["/nonexistent"])
 
     expected = {
         "unknown workspace": ("not_found", None),
@@ -362,10 +364,10 @@ def test_audit_start_checks_its_parameters_first(tmp_path):
     state, wid, _, _ = approved(tmp_path)
     before = tree(state)
     with pytest.raises(workspace.WorkspaceError, match="auditId") as bad_id:
-        service.audit_start(state, "not-hex", wid, runner_guard=contextlib.nullcontext)
+        service.audit_start(state, "not-hex", wid, backend="codex", runner_guard=contextlib.nullcontext)
     assert bad_id.value.code == "invalid_request"
     with pytest.raises(workspace.WorkspaceError, match="seconds") as bad_time:
-        service.audit_start(state, AID, wid, True, runner_guard=contextlib.nullcontext)
+        service.audit_start(state, AID, wid, True, backend="codex", runner_guard=contextlib.nullcontext)
     assert bad_time.value.code == "invalid_request"
     assert tree(state) == before
 
@@ -381,17 +383,18 @@ def test_audit_start_spawns_the_child_and_completes(tmp_path):
     assert done["status"] == "completed" and done["exitCode"] == 0
     stored = evidence.read_json(state / "audits" / AID / "receipt.json")
     assert stored["pid"] == stored["pgid"] and stored["pid"] > 0
+    assert stored["backend"] == "codex" and stored["costCap"] is None and stored["queueSeq"] > 0
     subject = scope.approval_subject(state, wid)
     assert stored["subject"] == subject
     assert stored["approval"] == {"requestId": "gate-a", "entryDigest": entry["digest"],
                                   "subjectDigest": digest(json_bytes(subject))}
     phases = [event["name"] for event in audit_run.events(state, AID)["events"] if event["type"] == "phase"]
-    assert phases == ["waiting_for_runner", "preflight", "snapshot", "session", "finished"]
+    assert phases == ["waiting_for_runner", "preflight", "snapshot", "session", "report", "finished"]
 
-    replay = service.audit_start(state, AID, wid, runner_guard=contextlib.nullcontext)
+    replay = service.audit_start(state, AID, wid, backend="codex", runner_guard=contextlib.nullcontext)
     assert replay == done
     with pytest.raises(workspace.WorkspaceError, match="already used") as reused:
-        service.audit_start(state, AID, wid, 60, runner_guard=contextlib.nullcontext)
+        service.audit_start(state, AID, wid, 60, backend="codex", runner_guard=contextlib.nullcontext)
     assert reused.value.code == "conflict"
 
 
@@ -412,7 +415,7 @@ def test_audit_start_refuses_a_second_audit_while_one_is_active(tmp_path):
         start(state, wid, OTHER, tmp_path)
     assert active.value.code == "conflict"
     assert not (state / "audits" / OTHER).exists()
-    assert service.audit_start(state, AID, wid, runner_guard=contextlib.nullcontext)["auditId"] == AID
+    assert service.audit_start(state, AID, wid, backend="codex", runner_guard=contextlib.nullcontext)["auditId"] == AID
 
     service.audit_cancel(state, AID)
     assert wait_terminal(state, AID)["status"] in ("canceled", "interrupted")
@@ -465,7 +468,7 @@ def test_audit_child_gets_the_codex_and_docker_settings_but_no_secrets(tmp_path,
     code = (f"import json, os; path = {str(dump)!r}\n"
             "open(path + '.part', 'w').write(json.dumps(dict(os.environ)))\nos.replace(path + '.part', path)")
 
-    service.audit_start(state, AID, wid, runner_guard=contextlib.nullcontext,
+    service.audit_start(state, AID, wid, backend="codex", runner_guard=contextlib.nullcontext,
                         child=[sys.executable, "-I", "-c", code])
     deadline = time.monotonic() + 60
     while not dump.exists():
