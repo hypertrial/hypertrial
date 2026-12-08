@@ -9,7 +9,7 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
-from .autonomy_cli import private_directory
+from .autonomy_policy import private_directory
 from .canonical import decode_json
 
 _BUDGET = 2 * 1024**3

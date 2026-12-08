@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -566,3 +567,57 @@ def test_pinned_attempt_limit_fences_other_roles_and_active_claims(tmp_path: Pat
     assert all(job["status"] == "failed" for job in store.snapshot(session)["jobs"])
     store.enqueue_job(session, "scl", "explorer", "item", "different", {})
     assert store.claim_job(session, "new-input", now=13) is not None
+
+
+def test_snapshot_releases_read_transaction_before_decoding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from mentat import autonomy_state
+
+    store, session = make_store(tmp_path)
+    store.append_event(session, "decode_probe", {"marker": "pause-decoding"})
+    original_loads = json.loads
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    captured = []
+    failures = []
+
+    def delayed_loads(value, *args, **kwargs):
+        if isinstance(value, str) and "pause-decoding" in value:
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test decoder not released")
+        return original_loads(value, *args, **kwargs)
+
+    def capture():
+        try:
+            captured.append(store.integration_snapshot(session))
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    def write():
+        try:
+            store.append_event(session, "concurrent_write", {})
+        except Exception as exc:
+            failures.append(exc)
+
+    monkeypatch.setattr(autonomy_state.json, "loads", delayed_loads)
+    reader = threading.Thread(target=capture)
+    writer = threading.Thread(target=write)
+    reader.start()
+    try:
+        assert entered.wait(5)
+        writer.start()
+        writer.join(3)
+        assert not writer.is_alive(), "controller write blocked on snapshot decoding"
+    finally:
+        release.set()
+        reader.join(7)
+        if writer.ident is not None:
+            writer.join(7)
+    assert finished.is_set() and not failures
+    assert all(event["kind"] != "concurrent_write" for event in captured[0]["events"])
+    assert store.snapshot(session)["revision"] > captured[0]["revision"]

@@ -53,7 +53,6 @@ VERIFIER_MODULES = (
     "autonomy_responses",
     "autonomy_runtime",
     "autonomy_state",
-    "autonomy_integration",
     "autonomy_projection",
     "autonomy_config",
     "autonomy_snapshot",

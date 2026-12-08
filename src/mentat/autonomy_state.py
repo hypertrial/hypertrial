@@ -1386,10 +1386,6 @@ class Store:
                 raise ValueError("no session")
             return str(row[0])
 
-    def integration_store_id(self) -> str:
-        with self._integration_connect() as db:
-            return str(db.execute("SELECT id FROM integration_identity").fetchone()[0])
-
     def integration_snapshot(self, session_id: str, *, deadline: float | None = None) -> dict:
         """Capture bounded raw rows atomically; decode only after releasing the reader."""
         db = self._integration_connect()
@@ -1459,17 +1455,6 @@ class Store:
         result["jobs"] = jobs
         check_deadline()
         return result
-
-    def integration_changes(self, session_id: str, after: int, limit: int) -> tuple[int, list[dict], bool]:
-        with self._integration_connect() as db:
-            db.execute("BEGIN")
-            self._session(db, session_id)
-            high = db.execute("SELECT coalesce(max(seq),0) FROM events WHERE session_id=?", (session_id,)).fetchone()[0]
-            if after > high:
-                raise ValueError("cursor ahead")
-            rows = db.execute("SELECT seq,kind FROM events WHERE session_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?", (session_id, after, high, limit + 1)).fetchall()
-            db.commit()
-            return high, [dict(row) for row in rows[:limit]], len(rows) > limit
 
     def integration_control(self, session_id: str, request_id: str, action: str, payload: dict, generation: str | None, *, active: bool) -> tuple[dict, bool]:
         """Persist an idempotent receipt and its corresponding event together."""

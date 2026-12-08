@@ -41,7 +41,7 @@ def _execution_sources() -> tuple[bytes, ...]:
         *(Path(__file__).with_name(name) for name in (
             "audit_scope.py", "autonomy_audit.py", "autonomy_audit_runtime.py",
             "autonomy_state.py", "autonomy_policy.py", "autonomy_cli.py", "autonomy_projection.py",
-            "autonomy_integration.py", "autonomy.py", "autonomy_final_review.py",
+            "autonomy.py", "autonomy_final_review.py",
             "autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_responses.py",
             "autonomy_config.py", "autonomy_snapshot.py", "autonomy_review_composition.py", "local_command.py", "local_report.py", "local_retention.py",
             "report_html.py", "check_discovery.py", "pricing.py",

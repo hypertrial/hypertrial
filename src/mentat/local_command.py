@@ -23,9 +23,8 @@ import typer
 
 from . import gitio, local_report, local_retention, pricing
 from .autonomy import Coordinator
-from .autonomy_cli import private_directory, private_store
 from .autonomy_config import MODEL, default_config, validate_config
-from .autonomy_policy import pin_local_trial_policy
+from .autonomy_policy import pin_local_trial_policy, private_directory, private_store
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import CodexAgent, GitHub, codex_ready

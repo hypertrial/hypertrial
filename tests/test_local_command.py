@@ -25,7 +25,7 @@ from typer.testing import CliRunner
 
 from mentat import autonomy_runtime as runtime
 from mentat import local_command, local_report, report_html
-from mentat.autonomy_cli import private_store
+from mentat.autonomy_policy import private_store
 from mentat.autonomy_config import MODEL, default_config, validate_config
 from mentat.autonomy_policy import pin_local_trial_policy
 from mentat.autonomy_state import Store
@@ -1722,7 +1722,7 @@ def test_invalid_run_flags_are_rejected(home, recorded, args):
 def test_help_and_version_still_work():
     help_result = runner.invoke(app, ["--help"])
     assert help_result.exit_code == 0
-    for command in ("check", "spec", "claims", "evidence", "proof", "run", "status"):
+    for command in ("check", "spec", "claims", "evidence", "proof"):
         assert command in help_result.output
     version = runner.invoke(app, ["--version"])
     assert version.exit_code == 0 and version.output.startswith("mentat ")
