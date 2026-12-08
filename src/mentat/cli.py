@@ -234,8 +234,8 @@ def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: Ti
     raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
 
 
-def _state(ctx: typer.Context, project: Project) -> Path:
-    return evidence.state_directory(ctx.obj["state"], candidate_root=project.root)
+def _state(ctx: typer.Context, project: Project, *, create: bool = True) -> Path:
+    return evidence.state_directory(ctx.obj["state"], create=create, candidate_root=project.root)
 
 
 def _confirm(message: str, project: Project) -> None:
@@ -368,7 +368,7 @@ def check_spec(
     """Show the committed contract and the digest to approve."""
     try:
         project = load_project(repo, base)
-        result = {**service.spec_check(_state(ctx, project), project, against), "status": "pass"}
+        result = {**service.spec_check(_state(ctx, project, create=False), project, against), "status": "pass"}
         if not output_json:
             spec_review.show(result)
         finish(result, output_json)

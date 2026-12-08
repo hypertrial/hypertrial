@@ -105,6 +105,18 @@ def test_spec_check_against_approved_compares_with_the_last_approved_base(repo, 
     assert "Original claim" in json.dumps(report["delta"]["claims"])
 
 
+def test_spec_check_reads_without_creating_state(repo, tmp_path):
+    path, manifest = repo
+    approved = save(path, manifest)
+    state = tmp_path / "state"
+    for extra in ([], ["--against", "approved"]):
+        result = CliRunner().invoke(
+            cli.app, ["--state", str(state), "spec", "check", *scope(path, approved), *extra, "--json"]
+        )
+        assert result.exit_code == 0, result.output
+    assert not state.exists()
+
+
 def test_evidence_inspect_shows_claims_and_checks_without_local_detail(tmp_path):
     state = evidence.state_directory(tmp_path / "state")
     save_run(state, RUN_ID)

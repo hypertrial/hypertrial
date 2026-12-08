@@ -52,6 +52,13 @@ def test_removed_methods_are_unsupported(tmp_path, method):
         Bridge(tmp_path / "state").call(method, {"repo": "/repo", "base": SHA})
 
 
+def test_spec_check_reads_without_creating_state(quickstart):  # noqa: F811
+    _, state, scope, _ = quickstart
+    Bridge(state).call("spec.check", scope)
+    Bridge(state).call("spec.check", {**scope, "against": "approved"})
+    assert not state.exists()
+
+
 @pytest.mark.parametrize("kind", ["polaris.approval", "polaris.acceptance", "polaris.unknown"])
 def test_polaris_decisions_are_refused_by_decision_prepare(quickstart, kind):  # noqa: F811
     _, state, _, _ = quickstart

@@ -693,6 +693,20 @@ describe('scoped task evidence', () => {
     replaced = true; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/recorded scope/);
     await expect(s.evidenceDiff('task', before, after)).rejects.toThrow(/recorded scope/);
   });
+  it('checks compare params against the contract before the bridge is asked', async () => {
+    const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
+    const before = 'a'.repeat(32), after = 'b'.repeat(32), digest = 'c'.repeat(64);
+    s.put('taskRun', 'task:' + before, {runId:before,revision,base:revision,contractDigest:'not-a-digest',status:'pass',observedAt:'2026-01-01',accepted:false});
+    s.put('task', 'task', {id:'task',projectId:project.id,baseRevision:revision,candidateRevision:revision,assurance:{runId:after,revision,base:revision,contractDigest:digest,status:'pass',freshness:'current',eligible:true,accepted:false,claims:[]}});
+    const methods: string[] = [];
+    vi.spyOn(bridge, 'call').mockImplementation(async (method, params) => {
+      methods.push(method);
+      if (method === 'runs.get') return {record:{kind:'project-verification',repo:r.path,run_id:params.runId,revision,base:revision,contract_digest:params.runId === before ? 'not-a-digest' : digest,runner:'docker'}};
+      throw Error('unexpected');
+    });
+    await expect(s.compareEvidence('task', before, after)).rejects.toThrow();
+    expect(methods).not.toContain('evidence.compare');
+  });
 });
 
 describe('bounded service views and background evidence', () => {
