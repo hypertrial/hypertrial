@@ -163,7 +163,8 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
   const costId = useId();
   const group = useId();
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
-  const keySet = !!system.data?.apiKey.set;
+  const keyError = system.data?.apiKey.error;
+  const keySet = !!system.data?.apiKey.set && !keyError;
   const [seconds, setSeconds] = useState(limits[0].seconds);
   const [backend, setBackend] = useState<AuditBackend>('codex');
   const [costCap, setCostCap] = useState(2);
@@ -190,7 +191,7 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
           {choice.label}
         </label>)}
       </fieldset>
-      {!keySet && <p className="audit-hint">The OpenAI API Key backend needs a saved key. <Link to="/setup">Set the Key in Setup</Link></p>}
+      {!keySet && <p className="audit-hint">{keyError ? 'The OpenAI API Key backend cannot read its key. Unlock your login keychain, then select Check Again.' : 'The OpenAI API Key backend needs a saved key.'} <Link to="/setup">Set the Key in Setup</Link></p>}
       <label htmlFor={id}>Time Limit</label>
       <select id={id} value={seconds} disabled={start.isPending} onChange={event => setSeconds(Number(event.target.value))}>
         {limits.map(limit => <option key={limit.seconds} value={limit.seconds}>{limit.label}</option>)}

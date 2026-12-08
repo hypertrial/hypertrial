@@ -163,6 +163,26 @@ test('the API key is set, replaced and removed in Setup, and only its last four 
 
 // Live updates and reattach
 
+test('an unreadable Keychain shows its error instead of Not Set, and Check Again picks up the saved key', async ({ page }) => {
+  const keychainError = 'Mentat could not read the macOS Keychain.';
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [], apiKey: { set: false, last4: null, error: keychainError } });
+  await page.goto('/setup');
+  const section = page.locator('section.api-key-section');
+  await expect(section.getByText(keychainError, { exact: true })).toBeVisible();
+  await expect(section.getByText('Unlock your login keychain, then select Check Again.')).toBeVisible();
+  await expect(section.getByText('Not Set', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('API Key', { exact: true })).toHaveCount(0);
+  await page.goto(runRoute);
+  await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeDisabled();
+  await expect(page.getByText('Unlock your login keychain, then select Check Again.')).toBeVisible();
+  await page.goto('/setup');
+  await expect(section.getByText(keychainError, { exact: true })).toBeVisible();
+  mock.apiKey = savedKey;
+  await button(section, 'Check Again').click();
+  await expect(section.getByText('Key Set · Ends in 0001')).toBeVisible();
+  await expect(section.getByText(keychainError)).toHaveCount(0);
+});
+
 test('an audit event refreshes the running audit and its log without a reload', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\n' } });
   await page.goto(runRoute);

@@ -96,7 +96,7 @@ export interface AuditLogPage { text: string; next: number; size: number; done: 
 export interface AuditUpdated { auditId: string; workspaceId: string; status: AuditStatus; progressBytes: number; logBytes: number }
 export type QueueEntry = { position: number; kind: 'audit' | 'verification' | 'autonomy'; running: boolean } & ({ local: true; ref: string; label: string; createdAt: string } | { local: false });
 export interface QueueList { entries: QueueEntry[] }
-export type ApiKeyStatus = { set: true; last4: string } | { set: false; last4: null };
+export type ApiKeyStatus = { set: true; last4: string; error?: string } | { set: false; last4: null; error?: string };
 export const baselineScopeSchema =z.object({ base: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/), digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export type BaselineScope = z.infer<typeof baselineScopeSchema>;
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
@@ -269,7 +269,8 @@ export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-[A-Za
 const apiKeyLast4Schema = z.string().regex(/^[A-Za-z0-9_-]{4}$/);
 export const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
 export const apiKeyClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
-export const apiKeyStatusSchema = z.union([apiKeySetResultSchema, apiKeyClearResultSchema]);
+// error is set when the Keychain could not be read (for example, it is locked); the key state is then unknown.
+export const apiKeyStatusSchema = z.union([apiKeySetResultSchema.extend({ error: z.string().min(1).optional() }), apiKeyClearResultSchema.extend({ error: z.string().min(1).optional() })]);
 export const queueStatusSchema = z.object({ length: z.number().int().min(0) }).strict();
 // Mentat's decision.prepare params for the S1 kinds: the route body plus the requestId that Duke generates.
 export const s1DecisionPrepareParamsSchema = z.union([
