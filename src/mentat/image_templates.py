@@ -65,3 +65,25 @@ TEMPLATES = {
     "python": PYTHON.replace("__DEBIAN__", _DEBIAN),
     "node": NODE,
 }
+
+# The Mentat-owned Lean image (M11). Kept out of TEMPLATES, so `mentat image init` cannot offer it.
+# The official release archive is the toolchain; no elan, so nothing resolves through $HOME.
+LEAN_VERSION = "4.35.0"
+LEAN_ARCHIVE_SHA256 = "c8f0f8a3920e839718b1343e6781fd80a3e9b1024fbcd7078eb30f54e806b028"
+LEAN_TAG = f"mentat-lean:{LEAN_VERSION}"
+LEAN = rf"""FROM {_DEBIAN} AS fetch
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl zstd tar \
+ && rm -rf /var/lib/apt/lists/*
+ARG LEAN_VERSION={LEAN_VERSION}
+ARG LEAN_SHA256={LEAN_ARCHIVE_SHA256}
+RUN set -eu; cd /tmp; f=lean-$LEAN_VERSION-linux_aarch64; \
+    curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 -o $f.tar.zst \
+      https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/$f.tar.zst; \
+    echo "$LEAN_SHA256  $f.tar.zst" | sha256sum -c -; tar --zstd -xf $f.tar.zst; mv $f /opt/lean; \
+    /opt/lean/bin/lean --version | grep -q "^Lean (version $LEAN_VERSION,"; test -x /opt/lean/bin/leanchecker
+FROM {_DEBIAN}
+COPY --from=fetch /opt/lean /opt/lean
+RUN chmod -R a+rX,go-w /opt/lean
+ENV PATH=/opt/lean/bin:/usr/bin:/bin HOME=/tmp LANG=C.UTF-8
+USER 65534:65534
+"""
