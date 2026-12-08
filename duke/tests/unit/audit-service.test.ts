@@ -55,7 +55,7 @@ class Bridge extends EventEmitter {
     if (method === 'workspace.create') return { operationId: params.operationId };
     if (method === 'workspace.list') return { workspaces: [workspaceRecord], creating: [] };
     if (method === 'operation.get') return this.receipt;
-    if (method === 'scope.get') return { status: 'empty', approval: { status: 'needs-approval' } };
+    if (method === 'scope.get') return { status: 'empty', approval: { status: 'needs-approval' }, dryRun: { status: 'none' }, changes: { draft: null, approved: null }, running: {} };
     if (method === 'scope.save') return { status: 'saved', scopeDigest: sha('1'), revision: rev, committed: true, fas: { records: 6, areas: 6 }, subjectDigest: sha('2') };
     if (method === 'audit.start') return snapshot(params);
     if (method === 'audit.get' || method === 'audit.cancel') return snapshot();

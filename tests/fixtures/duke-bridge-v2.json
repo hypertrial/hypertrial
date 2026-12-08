@@ -440,6 +440,7 @@
           }
         ]
       },
+      "requirements": [],
       "scopeDigest": "c3e02b2625b0766d9d0d97a3f746c4d9c01cec20d356fc44cd16cbba1b6c5a1a",
       "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
       "fas": {
@@ -458,7 +459,15 @@
           "imageId": "sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf"
         },
         "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
-      }
+      },
+      "dryRun": {
+        "status": "none"
+      },
+      "changes": {
+        "draft": null,
+        "approved": null
+      },
+      "running": {}
     },
     "scopeApprovalRequest": {
       "id": 22,
