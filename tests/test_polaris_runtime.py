@@ -548,7 +548,11 @@ def test_polaris_decisions_require_an_operator_and_record_no_agent_source(tmp_pa
     from mentat import decision_store, decisions, evidence
     from mentat.showcases.polaris import cli, model_evidence
 
-    monkeypatch.setattr("mentat.showcases.polaris.formal.run_formal", lambda *_: [{"status": "pass"}])
+    def passed(*_):
+        return [{"status": "pass", "kind": "z3", "detail": "verified"}]
+
+    monkeypatch.setattr(cli, "run_formal", passed)  # the CLI's gate before the operator prompt
+    monkeypatch.setattr("mentat.showcases.polaris.formal.run_formal", passed)  # the service's gate at prepare
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
     digest = model_evidence.pack_digest(load_spec(PACK / "contract.json"))
