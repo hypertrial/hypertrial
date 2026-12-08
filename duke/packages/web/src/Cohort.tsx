@@ -206,7 +206,7 @@ function CohortCases({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
         })}</tbody>
       </table>
     </div>
-    {logAudit && <RunLog auditId={logAudit} active={cohort.status === 'running'} logBytes={logBytes}/>}
+    {logAudit && <RunLog path={`/audits/${encodeURIComponent(logAudit)}/log`} active={cohort.status === 'running'} logBytes={logBytes}/>}
   </>;
 }
 

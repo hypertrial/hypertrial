@@ -7,7 +7,7 @@ The development checkout adds a durable SCL/IVL/IIL workflow beside the legacy a
 From a development install (`uv sync --locked --extra polaris`), run:
 
 ```sh
-uv run --locked mentat init --repo /absolute/path/to/application
+uv run --locked mentat autonomy init --repo /absolute/path/to/application
 ```
 
 Review and commit `.mentat/workspace.json`. It selects GPT-6.1 Terra at high effort, a two-hour session, at most three concurrent jobs, the base branch, and the required local completion commands. Do not substitute a trivial command for the application's completion gate. A missing command or unavailable worker is a gap, not a pass.
@@ -16,9 +16,9 @@ The application does not import Mentat. OpenSpec CAS documents, `.mentat/fas.jso
 
 ## Agent backends
 
-Autonomous agent jobs use the OpenAI Responses API by default
-(`--agent-backend responses`, or `MENTAT_AGENT_BACKEND=responses`). Each request
-uses the pinned model `gpt-6.1-terra` with `high` reasoning effort, `store: false`,
+Autonomous agent jobs run on the backend of each `mentat autonomy run` or `resume`
+(`--backend codex|responses`, Codex by default). The Responses backend uses the OpenAI
+Responses API. Each Responses request uses the pinned model `gpt-6.1-terra` with `high` reasoning effort, `store: false`,
 and a strict JSON schema for the answer. No tools are offered: the prompt contains
 all source, and Mentat validates the returned structure and applies any changes itself.
 A generator answer with `decision: "defer"` and proposed `changes` is not applied. Mentat
@@ -41,7 +41,7 @@ that accepted commit even when verification generation defers. Their results app
 The Audit generator reports missing claim proofs and can propose additional executable checks.
 Only a reviewed specification can supply formal contracts.
 
-With `--agent-backend codex`, the private `codex-events.jsonl` keeps the raw Codex event stream, which can
+With the Codex backend, the private `codex-events.jsonl` keeps the raw Codex event stream, which can
 also contain the original answer text; `codex-result.json` holds only the stripped result.
 Responses are checked against the requested model; a different model fails the job.
 Transient `429` and `503` responses and connection resets are retried within the job
@@ -56,7 +56,7 @@ When no key is found, the job fails and points to `mentat settings api-key set` 
 Codex or another credential. Keys are never printed or written to artifacts, and
 `mentat doctor` reports only whether a key is present.
 
-The Codex backend (`--agent-backend codex`, or `MENTAT_AGENT_BACKEND=codex`) is optional
+The Codex backend (`--backend codex` for autonomy; `--agent-backend codex` or `MENTAT_AGENT_BACKEND=codex` for bare `mentat`) is optional
 and uses only the ChatGPT sign-in of the Codex CLI (`codex login`). Mentat removes
 `OPENAI_API_KEY` and `CODEX_API_KEY` from the Codex process and refuses to run unless
 `codex login status` reports a ChatGPT login. The Codex-only controls (sandbox, the
@@ -66,8 +66,8 @@ backend, because it sends no tools.
 An unknown backend value is an error. The backend used is recorded in each agent result
 as `backend`, and `mentat doctor` reports the selected backend.
 
-The backend is chosen per process invocation (the flag or `MENTAT_AGENT_BACKEND`), not pinned
-per session. Each job records the backend that ran it in its agent result. Resuming a session
+The backend is chosen per invocation of `mentat autonomy run` or `resume` (`--backend`), and bare
+`mentat` uses its flag or `MENTAT_AGENT_BACKEND`. It is not pinned per session. Each job records the backend that ran it in its agent result. Resuming a session
 with a different backend is therefore allowed and visible in the per-job records.
 
 The Responses request sets no `max_output_tokens`, so output is limited only by the model's
@@ -160,32 +160,29 @@ Git operations use the existing SSH remote. PR metadata and protected merges use
 ## Run and resume
 
 ```sh
-uv run --locked mentat run --repo /absolute/path/to/application
-uv run --locked mentat status --repo /absolute/path/to/application --json
-uv run --locked mentat resume --repo /absolute/path/to/application
+uv run --locked mentat autonomy run --repo /absolute/path/to/application
+uv run --locked mentat autonomy status --repo /absolute/path/to/application --json
+uv run --locked mentat autonomy resume --repo /absolute/path/to/application
+uv run --locked mentat autonomy cancel RUN_ID
 ```
 
-Run from a clean committed tree. `run` and `resume` are headless by default and
-produce no rendered report. The independent Duke owns all presentation.
+Run from a clean committed tree. `run` and `resume` start a detached child and return its
+snapshot; `--wait` follows its events until it ends. A run keeps going when its client closes,
+and `cancel` stops it and pauses the session. The independent Duke owns all presentation, and it
+starts, follows and resumes the same sessions from its Autonomy view.
 Resume and publication check the execution fingerprint, which includes the
 source-correction and review-input validators. If trusted source changes while
 Mentat is running, restart the process to load the new code. A session pinned to
 an earlier execution fingerprint cannot resume under the new one.
 
 For a committed FAS-only change to one mapped tracked surface, use
-`mentat run --repo PATH --spec-surface TRACKED_PATH` for a read-only
+`mentat autonomy run --repo PATH --spec-surface TRACKED_PATH` for a read-only
 qualification. Resume retains the selected scope. All configured checks and
 independent reviews still apply, and unrelated inventory gaps remain visible.
-For an optional local adapter, create an operator-owned mode-0700 directory outside
-the repository and pass `--integration-file /private/path/connection.json`.
-The new file is mode 0600 and contains the loopback URL and bearer capability;
-never put the capability in a URL or log. Closing a client does not stop work.
-`mentat integration serve --repo PATH --session ID --connection-file PRIVATE_FILE`
-inspects saved work and can queue optional feedback; it cannot stop another
-controller. See [integration v1](integration-v1.md) for exact schema, discovery,
-paging/cursors, freshness, lifecycle, authorization, bounds and migration.
-The former `ui` and `--ui/--no-ui` surfaces are removed. Optional feedback remains
-untrusted task data and never authorizes policy, proof or publication changes.
+`mentat autonomy status --session ID --resource R [--offset N]` prints the same records and
+counts that Duke pages. `mentat autonomy feedback --session ID MESSAGE` records optional feedback in
+the session ledger. Feedback remains untrusted task data and never authorizes policy, proof or
+publication changes. The former `ui` and `--ui/--no-ui` surfaces are removed.
 
 A local trial may run up to five review rounds (`review_rounds` in its pinned policy) for
 specification and verification review cohorts, including verification repair retries, the
@@ -364,7 +361,7 @@ A private GitHub repository on a free organization can use a separately pinned c
 Set the versioned workspace `auto_merge` to true before initializing a fresh state, then explicitly select the policy:
 
 ```sh
-mentat --state /absolute/new/private-state init --repo /absolute/repo --merge-policy controller-private
+mentat --state /absolute/new/private-state autonomy init --repo /absolute/repo --merge-policy controller-private
 ```
 
 Initialization pins the private repository and owner IDs/node IDs, name and visibility and the merge policy alongside the existing minimum checks in local policy version 3. The workspace schema stays unchanged. An existing state cannot switch policies; use a new state and session. Review and commit the workspace before running the controller.

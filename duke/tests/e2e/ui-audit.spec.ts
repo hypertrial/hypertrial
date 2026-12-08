@@ -46,7 +46,7 @@ test('keyboard tabs and expanded inspector preserve access',async({page})=>{
 
 test('narrow navigation and readiness errors remain accessible', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
-  await mock(page, { ...snapshot, mentatSessionMonitoring: true, readiness: [
+  await mock(page, { ...snapshot, readiness: [
     { id: 'codex', label: 'Codex', status: 'error', detail: 'Codex connection failed' },
   ] });
   await page.goto('/?view=all');
@@ -58,7 +58,7 @@ test('narrow navigation and readiness errors remain accessible', async ({ page }
   await toggle.focus();
   await page.keyboard.press('Enter');
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  for (const name of ['Settings', 'Mentat Session', 'Clamp']) {
+  for (const name of ['Settings', 'Clamp']) {
     const link = sidebar.getByRole('link', { name, exact: true });
     await link.scrollIntoViewIfNeeded();
     await expect(link).toBeInViewport({ ratio: 1 });
@@ -89,7 +89,6 @@ test('narrow navigation and readiness errors remain accessible', async ({ page }
   await page.setViewportSize({ width: 721, height: 800 });
   await expect(toggle).toBeHidden();
   await expect(settings).toBeVisible();
-  await expect(sidebar.getByRole('link', { name: 'Mentat Session', exact: true })).toBeVisible();
   await expect(sidebar.getByRole('link', { name: 'Clamp', exact: true })).toBeVisible();
 });
 test('settings defaults, pending save and stale success feedback',async({page})=>{

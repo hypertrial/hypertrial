@@ -46,7 +46,7 @@ interface migration, not a claim that no one uses the old surfaces.
 
 ## Versioned replacement and compatibility
 
-Implement the local JSON v1 contract in `docs/integration-v1.md` before removing
+Implement the local JSON v1 contract in the `integration-v1.md` that M9 deleted, before removing
 the old interfaces. Preserve qualified engine derivations and safe source links.
 `run` and `resume` default to headless and optionally start the integration server
 using an explicitly supplied private rendezvous file. A separately launched

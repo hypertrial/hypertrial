@@ -919,3 +919,104 @@ describe('M8 cohort and export routes',()=>{
     } finally {server.close();}
   });
 });
+describe('M9 autonomy routes',()=>{
+  const origin='http://127.0.0.1:4310', sessionId='3f8a1c0e5b7d4a92b6e0d4c8f1a3b572', runId='9c2e4b7a1d3f4e8a9b0c5d6e7f8a9b01';
+  const examples=JSON.parse(readFileSync(fileURLToPath(new URL('../../../../tests/fixtures/duke-bridge-v2.json',import.meta.url)),'utf8')).examples;
+  const headersFor=(cookie:string,csrf:string)=>({cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'});
+  // The project's repository is the only path Mentat receives, so the browser never names one.
+  const withRepo=(server:ReturnType<typeof setup>['server'])=>{const path=temp();server.service.put('project','p',{id:'p',name:'application',path,branch:'main',baseRevision:'a'.repeat(40),createdAt:'2026-12-08T09:00:00+00:00',contract:{status:'unconfigured',claims:[]}});return path;};
+  const mutations:[string,string][]=[['/api/v1/projects/p/autonomy/init','{}'],['/api/v1/projects/p/autonomy/runs',JSON.stringify({runId,backend:'codex'})],[`/api/v1/autonomy/runs/${runId}/cancel`,''],[`/api/v1/projects/p/autonomy/sessions/${sessionId}/feedback`,JSON.stringify({requestId:'feedback-1',message:'Check XCHG-005.'})]];
+  it('requires the session, CSRF and an exact origin on every autonomy mutation',async()=>{
+    const {server,req}=setup(); try {
+      withRepo(server); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(server,req);
+      for(const [path,body] of mutations){
+        expect((await req(path,{method:'POST',headers:{origin,'content-type':'application/json'},body})).status,path).toBe(401);
+        expect((await req(path,{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body})).status,path).toBe(403);
+        expect((await req(path,{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf,'content-type':'application/json'},body})).status,path).toBe(403);
+      }
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('rejects malformed autonomy bodies, IDs and queries before Mentat is called',async()=>{
+    const {server,req}=setup(); try {
+      const path=withRepo(server); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf), post=(url:string,value:unknown)=>req(url,{method:'POST',headers,body:JSON.stringify(value)});
+      const runs='/api/v1/projects/p/autonomy/runs', feedback=`/api/v1/projects/p/autonomy/sessions/${sessionId}/feedback`;
+      for(const value of [{runId:'not-hex',backend:'codex'},{runId,backend:'openai'},{runId,backend:'codex',costCap:2},{runId,backend:'responses',costCap:60},{runId,backend:'codex',seconds:30},{runId,backend:'codex',specSurface:'spec.md'},{runId,backend:'codex',sessionId:'not-hex'},{runId,backend:'codex',extra:true},{}]) expect((await post(runs,value)).status,JSON.stringify(value)).toBe(400);
+      for(const value of [{mergePolicy:'open'},{extra:true}]) expect((await post('/api/v1/projects/p/autonomy/init',value)).status,JSON.stringify(value)).toBe(400);
+      for(const value of [{requestId:'bad id',message:'x'},{requestId:'feedback-1',message:'   '},{requestId:'feedback-1',message:'x',repo:path}]) expect((await post(feedback,value)).status,JSON.stringify(value)).toBe(400);
+      expect((await post('/api/v1/autonomy/runs/not-hex/cancel',{})).status).toBe(400);
+      expect((await req('/api/v1/autonomy/runs/not-hex',{headers:{cookie}})).status).toBe(400);
+      expect((await req(`/api/v1/autonomy/runs/${runId}/log?after=-1`,{headers:{cookie}})).status).toBe(400);
+      expect((await req('/api/v1/projects/p/autonomy/sessions/not-hex',{headers:{cookie}})).status).toBe(400);
+      for(const query of ['resource=decisions&offset=0','resource=claims&offset=-1','resource=claims&offset=1.5','resource=claims&revision=x']) expect((await req(`/api/v1/projects/p/autonomy/sessions/${sessionId}/records?${query}`,{headers:{cookie}})).status,query).toBe(400);
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('forwards exact autonomy params with the project path, and maps Mentat refusals',async()=>{
+    const {server,req}=setup(); try {
+      const path=withRepo(server);
+      const call=bridgeAnswers(server.service,method=>{
+        if(method==='autonomy.run')return examples.autonomyQueued;
+        if(method==='autonomy.resume')return examples.autonomyRunning;
+        if(method==='autonomy.get'||method==='autonomy.cancel')return examples.autonomyCanceledPaused;
+        if(method==='autonomy.log')return {text:'',next:0,size:0,done:true};
+        if(method==='autonomy.status')return examples.autonomyStatus;
+        if(method==='autonomy.records')return examples.autonomyRecordsPage;
+        if(method==='autonomy.feedback')return examples.autonomyFeedbackRecorded;
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf);
+      const started=await req('/api/v1/projects/p/autonomy/runs',{method:'POST',headers,body:JSON.stringify({runId,backend:'codex',seconds:1800})});
+      expect(started.status).toBe(202);
+      expect(await started.json()).toEqual(examples.autonomyQueued);
+      expect(call).toHaveBeenLastCalledWith('autonomy.run',{runId,repo:path,backend:'codex',seconds:1800});
+      expect((await req('/api/v1/projects/p/autonomy/runs',{method:'POST',headers,body:JSON.stringify({runId,backend:'responses',costCap:2,sessionId})})).status).toBe(202);
+      expect(call).toHaveBeenLastCalledWith('autonomy.resume',{runId,repo:path,backend:'responses',costCap:2,sessionId});
+      expect((await req(`/api/v1/autonomy/runs/${runId}`,{headers:{cookie}})).status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('autonomy.get',{runId});
+      expect((await req(`/api/v1/autonomy/runs/${runId}/log?after=10`,{headers:{cookie}})).status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('autonomy.log',{runId,after:10});
+      expect((await req(`/api/v1/autonomy/runs/${runId}/cancel`,{method:'POST',headers})).status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('autonomy.cancel',{runId});
+      expect(await (await req(`/api/v1/projects/p/autonomy/sessions/${sessionId}`,{headers:{cookie}})).json()).toEqual(examples.autonomyStatus);
+      expect(call).toHaveBeenLastCalledWith('autonomy.status',{repo:path,sessionId});
+      expect((await req(`/api/v1/projects/p/autonomy/sessions/${sessionId}/records?resource=findings&offset=25&revision=57`,{headers:{cookie}})).status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('autonomy.records',{repo:path,sessionId,resource:'findings',offset:25,revision:57});
+      expect((await req(`/api/v1/projects/p/autonomy/sessions/${sessionId}/feedback`,{method:'POST',headers,body:JSON.stringify({requestId:'feedback-1',message:'Check XCHG-005.'})})).status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('autonomy.feedback',{repo:path,sessionId,requestId:'feedback-1',message:'Check XCHG-005.'});
+      call.mockImplementation(async()=>{throw new MentatError('The session changed; reload from the first page','conflict');});
+      const changed=await req(`/api/v1/projects/p/autonomy/sessions/${sessionId}/records?resource=findings&offset=0&revision=56`,{headers:{cookie}});
+      expect(changed.status).toBe(409);
+      expect(await changed.json()).toEqual({error:'The session changed; reload from the first page'});
+      call.mockImplementation(async()=>{throw new MentatError('Run was not found.','not_found');});
+      expect((await req(`/api/v1/autonomy/runs/${runId}`,{headers:{cookie}})).status).toBe(404);
+    } finally {server.close();}
+  });
+  it('retires the Mentat session monitor routes',async()=>{
+    const {server,req}=setup(); try {
+      const {cookie}=await login(server,req);
+      for(const path of ['/api/v1/mentat-session','/api/v1/mentat-session/jobs?snapshot=x&offset=0']) expect((await req(path,{headers:{cookie}})).status,path).toBe(404);
+    } finally {server.close();}
+  });
+  it('publishes autonomy updates as named events with the project ID, and drops other repositories',async()=>{
+    const {server,req}=setup(); const decoder=new TextDecoder(); let reader:ReadableStreamDefaultReader<Uint8Array>|undefined;
+    try {
+      const path=withRepo(server);
+      const {cookie}=await login(server,req);
+      const response=await req('/api/v1/events',{headers:{cookie}}); reader=response.body!.getReader();
+      const bridge=(server.service as unknown as {bridge:EventEmitter}).bridge;
+      const update={runId,sessionId:null,status:'queued',progressBytes:0,logBytes:0};
+      bridge.emit('autonomy.updated',{...update,repo:path});
+      bridge.emit('autonomy.updated',{...update,repo:'/Users/example/other'});
+      bridge.emit('queue.updated',{entries:[]});
+      let text='';
+      while(!text.includes('event: queue\n')){const {value,done}=await reader.read();if(done)break;text+=decoder.decode(value);}
+      expect(text).toContain(`event: autonomy\ndata: ${JSON.stringify({...update,projectId:'p'})}\n\n`);
+      expect(text.split('event: autonomy').length-1).toBe(1);
+      expect(text).not.toContain('"repo"');
+    } finally {await reader?.cancel();server.close();}
+  });
+});

@@ -79,7 +79,7 @@ def locked(path: Path):
         os.close(fd)
 
 
-def _update(path: Path, change) -> dict:
+def update(path: Path, change) -> dict:
     """Apply change to the receipt under receipt.lock and write it back atomically. change returns False to write nothing."""
     with locked(path / "receipt.lock"):
         receipt = _receipt(path)
@@ -103,16 +103,19 @@ def _owner_gone(path: Path) -> bool:
         os.close(fd)
 
 
-def _interrupt(receipt: dict):
-    if receipt["status"] not in ACTIVE:
-        return False
-    receipt.update(status="interrupted", finishedAt=evidence.now(), error=INTERRUPTED)
+def _interrupt(message: str):
+    def change(receipt: dict):
+        if receipt["status"] not in ACTIVE:
+            return False
+        receipt.update(status="interrupted", finishedAt=evidence.now(), error=message)
+
+    return change
 
 
-def _reconcile(path: Path) -> dict:
+def _reconcile(path: Path, interrupted: str = INTERRUPTED) -> dict:
     receipt = _receipt(path)
     if receipt["status"] in ACTIVE and _owner_gone(path):
-        receipt = _update(path, _interrupt)
+        receipt = update(path, _interrupt(interrupted))
     return receipt
 
 
@@ -175,10 +178,10 @@ def _snapshot(path: Path, receipt: dict) -> dict:
     return snapshot
 
 
-def get(state: Path, aid: str) -> dict:
-    """The audit snapshot. Reconciles first: an active audit whose owner.lock is free is interrupted."""
-    path = _directory(state, aid)
-    receipt = _reconcile(path)
+def snapshot(path: Path, *, interrupted: str = INTERRUPTED) -> dict:
+    """The run snapshot at path. Reconciles first: an active run whose owner.lock is free is interrupted with the message
+    given."""
+    receipt = _reconcile(path, interrupted)
     snapshot = _snapshot(path, receipt)
     position = runqueue.position(receipt["queueSeq"]) if receipt["status"] == "queued" else None
     if position is not None:
@@ -186,22 +189,35 @@ def get(state: Path, aid: str) -> dict:
     return snapshot
 
 
-def status(state: Path, aid: str) -> dict:
-    """What the bridge's watcher compares on each tick: the reconciled status and the sizes of progress.jsonl and run.log."""
-    path = _directory(state, aid)
-    receipt = _reconcile(path)
-    return {"auditId": receipt["auditId"], "workspaceId": receipt["workspaceId"], "status": receipt["status"],
+def watch_status(path: Path, *fields: str, interrupted: str = INTERRUPTED) -> dict:
+    """What a watcher compares on each tick: the receipt fields named, the reconciled status and the sizes of progress.jsonl
+    and run.log."""
+    receipt = _reconcile(path, interrupted)
+    return {**{field: receipt[field] for field in fields}, "status": receipt["status"],
             "progressBytes": _size(path / "progress.jsonl"), "logBytes": _size(path / "run.log")}
 
 
-def events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
-    """Events with seq above after, at most limit. done is true once the audit is terminal and no event follows next."""
+def get(state: Path, aid: str) -> dict:
+    """The audit snapshot."""
+    return snapshot(_directory(state, aid))
+
+
+def status(state: Path, aid: str) -> dict:
+    """What the bridge's watcher compares on each tick."""
+    return watch_status(_directory(state, aid), "auditId", "workspaceId")
+
+
+def _check_events(after, limit) -> None:
     if isinstance(after, bool) or not isinstance(after, int) or after < 0:
         raise workspace.WorkspaceError("invalid_request", "after must be a nonnegative integer")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise workspace.WorkspaceError("invalid_request", "limit must be between 1 and 1000")
-    path = _directory(state, aid)
-    status = _reconcile(path)["status"]
+
+
+def read_events(path: Path, after: int = 0, limit: int = 1000, *, interrupted: str = INTERRUPTED) -> dict:
+    """Events with seq above after, at most limit. done is true once the run is terminal and no event follows next."""
+    _check_events(after, limit)
+    status = _reconcile(path, interrupted)["status"]
     page, more = [], False
     for event in _records(path):
         if event["seq"] <= after:
@@ -214,15 +230,24 @@ def events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
             "done": status in TERMINAL and not more}
 
 
-def log(state: Path, aid: str, after: int | None = None, limit: int = _LOG_BYTES) -> dict:
-    """A page of run.log: the last limit bytes, or the bytes from offset after. Until the audit is terminal, a page ends
-    at a newline, so a line is never split. The status is read before the file, so a terminal log is whole."""
+def events(state: Path, aid: str, after: int = 0, limit: int = 1000) -> dict:
+    """The audit's events. The paging arguments are checked before the auditId, as they always were."""
+    _check_events(after, limit)
+    return read_events(_directory(state, aid), after, limit)
+
+
+def _check_log(after, limit) -> None:
     if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
         raise workspace.WorkspaceError("invalid_request", "after must be a nonnegative integer")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _LOG_BYTES:
         raise workspace.WorkspaceError("invalid_request", "limit must be between 1 and 65536")
-    path = _directory(state, aid)
-    done = _reconcile(path)["status"] in TERMINAL
+
+
+def read_log(path: Path, after: int | None = None, limit: int = _LOG_BYTES, *, interrupted: str = INTERRUPTED) -> dict:
+    """A page of run.log: the last limit bytes, or the bytes from offset after. Until the run is terminal, a page ends
+    at a newline, so a line is never split. The status is read before the file, so a terminal log is whole."""
+    _check_log(after, limit)
+    done = _reconcile(path, interrupted)["status"] in TERMINAL
     file, size = path / "run.log", _size(path / "run.log")
     if after is not None and after > size:
         raise workspace.WorkspaceError("invalid_request", "after is past the end of the log")
@@ -240,10 +265,15 @@ def log(state: Path, aid: str, after: int | None = None, limit: int = _LOG_BYTES
             "done": done and following == size}
 
 
-def cancel(state: Path, aid: str) -> dict:
-    """Request the cancel once. A running audit gets one SIGINT to its process group; a queued one is stopped by its own poll."""
-    path = _directory(state, aid)
-    _reconcile(path)
+def log(state: Path, aid: str, after: int | None = None, limit: int = _LOG_BYTES) -> dict:
+    """A page of the audit's run.log. The paging arguments are checked before the auditId, as they always were."""
+    _check_log(after, limit)
+    return read_log(_directory(state, aid), after, limit)
+
+
+def request_cancel(path: Path, *, interrupted: str = INTERRUPTED) -> None:
+    """Request the cancel once. A running run gets one SIGINT to its process group; a queued one is stopped by its own poll."""
+    _reconcile(path, interrupted)
     signalled = None
 
     def request(receipt: dict):
@@ -254,13 +284,19 @@ def cancel(state: Path, aid: str) -> dict:
             signalled = receipt["pgid"]
         receipt.update(status="cancel_requested", cancelRequestedAt=evidence.now())
 
-    _update(path, request)
+    update(path, request)
     if signalled is not None:
         try:
             os.killpg(signalled, signal.SIGINT)
         except (ProcessLookupError, PermissionError):  # macOS: a group that exited but is not yet reaped
             pass
-    return get(state, aid)
+
+
+def cancel(state: Path, aid: str) -> dict:
+    """Request the audit's cancel once and return its snapshot."""
+    path = _directory(state, aid)
+    request_cancel(path)
+    return snapshot(path)
 
 
 def _reconciled(state: Path):
@@ -331,7 +367,7 @@ def result(state: Path, aid: str) -> dict:
     }
 
 
-class _Journal:
+class Journal:
     """progress.jsonl. The child is the only writer. The line at _LINE_LIMIT is a truncated marker; after it only usage and exit are written."""
 
     def __init__(self, path: Path) -> None:
@@ -366,14 +402,15 @@ def _say(text: str) -> None:
         print(text, flush=True)
 
 
-class _Progress:
-    """Progress for local_command.run: phases, job events from the store every second, usage every five seconds.
+class Progress:
+    """Progress for a run: phases, job events from the store every second, usage every five seconds.
     Nothing here can change the run, so failures are dropped."""
 
-    def __init__(self, journal: _Journal, seconds: int) -> None:
+    def __init__(self, journal: Journal, seconds: int) -> None:
         self._journal, self._seconds = journal, seconds
         self._started = time.monotonic()
-        self._store = self._meter = None
+        self._store = self._meter = self._session = self._on_session = None
+        self._seen = None  # the session on_session was last given
         self._jobs: dict[str, dict] = {}
         self._cursor = 0
         self._stop = threading.Event()
@@ -385,8 +422,12 @@ class _Progress:
     def queue(self, position: int) -> None:
         self._journal.emit("queue", position=position)
 
-    def attach(self, store, meter) -> None:
+    def attach(self, store, meter, session=None, on_session=None) -> None:
+        """Follow the store's events for session(), which returns the session ID or None; the default is the store's trial
+        session. on_session(id) is called once, when the session first appears."""
         self._store, self._meter = store, meter
+        self._session = store.trial_session_id if session is None else session
+        self._on_session = on_session
         self._thread = threading.Thread(target=self._watch, daemon=True)
         self._thread.start()
 
@@ -407,9 +448,13 @@ class _Progress:
                 _quietly(self._usage)
 
     def _poll(self) -> None:
-        if self._store is None:
+        if self._store is None or self._session is None:
             return
-        session = self._store.trial_session_id()
+        session = self._session()
+        if session is not None and session != self._seen:
+            self._seen = session
+            if self._on_session is not None:
+                self._on_session(session)
         while session is not None:
             rows = self._store.events(session, after=self._cursor, limit=1000)
             for row in rows:
@@ -592,7 +637,7 @@ def _control_passed(state: Path, aid: str) -> bool:
         return False
 
 
-def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
+def _audit(state: Path, path: Path, receipt: dict, progress: Progress) -> tuple[str, int, dict]:
     """Check the approved scope and the owner context, run the audit and return its outcome as (status, exit code,
     receipt fields)."""
     from . import cohort  # cohort imports this module, so it is imported here
@@ -630,7 +675,7 @@ def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple
     return "failed", 2, {"error": "The audit did not complete; see the run log"}
 
 
-def _waiting(path: Path, seq: int, progress: _Progress):
+def _waiting(path: Path, seq: int, progress: Progress):
     """The cancelled() that runqueue.turn polls while the ticket waits: true once the audit is no longer queued. Each
     change of queue position is reported."""
     last = None
@@ -648,15 +693,15 @@ def _waiting(path: Path, seq: int, progress: _Progress):
     return cancelled
 
 
-def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner: ExitStack) -> tuple[str, int, dict]:
+def _execute(state: Path, path: Path, receipt: dict, progress: Progress, runner: ExitStack) -> tuple[str, int, dict]:
     progress.phase("waiting_for_runner")
-    _update(path, _queue)  # records the pid and group; a cancel that came first is seen by the wait below
+    update(path, _queue)  # records the pid and group; a cancel that came first is seen by the wait below
     seq = receipt["queueSeq"]
     try:
         runner.enter_context(runqueue.turn(seq, _waiting(path, seq, progress)))
     except runqueue.Canceled:
         return "canceled", 130, {}
-    if _update(path, _start)["status"] != "running":
+    if update(path, _start)["status"] != "running":
         return "canceled", 130, {}
     if receipt.get("cohortId") is not None:
         from . import cohort  # cohort imports this module, so it is imported here
@@ -668,7 +713,7 @@ def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner
     return _audit(state, path, receipt, progress)
 
 
-def _settle(status: str, code: int, fields: dict):
+def settle(status: str, code: int, fields: dict):
     def change(receipt: dict):
         if receipt["status"] in TERMINAL:
             return False
@@ -677,7 +722,7 @@ def _settle(status: str, code: int, fields: dict):
     return change
 
 
-def _cost_reason(run: Path) -> str | None:
+def cost_reason(run: Path) -> str | None:
     """The reason local_command's cost.json records for the run, or None when it wrote none."""
     try:
         return json.loads((run / "cost.json").read_bytes()).get("reason")
@@ -685,7 +730,7 @@ def _cost_reason(run: Path) -> str | None:
         return None
 
 
-def _stop(code: int, status: str, reason: str | None) -> str | None:
+def stop_reason(code: int, status: str, reason: str | None) -> str | None:
     """exit.stop (D16): from the cost.json reason. Exit 130 is always an interrupt; exit 3 with no reason is a timeout."""
     if code == 130:
         return "interrupted"
@@ -713,8 +758,8 @@ def main(argv=None) -> int:
         return 2
     guard = reaper.start(os.getpid())  # before any work: if this child dies, the reaper ends what it started
     Cancellable.tracker = guard.track
-    journal = _Journal(path / "progress.jsonl")
-    progress = _Progress(journal, receipt["seconds"])
+    journal = Journal(path / "progress.jsonl")
+    progress = Progress(journal, receipt["seconds"])
     run = run_directory(state, receipt["copy"], args.auditId)
     with ExitStack() as runner:  # the queue ticket and runner.lock are released only after the final receipt is written
         try:
@@ -727,9 +772,9 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGINT, signal.SIG_IGN)  # a late cancel must not cut the final writes
         progress.close()
         progress.phase("finished")
-        stop = _stop(code, status, _cost_reason(run))
+        stop = stop_reason(code, status, cost_reason(run))
         journal.emit("exit", code=code, status=status, stop=stop)
-        _update(path, _settle(status, code, {**fields, "stop": stop}))
+        update(path, settle(status, code, {**fields, "stop": stop}))
     guard.finish()  # a clean exit: the reaper kills nothing and removes no containers
     os.close(args.owner_fd)
     return code

@@ -210,7 +210,7 @@ def main(argv=None) -> int:
     if os.environ.get("MENTAT_STUB_MODE") == "late":
         args = sys.argv[1:] if argv is None else argv
         state = Path(args[args.index("--state") + 1]).resolve()
-        audit_run._settle = _sigint_then_settle(audit_run._settle, state)
+        audit_run.settle = _sigint_then_settle(audit_run.settle, state)
     return audit_run.main(argv)
 
 

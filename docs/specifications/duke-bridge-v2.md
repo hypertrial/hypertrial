@@ -992,3 +992,190 @@ These are the gaps found in the M8 draft, and how this amendment settles each on
 - The fixture's method list equals `METHODS`, and includes `cohort.import`, `cohort.start`, `cohort.get`, `cohort.list` and `evidence.verify`.
 - The examples are `cohortImportRequest`, `cohortImported`, `cohortImportFolderInvalid`, `cohortStartRequest`, `cohortRunning`, `cohortStopped`, `cohortFinished`, `cohortList`, `evidenceExportCampaignRequest`, `evidenceExportCohortResult`, `evidenceVerifyPass` and `evidenceVerifyViolation`.
 - Every check in `auditResult` and `auditResultWithQuestions` has `exitCode` and `failedLine`. The H1 dry-run record checks are not compositions, and they keep their shape.
+
+## M9 amendment: autonomy sessions on Docker
+
+This amendment moves autonomy onto the bridge for milestone M9. A session is started, followed, stopped and resumed through the H2 run path: the runner queue, receipts, `progress.jsonl`, `run.log`, the watcher and reattach. Reads come from the session ledger through the projection. The integration server and Duke's `MentatSessionMonitor` are removed. It is normative. It supersedes the statements that autonomy runs in the foreground and is not bridge-driven. The wire format, error codes and lock rules are unchanged. Every method is strict, as in H2. Duke's routes are in `duke/docs/interfaces.md` (M9 section).
+
+Autonomy runs on the Duke project's repository, as `mentat run --repo` does today. It keeps the existing gates, base, GitHub publication and merging, merge policies and `workspace.json` schema 2. It uses no workspace copy and no Gate A, and it adds no approval gate.
+
+**Identifiers.** A `runId` is 32 lowercase hex characters (`[a-f0-9]{32}`), chosen by the caller, as `auditId` is. A `sessionId` is the ledger's session ID: 32 lowercase hex characters (`[a-f0-9]{32}`).
+
+**Repository.** `repo` is an absolute path, checked with the bridge's path rule. It must be the root of a Git repository outside Mentat state. Every method that takes `repo` refuses another one with `invalid_request` and the message of the first failing check: "repo must be a Git repository", "repo must be the root of a Git repository", or "repo must not be inside or contain Mentat state" (the checks of `workspace.check_source`).
+
+**State.** Added to the S1 layout. The session Store path is unchanged.
+```
+STATE/workspaces/<sha256(repo)>/state.db, policy.json, worktrees/   the session Store (unchanged)
+STATE/workspaces/<sha256(repo)>/state.termination-unconfirmed        the termination marker (unchanged)
+STATE/autonomy/runs/.lock                                           reservation lock (as audits/.lock)
+STATE/autonomy/runs/<runId>/receipt.json, receipt.lock, owner.lock, progress.jsonl, run.log
+```
+- Lock order is `bridge-operations/.reservation.lock`, then `autonomy/runs/.lock` (or `audits/.lock`), then `Q/.lock`, then `receipt.lock`.
+- The queue ticket is `kind:"autonomy"`, `ref:runId` and `label:repo`. Its owner lock is the run's `owner.lock`.
+
+**Run receipt.** It has the H2 audit receipt shape. Only the child writes `status` after `queued`.
+```
+{version:1, runId, repo, mode:"run"|"resume", sessionId:null|id, specSurface:null|path,
+ seconds, backend:"codex"|"responses", costCap:null|number, head, createdAt, queueSeq,
+ pid?, pgid?, startedAt?, finishedAt?, cancelRequestedAt?,
+ status:"queued"|"running"|"cancel_requested"|"completed"|"failed"|"canceled"|"interrupted",
+ exitCode?, stop?, sessionStatus?:null|"paused"|"blocked"|"completed"|"invalidated", error?, next?}
+```
+- `head` is the repo's HEAD at reservation. The child refuses to start if HEAD moved: `failed`, "The repository changed after the run was queued; start again".
+- `sessionId` is set at reservation for `resume`. For `run` the child sets it once, when the Coordinator creates the session, and it never changes after that.
+- `specSurface` is a repo-relative tracked path of at most 1024 bytes, passed unchanged to `Coordinator.run(spec_surface=…)`. A refusal by the Coordinator is a `failed` run.
+- `exitCode`, `stop` and `sessionStatus` are written with `finishedAt` when the run settles. Each is null when it has no value. `sessionStatus` is null when the run never had a session status.
+- Replay identity is `{repo, mode, sessionId (resume), specSurface, seconds, backend, costCap}`, using the stored values. `mode` is part of it, so a run and a resume never share a `runId`.
+
+**Statuses.**
+- `completed`: `Coordinator.run` returned. The session outcome is `sessionStatus` and the exit code.
+- `canceled`: a cancel was requested before the run finished. A running run has `sessionStatus: paused`.
+- `failed`: a refusal or an exception. `error` is Mentat's `ValueError` text, because those messages name the next action. Any other failure gives "The run stopped unexpectedly".
+- A runner refusal (`RunnerError`) is also `failed`, with its text in `error` and its next action in `next` (the `system.status` next-action values). No other failure has `next`.
+- Worker tasks still running after the cancel wait (60 s), or a second stop during that wait, settle the run `failed` with "Worker termination could not be confirmed; inspect the worker before starting another run" and write the termination marker, so Resume and Start are refused until `runner.start {recreate:true}` clears it.
+- `interrupted`: set by reconcile, as for audits, and its ticket is pruned.
+
+**Exit codes.**
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| 0 | `completed` | The session completed. |
+| 1 | `completed` | The session is blocked. |
+| 3 | `completed` | The session paused at a limit. `stop` is `time limit`, `plan limit` or `cost cap`. |
+| 130 | `canceled` | Canceled. `stop` is `interrupted`. |
+| 2 | `failed` | Failed. |
+
+`stop` is the H2 enum. It comes from the `_CostCap` reason, or from the child's timer, which sets `time limit`. Otherwise it is null.
+
+**Events (`progress.jsonl`).** The H2 grammar, with the M9 phases.
+- Phases run `waiting_for_runner < preflight < session < finished`. There is no `snapshot` or `report` phase.
+- The other events are `queue {position}`, `job` (mapped as for audits), `usage` (the H2 fields) and `exit {code, status, stop, sessionStatus}`.
+- The `assert_ordered` invariants of H2 apply, with the M9 phase list.
+- `run.log` gets the H2 line for each `phase`, `job` and `queue` event.
+
+**Child.** `python -I -m mentat.autonomy_run --state S --owner-fd N RUNID`. It refuses a moved HEAD before any model call. It does not start its timer or its Coordinator until `phase session`. Canceling a queued run settles it as `canceled` without a session. A cancel of a running run gives one SIGINT, and the session is checkpointed as `paused`. The journal file is never written by the child, and a test checks its sha256 across every mode.
+
+**Run snapshot.** The receipt summary, plus `phase`, `jobs` (the last 500), `usage`, `exit?` (the `exit` event body), `queuePosition?` (queued only) and `logTail?` (the last 4096 bytes of `run.log`, when failed or interrupted). The receipt summary is the receipt without `version`, `pid`, `pgid`, `queueSeq` and `cancelRequestedAt`. The run list is `runs:[summary]`.
+
+### Methods (M9)
+
+Params are strict. The run and resume preflight steps are listed below the table, and each refusal writes nothing.
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `autonomy.init` | `repo`, `mergePolicy?` (`github-protected`, the default, or `controller-private`), `trustConfiguredChecks?` (default `false`) | `{repo, configCommitted, policy:{mergePolicy, autoMerge, sessionSeconds, concurrency, maxAttempts, reviewRounds, localChecks, workerChecks, sourceChecks, imageId}}` | `invalid_request`: the repository rule, or "mergePolicy must be github-protected or controller-private". `conflict`: "An autonomy run is already active for this repository"; the refusals of `pin_policy`, such as "merge authority changed; …" and "configured checks are not pinned; …". The same pin replays. |
+| `autonomy.run` | `runId`, `repo`, `backend`, `seconds?` (60–7200, default 3600), `costCap?` (`responses` only), `specSurface?` | run snapshot | The preflight errors below. `conflict`: "The run ID was already used with other settings", and "An autonomy run is already active for this repository". |
+| `autonomy.resume` | `runId`, `repo`, `sessionId`, `backend`, `seconds?`, `costCap?` | run snapshot | As `autonomy.run`, plus `not_found` ("Session not found") and `invalid_request`: "The session is completed; start a new session" or "The session is invalidated; start a new session". |
+| `autonomy.get` | `runId` | run snapshot | `not_found` |
+| `autonomy.events` | `runId`, `after?`, `limit?` (1–1000, default 1000) | `{events, next, done}` | As `audit.events` |
+| `autonomy.log` | `runId`, `after?`, `limit?` (1–65536, default 65536) | `{text, next, size, done}` | As `audit.log` |
+| `autonomy.cancel` | `runId` | run snapshot | `not_found` |
+| `autonomy.list` | `repo` | `{initialized, configCommitted, runs:[summary], sessions:[{sessionId, status, head, base, createdAt, deadline}]}` | `invalid_request` (repository rule) |
+| `autonomy.status` | `repo`, `sessionId` | `{sessionId, status, head, base, revision, freshness, counts, blockedBy, publications, merges, pendingFeedback}` | `invalid_request` (repository rule), `not_found` ("Session not found") |
+| `autonomy.records` | `repo`, `sessionId`, `resource` (one of the seven count keys), `offset?` (default 0), `limit?` (1–100, default 25), `revision?` | `{resource, offset, total, next, revision, items}` | `invalid_request` for a bad field; `not_found`; `conflict`: "The session changed; reload from the first page" when `revision` is given and differs |
+| `autonomy.feedback` | `repo`, `sessionId`, `requestId`, `message` | `{status:"recorded", seq}` | `not_found`; `invalid_request` for a completed or invalidated session; `conflict`: "The request ID was already used for another message" |
+
+**Preflight of `autonomy.run` and `autonomy.resume`.** Each step refuses with the code shown, and nothing is written before the reservation.
+1. Params and the repository rule.
+2. A `runId` that already has a receipt: the same identity returns its snapshot (a replay, even when the run is no longer active). A different identity is `conflict`. Later steps are skipped.
+3. The repository is initialized (`policy.json` exists). Otherwise `invalid_request`: "Initialize autonomy for this repository".
+4. `.mentat/workspace.json` at HEAD loads. Otherwise `invalid_request`: "Commit .mentat/workspace.json first".
+5. The termination marker is absent. Otherwise `invalid_request`: "Restart the Runner in Setup, then resume".
+6. The working tree is clean. Otherwise `invalid_request`: "commit or preserve working-tree changes before running autonomous work".
+7. `check_policy(config, policy)` holds. Otherwise `invalid_request` with its message.
+8. For `resume`: the session exists in the repository's Store (`not_found`), and it is neither `completed` nor `invalidated` (`invalid_request`, as in the table).
+9. `responses` only: the API key is set (`_key_preflight`), outside the runner guard. The runner guard of `audit.start` applies (`conflict`: "Wait for the runner operation to finish" while a runner-kind operation runs; the H1 scope refusal).
+10. `runner_ready(config)` and the backend preflight, as for `audit.start`.
+11. Under `autonomy/runs/.lock`: an active run for this repository is `conflict`. Otherwise the receipt is written as `queued`, with `head` read now, the ticket is enqueued, and the child is spawned. A failed spawn prunes the ticket and sets `failed`, "The autonomy process could not be started".
+
+Notes on the methods:
+- `autonomy.init` refuses an active run before it writes anything. It writes `.mentat/workspace.json` only when it is missing, as `mentat init` does today.
+- `autonomy.feedback` writes the session ledger's `human_feedback` event through `Store.integration_control(…, "feedback", {message}, None, active=True)`. It never writes the journal.
+- `autonomy.cancel` returns the snapshot. A terminal run, or one whose owner has exited, is unchanged. A queued run becomes `cancel_requested`, and its own poll settles it.
+- Changes to existing methods: `runner.start` with `recreate:true` deletes every `STATE/workspaces/*/state.termination-unconfirmed` after the VM is recreated.
+
+### Notifications (M9)
+
+- `autonomy.updated {runId, repo, sessionId, status, progressBytes, logBytes}`. An `AuditWatcher` tick also walks the active autonomy runs (`queued`, `running`, `cancel_requested`, and those active on the previous tick). It sends the notification whenever `(status, sessionId, progressBytes, logBytes)` changes. `sessionId` is null until the session exists. The first tick after a start sends every active run, which is how a restarted bridge reattaches. The terminal change is sent, because the run was active on the previous tick.
+- `queue.updated` is unchanged. Autonomy tickets appear with `kind:"autonomy"` and `ref:runId`.
+- `audit.updated` and `operation.updated` are unchanged.
+
+### Autonomy results (M9)
+
+**`autonomy.init`.** `configCommitted` is true when `.mentat/workspace.json` at HEAD loads. The `policy` fields come from the pinned `policy.json`: `mergePolicy` is the pinned merge mode (`github-protected` when the pin has no merge authority), `autoMerge` is `auto_merge`, `sessionSeconds` is `session_seconds`, `concurrency`, `maxAttempts` and `reviewRounds` are as pinned, `localChecks` is `mandatory_local_checks`, `workerChecks` is `mandatory_worker_checks`, `sourceChecks` is `mandatory_source_checks` and `imageId` is `worker_profile.image_id`.
+
+**`autonomy.list`.** `initialized` is true when `policy.json` exists. `runs` are the receipts with this `repo`, newest first by `createdAt`, at most 100. `sessions` are the Store's sessions, newest first, at most 100, with `createdAt` and `deadline` as ISO-8601 UTC strings from `started_at` and `deadline`. Both lists are empty when the repository has no Store.
+
+**`autonomy.status`.** It is built from `autonomy_projection.project(store.integration_snapshot(sessionId))`, with the same bounds and killable subprocess as the projection.
+- `status`, `head` and `base` come from the projection's `session`, so `status` is `invalidated` when the source or policy changed.
+- `revision` is the snapshot's `revision`, the newest event `seq` (0 when there are none).
+- `freshness` is the projection's `freshness`, unchanged: `{status, observed_at}`.
+- `counts` has the seven lengths of the projection's lists, the same as `records` `total`.
+- `blockedBy` is the `blocked_by` list of the latest `session_checkpoint` event, sorted, and empty when there is none. The values are `failed_jobs`, `deferred_decisions`, `gap_findings` and `unresolved_claims`.
+- `publications` has one entry per `publication` event, in seq order: `{head, status: result.status}`, plus `url` when `result.url` is present. `merges` has one entry per `merge` event: `{head, status: result.status}`.
+- `pendingFeedback` is the count of `Store.pending_feedback(sessionId, limit=100)`, at most 100.
+
+**`autonomy.records`.** Items are the projection's records of that resource, in projection order, unchanged. Their keys stay as the projection names them, so the multi-word key is `unavailable_fields`. The page is the items from `offset`, at most `limit`. Trailing items are dropped until the encoded result is at most 524288 bytes. An item that alone exceeds the bound is replaced by `{id, unavailable_fields: ["item"]}`, where `id` is its own, or `"unavailable"`. `next` is the offset of the following item, or null when none remains. An `offset` past `total` gives an empty page with `next: null`.
+
+**`autonomy.feedback`.** `requestId` matches `[A-Za-z0-9._~-]{1,128}`, as the integration server's rule. `message` is non-blank after trimming, and at most 8192 UTF-8 bytes. A completed or invalidated session is refused before the write. A replay with the same `requestId` and `message` returns the original `seq`.
+
+### CLI parity (M9)
+
+| Command | Service |
+| --- | --- |
+| `mentat autonomy init --repo PATH [--merge-policy github-protected\|controller-private] [--trust-configured-checks] [--json]` | `autonomy.init` |
+| `mentat autonomy run --repo PATH [--backend codex\|responses] [--time N] [--cost-cap USD] [--spec-surface PATH] [--wait] [--json]` | `autonomy.run` with a new `runId`. `--backend` defaults to `codex` and `--time` to 3600. `--wait` prints the events as `audit start --wait` does, and exits with the exit codes above. |
+| `mentat autonomy resume --repo PATH [--session ID] [--backend codex\|responses] [--time N] [--cost-cap USD] [--wait] [--json]` | `autonomy.resume`, with a new `runId`. The default session is the newest, and `--backend` defaults to `codex`. |
+| `mentat autonomy status --repo PATH [--session ID] [--resource R [--offset N]] [--json]` | `autonomy.status`, or `autonomy.records` with `--resource`. The default session is the newest. |
+| `mentat autonomy list --repo PATH [--json]` | `autonomy.list` |
+| `mentat autonomy log RUN [--follow]` | `autonomy.log`. `--follow` pages until `done`. Ctrl-C stops following without cancelling. |
+| `mentat autonomy cancel RUN` | `autonomy.cancel` |
+| `mentat autonomy feedback --repo PATH --session ID MESSAGE` | `autonomy.feedback`, with a new `requestId` |
+
+Ctrl-C during `--wait` stops following. The run keeps going, because it is a detached child.
+
+**Deletions (M9).**
+- Mentat: `mentat init|run|resume|status` at the top level; `mentat integration serve`; `--integration-file`, `--allow-origin` and the autonomy `--agent-backend`; `MENTAT_AGENT_BACKEND` for autonomy (bare `mentat` keeps it); `autonomy_integration.py`; `autonomy_cli.py`, after its helpers move to `autonomy_policy.py` and `cli.py`; the Store methods `integration_store_id` and `integration_changes`; and `docs/integration-v1.md`.
+- Duke: `MentatSessionMonitor` and the rendezvous file read; the `/api/v1/mentat-session*` routes; `DUKE_MENTAT_SESSION_FILE` and `mentatSessionFile`; the contracts `MentatSession*`, `MentatResource` and `mentatSessionMonitoring`.
+- Nothing is removed from the bridge wire. The integration server was never a bridge method.
+
+### Resolved gaps (M9)
+
+These are the choices the M9 draft left open, and how this amendment settles each one.
+1. **Returned runs.** `completed` means `Coordinator.run` returned, whatever the session status. A session that the Coordinator returns as `invalidated` is `failed` (exit 2) with "The session is invalidated; start a new session".
+2. **Cancel.** A queued run settles `canceled` without a session, with exit 130, `stop: interrupted` and `sessionStatus` null. A running run gets one SIGINT, and settles `canceled` with `sessionStatus: paused`.
+3. **Timer.** The child's timer sets `stop` to `time limit`, and the Coordinator pauses the session. The run is `completed`, exit 3.
+4. **Termination marker.** It is refused in the preflight, so nothing is reserved, with the message in step 5 of the preflight. The Coordinator's own refusal can only occur after the preflight, and it is then a `failed` run with its `ValueError` text.
+5. **`sessionId` in notifications.** The watcher compares `sessionId` too, so the change from null to the session's ID is sent.
+6. **Active-run message.** `autonomy.init` and `autonomy.run` both use "An autonomy run is already active for this repository". The draft had two spellings. The init check runs before any write.
+7. **`specSurface`.** A repo-relative tracked path of at most 1024 bytes. Wire and CLI only, as D8 says.
+8. **Backend and time defaults.** `backend` is required on the wire for run and resume. The CLI defaults it to `codex`, as `audit start` does, and defaults `--time` to 3600 for autonomy.
+9. **Init result.** `policy` fields map to the pinned keys as listed under Autonomy results.
+10. **Init errors.** Refusals from `initialize` are `invalid_request`. Refusals from `pin_policy` are `conflict`, with their messages.
+11. **Session times.** `createdAt` and `deadline` are ISO-8601 UTC strings converted from the session's `started_at` and `deadline`.
+12. **Run list.** Summaries are filtered by `repo` and ordered by `createdAt`.
+13. **Unavailable fields.** Record items keep the projection's snake_case key `unavailable_fields`. The draft's Duke section wrote `unavailableFields`, and the Duke validator must match the projection.
+14. **Page bound.** The encoded result is at most 524288 bytes (512 KiB). The integration server used a 240000-byte page. An oversized item is replaced by `{id, unavailable_fields: ["item"]}`.
+15. **Offset past the end.** An empty page with `next: null`.
+16. **Feedback validation.** The `requestId` pattern is the integration server's. `message` must be non-blank, and a completed or invalidated session is refused before the write.
+17. **Feedback capacity.** The store's 1000-control limit is reported as `conflict`: "The session has too many feedback messages".
+18. **Run identity.** `mode` is part of replay identity, and replay is checked before the preflight.
+19. **Queue order.** Autonomy tickets join the H2 FIFO queue. Their queue order is by reservation, as for audits.
+
+### Decisions (M9)
+
+- **D-a. Child environment.** The autonomy child's environment is the audit child's allowlist plus `SSH_AUTH_SOCK`, which git push and the controller-private merge need over SSH. It never gets `GH_TOKEN`, `GITHUB_TOKEN`, `OPENAI_API_KEY` or `CODEX_API_KEY`. The audit child's allowlist is unchanged.
+- **D-b. A stop refunds the attempt.** When the owner stops a session, or a limit is hit, the in-flight job is requeued and its interrupted attempt is refunded, so it does not count toward `max_attempts`. An expired lease still counts.
+- **D-c. Worker wait.** The autonomy child waits up to 60 seconds for the Coordinator's worker tasks before it releases the runner ticket. If they are still running, the receipt is `failed` with exit 2 and the error "Worker termination could not be confirmed; inspect the worker before starting another run".
+
+### Supersedes (M9)
+
+- The S1 and H2 statements that autonomy runs in the foreground, and the top-level `mentat init|run|resume|status` commands, are superseded by the methods and CLI above.
+- The H2 `audit.updated` rule and the notification list gain `autonomy.updated`.
+
+### Verification (M9)
+
+- Every M9 example is a wire value. No example needs a digest, because autonomy writes no journal entry.
+- The fixture's `methods` equals `METHODS`, and includes the eleven autonomy methods above.
+- The examples are `autonomyInitialized`, `autonomyNotInitializedError`, `autonomyRunRequest`, `autonomyQueued`, `autonomyRunning`, `autonomyCanceledPaused`, `autonomyCompletedBlocked`, `autonomyResumeRequest`, `autonomyList`, `autonomyStatus`, `autonomyRecordsPage`, `autonomyRecordsChanged`, `autonomyFeedbackRecorded` and `autonomyUpdatedNotification`.
+- `autonomy.run` replays and conflicts, each refusal leaves STATE unchanged, and the journal sha256 is unchanged across every child mode.

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -118,19 +119,46 @@ def test_resume_preserves_attempts_and_validates_deadline(tmp_path: Path) -> Non
     enqueue(store, session)
     job = store.claim_job(session, "worker", now=2, lease_seconds=100)
     assert job is not None
-    store.session_status(session, "paused")
     with pytest.raises(ValueError, match="two hours"):
         store.resume_session(session, now=4, deadline=7205)
     with pytest.raises(ValueError, match="live job leases"):
         store.resume_session(session, now=4, deadline=7204)
-    store.resume_session(session, now=102, deadline=7302)
-    next_job = store.claim_job(session, "worker", now=103)
-    assert next_job is not None and next_job["attempt"] == 2
+    store.session_status(session, "paused")  # the pause ends the job's lease, so the session resumes while it was live
+    store.resume_session(session, now=4, deadline=7204)
+    next_job = store.claim_job(session, "worker", now=5)
+    assert next_job is not None and next_job["attempt"] == 1  # the stopped attempt was refunded
     with pytest.raises(ValueError, match="lease"):
-        store.finish_job(job["id"], job["lease_token"], {"status": "succeeded"}, now=103)
+        store.finish_job(job["id"], job["lease_token"], {"status": "succeeded"}, now=5)
     store.invalidate(session, {"head": "changed"})
     with pytest.raises(ValueError, match="invalidated"):
         store.resume_session(session, now=104, deadline=105)
+
+
+def test_pausing_requeues_the_stopped_job_so_its_session_resumes(tmp_path: Path) -> None:
+    store, session = make_store(tmp_path)
+    job_id = enqueue(store, session)
+    job = store.claim_job(session, "worker", now=2, lease_seconds=100)
+    assert job is not None
+    store.session_status(session, "paused")
+    with pytest.raises(ValueError, match="lease"):
+        store.finish_job(job_id, job["lease_token"], {"status": "succeeded"}, now=3)
+    store.resume_session(session, now=4, deadline=7204)
+    next_job = store.claim_job(session, "worker", now=5)
+    assert next_job is not None and next_job["attempt"] == 1  # the stopped attempt was refunded
+
+
+def test_pausing_a_job_at_max_attempts_requeues_and_refunds_it(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    session = store.new_session(str(tmp_path / "repo"), "base", "head", {"max_attempts": 1}, 1, 1000)
+    enqueue(store, session)
+    job = store.claim_job(session, "worker", now=2, lease_seconds=100)
+    assert job is not None and job["attempt"] == 1  # the stopped attempt is at max_attempts
+    store.session_status(session, "paused")
+    assert store.snapshot(session)["jobs"][0]["status"] == "queued"
+    store.resume_session(session, now=4, deadline=1000)
+    again = store.claim_job(session, "worker", now=5)
+    assert again is not None and again["attempt"] == 1
+    assert store.snapshot(session)["jobs"][0]["status"] == "running"
 
 
 def test_revision_compare_and_swap_and_history(tmp_path: Path) -> None:
@@ -540,9 +568,8 @@ def test_pinned_attempt_limit_survives_expiry_reopen_and_resume(tmp_path: Path, 
         store = Store(store.path)
         job = store.claim_job(session, "worker", now=attempt * 2, lease_seconds=1)
         assert job is not None and job["attempt"] == attempt
-        store.session_status(session, "paused")
         store = Store(store.path)
-        store.resume_session(session, now=attempt * 2 + 1, deadline=1000)
+        store.resume_session(session, now=attempt * 2 + 1, deadline=1000)  # the lease expired: the attempt counts
     assert store.snapshot(session)["jobs"][0]["status"] == "failed"
     assert Store(store.path).claim_job(session, "worker", now=20) is None
     with pytest.raises(ValueError, match="lease"):
@@ -566,3 +593,69 @@ def test_pinned_attempt_limit_fences_other_roles_and_active_claims(tmp_path: Pat
     assert all(job["status"] == "failed" for job in store.snapshot(session)["jobs"])
     store.enqueue_job(session, "scl", "explorer", "item", "different", {})
     assert store.claim_job(session, "new-input", now=13) is not None
+
+
+def test_snapshot_releases_read_transaction_before_decoding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from mentat import autonomy_state
+
+    store, session = make_store(tmp_path)
+    store.append_event(session, "decode_probe", {"marker": "pause-decoding"})
+    original_loads = json.loads
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    captured = []
+    failures = []
+
+    def delayed_loads(value, *args, **kwargs):
+        if isinstance(value, str) and "pause-decoding" in value:
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test decoder not released")
+        return original_loads(value, *args, **kwargs)
+
+    def capture():
+        try:
+            captured.append(store.integration_snapshot(session))
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    def write():
+        try:
+            store.append_event(session, "concurrent_write", {})
+        except Exception as exc:
+            failures.append(exc)
+
+    monkeypatch.setattr(autonomy_state.json, "loads", delayed_loads)
+    reader = threading.Thread(target=capture)
+    writer = threading.Thread(target=write)
+    reader.start()
+    try:
+        assert entered.wait(5)
+        writer.start()
+        writer.join(3)
+        assert not writer.is_alive(), "controller write blocked on snapshot decoding"
+    finally:
+        release.set()
+        reader.join(7)
+        if writer.ident is not None:
+            writer.join(7)
+    assert finished.is_set() and not failures
+    assert all(event["kind"] != "concurrent_write" for event in captured[0]["events"])
+    assert store.snapshot(session)["revision"] > captured[0]["revision"]
+
+
+def test_sessions_list_the_newest_first_up_to_the_limit(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    assert store.sessions() == []
+    first = store.new_session(str(tmp_path / "repo"), "base", "head", {}, 1, 1000)
+    second = store.new_session(str(tmp_path / "repo"), "base", "head", {}, 2, 1000)
+    listed = store.sessions()
+    assert [row["id"] for row in listed] == [second, first]
+    assert set(listed[0]) == {"id", "status", "repo", "base", "head", "started_at", "deadline"}
+    assert (listed[0]["started_at"], listed[0]["deadline"], listed[0]["head"]) == (2, 1000, "head")
+    assert [row["id"] for row in store.sessions(limit=1)] == [second]

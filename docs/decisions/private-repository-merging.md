@@ -13,7 +13,7 @@ GitHub documents private branch protection as a paid-plan feature: https://docs.
 
 ## Intended behavior
 
-The existing protected-GitHub merge mode remains the default. API errors never select an alternative mode. A separate trusted `mentat init --merge-policy controller-private` operation may pin a private repository identity and this policy in a new local state directory. Existing pinned policies cannot be replaced or silently upgraded; resuming uses exactly the pinned policy. The versioned workspace retains its existing configuration schema and separately authorizes `auto_merge`.
+The existing protected-GitHub merge mode remains the default. API errors never select an alternative mode. A separate trusted `mentat autonomy init --merge-policy controller-private` operation may pin a private repository identity and this policy in a new local state directory. Existing pinned policies cannot be replaced or silently upgraded; resuming uses exactly the pinned policy. The versioned workspace retains its existing configuration schema and separately authorizes `auto_merge`.
 
 Controller-private mode retains all mandatory local checks, worker profile and source evidence, independent reviews, source-finalization barriers and epochs, resource/attempt limits, active-session authorization, and current head/base/diff bindings. The configured local controller and authenticated GitHub account remain trusted. This mode does not provide GitHub server-enforced restrictions on other account holders.
 

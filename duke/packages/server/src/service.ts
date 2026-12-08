@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { auditUpdatedSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import { auditUpdatedSchema, autonomyUpdatedSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
@@ -47,6 +47,8 @@ const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running'
 const execReadiness = promisify(execFile);
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; codex?: typeof CodexClient; bridge?: MentatBridge }
+// The autonomy notification with its repository replaced by the project it belongs to.
+type AutonomyUpdate = Omit<ReturnType<typeof autonomyUpdatedSchema.parse>, 'repo'> & { projectId: string };
 
 export class DukeService {
   readonly db: Database.Database;
@@ -61,7 +63,7 @@ export class DukeService {
   private active = new Map<string, CodexClient>();
   private requests = new Map<string, ApprovalRequest[]>();
   private listeners = new Set<(revision: number) => void>();
-  private runListeners = new Set<(name: 'audit' | 'queue', params: AuditUpdated | QueueList) => void>();
+  private runListeners = new Set<(name: 'audit' | 'queue' | 'autonomy', params: AuditUpdated | QueueList | AutonomyUpdate) => void>();
   private queueTimer?: ReturnType<typeof setTimeout>;
   private queueBackoff = 1000;
   private revision = 0;
@@ -106,6 +108,8 @@ export class DukeService {
     this.bridge.on('disconnected', () => { if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance?.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
     this.bridge.on('disconnected', () => this.scheduleQueue());
     this.bridge.on('audit.updated', (params: unknown) => { const update = auditUpdatedSchema.safeParse(params); if (update.success) this.publishRun('audit', update.data); });
+    // Mentat names the repository; Duke publishes the project, so the browser never sees a path. A repository with no project is not published.
+    this.bridge.on('autonomy.updated', (params: unknown) => { const update = autonomyUpdatedSchema.safeParse(params); if (!update.success) return; const { repo, ...run } = update.data; const project = this.all<Project>('project').find(item => item.path === repo); if (project) this.publishRun('autonomy', { ...run, projectId: project.id }); });
     this.bridge.on('queue.updated', (params: unknown) => { const list = queueListSchema.safeParse(params); if (list.success) this.publishRun('queue', list.data); });
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM records WHERE kind IN (?,?)').run('verifyIntent', 'codingQueue');
@@ -157,8 +161,8 @@ export class DukeService {
   }
   private changed() { if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
   subscribe(listener: (revision: number) => void) { this.listeners.add(listener); listener(this.revision); return () => this.listeners.delete(listener); }
-  subscribeRun(listener: (name: 'audit' | 'queue', params: AuditUpdated | QueueList) => void) { this.runListeners.add(listener); return () => this.runListeners.delete(listener); }
-  private publishRun(name: 'audit' | 'queue', params: AuditUpdated | QueueList) { if (!this.closed) for (const listener of this.runListeners) listener(name, params); }
+  subscribeRun(listener: (name: 'audit' | 'queue' | 'autonomy', params: AuditUpdated | QueueList | AutonomyUpdate) => void) { this.runListeners.add(listener); return () => this.runListeners.delete(listener); }
+  private publishRun(name: 'audit' | 'queue' | 'autonomy', params: AuditUpdated | QueueList | AutonomyUpdate) { if (!this.closed) for (const listener of this.runListeners) listener(name, params); }
   // A failed read retries with backoff, starting at 1 s and capped at 30 s. A disconnect retries at the current backoff.
   private scheduleQueue() {
     if (this.closed || this.queueTimer) return;
@@ -263,6 +267,37 @@ export class DukeService {
   }
   async startCohort(cohortId: string, input: Omit<CohortStartParams, 'cohortId'>) {
     return validateBridgeResult('cohort.start', await this.bridge.call('cohort.start', { cohortId, ...input }));
+  }
+  // M9 autonomy: Mentat owns the runs and the session ledger, so Duke stores nothing. The repository is the project's path.
+  async listAutonomy(projectId: string) {
+    return validateBridgeResult('autonomy.list', await this.bridge.call('autonomy.list', { repo: this.project(projectId).path }));
+  }
+  async initAutonomy(projectId: string, input: { mergePolicy?: 'github-protected' | 'controller-private'; trustConfiguredChecks?: boolean }) {
+    return validateBridgeResult('autonomy.init', await this.bridge.call('autonomy.init', { ...input, repo: this.project(projectId).path }));
+  }
+  // The browser names the run, so a retried start keeps its identity. A body with a sessionId resumes that session.
+  async startAutonomy(projectId: string, input: { runId: string; backend: AuditBackend; seconds?: number; costCap?: number; sessionId?: string }) {
+    const method = 'sessionId' in input ? 'autonomy.resume' : 'autonomy.run';
+    return validateBridgeResult(method, await this.bridge.call(method, { ...input, repo: this.project(projectId).path }));
+  }
+  async getAutonomy(runId: string) {
+    return validateBridgeResult('autonomy.get', await this.bridge.call('autonomy.get', { runId }));
+  }
+  async autonomyLog(runId: string, after?: number) {
+    return validateBridgeResult('autonomy.log', await this.bridge.call('autonomy.log', { runId, after }));
+  }
+  async cancelAutonomy(runId: string) {
+    return validateBridgeResult('autonomy.cancel', await this.bridge.call('autonomy.cancel', { runId }));
+  }
+  async getAutonomySession(projectId: string, sessionId: string) {
+    return validateBridgeResult('autonomy.status', await this.bridge.call('autonomy.status', { repo: this.project(projectId).path, sessionId }));
+  }
+  async autonomyRecords(projectId: string, sessionId: string, query: { resource: string; offset: number; revision?: number }) {
+    return validateBridgeResult('autonomy.records', await this.bridge.call('autonomy.records', { ...query, repo: this.project(projectId).path, sessionId }));
+  }
+  // Feedback is written to the session ledger by Mentat, never to the journal.
+  async autonomyFeedback(projectId: string, sessionId: string, input: { requestId: string; message: string }) {
+    return validateBridgeResult('autonomy.feedback', await this.bridge.call('autonomy.feedback', { ...input, repo: this.project(projectId).path, sessionId }));
   }
   async auditLog(auditId: string, after?: number) {
     return validateBridgeResult('audit.log', await this.bridge.call('audit.log', { auditId, after }));

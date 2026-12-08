@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useMatch, useNavigate, useOutletContext, useParams } from 'react-router-dom';
-import { Activity, ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon, Wrench } from 'lucide-react';
+import { ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon, Wrench } from 'lucide-react';
 import type { AuditUpdated, Project, QueueList, ReadinessCheck, Settings, Snapshot } from '@hypertrial/contracts';
 import { bootstrap, getState, patch, post, request, RequestError } from './api';
 import TaskView from './TaskView';
-import MentatSession from './MentatSession';
 import FlightBoard from './FlightBoard';
 import ProjectPanel, { projectHref } from './ProjectPanel';
 import SetupView from './SetupView';
@@ -50,7 +49,7 @@ export default function App() {
   let opening = 0;
   let synchronizing = false;
   let pendingNotification = false;
-  const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session' && query.queryKey[0] !== 'project-readiness' && !(query.queryKey[0] === 'task-changes' && query.queryKey[2])}, {cancelRefetch: false});
+  const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'project-readiness' && !(query.queryKey[0] === 'task-changes' && query.queryKey[2])}, {cancelRefetch: false});
   const refreshRuns = () => { void client.invalidateQueries({queryKey: ['audit']}); void client.invalidateQueries({queryKey: ['audits']}); void client.invalidateQueries({queryKey: ['queue']}); };
   events.onopen = async () => {
    const attempt = ++opening;
@@ -81,6 +80,13 @@ export default function App() {
     void client.invalidateQueries({queryKey: ['audit', update.auditId]});
     void client.invalidateQueries({queryKey: ['audits', update.workspaceId]});
     void client.invalidateQueries({queryKey: ['queue']});
+  });
+  // A run's progress carries its project, so the project's list and the run are refreshed (Autonomy.tsx).
+  events.addEventListener('autonomy', event => {
+    const update: {runId: string; projectId: string; logBytes: number} = JSON.parse(event.data);
+    client.setQueryData(['autonomy-log-bytes', update.runId], update.logBytes);
+    void client.invalidateQueries({queryKey: ['autonomy-run', update.runId]});
+    void client.invalidateQueries({queryKey: ['autonomy', update.projectId]});
   });
   events.addEventListener('queue', () => void client.invalidateQueries({queryKey: ['queue']}));
   return () => { opening++; streamSince.current = undefined; events.close(); };
@@ -124,7 +130,6 @@ if (signInError) return <div className="startup"><div className="brand-mark">✳
     <NavLink to="/" state={{board:true}} end><Home size={17}/> Overview</NavLink>
     <NavLink to="/settings"><SettingsIcon size={17}/> Settings</NavLink>
     <NavLink to="/setup"><Wrench size={17}/> Setup</NavLink>
-    {data.mentatSessionMonitoring && <NavLink to="/mentat-session"><Activity size={17}/> Mentat Session</NavLink>}
    </nav>
    <div className="side-section">
     <div className="side-label">Projects</div>
@@ -165,7 +170,6 @@ if (signInError) return <div className="startup"><div className="brand-mark">✳
      <Route path="tasks/:id" element={<TaskRoute data={data} readOnly={!!data.observation && (!connected || !!state.error)}/>}/>
     </Route>
     <Route path="/projects/:id" element={<ProjectPanel key={projectRoute?.params.id} data={data} act={act} busy={busy} error={error} connected={connected && !state.error} newTask={() => setModal('task')}/>}/>
-    <Route path="/mentat-session" element={data.mentatSessionMonitoring ? <MentatSession/> : <Empty title="Page Not Found"><Link to="/">Return to the Board</Link></Empty>}/>
     <Route path="/settings" element={<SettingsPage settings={data.settings} models={data.models}/>}/>
     <Route path="/setup" element={<SetupView data={data} act={act} busy={busy} error={error}/>}/>
     <Route path="*" element={<Empty title="Page Not Found"><Link to="/">Return to the Board</Link></Empty>}/>

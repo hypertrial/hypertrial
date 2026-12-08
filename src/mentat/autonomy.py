@@ -92,6 +92,13 @@ def state_path(repo: Path, state_root: Path) -> Path:
     return workspace_state_path(repo, state_root)
 
 
+def mark_termination_unconfirmed(store: Store) -> None:
+    """Refuse every later run of the workspace until the Runner is restarted (spec D9)."""
+    store.path.with_suffix(".termination-unconfirmed").write_text(
+        "Worker or agent termination could not be confirmed. Inspect before clearing.\n"
+    )
+
+
 def initialize(repo: Path) -> dict:
     repo = Path(git(repo, "rev-parse", "--show-toplevel"))
     path = repo / CONFIG_PATH
@@ -519,6 +526,11 @@ class Coordinator:
                 for future in pending:
                     future.add_done_callback(release_when_finished)
 
+    def wait_idle(self, timeout: float) -> bool:
+        """Wait up to timeout seconds for the worker tasks that outlived run(). True when none is still running."""
+        _, pending = wait(self._pending_tasks, timeout=timeout)
+        return not pending
+
     def run(self, *, resume: str | None = None, spec_surface: str | None = None) -> dict:
         with self._exclusive():
             if resume and spec_surface is not None:
@@ -710,10 +722,7 @@ class Coordinator:
                         self._pending_tasks = list(pending)
                     pool.shutdown(wait=False, cancel_futures=True)
                     if cancellation_errors:
-                        marker = self.store.path.with_suffix(".termination-unconfirmed")
-                        marker.write_text(
-                            "Worker or agent termination could not be confirmed. Inspect before clearing.\n"
-                        )
+                        mark_termination_unconfirmed(self.store)
                         raise RuntimeError(
                             "autonomy cancellation could not be confirmed: "
                             + "; ".join(cancellation_errors)

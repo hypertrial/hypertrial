@@ -8,17 +8,16 @@ import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
 import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, cohortIdParamsSchema, cohortImportParamsSchema, cohortStartParamsSchema, evidenceExportParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
-import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
-import type { MentatResource } from '@hypertrial/contracts';
+import { autonomyFeedbackParamsSchema, autonomyInitParamsSchema, autonomyResumeParamsSchema, autonomyRunIdParamsSchema, autonomyRunParamsSchema } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
 import { MentatError, MentatNotSent } from './bridge.js';
 import { Sessions, secretEqual } from './auth.js';
 const exec = promisify(execFile);
 // The cookie's Max-Age matches the 12 h idle window in auth.ts.
 const COOKIE = { httpOnly: true, sameSite: 'Strict', path: '/', maxAge: 43200 } as const;
-export interface Config extends ServiceOptions { origin:string; host:string; mentatSessionFile?:string }
+export interface Config extends ServiceOptions { origin:string; host:string }
 export function createApp(config: Config) {
- const service=new DukeService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(), sessions=new Sessions();
+ const service=new DukeService(config), app=new Hono(), sessions=new Sessions();
  const downloads=new Map<string,string>();
  const eventStreams=new Set<()=>void>(); let closed=false;
  // Slides the idle expiry and re-sets the cookie when auth.ts asks, at most once a minute.
@@ -32,6 +31,10 @@ export function createApp(config: Config) {
  // The path names the cohort, so a body that names one is refused. zod cannot omit a refined schema's key.
  const cohortStartBody=(cohortId:string)=>({safeParse:(value:unknown)=>{const fields={...(value as object)};return cohortStartParamsSchema.safeParse({...fields,cohortId:'cohortId' in fields?undefined:cohortId});}});
  const exportSourceSchema={safeParse:(value:unknown)=>{const campaign=campaignExportSchema.omit({out:true}).safeParse(value);return campaign.success?campaign:cohortExportSchema.omit({out:true}).safeParse(value);}};
+ // The browser names a run or a resume, never the repository (the service adds the project's path) or a spec surface, which Duke does not offer (D8). Run and resume params are refined, so they cannot be omitted; the placeholder repository passes the contract check and the service replaces it.
+ const autonomyStartBody={safeParse:(value:unknown)=>{const fields={...(value as object)} as Record<string,unknown>;if('specSurface' in fields)return {success:false,error:{issues:[{path:['specSurface'],message:'is not accepted by Duke.'}]}};return ('sessionId' in fields?autonomyResumeParamsSchema:autonomyRunParamsSchema).safeParse({...fields,repo:'/'});}};
+ // Duke shows six records tabs. Decisions stay out of Duke, so they are not confused with journal decisions (D10).
+ const autonomyTabs=['requirements','claims','jobs','findings','evidence','inventory'];
  // An export is tarred once into dataDir/exports and served from downloads.
  const publishExport=async(exportId:string,path:string)=>{const file=join(config.dataDir,'exports',exportId+'.tar');await exec('/usr/bin/tar',['-cf',file,'-C',path,'.'],{timeout:30000});downloads.set(exportId,file);return `/api/v1/downloads/${exportId}`;};
  app.use('*',async(c,next)=>{
@@ -57,6 +60,8 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  const workspaceParam=(c:any)=>{const workspaceId=c.req.param('id');if(!workspaceIdParamsSchema.safeParse({workspaceId}).success)throw new ServiceError('Provide a workspace ID.');return workspaceId as string;};
  const auditParam=(c:any)=>{const auditId=c.req.param('id');if(!auditIdParamsSchema.safeParse({auditId}).success)throw new ServiceError('Provide an audit ID.');return auditId as string;};
  const cohortParam=(c:any)=>{const cohortId=c.req.param('id');if(!cohortIdParamsSchema.safeParse({cohortId}).success)throw new ServiceError('Provide a cohort ID.');return cohortId as string;};
+ const autonomyRunParam=(c:any)=>{const runId=c.req.param('id');if(!autonomyRunIdParamsSchema.safeParse({runId}).success)throw new ServiceError('Provide a run ID.');return runId as string;};
+ const sessionParam=(c:any)=>{const sessionId=c.req.param('sid');if(!/^[a-f0-9]{32}$/.test(sessionId))throw new ServiceError('Provide a session ID.');return sessionId as string;};
  async function body<T>(c:any,schema:{safeParse(v:unknown):any}):Promise<T> {
   const raw=await c.req.text(); if(Buffer.byteLength(raw)>65536) throw new ServiceError('Request exceeds 64 KiB.',413);
   let value; try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
@@ -65,9 +70,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  // The nonce comes from the launch socket and is single use; a malformed body is simply an unknown nonce.
  app.post('/api/v1/launch',async c=>{const value=await c.req.json().catch(()=>null), session=sessions.exchange(typeof value?.nonce==='string'?value.nonce:'');if(!session)return c.json({error:'This sign-in link expired. Click Duke in the Dock again.'},401);setCookie(c,'duke_session',session.id,COOKIE);return c.json({csrfToken:session.csrf});});
  app.get('/api/v1/session',c=>{const s=authenticate(c);return s?c.json({csrfToken:s.csrf}):c.json({error:'Not signed in.'},401);});
- app.get('/api/v1/state',async c=>c.json({...await service.snapshot({projectId:c.req.query('projectId'),taskId:c.req.query('taskId')}),...(config.mentatSessionFile?{mentatSessionMonitoring:true as const}:{})}));
- app.get('/api/v1/mentat-session',async c=>c.json(await monitor.snapshot()));
- app.get('/api/v1/mentat-session/:resource',async c=>{const resource=c.req.param('resource'), snapshot=c.req.query('snapshot'), rawOffset=c.req.query('offset') ?? '0';if(!['jobs','findings','evidence'].includes(resource) || !snapshot || !/^(0|[1-9][0-9]*)$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) return c.json({error:'Invalid Mentat page request.'},400);const page=await monitor.page(resource as MentatResource,snapshot,Number(rawOffset));return page==='unavailable'?c.json({error:'Mentat session monitoring is unavailable.'},503):page?c.json(page):c.json({error:MENTAT_SNAPSHOT_RESET},409);});
+ app.get('/api/v1/state',async c=>c.json(await service.snapshot({projectId:c.req.query('projectId'),taskId:c.req.query('taskId')})));
  app.get('/api/v1/events',c=>{
   let unsubscribe:(()=>void)|undefined, unsubscribeRun:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
   let closeStream=()=>{};
@@ -149,6 +152,17 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/cohorts/:id',async c=>c.json(await service.getCohort(cohortParam(c))));
  app.post('/api/v1/cohorts/:id/start',async c=>{const cohortId=cohortParam(c);return c.json(await service.startCohort(cohortId,await body<Parameters<typeof service.startCohort>[1]>(c,cohortStartBody(cohortId))),202);});
  app.post('/api/v1/exports',async c=>{const result=await service.exportEvidence(await body<Parameters<typeof service.exportEvidence>[0]>(c,exportSourceSchema));return c.json({downloadUrl:await publishExport(result.exportId,result.path),verify:result.verify},201);});
+ // M9 autonomy. The mutations are session- and CSRF-checked by the middleware above, like every /api route.
+ app.get('/api/v1/projects/:id/autonomy',async c=>c.json(await service.listAutonomy(c.req.param('id'))));
+ app.post('/api/v1/projects/:id/autonomy/init',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<Parameters<typeof service.initAutonomy>[1]>(c,autonomyInitParamsSchema.omit({repo:true})):{};return c.json(await service.initAutonomy(c.req.param('id'),input));});
+ app.post('/api/v1/projects/:id/autonomy/runs',async c=>c.json(await service.startAutonomy(c.req.param('id'),await body<Parameters<typeof service.startAutonomy>[1]>(c,autonomyStartBody)),202));
+ app.get('/api/v1/autonomy/runs/:id',async c=>c.json(await service.getAutonomy(autonomyRunParam(c))));
+ // The log is paged by byte offset, as the audit log is.
+ app.get('/api/v1/autonomy/runs/:id/log',async c=>{const raw=c.req.query('after');if(raw!==undefined&&(!/^(0|[1-9][0-9]{0,15})$/.test(raw)||!Number.isSafeInteger(Number(raw))))throw new ServiceError('Provide a valid log offset.');return c.json(await service.autonomyLog(autonomyRunParam(c),raw===undefined?undefined:Number(raw)));});
+ app.post('/api/v1/autonomy/runs/:id/cancel',async c=>c.json(await service.cancelAutonomy(autonomyRunParam(c))));
+ app.get('/api/v1/projects/:id/autonomy/sessions/:sid',async c=>c.json(await service.getAutonomySession(c.req.param('id'),sessionParam(c))));
+ app.get('/api/v1/projects/:id/autonomy/sessions/:sid/records',async c=>{const resource=c.req.query('resource') ?? '', rawOffset=c.req.query('offset') ?? '0', rawRevision=c.req.query('revision');const count=(raw:string)=>/^(0|[1-9][0-9]*)$/.test(raw) && Number.isSafeInteger(Number(raw));if(!autonomyTabs.includes(resource) || !count(rawOffset) || (rawRevision!==undefined && !count(rawRevision)))throw new ServiceError('Provide a valid records request.');return c.json(await service.autonomyRecords(c.req.param('id'),sessionParam(c),{resource,offset:Number(rawOffset),revision:rawRevision===undefined?undefined:Number(rawRevision)}));});
+ app.post('/api/v1/projects/:id/autonomy/sessions/:sid/feedback',async c=>c.json(await service.autonomyFeedback(c.req.param('id'),sessionParam(c),await body<Parameters<typeof service.autonomyFeedback>[2]>(c,autonomyFeedbackParamsSchema.omit({repo:true,sessionId:true})))));
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{

@@ -8,10 +8,12 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
 from . import autonomy_private_merge
+from .autonomy_state import Store
 from .colima import CONTEXT, RunnerError
 from .project import safe_relative_path
 
@@ -26,6 +28,27 @@ def workspace_state_path(repo: Path, state_root: Path) -> Path:
     return (
         root / "workspaces" / hashlib.sha256(str(repo.resolve()).encode()).hexdigest() / "state.db"
     )
+
+
+def private_directory(path: Path) -> Path:
+    """Create a directory only the operator can access, and refuse one that is shared."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("trial state must be owned by the operator and inaccessible to other users")
+    return path
+
+
+def private_store(state: Path, repo: Path) -> Store:
+    path = workspace_state_path(repo, state)
+    root = Path(state).expanduser().resolve()
+    for directory in (root, path.parent.parent, path.parent):
+        private_directory(directory)
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("unsafe trial database")
+    return Store(path)
 
 
 def workspace_config(repo: Path, model: str) -> dict:

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, FolderGit2, GitCompare, Grid3x3, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
+import { Activity, ArrowRight, Bell, Bot, ClipboardCheck, FileCheck, FolderGit2, GitCompare, Grid3x3, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
 import type { AuditList, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
@@ -9,6 +9,7 @@ import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
 import { RunView } from './AuditRun';
 import { Cohort, EvidenceExport } from './Cohort';
+import { Autonomy } from './Autonomy';
 import { ResultsView, type QuestionAnswerRequest, type RuleDecisionRequest } from './AuditResults';
 import { ScopeView, WorkspaceView } from './WorkspaceScope';
 import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
@@ -20,6 +21,7 @@ const views = [
  ['run', 'Run', Play],
  ['results', 'Results', Table2],
  ['cohort', 'Cohort', Grid3x3],
+ ['autonomy', 'Autonomy', Bot],
  ['operations', 'Operations', Activity],
  ['contract', 'Contract', ClipboardCheck],
  ['assurance', 'Assurance', FileCheck],
@@ -158,13 +160,14 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
   <section className="console-content" aria-labelledby="console-view-title">
    <div className="console-view-header">
     <h2 id="console-view-title">{viewTitle}</h2>
-    {view !== 'contract' && view !== 'requirements' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
+    {view !== 'contract' && view !== 'requirements' && view !== 'autonomy' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
      <TaskPicker projectId={project.id} tasks={tasks} view={view} taskId={taskId} fixture={!!fixture}/>
     </label>}
    </div>
    <ErrorNotice error={error}/>
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
    {exchangeViews.includes(view) && <ExchangeViews view={view} project={project} href={taskHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
+   {view === 'autonomy' && <Autonomy projectId={project.id} readOnly={readOnly}/>}
    {view === 'operations' && (task ? <>
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="controls" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
     <LogDisclosure key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/>

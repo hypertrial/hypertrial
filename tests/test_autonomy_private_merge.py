@@ -582,22 +582,27 @@ def test_cli_init_explicit_private_policy(remote, tmp_path):
     # `mentat image build --pin` writes the pinned runner image before init; init keeps an existing file.
     (remote.repo / ".mentat" / "workspace.json").write_text(
         json.dumps(pinned(default_config(remote.repo)), indent=2) + "\n")
+    # A separate state root: the Remote fixture's Store already owns tmp_path / "state" with a non-0700 mode.
+    state = tmp_path / "cli-state"
     result = CliRunner().invoke(
         app,
         [
             "--state",
-            str(tmp_path / "state"),
+            str(state),
+            "autonomy",
             "init",
             "--repo",
             str(remote.repo),
             "--merge-policy",
             "controller-private",
+            "--json",
         ],
     )
     assert result.exit_code == 0, result.output
-    value = json.loads(result.output)
-    assert value["local_policy"]["merge_policy"] == remote.policy
-    assert value["local_policy"]["schema_version"] == 4
+    assert json.loads(result.output)["policy"]["mergePolicy"] == "controller-private"
+    pinned_policy = json.loads(state_path(remote.repo, state).with_name("policy.json").read_text())
+    assert pinned_policy["merge_policy"] == remote.policy
+    assert pinned_policy["schema_version"] == 4
     assert not remote.pushes
 
 

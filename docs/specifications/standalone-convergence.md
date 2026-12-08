@@ -24,7 +24,7 @@ A standalone run has converged when all six hold:
 6. The report records the findings: bugs, questions and gaps.
 
 A durable status of `blocked` is acceptable under items 4 and 5. `blocked` means
-unresolved work or gaps ([integration-v1](../integration-v1.md)), a reviewer
+unresolved work or gaps ([autonomy](../autonomy.md)), a reviewer
 deferral that nominates a defect stays recorded by design
 ([formal gaps decision](../decisions/formal-gaps-are-recorded-not-deferred.md)),
 and the report and exit code treat `blocked` and `completed` alike. The owner

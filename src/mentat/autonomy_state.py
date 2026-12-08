@@ -1158,10 +1158,13 @@ class Store:
 
     @staticmethod
     def _recover(db: sqlite3.Connection, session_id: str, now: float, max_attempts: int, *, all_leases: bool = False) -> int:
+        """Requeue the running jobs whose leases expired, or all of them when the owner stopped the session. An expired
+        attempt counts against max_attempts; a stopped one is refunded, so a stop never fails a job."""
         rows = db.execute("SELECT id, attempt FROM jobs WHERE session_id=? AND status='running' AND (lease_until<=? OR ?)", (session_id, now, all_leases)).fetchall()
         for row in rows:
-            status = "failed" if row["attempt"] >= max_attempts else "queued"
-            db.execute("UPDATE jobs SET status=?, worker_id=NULL, lease_token=NULL, lease_until=NULL WHERE id=?", (status, row["id"]))
+            status = "queued" if all_leases or row["attempt"] < max_attempts else "failed"
+            refund = 1 if all_leases else 0
+            db.execute("UPDATE jobs SET status=?, attempt=attempt-?, worker_id=NULL, lease_token=NULL, lease_until=NULL WHERE id=?", (status, refund, row["id"]))
             Store._event(db, session_id, "job_lease_expired", {"job_id": row["id"], "attempt": row["attempt"], "status": status, "now": now})
         return len(rows)
 
@@ -1342,6 +1345,8 @@ class Store:
                 raise ValueError("invalidated session cannot be resumed")
             if status == "running" and session["status"] != "running":
                 raise ValueError("use resume_session to start a new run")
+            if status == "paused":  # a paused session has no worker left: its running jobs requeue, as for an expired lease
+                self._recover(db, session_id, _time(time.time()), _job_attempt_limit(session), all_leases=True)
             db.execute("UPDATE sessions SET status=? WHERE id=?", (status, session_id))
             self._event(db, session_id, "session_status", {"status": status})
             db.commit()
@@ -1399,10 +1404,6 @@ class Store:
             if row is None:
                 raise ValueError("no session")
             return str(row[0])
-
-    def integration_store_id(self) -> str:
-        with self._integration_connect() as db:
-            return str(db.execute("SELECT id FROM integration_identity").fetchone()[0])
 
     def integration_snapshot(self, session_id: str, *, deadline: float | None = None) -> dict:
         """Capture bounded raw rows atomically; decode only after releasing the reader."""
@@ -1474,17 +1475,6 @@ class Store:
         check_deadline()
         return result
 
-    def integration_changes(self, session_id: str, after: int, limit: int) -> tuple[int, list[dict], bool]:
-        with self._integration_connect() as db:
-            db.execute("BEGIN")
-            self._session(db, session_id)
-            high = db.execute("SELECT coalesce(max(seq),0) FROM events WHERE session_id=?", (session_id,)).fetchone()[0]
-            if after > high:
-                raise ValueError("cursor ahead")
-            rows = db.execute("SELECT seq,kind FROM events WHERE session_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?", (session_id, after, high, limit + 1)).fetchall()
-            db.commit()
-            return high, [dict(row) for row in rows[:limit]], len(rows) > limit
-
     def integration_control(self, session_id: str, request_id: str, action: str, payload: dict, generation: str | None, *, active: bool) -> tuple[dict, bool]:
         """Persist an idempotent receipt and its corresponding event together."""
         digest = hashlib.sha256(_json({"action": action, "payload": payload}).encode()).hexdigest()
@@ -1496,7 +1486,7 @@ class Store:
                     raise ValueError("control conflict")
                 return json.loads(old["receipt"]), False
             session = self._session(db, session_id)
-            if session["status"] == "invalidated" or (action == "stop" and (not active or session["status"] != "running")):
+            if session["status"] in ("completed", "invalidated") or (action == "stop" and (not active or session["status"] != "running")):
                 raise ValueError("control unavailable")
             if db.execute("SELECT count(*) FROM integration_receipts WHERE session_id=?", (session_id,)).fetchone()[0] >= 1000:
                 raise ValueError("control capacity")
@@ -1553,6 +1543,13 @@ class Store:
             session = dict(self._session(db, session_id))
             session["policy"] = json.loads(session["policy"])
             return session
+
+    def sessions(self, limit: int = 100) -> list[dict]:
+        """The newest sessions first: their metadata without the policy or the ledger history."""
+        with self._connect() as db:
+            rows = db.execute("SELECT id, status, repo, base, head, started_at, deadline FROM sessions "
+                              "ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(row) for row in rows]
 
     def pending_feedback(self, session_id: str, limit: int = 100) -> list[dict]:
         """Read a bounded batch of feedback without a durable acknowledgement."""

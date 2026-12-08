@@ -9,7 +9,7 @@ async function main(configPath: string | undefined) {
   if (!configPath) throw new Error('Usage: main.ts <config.json>');
   const config = loadConfig(configPath);
   // Refuses here when another Duke holds the data directory.
-  const instance = createApp({ dataDir: config.dataDir, origin: config.origin, host: config.host, mentatBin: config.mentatBin, mentatSessionFile: config.mentatSessionFile });
+  const instance = createApp({ dataDir: config.dataDir, origin: config.origin, host: config.host, mentatBin: config.mentatBin });
   let server: ReturnType<typeof serve> | undefined, launch: LaunchSocket | undefined;
   const shutdown = () => new Promise<void>(resolve => { instance.close(); if (server) server.close(() => resolve()); else resolve(); });
   // The socket closes and unlinks before the process exits.

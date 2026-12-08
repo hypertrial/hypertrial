@@ -35,7 +35,7 @@ GET `/projects/:id/requirements?base=...` projects the committed `.mentat/fas.js
 
 GET `/tasks/:id/evidence` projects the current task's exact validated Mentat run. It exposes bounded provenance such as artifact names and recorded tool versions. Per-method details absent from the producer remain unreported. The browser can inspect the recorded export separately. `TaskDetail.runHistory` records runs Duke observed, preserving exact revision and historical acceptance independently of current eligibility. Errors are `{error:string}` with meaningful HTTP status.
 
-Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.verify`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `campaign.get`, `cohort.import`, `cohort.start`, `cohort.get`, `cohort.list`, `queue.list`, `settings.setApiKey` and `settings.clearApiKey`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
+Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.verify`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `campaign.get`, `cohort.import`, `cohort.start`, `cohort.get`, `cohort.list`, `queue.list`, `settings.setApiKey`, `settings.clearApiKey`, `autonomy.init`, `autonomy.run`, `autonomy.resume`, `autonomy.get`, `autonomy.events`, `autonomy.log`, `autonomy.cancel`, `autonomy.list`, `autonomy.status`, `autonomy.records` and `autonomy.feedback`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
 
 The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
 
@@ -98,11 +98,22 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | cohort.start | `{cohortId,backend,seconds?,costCap?}` | cohort (M8) |
 | cohort.get | `{cohortId}` | cohort (M8) |
 | cohort.list | `{workspaceId}` | `{cohorts:[{cohortId,createdAt,status,cases}]}`, newest first (M8) |
+| autonomy.init | `{repo,mergePolicy?,trustConfiguredChecks?}` | `{repo,configCommitted,policy}` (M9) |
+| autonomy.run | `{runId,repo,backend,seconds?,costCap?,specSurface?}` | run snapshot (M9) |
+| autonomy.resume | `{runId,repo,sessionId,backend,seconds?,costCap?}` | run snapshot (M9) |
+| autonomy.get | `{runId}` | run snapshot (M9) |
+| autonomy.events | `{runId,after?,limit?}` | `{events,next,done}` (M9) |
+| autonomy.log | `{runId,after?,limit?}` | `{text,next,size,done}` (M9) |
+| autonomy.cancel | `{runId}` | run snapshot (M9) |
+| autonomy.list | `{repo}` | `{initialized,configCommitted,runs,sessions}` (M9) |
+| autonomy.status | `{repo,sessionId}` | session status, counts, blockers, publications and merges (M9) |
+| autonomy.records | `{repo,sessionId,resource,offset?,limit?,revision?}` | `{resource,offset,total,next,revision,items}` (M9) |
+| autonomy.feedback | `{repo,sessionId,requestId,message}` | `{status,seq}` (M9) |
 | queue.list | none | `{entries}` |
 | settings.setApiKey | `{key}` | `{set,last4}` |
 | settings.clearApiKey | none | `{set:false,last4:null}` |
 
-The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1, H1, H2, H3 and M8 amendments.
+The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1, H1, H2, H3, M8 and M9 amendments.
 
 Decision kinds: `contract.approval` takes repository scope and chooses `approve`; `acceptance` takes candidate scope and `runId` and chooses `accept`; `review` takes candidate scope, `runId`, `action` and `reason`, and chooses `reject`, `defer` or `resume`. Reject and defer need a nonblank reason of at most 2000 characters. Mentat's decision journal is the authority for approval, acceptance and review status. The H3 kind `intent.answers` takes `auditId`, `questionId` and `reason`, and chooses `answer`.
 
@@ -113,29 +124,6 @@ Errors from Mentat are classified as follows. Definite refusals (`invalid_reques
 Operation status is `running|completed|failed|incomplete|cancel_requested|interrupted|canceled`. A completed verification with an evidenced violation is an operation `completed` with assurance `fail`, not an infrastructure failure. A cancellation not known to have stopped all checks cannot become `canceled`. `operation.updated` notification params are the operation snapshot. Decision tokens are single-use and owned by Mentat. Native human provenance is `duke_local_operator`; it is a local authenticated-session assertion, not cryptographic proof of human identity.
 
 Duke requires a protocol 2 `initialize` response whose `mentat.version`, `mentat.packageDigest` and `mentat.codex` equal the identity Duke expects. That identity is the in-tree build's `mentat --version --json`: in an installed pair, `<env>/src/.venv/bin/mentat`; in a source checkout, the repository's `.venv`. Any mismatch stops the bridge before Duke calls another method.
-
-## Mentat session monitoring
-
-An operator can set `mentatSessionFile` in `config.json` to the absolute path of a
-private rendezvous file created by a separately launched Mentat integration
-server. Its parent must be a canonical owner-only 0700 directory beneath trusted
-ancestors; the file must be a caller-owned, single-link 0600 regular file. Duke
-revalidates it for every request and connects only to the literal IPv4 loopback
-origin recorded there. The capability and local path are never returned to the
-browser. Duke does not launch or control that server.
-
-Authenticated, no-store `GET /api/v1/mentat-session` returns an available
-session and an expiring snapshot ID, or a sanitized unavailable/not-configured
-status. `GET /api/v1/mentat-session/{jobs|findings|evidence}?snapshot=ID&offset=0`
-returns at most 25 projected items from that snapshot. A 409 means the client
-must acquire a fresh snapshot and reset pagination. Duke keeps the first
-page’s snapshot ID, summary, and counts when displaying later pages. Returning
-to the first page uses the latest snapshot. Unknown or expired snapshots and changed server
-generations require a reset. These projections contain only
-allowlisted fields. Evidence shows the status recorded by Mentat, and Duke
-labels source-proof qualification details as unavailable in this view.
-Upstream omissions are also shown.
-`GET /api/v1/state` includes `mentatSessionMonitoring: true` only when configured.
 
 ### Recorded evidence inspection
 
@@ -239,3 +227,41 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 | `POST /api/v1/exports` with `{campaignId}` or `{cohortId}` | `evidence.export` into `dataDir/exports/<exportId>`, then `evidence.verify` | 201, returning `{downloadUrl, verify}`. Reuses the tar and download code of the contract-run export. |
 
 Cohorts are read from Mentat on every request. Duke stores no cohort records.
+
+## Autonomy sessions (M9)
+
+Every mutation below needs the session and `X-CSRF-Token`. Each route calls the bridge method of the same purpose, whose shape is in `docs/specifications/duke-bridge-v2.md` (M9 amendment). Duke resolves `repo` from the project's `path`, so the browser never sends a path. IDs are checked against `^[a-f0-9]{32}$`.
+
+| Route | Bridge | Notes |
+| --- | --- | --- |
+| `GET /api/v1/projects/:id/autonomy` | `autonomy.list` | |
+| `POST /api/v1/projects/:id/autonomy/init {mergePolicy?, trustConfiguredChecks?}` | `autonomy.init` | |
+| `POST /api/v1/projects/:id/autonomy/runs {runId, backend, seconds?, costCap?, sessionId?}` | `autonomy.run`, or `autonomy.resume` when `sessionId` is present | 202. The browser names the run, so a retry replays. |
+| `GET /api/v1/autonomy/runs/:id`, `GET …/:id/log?after=`, `POST …/:id/cancel` | `autonomy.get`, `autonomy.log`, `autonomy.cancel` | `after` is checked as on the audit log route |
+| `GET /api/v1/projects/:id/autonomy/sessions/:sid` | `autonomy.status` | |
+| `GET …/sessions/:sid/records?resource=&offset=&revision=` | `autonomy.records` | A Mentat `conflict` maps to 409 |
+| `POST …/sessions/:sid/feedback {requestId, message}` | `autonomy.feedback` | |
+| `GET /api/v1/events` (amended) | | Adds `event: autonomy`, carrying the `autonomy.updated` params with `repo` replaced by `projectId` |
+
+**Service.** `DukeService` subscribes to `autonomy.updated`, maps `repo` to the project and fans out through `subscribeRun('autonomy', …)`. It stores nothing in SQLite: every value is read from Mentat. The records endpoint is paged by ledger `revision`. A changed revision is a 409, and the view resets to the first page.
+
+**Contracts.** The run snapshot, list, status, records page, feedback result and `autonomyUpdatedSchema` are schemas. Record items keep only `id`, `unavailable_fields` and the bounded strings `status`, `freshness`, `summary`, `statement`, `role`, `loop`, `severity`, `method` and `reason`. Duke omits `decisions`, so its tabs are not confused with journal decisions.
+
+**Views.** `Autonomy.tsx` holds the view, and its `.autonomy-*` rules live in `autonomy.css`. `ProjectPanel` lists it as a project view, not an exchange view. The copy is Chicago title case, and every state names its next action.
+
+| State | Copy and action |
+| --- | --- |
+| Not initialized | "Autonomy Not Initialized". The **Merge Policy** select (GitHub Protected, Controller Private), the **Trust Configured Checks** checkbox, then **Initialize Autonomy** |
+| Configuration not committed | "Commit the Autonomy Configuration". "Mentat wrote .mentat/workspace.json. Review and commit it in the repository, then start a session." **Check Again** |
+| Ready, no session | Run settings with time limits of 30, 60 and 120 minutes. **Start Session** |
+| Queued | "Queued: Position N. Waiting for the runner." **Cancel Run** |
+| Running | The meter, the job table and the log. "Stopping pauses the session; you can resume it." **Stop Session** |
+| Stopping | "Stopping agents and containers…" |
+| Paused | "Session Paused", with the stop note. **Resume Session** and **Start New Session** |
+| Blocked | "Session Blocked", with each `blockedBy` reason in words. A feedback field, **Send Feedback**, **Resume Session** and **Start New Session** |
+| Completed | "Session Completed". "Pull Request Opened" with its link, or "Publication Unconfirmed: Check the Pull Request on GitHub", and "Merged" where a merge succeeded. **Start New Session** |
+| Invalidated | "Session Invalidated: The Source or Policy Changed". **Start New Session** |
+| Run failed | "Run Failed" and the `error`. **Start New Session** or **Resume Session**, whichever the error names |
+| Interrupted | "Mentat Stopped Unexpectedly. Resume the Session." **Resume Session** |
+
+Feedback is also offered while a run is Running or Paused. The records tabs are Claims, Requirements, Findings, Evidence, Jobs and Inventory, 25 per page, with **Previous** and **Next**.

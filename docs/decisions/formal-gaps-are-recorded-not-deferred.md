@@ -18,7 +18,7 @@ In trial runs on a small web application, review agents deferred because the app
 
 ## What does not change
 
-- A test pass or an accepted review never proves a claim. The integration contract in `docs/integration-v1.md` is unchanged, including "A test pass or accepted review is never proof" and "blocked means unresolved work/gaps".
+- A test pass or an accepted review never proves a claim. A `blocked` session means unresolved work or gaps.
 - The session still ends `blocked` while any claim is unresolved, any gap finding remains, or any job failed. The choice of status and its timing are unchanged.
 - Hosted reviewer prompts and publication are unchanged; only the checkpoint gains `blocked_by`, for all sessions. Hosted reviewer prompts are byte-identical to 091fe28 for every kind, so a reviewer deferral on an unproved claim still stops acceptance and publication there.
 - The reviewer note is scoped to the review kinds listed above. Read-only Audit gives `generate_verification` its own instructions for reporting claim proof gaps. `review_base` and `review_cohort` are payload fields.
