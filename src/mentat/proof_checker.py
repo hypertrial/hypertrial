@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from uuid import uuid4
@@ -41,7 +42,7 @@ _CLEANUP = "Protected proof checker cleanup did not complete"
 _STEP = 'tar -x -o -f - -C /work || exit 125; "$@" >out 2>err; echo $? >code; tar -cf - code out err'
 OPERATION_LABEL = "org.hypertrial.mentat.proof_operation"  # names the proof operation whose step containers these are
 # The proof operation running on this thread: its ID labels each step container, and its checkpoint is run before each step.
-_OPERATION = ContextVar("proof_operation", default=None)
+_OPERATION: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar("proof_operation", default=None)
 
 
 class Cancelled(BaseException):
