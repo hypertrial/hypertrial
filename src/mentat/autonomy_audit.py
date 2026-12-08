@@ -62,15 +62,15 @@ def enabled(controller: Any, payload: dict) -> bool:
     return configured_checks_enabled(controller, payload) and not payload.get("source_cycle_id")
 
 
-def blocked_cycle_fences(controller: Any, payload: dict, head: str) -> bool:
-    """The job's source cycle is blocked and fenced this head; a blocked cycle is terminal, so its checkpoint still gets checks."""
-    cycle = payload.get("source_cycle_id")
-    return bool(cycle) and controller.store.source_head_fence_owner(controller.session_id, head) == cycle and controller.store.source_cycle_blocked(controller.session_id, cycle)
-
-
 def checks_admitted(controller: Any, payload: dict, head: str) -> bool:
-    """Whether an early stop by this job may queue configured checks on this checkpoint head."""
-    return configured_checks_enabled(controller, payload) and (not payload.get("source_cycle_id") or blocked_cycle_fences(controller, payload, head))
+    """Whether an early stop by this job may queue configured checks on this checkpoint head. An unfenced head
+    admits only a job without a source cycle; a fenced head admits checks only when a blocked cycle fenced it."""
+    if not configured_checks_enabled(controller, payload):
+        return False
+    owner = controller.store.source_head_fence_owner(controller.session_id, head)
+    if owner is None:
+        return not payload.get("source_cycle_id")
+    return controller.store.source_cycle_blocked(controller.session_id, owner)
 
 
 def latest_checkpoint(snapshot: dict) -> dict | None:
@@ -615,6 +615,15 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
         return
     head = checkpoint["head"]
     if not checks_admitted(controller, job["payload"], head):
+        cycle = job["payload"].get("source_cycle_id")
+        if cycle is None or controller.store.source_cycle_blocked(controller.session_id, cycle):  # an active cycle ends itself
+            gap = digest({"head": head, "record": "mapping-refused"})
+            if not any(finding["id"] == gap for finding in snapshot["findings"]):
+                summary = (f"The latest accepted specification checkpoint {head} is not fenced by the blocked source correction"
+                           if cycle else f"The latest accepted specification checkpoint {head} is fenced by an unresolved source correction")
+                controller.store.put_record(controller.session_id, "finding", {
+                    "id": gap, "status": "inconclusive", "loop": "scl",
+                    "summary": summary + ", so no checks or verification were queued."})
         return
     if controller.store.verification_queued(controller.session_id, head):
         return  # the final path, or an earlier early stop, already verifies this checkpoint
