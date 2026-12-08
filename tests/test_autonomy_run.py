@@ -377,6 +377,45 @@ def test_worker_tasks_that_outlive_the_wait_are_reported_unconfirmed(tmp_path, m
     assert outcome == ("failed", 2, {"error": autonomy_run.UNCONFIRMED, "sessionStatus": "paused"})
 
 
+def test_cancel_before_a_resumed_run_adopts_its_session_still_pauses_it(tmp_path, monkeypatch):
+    """A cancel's SIGINT can land in Coordinator.run before it adopts the resumed session. The receipt names that session,
+    so the exit must still report it as paused."""
+    state, repo = tmp_path / "state", tmp_path / "repo"
+    state.mkdir()
+    repo.mkdir()
+    path = state / "autonomy" / "runs" / RID
+    path.mkdir(parents=True)
+    store = Store(state_path(repo, state))
+    session = store.new_session(str(repo), "base", "head", {}, 1, 5000)
+    store.session_status(session, "paused")
+    receipt = {"version": 1, "runId": RID, "repo": str(repo), "mode": "resume", "sessionId": session, "specSurface": None,
+               "seconds": 60, "backend": "codex", "costCap": None, "head": "head", "createdAt": "2026-12-08T09:00:00Z",
+               "queueSeq": 0, "status": "cancel_requested"}
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+
+    class InterruptedCoordinator:
+        def __init__(self, _repo, store, meter, worker, github, *, mapping_share_spent=None):
+            self.store, self.session_id, self.stop = store, None, threading.Event()
+
+        def run(self, *, resume=None, spec_surface=None):
+            raise KeyboardInterrupt  # the cancel lands before run() sets self.session_id
+
+        def wait_idle(self, timeout):
+            return True
+
+    monkeypatch.setattr(autonomy_run, "Coordinator", InterruptedCoordinator)
+    monkeypatch.setattr(autonomy_run, "DockerWorker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "GitHub", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "CodexAgent", lambda: None)
+    progress = audit_run.Progress(audit_run.Journal(path / "progress.jsonl"), receipt["seconds"])
+    try:
+        outcome = autonomy_run._session(state, path, receipt, progress)
+    finally:
+        progress.close()
+    assert outcome == ("canceled", 130, {"stop": "interrupted", "sessionStatus": "paused"})
+    assert store.session(session)["status"] == "paused"
+
+
 def test_active_lists_a_running_run(runs):
     runs.create(RID, "hang", seconds=60)
     wait_for(lambda: autonomy_run.get(runs.state, RID)["status"] == "running" and (runs.state / f"{RID}.grandchild").exists())
