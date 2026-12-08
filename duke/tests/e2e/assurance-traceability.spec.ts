@@ -58,6 +58,22 @@ test('history opens the selected historical evidence with its own scope and disc
   await expect(claim.getByText(/historical-report.json/)).toBeVisible();
 });
 
+test('TaskView has no Compare box or run-ID compare input, and EvidenceInspector is the only compare', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', request => requests.push(request.url()));
+  await setup(page);
+  await page.goto('/tasks/t1?tab=evidence');
+  const inspector = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Recorded Evidence', exact: true }) });
+  await expect(inspector).toBeVisible();
+  await expect(page.getByLabel('Compare with a run', { exact: true })).toHaveCount(0);
+  await expect(page.getByPlaceholder('Run ID', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Compare', exact: true })).toHaveCount(1);
+  await expect(inspector.getByRole('button', { name: 'Compare', exact: true })).toHaveCount(1);
+  await expect(inspector.getByLabel('Compare Recorded Runs', { exact: true })).toBeVisible();
+  // The route that served the old Compare box is gone; only the evidence compare is requested.
+  expect(requests.filter(url => /\/tasks\/t1\/compare(\?|$)/.test(url))).toEqual([]);
+});
+
 test('comparison pins both runs and shows mode and actual check verdicts', async ({ page }) => {
   await setup(page);
   await page.goto('/tasks/t1?tab=evidence');
