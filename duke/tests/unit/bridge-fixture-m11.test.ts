@@ -12,6 +12,7 @@ const SYSTEM_STATUS = {
   codex: { required: '0.174.0', found: '0.174.0', login: 'chatgpt', ready: true, detail: 'Codex is ready.', next: 'none' },
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
+  notionToken: { set: false, last4: null },
   queue: { length: 0 },
 };
 const PROOF_ID = (index: number) => index.toString(16).padStart(32, '0');
