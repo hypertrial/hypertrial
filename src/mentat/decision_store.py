@@ -82,7 +82,7 @@ def append(state: Path, entries: list[dict], *, kind: str, subject: dict, choice
     body = {"seq": chain.count + 1, "prev": chain.prev, "at": evidence.now(), "kind": kind,
             "subject": subject, "subjectDigest": digest(json_bytes(subject)), "choice": choice,
             "requestId": request_id, "actor": actor}
-    if kind in (decisions.REVIEW, decisions.RULE_DECISION):
+    if kind in decisions.REASON_KINDS:
         body["reason"] = "" if reason is None else reason
     line = json_bytes({**body, "digest": digest(json_bytes(body))})
     try:

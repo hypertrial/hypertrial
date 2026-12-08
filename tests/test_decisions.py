@@ -568,7 +568,7 @@ def test_tampered_new_entry_fails_closed_at_its_line(journal, make, edit):
         decisions.read(state)
 
 
-@pytest.mark.parametrize("kind", ["scopeApprovalEntry", "ruleDecisionEntry"])
+@pytest.mark.parametrize("kind", ["scopeApprovalEntry", "ruleDecisionEntry", "intentAnswerEntry"])
 def test_fixture_entries_verify_and_the_writer_reproduces_them(tmp_path, monkeypatch, kind):
     entry = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())["examples"][kind]
     assert decisions.parse(json_bytes(entry)) == entry
@@ -578,6 +578,128 @@ def test_fixture_entries_verify_and_the_writer_reproduces_them(tmp_path, monkeyp
         decision_store.append(state, [], kind=entry["kind"], subject=entry["subject"], choice=entry["choice"],
                               request_id=entry["requestId"], actor=entry["actor"], reason=entry.get("reason"))
     assert (state / "decisions" / decisions.JOURNAL).read_bytes() == json_bytes(entry)
+
+
+QUESTION = "Q-3f9a1c2b7d"
+REPORT = "f" * 64
+
+
+def _answer(state: Path, reason: str | None = "Yes.", *, audit: str = AUDIT, question: str = QUESTION,
+            request_id: str = "answer-1", report: str = REPORT) -> dict:
+    subject = {"auditId": audit, "questionId": question, "reportDigest": report}
+    return _record(state, kind=decisions.INTENT_ANSWER, subject=subject, choice="answer",
+                   request_id=request_id, reason=reason)
+
+
+def test_intent_answer_entry_has_its_exact_keys_and_chain(journal):
+    state, _ = journal
+    _answer(state, "Yes. A cancel that races a fill must leave the accepted quantity unchanged.")
+    _answer(state, "x" * 2000, question="Q-7c2e9d4a1b", request_id="answer-2")  # the limit itself is allowed
+    entries = decisions.read(state)
+    assert [entry["seq"] for entry in entries] == [1, 2, 3, 4, 5]
+    assert [entry["prev"] for entry in entries[1:]] == [entry["digest"] for entry in entries[:-1]]
+    answer = entries[3]
+    assert set(answer) == BASE_KEYS | {"reason"}
+    assert answer["choice"] == "answer"
+    assert answer["subject"] == {"auditId": AUDIT, "questionId": QUESTION, "reportDigest": REPORT}
+    assert answer["subjectDigest"] == digest(json_bytes(answer["subject"]))
+
+
+def test_second_answer_to_the_same_question_is_a_conflict(journal):
+    state, _ = journal
+    _answer(state)
+    with pytest.raises(DecisionError, match="Question already answered for this run") as refused:
+        _answer(state, "Changed.", request_id="answer-2", report="e" * 64)
+    assert refused.value.code == "conflict"
+    _answer(state, "Another question.", question="Q-7c2e9d4a1b", request_id="answer-3")
+    _answer(state, "Another run.", audit="a" * 32, request_id="answer-4")
+    assert [entry["seq"] for entry in decisions.read(state)] == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("reason", [None, "", "   \t", "x" * 2001, "bad\x00reason"],
+                         ids=["omitted", "empty", "blank", "too-long", "nul"])
+def test_intent_answer_without_a_valid_reason_is_refused(journal, reason):
+    state, _ = journal
+    with pytest.raises(DecisionError, match="invalid reason") as refused:
+        _answer(state, reason)
+    assert refused.value.code == "invalid_request"
+    assert len(decisions.read(state)) == 3
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        {"auditId": AUDIT, "questionId": QUESTION},
+        {"auditId": AUDIT, "questionId": "Q-3F9A1C2B7D", "reportDigest": REPORT},
+        {"auditId": AUDIT, "questionId": "Q-123", "reportDigest": REPORT},
+        {"auditId": "A" * 32, "questionId": QUESTION, "reportDigest": REPORT},
+        {"auditId": AUDIT, "questionId": QUESTION, "reportDigest": "F" * 64},
+        {"auditId": AUDIT, "questionId": QUESTION, "reportDigest": REPORT, "extra": 1},
+    ],
+    ids=["no-report-digest", "upper-case-question", "short-question", "bad-audit", "bad-digest", "extra-key"],
+)
+def test_intent_answer_subject_must_match_exactly(journal, subject):
+    state, _ = journal
+    with pytest.raises(DecisionError, match="invalid intent answer subject") as refused:
+        _record(state, kind=decisions.INTENT_ANSWER, subject=subject, choice="answer", request_id="answer-1",
+                reason="Yes.")
+    assert refused.value.code == "invalid_request"
+    assert len(decisions.read(state)) == 3
+
+
+def test_reader_refuses_a_second_answer_written_past_the_writer(journal):
+    state, path = journal
+    _answer(state)
+    line = _sealed(decisions.read(state), kind=decisions.INTENT_ANSWER,
+                   subject={"auditId": AUDIT, "questionId": QUESTION, "reportDigest": REPORT}, choice="answer",
+                   request_id="answer-2", reason="Again.")
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 5: Question already answered for this run$"):
+        decisions.read(state)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda entry: entry["subject"].__setitem__("reportDigest", "2" * 64),
+        lambda entry: entry["subject"].__setitem__("questionId", "Q-7c2e9d4a1b"),
+        lambda entry: entry.__setitem__("reason", "changed"),
+        lambda entry: entry.pop("reason"),
+        lambda entry: entry.__setitem__("choice", "approve"),
+    ],
+    ids=["report-digest", "question", "reason-changed", "reason-removed", "choice"],
+)
+def test_tampered_intent_answer_fails_closed_at_its_line(journal, edit):
+    state, path = journal
+    _answer(state)
+    lines = path.read_bytes().splitlines(keepends=True)
+    entry = decode_json(lines[3])
+    edit(entry)
+    path.write_bytes(b"".join([*lines[:3], json_bytes(entry)]))
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 4:"):
+        decisions.read(state)
+
+
+def test_intent_answer_identity_ignores_the_report_digest(journal):
+    state, _ = journal
+    _answer(state)
+    prior = decisions.find(decisions.read(state), "answer-1")
+    wanted = (decisions.INTENT_ANSWER, {"auditId": AUDIT, "questionId": QUESTION}, None, "answer", "Yes.")
+    assert decisions.subject_identity(prior["kind"], prior["subject"], prior["choice"], prior["reason"]) == wanted
+    assert decisions.subject_identity(decisions.INTENT_ANSWER, {**prior["subject"], "reportDigest": "e" * 64},
+                                      "answer", "Yes.") == wanted
+    assert decisions.subject_identity(decisions.INTENT_ANSWER, prior["subject"], "answer", "Other.") != wanted
+
+
+def test_decisions_verify_accepts_an_answer_and_fails_on_a_tampered_one(journal):
+    state, path = journal
+    _answer(state)
+    ok = CliRunner().invoke(cli.app, ["--state", str(state), "decisions", "verify", "--json"])
+    assert json.loads(ok.stdout)["status"] == "pass" and json.loads(ok.stdout)["entries"] == 4
+    path.write_bytes(path.read_bytes().replace(b'"Yes."', b'"No."'))
+    bad = CliRunner().invoke(cli.app, ["--state", str(state), "decisions", "verify", "--json"])
+    assert json.loads(bad.stdout)["status"] == "violation"
+    assert "entry 4" in json.loads(bad.stdout)["detail"]
 
 
 WRITERS ={"service", "decision_store", "bridge", "cli"}
