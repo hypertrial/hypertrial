@@ -54,7 +54,7 @@ _ALLOWED = {
     "evidence.compare": _SCOPE | {"before", "after"},
     "evidence.inspect": _SCOPE | {"runId", "revision", "contractDigest"},
     "evidence.compareScoped": {"repo", "before", "after", "acrossContracts"},
-    "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId"} | _TARGET_KEYS,
+    "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId", "questionId"} | _TARGET_KEYS,
     "decision.commit": {"token", "requestId"},
     "decision.get": {"requestId"},
     "decision.list": {"kind", "subjectDigest", "limit"},
@@ -64,15 +64,18 @@ _ALLOWED = {
     "scope.save": {"workspaceId", "summary", "plan", "manifest", "requirements"},
     "scope.draft": {"operationId", "workspaceId"}, "scope.dryRun": {"operationId", "workspaceId"},
     "scope.diff": {"workspaceId", "against"},
-    "audit.start": {"auditId", "workspaceId", "backend", "seconds", "costCap"}, "audit.get": {"auditId"},
+    "audit.start": {"auditId", "workspaceId", "backend", "seconds", "costCap", "againOf"}, "audit.get": {"auditId"},
     "audit.events": {"auditId", "after", "limit"}, "audit.log": {"auditId", "after", "limit"},
     "audit.cancel": {"auditId"}, "audit.result": {"auditId"}, "audit.list": {"workspaceId"},
+    "campaign.get": {"campaignId"},
     "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
 }
-# The keys of each S1 decision kind. reason is the only optional key.
-_S1_DECISION_KEYS = {
+# The keys of each decision kind that names a target. reason is optional, except for intent.answers, where the service
+# refuses a missing reason.
+_TARGET_DECISION_KEYS = {
     decisions.SCOPE_APPROVAL: {"kind", "workspaceId", "requestId"},
     decisions.RULE_DECISION: {"kind", "auditId", "obligationId", "action", "reason", "requestId"},
+    decisions.INTENT_ANSWER: {"kind", "auditId", "questionId", "reason", "requestId"},
 }
 METHODS = tuple(_ALLOWED)
 
@@ -212,12 +215,15 @@ class Bridge:
 
     def decision_prepare(self, params):
         kind = _string(params, "kind", maximum=32)
-        if kind in _S1_DECISION_KEYS:
-            keys = _S1_DECISION_KEYS[kind]
+        if kind in _TARGET_DECISION_KEYS:
+            keys = _TARGET_DECISION_KEYS[kind]
             if set(params) - keys or keys - {"reason"} - set(params):
                 raise ValueError("Unexpected method parameters")
             if kind == decisions.SCOPE_APPROVAL:
                 target = {"workspaceId": _string(params, "workspaceId", maximum=64)}
+            elif kind == decisions.INTENT_ANSWER:
+                target = {"auditId": _string(params, "auditId", maximum=64),
+                          "questionId": _string(params, "questionId", maximum=16)}
             else:
                 target = {"auditId": _string(params, "auditId", maximum=64),
                           "obligationId": _string(params, "obligationId", maximum=256)}
@@ -645,10 +651,13 @@ class Bridge:
             return service.scope_diff(self.state_directory(), _string(params, "workspaceId", maximum=64),
                                       _string(params, "against", maximum=16))
         if method == "audit.start":
+            again_of = _string(params, "againOf", maximum=64) if "againOf" in params else None
             return service.audit_start(self.state_directory(), _string(params, "auditId", maximum=64),
-                                       _string(params, "workspaceId", maximum=64), params.get("seconds", 1800),
+                                       _string(params, "workspaceId", maximum=64), params.get("seconds"),
                                        backend=params.get("backend"), cost_cap=params.get("costCap"),
-                                       runner_guard=self.audit_guard)
+                                       again_of=again_of, runner_guard=self.audit_guard)
+        if method == "campaign.get":
+            return service.campaign_get(self.state_directory(), _string(params, "campaignId", maximum=64))
         if method == "audit.list":
             return {"audits": service.audit_list(self.state_directory(), _string(params, "workspaceId", maximum=64))}
         if method == "audit.get":

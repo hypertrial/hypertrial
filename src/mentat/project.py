@@ -58,6 +58,7 @@ VERIFIER_MODULES = (
     "autonomy_config",
     "autonomy_snapshot",
     "bridge",
+    "campaign",
     "canonical",
     "check_discovery",
     "claims",
