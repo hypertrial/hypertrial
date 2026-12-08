@@ -50,7 +50,8 @@ describe('local API',()=>{
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
     const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     // The fake records its argv and refuses any flag the doctor does not accept.
-    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\n${identityProbe()}printf '%s\\n' "$@" > '${args}'\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
+    // The eager bridge connection runs the same binary, so only a doctor run records its argv.
+    const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\n${identityProbe()}case " $* " in *" doctor "*) printf '%s\\n' "$@" > '${args}';; esac\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const report={schema_version:2,status:'pass',repo,base,contract_digest:digest,runtime:{},tools:{}};
@@ -73,7 +74,8 @@ const { writeFileSync } = require('node:fs');
 const marker = ${JSON.stringify(marker)};
 if (process.argv.includes('--version')) { console.log(${JSON.stringify(JSON.stringify(expectedMentatPin()))}); process.exit(0); }
 process.on('SIGINT', () => { writeFileSync(marker, 'interrupted'); process.exit(130); });
-writeFileSync(marker, 'started');
+// The eager bridge connection runs this binary too; only the doctor run is marked.
+if (process.argv.includes('doctor')) writeFileSync(marker, 'started');
 setInterval(() => {}, 1000);
 `,{mode:0o700});
     const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
@@ -90,7 +92,8 @@ setInterval(() => {}, 1000);
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), repo=temp();
     const project={id:'p',path:repo,baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     const other={...expectedMentatPin(),packageDigest:'c'.repeat(64)};
-    writeFileSync(bin,`#!/bin/sh\nif [ "$1" = --version ]; then printf '%s' '${JSON.stringify(other)}'; exit 0; fi\nprintf run > '${args}'\nprintf '{}'\n`);chmodSync(bin,0o700);
+    // The eager bridge connection runs the same binary as `bridge --stdio`; only a doctor run is recorded.
+    writeFileSync(bin,`#!/bin/sh\nif [ "$1" = --version ]; then printf '%s' '${JSON.stringify(other)}'; exit 0; fi\ncase " $* " in *" doctor "*) printf run > '${args}';; esac\nprintf '{}'\n`);chmodSync(bin,0o700);
     const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
@@ -291,7 +294,7 @@ setInterval(() => {}, 1000);
 // Setup routes stand in for the paired bridge: each test answers the methods it exercises and fails on any other.
 const bridgeAnswers=(service:DukeService,answer:(method:string,params:any)=>unknown)=>vi.spyOn((service as any).bridge as {call(method:string,params:any):unknown},'call').mockImplementation(async(method:string,params:any)=>answer(method,params));
 const runnerStatus={state:'running',mounts:'unshared',resources:{cpu:4,memory:8,disk:60},versions:{colima:'0.10.3',docker:'29.5.2',buildx:'0.36.1'},detail:'Runner is running.',next:'none'};
-const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus};
+const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus,apiKey:{set:false,last4:null},queue:{length:0}};
 describe('Setup routes',()=>{
   it('serves system status behind the session and probes the bridge at most once per five seconds',async()=>{
     const {server,req}=setup(); try {
@@ -439,8 +442,8 @@ describe('S1 exchange routes',()=>{
   const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId='9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b';
   const scopeForm={summary:'Exchange order book',plan:[['sh','scripts/run-suite.sh']],manifest:{version:1,notes_path:'openspec/specs/exchange/spec.md',components:[{id:'engine',paths:['src/engine.rs']}],obligations:[]},requirements:[]};
   const withProject=(service:DukeService)=>service.put('project','p',{id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
-  const queued=(id:string,seconds=1800)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)}});
-  const mutations:[string,string][]=[['/api/v1/projects/p/workspace',JSON.stringify({template:'rust'})],[`/api/v1/workspaces/${workspaceId}/scope`,JSON.stringify(scopeForm)],[`/api/v1/workspaces/${workspaceId}/scope/draft`,''],[`/api/v1/workspaces/${workspaceId}/scope/dry-run`,''],['/api/v1/audits',JSON.stringify({workspaceId})],[`/api/v1/audits/${auditId}/cancel`,'']];
+  const queued=(id:string,seconds=1800)=>({auditId:id,workspaceId,status:'queued',createdAt:'2026-12-07T09:30:00+00:00',seconds,backend:'codex',costCap:null,phase:'waiting_for_runner',jobs:[],usage:null,approval:{requestId:'scope-approval-1',entryDigest:'a'.repeat(64),subjectDigest:'b'.repeat(64)}});
+  const mutations:[string,string][]=[['/api/v1/projects/p/workspace',JSON.stringify({template:'rust'})],[`/api/v1/workspaces/${workspaceId}/scope`,JSON.stringify(scopeForm)],[`/api/v1/workspaces/${workspaceId}/scope/draft`,''],[`/api/v1/workspaces/${workspaceId}/scope/dry-run`,''],['/api/v1/audits',JSON.stringify({auditId,workspaceId,backend:'codex'})],[`/api/v1/audits/${auditId}/cancel`,'']];
   it('requires the session, CSRF and an exact origin on every S1 route',async()=>{
     const {server,req}=setup(); try {
       withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
@@ -450,7 +453,7 @@ describe('S1 exchange routes',()=>{
         expect((await req(path,{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body})).status,path).toBe(403);
         expect((await req(path,{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf,'content-type':'application/json'},body})).status,path).toBe(403);
       }
-      for(const path of ['/api/v1/projects/p/workspace',`/api/v1/workspaces/${workspaceId}/scope`,`/api/v1/workspaces/${workspaceId}/audits`,`/api/v1/audits/${auditId}`,`/api/v1/audits/${auditId}/result`]) expect((await req(path)).status,path).toBe(401);
+      for(const path of ['/api/v1/projects/p/workspace',`/api/v1/workspaces/${workspaceId}/scope`,`/api/v1/workspaces/${workspaceId}/audits`,`/api/v1/audits/${auditId}`,`/api/v1/audits/${auditId}/result`,`/api/v1/audits/${auditId}/log`,'/api/v1/queue']) expect((await req(path)).status,path).toBe(401);
       expect(call).not.toHaveBeenCalled();
     } finally {server.close();}
   });
@@ -485,6 +488,10 @@ describe('S1 exchange routes',()=>{
       expect((await post('/api/v1/audits',{workspaceId:'not-a-uuid'})).status).toBe(400);
       expect((await post('/api/v1/audits',{workspaceId,seconds:30})).status).toBe(400);
       expect((await post('/api/v1/audits',{workspaceId,auditId})).status).toBe(400);
+      expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'openai'})).status).toBe(400);
+      expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'codex',costCap:2})).status).toBe(400);
+      expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'responses',costCap:60})).status).toBe(400);
+      expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'codex',seconds:600,extra:true})).status).toBe(400);
       expect((await post('/api/v1/decisions/prepare',{kind:'scope.approval',workspaceId:'not-a-uuid'})).status).toBe(400);
       expect((await post('/api/v1/decisions/prepare',{kind:'rule.decision',auditId,obligationId:'XCHG-002',action:'suggest'})).status).toBe(400);
       expect((await req('/api/v1/audits/not-hex',{headers:{cookie}})).status).toBe(400);
@@ -509,11 +516,11 @@ describe('S1 exchange routes',()=>{
       const {operationId}=await workspace.json() as {operationId:string};
       expect(operationId).toMatch(/^[0-9a-f-]{36}$/);
       expect(call).toHaveBeenCalledWith('workspace.create',{operationId,repo:expect.any(String),template:'rust'});
-      const audit=await req('/api/v1/audits',{method:'POST',headers,body:JSON.stringify({workspaceId,seconds:600})});
+      const audit=await req('/api/v1/audits',{method:'POST',headers,body:JSON.stringify({auditId,workspaceId,backend:'codex',seconds:600})});
       expect(audit.status).toBe(202);
       const {auditId:started}=await audit.json() as {auditId:string};
-      expect(started).toMatch(/^[a-f0-9]{32}$/);
-      expect(call).toHaveBeenCalledWith('audit.start',{auditId:started,workspaceId,seconds:600});
+      expect(started).toBe(auditId);
+      expect(call).toHaveBeenCalledWith('audit.start',{auditId,workspaceId,backend:'codex',seconds:600});
       expect((await req(`/api/v1/audits/${started}`,{headers:{cookie}})).status).toBe(200);
       const prepared=await req('/api/v1/decisions/prepare',{method:'POST',headers,body:JSON.stringify({kind:'scope.approval',workspaceId})});
       expect(prepared.status).toBe(200);
@@ -571,7 +578,68 @@ describe('S1 exchange routes',()=>{
       const missing=await req(`/api/v1/audits/${auditId}`,{headers:{cookie}});
       expect(missing.status).toBe(404);
       expect(await missing.json()).toEqual({error:'Audit was not found.'});
-      expect((await req('/api/v1/audits',{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'},body:JSON.stringify({workspaceId})})).status).toBe(409);
+      expect((await req('/api/v1/audits',{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'},body:JSON.stringify({auditId,workspaceId,backend:'codex'})})).status).toBe(409);
     } finally {server.close();}
+  });
+});
+describe('H2 run routes',()=>{
+  const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId='4e8a1c7d2f9b4e6a8c3d5f0b7a2e9c14', key='sk-fixture-not-a-real-key-0001';
+  it('serves the audit log by byte offset and the queue, forwarding exact params',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,(method)=>{
+        if(method==='audit.log')return {text:'08:11:04Z phase preflight\n',next:27,size:27,done:true};
+        if(method==='queue.list')return {entries:[{position:1,kind:'audit',ref:auditId,label:'/repo-copy',local:true,running:true,createdAt:'2026-12-07T09:30:00+00:00'}]};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie}=await login(req);
+      expect((await req(`/api/v1/audits/${auditId}/log?after=1210`,{headers:{cookie}})).status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('audit.log',{auditId,after:1210});
+      expect(await (await req(`/api/v1/audits/${auditId}/log`,{headers:{cookie}})).json()).toEqual({text:'08:11:04Z phase preflight\n',next:27,size:27,done:true});
+      expect(call).toHaveBeenLastCalledWith('audit.log',{auditId});
+      for(const after of ['-1','01','1.5','','9007199254740993']) expect((await req(`/api/v1/audits/${auditId}/log?after=${after}`,{headers:{cookie}})).status,after).toBe(400);
+      expect((await req('/api/v1/audits/not-hex/log',{headers:{cookie}})).status).toBe(400);
+      expect(await (await req('/api/v1/queue',{headers:{cookie}})).json()).toEqual({entries:[{position:1,kind:'audit',ref:auditId,label:'/repo-copy',local:true,running:true,createdAt:'2026-12-07T09:30:00+00:00'}]});
+      expect(call).toHaveBeenLastCalledWith('queue.list');
+    } finally {server.close();}
+  });
+  it('sets and clears the API key without echoing it, logging it or storing it',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,(method)=>{
+        if(method==='settings.setApiKey')return {set:true,last4:'0001'};
+        if(method==='settings.clearApiKey')return {set:false,last4:null};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      expect((await req('/api/v1/settings/api-key',{method:'PUT',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf,'content-type':'application/json'},body:JSON.stringify({key})})).status).toBe(403);
+      const set=await req('/api/v1/settings/api-key',{method:'PUT',headers,body:JSON.stringify({key})});
+      expect(set.status).toBe(200);
+      expect(await set.json()).toEqual({set:true,last4:'0001'});
+      expect(call).toHaveBeenCalledWith('settings.setApiKey',{key});
+      const bad='sk-short';
+      const rejected=await req('/api/v1/settings/api-key',{method:'PUT',headers,body:JSON.stringify({key:bad})});
+      expect(rejected.status).toBe(400);
+      expect(await rejected.text()).not.toContain(bad);
+      expect((await req('/api/v1/settings/api-key',{method:'PUT',headers,body:JSON.stringify({key,extra:1})})).status).toBe(400);
+      const cleared=await req('/api/v1/settings/api-key',{method:'DELETE',headers:{cookie,origin,'x-csrf-token':csrf}});
+      expect(await cleared.json()).toEqual({set:false,last4:null});
+      expect(call.mock.calls.filter(([method])=>method==='settings.setApiKey')).toHaveLength(1);
+      expect(JSON.stringify(server.service.db.prepare('SELECT value FROM records').all())).not.toContain(key.slice(3));
+    } finally {server.close();}
+  });
+  it('publishes audit and queue notifications as named events and drops malformed ones',async()=>{
+    const {server,req}=setup(); const decoder=new TextDecoder(); let reader:ReadableStreamDefaultReader<Uint8Array>|undefined;
+    try {
+      const {cookie}=await login(req);
+      const response=await req('/api/v1/events',{headers:{cookie}}); reader=response.body!.getReader();
+      const bridge=(server.service as unknown as {bridge:EventEmitter}).bridge;
+      bridge.emit('audit.updated',{auditId,workspaceId,status:'running',progressBytes:12,logBytes:34});
+      bridge.emit('audit.updated',{auditId,status:'running'});
+      bridge.emit('queue.updated',{entries:[]});
+      let text='';
+      while(!text.includes('event: queue\n')){const {value,done}=await reader.read();if(done)break;text+=decoder.decode(value);}
+      expect(text).toContain(`event: audit\ndata: ${JSON.stringify({auditId,workspaceId,status:'running',progressBytes:12,logBytes:34})}\n\n`);
+      expect(text).toContain('event: queue\ndata: {"entries":[]}\n\n');
+      expect(text).not.toContain('"progressBytes":undefined');
+      expect(text.split('event: audit').length-1).toBe(1);
+    } finally {await reader?.cancel();server.close();}
   });
 });

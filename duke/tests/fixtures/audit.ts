@@ -2,13 +2,13 @@ import { readFileSync } from 'node:fs';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { project, snapshot } from './ui';
 
-// Browser contract doubles built from the S1 wire examples (tests/fixtures/duke-bridge-v2.json). The mock only
+// Browser contract doubles built from the wire examples (tests/fixtures/duke-bridge-v2.json). The mock only
 // reshapes them into the HTTP responses Duke returns, so the request and response bodies stay real.
 type Json = Record<string, any>;
 export const ex: Record<string, Json> = JSON.parse(readFileSync(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url), 'utf8')).examples;
 
 export const workspaceId: string = ex.workspaceRecord.workspaceId;
-export const auditId: string = ex.auditCompleted.auditId;
+export const auditId: string = ex.auditCompletedCostCap.auditId;
 export const operationId: string = ex.workspaceCreateCompleted.params.operationId;
 export const scopeDigest: string = ex.scopeSaved.scopeDigest;
 export const manifest: Json = ex.scopeSaveRequest.params.manifest;
@@ -32,15 +32,16 @@ export const needsApproval = (dryRun: Json = dryRunDone) => scopeWith(ex.scopeGe
 export const approvedScope = () => scopeWith({ ...ex.scopeGet.approval, status: 'approved', entry: ex.scopeApprovalEntry });
 export const emptyScope = (): Json => ({ status: 'empty', approval: { status: 'unavailable' }, dryRun: { status: 'none' }, changes: { draft: null, approved: null }, running: {} });
 
-// Audit snapshots by status. All share one auditId, so tests that need two audits set their own IDs.
+// Audit snapshots by status, from the H2 examples (each carries backend and costCap). All share one auditId, so tests that need two audits set their own IDs.
+const h2 = (example: Json, fields: Json = {}): Json => ({ ...example, auditId, ...fields });
 export const audits = {
-  queued: ex.auditQueued as Json,
-  running: ex.auditRunning as Json,
-  cancelRequested: { ...ex.auditRunning, status: 'cancel_requested' } as Json,
-  completed: ex.auditCompleted as Json,
-  failed: { ...ex.auditInterrupted, status: 'failed', phase: null, error: 'Docker build failed with exit status 1.', logTail: 'Step 3/3 : RUN verify\nerror: build failed\n' } as Json,
-  interrupted: ex.auditInterrupted as Json,
-  canceled: { ...ex.auditQueued, status: 'canceled', phase: null } as Json,
+  queued: h2(ex.auditQueuedPosition),
+  running: h2(ex.auditRunningResponses),
+  cancelRequested: h2(ex.auditRunningResponses, { status: 'cancel_requested' }),
+  completed: h2(ex.auditCompletedCostCap),
+  failed: h2(ex.auditRunningResponses, { status: 'failed', phase: null, error: 'Docker build failed with exit status 1.', logTail: 'Step 3/3 : RUN verify\nerror: build failed\n' }),
+  interrupted: h2(ex.auditRunningResponses, { status: 'interrupted', phase: null }),
+  canceled: h2(ex.auditCompletedCostCap, { status: 'canceled', phase: null }),
 };
 
 export const rule = (fields: Json = {}): Json => ({ ...ex.auditResult.rules[0], ...fields });
@@ -88,7 +89,7 @@ export interface AuditMock {
 export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Promise<AuditMock> {
   const mock: AuditMock = {
     theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
-    reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueued, audits: [], result: ex.auditResult, pending: {}, bodies: [],
+    reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueuedPosition, audits: [], result: ex.auditResult, pending: {}, bodies: [],
     ...patch,
   };
   await page.route('**/api/v1/**', async route => {
@@ -118,7 +119,8 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
     }
     if (path === `/workspaces/${workspaceId}/audits`) return route.fulfill({ json: { audits: mock.audits } });
     if (path === '/audits' && method === 'POST') {
-      const started = { ...mock.startAs, workspaceId: body.workspaceId, seconds: body.seconds };
+      // The browser names the audit; the cap is stored only on the responses backend, as Duke stores it.
+      const started = { ...mock.startAs, auditId: body.auditId, workspaceId: body.workspaceId, seconds: body.seconds ?? 1800, backend: body.backend, costCap: body.backend === 'responses' ? body.costCap ?? 2 : null };
       mock.audits = [started, ...mock.audits];
       return route.fulfill({ status: 202, json: started });
     }

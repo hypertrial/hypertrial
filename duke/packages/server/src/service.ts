@@ -4,8 +4,8 @@ import { execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Assurance, AttentionItem, ApprovalRequest, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { imageBuildResultSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
+import { auditUpdatedSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
@@ -61,6 +61,9 @@ export class DukeService {
   private active = new Map<string, CodexClient>();
   private requests = new Map<string, ApprovalRequest[]>();
   private listeners = new Set<(revision: number) => void>();
+  private runListeners = new Set<(name: 'audit' | 'queue', params: AuditUpdated | QueueList) => void>();
+  private queueTimer?: ReturnType<typeof setTimeout>;
+  private queueBackoff = 1000;
   private revision = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private polling = new Map<string, ReturnType<typeof setTimeout>>();
@@ -99,7 +102,11 @@ export class DukeService {
     } catch (error) { this.db.close(); throw error; }
     this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'));
     this.bridge.on('connected', () => this.changed());
-    this.bridge.on('disconnected', () => { if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
+    // A throw here would stop the bridge from clearing its process, so a record without assurance is skipped.
+    this.bridge.on('disconnected', () => { if (!this.closed) { for (const task of this.all<Task>('task')) if (task.assurance?.runId) { task.assurance = { ...task.assurance, freshness: 'unknown', eligible: false }; this.put('task', task.id, task); } this.changed(); } });
+    this.bridge.on('disconnected', () => this.scheduleQueue());
+    this.bridge.on('audit.updated', (params: unknown) => { const update = auditUpdatedSchema.safeParse(params); if (update.success) this.publishRun('audit', update.data); });
+    this.bridge.on('queue.updated', (params: unknown) => { const list = queueListSchema.safeParse(params); if (list.success) this.publishRun('queue', list.data); });
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM records WHERE kind IN (?,?)').run('verifyIntent', 'codingQueue');
       for (const task of this.all<Task>('task')) {
@@ -111,6 +118,8 @@ export class DukeService {
         }
       }
     })();
+    // Eager connect: the bridge connects on its first call, so reading the queue now reattaches to running audits.
+    void this.readQueue();
   }
   get<T>(kind: string, id: string): T | undefined { const row = this.db.prepare('SELECT value FROM records WHERE kind=? AND id=?').get(kind, id) as { value: string } | undefined; return row ? JSON.parse(row.value) : undefined; }
   all<T>(kind: string): T[] { return (this.db.prepare('SELECT value FROM records WHERE kind=? ORDER BY rowid').all(kind) as { value: string }[]).map(row => JSON.parse(row.value)); }
@@ -148,6 +157,21 @@ export class DukeService {
   }
   private changed() { if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
   subscribe(listener: (revision: number) => void) { this.listeners.add(listener); listener(this.revision); return () => this.listeners.delete(listener); }
+  subscribeRun(listener: (name: 'audit' | 'queue', params: AuditUpdated | QueueList) => void) { this.runListeners.add(listener); return () => this.runListeners.delete(listener); }
+  private publishRun(name: 'audit' | 'queue', params: AuditUpdated | QueueList) { if (!this.closed) for (const listener of this.runListeners) listener(name, params); }
+  // A failed read retries with backoff, starting at 1 s and capped at 30 s. A disconnect retries at the current backoff.
+  private scheduleQueue() {
+    if (this.closed || this.queueTimer) return;
+    this.queueTimer = setTimeout(() => { this.queueTimer = undefined; void this.readQueue(); }, this.queueBackoff);
+  }
+  private async readQueue() {
+    try {
+      const list = validateBridgeResult('queue.list', await this.bridge.call('queue.list')) as QueueList;
+      this.queueBackoff = 1000; this.publishRun('queue', list);
+    } catch {
+      this.queueBackoff = Math.min(this.queueBackoff * 2, 30000); this.scheduleQueue();
+    }
+  }
   async inspectRuntime() {
     if (this.inspection) return this.inspection;
     if (this.readiness && Date.now() - this.inspectedAt < 30000) return;
@@ -214,10 +238,26 @@ export class DukeService {
   async listAudits(workspaceId: string) {
     return validateBridgeResult('audit.list', await this.bridge.call('audit.list', { workspaceId }));
   }
-  // The server names the audit, so the browser never chooses an ID.
-  async startAudit(input: { workspaceId: string; seconds?: number }) {
-    const auditId = randomUUID().replace(/-/g, '');
-    return validateBridgeResult('audit.start', await this.bridge.call('audit.start', { auditId, ...input }));
+  // The browser names the audit, so a retried start keeps its identity.
+  async startAudit(input: { auditId: string; workspaceId: string; backend: AuditBackend; seconds?: number; costCap?: number }) {
+    return validateBridgeResult('audit.start', await this.bridge.call('audit.start', input));
+  }
+  async auditLog(auditId: string, after?: number) {
+    return validateBridgeResult('audit.log', await this.bridge.call('audit.log', { auditId, after }));
+  }
+  async listQueue() {
+    return validateBridgeResult('queue.list', await this.bridge.call('queue.list'));
+  }
+  // The key goes to Mentat only; Duke keeps just the {set, last4} answer, which the system status shows after a refresh.
+  async setApiKey(key: string) {
+    const result = validateBridgeResult('settings.setApiKey', await this.bridge.call('settings.setApiKey', { key }));
+    this.systemCache = undefined;
+    return result;
+  }
+  async clearApiKey() {
+    const result = validateBridgeResult('settings.clearApiKey', await this.bridge.call('settings.clearApiKey'));
+    this.systemCache = undefined;
+    return result;
   }
   async getAudit(auditId: string) {
     return validateBridgeResult('audit.get', await this.bridge.call('audit.get', { auditId }));
@@ -1061,5 +1101,5 @@ export class DukeService {
     const side = (value: any) => ({runId:typeof value?.run_id === 'string' ? value.run_id : '', status:typeof value?.status === 'string' ? value.status : 'unavailable'});
     return {before:side(result.before),after:side(result.after),claims:Array.isArray(result.claims) ? result.claims.map((claim: any) => ({id:claim.id, checks:Array.isArray(claim.checks) ? claim.checks.map((check: any) => ({id:check.id,kind:check.kind,before:check.before?.status ?? 'unavailable',after:check.after?.status ?? 'unavailable'})) : []})) : []};
   }
-  close() { if (this.closed) return; this.closed = true; for (const child of this.readinessProcesses) if (!child.killed) child.kill('SIGINT'); if (this.refreshTimer) clearTimeout(this.refreshTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
+  close() { if (this.closed) return; this.closed = true; for (const child of this.readinessProcesses) if (!child.killed) child.kill('SIGINT'); if (this.refreshTimer) clearTimeout(this.refreshTimer); if (this.queueTimer) clearTimeout(this.queueTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
 }

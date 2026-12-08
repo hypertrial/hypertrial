@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
-import { auditIdParamsSchema, auditStartParamsSchema, scopeSaveParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
+import { auditIdParamsSchema, auditStartParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
@@ -62,15 +62,17 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/mentat-session',async c=>c.json(await monitor.snapshot()));
  app.get('/api/v1/mentat-session/:resource',async c=>{const resource=c.req.param('resource'), snapshot=c.req.query('snapshot'), rawOffset=c.req.query('offset') ?? '0';if(!['jobs','findings','evidence'].includes(resource) || !snapshot || !/^(0|[1-9][0-9]*)$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) return c.json({error:'Invalid Mentat page request.'},400);const page=await monitor.page(resource as MentatResource,snapshot,Number(rawOffset));return page==='unavailable'?c.json({error:'Mentat session monitoring is unavailable.'},503):page?c.json(page):c.json({error:MENTAT_SNAPSHOT_RESET},409);});
  app.get('/api/v1/events',c=>{
-  let unsubscribe:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
+  let unsubscribe:(()=>void)|undefined, unsubscribeRun:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
   let closeStream=()=>{};
-  const cleanup=()=>{unsubscribe?.();if(interval)clearInterval(interval);eventStreams.delete(closeStream);c.req.raw.signal.removeEventListener('abort',closeStream);};
+  const cleanup=()=>{unsubscribe?.();unsubscribeRun?.();if(interval)clearInterval(interval);eventStreams.delete(closeStream);c.req.raw.signal.removeEventListener('abort',closeStream);};
   const stream=new ReadableStream({start(controller){
    closeStream=()=>{cleanup();try{controller.close();}catch{}};
    eventStreams.add(closeStream);
-   const send=(revision:number)=>{try{controller.enqueue(new TextEncoder().encode(`id: ${revision}\ndata: ${JSON.stringify({revision})}\n\n`));}catch{closeStream();}};
-   unsubscribe=service.subscribe(send);
-   interval=setInterval(()=>{try{controller.enqueue(new TextEncoder().encode(': heartbeat\n\n'));}catch{closeStream();}},20000);
+   const send=(frame:string)=>{try{controller.enqueue(new TextEncoder().encode(frame));}catch{closeStream();}};
+   unsubscribe=service.subscribe(revision=>send(`id: ${revision}\ndata: ${JSON.stringify({revision})}\n\n`));
+   // Named events: the browser refetches the audit, its log or the queue.
+   unsubscribeRun=service.subscribeRun((name,params)=>send(`event: ${name}\ndata: ${JSON.stringify(params)}\n\n`));
+   interval=setInterval(()=>send(': heartbeat\n\n'),20000);
    c.req.raw.signal.addEventListener('abort',closeStream,{once:true});
    if(c.req.raw.signal.aborted)closeStream();
   },cancel:cleanup});
@@ -124,7 +126,12 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/workspaces/:id/scope/draft',async c=>c.json(await service.scopeDraft(workspaceParam(c)),202));
  app.post('/api/v1/workspaces/:id/scope/dry-run',async c=>c.json(await service.scopeDryRun(workspaceParam(c)),202));
  app.get('/api/v1/workspaces/:id/audits',async c=>c.json(await service.listAudits(workspaceParam(c))));
- app.post('/api/v1/audits',async c=>c.json(await service.startAudit(await body<Parameters<typeof service.startAudit>[0]>(c,auditStartParamsSchema.omit({auditId:true}))),202));
+ app.post('/api/v1/audits',async c=>c.json(await service.startAudit(await body<Parameters<typeof service.startAudit>[0]>(c,auditStartParamsSchema)),202));
+ // The log is paged by byte offset; without `after` the tail is returned. Offsets past 2^53 are not valid JavaScript numbers.
+ app.get('/api/v1/audits/:id/log',async c=>{const raw=c.req.query('after');if(raw!==undefined&&(!/^(0|[1-9][0-9]{0,15})$/.test(raw)||!Number.isSafeInteger(Number(raw))))throw new ServiceError('Provide a valid log offset.');return c.json(await service.auditLog(auditParam(c),raw===undefined?undefined:Number(raw)));});
+ app.get('/api/v1/queue',async c=>c.json(await service.listQueue()));
+ app.put('/api/v1/settings/api-key',async c=>c.json(await service.setApiKey((await body<{key:string}>(c,setApiKeyParamsSchema)).key)));
+ app.delete('/api/v1/settings/api-key',async c=>c.json(await service.clearApiKey()));
  app.get('/api/v1/audits/:id',async c=>c.json(await service.getAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
  app.get('/api/v1/audits/:id/result',async c=>c.json(await service.getAuditResult(auditParam(c))));
