@@ -783,3 +783,202 @@ All of these call `mentat.service`, so the cap is enforced in the service for bo
 - `reportDigest` is the sha256 of `json.dumps(report, indent=2, sort_keys=True) + "\n"`, which is the `report.json` format of `local_report`. The example report is the `auditReportExample` entry, which holds only the `questions` field.
 - The fixture's method list equals `METHODS`, and includes `campaign.get`.
 - The examples are `campaignGetRequest`, `campaignEmpty`, `campaignOpen`, `campaignStopped`, `campaignAgainBlocked`, `auditAgainRequest`, `auditAgainQueued`, `auditAgainCapConflict`, `auditList`, `intentAnswerRequest`, `intentAnswerReview`, `intentAnswerEntry` and `auditResultWithQuestions`. The three H2 snapshots `auditQueuedPosition`, `auditRunningResponses` and `auditCompletedCostCap` gain `campaignId`, `run` and `againOf`.
+
+## M8 amendment: cohort runs and evidence
+
+This amendment adds blind cohort import and runs, the composition check fields, evidence bundles and their verification for milestone M8. It is normative. It amends the `evidence.export` shape of S1, and it supersedes the S1 composition check shape `{command, status}`. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in H2. Duke's routes are in `duke/docs/interfaces.md` (M8 section).
+
+**Identifiers.** A `cohortId` is 32 lowercase hex characters (`[a-f0-9]{32}`), chosen by the caller, as `auditId` is. A `slot` is `control` or matches `[a-f0-9]{8,64}`. `control` is the labelled reference run and is not blind. A slot's `auditId` is not chosen by the caller: it is the first 32 hex characters of the sha256 of `<cohortId>/<slot>`, so a replayed start finds its own receipts. `campaignId` and `auditId` are as before.
+
+**State layout.** The cohort state is added to the S1 layout.
+```
+STATE/cohorts/<cohortId>/cohort.json              0600, written once and last at import (evidence.write_record)
+STATE/cohorts/<cohortId>/cases/<slot>/scope.json  canonical.json_bytes({**approved form manifest, source_revision: <case revision>})
+STATE/cohorts/<cohortId>/files/<sha256>           applied bytes: workspace.json, fas.json and every carried spec file
+<STATE>-copies/cohorts/<cohortId>/<slot>          git clone --no-hardlinks of the case folder, remotes removed; never committed to
+```
+
+`cohort.json`:
+```
+{version:1, cohortId, workspaceId, folder, createdAt,
+ approval:{requestId, entryDigest, subjectDigest},          // the source workspace's current scope.approval at import
+ applied:{config:{path:".mentat/workspace.json", sha256},
+          files:[{path, sha256}],                           // .mentat/fas.json plus spec paths (H3 carried grammar)
+          fas:{origin:"reviewed"|"approved", fromAudit: aid|null, checkpoint: sha|null}},
+ obligations:[obligationId…],                               // approved manifest order
+ cases:[{slot, copy, revision, scopeDigest}],              // control first, then hex ascending
+ deviations:[{kind:"source_revision_replaced",
+              detail:"Each case runs the approved scope with source_revision set to the case's commit."}]}
+```
+
+Where the applied files come from:
+- `config` is the bytes of `.mentat/workspace.json` at the approved revision of the source copy (`gitio.read_file`).
+- `fas` is the newest member of the approved scope's campaign that has `reviewed/manifest.json` (the H3 rule). Its files are copied from `audits/<aid>/reviewed/`.
+- If no member has one, `fas` is the approved FAS and the `notes_path` spec at the approved revision, with origin `approved`.
+
+**Case subject.** This is a cohort audit's `receipt.subject`:
+```
+{cohortId, slot, copy, revision, scopeDigest, fasDigest, workspaceDigest, imageId}
+```
+- `copy` is the case copy, and `revision` is its HEAD.
+- `scopeDigest` is the sha256 of the case `scope.json`. `fasDigest` is the sha256 of the applied FAS.
+- `workspaceDigest` and `imageId` are the approved subject's values. The sha256 of the applied config must equal `workspaceDigest`.
+- `case_subject(state, cid, slot)` recomputes the subject. It fails when the copy is dirty, when HEAD is not the recorded revision, or when an applied file or a case scope differs from its recorded digest.
+
+**Cohort audit receipt.** This is the S1/H3 receipt plus `cohortId` and `slot`.
+- `workspaceId` is the source workspace, and `approval` is the source approval. `subject` is the case subject, and `copy` is the case copy.
+- `campaignId`, `run` and `againOf` are `null`.
+- `backend`, `seconds` and `costCap` are the values given to `cohort.start`.
+- `audit_run.list(state, wid)` excludes every receipt with a `cohortId`, so cohort runs are never campaign members and never Results rows.
+
+**Cohort `owner-context.json`:**
+```
+{version:1, auditId, cohortId, slot, suggestions:[], answers:[], carried:null,
+ applied:{config: sha256, files:[{path, sha256}]}}
+```
+`applied` names bytes in `cohorts/<cohortId>/files/`. The child fails the run with "Owner context does not match its receipt" when a digest differs, as in H3.
+
+**Control gate.** When a non-control case's turn comes, after its queue turn and before its audit runs:
+- The case reads the control's receipt. Unless the control is `completed` and every rule of its result is `pass`, the case settles `canceled` with exit code 130 and `error: "The control did not pass, so the cohort stopped."`. It makes no model call.
+- `cohort.get` reports such a case as `skipped`.
+
+### Methods (M8)
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `cohort.import` (new) | `cohortId`, `workspaceId`, `folder` (absolute) | cohort (below) | `invalid_request`: the folder is not a directory, or is inside or contains STATE or the copies root; no `control/`; no case; more than 32 cases; an entry that is not `control` or a matching hex name ("The cohort folder may hold only control/ and hexadecimal case folders", naming no entry); a slot that is not the root of a Git repository with a commit ("Case <slot> is not a Git repository with a commit"); "Approve the current scope at Gate A"; an approval with no saved form (made before H1). `not_found`: workspace. `conflict`: `cohortId` reused with another `{workspaceId, folder}`. A replay with the same `{workspaceId, folder}` returns the stored cohort. A refusal writes nothing, and a failed clone removes its partial copies. |
+| `cohort.start` (new) | `cohortId`, `backend` (required: `codex` or `responses`), `seconds?` (60–3600, default 1800), `costCap?` (`responses` only) | cohort | `not_found`. `conflict`: already started with other `{backend, seconds, costCap}` (the same values replay); "The cohort copy changed; import the cohort again" when any case subject does not hold; "Wait for the runner operation to finish" while a runner-kind operation runs. Preflight errors as for `audit.start`. |
+| `cohort.get` (new) | `cohortId` | cohort | `not_found` |
+| `cohort.list` (new) | `workspaceId` | `{cohorts:[{cohortId, createdAt, status, cases}]}`, newest first | `not_found` |
+| `evidence.export` (amended) | `{runId, out, repo?, base?}` (unchanged); or `{campaignId, out}`; or `{cohortId, out}`. Strict and disjoint. | `{path, runId}` for `runId`, unchanged. The new shapes return `{path, kind:"campaign"\|"cohort", id, manifestDigest, files}`. | `not_found`. `invalid_request` when `out` is not absolute, its parent is not an existing directory, or `out` exists; when `campaignId` or `cohortId` is malformed; and when the campaign has an approval but no audits yet ("The campaign has no audits yet"). |
+| `evidence.verify` (new) | `path` (absolute) | `{status:"pass"\|"violation", kind, id, checks:[{name, status, detail}], counts:{audits, entries, files}}` | `invalid_request` when `path` is not absolute, or when it has no `manifest.json` in the layout below. |
+
+- A malformed `cohortId` is `invalid_request` for every `cohort.*` method.
+- `evidence.verify` is pure: it reads only the bundle, and it creates no state.
+- Other changes:
+  - `audit.result` and the composition's checks gain `exitCode` and `failedLine` (see Composition).
+  - `audit.get` and `audit.result` on a cohort audit return `campaignId: null` and `run: null`. Duke never requests either for a cohort audit.
+  - `audit.list` and campaign membership exclude cohort receipts.
+  - Notifications are unchanged. `audit.updated` covers cohort audits, with the source `workspaceId`.
+
+### Cohort result
+
+```
+{cohortId, workspaceId, folder, createdAt, status:"imported"|"running"|"stopped"|"finished",
+ approval:{requestId, entryDigest, subjectDigest}, fas:{origin, fromAudit},
+ obligations:[…], deviations:[…], start: null|{backend, seconds, costCap},
+ cases:[{slot, revision, auditId|null,
+         status:"not_started"|"queued"|"running"|"cancel_requested"|"completed"|"failed"|"canceled"|"interrupted"|"skipped",
+         queuePosition?, phase?, exitCode?, rules:[{obligationId, status:"pass"|"violation"|"incomplete"}]}],
+ stop: null | {reason:"control_failed", detail:"The control did not pass: XCHG-005.", rules:[…]}
+              | {reason:"control_incomplete", detail:"The control run did not complete."}}
+```
+
+- `status` is the first of these that holds: `imported` (no receipts), `stopped` (the control is terminal and either did not complete or has a rule that does not pass), `running` (any member is active), `finished` (every member is terminal and the control passed).
+- `start` is read from the receipts of the cohort. It is `null` until `cohort.start` has written one.
+- A case is `skipped` when it is `canceled` with the control-gate error. A case behind a stopped control stays `queued` until its turn, and then settles `skipped`.
+- `stop.rules` is the control's `rules`. `stop.detail` lists the failing obligations in manifest order.
+- `rules` is `[]` unless the case is completed.
+
+### Composition (M8)
+
+Each `obligations[].checks[]` in `composition.json` becomes `{command, status, exitCode, failedLine}`. `audit.result` returns the same fields in `rules[].checks`.
+- `exitCode` is the worker result's `returncode` when the row matches the base and head; otherwise `null`.
+- `failedLine` is the witness `stdout_line` when that line is among the stdout lines; otherwise `null`. It is always `null` for a check that is not the witness.
+- Compositions written before M8 have neither field. M8 does not migrate them.
+
+### CLI parity (M8)
+
+| Command | Service |
+| --- | --- |
+| `mentat cohort import FOLDER --workspace WID [--json]` | `cohort.import`, with a new `cohortId` |
+| `mentat cohort start COHORT --backend codex\|responses [--time N] [--cost-cap USD] [--wait] [--json]` | `cohort.start`. `--wait` follows each case in order, and exits 0 when finished, 1 when stopped and 2 on error. |
+| `mentat cohort get COHORT [--json]` | `cohort.get` |
+| `mentat evidence export [RUN_ID] [--campaign CID \| --cohort ID] --out DIR` | `evidence.export`, with exactly one source |
+| `mentat evidence verify DIR [--json]` | `evidence.verify`. Exit 0 for pass, 1 for violation. It creates no STATE. |
+| `mentat audit compare A B [--json]` | Service only; there is no bridge method. Both audits must be completed. Each rule compares `status`, and each check compares `exitCode` and `failedLine`. `inputs.same` compares the two subjects without `copy`, `cohortId` and `workspaceId`, plus `seconds`, `backend` and `costCap`. Exit 0 when everything matches, 1 otherwise. |
+
+### Evidence bundles (M8)
+
+`evidence.export` writes this layout. `manifest.json` is `canonical.json_bytes` of `{version:1, kind, id, exportedAt, mentat:<service identity>, files:[{path, sha256, bytes}]}`.
+```
+manifest.json
+decisions/journal.jsonl                                 the full journal, complete lines only; decisions.read(bundle) reads it
+approvals/<subjectDigest>/{form.json, fas.json, workspace.json}   the saved form; FAS and config at the approved revision
+campaigns/<campaignId>/campaign.json                    (campaign kind)
+cohorts/<cohortId>/{cohort.json, cases/<slot>/scope.json, files/<sha256>}   (cohort kind)
+audits/<aid>/{receipt.json, owner-context.json, composition.json, audit-scope.json, report.json, cost.json?,
+              reviewed/manifest.json, reviewed/<sha256>}
+```
+- A campaign bundle holds every member. A cohort bundle holds every case, plus the `fromAudit` provenance member's `receipt.json` and `reviewed/` files.
+- No `run.log`, no `progress.jsonl` and no copies.
+- A member's files come from `audits/<aid>/` and from its receipt's `runDir`. A file that does not exist is left out, which is not a failure.
+- The approval directory is written for each approval the bundle names: the campaign's approval, or the cohort's.
+
+`evidence.verify` runs these checks in order. Each check is pass or violation with a detail. A failure does not stop later checks. The bundle passes only when checks 1-5 all pass.
+
+1. **`files`**: the manifest lists exactly the regular files of the bundle, except `manifest.json`, with matching sha256 and byte counts. A symlink is a violation and is not followed. Each `files/<sha256>` and `reviewed/<sha256>` hashes to its name.
+2. **`journal`**: `decisions.read(bundle)` succeeds, which validates the hash chain, kind schemas and transitions.
+3. **`approved_scope`**:
+   - Every receipt's `approval` names the `scope.approval` journal entry with its `requestId`, whose `digest` is `entryDigest` and whose `subjectDigest` is `subjectDigest`. The approved subject is that entry's `subject`.
+   - The approved subject's `scopeDigest` equals `digest(json_bytes({**form.manifest, source_revision: subject.revision}))`. Its `fasDigest` and `workspaceDigest` equal the sha256 of the approval's `fas.json` and `workspace.json`. Its `imageId` equals `runner.image` in `workspace.json`.
+   - For a campaign audit, `digest(receipt.subject) == approval.subjectDigest`.
+   - For a cohort audit, the case subject's `workspaceDigest` and `imageId` equal the approved subject's, and the receipt's `workspaceId` equals the approved subject's. `cases/<slot>/scope.json` minus `source_revision` equals `form.manifest`, and `source_revision == subject.revision`.
+4. **`gate_b`**: an audit is bundled when its `composition.json` is in the bundle.
+   - Every `rule.decision` for a bundled audit has `compositionDigest` equal to `sha256(composition.json)`, and an `obligationId` that is in that composition.
+   - Every `intent.answers` entry for a bundled audit has a `reportDigest` equal to `sha256(report.json)`.
+   - Entries for audits that are not bundled are counted in the detail, not checked.
+5. **`inputs`**:
+   - For each bundled audit, `sha256(audit-scope.json)`, `composition.scope_digest` and `receipt.subject.scopeDigest` are equal.
+   - `owner-context.json` hashes to `ownerContextDigest`.
+   - Every carried or applied file exists at its bundle path with its sha256. The applied config is one of them.
+   - The FAS a run used is the `.mentat/fas.json` of its carried files (campaign) or of its applied files (cohort), or the approved `fas.json` when there is none. It must match the `reviewed/` file of the audit the run names (`carried.fromAudit`, or the cohort's `applied.fas.fromAudit`), or the approved `fas.json`. For a cohort case it must also equal `subject.fasDigest`.
+   - Every receipt's `imageId` equals the approved one.
+6. **`deviations`**: informational, and always passes. A cohort bundle lists `source_revision_replaced` for every case, the control included. A campaign bundle reports "No deviations."
+
+The `counts` are these. `audits` is the number of audit directories that hold a receipt. `entries` is the number of journal entries `decisions.read` returns, and it is 0 when the journal check fails. `files` is the number of manifest entries. When the journal check fails, `approved_scope` and `gate_b` report violation with "Not checked: the journal did not verify."
+
+### Resolved gaps
+
+These are the gaps found in the M8 draft, and how this amendment settles each one.
+1. `cohort.json` `cases[].tree` had no definition. It is removed. The HEAD commit fixes the tree, and `case_subject` checks HEAD.
+2. The methods table refused dot-entries, but the test plan ignored them. They are ignored, because macOS writes `.DS_Store` into folders. Any other entry that does not match is refused without its name.
+3. `cohort.import` now also refuses a folder that is inside or contains the copies root, as `workspace.create` does.
+4. The approved subject is the journal entry's `subject`, found by `requestId` (see `approved_scope`).
+5. A case subject has no `workspaceId`. The "equal apart from" comparison therefore covers `workspaceDigest` and `imageId`, and the receipt's `workspaceId` is compared with the approved subject's.
+6. A case's `auditId` is derived from `<cohortId>/<slot>`, and no start state is stored. The start parameters are read from the slot receipts.
+7. A replayed `cohort.start` creates receipts only for slots that have none, in slot order, so a start interrupted part way is completed by its replay.
+8. When one slot's spawn fails, its receipt is `failed`, and the other slots still take their turns. A stopped control makes every later case `skipped`.
+9. `cohort.start` parameters follow `audit.start`: `backend` is required, `seconds` defaults to 1800, `costCap` is refused on `codex`, and on `responses` it defaults to 2.00.
+10. The `status` rules are checked in the order listed, and the first that holds applies. Without the order, a cohort with a stopped control and a queued case would match two rules.
+11. A case behind a stopped control stays `queued` until its turn, then settles `skipped`.
+12. `skipped` is `canceled` with the control-gate error exactly. A case the Owner cancels is `canceled`.
+13. `stop.rules` is the control's `rules`, and `stop.detail` lists the failing obligations in manifest order.
+14. `cohort.list`'s `cases` is the number of slots, control included.
+15. `cohort.json` is written last, so an interrupted import leaves no cohort. A retry with the same `cohortId` first removes its leftover directories and imports again. A replay of a stored cohort returns it, whatever the current approval is.
+16. A cohort owner-context mismatch uses the H3 message, not a separate code. A case whose subject fails at its turn settles `failed` with "The cohort copy changed; import the cohort again."
+17. `evidence.export` takes exactly one of `runId`, `campaignId` or `cohortId`. `repo` and `base` are accepted only with `runId`.
+18. A campaign with an approval but no `campaign.json` has no audits, so its export is `invalid_request` ("The campaign has no audits yet"). A campaign with no approval is `not_found`.
+19. The export's `files` is the number of manifest entries. `manifestDigest` is the sha256 of `manifest.json`, which is canonical JSON, and `mentat` is the service identity.
+20. The parent of `out` must be an existing directory, and a failed export removes what it wrote.
+21. Members still active at export are exported as they stand. No check requires a terminal status.
+22. A file missing from a member is left out. A failed run has no `composition.json`, for example.
+23. `gate_b` and the answers check apply to bundled audits only. The provenance member contributes only its receipt and `reviewed/`, so its entries are counted.
+24. When the journal check fails, `approved_scope` and `gate_b` report violation, and the other checks still run.
+25. `files` excludes `manifest.json`, does not follow symlinks, and checks that content-addressed names hash to their names.
+26. The FAS check is defined for campaign and cohort runs separately, because a campaign run's receipt names the approved FAS even when the run carried a reviewed one.
+27. The `counts` fields are defined in the verification section above.
+28. `audit compare` has no bridge method (D10), so its result is defined under CLI parity.
+
+### Supersedes
+
+- The S1 composition check `{command, status}` is superseded by the M8 check shape above. The S1 `auditResult` example and the H3 `auditResultWithQuestions` example are updated to match.
+- The S1 `evidence.export` shape `{runId, out, repo?, base?}` is kept. Two shapes are added.
+
+### Verification
+
+- Every M8 example is a wire value. `subjectDigest` is the sha256 of the canonical JSON of `subject`, and `digest` is `decisions.digest_of(entry)`, as in H3.
+- `manifestDigest` is the sha256 of the canonical JSON of the example bundle manifest. The fixture does not carry that manifest.
+- The fixture's method list equals `METHODS`, and includes `cohort.import`, `cohort.start`, `cohort.get`, `cohort.list` and `evidence.verify`.
+- The examples are `cohortImportRequest`, `cohortImported`, `cohortImportFolderInvalid`, `cohortStartRequest`, `cohortRunning`, `cohortStopped`, `cohortFinished`, `cohortList`, `evidenceExportCampaignRequest`, `evidenceExportCohortResult`, `evidenceVerifyPass` and `evidenceVerifyViolation`.
+- Every check in `auditResult` and `auditResultWithQuestions` has `exitCode` and `failedLine`. The H1 dry-run record checks are not compositions, and they keep their shape.

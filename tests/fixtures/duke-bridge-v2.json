@@ -20,6 +20,7 @@
     "runs.list",
     "runs.get",
     "evidence.export",
+    "evidence.verify",
     "evidence.compare",
     "evidence.inspect",
     "evidence.compareScoped",
@@ -43,6 +44,10 @@
     "audit.list",
     "audit.log",
     "campaign.get",
+    "cohort.import",
+    "cohort.start",
+    "cohort.get",
+    "cohort.list",
     "queue.list",
     "settings.setApiKey",
     "settings.clearApiKey"
@@ -607,7 +612,9 @@
                 "x002",
                 "--locked"
               ],
-              "status": "violation"
+              "status": "violation",
+              "exitCode": 1,
+              "failedLine": "FAILED x002: accepted quantity 4, filled 3, cancelled 0, remaining 0"
             }
           ],
           "decision": {
@@ -1835,7 +1842,9 @@
                 "x002",
                 "--locked"
               ],
-              "status": "violation"
+              "status": "violation",
+              "exitCode": 1,
+              "failedLine": "FAILED x002: accepted quantity 4, filled 3, cancelled 0, remaining 0"
             }
           ],
           "decision": {
@@ -1860,6 +1869,470 @@
           }
         }
       ]
+    },
+    "cohortImportRequest": {
+      "id": 45,
+      "method": "cohort.import",
+      "params": {
+        "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+        "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+        "folder": "/Users/example/cohorts/exchange"
+      }
+    },
+    "cohortImported": {
+      "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "folder": "/Users/example/cohorts/exchange",
+      "createdAt": "2026-12-08T11:00:00+00:00",
+      "status": "imported",
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      },
+      "fas": {
+        "origin": "reviewed",
+        "fromAudit": "1f6c3b8e5a2d4c9f7e0b1a4d6c8e2f35"
+      },
+      "obligations": [
+        "XCHG-002",
+        "XCHG-005"
+      ],
+      "deviations": [
+        {
+          "kind": "source_revision_replaced",
+          "detail": "Each case runs the approved scope with source_revision set to the case's commit."
+        }
+      ],
+      "start": null,
+      "cases": [
+        {
+          "slot": "control",
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "auditId": null,
+          "status": "not_started",
+          "rules": []
+        },
+        {
+          "slot": "a4d91c07",
+          "revision": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1",
+          "auditId": null,
+          "status": "not_started",
+          "rules": []
+        },
+        {
+          "slot": "c3f60b28",
+          "revision": "2d6f1a8e4c0b9d7f3a5e1c8b2d6f4a09e7c3b5d1",
+          "auditId": null,
+          "status": "not_started",
+          "rules": []
+        },
+        {
+          "slot": "e8b27d51",
+          "revision": "f4a1c7e0b3d9a2f6c8e4b1d7a0f3c9e5b2d8a6c4",
+          "auditId": null,
+          "status": "not_started",
+          "rules": []
+        }
+      ],
+      "stop": null
+    },
+    "cohortImportFolderInvalid": {
+      "id": 46,
+      "error": {
+        "code": "invalid_request",
+        "message": "The cohort folder may hold only control/ and hexadecimal case folders"
+      }
+    },
+    "cohortStartRequest": {
+      "id": 47,
+      "method": "cohort.start",
+      "params": {
+        "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+        "backend": "responses",
+        "seconds": 1800,
+        "costCap": 2.0
+      }
+    },
+    "cohortRunning": {
+      "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "folder": "/Users/example/cohorts/exchange",
+      "createdAt": "2026-12-08T11:00:00+00:00",
+      "status": "running",
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      },
+      "fas": {
+        "origin": "reviewed",
+        "fromAudit": "1f6c3b8e5a2d4c9f7e0b1a4d6c8e2f35"
+      },
+      "obligations": [
+        "XCHG-002",
+        "XCHG-005"
+      ],
+      "deviations": [
+        {
+          "kind": "source_revision_replaced",
+          "detail": "Each case runs the approved scope with source_revision set to the case's commit."
+        }
+      ],
+      "start": {
+        "backend": "responses",
+        "seconds": 1800,
+        "costCap": 2.0
+      },
+      "cases": [
+        {
+          "slot": "control",
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "auditId": "f2827f9fa01bbcba072461d0cf11889f",
+          "status": "completed",
+          "rules": [
+            {
+              "obligationId": "XCHG-002",
+              "status": "pass"
+            },
+            {
+              "obligationId": "XCHG-005",
+              "status": "pass"
+            }
+          ],
+          "exitCode": 0
+        },
+        {
+          "slot": "a4d91c07",
+          "revision": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1",
+          "auditId": "a5da6dfd80fe37b94735b465457d7d16",
+          "status": "running",
+          "phase": "session",
+          "rules": []
+        },
+        {
+          "slot": "c3f60b28",
+          "revision": "2d6f1a8e4c0b9d7f3a5e1c8b2d6f4a09e7c3b5d1",
+          "auditId": "e81e04c103712e9d4c28ccf4ecbda272",
+          "status": "queued",
+          "queuePosition": 2,
+          "rules": []
+        },
+        {
+          "slot": "e8b27d51",
+          "revision": "f4a1c7e0b3d9a2f6c8e4b1d7a0f3c9e5b2d8a6c4",
+          "auditId": "ade9d896e4b04c1b5c21011219c85dd2",
+          "status": "queued",
+          "queuePosition": 3,
+          "rules": []
+        }
+      ],
+      "stop": null
+    },
+    "cohortStopped": {
+      "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "folder": "/Users/example/cohorts/exchange",
+      "createdAt": "2026-12-08T11:00:00+00:00",
+      "status": "stopped",
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      },
+      "fas": {
+        "origin": "reviewed",
+        "fromAudit": "1f6c3b8e5a2d4c9f7e0b1a4d6c8e2f35"
+      },
+      "obligations": [
+        "XCHG-002",
+        "XCHG-005"
+      ],
+      "deviations": [
+        {
+          "kind": "source_revision_replaced",
+          "detail": "Each case runs the approved scope with source_revision set to the case's commit."
+        }
+      ],
+      "start": {
+        "backend": "responses",
+        "seconds": 1800,
+        "costCap": 2.0
+      },
+      "cases": [
+        {
+          "slot": "control",
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "auditId": "f2827f9fa01bbcba072461d0cf11889f",
+          "status": "completed",
+          "rules": [
+            {
+              "obligationId": "XCHG-002",
+              "status": "pass"
+            },
+            {
+              "obligationId": "XCHG-005",
+              "status": "violation"
+            }
+          ],
+          "exitCode": 0
+        },
+        {
+          "slot": "a4d91c07",
+          "revision": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1",
+          "auditId": "a5da6dfd80fe37b94735b465457d7d16",
+          "status": "skipped",
+          "exitCode": 130,
+          "rules": []
+        },
+        {
+          "slot": "c3f60b28",
+          "revision": "2d6f1a8e4c0b9d7f3a5e1c8b2d6f4a09e7c3b5d1",
+          "auditId": "e81e04c103712e9d4c28ccf4ecbda272",
+          "status": "skipped",
+          "exitCode": 130,
+          "rules": []
+        },
+        {
+          "slot": "e8b27d51",
+          "revision": "f4a1c7e0b3d9a2f6c8e4b1d7a0f3c9e5b2d8a6c4",
+          "auditId": "ade9d896e4b04c1b5c21011219c85dd2",
+          "status": "skipped",
+          "exitCode": 130,
+          "rules": []
+        }
+      ],
+      "stop": {
+        "reason": "control_failed",
+        "detail": "The control did not pass: XCHG-005.",
+        "rules": [
+          {
+            "obligationId": "XCHG-002",
+            "status": "pass"
+          },
+          {
+            "obligationId": "XCHG-005",
+            "status": "violation"
+          }
+        ]
+      }
+    },
+    "cohortFinished": {
+      "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+      "workspaceId": "5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70",
+      "folder": "/Users/example/cohorts/exchange",
+      "createdAt": "2026-12-08T11:00:00+00:00",
+      "status": "finished",
+      "approval": {
+        "requestId": "scope-approval-1",
+        "entryDigest": "a62462b7f439173c020407b6b4c688c317818ccc23a3f2c964775695070d77e8",
+        "subjectDigest": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc"
+      },
+      "fas": {
+        "origin": "reviewed",
+        "fromAudit": "1f6c3b8e5a2d4c9f7e0b1a4d6c8e2f35"
+      },
+      "obligations": [
+        "XCHG-002",
+        "XCHG-005"
+      ],
+      "deviations": [
+        {
+          "kind": "source_revision_replaced",
+          "detail": "Each case runs the approved scope with source_revision set to the case's commit."
+        }
+      ],
+      "start": {
+        "backend": "responses",
+        "seconds": 1800,
+        "costCap": 2.0
+      },
+      "cases": [
+        {
+          "slot": "control",
+          "revision": "c4b1a149c943824d55f42f6edd3ccabbb7e8e9a0",
+          "auditId": "f2827f9fa01bbcba072461d0cf11889f",
+          "status": "completed",
+          "rules": [
+            {
+              "obligationId": "XCHG-002",
+              "status": "pass"
+            },
+            {
+              "obligationId": "XCHG-005",
+              "status": "pass"
+            }
+          ],
+          "exitCode": 0
+        },
+        {
+          "slot": "a4d91c07",
+          "revision": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1",
+          "auditId": "a5da6dfd80fe37b94735b465457d7d16",
+          "status": "completed",
+          "rules": [
+            {
+              "obligationId": "XCHG-002",
+              "status": "pass"
+            },
+            {
+              "obligationId": "XCHG-005",
+              "status": "violation"
+            }
+          ],
+          "exitCode": 0
+        },
+        {
+          "slot": "c3f60b28",
+          "revision": "2d6f1a8e4c0b9d7f3a5e1c8b2d6f4a09e7c3b5d1",
+          "auditId": "e81e04c103712e9d4c28ccf4ecbda272",
+          "status": "completed",
+          "rules": [
+            {
+              "obligationId": "XCHG-002",
+              "status": "pass"
+            },
+            {
+              "obligationId": "XCHG-005",
+              "status": "pass"
+            }
+          ],
+          "exitCode": 0
+        },
+        {
+          "slot": "e8b27d51",
+          "revision": "f4a1c7e0b3d9a2f6c8e4b1d7a0f3c9e5b2d8a6c4",
+          "auditId": "ade9d896e4b04c1b5c21011219c85dd2",
+          "status": "completed",
+          "rules": [
+            {
+              "obligationId": "XCHG-002",
+              "status": "incomplete"
+            },
+            {
+              "obligationId": "XCHG-005",
+              "status": "pass"
+            }
+          ],
+          "exitCode": 0
+        }
+      ],
+      "stop": null
+    },
+    "cohortList": {
+      "cohorts": [
+        {
+          "cohortId": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+          "createdAt": "2026-12-08T11:00:00+00:00",
+          "status": "finished",
+          "cases": 4
+        },
+        {
+          "cohortId": "4a0e9d2b7c1f4e83b6d5a2f1c7e09b58",
+          "createdAt": "2026-12-07T15:00:00+00:00",
+          "status": "stopped",
+          "cases": 4
+        }
+      ]
+    },
+    "evidenceExportCampaignRequest": {
+      "id": 48,
+      "method": "evidence.export",
+      "params": {
+        "campaignId": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+        "out": "/Users/example/exports/campaign"
+      }
+    },
+    "evidenceExportCohortResult": {
+      "path": "/Users/example/exports/cohort",
+      "kind": "cohort",
+      "id": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+      "manifestDigest": "528dbcf8ead8f777f3df17cbd4ae8f3b269c4ce0afc9a6e9636ddd3fb6c1253c",
+      "files": 33
+    },
+    "evidenceVerifyPass": {
+      "status": "pass",
+      "kind": "cohort",
+      "id": "7d3f0a9c4e2b41d8a6f15c0e9b7a2d34",
+      "checks": [
+        {
+          "name": "files",
+          "status": "pass",
+          "detail": "33 files match the manifest"
+        },
+        {
+          "name": "journal",
+          "status": "pass",
+          "detail": "3 entries; the chain holds"
+        },
+        {
+          "name": "approved_scope",
+          "status": "pass",
+          "detail": "5 receipts name the approved scope"
+        },
+        {
+          "name": "gate_b",
+          "status": "pass",
+          "detail": "2 entries name audits outside the bundle"
+        },
+        {
+          "name": "inputs",
+          "status": "pass",
+          "detail": "5 receipts match their inputs"
+        },
+        {
+          "name": "deviations",
+          "status": "pass",
+          "detail": "source_revision_replaced: control, a4d91c07, c3f60b28, e8b27d51"
+        }
+      ],
+      "counts": {
+        "audits": 5,
+        "entries": 3,
+        "files": 33
+      }
+    },
+    "evidenceVerifyViolation": {
+      "status": "violation",
+      "kind": "campaign",
+      "id": "e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc",
+      "checks": [
+        {
+          "name": "files",
+          "status": "pass",
+          "detail": "20 files match the manifest"
+        },
+        {
+          "name": "journal",
+          "status": "pass",
+          "detail": "3 entries; the chain holds"
+        },
+        {
+          "name": "approved_scope",
+          "status": "pass",
+          "detail": "3 receipts name the approved scope"
+        },
+        {
+          "name": "gate_b",
+          "status": "violation",
+          "detail": "The rule.decision for XCHG-002 of audit 1f6c3b8e5a2d4c9f7e0b1a4d6c8e2f35 names composition 799de66a476f67dcdef29201f0ebf7addf6bb0664ee7a0d15580caa219a690f3, which is not the digest of its composition.json"
+        },
+        {
+          "name": "inputs",
+          "status": "pass",
+          "detail": "3 receipts match their inputs"
+        },
+        {
+          "name": "deviations",
+          "status": "pass",
+          "detail": "No deviations."
+        }
+      ],
+      "counts": {
+        "audits": 3,
+        "entries": 3,
+        "files": 20
+      }
     }
   }
 }
