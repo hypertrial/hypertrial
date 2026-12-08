@@ -1328,6 +1328,8 @@ class Store:
                 raise ValueError("invalidated session cannot be resumed")
             if status == "running" and session["status"] != "running":
                 raise ValueError("use resume_session to start a new run")
+            if status == "paused":  # a paused session has no worker left: its running jobs requeue, as for an expired lease
+                self._recover(db, session_id, _time(time.time()), _job_attempt_limit(session), all_leases=True)
             db.execute("UPDATE sessions SET status=? WHERE id=?", (status, session_id))
             self._event(db, session_id, "session_status", {"status": status})
             db.commit()

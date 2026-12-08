@@ -24,7 +24,7 @@ type SessionStatusResult = {
   counts: Record<Resource | 'decisions', number>; blockedBy: BlockedReason[];
   publications: { status: string; url?: string }[]; merges: { status: string }[];
 };
-type RecordItem = { id: string; unavailable_fields?: string[]; status?: string; freshness?: string; summary?: string; statement?: string; role?: string; loop?: string; severity?: string; method?: string; reason?: string };
+type RecordItem = { id?: string; path?: string; unavailable_fields?: string[]; status?: string; freshness?: string; summary?: string; statement?: string; role?: string; loop?: string; severity?: string; method?: string; reason?: string };
 type RecordsPage = { offset: number; total: number; next: number | null; revision: number; items: RecordItem[] };
 type Stage = 'start' | 'queued' | 'running' | 'stopping' | 'paused' | 'blocked' | 'completed' | 'invalidated' | 'failed' | 'interrupted';
 
@@ -301,8 +301,8 @@ function SessionRecords({ projectId, session }: { projectId: string; session: Se
     {page.isPending && !expired && <p className="autonomy-message" role="status">Loading {label}…</p>}
     {page.isError && !expired && <p className="autonomy-warning" role="alert">Couldn’t load these readings. <button className="text-button" disabled={page.isFetching} onClick={() => void page.refetch()}>Retry Readings</button></p>}
     {data && <>
-      <div className="autonomy-list">{data.items.map(item => <article className="autonomy-row" key={item.id}>
-        <strong>{item.id}</strong>
+      <div className="autonomy-list">{data.items.map(item => <article className="autonomy-row" key={item.path ?? item.id}>
+        <strong>{item.path ?? item.id}</strong>
         {(item.statement ?? item.summary) && <p>{item.statement ?? item.summary}</p>}
         <dl>{recordFields.map(([key, name]) => item[key] !== undefined && <div key={key}><dt>{name}</dt><dd>{item[key]}</dd></div>)}</dl>
         {item.unavailable_fields && item.unavailable_fields.length > 0 && <p className="autonomy-message">Unavailable: {item.unavailable_fields.join(', ')}</p>}

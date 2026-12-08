@@ -119,19 +119,32 @@ def test_resume_preserves_attempts_and_validates_deadline(tmp_path: Path) -> Non
     enqueue(store, session)
     job = store.claim_job(session, "worker", now=2, lease_seconds=100)
     assert job is not None
-    store.session_status(session, "paused")
     with pytest.raises(ValueError, match="two hours"):
         store.resume_session(session, now=4, deadline=7205)
     with pytest.raises(ValueError, match="live job leases"):
         store.resume_session(session, now=4, deadline=7204)
-    store.resume_session(session, now=102, deadline=7302)
-    next_job = store.claim_job(session, "worker", now=103)
+    store.session_status(session, "paused")  # the pause ends the job's lease, so the session resumes while it was live
+    store.resume_session(session, now=4, deadline=7204)
+    next_job = store.claim_job(session, "worker", now=5)
     assert next_job is not None and next_job["attempt"] == 2
     with pytest.raises(ValueError, match="lease"):
-        store.finish_job(job["id"], job["lease_token"], {"status": "succeeded"}, now=103)
+        store.finish_job(job["id"], job["lease_token"], {"status": "succeeded"}, now=5)
     store.invalidate(session, {"head": "changed"})
     with pytest.raises(ValueError, match="invalidated"):
         store.resume_session(session, now=104, deadline=105)
+
+
+def test_pausing_requeues_the_stopped_job_so_its_session_resumes(tmp_path: Path) -> None:
+    store, session = make_store(tmp_path)
+    job_id = enqueue(store, session)
+    job = store.claim_job(session, "worker", now=2, lease_seconds=100)
+    assert job is not None
+    store.session_status(session, "paused")
+    with pytest.raises(ValueError, match="lease"):
+        store.finish_job(job_id, job["lease_token"], {"status": "succeeded"}, now=3)
+    store.resume_session(session, now=4, deadline=7204)
+    next_job = store.claim_job(session, "worker", now=5)
+    assert next_job is not None and next_job["attempt"] == 2
 
 
 def test_revision_compare_and_swap_and_history(tmp_path: Path) -> None:

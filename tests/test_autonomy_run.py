@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -19,8 +20,10 @@ import pytest
 from audit_child_stub import _commit
 from audit_events import assert_ordered
 
-from mentat import autonomy_run, canonical, evidence, runqueue, workspace
+from mentat import audit_run, autonomy_run, canonical, evidence, runqueue, workspace
+from mentat.autonomy import state_path
 from mentat.autonomy_run import HEAD_MOVED, UNEXPECTED
+from mentat.autonomy_state import Store
 
 STUB = Path(__file__).with_name("autonomy_child_stub.py")
 RID = "7d2f9a4c1e8b4f3a9c6d5e4f3a2b1c0d"
@@ -245,6 +248,45 @@ def test_reads_page_filter_and_reject(runs):
     with pytest.raises(workspace.WorkspaceError) as malformed:
         autonomy_run.get(runs.state, "NOT-HEX")
     assert malformed.value.code == "invalid_request"
+
+
+def test_a_stopped_session_leaves_no_live_lease(tmp_path, monkeypatch):
+    """In-process: the Coordinator pauses the session with a worker's lease still live, as a cancel does. The pause must end
+    that lease, or resume_session refuses the session until the lease expires."""
+    state, repo = tmp_path / "state", tmp_path / "repo"
+    state.mkdir()
+    repo.mkdir()
+    path = state / "autonomy" / "runs" / RID
+    path.mkdir(parents=True)
+    receipt = {"version": 1, "runId": RID, "repo": str(repo), "mode": "run", "sessionId": None, "specSurface": None,
+               "seconds": 60, "backend": "codex", "costCap": None, "head": "head", "createdAt": "2026-12-08T09:00:00Z",
+               "queueSeq": 0, "status": "running"}
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+    session_ids = []
+
+    class StoppedCoordinator:
+        def __init__(self, _repo, store, meter, worker, github, *, mapping_share_spent=None):
+            self.store, self.session_id, self.stop = store, None, threading.Event()
+
+        def run(self, *, resume=None, spec_surface=None):
+            self.session_id = self.store.new_session(str(repo), "base", "head", {}, 1, 5000)
+            session_ids.append(self.session_id)
+            self.store.enqueue_job(self.session_id, "scl", "explorer", "item", "digest", {"task": "check"})
+            assert self.store.claim_job(self.session_id, "worker", now=2, lease_seconds=7200) is not None
+            self.store.session_status(self.session_id, "paused")
+
+    monkeypatch.setattr(autonomy_run, "Coordinator", StoppedCoordinator)
+    monkeypatch.setattr(autonomy_run, "DockerWorker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "GitHub", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "CodexAgent", lambda: None)
+    progress = audit_run.Progress(audit_run.Journal(path / "progress.jsonl"), receipt["seconds"])
+    try:
+        autonomy_run._session(state, path, receipt, progress)
+    finally:
+        progress.close()
+    store = Store(state_path(repo, state))
+    store.resume_session(session_ids[0], now=4, deadline=7204)
+    assert store.snapshot(session_ids[0])["jobs"][0]["status"] == "queued"
 
 
 def test_active_lists_a_running_run(runs):

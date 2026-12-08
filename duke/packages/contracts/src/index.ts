@@ -422,7 +422,13 @@ export const autonomyStatusResultSchema = z.object({ sessionId: sessionIdSchema,
 export const autonomyRecordsParamsSchema = z.object({ repo: absolutePathSchema, sessionId: sessionIdSchema, resource: autonomyResourceSchema, offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional(), revision: z.number().int().min(0).optional() }).strict();
 // Record items keep the projection's names. Other fields are dropped, as the Duke view never reads them.
 const autonomyRecordSchema = z.object({ id: z.string().min(1).max(256), unavailable_fields: z.array(z.string().max(128)).max(64).optional(), status: autonomyText.optional(), freshness: autonomyText.optional(), summary: autonomyText.optional(), statement: autonomyText.optional(), role: autonomyText.optional(), loop: autonomyText.optional(), severity: autonomyText.optional(), method: autonomyText.optional(), reason: autonomyText.optional() });
-export const autonomyRecordsResultSchema = z.object({ resource: autonomyResourceSchema, offset: z.number().int().min(0), total: z.number().int().min(0), next: z.number().int().min(0).nullable(), revision: z.number().int().min(0), items: z.array(autonomyRecordSchema).max(100) }).strict();
+// An inventory item is a surface and its mapping status, as the projection gives it: no id.
+const autonomyInventoryItemSchema = z.object({ path: autonomyText.min(1), status: z.enum(['mapped', 'unmapped']), reason: autonomyText });
+const autonomyRecordsPageFields = { offset: z.number().int().min(0), total: z.number().int().min(0), next: z.number().int().min(0).nullable(), revision: z.number().int().min(0) };
+export const autonomyRecordsResultSchema = z.discriminatedUnion('resource', [
+  z.object({ resource: autonomyResourceSchema.exclude(['inventory']), ...autonomyRecordsPageFields, items: z.array(autonomyRecordSchema).max(100) }).strict(),
+  z.object({ resource: z.literal('inventory'), ...autonomyRecordsPageFields, items: z.array(autonomyInventoryItemSchema).max(100) }).strict(),
+]);
 export const autonomyFeedbackParamsSchema = z.object({ repo: absolutePathSchema, sessionId: sessionIdSchema, requestId: autonomyRequestIdSchema, message: z.string().refine(value => value.trim().length > 0 && bytesAtMost(8192)(value), { message: 'message must be non-blank and at most 8192 bytes.' }) }).strict();
 export const autonomyFeedbackResultSchema = z.object({ status: z.literal('recorded'), seq: z.number().int().min(1) }).strict();
 export const autonomyUpdatedSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, sessionId: sessionIdSchema.nullable(), status: auditStatusSchema, progressBytes: z.number().int().min(0), logBytes: z.number().int().min(0) }).strict();

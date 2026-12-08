@@ -58,7 +58,7 @@ const defaultRecords = (): Record<Resource, Json[]> => ({
   findings: ex.autonomyRecordsPage.items,
   evidence: numbered('Evidence', ex.autonomyStatus.counts.evidence),
   jobs: numbered('Job', ex.autonomyStatus.counts.jobs),
-  inventory: numbered('Inventory', ex.autonomyStatus.counts.inventory),
+  inventory: Array.from({ length: ex.autonomyStatus.counts.inventory }, (_, index) => ({ path: `src/module-${index + 1}.py`, status: 'unmapped', reason: 'Initial inventory; mapping has not been assessed.' })),
 });
 
 const activeStatus = (status: string) => ['queued', 'running', 'cancel_requested'].includes(status);

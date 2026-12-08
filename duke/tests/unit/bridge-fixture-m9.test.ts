@@ -33,6 +33,12 @@ describe('M9 bridge fixture', () => {
     expect(() => validateBridgeResult('autonomy.status', examples.autonomyStatus)).not.toThrow();
     expect(() => validateBridgeResult('autonomy.records', examples.autonomyRecordsPage)).not.toThrow();
   });
+  it('validates an inventory page, whose items are surfaces with a mapping status and no id', () => {
+    const page = { resource: 'inventory', offset: 0, total: 1, next: null, revision: 57, items: [{ path: 'src/app.py', status: 'unmapped', reason: 'Initial inventory; mapping has not been assessed.' }] };
+    expect(() => validateBridgeResult('autonomy.records', page)).not.toThrow();
+    expect(() => validateBridgeResult('autonomy.records', { ...page, items: [{ ...page.items[0], status: 'current' }] })).toThrow();
+    expect(() => validateBridgeResult('autonomy.records', { ...examples.autonomyRecordsPage, items: [{ path: 'src/app.py', status: 'unmapped', reason: 'x' }] })).toThrow();
+  });
   it('validates the records conflict, the feedback result and the updated notification', () => {
     expect(() => bridgeErrorSchema.parse(examples.autonomyRecordsChanged.error)).not.toThrow();
     expect(() => validateBridgeResult('autonomy.feedback', examples.autonomyFeedbackRecorded)).not.toThrow();
