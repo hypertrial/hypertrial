@@ -154,10 +154,10 @@ def test_deferred_verification_reproduces_once_without_repair_or_publication(tmp
     base = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'state/state.db')
     identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()}
-    policy = {'schema_version': 2, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+    policy = {'schema_version': 4, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
               'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
               'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
-              'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
+              'concurrency': 3, 'max_attempts': 3, 'review_rounds': 5, 'local_trial': identity}
     (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     from mentat import source_verify
 
@@ -382,10 +382,10 @@ def _audit_session(tmp_path, monkeypatch, agent, checks=()):
     base = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'state/state.db')
     identity = {'base': base, 'request_id': 'audit', 'repair_paths': ()}
-    policy = {'schema_version': 2, 'repo': str(repo.resolve()), 'mandatory_local_checks': [list(c) for c in checks],
+    policy = {'schema_version': 4, 'repo': str(repo.resolve()), 'mandatory_local_checks': [list(c) for c in checks],
               'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
               'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
-              'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
+              'concurrency': 3, 'max_attempts': 3, 'review_rounds': 5, 'local_trial': identity}
     (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
     monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
@@ -695,10 +695,10 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
     base = git(repo, 'rev-parse', 'HEAD')
     identity = {'base': base, 'request_id': 'configured-audit', 'repair_paths': ()}
     store = Store(tmp_path / 'state/state.db')
-    policy = {'schema_version': 2, 'repo': str(repo.resolve()),
+    policy = {'schema_version': 4, 'repo': str(repo.resolve()),
               'mandatory_local_checks': [command, command], 'mandatory_worker_checks': [],
               'mandatory_source_checks': [], 'model': 'gpt-6.1-terra', 'reasoning_effort': 'high',
-              'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3,
+              'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3, 'review_rounds': 5,
               'local_trial': identity}
     (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     from mentat import source_verify
@@ -872,10 +872,10 @@ def test_audit_reproduction_revision_is_bounded_and_reviewed(tmp_path, monkeypat
     base = git(repo, 'rev-parse', 'HEAD')
     store = Store(tmp_path / 'state/state.db')
     identity = {'base': base, 'request_id': 'audit-revision', 'repair_paths': ()}
-    policy = {'schema_version': 2, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+    policy = {'schema_version': 4, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
               'mandatory_worker_checks': [], 'mandatory_source_checks': [], 'model': 'gpt-6.1-terra',
               'reasoning_effort': 'high', 'auto_merge': False, 'session_seconds': 3600,
-              'concurrency': 3, 'max_attempts': 3, 'local_trial': identity}
+              'concurrency': 3, 'max_attempts': 3, 'review_rounds': 5, 'local_trial': identity}
     (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()
     monkeypatch.setattr('mentat.autonomy.current_tool_identity', lambda: {'frontend_sha256': frontend})
@@ -1096,10 +1096,10 @@ def _local_audit(tmp_path, monkeypatch, repo, agent, *, clock=None, mapping_shar
     identity = {'base': base, 'request_id': 'mapping-audit', 'repair_paths': ()}
     store = Store(tmp_path / 'state/state.db')
     command = ['python3', '-m', 'unittest', 'discover']
-    policy = {'schema_version': 2, 'repo': str(repo.resolve()),
+    policy = {'schema_version': 4, 'repo': str(repo.resolve()),
               'mandatory_local_checks': [command], 'mandatory_worker_checks': [],
               'mandatory_source_checks': [], 'model': 'gpt-6.1-terra', 'reasoning_effort': 'high',
-              'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3,
+              'auto_merge': False, 'session_seconds': 3600, 'concurrency': 3, 'max_attempts': 3, 'review_rounds': 5,
               'local_trial': identity}
     (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     frontend = hashlib.sha256(Path(source_verify.__file__).read_bytes()).hexdigest()

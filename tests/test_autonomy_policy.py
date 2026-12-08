@@ -6,7 +6,7 @@ import pytest
 from fakes import pinned
 
 from mentat.autonomy import default_config, state_path
-from mentat.autonomy_policy import check_policy, load_policy_path, pin_policy
+from mentat.autonomy_policy import check_policy, load_policy_path, merge_authority, pin_policy
 
 
 def test_known_repository_pins_all_minimum_gates_outside_repo(tmp_path):
@@ -26,6 +26,31 @@ def test_known_repository_pins_all_minimum_gates_outside_repo(tmp_path):
     changed = {**config, "local_checks": [["true"]]}
     with pytest.raises(ValueError, match="removes a required"):
         check_policy(changed, policy)
+
+
+def test_only_schema_4_loads_and_requires_review_rounds(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config = pinned(default_config(repo))
+    path = state_path(repo, tmp_path / "state")
+    policy = pin_policy(repo, tmp_path / "state", config)
+    assert policy["schema_version"] == 4 and policy["review_rounds"] == config["max_attempts"]
+    file = path.parent / "policy.json"
+    for version in (1, 2, 3):
+        file.write_text(json.dumps({**policy, "schema_version": version}))
+        with pytest.raises(ValueError, match="unsupported local policy"):
+            load_policy_path(path)
+        with pytest.raises(ValueError, match="unsupported local policy"):
+            check_policy(config, {**policy, "schema_version": version})
+    file.write_text(json.dumps({key: value for key, value in policy.items() if key != "review_rounds"}))
+    with pytest.raises(ValueError, match="invalid review rounds"):
+        load_policy_path(path)
+
+
+def test_merge_policy_presence_sets_the_mode():
+    assert merge_authority({"schema_version": 4}) is None
+    with pytest.raises(ValueError, match="unsupported local merge authority"):
+        merge_authority({"schema_version": 4, "merge_policy": None})
 
 
 def test_unknown_repo_cannot_grant_itself_merge_authority(tmp_path):

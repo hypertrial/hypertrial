@@ -28,10 +28,11 @@ def _setup(repo, tmp_path):
     git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "HEAD"))
     store = Store(tmp_path / "state/state.db")
     policy = {
-        "schema_version": 1, "repo": str(repo.resolve()),
+        "schema_version": 4, "repo": str(repo.resolve()),
         "mandatory_local_checks": [["check"]], "mandatory_worker_checks": [],
+        "mandatory_source_checks": config["source_checks"],
         "model": "gpt-6.1-terra", "reasoning_effort": "high", "auto_merge": True,
-        "session_seconds": 7200, "concurrency": 3, "max_attempts": 3,
+        "session_seconds": 7200, "concurrency": 3, "max_attempts": 3, "review_rounds": 3,
     }
     (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     return store, config

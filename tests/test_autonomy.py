@@ -142,8 +142,10 @@ def run(repo, tmp_path, agent=None, worker=None, concurrency=3, clock=None):
     clock_kwargs = {} if clock is None else {"clock": clock}
     store = Store(tmp_path / "state/state.db")
     policy = {
-        "schema_version": 1,
+        "schema_version": 4,
         "repo": str(repo.resolve()),
+        "mandatory_source_checks": [],
+        "review_rounds": 3,
         "mandatory_local_checks": [["check"]],
         "mandatory_worker_checks": [],
         "model": "gpt-6.1-terra",
@@ -620,8 +622,10 @@ def test_agent_receives_committed_context_and_review_diff(repo, tmp_path):
 def test_rejects_config_that_removes_pinned_gate(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
     policy = {
-        "schema_version": 1,
+        "schema_version": 4,
         "repo": str(repo.resolve()),
+        "mandatory_source_checks": [],
+        "review_rounds": 3,
         "mandatory_local_checks": [["required"]],
         "mandatory_worker_checks": [],
         "model": "gpt-6.1-terra",

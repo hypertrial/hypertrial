@@ -40,8 +40,9 @@ def saved_session(tmp_path):
     }
     state_root = tmp_path / "state"
     store = Store(state_path(repo, state_root))
-    policy = {"schema_version": 1, "mandatory_local_checks": [["check"]],
-              "mandatory_worker_checks": [], "model": "test"}
+    policy = {"schema_version": 4, "mandatory_local_checks": [["check"]],
+              "mandatory_worker_checks": [], "mandatory_source_checks": [], "model": "test",
+              "review_rounds": 3}
     (store.path.parent / "policy.json").write_text(json.dumps(policy))
 
     def create(*, proof_revision=head, session_repo=repo, pin_authority=True, tool_identity=None, evidence_changes=None):
@@ -137,8 +138,9 @@ def test_candidate_proof_is_stale_for_unchanged_checkout(saved_session):
 def test_status_invalidates_when_saved_authority_drifts(saved_session, drift):
     _, store, create, status = saved_session
     session = create()
-    policy = {"schema_version": 1, "mandatory_local_checks": [["check"]],
-              "mandatory_worker_checks": [], "model": "test"}
+    policy = {"schema_version": 4, "mandatory_local_checks": [["check"]],
+              "mandatory_worker_checks": [], "mandatory_source_checks": [], "model": "test",
+              "review_rounds": 3}
     policy_path = store.path.parent / "policy.json"
     policy_path.write_text(json.dumps(policy))
     current = status(session)

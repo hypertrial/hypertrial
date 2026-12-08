@@ -35,12 +35,12 @@ def setup_trial(tmp_path, monkeypatch):
     monkeypatch.setattr(autonomy_policy, "local_trial_config", lambda repo, head: pinned(default_config(repo)))
     store = Store(tmp_path / "state" / "state.db")
     identity = {"base": base, "request_id": "request-1", "repair_paths": ()}
-    policy = {"schema_version": 2, "repo": str(repo.resolve()),
+    policy = {"schema_version": 4, "repo": str(repo.resolve()),
               "mandatory_local_checks": [], "mandatory_worker_checks": [],
               "mandatory_source_checks": [], "model": "gpt-6.1-terra",
               "reasoning_effort": "high", "auto_merge": False,
               "session_seconds": 3600, "concurrency": 3, "max_attempts": 3,
-              "local_trial": {**identity, "repair_paths": []}}
+              "review_rounds": 5, "local_trial": {**identity, "repair_paths": []}}
     (store.path.parent / "policy.json").write_text(json.dumps(stored_policy(policy)))
     monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
     calls = []
@@ -250,7 +250,7 @@ def _review_session(tmp_path, monkeypatch, *, trial):
     repo, store, policy, identity, _, _ = setup_trial(tmp_path, monkeypatch)
     base = _valid_fas_commit(repo)
     trial_identity = {"base": base, "request_id": identity["request_id"], "repair_paths": []}
-    # Ordinary runs never carry local_trial; their policy.json may still contain review_rounds.
+    # Ordinary runs never carry local_trial; their schema 4 policy.json still holds review_rounds.
     policy.update(local_trial=trial_identity, review_rounds=5)
     if not trial:
         policy.pop("local_trial")
@@ -334,40 +334,6 @@ def test_failed_verification_repair_round_limit_follows_session_config(tmp_path,
     coordinator._advance(precheck, outcome)
     jobs = store.snapshot(coordinator.session_id)["jobs"]
     assert sorted(j["payload"]["round"] for j in jobs if j["payload"]["kind"] == "investigate_defect") == retried
-
-
-def _legacy_trial(tmp_path, monkeypatch):
-    """Re-pin a policy.json written before review_rounds existed; return a session on its config."""
-    from mentat.autonomy_policy import pin_local_trial_policy, prepare_local_trial_config
-
-    repo, store, _, _, _, _ = setup_trial(tmp_path, monkeypatch)
-    base = _valid_fas_commit(repo)
-    trial = {"base": base, "request_id": "request-1", "repair_paths": []}
-    path = store.path.parent / "policy.json"
-    path.unlink()
-    current = pin_local_trial_policy(store, repo, trial)
-    assert current["review_rounds"] == 5
-    # Written to disk exactly as a policy pinned before review_rounds existed.
-    legacy = {key: value for key, value in current.items() if key != "review_rounds"}
-    path.write_text(json.dumps(legacy, indent=2) + "\n")
-    before = path.read_bytes()
-    pinned = pin_local_trial_policy(store, repo, trial)
-    assert path.read_bytes() == before
-    assert "review_rounds" not in pinned
-    config = prepare_local_trial_config(repo, base, pinned["local_trial"], pinned)
-    assert "review_rounds" not in config and config["max_attempts"] == 3
-    coordinator = Coordinator(repo, store, Adapter(), Adapter(), Adapter(),
-                              local_trial={**trial, "repair_paths": ()})
-    coordinator.config = config
-    coordinator.session_id = store.new_session(str(repo), base, base, config, 1, 100)
-    coordinator.tool_identity = {}
-    return store, base, coordinator
-
-
-@pytest.mark.parametrize("round_number, retried", [(1, [2]), (2, [])])
-def test_legacy_trial_policy_keeps_max_attempts_review_rounds(tmp_path, monkeypatch, round_number, retried):
-    store, base, coordinator = _legacy_trial(tmp_path, monkeypatch)
-    assert _split_verification_round(coordinator, store, base, round_number) == retried
 
 
 @pytest.mark.parametrize("value, accepted", [

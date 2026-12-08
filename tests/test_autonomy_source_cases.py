@@ -35,7 +35,7 @@ def case_config(tmp_path):
     return repo, config
 
 
-def test_v2_policy_pins_ordered_cases_and_descriptors_without_aliases(case_config, tmp_path):
+def test_policy_pins_ordered_cases_and_descriptors_without_aliases(case_config, tmp_path):
     repo, config = case_config
     first = deepcopy(config['source_checks'][0])
     second = deepcopy(first)
@@ -44,7 +44,7 @@ def test_v2_policy_pins_ordered_cases_and_descriptors_without_aliases(case_confi
     second['counterexample_cases'].append({'path': 'other.py', 'function': 'bad'})
     config['source_checks'].append(second)
     policy = pin_policy(repo, tmp_path / 'state', config)
-    assert policy['schema_version'] == 2
+    assert policy['schema_version'] == 4
     assert policy['mandatory_source_checks'] == [first, second]
     path = state_path(repo, tmp_path / 'state')
     assert load_policy_path(path)['mandatory_source_checks'] == [first, second]
@@ -71,27 +71,6 @@ def test_v2_policy_pins_ordered_cases_and_descriptors_without_aliases(case_confi
             changed['source_checks'][1]['counterexample_cases'].reverse()
         with pytest.raises(ValueError):
             check_policy(changed, policy)
-
-
-def test_v1_policy_rejects_new_cases_without_rewriting_authority(case_config, tmp_path):
-    repo, case_config_value = case_config
-    plain = deepcopy(case_config_value)
-    plain['source_checks'][0].pop('counterexample_cases')
-    legacy = stored_policy({'schema_version': 1, 'repo': str(repo.resolve()),
-              'mandatory_local_checks': [], 'mandatory_worker_checks': [],
-              'model': plain['model'], 'reasoning_effort': plain['reasoning_effort'],
-              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3})
-    policy_path = state_path(repo, tmp_path / 'state').parent / 'policy.json'
-    policy_path.parent.mkdir(parents=True, exist_ok=True)
-    policy_path.write_text(json.dumps(legacy))
-    before = policy_path.read_bytes()
-    assert load_policy_path(policy_path.parent / 'state.db') == legacy
-    check_policy(plain, legacy)
-    with pytest.raises(ValueError):
-        check_policy(case_config_value, legacy)
-    with pytest.raises(ValueError):
-        pin_policy(repo, tmp_path / 'state', case_config_value)
-    assert policy_path.read_bytes() == before
 
 
 @pytest.mark.parametrize('fault', ['unknown', 'missing_path', 'missing_function', 'unsafe',
@@ -321,11 +300,12 @@ def run_case_workflow(repo, config, tmp_path, worker, agent_class=RecordingAgent
     git(repo, 'commit', '-qm', 'workspace policy')
     git(repo, 'update-ref', 'refs/remotes/origin/main', git(repo, 'rev-parse', 'HEAD'))
     store = Store(tmp_path / 'workflow/state.db')
-    policy = {'schema_version': 2, 'repo': str(repo.resolve()),
+    policy = {'schema_version': 4, 'repo': str(repo.resolve()),
               'mandatory_local_checks': [['check']], 'mandatory_worker_checks': [],
               'mandatory_source_checks': deepcopy(config['source_checks']),
               'model': config['model'], 'reasoning_effort': config['reasoning_effort'],
-              'auto_merge': True, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3}
+              'auto_merge': True, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3,
+              'review_rounds': 3}
     (store.path.parent / 'policy.json').write_text(json.dumps(stored_policy(policy)))
     agent, github = agent_class(worker), RecordingGitHub()
     coordinator = Coordinator(repo, store, agent, worker, github)
@@ -653,27 +633,27 @@ def test_case_checks_stop_at_cancellation_or_deadline(checked_case_repo, tmp_pat
     assert not worker.replays
 
 
-def test_v1_no_case_source_checks_allow_distinct_contracts_on_same_function(checked_case_repo, tmp_path):
+def test_no_case_source_checks_allow_distinct_contracts_on_same_function(checked_case_repo, tmp_path):
     repo, head, config = checked_case_repo
     first = deepcopy(config['source_checks'][0])
     first.pop('counterexample_cases')
     first['claim_id'] = 'claim-one'
     second = {**deepcopy(first), 'claim_id': 'claim-two', 'requires': 'x == 1', 'ensures': 'result == 1'}
-    config['source_checks'] = [first, second, deepcopy(first)]
+    config['source_checks'] = [first, second]
     validate_config(config)
-    legacy = stored_policy({'schema_version': 1, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
-              'mandatory_worker_checks': [], 'model': config['model'],
-              'reasoning_effort': config['reasoning_effort'], 'auto_merge': False,
-              'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3})
-    check_policy(config, legacy)
+    policy = stored_policy({'schema_version': 4, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+              'mandatory_worker_checks': [], 'mandatory_source_checks': deepcopy(config['source_checks']),
+              'model': config['model'], 'reasoning_effort': config['reasoning_effort'], 'auto_merge': False,
+              'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3, 'review_rounds': 3})
+    check_policy(config, policy)
     _, evidence = execute_check(repo, head, config, tmp_path, ReplayWorker())
     assert evidence['status'] == 'passed'
-    assert [item['claim_id'] for item in evidence['source']] == ['claim-one', 'claim-two', 'claim-one']
-    assert [item['contract']['requires'] for item in evidence['source']] == ['x == 0', 'x == 1', 'x == 0']
+    assert [item['claim_id'] for item in evidence['source']] == ['claim-one', 'claim-two']
+    assert [item['contract']['requires'] for item in evidence['source']] == ['x == 0', 'x == 1']
     assert evidence['source_cases'] == []
 
 
-def test_legacy_no_case_timeout_is_forwarded_without_changing_logical_contract(checked_case_repo, tmp_path, monkeypatch):
+def test_no_case_timeout_is_forwarded_without_changing_logical_contract(checked_case_repo, tmp_path, monkeypatch):
     from mentat import source_verify
 
     repo, head, config = checked_case_repo
@@ -681,10 +661,12 @@ def test_legacy_no_case_timeout_is_forwarded_without_changing_logical_contract(c
     config['source_checks'][0]['timeout_ms'] = 750
     config['source_checks'][0]['claim_id'] = 'claim-one'
     validate_config(config)
-    legacy = stored_policy({'schema_version': 1, 'mandatory_local_checks': [], 'mandatory_worker_checks': [],
+    policy = stored_policy({'schema_version': 4, 'repo': str(repo.resolve()), 'mandatory_local_checks': [],
+              'mandatory_worker_checks': [], 'mandatory_source_checks': deepcopy(config['source_checks']),
               'model': config['model'], 'reasoning_effort': config['reasoning_effort'],
-              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3})
-    check_policy(config, legacy)
+              'auto_merge': False, 'session_seconds': 7200, 'concurrency': 3, 'max_attempts': 3,
+              'review_rounds': 3})
+    check_policy(config, policy)
     verify = source_verify.verify_source
     calls = []
 

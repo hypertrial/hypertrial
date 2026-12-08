@@ -470,7 +470,7 @@ def test_private_policy_is_explicit_and_pinned_without_workspace_schema_change(r
     assert validate_config(config) == config and len(config) == 14
     state = tmp_path / "state"
     policy = pin_policy(remote.repo, state, config, merge_policy="controller-private")
-    assert policy["schema_version"] == 3 and policy["merge_policy"] == remote.policy
+    assert policy["schema_version"] == 4 and policy["merge_policy"] == remote.policy
     path = state_path(remote.repo, state)
     raw = path.with_name("policy.json").read_bytes()
     assert load_policy_path(path) == policy
@@ -480,7 +480,7 @@ def test_private_policy_is_explicit_and_pinned_without_workspace_schema_change(r
     assert path.with_name("policy.json").read_bytes() == raw
     narrowed = {**config, "auto_merge": False}
     check_policy(narrowed, policy)
-    for bad in ({**policy, "schema_version": 2}, {**policy, "merge_policy": None}):
+    for bad in ({**policy, "schema_version": 3}, {**policy, "merge_policy": None}):
         with pytest.raises(ValueError):
             check_policy(config, bad)
     assert not remote.pushes
@@ -491,7 +491,7 @@ def test_private_policy_cannot_rewrite_existing_protected_policy(remote, tmp_pat
     (remote.repo / "titanic.csv").touch()
     config = pinned(default_config(remote.repo))
     policy = pin_policy(remote.repo, tmp_path / "state", config)
-    assert policy["schema_version"] == 2 and "merge_policy" not in policy
+    assert policy["schema_version"] == 4 and "merge_policy" not in policy
     with pytest.raises(ValueError, match="merge authority changed"):
         pin_policy(remote.repo, tmp_path / "state", config, merge_policy="controller-private")
     assert load_policy_path(state_path(remote.repo, tmp_path / "state")) == policy
@@ -597,7 +597,7 @@ def test_cli_init_explicit_private_policy(remote, tmp_path):
     assert result.exit_code == 0, result.output
     value = json.loads(result.output)
     assert value["local_policy"]["merge_policy"] == remote.policy
-    assert value["local_policy"]["schema_version"] == 3
+    assert value["local_policy"]["schema_version"] == 4
     assert not remote.pushes
 
 
