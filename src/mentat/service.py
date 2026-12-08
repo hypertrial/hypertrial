@@ -611,8 +611,9 @@ def scope_get(state: Path, wid: str) -> dict:
         result["changes"]["approved"] = None
     else:
         form = scope.saved_form(state, wid, latest["subjectDigest"])
-        if form is not None:  # an approval made before H1 has no saved form
-            result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
+        if form is None:  # every approval has a saved form, written before Gate A, so this is corrupt state
+            raise workspace.WorkspaceError("internal", "The approved scope has no saved form")
+        result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
         result["changes"]["approved"] = scope.diff(form, scope.current_form(state, wid))
     try:
         subject = scope.approval_subject(state, wid)

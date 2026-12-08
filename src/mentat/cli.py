@@ -786,7 +786,10 @@ def scope_dry_run(ctx: typer.Context, wid: str, output_json: JsonOutput = False)
     try:
         with Bridge(ctx.obj["state"]).runner_change():
             counts = service.scope_dry_run(state, wid, uuid4().hex)
-        record = service.scope_get(state, wid)["dryRun"]["record"]
+        dry_run = service.scope_get(state, wid)["dryRun"]
+        if dry_run["status"] == "none":  # the scope moved after the run stored its record
+            raise ValueError("The scope changed after the dry run; run it again")
+        record = dry_run["record"]
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
