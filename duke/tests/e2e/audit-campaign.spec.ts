@@ -133,7 +133,7 @@ test('an older run selected disables Run Again, and the note says to select the 
   await expect(button(page, 'Run Again')).toBeEnabled();
   await page.getByLabel('Run', { exact: true }).selectOption(run1Id);
   await expect(page.getByRole('heading', { name: 'Run 1 of 3', exact: true })).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: 'Select the latest run to run again.' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Run Again is available from the latest run.' })).toBeVisible();
   await expect(button(page, 'Run Again')).toBeDisabled();
   expect(again(mock)).toEqual([]);
 });

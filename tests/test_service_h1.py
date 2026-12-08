@@ -3,12 +3,14 @@
 Helpers and the fake runner come from the S1 service tests, as the scope dry-run tests reuse the scope tests.
 """
 
+import contextlib
 import json
 import uuid
 
 import pytest
 from test_service_s1 import (  # noqa: F401 - fakes is the autouse fixture the S1 service tests use
     ACTOR,
+    AID,
     NOTES,
     PLAN,
     SUMMARY,
@@ -48,14 +50,24 @@ def test_scope_get_reports_the_approved_form_and_no_changes_after_approval(tmp_p
     assert after["changes"]["approved"] == []
 
 
-def test_an_approval_without_a_saved_form_omits_approved(tmp_path, monkeypatch):
+def test_an_approval_without_a_saved_form_is_corrupt_state(tmp_path, monkeypatch):
     state, wid, _, _ = approved(tmp_path)
     monkeypatch.setattr(scope, "saved_form", lambda state, wid, subject_digest: None)
 
-    result = service.scope_get(state, wid)
+    with pytest.raises(workspace.WorkspaceError, match="has no saved form") as corrupt:
+        service.scope_get(state, wid)
+    assert corrupt.value.code == "internal"
 
-    assert "approved" not in result
-    assert result["approval"]["status"] == "approved"
+
+def test_audit_start_refuses_an_edit_made_after_approval(tmp_path):
+    state, wid, _, _ = approved(tmp_path)
+    scope.save(state, wid, form(requirements=[{"area": "nonfunctional", "statement": REQUIREMENT,
+                                               "origin": "intended"}]))
+
+    with pytest.raises(workspace.WorkspaceError, match="Approve the current scope at Gate A") as refused:
+        service.audit_start(state, AID, wid, backend="codex", runner_guard=contextlib.nullcontext, child=["/nonexistent"])
+    assert refused.value.code == "invalid_request"
+    assert not (state / "audits").exists()
 
 
 def test_an_edit_after_approval_shows_in_the_approved_changes(tmp_path):

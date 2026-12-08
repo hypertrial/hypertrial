@@ -29,14 +29,16 @@ export function ApiKeySection({ apiKey }: { apiKey: ApiKeyStatus }) {
     setKey('');
     save.mutate(value);
   };
-  const showForm = !apiKey.set || replacing;
+  const showForm = !apiKey.error && (!apiKey.set || replacing);
 
   return <section className="settings-section api-key-section" aria-labelledby={titleId}>
     <div><h2 id={titleId}>OpenAI API Key</h2><p>Mentat keeps the key in your macOS Keychain. Duke never stores or shows it.</p></div>
     <div>
-      {apiKey.set
-        ? <span className="status status-ready"><span className="status-dot"/>Key Set · Ends in {apiKey.last4}</span>
-        : <span className="status status-missing"><span className="status-dot"/>Not Set</span>}
+      {apiKey.error
+        ? <><span className="status status-error"><span className="status-dot"/>{apiKey.error}</span><p>Unlock your login keychain, then select Check Again.</p></>
+        : apiKey.set
+          ? <span className="status status-ready"><span className="status-dot"/>Key Set · Ends in {apiKey.last4}</span>
+          : <span className="status status-missing"><span className="status-dot"/>Not Set</span>}
       <ErrorNotice error={save.error}/>
       {showForm
         ? <form className="api-key-form" onSubmit={submit}>
@@ -47,7 +49,9 @@ export function ApiKeySection({ apiKey }: { apiKey: ApiKeyStatus }) {
             {apiKey.set && <button className="button secondary" type="button" onClick={() => setReplacing(false)}>Cancel</button>}
           </div>
         </form>
-        : <div className="section-actions">
+        : apiKey.error
+          ? <div className="section-actions"><button className="button secondary" onClick={() => void refresh()}>Check Again</button></div>
+          : <div className="section-actions">
           <button className="button secondary" onClick={() => setReplacing(true)}>Replace Key</button>
           <button className="button secondary" onClick={() => setConfirmRemove(true)}>Remove Key</button>
         </div>}

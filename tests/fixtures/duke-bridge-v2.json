@@ -1457,6 +1457,16 @@
         "length": 4
       }
     },
+    "systemStatusWithApiKeyError": {
+      "apiKey": {
+        "set": false,
+        "last4": null,
+        "error": "macOS Keychain access failed (security exited 1); unlock your login keychain"
+      },
+      "queue": {
+        "length": 0
+      }
+    },
     "verificationQueued": {
       "operationId": "verify-2",
       "kind": "verification",

@@ -122,7 +122,7 @@ def test_cohort_start_is_refused_while_a_runner_operation_runs(state, repo, api,
     import_cohort(state, api, repo, tmp_path)
     owner = running(state, "runner-1", {"kind": "runner.start", "recreate": False})
     try:
-        assert refused(state, "cohort.start", {"cohortId": COHORT, "backend": "responses"}) == {
+        assert refused(state, "cohort.start", {"cohortId": COHORT, "backend": "codex"}) == {
             "code": "conflict", "message": "Wait for the runner operation to finish", "operationId": "runner-1"}
     finally:
         owner.close()

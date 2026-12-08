@@ -83,11 +83,15 @@ def write_record(path: Path, data: bytes, *, sync=os.fsync) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def state_directory(path: Path, *, create: bool = True, candidate_root: Path | None = None) -> Path:
+def resolve_state(path: Path) -> Path:
     try:
-        path = path.expanduser().resolve()
+        return path.expanduser().resolve()
     except RuntimeError as exc:
         raise ValueError(f"Could not resolve Mentat state path: {exc}") from exc
+
+
+def state_directory(path: Path, *, create: bool = True, candidate_root: Path | None = None) -> Path:
+    path = resolve_state(path)
     if candidate_root is not None and (
         path.is_relative_to(candidate_root) or candidate_root.is_relative_to(path)
     ):

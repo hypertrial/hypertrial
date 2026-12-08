@@ -111,6 +111,23 @@ def test_exception_in_turn_releases_runner_and_ticket(home, owners, tmp_path):
         assert runqueue.entries()[0]["running"] is True
 
 
+def test_turn_releases_runner_lock_even_when_the_ticket_drop_fails(home, owners, tmp_path, monkeypatch):
+    seq = runqueue.enqueue("audit", "a", tmp_path, "a", owners.hold("a.lock"))
+
+    def failing_drop(seq):
+        raise OSError("drop failed")
+
+    monkeypatch.setattr(runqueue, "_drop", failing_drop)
+    with pytest.raises(OSError, match="drop failed"):
+        with runqueue.turn(seq, cancelled=lambda: False):
+            pass
+    probe = os.open(queue_root(home) / "runner.lock", os.O_RDWR)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # BlockingIOError here would mean the runner fd leaked
+    finally:
+        os.close(probe)
+
+
 def test_positions_and_running_flag(home, owners, tmp_path):
     seqs = [runqueue.enqueue("audit", str(n), tmp_path, str(n), owners.hold(f"{n}.lock")) for n in (1, 2, 3)]
     assert [(entry["position"], entry["running"]) for entry in runqueue.entries()] == [(1, False), (2, False), (3, False)]

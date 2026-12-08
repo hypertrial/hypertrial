@@ -3,7 +3,7 @@ const probeDirs=vi.hoisted(()=>[] as string[]);
 vi.mock('node:fs/promises',async importOriginal=>{const original=await importOriginal<typeof import('node:fs/promises')>();return {...original,mkdtemp:(prefix:string,...rest:any[])=>{if(!prefix.includes('duke-sandbox-'))return (original.mkdtemp as any)(prefix,...rest);probeDirs.push(prefix);return Promise.reject(new Error('probe stopped'));}};});
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -13,6 +13,7 @@ vi.mock('node:child_process',async importOriginal=>{const original=await importO
   const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),kill:vi.fn()}); fake.child=child;let buffer='';
   child.stdin.on('data',(chunk:Buffer)=>{buffer+=chunk.toString();let i:number;while((i=buffer.indexOf('\n'))>=0){const m=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1);fake.sent.push(m);if(m.id===undefined||!m.method)continue;let result:any={};if(m.method==='config/read')result={config:discovery?fake.initial:fake.effective};if(m.method==='thread/start'||m.method==='thread/resume')result={thread:{id:m.params.threadId || 'thread'},activePermissionProfile:{id:'duke'}};if(m.method==='turn/start')result={turn:{id:'turn'}};queueMicrotask(()=>child.stdout.write(JSON.stringify({id:m.id,result})+'\n'));}});return child;}};});
 import { CodexClient, findRuntime } from './codex';
+import { inTreeMentat } from './bridge';
 const dirs:string[]=[];
 afterEach(()=>{vi.restoreAllMocks();fake.sent=[];fake.args=[];fake.initial={};fake.effective={};for(const dir of dirs.splice(0))rmSync(dir,{recursive:true,force:true});});
 // CodexClient resolves a codex executable on PATH before the mocked spawn; hosted CI has none, so provide a stand-in.
@@ -103,7 +104,7 @@ describe('findRuntime', () => {
   });
 });
 describe('CodexClient version pin', () => {
-  it('reports a 0.153.4 binary as unsupported without probing models or sandbox', async () => {
+  it.skipIf(!existsSync(inTreeMentat))('reports a 0.153.4 binary as unsupported without probing models or sandbox', async () => {
     const root = mkdtempSync(join(tmpdir(), 'codex-pin-')); dirs.push(root);
     mkdirSync(join(root, 'bin'));
     writeFileSync(join(root, 'bin/codex'), '#!/bin/sh\necho "codex-cli 0.153.4"\n', { mode: 0o755 });
@@ -118,7 +119,7 @@ describe('CodexClient version pin', () => {
       process.env.PATH = path; Reflect.set(CodexClient, 'inspection', undefined);
     }
   });
-  it('runs the sandbox probe from the OS temp dir rather than /private/tmp', async () => {
+  it.skipIf(!existsSync(inTreeMentat))('runs the sandbox probe from the OS temp dir rather than /private/tmp', async () => {
     const root = mkdtempSync(join(tmpdir(), 'codex-pin-')); dirs.push(root);
     mkdirSync(join(root, 'bin'));
     writeFileSync(join(root, 'bin/codex'), '#!/bin/sh\necho "codex-cli 0.174.0"\n', { mode: 0o755 });

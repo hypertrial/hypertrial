@@ -188,3 +188,17 @@ def test_stop_reports_a_failed_container_removal(monkeypatch):
     monkeypatch.setattr(colima, "_mounts", lambda: "unshared")
     with pytest.raises(ValueError, match="could not be removed"):
         colima.stop()
+
+
+def test_a_socket_reached_through_a_linked_home_is_not_drift(monkeypatch, tmp_path):
+    real = tmp_path / "real"
+    (real / "mentat-runner").mkdir(parents=True)
+    (real / "mentat-runner" / "docker.sock").touch()
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    scripted(monkeypatch, detail={**DETAIL, "docker_socket": f"unix://{linked}/mentat-runner/docker.sock"},
+             endpoint=f"unix://{real}/mentat-runner/docker.sock")
+    assert colima.status()["state"] == "running"
+    scripted(monkeypatch, detail={**DETAIL, "docker_socket": f"unix://{linked}/other/docker.sock"},
+             endpoint=f"unix://{real}/mentat-runner/docker.sock")
+    assert colima.status()["state"] == "drift"

@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DukeService } from '../../packages/server/src/service';
 import { inTreeMentat, type MentatError } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { CohortResult, OperationReceipt, ScopeManifest } from '@hypertrial/contracts';
+import { enterTempHome } from './mentat-home';
 
 // No model call may start: the responses backend is refused before any run, and Codex is never reached.
 class NoModelCodex {
@@ -15,8 +16,6 @@ class NoModelCodex {
   constructor() { throw new Error('This test makes no model calls.'); }
 }
 
-// Read once, before any test changes HOME. The runner's Colima profile and Docker context live under it.
-const realHome = homedir();
 const fakeCodexDir = fileURLToPath(new URL('../fixtures/fake-codex', import.meta.url));
 
 const RULE = 'Negative inputs clamp to zero.';
@@ -71,47 +70,15 @@ function makeCohortFolder(source: string, folder: string) {
   }
 }
 
-// A temporary HOME keeps Mentat's per-user state out of the real ~/Library. The runner's Colima profile is linked in
-// from the real home, because the bridge child's env is fixed to HOME. Under this HOME the Keychain lookup finds no
-// OpenAI key, which is the precondition for the refused responses start.
-// Colima builds its socket path from HOME, and a Docker context keeps the absolute path it was created with. A linked
-// .docker would therefore fail Mentat's drift check under a temp HOME. The contexts are copied with that path rewritten
-// to this HOME's link to the same runner socket; every other .docker entry stays a link to the real one.
-function linkRunnerState(root: string) {
-  if (existsSync(join(realHome, '.colima'))) symlinkSync(join(realHome, '.colima'), join(root, '.colima'));
-  mkdirSync(join(root, '.docker'));
-  for (const name of readdirSync(join(realHome, '.docker'))) {
-    if (name !== 'contexts') symlinkSync(join(realHome, '.docker', name), join(root, '.docker', name));
-  }
-  copyContexts(join(realHome, '.docker', 'contexts'), join(root, '.docker', 'contexts'), root);
-}
-function copyContexts(from: string, to: string, root: string) {
-  mkdirSync(to);
-  for (const entry of readdirSync(from, { withFileTypes: true })) {
-    const source = join(from, entry.name), target = join(to, entry.name);
-    if (entry.isDirectory()) copyContexts(source, target, root);
-    else if (entry.name === 'meta.json') writeFileSync(target, readFileSync(source, 'utf8').replaceAll(`unix://${realHome}/.colima/`, `unix://${root}/.colima/`));
-    else copyFileSync(source, target);
-  }
-}
-// Links are removed before the temp tree is deleted, so cleanup can never reach the real state through them.
-function unlinkRunnerState(root: string) {
-  const dockerDir = join(root, '.docker');
-  const dockerEntries = existsSync(dockerDir) ? readdirSync(dockerDir).map(name => join(dockerDir, name)) : [];
-  for (const path of [join(root, '.colima'), ...dockerEntries]) {
-    try { if (lstatSync(path).isSymbolicLink()) unlinkSync(path); } catch { /* absent */ }
-  }
-}
-
-let service: DukeService | undefined, dir: string | undefined, home: string | undefined;
+let service: DukeService | undefined, dir: string | undefined, leaveHome: (() => void) | undefined;
 const scratch: string[] = [];
-const savedEnv = { HOME: process.env.HOME, PATH: process.env.PATH };
+const savedPath = process.env.PATH;
 afterEach(() => {
   service?.close(); service = undefined;
-  if (home) unlinkRunnerState(home);
-  for (const path of [...scratch.splice(0), dir, home]) if (path) rmSync(path, { recursive: true, force: true });
-  dir = undefined; home = undefined;
-  for (const key of ['HOME', 'PATH'] as const) { if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key]; }
+  leaveHome?.(); leaveHome = undefined;
+  for (const path of [...scratch.splice(0), dir]) if (path) rmSync(path, { recursive: true, force: true });
+  dir = undefined;
+  if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
 });
 
 // Each workflow step runs to completion before the next starts, as Duke's own runner operations do.
@@ -139,12 +106,10 @@ function filesUnder(root: string): Buffer[] {
 const bin = process.env.MENTAT_BIN || inTreeMentat;
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1' || !existsSync(bin))('Mentat cohort integration (DUKE_DOCKER_TESTS=1)', () => {
   it('imports a cohort, lists and gets it, refuses a responses start without a key, exports and verifies it, and leaks no case ID', async () => {
-    // Short on purpose: Colima's Docker socket lives under HOME, and a macOS Unix socket path is limited to 104 bytes.
-    home = realpathSync(mkdtempSync(join('/tmp', 'duke-cohort-home-')));
-    linkRunnerState(home);
+    // The bridge child inherits HOME, so the Mentat queue must not land in the real home.
+    leaveHome = enterTempHome();
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-cohort-')));
-    process.env.HOME = home;
-    process.env.PATH = `${fakeCodexDir}${delimiter}${savedEnv.PATH ?? ''}`;
+    process.env.PATH = `${fakeCodexDir}${delimiter}${savedPath ?? ''}`;
 
     // Every value Duke returns, and every reply it gets from Mentat or a refusal, is recorded for the leak test.
     const received: string[] = [];
@@ -201,6 +166,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1' || !existsSync(bin))('Ment
     expect(await s.getCohort(COHORT)).toEqual(imported);
 
     // 4. cohort.start with the responses backend and no key: refused, and the cohort stays imported.
+    // The temp HOME's Keychain lookup finds no OpenAI key, which is the precondition for the refusal.
     const refusal = await s.startCohort(COHORT, { backend: 'responses' }).then(() => undefined, (error: MentatError) => error);
     expect(refusal, 'a responses start with no key must be refused').toBeDefined();
     expect(refusal).toMatchObject({ code: 'invalid_request', message: 'Set the OpenAI API key in Setup' });

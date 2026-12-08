@@ -37,6 +37,13 @@ describe('H1 bridge fixture', () => {
   it('validates the H1 scope.get result, with its draft, dry run and changes', () => {
     expect(() => validateBridgeResult('scope.get', examples.scopeGetH1)).not.toThrow();
   });
+  it('requires approved exactly when the approved changes exist', () => {
+    const get = examples.scopeGetH1;
+    const { approved: _approved, ...withoutApproved } = get;
+    expect(() => validateBridgeResult('scope.get', withoutApproved)).toThrow();
+    expect(() => validateBridgeResult('scope.get', { ...get, changes: { ...get.changes, approved: null } })).toThrow();
+    expect(() => validateBridgeResult('scope.get', { ...withoutApproved, changes: { ...get.changes, approved: null } })).not.toThrow();
+  });
   it('validates the scope approval review, which carries dry-run.json', () => {
     expect(() => validateBridgeResult('decision.prepare', examples.scopeApprovalReviewH1)).not.toThrow();
     expect(examples.scopeApprovalReviewH1.artifacts.map((a: { path: string }) => a.path)).toContain('dry-run.json');

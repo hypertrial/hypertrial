@@ -26,6 +26,14 @@ describe('system.status contract', () => {
   it('rejects an unset API key that reports last four characters', () => {
     expect(() => validateBridgeResult('system.status', { ...status, apiKey: { set: false, last4: '0001' } })).toThrow();
   });
+  it('accepts an API key whose Keychain could not be read, with the reason', () => {
+    const apiKey = { set: false, last4: null, error: 'Mentat could not read the macOS Keychain.' };
+    expect(validateBridgeResult('system.status', { ...status, apiKey }).apiKey).toEqual(apiKey);
+  });
+  it('rejects an API key with an empty or unknown error field', () => {
+    expect(() => validateBridgeResult('system.status', { ...status, apiKey: { set: false, last4: null, error: '' } })).toThrow();
+    expect(() => validateBridgeResult('system.status', { ...status, apiKey: { set: false, last4: null, detail: 'locked' } })).toThrow();
+  });
   it('rejects a status without the API key or the queue', () => {
     const { apiKey: _apiKey, ...withoutApiKey } = status;
     const { queue: _queue, ...withoutQueue } = status;

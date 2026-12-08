@@ -411,9 +411,15 @@ def _scope_inputs(source: Path, checkout: Path, snapshot: dict) -> tuple[list[st
     return paths, commands
 
 
+# shortcut: the Responses request sets no max_output_tokens, so no call has a bound here and a call costing more than
+# this overshoots the cap; upgrade by bounding the output in autonomy_responses and deriving this from that bound.
+_CALL_RESERVE_UNITS = pricing.UNITS_PER_DOLLAR // 2  # $0.50: the worst case each call holds while it is in flight
+
+
 class _CostCap:
     """Meters each agent call against the dollar cap on Responses, or counts its tokens on Codex, which has no cap.
-    Any stop is reported by its reason."""
+    An in-flight call holds a reservation, so settled spend plus reservations never exceeds the cap. Any stop is
+    reported by its reason."""
 
     def __init__(self, agent: ResponsesAgent | CodexAgent, cap: float | None, stop: Callable[[], object],
                  stopping: Callable[[], bool], backend: str = "responses") -> None:
@@ -423,6 +429,8 @@ class _CostCap:
         self._cap_units = None if self._codex else Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
         self._spent_units = 0  # billing units on Responses; total tokens on Codex
+        self._reserve_units = 0 if self._cap_units is None else min(_CALL_RESERVE_UNITS, self._cap_units)  # held per in-flight call
+        self._reserved_units = 0  # the reservations of in-flight calls, released when they settle
         self.calls = 0
         self.succeeded = 0
         self.failed = 0
@@ -443,12 +451,26 @@ class _CostCap:
         return {"status": "failed", "error": error, "events": [], "session_id": None,
                 "model": MODEL, "backend": self.backend}
 
+    def _fits(self) -> bool:
+        """Whether a call's reservation fits under the cap beside settled spend and the other in-flight reservations."""
+        return self._cap_units is None or self._spent_units + self._reserved_units + self._reserve_units <= self._cap_units
+
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         with self._idle:
-            if self.reason is not None or self._exhausted():
-                return self._refused(self.reason or "cost cap reached")
-            self.calls += 1
-            self.in_flight += 1
+            # A call starts only when its reservation fits. Waiting for in-flight calls to settle can make room for it.
+            self._idle.wait_for(lambda: self.reason is not None or self._fits() or self.in_flight == 0)
+            halted = self.reason is None and not self._fits()  # nothing in flight can free room: the cap stops the session
+            if halted:
+                self.reason, self.capped = "cost cap reached", True
+            refusal = self.reason
+            if refusal is None:
+                self.calls += 1
+                self.in_flight += 1
+                self._reserved_units += self._reserve_units
+        if halted:
+            self._stop()
+        if refusal is not None:
+            return self._refused(refusal)
         try:
             result = self._agent.run(repo, job, output_dir, timeout_seconds=timeout_seconds)
         except Exception:
@@ -471,6 +493,7 @@ class _CostCap:
     def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
         with self._idle:
             self.in_flight -= 1
+            self._reserved_units -= self._reserve_units
             self._spent_units += cost
             cancelled = (reason is None and result is not None and result.get("cancelled") is True
                          and self._stopping())

@@ -651,8 +651,9 @@ def scope_get(state: Path, wid: str) -> dict:
         result["changes"]["approved"] = None
     else:
         form = scope.saved_form(state, wid, latest["subjectDigest"])
-        if form is not None:  # an approval made before H1 has no saved form
-            result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
+        if form is None:  # every approval has a saved form, written before Gate A, so this is corrupt state
+            raise workspace.WorkspaceError("internal", "The approved scope has no saved form")
+        result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
         result["changes"]["approved"] = scope.diff(form, scope.current_form(state, wid))
     try:
         subject = scope.approval_subject(state, wid)
@@ -843,11 +844,16 @@ def _cost_cap(backend: str, cost_cap) -> float | None:
 
 
 def _backend_preflight(backend: str) -> None:
-    """Codex must be ready; the responses backend needs the API key in the Keychain."""
+    """Codex must be ready. The responses key is checked by _key_preflight, outside the runner guard."""
     if backend == "codex":
         status = codex_status()
         if not status["ready"]:
             raise colima.RunnerError(status["detail"], status["next"])
+
+
+def _key_preflight(backend: str) -> None:
+    """The responses backend needs the API key in the Keychain. Read outside runner_guard, so a Keychain prompt holds no runner lock."""
+    if backend != "responses":
         return
     key = keychain.key_status()
     if "error" in key:
@@ -889,6 +895,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
     if _replays(state, aid, wid, seconds, backend, cost_cap, again_of):
         return audit_run.get(state, aid)
     info = workspace.get(state, wid)
+    _key_preflight(backend)
     with runner_guard():
         subject = scope.approval_subject(state, wid)
         subject_digest = digest(json_bytes(subject))
@@ -972,6 +979,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
     record = evidence.read_json(state / "cohorts" / cid / "cohort.json")
     if not _unreserved(state, cid, record):
         return started
+    _key_preflight(backend)
     with runner_guard():
         subjects = {case["slot"]: cohort.case_subject(state, cid, case["slot"])
                     for case in _unreserved(state, cid, record)}
@@ -1105,9 +1113,13 @@ def queue_list(state: Path) -> dict:
 
 
 def api_key_status() -> dict:
-    """Whether the OpenAI API key is set and its last four characters. The key itself is never returned."""
+    """Whether the OpenAI API key is set, its last four characters, and the Keychain error when it could not be read.
+    The key itself is never returned."""
     status = keychain.key_status()
-    return {"set": status["present"], "last4": status["last4"]}
+    value = {"set": status["present"], "last4": status["last4"]}
+    if "error" in status:
+        value["error"] = status["error"]
+    return value
 
 
 def settings_set_api_key(key: str) -> dict:

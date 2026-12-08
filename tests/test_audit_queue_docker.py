@@ -36,6 +36,7 @@ DOCKERFILE = (
 )
 # Read before any test changes HOME: the Docker context is under the real home, and the child is given it explicitly.
 DOCKER_CONFIG = os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker")
+COLIMA_HOME = os.environ.get("COLIMA_HOME") or str(Path.home() / ".colima")
 # The child runs with -I, so it finds the tests directory only through this path. It runs one real container check
 # inside audit_run's queue turn, then the stub's model-free run, and records the check's wall-clock window.
 CHILD = """
@@ -86,28 +87,40 @@ def runner_image(tmp_path_factory):
     return repo, rev, image.build(repo, rev)["imageId"]
 
 
-def receipt(copy: Path, aid: str, seq: int) -> dict:
+CAMPAIGN = "e" * 64  # the service's campaignId is the subject digest, the same value as approval.subjectDigest
+
+
+def owner_context(aid: str) -> dict:
+    """The first run's owner context, as the service writes it before the spawn."""
+    return {"version": 1, "auditId": aid, "campaignId": CAMPAIGN, "run": 1, "againOf": None, "suggestions": [],
+            "answers": [], "carried": None}
+
+
+def receipt(copy: Path, aid: str, seq: int, context: dict) -> dict:
     return {"version": 1, "auditId": aid, "workspaceId": WID, "copy": str(copy), "seconds": 1800, "backend": "codex",
             "costCap": None, "queueSeq": seq, "createdAt": "2026-12-07T09:30:00+00:00",
             "approval": {"requestId": "scope-approval-1", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
-            "subject": subject(WID), "status": "queued"}
+            "subject": subject(WID), "status": "queued", "campaignId": context["campaignId"], "run": context["run"],
+            "againOf": context["againOf"], "ownerContextDigest": canonical.digest(canonical.json_bytes(context))}
 
 
 def reserve(state: Path, copy: Path, aid: str) -> int:
-    """What the service does before the spawn: the audit directory, owner.lock held, the queue ticket, the queued receipt.
-    Returns the held owner descriptor; the child keeps the lock once it is spawned."""
+    """What the service does before the spawn: the audit directory, owner.lock held, owner-context.json, the queue ticket,
+    the queued receipt. Returns the held owner descriptor; the child keeps the lock once it is spawned."""
     path = state / "audits" / aid
     path.mkdir(parents=True)
     owner_path = path / "owner.lock"
     owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(owner, fcntl.LOCK_EX)
+    context = owner_context(aid)
+    evidence.write_record(path / "owner-context.json", canonical.json_bytes(context))
     seq = runqueue.enqueue("audit", aid, state, str(copy), owner_path)
-    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt(copy, aid, seq)))
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt(copy, aid, seq, context)))
     return owner
 
 
 def spawn(state: Path, copy: Path, aid: str, owner: int, *, home: Path, image_id: str, rev: str, check_log: Path):
-    child_env = {"PATH": os.environ["PATH"], "HOME": str(home), "DOCKER_CONFIG": DOCKER_CONFIG, "LANG": "en_US.UTF-8",
+    child_env = {"PATH": os.environ["PATH"], "HOME": str(home), "DOCKER_CONFIG": DOCKER_CONFIG, "COLIMA_HOME": COLIMA_HOME, "LANG": "en_US.UTF-8",
                  "CHECK_TESTS": str(Path(__file__).parent), "CHECK_IMAGE": image_id, "CHECK_COPY": str(copy),
                  "CHECK_REV": rev, "CHECK_LOG": str(check_log), "CHECK_AUDIT": aid, "CHECK_LIMITS": json.dumps(LIMITS)}
     with (state / "audits" / aid / "run.log").open("ab") as log:

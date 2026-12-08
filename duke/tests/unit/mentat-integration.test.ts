@@ -6,6 +6,7 @@ import { DukeService } from '../../packages/server/src/service';
 import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { DecisionEvaluation } from '@hypertrial/contracts';
+import { enterTempHome } from './mentat-home';
 
 class StubCodex {
   static instances: StubCodex[] = [];
@@ -14,14 +15,16 @@ class StubCodex {
   async start() { return { threadId: 'thread', turnId: 'turn' }; }
   close() {} async send() {} async interrupt() {} async respond() {}
 }
-let service: DukeService | undefined, dir: string | undefined;
-afterEach(() => { service?.close(); service = undefined; if (dir) rmSync(dir, { recursive: true, force: true }); dir = undefined; StubCodex.instances = []; });
+let service: DukeService | undefined, dir: string | undefined, leaveHome: (() => void) | undefined;
+afterEach(() => { service?.close(); service = undefined; if (dir) rmSync(dir, { recursive: true, force: true }); dir = undefined; leaveHome?.(); leaveHome = undefined; StubCodex.instances = []; });
 
 // Needs the Docker runner (colima-mentat-runner). Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
 // Runs the in-tree Mentat build unless MENTAT_BIN overrides it; the bridge checks either one against the in-tree identity.
 const bin = process.env.MENTAT_BIN || inTreeMentat;
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat clamp integration (DUKE_DOCKER_TESTS=1)', () => {
   it('rejects the buggy baseline and accepts only fresh evidence for the repaired revision', async () => {
+    // The bridge child inherits HOME, so the Mentat queue must not land in the real home.
+    leaveHome = enterTempHome();
     dir = mkdtempSync(join(tmpdir(), 'duke-real-mentat-'));
     service = new DukeService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient });
     const s = service;

@@ -22,6 +22,8 @@ with open(os.environ["FAKE_SECURITY_LOG"], "a") as log:
 if os.environ.get("FAKE_SECURITY_FAIL"):
     print("security: the keychain is locked", file=sys.stderr)
     sys.exit(1)
+if os.environ.get("FAKE_SECURITY_DIAGNOSTIC"):  # a diagnostic with exit 0, which the exit code alone would pass
+    print("security: SecKeychainItemCreate: the item is ambiguous", file=sys.stderr)
 
 store_path = os.environ["FAKE_SECURITY_STORE"]
 items = json.load(open(store_path)) if os.path.exists(store_path) else {}
@@ -42,7 +44,8 @@ def parse(tokens):
 def run(command, opts):
     item = f"{opts['-s']}/{opts['-a']}"
     if command == "add-generic-password":
-        items[item] = opts["-w"]
+        if not os.environ.get("FAKE_SECURITY_DROP"):  # exit 0 but the key is not kept
+            items[item] = opts["-w"]
         code = 0
     elif item not in items:
         return 44
@@ -50,7 +53,8 @@ def run(command, opts):
         print(items[item])
         code = 0
     else:
-        del items[item]
+        if not os.environ.get("FAKE_SECURITY_KEEP"):  # exit 0 but the item remains
+            del items[item]
         code = 0
     with open(store_path, "w") as store:
         json.dump(items, store)
@@ -79,7 +83,8 @@ def fake_security(monkeypatch, tmp_path):
     monkeypatch.setattr(keychain, "SECURITY", str(wrapper))
     monkeypatch.setenv("FAKE_SECURITY_STORE", str(tmp_path / "store.json"))
     monkeypatch.setenv("FAKE_SECURITY_LOG", str(log))
-    monkeypatch.delenv("FAKE_SECURITY_FAIL", raising=False)
+    for name in ("FAKE_SECURITY_FAIL", "FAKE_SECURITY_DIAGNOSTIC", "FAKE_SECURITY_DROP", "FAKE_SECURITY_KEEP"):
+        monkeypatch.delenv(name, raising=False)
     return log
 
 
@@ -155,6 +160,37 @@ def test_security_failure_is_a_keychain_error_that_hides_the_key(fake_security, 
         keychain.clear_key()
     status = keychain.key_status()
     assert status["present"] is False and "unlock" in status["error"] and KEY not in json.dumps(status)
+
+
+def test_a_zero_exit_with_a_security_diagnostic_is_a_failure(fake_security, monkeypatch):
+    monkeypatch.setenv("FAKE_SECURITY_DIAGNOSTIC", "1")
+    with pytest.raises(keychain.KeychainError) as caught:
+        keychain.set_key(KEY)
+    assert KEY not in str(caught.value)
+    with pytest.raises(keychain.KeychainError):
+        keychain.read_key()
+    monkeypatch.delenv("FAKE_SECURITY_DIAGNOSTIC")
+    keychain.set_key(KEY)
+    monkeypatch.setenv("FAKE_SECURITY_DIAGNOSTIC", "1")
+    with pytest.raises(keychain.KeychainError):
+        keychain.clear_key()
+
+
+def test_set_fails_when_the_key_does_not_read_back(fake_security, monkeypatch):
+    monkeypatch.setenv("FAKE_SECURITY_DROP", "1")
+    with pytest.raises(keychain.KeychainError) as caught:
+        keychain.set_key(KEY)
+    assert "did not keep the key" in str(caught.value) and KEY not in str(caught.value)
+    assert keychain.key_status() == {"present": False, "source": None, "last4": None}
+
+
+def test_clear_fails_when_the_key_remains(fake_security, monkeypatch):
+    keychain.set_key(KEY)
+    monkeypatch.setenv("FAKE_SECURITY_KEEP", "1")
+    with pytest.raises(keychain.KeychainError) as caught:
+        keychain.clear_key()
+    assert "did not remove the key" in str(caught.value)
+    assert keychain.read_key() == KEY
 
 
 def test_missing_security_binary_is_a_keychain_error(monkeypatch, tmp_path):

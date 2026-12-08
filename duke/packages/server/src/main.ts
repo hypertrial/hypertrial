@@ -1,0 +1,37 @@
+import { serve } from '@hono/node-server';
+import { dirname, join } from 'node:path';
+import { loadConfig } from './config.js';
+import { createApp } from './index.js';
+import { listenLaunchSocket, type LaunchSocket } from './launch-socket.js';
+
+// `main.ts <config.json>`: the production entry. The launcher starts it and signs the browser in through the launch socket.
+async function main(configPath: string | undefined) {
+  if (!configPath) throw new Error('Usage: main.ts <config.json>');
+  const config = loadConfig(configPath);
+  // Refuses here when another Duke holds the data directory.
+  const instance = createApp({ dataDir: config.dataDir, origin: config.origin, host: config.host, mentatBin: config.mentatBin, mentatSessionFile: config.mentatSessionFile });
+  let server: ReturnType<typeof serve> | undefined, launch: LaunchSocket | undefined;
+  const shutdown = () => new Promise<void>(resolve => { instance.close(); if (server) server.close(() => resolve()); else resolve(); });
+  // The socket closes and unlinks before the process exits.
+  const stop = async () => { await shutdown(); await launch?.close(); process.exit(0); };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server = serve({ fetch: instance.app.fetch, hostname: '127.0.0.1', port: config.port }, () => resolve());
+      server.once('error', reject);
+    });
+    launch = await listenLaunchSocket({
+      path: config.socket, pairSha: config.pairSha, python: join(dirname(config.mentatBin), 'python'),
+      control: { issueNonce: () => instance.sessions.issueNonce(), shutdown: stop },
+    });
+  } catch (error) {
+    await shutdown();
+    throw error;
+  }
+  process.on('SIGINT', () => void stop());
+  process.on('SIGTERM', () => void stop());
+}
+
+main(process.argv[2]).catch(error => {
+  console.error(`Duke startup failed: ${(error as Error).message}`);
+  process.exitCode = 1;
+});

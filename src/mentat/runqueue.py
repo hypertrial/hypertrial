@@ -133,8 +133,10 @@ def turn(seq: int, cancelled: Callable[[], bool]) -> Iterator[None]:
             time.sleep(POLL_SECONDS)
         yield
     finally:
-        _drop(seq)
-        os.close(runner)
+        try:
+            _drop(seq)
+        finally:
+            os.close(runner)
 
 
 def entries() -> list[dict]:

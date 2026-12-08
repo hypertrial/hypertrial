@@ -982,6 +982,32 @@ def test_drain_waits_for_in_flight_calls_and_reports_the_rest():
     assert meter.report()["in_flight"] == 0 and meter.report()["spent"] == pytest.approx(0.0015)
 
 
+def test_in_flight_reservations_keep_concurrent_spend_within_the_cap():
+    # Each call costs $0.40 and holds the $0.50 reservation while it runs, so a $1.00 cap admits two calls, not three.
+    forty_cents = {"input_tokens": 400_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0}
+    started, gate = threading.Semaphore(0), threading.Event()
+
+    def slow():
+        started.release()
+        gate.wait(5)
+        return succeeded(forty_cents)
+
+    meter, agent, stops = meter_with(slow, cap=1.0)
+    results = []
+    workers = [threading.Thread(target=lambda: results.append(call(meter))) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    assert started.acquire(timeout=5) and started.acquire(timeout=5)
+    assert not started.acquire(timeout=0.2)  # the third call waits for room under the cap
+    gate.set()
+    for worker in workers:
+        worker.join(5)
+    assert sorted(result["status"] for result in results) == ["failed", "succeeded", "succeeded"]
+    assert agent.calls == 2 and stops == [True]
+    assert meter.report() == {"cap": 1.0, "spent": 0.8, "tokens": None, "calls": 2, "unmetered": 0, "cancelled": 0,
+                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
+
+
 def test_time_limit_stops_the_session_with_exit_three(project, home, tmp_path, monkeypatch, capsys):
     custom = {**pinned(default_config(project)), "session_seconds": 3600}
     (project / ".mentat").mkdir()
@@ -2299,14 +2325,14 @@ def test_audits_that_hit_the_time_limit_release_their_reservations(project, home
 
 
 def test_exact_cost_cap_refuses_the_next_call():
+    # A call starts only when its $0.50 reservation fits: 61 calls of $0.025 start (the last at $1.50 spent), not 80.
     usage = {"input_tokens": 25_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0}
     meter, agent, stops = meter_with(lambda: succeeded(usage), cap=2.0)
-    for _ in range(79):
+    for _ in range(61):
         assert call(meter)["status"] == "succeeded"
     assert stops == []
-    assert call(meter)["status"] == "succeeded"
     assert call(meter)["error"] == "cost cap reached"
-    assert agent.calls == 80
+    assert agent.calls == 61
     assert stops == [True]
     assert meter.report()["capped"] is True
 

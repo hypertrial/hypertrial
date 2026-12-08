@@ -1,22 +1,41 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bootstrap, post } from './api';
+import { bootstrap, post, RequestError, setLaunchNonce } from './api';
+
+const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 describe('session bootstrap', () => {
-  it('clears the launch token before exchanging it and sends CSRF on mutations', async () => {
-    const history = { replaceState: vi.fn() };
-    vi.stubGlobal('history', history);
-    vi.stubGlobal('location', { hash: '#token=one-use', pathname: '/', search: '' });
-    const fetchMock = vi.fn(async (_url: string, options: RequestInit) => {
-      expect(history.replaceState).toHaveBeenCalledWith(null, '', '/');
-      if (options.method === 'POST' && !String(_url).endsWith('/session')) expect(options.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-value' });
-      return { ok: true, status: 200, json: async () => ({ csrfToken: 'csrf-value' }) };
+  it('posts the launch nonce once and sends CSRF on mutations', async () => {
+    setLaunchNonce('nonce-value');
+    const fetchMock = vi.fn(async (url: string, options: RequestInit) => {
+      if (url.endsWith('/launch')) return json({ csrfToken: 'csrf-value' });
+      return json({});
     });
     vi.stubGlobal('fetch', fetchMock);
     await bootstrap();
     await post('/projects', { path: '/repo' });
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/session');
-    expect(fetchMock.mock.calls[0][1].body).toBe('{"token":"one-use"}');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/launch');
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'POST', body: '{"nonce":"nonce-value"}' });
+    expect(fetchMock.mock.calls[1][1].headers).toMatchObject({ 'X-CSRF-Token': 'csrf-value' });
+  });
+
+  it('falls back to the session check once a nonce is consumed', async () => {
+    setLaunchNonce('used-once');
+    const fetchMock = vi.fn(async (url: string) => url.endsWith('/launch') ? json({ error: 'expired' }, 401) : json({ csrfToken: 'csrf-value' }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(bootstrap()).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/launch');
+    await bootstrap();
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/session');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects an expired session with a RequestError', async () => {
+    setLaunchNonce(null);
+    vi.stubGlobal('fetch', vi.fn(async () => json({ error: 'Click Duke in the Dock to sign in.' }, 401)));
+    const error = await bootstrap().catch(e => e);
+    expect(error).toBeInstanceOf(RequestError);
+    expect(error).toMatchObject({ status: 401, message: 'Click Duke in the Dock to sign in.' });
   });
 });

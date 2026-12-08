@@ -7,9 +7,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "duke": "bash scripts/open-duke.sh",
-    "dev": "node scripts/dev.mjs",
-    "start": "tsx packages/server/src/index.ts",
+    "dev": "tsx scripts/dev.mts",
+    "start": "tsx packages/server/src/main.ts",
     "build": "pnpm --filter @hypertrial/web build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",

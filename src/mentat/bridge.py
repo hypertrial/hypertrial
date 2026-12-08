@@ -20,6 +20,7 @@ from . import (
     evidence,
     evidence_projection,
     image,
+    reaper,
     runqueue,
     scope_dry_run,
     service,
@@ -27,7 +28,7 @@ from . import (
     worker_docker,
     workspace,
 )
-from .autonomy_runtime import codex_status
+from .autonomy_runtime import Cancellable, codex_status
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
 from .image_templates import TEMPLATES
@@ -196,6 +197,7 @@ class Bridge:
         self.closing = False
         self.defer_notifications = defer_notifications
         self.notification_gates = {}
+        self.api_key = None  # system.status's apiKey; None until read, and after a change that failed
 
     def state_directory(self, project=None):
         return evidence.state_directory(self.state, candidate_root=project.root if project else None)
@@ -396,6 +398,17 @@ class Bridge:
                     raise BridgeConflict("Wait for the runner operation to finish", receipt["operationId"])
             yield
 
+    def api_key_status(self) -> dict:
+        """The Keychain is read once, then kept current by api_key_change, so a status poll never runs security."""
+        if self.api_key is None:
+            self.api_key = service.api_key_status()
+        return self.api_key
+
+    def api_key_change(self, change) -> dict:
+        self.api_key = None  # unknown until the change returns; a failed change leaves it to be read again
+        self.api_key = change()
+        return self.api_key
+
     def runner_stop(self):
         with self.runner_change():
             try:
@@ -533,18 +546,26 @@ class Bridge:
                 outcome = {"status": "completed", "result": result}
             else:
                 with runqueue.turn(receipt["queueSeq"], cancelled=lambda: (directory / "cancel").exists()):
-                    record = verification.verify(
-                        Path(scope["repo"]), scope["base"], scope["revision"], None,
-                        state_root=state, read_approval=approval,
-                        scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
-                        runner_info=checked(runner_info), run_behavior=checked(run_behavior),
-                        checkpoint=checkpoint,
-                    )
+                    guard = reaper.start(os.getpid())  # if the bridge dies, the reaper ends this verification's grandchildren
+                    Cancellable.tracker = guard.track
+                    try:
+                        record = verification.verify(
+                            Path(scope["repo"]), scope["base"], scope["revision"], None,
+                            state_root=state, read_approval=approval,
+                            scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
+                            runner_info=checked(runner_info), run_behavior=checked(run_behavior),
+                            checkpoint=checkpoint,
+                        )
+                    finally:
+                        Cancellable.tracker = None
+                        guard.finish()  # a clean exit, as audit_run: the reaper kills nothing and removes no containers
                 run_id = record["run_id"]
                 _, verified, _ = decision.saved_run_snapshot(state, run_id)
                 if verified.get("kind") != "project-verification":
                     raise ValueError("Unsupported saved verification record")
                 outcome = {"status": "completed", "runId": run_id}
+        except runqueue.Canceled as exc:  # cancelled before it ran: nothing started, so nothing is left running
+            outcome = {"status": "canceled", "error": str(exc)}
         except Exception as exc:
             outcome = {"status": "failed", "error": (str(exc) or "Operation failed")[:1000]}
             next_action = getattr(exc, "next", None)
@@ -555,7 +576,7 @@ class Bridge:
                 current = evidence.read_json(directory / "receipt.json")
                 if current.get("status") in ("interrupted", "incomplete"):
                     return
-                if outcome["status"] != "completed" and (directory / "cancel").exists():
+                if outcome["status"] not in ("completed", "canceled") and (directory / "cancel").exists():
                     outcome = {"status": "incomplete", "error": "Cancellation requested; check termination is not established"}
                 current.update(outcome)
                 evidence.write_record(directory / "receipt.json", json_bytes(current))
@@ -636,7 +657,7 @@ class Bridge:
         if method == "system.status":
             state = self.state_directory()
             return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
-                    "operations": self.runner_operations(state), "apiKey": service.api_key_status(),
+                    "operations": self.runner_operations(state), "apiKey": self.api_key_status(),
                     "queue": {"length": len(service.queue_list(state)["entries"])}}
         if method == "runner.stop":
             return self.runner_stop()
@@ -646,9 +667,9 @@ class Bridge:
         if method == "queue.list":
             return service.queue_list(self.state_directory())
         if method == "settings.setApiKey":
-            return service.settings_set_api_key(_string(params, "key", maximum=4096))
+            return self.api_key_change(lambda: service.settings_set_api_key(_string(params, "key", maximum=4096)))
         if method == "settings.clearApiKey":
-            return service.settings_clear_api_key()
+            return self.api_key_change(service.settings_clear_api_key)
         if method == "workspace.get":
             return service.workspace_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
         if method == "workspace.list":
@@ -798,26 +819,35 @@ class AuditWatcher:
 
     def tick(self):
         state = self.bridge.state_directory()
-        active = set(audit_run.active(state))
+        try:
+            active = set(audit_run.active(state))
+        except Exception:  # a bad receipt among the audits: keep the last set and list again on the next tick
+            active = self.active
         # The first tick pushes every active audit, which is how a restarted bridge reattaches.
         for aid in sorted(active | self.active):
-            snapshot = audit_run.status(state, aid)
-            key = (snapshot["status"], snapshot["progressBytes"], snapshot["logBytes"])
-            if self.sent.get(aid) != key:
-                self.sent[aid] = key
-                self.push({"method": "audit.updated", "params": snapshot})
+            try:
+                snapshot = audit_run.status(state, aid)
+                key = (snapshot["status"], snapshot["progressBytes"], snapshot["logBytes"])
+                if self.sent.get(aid) != key:
+                    self.sent[aid] = key
+                    self.push({"method": "audit.updated", "params": snapshot})
+            except Exception:  # one bad receipt is skipped; it is polled again on the next tick
+                continue
         self.active = active
-        queue = service.queue_list(state)
-        if queue != self.queue:
-            self.queue = queue
-            self.push({"method": "queue.updated", "params": queue})
+        try:
+            queue = service.queue_list(state)
+            if queue != self.queue:
+                self.queue = queue
+                self.push({"method": "queue.updated", "params": queue})
+        except Exception:  # the queue push is retried on the next tick
+            pass
 
     def run(self):
         while True:
             try:
                 self.tick()
-            except (OSError, ValueError):
-                pass  # an audit that changed under the poll is seen on the next tick
+            except Exception:  # the watcher thread must outlive any one tick
+                pass
             if self.stopping.wait(self.interval):
                 return
 

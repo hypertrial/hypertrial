@@ -762,11 +762,17 @@ def test_an_active_log_is_cut_back_to_its_last_newline(audits):
     os.close(held)
 
 
-def test_an_active_log_with_no_newline_in_the_page_is_empty_and_resumes_at_the_offset(audits):
+def test_an_active_log_with_no_newline_returns_the_whole_window_and_advances(audits):
     held = page_log(audits, b"abc", terminal_audit=False)
-    assert audit_run.log(audits.state, AID, 0) == {"text": "", "next": 0, "size": 3, "done": False}
-    assert audit_run.log(audits.state, AID, limit=2) == {"text": "", "next": 1, "size": 3, "done": False}
+    assert audit_run.log(audits.state, AID, 0) == {"text": "abc", "next": 3, "size": 3, "done": False}
+    assert audit_run.log(audits.state, AID, limit=2) == {"text": "bc", "next": 3, "size": 3, "done": False}
     os.close(held)
+
+
+def test_a_terminal_log_keeps_an_unterminated_tail_when_the_window_has_no_newline(audits):
+    page_log(audits, b"abc", terminal_audit=True)
+    assert audit_run.log(audits.state, AID, limit=2) == {"text": "bc", "next": 3, "size": 3, "done": True}
+    assert audit_run.log(audits.state, AID, 0) == {"text": "abc", "next": 3, "size": 3, "done": True}
 
 
 def test_a_log_is_read_as_utf8_with_replacement_and_a_missing_run_log_is_empty(audits):
