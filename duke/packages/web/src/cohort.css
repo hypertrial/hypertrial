@@ -1,0 +1,12 @@
+/* Cohort view. The start form and cases table reuse the audit classes in audit-run.css. Colors come from the theme variables in styles.css, so both themes apply. */
+.cohort,.cohort-import,.cohort-export,.cohort-ready{display:grid;gap:12px;min-width:0}
+.cohort h3,.cohort-ready h3{font-size:var(--type-heading);margin:0}
+.cohort p{margin:0}
+.cohort code{font-family:ui-monospace,monospace;font-size:var(--type-caption);overflow-wrap:anywhere}
+.cohort input,.cohort select{min-height:2.375rem;padding:.375rem .625rem;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:var(--type-control)}
+.cohort input{width:100%;max-width:640px}
+.cohort-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
+.cohort-head p{color:var(--muted)}
+.cohort-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.cohort-note{color:var(--muted);font-size:var(--type-small)}
+.cohort-start .notice,.cohort-ready p,.cohort-ready .notice{margin:0}
