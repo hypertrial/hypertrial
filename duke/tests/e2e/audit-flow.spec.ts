@@ -187,8 +187,8 @@ test('an approved scope starts the default 30 minute audit', async ({ page }) =>
   await page.goto('/projects/p1?view=run');
   await expect(page.getByLabel('Time Limit').locator('option')).toHaveText(['30 Minutes', '60 Minutes']);
   await button(page, 'Start Audit').click();
-  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { workspaceId, seconds: 1800 } }]);
-  await expect(page.getByRole('status')).toContainText('Queued: waiting for the runner.');
+  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'codex', seconds: 1800 } }]);
+  await expect(page.getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
 });
 
 test('a 60 minute limit posts 3600 seconds', async ({ page }) => {
@@ -196,26 +196,27 @@ test('a 60 minute limit posts 3600 seconds', async ({ page }) => {
   await page.goto('/projects/p1?view=run');
   await page.getByLabel('Time Limit').selectOption({ label: '60 Minutes' });
   await button(page, 'Start Audit').click();
-  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { workspaceId, seconds: 3600 } }]);
+  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'codex', seconds: 3600 } }]);
 });
 
 test('a queued audit can be canceled, and then shows that it is stopping', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.queued] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status')).toContainText('Queued: waiting for the runner.');
+  await expect(page.getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
   await button(page, 'Cancel Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: `/audits/${auditId}/cancel` }]);
-  await expect(page.getByRole('status')).toContainText('Stopping agents and containers…');
+  await expect(page.getByRole('status').filter({ hasText: 'Stopping agents and containers…' })).toBeVisible();
   await expect(button(page, 'Cancel Audit')).toHaveCount(0);
 });
 
-test('a running audit shows phase, elapsed time, tokens and its job table', async ({ page }) => {
+test('a running audit shows phase, elapsed time, spend and its job table', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.running] });
   await page.goto('/projects/p1?view=run');
   const meter = page.locator('.audit-meter');
   await expect(meter.getByText('Agent Session')).toBeVisible();
   await expect(meter.getByText('1:35 of 30:00')).toBeVisible();
-  await expect(meter.getByText('12,450')).toBeVisible();
+  // The API key backend reports spend in dollars, not tokens.
+  await expect(meter.getByText('$0.42 of $2.00')).toBeVisible();
   const jobs = page.getByRole('region', { name: 'Audit Jobs' });
   await expect(jobs.getByRole('columnheader')).toHaveText(['Job', 'Kind', 'Role', 'Status', 'Attempt']);
   await expect(jobs.getByRole('row')).toHaveCount(3);
@@ -239,44 +240,44 @@ test('elapsed time is flagged only once it passes the limit', async ({ page }) =
 test('a stopping audit says so and offers no cancel', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.cancelRequested] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status')).toContainText('Stopping agents and containers…');
+  await expect(page.getByRole('status').filter({ hasText: 'Stopping agents and containers…' })).toBeVisible();
   await expect(button(page, 'Cancel Audit')).toHaveCount(0);
 });
 
-test('a completed audit offers View Results, and notes a stop only for exit 3', async ({ page }) => {
-  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed] });
+test('a completed audit offers View Results, and notes its stop reason only when it stopped at a limit', async ({ page }) => {
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [{ ...audits.completed, exitCode: 0, exit: { code: 0, status: 'completed', stop: null } }] });
   await page.goto('/projects/p1?view=run');
   await expect(page.getByRole('heading', { name: 'Audit Finished', level: 2 })).toBeVisible();
-  await expect(page.getByText('so some checks did not run.')).toHaveCount(0);
+  await expect(page.getByText(/^Stopped at/)).toHaveCount(0);
   await expect(button(page, 'Start Audit')).toBeEnabled();
-  mock.audits = [{ ...audits.completed, exitCode: 3, exit: { code: 3, status: 'completed', stop: 'time or plan limit' } }];
+  mock.audits = [{ ...audits.completed, exitCode: 3, exit: { code: 3, status: 'completed', stop: 'time limit' } }];
   await page.reload();
-  await expect(page.getByText('The audit stopped at its time or plan limit, so some checks did not run.')).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Stopped at' })).toHaveText('Stopped at the Time Limit');
   await button(page, 'View Results').click();
   await expect(page).toHaveURL(/view=results/);
   await expect(page.getByRole('region', { name: 'Audit Results' })).toBeVisible();
 });
 
-test('a failed audit shows its error and log tail, and offers Start Audit', async ({ page }) => {
+test('a failed audit shows its error and its run log, and offers Start Audit', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.failed] });
   await page.goto('/projects/p1?view=run');
   await expect(page.getByRole('heading', { name: 'Audit Failed', level: 2 })).toBeVisible();
   await expect(page.getByRole('alert')).toContainText('Docker build failed with exit status 1.');
-  await expect(page.locator('pre.audit-log')).toContainText('Step 3/3 : RUN verify');
+  await expect(page.getByRole('log', { name: 'Run Log' })).toContainText('Step 3/3 : RUN verify');
   await expect(button(page, 'Start Audit')).toBeEnabled();
 });
 
 test('an interrupted audit says to start a new one', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.interrupted] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status')).toContainText('Mentat stopped unexpectedly. Start a new audit.');
+  await expect(page.getByRole('status').filter({ hasText: 'Mentat stopped unexpectedly.' })).toContainText('Mentat stopped unexpectedly. Start a new audit.');
   await expect(button(page, 'Start Audit')).toBeEnabled();
 });
 
 test('a canceled audit says to start a new one when ready', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.canceled] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status')).toContainText('Canceled. Start a new audit when ready.');
+  await expect(page.getByRole('status').filter({ hasText: 'Canceled.' })).toContainText('Canceled. Start a new audit when ready.');
   await expect(button(page, 'Start Audit')).toBeEnabled();
 });
 
@@ -519,8 +520,9 @@ test('scope approval, a run and a rule decision complete with only Tab, Enter an
   await expect.poll(() => mock.bodies).toEqual([
     { method: 'POST', path: '/decisions/prepare', body: { kind: 'scope.approval', workspaceId } },
     { method: 'POST', path: '/decisions/commit', body: { requestId: 'scope-approval-1', token: 'example-scope-approval-token' } },
-    { method: 'POST', path: '/audits', body: { workspaceId, seconds: 1800 } },
-    { method: 'POST', path: '/decisions/prepare', body: { kind: 'rule.decision', auditId, obligationId: 'XCHG-002', action: 'approve' } },
+    { method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'codex', seconds: 1800 } },
+    // The audit started here is the completed one, so its ID is the generated one.
+    { method: 'POST', path: '/decisions/prepare', body: { kind: 'rule.decision', auditId: expect.stringMatching(/^[0-9a-f]{32}$/), obligationId: 'XCHG-002', action: 'approve' } },
     { method: 'POST', path: '/decisions/commit', body: { requestId: 'rule-decision-1', token: 'rule-decision-token' } },
   ]);
   await expect(page.getByRole('row', { name: /XCHG-002/ })).toContainText('Approved');
@@ -531,7 +533,7 @@ test('scope approval, a run and a rule decision complete with only Tab, Enter an
 const viewChecks = [
   { view: 'workspace', target: (page: Page) => page.locator('.workspace-facts code').first() },
   { view: 'scope', target: (page: Page) => page.locator('.scope-status p') },
-  { view: 'run', target: (page: Page) => page.locator('.audit-progress h2') },
+  { view: 'run', target: (page: Page) => page.locator('.audit-progress > h2') },
   { view: 'results', target: (page: Page) => page.locator('.audit-table td').nth(1) },
 ];
 for (const width of [1280, 1440, 1920]) {

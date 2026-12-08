@@ -167,7 +167,7 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
   const [seconds, setSeconds] = useState(limits[0].seconds);
   const [backend, setBackend] = useState<AuditBackend>('codex');
   const [costCap, setCostCap] = useState(2);
-  // One ID per form instance (D15), so a retry after a lost response replays the same audit. Any response from the server gets a new ID.
+  // One ID per form instance (D15), so a retry after a lost response replays the same audit. A definite refusal (4xx) gets a new ID; a 5xx or lost response keeps it, so the retry cannot start a second audit.
   const [auditId, setAuditId] = useState(newAuditId);
   const unavailable = backend === 'responses' && !keySet;
   const start = useMutation({
@@ -178,7 +178,7 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
       setAuditId(newAuditId());
       onStarted(snapshot.auditId);
     },
-    onError: error => { if (error instanceof RequestError) setAuditId(newAuditId()); },
+    onError: error => { if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId()); },
   });
   return <div className="audit-start-form">
     <ErrorNotice error={start.error}/>

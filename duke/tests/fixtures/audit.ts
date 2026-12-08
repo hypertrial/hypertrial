@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { expect, type Locator, type Page } from '@playwright/test';
+import { expect, type Locator, type Page, type Route } from '@playwright/test';
 import { project, snapshot } from './ui';
 
 // Browser contract doubles built from the wire examples (tests/fixtures/duke-bridge-v2.json). The mock only
@@ -83,6 +83,17 @@ export interface AuditMock {
   result: Json;
   pending: Record<string, Json>;
   bodies: { method: string; path: string; body?: Json }[];
+  apiKey: Json;
+  queue: Json[];
+  // The run log by audit ID. Without an entry, a failed or interrupted audit serves its logTail, as Duke does.
+  logs: Record<string, string>;
+  startUnavailable: boolean;
+  // While down, every request and the events stream fail, as they do when Duke is stopped.
+  down: boolean;
+  stream?: Route;
+  // Sends frames on the held events stream, as Duke does, and waits for the browser to connect first.
+  emit: (...frames: [string, Json][]) => Promise<void>;
+  disconnect: () => Promise<void>;
 }
 
 // Live mock: tests change fields between steps, and commit or reconcile update state the way Mentat would.
@@ -90,14 +101,31 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
   const mock: AuditMock = {
     theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
     reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueuedPosition, audits: [], result: ex.auditResult, pending: {}, bodies: [],
+    apiKey: { set: false, last4: null }, queue: [], logs: {}, startUnavailable: false, down: false,
+    emit: async (...frames) => {
+      const stream = await held();
+      await stream.fulfill({ status: 200, contentType: 'text/event-stream', body: frames.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('') });
+    },
+    disconnect: async () => (await held()).abort(),
     ...patch,
+  };
+  const held = async (): Promise<Route> => {
+    await expect.poll(() => mock.stream !== undefined, { timeout: 15_000 }).toBe(true);
+    const stream = mock.stream!;
+    mock.stream = undefined;
+    return stream;
   };
   await page.route('**/api/v1/**', async route => {
     const request = route.request();
     const method = request.method();
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
-    if (path === '/events') return route.abort();
+    if (mock.down) return route.abort();
+    // The stream stays open until a test calls emit or disconnect; the browser connects once per page.
+    if (path === '/events') {
+      mock.stream = route;
+      return;
+    }
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
     if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
@@ -119,23 +147,45 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
     }
     if (path === `/workspaces/${workspaceId}/audits`) return route.fulfill({ json: { audits: mock.audits } });
     if (path === '/audits' && method === 'POST') {
+      if (mock.startUnavailable) {
+        mock.startUnavailable = false;
+        return route.fulfill({ status: 503, json: { error: 'Duke is busy. Try again.' } });
+      }
       // The browser names the audit; the cap is stored only on the responses backend, as Duke stores it.
       const started = { ...mock.startAs, auditId: body.auditId, workspaceId: body.workspaceId, seconds: body.seconds ?? 1800, backend: body.backend, costCap: body.backend === 'responses' ? body.costCap ?? 2 : null };
       mock.audits = [started, ...mock.audits];
+      // Duke queues the audit behind the runner; the browser learns of the new entry from a queue event.
+      const position = mock.queue.length + 1;
+      mock.queue = [...mock.queue, { position, kind: 'audit', ref: body.auditId, label: `/repo-copy-${position}`, local: true, running: false }];
       return route.fulfill({ status: 202, json: started });
     }
-    const audit = /^\/audits\/([^/]+)(\/cancel|\/result)?$/.exec(path);
+    const audit = /^\/audits\/([^/]+)(\/cancel|\/result|\/log)?$/.exec(path);
     if (audit) {
       const [, id, action] = audit;
-      if (action === '/result') return route.fulfill({ json: mock.result });
+      // The result names the audit it was requested for, as Duke's does.
+      if (action === '/result') return route.fulfill({ json: { ...mock.result, auditId: id } });
       const current = mock.audits.find(item => item.auditId === id);
       if (!current) return route.fulfill({ status: 404, json: { error: 'Unknown audit' } });
+      if (action === '/log') {
+        // The mock's logs are ASCII, so characters are bytes. Without `after`, the whole log is returned as the tail.
+        const text: string = mock.logs[id] ?? current.logTail ?? '';
+        const after = new URL(request.url()).searchParams.get('after');
+        const done = !['queued', 'running', 'cancel_requested'].includes(current.status);
+        return route.fulfill({ json: { text: after === null ? text : text.slice(Number(after)), next: text.length, size: text.length, done } });
+      }
       if (action === '/cancel') {
         const canceled = { ...current, status: 'cancel_requested' };
         mock.audits = mock.audits.map(item => item === current ? canceled : item);
         return route.fulfill({ json: canceled });
       }
       return route.fulfill({ json: current });
+    }
+    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, queue: { length: mock.queue.length } } });
+    if (path === '/queue') return route.fulfill({ json: { entries: mock.queue } });
+    // Duke answers with the key's status only, never the key.
+    if (path === '/settings/api-key') {
+      mock.apiKey = method === 'PUT' ? { set: true, last4: body.key.slice(-4) } : { set: false, last4: null };
+      return route.fulfill({ json: mock.apiKey });
     }
     if (path === '/decisions/prepare') {
       const prepared = body.kind === 'scope.approval' ? scopeReview(mock) : ruleReview(body);
