@@ -441,6 +441,8 @@ def _used_files(data: dict[str, bytes], kind: str, cid: str, aid: str, receipt: 
                 cohort: dict | None, approved_fas: str) -> list[str]:
     """The files a run was given must be in the bundle, and the FAS it used must be the one its provenance names."""
     if receipt.get("cohortId") is not None:
+        if cohort is None:  # a cohort audit inside a campaign bundle, which export never writes
+            return [f"{aid} is a cohort audit in a campaign bundle"]
         applied = context["applied"]
         shas = [applied["config"], *(item["sha256"] for item in applied["files"])]
         fas_sha = next((item["sha256"] for item in applied["files"] if item["path"] == scope.FAS_PATH), None)

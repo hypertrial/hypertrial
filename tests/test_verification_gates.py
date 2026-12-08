@@ -187,7 +187,7 @@ def test_docker_gate_runs_docker_tests_and_rejects_their_skips(tmp_path):
     duke = (tmp_path / "passing" / "duke").resolve()
     assert (tmp_path / "passing" / "pnpm.log").read_text().splitlines() == [
         f"{duke}|{os.environ.get('DUKE_DOCKER_TESTS', '')}|install --frozen-lockfile",
-        f"{duke}|1|exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts",
+        f"{duke}|1|exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts tests/unit/mentat-cohort-integration.test.ts",
     ]
     skipped = run_gate(tmp_path / "skipped", "verify-docker",
                        "@pytest.mark.docker\ndef test_fixture():\n    pytest.skip('fixture')\n", "",

@@ -148,7 +148,7 @@ def create(state: Path, cohort_id: str, workspace_id: str, folder: Path, approva
 
     copies = workspace.copies_root(state) / "cohorts" / cohort_id
     (state / "cohorts").mkdir(parents=True, exist_ok=True)
-    with audit_run._locked(state / "cohorts" / f"{cohort_id}.lock"):
+    with audit_run.locked(state / "cohorts" / f"{cohort_id}.lock"):
         # A concurrent import of this cohortId may have stored the cohort while this one waited for the lock.
         replayed = replay(state, cohort_id, workspace_id, folder)
         if replayed is not None:

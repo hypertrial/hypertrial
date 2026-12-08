@@ -305,6 +305,21 @@ def test_a_campaign_run_without_its_owner_context_fails_inputs(campaign, tmp_pat
     assert f"{AGAIN} has no owner context" in next(check["detail"] for check in report["checks"] if check["name"] == "inputs")
 
 
+def test_a_cohort_receipt_inside_a_campaign_bundle_fails_inputs(campaign, tmp_path):
+    state, _, cid = campaign
+    path = bundle(state, "campaign", cid, tmp_path)
+    receipt_path = path / "audits" / AGAIN / "receipt.json"
+    receipt = evidence.read_json(receipt_path)
+    receipt["cohortId"] = "0" * 32
+    receipt_path.write_bytes(json_bytes(receipt))
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert "inputs" in violations(report)
+    assert f"{AGAIN} is a cohort audit in a campaign bundle" in next(
+        check["detail"] for check in report["checks"] if check["name"] == "inputs")
+
+
 def test_a_cohort_case_without_its_owner_context_fails_inputs(cohort, tmp_path):
     state, cid = cohort
     path = bundle(state, "cohort", cid, tmp_path)
