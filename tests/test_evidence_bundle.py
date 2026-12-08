@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_bridge import approve, commit_decision, prepare, quickstart, verify_run  # noqa: F401
 from test_service_h3 import AGAIN, run_again  # noqa: F401
 from test_service_s1 import (  # noqa: F401
     ACTOR,
@@ -31,6 +32,7 @@ from mentat import (
     service,
     workspace,
 )
+from mentat.bridge import Bridge
 from mentat.canonical import digest, json_bytes
 
 COHORT = "5e1c0d2a9b8f4e3d7c6b5a4938271605"
@@ -459,3 +461,135 @@ def test_verify_refuses_a_relative_path_and_a_directory_without_a_manifest(tmp_p
     with pytest.raises(workspace.WorkspaceError, match="no evidence bundle manifest") as missing:
         evidence_bundle.verify(tmp_path / "empty")
     assert missing.value.code == "invalid_request"
+
+
+@pytest.fixture
+def verified_run(quickstart):  # noqa: F811
+    """A project verification of the quickstart repository, approved, with no acceptance."""
+    repo, state, params, revision = quickstart
+    approve(Bridge(state), params)
+    return state, verify_run(repo, state, params, revision)
+
+
+@pytest.fixture
+def accepted_run(quickstart):  # noqa: F811
+    """The same verification, accepted at its revision."""
+    repo, state, params, revision = quickstart
+    bridge = Bridge(state)
+    approve(bridge, params)
+    run_id = verify_run(repo, state, params, revision)
+    commit_decision(bridge, prepare(bridge, "acceptance", {**params, "runId": run_id, "revision": revision}))
+    return state, run_id
+
+
+def test_a_run_bundle_verifies_without_its_state(accepted_run, tmp_path):
+    state, run_id = accepted_run
+    result = evidence_bundle.export(state, "run", run_id, tmp_path / "bundle")
+    assert set(result) == {"path", "kind", "id", "manifestDigest", "files"}
+    assert (result["kind"], result["id"]) == ("run", run_id)
+    path = Path(result["path"])
+    state.rename(tmp_path / "moved")  # verify reads the bundle alone
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "pass", report
+    assert [check["name"] for check in report["checks"]] == [
+        "files", "journal", "run", "approved_contract", "decisions"]
+    assert list(statuses(report).values()) == ["pass"] * 5
+    assert report["counts"] == {"audits": 0, "entries": 2, "files": result["files"]}
+    assert digest((path / "manifest.json").read_bytes()) == result["manifestDigest"]
+    record = evidence.read_json(path / "runs" / run_id / "manifest.json")
+    names = {item.relative_to(path).as_posix() for item in path.rglob("*") if item.is_file()}
+    assert names == {"manifest.json", "decisions/journal.jsonl", f"receipts/{run_id}",
+                     f"runs/{run_id}/manifest.json", *(f"runs/{run_id}/{name}" for name in record["artifacts"])}
+    manifest_digest = digest((path / "runs" / run_id / "manifest.json").read_bytes())
+    assert (path / "receipts" / run_id).read_bytes() == manifest_digest.encode()
+    assert [entry["kind"] for entry in decisions.read(path)] == [decisions.APPROVAL, decisions.ACCEPTANCE]
+
+
+def test_export_refuses_an_unknown_run_a_tampered_run_and_a_run_that_is_not_a_project_verification(verified_run,
+                                                                                                    tmp_path):
+    state, run_id = verified_run
+    with pytest.raises(workspace.WorkspaceError, match="Run not found") as unknown:
+        evidence_bundle.export(state, "run", "0" * 32, tmp_path / "unknown")
+    assert unknown.value.code == "not_found"
+    manifest = state / "runs" / run_id / "manifest.json"
+    original = manifest.read_bytes()
+    manifest.write_bytes(original + b" ")
+    with pytest.raises(workspace.WorkspaceError, match="integrity") as tampered:
+        evidence_bundle.export(state, "run", run_id, tmp_path / "tampered")
+    assert tampered.value.code == "invalid_request"
+    manifest.write_bytes(original)
+    evidence.save_run(state, {"run_id": "e" * 32, "kind": "verification", "status": "pass"}, {})
+    with pytest.raises(workspace.WorkspaceError, match="Only a project verification") as other:
+        evidence_bundle.export(state, "run", "e" * 32, tmp_path / "other")
+    assert other.value.code == "invalid_request"
+    assert not any((tmp_path / name).exists() for name in ("unknown", "tampered", "other"))
+
+
+def test_a_flipped_run_artifact_fails_the_run_check(verified_run, tmp_path):
+    state, run_id = verified_run
+    # A passing quickstart run saves no artifacts, so one is added to the saved run as test_bridge does.
+    manifest = state / "runs" / run_id / "manifest.json"
+    record = evidence.read_json(manifest)
+    (state / "runs" / run_id / "notes.log").write_bytes(b"original\n")
+    record["artifacts"]["notes.log"] = digest(b"original\n")
+    raw = json_bytes(record)
+    manifest.write_bytes(raw)
+    (state / "receipts" / run_id).write_bytes(digest(raw).encode())
+    path = bundle(state, "run", run_id, tmp_path)
+    artifact = path / "runs" / run_id / "notes.log"
+    artifact.write_bytes(b"tampered\n")
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"run"}
+
+
+def test_a_dropped_receipt_fails_the_run_check(verified_run, tmp_path):
+    state, run_id = verified_run
+    path = bundle(state, "run", run_id, tmp_path)
+    (path / "receipts" / run_id).unlink()
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"run", "decisions"}  # decisions reads the receipt too
+
+
+def test_a_changed_record_approval_fails_approved_contract(verified_run, tmp_path):
+    state, run_id = verified_run
+    path = bundle(state, "run", run_id, tmp_path)
+    manifest = path / "runs" / run_id / "manifest.json"
+    record = evidence.read_json(manifest)
+    record["approval"]["approved_at"] = "2000-01-01T00:00:00+00:00"
+    raw = json_bytes(record)
+    manifest.write_bytes(raw)
+    (path / "receipts" / run_id).write_bytes(digest(raw).encode())
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"approved_contract"}
+
+
+def test_an_acceptance_with_another_manifest_fails_decisions(accepted_run, tmp_path):
+    state, run_id = accepted_run
+    path = bundle(state, "run", run_id, tmp_path)
+    journal = path / "decisions" / "journal.jsonl"
+    *head, last = journal.read_bytes().splitlines(keepends=True)
+    entry = canonical.decode_json(last, limit=None)
+    assert entry["kind"] == decisions.ACCEPTANCE
+    entry["subject"]["manifest"] = "0" * 64
+    entry["subjectDigest"] = digest(json_bytes(entry["subject"]))
+    entry["digest"] = decisions.digest_of(entry)
+    journal.write_bytes(b"".join([*head, json_bytes(entry)]))  # a valid chain whose acceptance names another manifest
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"decisions"}
+
+
+def test_an_extra_file_in_a_run_bundle_fails_files(verified_run, tmp_path):
+    state, run_id = verified_run
+    path = bundle(state, "run", run_id, tmp_path)
+    (path / "notes.txt").write_text("a file the manifest does not list\n")
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"files"}

@@ -1,22 +1,26 @@
-"""Evidence bundles: export writes one campaign's or cohort's files to a new directory, and verify checks such a directory.
+"""Evidence bundles: export writes one campaign's, cohort's or run's files to a new directory, and verify checks it.
 
-export reads STATE: the journal's complete lines, the approval files, the campaign or cohort records and each member's audit
-files, then a canonical manifest.json. verify reads only that directory and runs the checks of the M8 amendment in
+export reads STATE: the journal's complete lines, then for a campaign or cohort the approval files, the campaign or
+cohort records and each member's audit files, or for a run its manifest, artifacts and receipt, then a canonical
+manifest.json. verify reads only that directory and runs the checks of the M8 and M10 amendments in
 docs/specifications/duke-bridge-v2.md. It never writes, so it needs no STATE.
 """
 
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 
-from . import audit_run, decisions, evidence, gitio, scope, workspace
+from . import audit_run, decision, decisions, evidence, gitio, scope, workspace
 from .canonical import decode_json, digest, json_bytes
 from .cohort import audit_id as cohort_audit_id
 
-KINDS = ("campaign", "cohort")
+KINDS = ("campaign", "cohort", "run")
 _CAMPAIGN_ID = re.compile(r"[a-f0-9]{64}")
 _COHORT_ID = re.compile(r"[a-f0-9]{32}")
+_IDS = {"campaign": _CAMPAIGN_ID, "cohort": _COHORT_ID, "run": evidence.RUN_ID}
+_RUN_BYTES = 32 * 1024 * 1024  # the most a run's files may total, as the bridge's run export allowed
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _SLOT = re.compile(r"control|[a-f0-9]{8,64}")
 _RECEIPT = re.compile(r"audits/([a-f0-9]{32})/receipt\.json")
@@ -44,8 +48,10 @@ def export(state: Path, kind: str, id: str, out: Path) -> dict:
         files, approvals = _campaign(state, entries, id)
     elif kind == "cohort":
         files, approvals = _cohort(state, entries, id)
+    elif kind == "run":
+        files, approvals = _run_files(state, id), []
     else:
-        raise workspace.WorkspaceError("invalid_request", "kind must be campaign or cohort")
+        raise workspace.WorkspaceError("invalid_request", "kind must be campaign, cohort or run")
     for entry in approvals:
         files.update(_approval(state, entry))
     files["decisions/journal.jsonl"] = _journal(state)
@@ -81,7 +87,7 @@ def verify(path: Path) -> dict:
         raise workspace.WorkspaceError("invalid_request", "The bundle manifest is not valid")
     kind, cid, rows = manifest["kind"], manifest.get("id"), manifest["files"]
     # The ID names a directory below, so it is checked before any path is built from it.
-    if not isinstance(cid, str) or (_CAMPAIGN_ID if kind == "campaign" else _COHORT_ID).fullmatch(cid) is None:
+    if not isinstance(cid, str) or _IDS[kind].fullmatch(cid) is None:
         raise workspace.WorkspaceError("invalid_request", "The bundle manifest is not valid")
     data, found = _tree(root)
     checks = [_run("files", _files, rows, data, found)]
@@ -91,12 +97,19 @@ def verify(path: Path) -> dict:
     except (ValueError, OSError) as exc:  # OSError: the journal is unreadable, which the files check reports too
         entries = None
         checks.append({"name": "journal", "status": "violation", "detail": str(exc)})
-    checks += [
-        _run("approved_scope", _approved_scope, data, entries, kind, cid),
-        _run("gate_b", _gate_b, data, entries),
-        _run("inputs", _inputs, data, kind, cid),
-        _deviations(data, kind, cid),
-    ]
+    if kind == "run":
+        checks += [
+            _run("run", _saved_run, root, cid),
+            _run("approved_contract", _approved_contract, data, entries, cid),
+            _run("decisions", _run_decisions, data, entries, cid),
+        ]
+    else:
+        checks += [
+            _run("approved_scope", _approved_scope, data, entries, kind, cid),
+            _run("gate_b", _gate_b, data, entries),
+            _run("inputs", _inputs, data, kind, cid),
+            _deviations(data, kind, cid),
+        ]
     status = "pass" if all(check["status"] == "pass" for check in checks[:5]) else "violation"
     counts = {"audits": sum(1 for name in data if _RECEIPT.fullmatch(name)),
               "entries": 0 if entries is None else len(entries), "files": len(rows)}
@@ -138,6 +151,42 @@ def _approval(state: Path, entry: dict) -> dict[str, bytes]:
     return {prefix + "form.json": json_bytes(form),
             prefix + "fas.json": gitio.read_file(copy, revision, scope.FAS_PATH),
             prefix + "workspace.json": gitio.read_file(copy, revision, workspace.CONFIG)}
+
+
+def _run_files(state: Path, run_id: str) -> dict[str, bytes]:
+    """A run's manifest and artifacts under runs/<id>/, and its receipt. Each file is read through an O_NOFOLLOW
+    descriptor and checked against its digest, as the bridge's run export read them."""
+    if not isinstance(run_id, str) or evidence.RUN_ID.fullmatch(run_id) is None:
+        raise workspace.WorkspaceError("invalid_request", "runId must be 32 lowercase hexadecimal characters")
+    if not (state / "runs" / run_id).is_dir():
+        raise workspace.WorkspaceError("not_found", "Run not found")
+    try:
+        bundle, record, manifest = decision.saved_run_snapshot(state, run_id)
+    except OSError as exc:
+        raise workspace.WorkspaceError("invalid_request", "Run failed its integrity check") from exc
+    except ValueError as exc:
+        raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
+    if record.get("kind") != "project-verification":
+        raise workspace.WorkspaceError("invalid_request", "Only a project verification run can be exported")
+    files, remaining = {}, _RUN_BYTES
+    directory = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name, expected in {"manifest.json": manifest, **record["artifacts"]}.items():
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise workspace.WorkspaceError("invalid_request", "Export contains a non-regular file")
+                data = stream.read(remaining + 1)
+            if len(data) > remaining:
+                raise workspace.WorkspaceError("invalid_request", "Evidence export exceeds size limit")
+            if digest(data) != expected:
+                raise workspace.WorkspaceError("invalid_request", "Evidence changed during export")
+            remaining -= len(data)
+            files[f"runs/{run_id}/{name}"] = data
+    finally:
+        os.close(directory)
+    files[f"receipts/{run_id}"] = manifest.encode()  # the receipt is the manifest digest, which was just checked
+    return files
 
 
 def _campaign(state: Path, entries: list[dict], cid: str) -> tuple[dict[str, bytes], list[dict]]:
@@ -230,6 +279,44 @@ def _tree(root: Path) -> tuple[dict[str, bytes], list[str]]:
                 problems.append(f"unexpected entry {relative}")
     data.pop("manifest.json", None)
     return data, problems
+
+
+def _saved_run(root: Path, cid: str) -> str:
+    """The bundle's run is a project verification whose receipt, artifacts and record pass the saved-run checks."""
+    _, record, _ = decision.saved_run_snapshot(root, cid)
+    if record.get("kind") != "project-verification":
+        raise ValueError("The run is not a project verification")
+    return f"run {cid} passes its receipt, artifact and record checks"
+
+
+def _approved_contract(data: dict[str, bytes], entries: list[dict] | None, cid: str) -> str:
+    if entries is None:
+        raise ValueError(_NOT_CHECKED)
+    record = _load(data, f"runs/{cid}/manifest.json")
+    scope_of = {key: record[key] for key in ("repo", "base", "contract_digest")}
+    entry = next((item for item in entries if item["kind"] == decisions.APPROVAL
+                  and item["subject"] == record["approval"]), None)
+    if entry is None or {key: entry["subject"][key] for key in scope_of} != scope_of:
+        raise ValueError("no contract approval entry matches the run's approval and scope")
+    return f"contract approval {entry['requestId']} matches the run"
+
+
+def _run_decisions(data: dict[str, bytes], entries: list[dict] | None, cid: str) -> str:
+    if entries is None:
+        raise ValueError(_NOT_CHECKED)
+    record = _load(data, f"runs/{cid}/manifest.json")
+    receipt = _bytes(data, f"receipts/{cid}").decode()
+    counts, problems = {decisions.ACCEPTANCE: 0, decisions.REVIEW: 0}, []
+    for entry in entries:
+        subject = entry["subject"]
+        if entry["kind"] not in counts or subject.get("runId") != cid:
+            continue
+        counts[entry["kind"]] += 1
+        if subject["manifest"] != receipt or subject["approval"] != record["approval"]:
+            problems.append(f"{entry['requestId']} names another manifest or approval")
+    if problems:
+        raise ValueError("; ".join(problems))
+    return f"accepted {counts[decisions.ACCEPTANCE]}, reviews {counts[decisions.REVIEW]}"
 
 
 def _bytes(data: dict[str, bytes], name: str) -> bytes:
