@@ -115,40 +115,37 @@ test('an expired snapshot resets pagination and loads the latest first page', as
 });
 
 for (const cookieEstablished of [false, true]) {
-  test(`launch exchange retries after a lost response (cookie established: ${cookieEstablished})`, async ({ page }) => {
+  test(`launch exchange after a lost response (cookie established: ${cookieEstablished})`, async ({ page }) => {
     let authenticated = false;
     const posts: unknown[] = [];
     const hashes: string[] = [];
     await page.route('**/api/v1/**', async route => {
       const path = new URL(route.request().url()).pathname;
       if (path.endsWith('/events')) return route.abort();
-      if (path.endsWith('/session')) {
-        if (route.request().method() === 'POST') {
-          hashes.push(await page.evaluate(() => location.hash));
-          posts.push(route.request().postDataJSON());
-          if (posts.length === 1) {
-            authenticated = cookieEstablished;
-            return route.abort('failed');
-          }
-          if (authenticated) return route.fulfill({ status: 401, json: { error: 'Launch link expired or consumed.' } });
-          authenticated = true;
-          return route.fulfill({ json: { csrfToken: 'fixture' } });
+      if (path.endsWith('/launch')) {
+        hashes.push(await page.evaluate(() => location.hash));
+        posts.push(route.request().postDataJSON());
+        if (posts.length === 1) {
+          authenticated = cookieEstablished;
+          return route.abort('failed');
         }
-        return authenticated ? route.fulfill({ json: { csrfToken: 'fixture' } }) : route.fulfill({ status: 401, json: { error: 'Open the local launch link to connect.' } });
+        return route.fulfill({ status: 401, json: { error: 'This sign-in link expired. Click Duke in the Dock again.' } });
+      }
+      if (path.endsWith('/session')) {
+        return authenticated ? route.fulfill({ json: { csrfToken: 'fixture' } }) : route.fulfill({ status: 401, json: { error: 'Click Duke in the Dock to sign in.' } });
       }
       if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
       return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
     });
-    await page.goto('/?view=all#token=temporary-fixture');
+    await page.goto('/launch#n=temporary-fixture');
     await expect(page.getByRole('heading', { name: 'Can’t Connect to Duke' })).toBeVisible();
     expect(await page.evaluate(() => location.hash)).toBe('');
-    expect(await page.evaluate(() => location.search)).toBe('?view=all');
+    expect(await page.evaluate(() => location.pathname)).toBe('/');
     await page.getByRole('button', { name: /retry|try again/i }).click();
-    await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
+    if (cookieEstablished) await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
+    else await expect(page.getByRole('paragraph').filter({ hasText: 'Click Duke in the Dock to sign in.' })).toBeVisible();
     expect(hashes.every(hash => hash === '')).toBe(true);
-    expect(posts[0]).toEqual({ token: 'temporary-fixture' });
-    expect(posts).toHaveLength(cookieEstablished ? 1 : 2);
-    if (!cookieEstablished) expect(posts[1]).toEqual(posts[0]);
+    expect(posts).toEqual([{ nonce: 'temporary-fixture' }]);
   });
 }
 
