@@ -21,7 +21,7 @@ from mentat.bridge import AuditWatcher, Bridge
 
 QUEUE_BUSY = "The runner queue is not empty; wait for queued work to finish before changing the runner"
 KEY = "sk-abcdefghijklmnopqrst0001"
-REAL_KEY_STATUS = keychain.key_status  # captured before the S1 fakes replace it
+REAL_STATUS = keychain.status  # captured before the S1 fakes replace it
 # The S1 fixtures, bound here so that pytest finds them in this module.
 api, fakes, home, repo, state = s1.api, s1.fakes, s1.home, s1.repo, s1.state
 
@@ -61,7 +61,7 @@ sys.exit(1)
     wrapper = tmp_path / "security"
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     wrapper.chmod(0o755)
-    monkeypatch.setattr(keychain, "key_status", REAL_KEY_STATUS)
+    monkeypatch.setattr(keychain, "status", REAL_STATUS)
     monkeypatch.setattr(keychain, "SECURITY", str(wrapper))
     return store
 
@@ -145,8 +145,8 @@ def test_watcher_skips_a_bad_audit_receipt_and_still_pushes_the_others(state, mo
 
 def test_system_status_reads_the_keychain_once_and_settings_keep_it_current(state, quiet, fake_security, monkeypatch):
     reads = []
-    real_key_status = keychain.key_status
-    monkeypatch.setattr(keychain, "key_status", lambda: reads.append(1) or real_key_status())
+    real_status = keychain.status
+    monkeypatch.setattr(keychain, "status", lambda item: reads.append(1) or real_status(item))
     bridge = Bridge(state)
     assert bridge.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
     assert bridge.call("settings.setApiKey", {"key": KEY}) == {"set": True, "last4": "0001"}

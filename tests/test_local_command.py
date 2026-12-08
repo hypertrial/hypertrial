@@ -24,7 +24,7 @@ from fakes import FakeWorker, pinned
 from typer.testing import CliRunner
 
 from mentat import autonomy_runtime as runtime
-from mentat import local_command, local_report, report_html
+from mentat import keychain, local_command, local_report, report_html
 from mentat.autonomy_config import MODEL, default_config, validate_config
 from mentat.autonomy_policy import pin_local_trial_policy, private_store
 from mentat.autonomy_state import Store
@@ -82,7 +82,7 @@ def home(tmp_path, monkeypatch):
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
-    monkeypatch.setattr(local_command, "key_status", lambda: {"present": True, "source": "keychain", "last4": KEY[-4:]})
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": True, "source": "keychain", "last4": KEY[-4:]})
     monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
     monkeypatch.setattr(local_command, "DockerWorker", FakeWorker)
     monkeypatch.setattr(local_command, "runner_ready", lambda config: None)
@@ -363,7 +363,7 @@ def test_codex_preflight_never_reads_the_api_key(project, home, tmp_path, monkey
     def forbidden(*args, **kwargs):
         raise AssertionError("the Codex backend must not read the API key")
     monkeypatch.setattr(local_command, "_auth_line", forbidden)
-    monkeypatch.setattr(local_command, "key_status", forbidden)
+    monkeypatch.setattr(keychain, "status", forbidden)
     monkeypatch.setattr("mentat.autonomy_responses._api_key", forbidden)
     use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
     code = local_command.run(tmp_path.resolve() / "state", cost_cap=None, seconds=1800, backend="codex")
@@ -416,7 +416,7 @@ def test_keychain_key_is_named_as_the_source(home):
      "unlock your login keychain"),
 ])
 def test_missing_key_points_to_the_keychain_setting_without_a_value(project, home, monkeypatch, capsys, status, text):
-    monkeypatch.setattr(local_command, "key_status", lambda: status)
+    monkeypatch.setattr(keychain, "status", lambda _item: status)
     assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
     out, err = capsys.readouterr()
     assert out == ""

@@ -1477,7 +1477,7 @@ def api_key_set() -> None:
     """Store the OpenAI API key in the Keychain. Reads one line from stdin; a terminal is prompted without echo."""
     try:
         key = getpass.getpass("OpenAI API key: ") if sys.stdin.isatty() else sys.stdin.readline()
-        _print(service.settings_set_api_key(key.strip()))
+        _print(service.set_secret("openai", key.strip()))
     except _USER_ERRORS as exc:
         _error(exc, True)
 
@@ -1486,7 +1486,7 @@ def api_key_set() -> None:
 def api_key_clear() -> None:
     """Remove the OpenAI API key from the Keychain. Clearing an unset key is harmless."""
     try:
-        _print(service.settings_clear_api_key())
+        _print(service.clear_secret("openai"))
     except _USER_ERRORS as exc:
         _error(exc, True)
 
@@ -1495,6 +1495,6 @@ def api_key_clear() -> None:
 def api_key_status() -> None:
     """Show whether the OpenAI API key is set and its last four characters. The key is never shown."""
     try:
-        _print(service.api_key_status())
+        _print(service.secret_status("openai"))
     except _USER_ERRORS as exc:
         _error(exc, True)

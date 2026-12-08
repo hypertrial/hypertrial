@@ -127,7 +127,7 @@ def test_run_again_carries_the_owner_context_and_an_answer_stands_across_runs(tm
 
 
 def test_run_again_inherits_the_backend_cap_and_seconds_and_refusals_write_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(keychain, "key_status", lambda: {"present": True, "source": "keychain", "last4": "0001"})
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": True, "source": "keychain", "last4": "0001"})
     state, wid, _, _ = approved(tmp_path)
     service.audit_start(state, AID, wid, 120, backend="responses", cost_cap=3,
                         runner_guard=contextlib.nullcontext,

@@ -197,7 +197,7 @@ def test_run_refusals_write_nothing(ready, monkeypatch, case):
         kwargs["seconds"] = 7201
     if case == "responses without a key":
         kwargs["backend"] = "responses"
-        monkeypatch.setattr(keychain, "key_status", lambda: {"present": False, "source": None, "last4": None})
+        monkeypatch.setattr(keychain, "status", lambda _item: {"present": False, "source": None, "last4": None})
     if case == "runner not ready":
         def refuse(config):
             raise colima.RunnerError("runner stopped", "start_runner")

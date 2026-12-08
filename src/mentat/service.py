@@ -945,7 +945,7 @@ def _key_preflight(backend: str) -> None:
     """The responses backend needs the API key in the Keychain. Read outside runner_guard, so a Keychain prompt holds no runner lock."""
     if backend != "responses":
         return
-    key = keychain.key_status()
+    key = keychain.status(keychain.OPENAI)
     if "error" in key:
         raise workspace.WorkspaceError("internal", key["error"])
     if not key["present"]:
@@ -1551,29 +1551,32 @@ def queue_list(state: Path) -> dict:
     return {"entries": [_queue_entry(entry, here) for entry in runqueue.entries()]}
 
 
-def api_key_status() -> dict:
-    """Whether the OpenAI API key is set, its last four characters, and the Keychain error when it could not be read.
-    The key itself is never returned."""
-    status = keychain.key_status()
+_SECRETS = {"openai": keychain.OPENAI, "notion": keychain.NOTION}
+
+
+def secret_status(name: str) -> dict:
+    """Whether a Keychain secret is set, its last four characters, and the Keychain error when it could not be read.
+    The secret itself is never returned."""
+    status = keychain.status(_SECRETS[name])
     value = {"set": status["present"], "last4": status["last4"]}
     if "error" in status:
         value["error"] = status["error"]
     return value
 
 
-def settings_set_api_key(key: str) -> dict:
+def set_secret(name: str, value: str) -> dict:
     try:
-        keychain.set_key(key)
-    except ValueError as exc:  # the format check; its message never echoes the key
+        keychain.store(_SECRETS[name], value)
+    except ValueError as exc:  # the format check; its message never echoes the value
         raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
     except keychain.KeychainError as exc:
         raise workspace.WorkspaceError("internal", str(exc)) from exc
-    return {"set": True, "last4": key[-4:]}
+    return {"set": True, "last4": value[-4:]}
 
 
-def settings_clear_api_key() -> dict:
+def clear_secret(name: str) -> dict:
     try:
-        keychain.clear_key()
+        keychain.delete(_SECRETS[name])
     except keychain.KeychainError as exc:
         raise workspace.WorkspaceError("internal", str(exc)) from exc
     return {"set": False, "last4": None}

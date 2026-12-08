@@ -392,7 +392,7 @@ class Bridge:
     def api_key_status(self) -> dict:
         """The Keychain is read once, then kept current by api_key_change, so a status poll never runs security."""
         if self.api_key is None:
-            self.api_key = service.api_key_status()
+            self.api_key = service.secret_status("openai")
         return self.api_key
 
     def api_key_change(self, change) -> dict:
@@ -661,9 +661,9 @@ class Bridge:
         if method == "queue.list":
             return service.queue_list(self.state_directory())
         if method == "settings.setApiKey":
-            return self.api_key_change(lambda: service.settings_set_api_key(_string(params, "key", maximum=4096)))
+            return self.api_key_change(lambda: service.set_secret("openai", _string(params, "key", maximum=4096)))
         if method == "settings.clearApiKey":
-            return self.api_key_change(service.settings_clear_api_key)
+            return self.api_key_change(lambda: service.clear_secret("openai"))
         if method == "workspace.get":
             return service.workspace_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
         if method == "workspace.list":

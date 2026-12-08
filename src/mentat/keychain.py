@@ -1,23 +1,33 @@
-"""The OpenAI API key in the macOS Keychain, as a generic password.
+"""Mentat's secrets in the macOS Keychain, as generic passwords: the OpenAI API key and the Notion token.
 
 Every access goes through /usr/bin/security. The secret reaches it only on stdin, never in argv.
 """
 
 import re
 import subprocess
-from typing import Any
+from typing import Any, NamedTuple
 
 SECURITY = "/usr/bin/security"  # tests point this at a fake
-SERVICE = "org.hypertrial.mentat.openai"
-ACCOUNT = "api-key"
 _NOT_FOUND = 44  # errSecItemNotFound
 _TIMEOUT_SECONDS = 30  # a Keychain prompt in a headless run must not hang the caller
-_FORMAT = re.compile(r"sk-[A-Za-z0-9_-]{20,200}")  # no quoting needed on the security -i line
 _DIAGNOSTIC = "security:"  # security prints its failures to stderr, sometimes with exit 0
 
 
 class KeychainError(RuntimeError):
-    """The Keychain could not be read or written. The message never contains the key."""
+    """The Keychain could not be read or written. The message never contains the secret."""
+
+
+class Item(NamedTuple):
+    service: str
+    account: str
+    pattern: re.Pattern  # no quoting needed on the security -i line
+    message: str  # refusal text for a value that does not match the pattern
+
+
+OPENAI = Item("org.hypertrial.mentat.openai", "api-key", re.compile(r"sk-[A-Za-z0-9_-]{20,200}"),
+              "The key must be sk- followed by 20 to 200 letters, digits, - or _")
+NOTION = Item("org.hypertrial.mentat.notion", "token", re.compile(r"(?:ntn|secret)_[A-Za-z0-9]{20,200}"),
+              "The token must be ntn_ or secret_ followed by 20 to 200 letters or digits")
 
 
 def _run(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
@@ -38,36 +48,36 @@ def _checked(result: subprocess.CompletedProcess) -> None:
         raise _failed(result)
 
 
-def set_key(key: str) -> None:
-    if not _FORMAT.fullmatch(key):
-        raise ValueError("The key must be sk- followed by 20 to 200 letters, digits, - or _")
-    _checked(_run(["-i"], stdin=f"add-generic-password -U -s {SERVICE} -a {ACCOUNT} -w {key}\n"))
-    if read_key() != key:
-        raise KeychainError("macOS Keychain did not keep the key; unlock your login keychain")
+def store(item: Item, value: str) -> None:
+    if not item.pattern.fullmatch(value):
+        raise ValueError(item.message)
+    _checked(_run(["-i"], stdin=f"add-generic-password -U -s {item.service} -a {item.account} -w {value}\n"))
+    if read(item) != value:
+        raise KeychainError("macOS Keychain did not keep the secret; unlock your login keychain")
 
 
-def clear_key() -> None:
-    if read_key() is None:  # an unset key is already clear, and delete would report it missing
+def delete(item: Item) -> None:
+    if read(item) is None:  # an unset secret is already clear, and delete would report it missing
         return
-    _checked(_run(["-i"], stdin=f"delete-generic-password -s {SERVICE} -a {ACCOUNT}\n"))
-    if read_key() is not None:
-        raise KeychainError("macOS Keychain did not remove the key; unlock your login keychain")
+    _checked(_run(["-i"], stdin=f"delete-generic-password -s {item.service} -a {item.account}\n"))
+    if read(item) is not None:
+        raise KeychainError("macOS Keychain did not remove the secret; unlock your login keychain")
 
 
-def read_key() -> str | None:
-    result = _run(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
+def read(item: Item) -> str | None:
+    result = _run(["find-generic-password", "-s", item.service, "-a", item.account, "-w"])
     if result.returncode == _NOT_FOUND:  # security also prints a diagnostic here; that is the expected answer
         return None
     _checked(result)
     return result.stdout.rstrip("\n") or None
 
 
-def key_status() -> dict[str, Any]:
-    """Report presence, source and the last 4 characters for diagnostics and Duke; the key is never returned."""
+def status(item: Item) -> dict[str, Any]:
+    """Report presence, source and the last 4 characters for diagnostics and Duke; the secret is never returned."""
     try:
-        key = read_key()
+        value = read(item)
     except KeychainError as exc:
         return {"present": False, "source": None, "last4": None, "error": str(exc)}
-    if key is None:
+    if value is None:
         return {"present": False, "source": None, "last4": None}
-    return {"present": True, "source": "keychain", "last4": key[-4:]}
+    return {"present": True, "source": "keychain", "last4": value[-4:]}
