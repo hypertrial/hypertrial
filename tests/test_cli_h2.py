@@ -364,45 +364,6 @@ def test_verify_waits_behind_a_held_ticket(tmp_path, monkeypatch):
     assert calls == ["b" * 40]
 
 
-def test_autonomy_run_waits_behind_a_held_ticket(tmp_path, monkeypatch):
-    state = tmp_path / "state"
-    repo = tmp_path / "src"
-    repo.mkdir()
-    holders = tmp_path / "holders"
-    holders.mkdir()
-    ran = []
-
-    class FakeCoordinator:
-        def __init__(self, *args):
-            pass
-
-        def run(self, resume=None):
-            ran.append(resume)
-            return {"session": {"status": "complete", "id": "s1"}, "jobs": [], "requirements": [], "claims": []}
-
-    monkeypatch.setattr(autonomy_cli, "runner_ready", lambda config: None)
-    monkeypatch.setattr(autonomy_cli, "load_config", lambda repo, rev: {})
-    monkeypatch.setattr(autonomy_cli, "git", lambda repo, *args: "b" * 40)
-    monkeypatch.setattr(autonomy_cli, "_store", lambda ctx, repo: None)
-    monkeypatch.setattr(autonomy_cli, "_agent", lambda backend: None)
-    monkeypatch.setattr(autonomy_cli, "Coordinator", FakeCoordinator)
-    monkeypatch.setattr(autonomy_cli, "DockerWorker", lambda: None)
-    monkeypatch.setattr(autonomy_cli, "GitHub", lambda: None)
-    holder = hold(holders, "audit", AID, state.resolve(), "/copy")
-    outcome = []
-    thread = threading.Thread(target=lambda: outcome.append(invoke(state, "run", "--repo", str(repo))))
-    thread.start()
-    try:
-        wait_until(lambda: len(runqueue.entries()) == 2)
-        assert ran == []
-    finally:
-        holder.close()
-        thread.join(60)
-
-    assert outcome[0].exit_code == 0, outcome[0].output
-    assert ran == [None] and json.loads(outcome[0].output)["session_id"] == "s1"
-
-
 def test_api_key_set_reads_stdin_and_never_takes_the_key_from_argv(keychain_fake):
     store, log = keychain_fake
 

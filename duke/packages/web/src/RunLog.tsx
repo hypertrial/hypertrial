@@ -4,9 +4,9 @@ import { request } from './api';
 import { ErrorNotice } from './ui';
 import './run-hardening.css';
 
-// RunLog({auditId, active, logBytes?}): the audit's run.log, paged by byte offset through audit.log. A new `logBytes`
-// (the log size from the latest audit.updated event) fetches the new bytes at once; while `active`, a 15 s safety fetch
-// also runs. Paging stops at `done`. The browser keeps the last 256 KiB.
+// RunLog({path, active, logBytes?}): a run's run.log, paged by byte offset through its log route (such as /audits/ID/log or
+// /autonomy/runs/ID/log). A new `logBytes` (the log size from the latest update event) fetches the new bytes at once; while
+// `active`, a 15 s safety fetch also runs. Paging stops at `done`. The browser keeps the last 256 KiB.
 const LIMIT = 256 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -20,10 +20,10 @@ function keepTail(text: string): string {
   return newline < 0 ? tail : tail.slice(newline + 1);
 }
 
-interface Cursor { auditId: string; text: string; next?: number; done: boolean }
+interface Cursor { path: string; text: string; next?: number; done: boolean }
 
-export function RunLog({ auditId, active, logBytes }: { auditId: string; active: boolean; logBytes?: number }) {
-  const cursor = useRef<Cursor>({ auditId, text: '', done: false });
+export function RunLog({ path, active, logBytes }: { path: string; active: boolean; logBytes?: number }) {
+  const cursor = useRef<Cursor>({ path, text: '', done: false });
   const [view, setView] = useState<Cursor>(cursor.current);
   const [tick, setTick] = useState(0);
   const [follow, setFollow] = useState(true);
@@ -34,16 +34,16 @@ export function RunLog({ auditId, active, logBytes }: { auditId: string; active:
   useEffect(() => {
     const controller = new AbortController();
     const pull = async () => {
-      if (cursor.current.auditId !== auditId) cursor.current = { auditId, text: '', done: false };
+      if (cursor.current.path !== path) cursor.current = { path, text: '', done: false };
       try {
         while (!cursor.current.done) {
           const { next, text } = cursor.current;
           const query = next === undefined ? '' : `?after=${next}`;
-          const page = await request<AuditLogPage>(`/audits/${encodeURIComponent(auditId)}/log${query}`, { signal: controller.signal });
+          const page = await request<AuditLogPage>(`${path}${query}`, { signal: controller.signal });
           // A superseded pull stops here, so only one pull advances the cursor.
           if (controller.signal.aborted) return;
           const moved = next === undefined || page.next > next;
-          cursor.current = { auditId, text: keepTail((next === undefined ? '' : text) + page.text), next: page.next, done: page.done };
+          cursor.current = { path, text: keepTail((next === undefined ? '' : text) + page.text), next: page.next, done: page.done };
           setView(cursor.current);
           setError(undefined);
           if (page.done || !moved || page.next >= page.size) return;
@@ -54,7 +54,7 @@ export function RunLog({ auditId, active, logBytes }: { auditId: string; active:
     };
     void pull();
     return () => controller.abort();
-  }, [auditId, active, logBytes, tick]);
+  }, [path, active, logBytes, tick]);
 
   useEffect(() => {
     if (!active || view.done) return;
@@ -67,9 +67,9 @@ export function RunLog({ auditId, active, logBytes }: { auditId: string; active:
     if (follow && element) element.scrollTop = element.scrollHeight;
   }, [follow, view.text]);
 
-  const current = view.auditId === auditId ? view : undefined;
+  const current = view.path === path ? view : undefined;
   const status = !current ? 'Loading the log…'
-    : current.done ? 'The audit has finished. The log stays readable.'
+    : current.done ? 'The run has finished. The log stays readable.'
     : follow ? 'Following the newest lines. Select Follow to stop.'
     : 'Not following. Select Follow to return to the newest lines.';
 

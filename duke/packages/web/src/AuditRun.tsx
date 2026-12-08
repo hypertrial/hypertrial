@@ -17,7 +17,7 @@ export const campaignCap = 3;
 const backends: { value: AuditBackend; label: string }[] = [{ value: 'codex', label: 'Codex (ChatGPT Plan)' }, { value: 'responses', label: 'OpenAI API Key' }];
 const costCaps = [1, 2, 5, 10];
 // Only the limits have a note; interrupted and failed audits are explained by their status.
-const stopLabels: Partial<Record<AuditStop, string>> = { 'time limit': 'Stopped at the Time Limit', 'plan limit': 'Stopped at the ChatGPT Plan Limit', 'cost cap': 'Stopped at the Cost Cap' };
+export const stopLabels: Partial<Record<AuditStop, string>> = { 'time limit': 'Stopped at the Time Limit', 'plan limit': 'Stopped at the ChatGPT Plan Limit', 'cost cap': 'Stopped at the Cost Cap' };
 const phaseLabels: Record<AuditPhase, string> = { waiting_for_runner: 'Waiting for Runner', preflight: 'Preflight', snapshot: 'Snapshot', session: 'Agent Session', report: 'Report', finished: 'Finishing' };
 
 const polling = (status?: AuditStatus) => status === 'queued' || status === 'running' || status === 'cancel_requested';
@@ -71,7 +71,7 @@ function RunStatus({ workspaceId, approved, hasResults, audit, logBytes, onStart
   const cancelButton = <button className="button secondary" disabled={cancel.isPending} onClick={() => cancel.mutate(audit.auditId)}>Cancel Audit</button>;
   const error = <ErrorNotice error={cancel.error}/>;
   // Terminal states keep the log readable; the stop note says why a limit ended the audit.
-  const log = <RunLog auditId={audit.auditId} active={polling(audit.status)} logBytes={logBytes}/>;
+  const log = <RunLog path={`/audits/${encodeURIComponent(audit.auditId)}/log`} active={polling(audit.status)} logBytes={logBytes}/>;
   const stop = audit.exit?.stop ? stopLabels[audit.exit.stop] : undefined;
   const stopNote = stop && <p role="status">{stop}</p>;
   switch (audit.status) {
@@ -82,7 +82,7 @@ function RunStatus({ workspaceId, approved, hasResults, audit, logBytes, onStart
     </div>;
     case 'running': return <div className="audit-progress">
       {error}
-      <AuditMeter audit={audit}/>
+      <RunMeter audit={audit}/>
       <JobTable jobs={audit.jobs}/>
       {log}
       <div className="section-actions">{cancelButton}</div>
@@ -90,7 +90,7 @@ function RunStatus({ workspaceId, approved, hasResults, audit, logBytes, onStart
     case 'cancel_requested': return <div className="audit-progress">
       {error}
       <p role="status">Stopping agents and containers…</p>
-      <AuditMeter audit={audit}/>
+      <RunMeter audit={audit}/>
       <JobTable jobs={audit.jobs}/>
       {log}
     </div>;
@@ -122,13 +122,13 @@ function RunStatus({ workspaceId, approved, hasResults, audit, logBytes, onStart
   }
 }
 
-// The meter shows Spent in dollars for the API key backend, where tokens are not reported (D17).
-function AuditMeter({ audit }: { audit: AuditSnapshot }) {
+// The meter shows Spent in dollars for the API key backend, where tokens are not reported (D17). The campaign row shows only for a campaign run.
+export function RunMeter({ audit }: { audit: Pick<AuditSnapshot, 'phase' | 'seconds' | 'backend' | 'usage'> & { run?: number | null } }) {
   const usage = audit.usage;
   const over = !!usage && usage.elapsedSeconds > audit.seconds;
   return <dl className="review-scope audit-meter">
     <div><dt>Phase</dt><dd>{audit.phase ? phaseLabels[audit.phase] : 'Starting'}</dd></div>
-    <div><dt>Campaign</dt><dd>{`Run ${audit.run} of ${campaignCap}`}</dd></div>
+    {audit.run != null && <div><dt>Campaign</dt><dd>{`Run ${audit.run} of ${campaignCap}`}</dd></div>}
     <div><dt>Elapsed</dt><dd>{usage ? `${clock(usage.elapsedSeconds)} of ${clock(audit.seconds)}` : `Not reported yet of ${clock(audit.seconds)}`}{over && ' · Over Limit'}</dd></div>
     {audit.backend === 'responses'
       ? <div><dt>Spent</dt><dd>{usage ? `${dollars(usage.spent)} of ${dollars(usage.cap)}` : 'Not reported yet'}</dd></div>
@@ -136,9 +136,9 @@ function AuditMeter({ audit }: { audit: AuditSnapshot }) {
   </dl>;
 }
 
-function JobTable({ jobs }: { jobs: AuditJob[] }) {
+export function JobTable({ jobs, label = 'Audit Jobs' }: { jobs: AuditJob[]; label?: string }) {
   if (!jobs.length) return <p className="page-description">No jobs reported yet.</p>;
-  return <div className="audit-scroll" role="region" aria-label="Audit Jobs" tabIndex={0}>
+  return <div className="audit-scroll" role="region" aria-label={label} tabIndex={0}>
     <table className="audit-table">
       <thead><tr><th scope="col">Job</th><th scope="col">Kind</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Attempt</th></tr></thead>
       <tbody>{jobs.map(job => <tr key={job.jobId}><td>{job.item}</td><td>{job.kind}</td><td>{job.role}</td><td><Status value={job.status}/></td><td>{job.attempt}</td></tr>)}</tbody>
@@ -146,22 +146,47 @@ function JobTable({ jobs }: { jobs: AuditJob[] }) {
   </div>;
 }
 
-function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string; disabled: boolean; onStarted: (auditId: string) => void }) {
-  const client = useQueryClient();
+export type RunSettingsValue = { seconds: number; backend: AuditBackend; costCap: number };
+
+// RunSettings({value, onChange, limits, keySet, keyError?, disabled}): the backend, time limit and cost cap fields of a run.
+// The cost cap shows only for the API key backend. The caller wraps it in its own form row.
+export function RunSettings({ value, onChange, limits, keySet, keyError, disabled }: { value: RunSettingsValue; onChange: (next: RunSettingsValue) => void; limits: { seconds: number; label: string }[]; keySet: boolean; keyError?: string; disabled: boolean }) {
   const id = useId();
   const costId = useId();
   const group = useId();
+  return <>
+    <fieldset className="audit-backend">
+      <legend>Backend</legend>
+      {backends.map(choice => <label key={choice.value} className="audit-radio">
+        <input type="radio" name={group} value={choice.value} checked={value.backend === choice.value} disabled={disabled || (choice.value === 'responses' && !keySet)} onChange={() => onChange({ ...value, backend: choice.value })}/>
+        {choice.label}
+      </label>)}
+    </fieldset>
+    {!keySet && <p className="audit-hint">{keyError ? 'The OpenAI API Key backend cannot read its key. Unlock your login keychain, then select Check Again.' : 'The OpenAI API Key backend needs a saved key.'} <Link to="/setup">Set the Key in Setup</Link></p>}
+    <label htmlFor={id}>Time Limit</label>
+    <select id={id} value={value.seconds} disabled={disabled} onChange={event => onChange({ ...value, seconds: Number(event.target.value) })}>
+      {limits.map(limit => <option key={limit.seconds} value={limit.seconds}>{limit.label}</option>)}
+    </select>
+    {value.backend === 'responses' && <>
+      <label htmlFor={costId}>Cost Cap</label>
+      <select id={costId} value={value.costCap} disabled={disabled} onChange={event => onChange({ ...value, costCap: Number(event.target.value) })}>
+        {costCaps.map(cap => <option key={cap} value={cap}>${cap}</option>)}
+      </select>
+    </>}
+  </>;
+}
+
+function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string; disabled: boolean; onStarted: (auditId: string) => void }) {
+  const client = useQueryClient();
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const keyError = system.data?.apiKey.error;
   const keySet = !!system.data?.apiKey.set && !keyError;
-  const [seconds, setSeconds] = useState(limits[0].seconds);
-  const [backend, setBackend] = useState<AuditBackend>('codex');
-  const [costCap, setCostCap] = useState(2);
+  const [settings, setSettings] = useState<RunSettingsValue>({ seconds: limits[0].seconds, backend: 'codex', costCap: 2 });
   // One ID per form instance (D15), so a retry after a lost response replays the same audit. A definite refusal (4xx) gets a new ID; a 5xx or lost response keeps it, so the retry cannot start a second audit.
   const [auditId, setAuditId] = useState(newAuditId);
-  const unavailable = backend === 'responses' && !keySet;
+  const unavailable = settings.backend === 'responses' && !keySet;
   const start = useMutation({
-    mutationFn: () => post<AuditSnapshot>('/audits', { auditId, workspaceId, backend, seconds, ...(backend === 'responses' ? { costCap } : {}) }),
+    mutationFn: () => post<AuditSnapshot>('/audits', { auditId, workspaceId, backend: settings.backend, seconds: settings.seconds, ...(settings.backend === 'responses' ? { costCap: settings.costCap } : {}) }),
     onSuccess: snapshot => {
       client.setQueryData(['audit', snapshot.auditId], snapshot);
       void client.invalidateQueries({ queryKey: ['audits', workspaceId] });
@@ -173,24 +198,7 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
   return <div className="audit-start-form">
     <ErrorNotice error={start.error}/>
     <div className="audit-start">
-      <fieldset className="audit-backend">
-        <legend>Backend</legend>
-        {backends.map(choice => <label key={choice.value} className="audit-radio">
-          <input type="radio" name={group} value={choice.value} checked={backend === choice.value} disabled={start.isPending || (choice.value === 'responses' && !keySet)} onChange={() => setBackend(choice.value)}/>
-          {choice.label}
-        </label>)}
-      </fieldset>
-      {!keySet && <p className="audit-hint">{keyError ? 'The OpenAI API Key backend cannot read its key. Unlock your login keychain, then select Check Again.' : 'The OpenAI API Key backend needs a saved key.'} <Link to="/setup">Set the Key in Setup</Link></p>}
-      <label htmlFor={id}>Time Limit</label>
-      <select id={id} value={seconds} disabled={start.isPending} onChange={event => setSeconds(Number(event.target.value))}>
-        {limits.map(limit => <option key={limit.seconds} value={limit.seconds}>{limit.label}</option>)}
-      </select>
-      {backend === 'responses' && <>
-        <label htmlFor={costId}>Cost Cap</label>
-        <select id={costId} value={costCap} disabled={start.isPending} onChange={event => setCostCap(Number(event.target.value))}>
-          {costCaps.map(cap => <option key={cap} value={cap}>${cap}</option>)}
-        </select>
-      </>}
+      <RunSettings value={settings} onChange={setSettings} limits={limits} keySet={keySet} keyError={keyError} disabled={start.isPending}/>
       <button className="button primary" disabled={disabled || unavailable || start.isPending} onClick={() => start.mutate()}>Start Audit</button>
     </div>
   </div>;

@@ -9,7 +9,6 @@ export const SOCKET_PATH_MAX = 103;
 export interface DukeConfig {
   pairSha: string;
   port: number;
-  mentatSessionFile: string | undefined;
   root: string;
   env: string;
   dataDir: string;
@@ -33,18 +32,17 @@ export function loadConfig(configPath: string): DukeConfig {
 
   let parsed: unknown;
   try { parsed = JSON.parse(readFileSync(configPath, 'utf8')); } catch { throw new Error(`${configPath} is not valid JSON.`); }
-  const keys = ['schemaVersion', 'pairSha', 'port', 'mentatSessionFile'];
+  const keys = ['schemaVersion', 'pairSha', 'port'];
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed) || Object.keys(parsed).some(key => !keys.includes(key))) throw new Error(`${configPath} must be an object with only ${keys.join(', ')}.`);
-  const { schemaVersion, pairSha, port, mentatSessionFile } = parsed as Record<string, unknown>;
+  const { schemaVersion, pairSha, port } = parsed as Record<string, unknown>;
   if (schemaVersion !== 1) throw new Error('config.json schemaVersion must be 1.');
   if (typeof pairSha !== 'string' || !/^[0-9a-f]{40}$/.test(pairSha)) throw new Error('config.json pairSha must be a full lowercase commit SHA.');
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('config.json port must be an integer from 1024 to 65535.');
-  if (mentatSessionFile !== undefined && (typeof mentatSessionFile !== 'string' || !isAbsolute(mentatSessionFile))) throw new Error('config.json mentatSessionFile must be an absolute path.');
 
   const socket = join(root, 'run', 'launch.sock');
   if (Buffer.byteLength(socket) > SOCKET_PATH_MAX) throw new Error(`The launch socket path is longer than ${SOCKET_PATH_MAX} bytes: ${socket}`);
   return {
-    pairSha, port, mentatSessionFile: mentatSessionFile as string | undefined,
+    pairSha, port,
     root, env: join(root, 'env', pairSha), dataDir: join(root, 'data'), socket, log: join(root, 'logs', 'duke.log'),
     origin: `http://127.0.0.1:${port}`, host: `127.0.0.1:${port}`,
     // The same in-tree build as bridge.ts inTreeMentat; bridge.ts imports contracts, which this file must not.

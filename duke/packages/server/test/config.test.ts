@@ -26,7 +26,6 @@ describe('loadConfig', () => {
     expect(loadConfig(path)).toMatchObject({
       pairSha: PAIR,
       port: 4310,
-      mentatSessionFile: undefined,
       root,
       env: join(root, 'env', PAIR),
       dataDir: join(root, 'data'),
@@ -37,11 +36,6 @@ describe('loadConfig', () => {
     });
     expect(loadConfig(path).mentatBin).toMatch(/\.venv\/bin\/mentat$/);
     expect(loadConfig(path).webDist).toMatch(/packages\/web\/dist$/);
-  });
-
-  it('keeps an absolute mentatSessionFile', () => {
-    const { path } = setup(JSON.stringify({ ...good, mentatSessionFile: '/tmp/session.json' }));
-    expect(loadConfig(path).mentatSessionFile).toBe('/tmp/session.json');
   });
 
   it('defaults the root to Application Support under the home directory', () => {
@@ -59,7 +53,7 @@ describe('loadConfig', () => {
     ['port 80', () => setup(JSON.stringify({ ...good, port: 80 }))],
     ['a non-integer port', () => setup(JSON.stringify({ ...good, port: 4310.5 }))],
     ['a string port', () => setup(JSON.stringify({ ...good, port: '4310' }))],
-    ['a relative mentatSessionFile', () => setup(JSON.stringify({ ...good, mentatSessionFile: 'session.json' }))],
+    ['a mentatSessionFile key', () => setup(JSON.stringify({ ...good, mentatSessionFile: '/tmp/session.json' }))],
     ['invalid JSON', () => setup('{')],
     ['an array', () => setup('[]')],
   ])('refuses %s', (_name, build) => {

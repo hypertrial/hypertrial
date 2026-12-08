@@ -14,29 +14,6 @@ from mentat.autonomy import Coordinator
 from mentat.autonomy_state import Store
 
 
-def test_cli_forwards_explicit_surface_without_changing_default(repo, monkeypatch):
-    from test_autonomy_cli import invoke
-
-    from mentat import autonomy_cli
-
-    calls = []
-
-    class FakeCoordinator:
-        def __init__(self, path, store, agent, worker, github):
-            self.store, self.session_id = store, None
-
-        def run(self, *, resume=None, spec_surface=None):
-            calls.append((resume, spec_surface))
-            self.session_id = self.store.new_session(str(repo), 'base', 'head', {}, 1, 1000)
-            return self.store.snapshot(self.session_id)
-
-    monkeypatch.setattr(autonomy_cli, 'Coordinator', FakeCoordinator)
-    for options in ((), ('--spec-surface', 'src.py')):
-        result = invoke(repo, 'run', '--repo', str(repo), *options)
-        assert result.exit_code == 0, result.output
-    assert calls == [(None, None), (None, 'src.py')]
-
-
 @pytest.fixture
 def seeded(repo, tmp_path):
     (repo / 'src.py').write_text('def value(x): return x\n')
@@ -54,6 +31,16 @@ def seeded(repo, tmp_path):
     fas_path.write_text(json.dumps(fas))
     git(repo, 'commit', '-qam', 'seed one observation')
     return repo, store, config, base, git(repo, 'rev-parse', 'HEAD')
+
+
+@pytest.mark.parametrize('surface', [None, 'src.py'])
+def test_run_records_only_the_spec_surface_it_is_given(seeded, monkeypatch, surface):
+    repo, store, _, _, _ = seeded
+    # No work is dispatched after initialization, so the test isolates startup.
+    monkeypatch.setattr(Store, 'claim_job', lambda *args, **kwargs: None)
+    snapshot = Coordinator(repo, store, Agent(), Worker(), GitHub()).run(spec_surface=surface)
+    start = next(e['payload'] for e in snapshot['events'] if e['kind'] == 'session_started')
+    assert start.get('spec_surface') == surface
 
 
 @pytest.mark.parametrize('fault', ['absent', 'unrelated', 'multiple', 'requirement', 'claim', 'source',

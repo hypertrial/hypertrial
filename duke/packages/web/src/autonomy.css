@@ -1,0 +1,26 @@
+/* Autonomy view. The run, log and start-form rules are in audit-run.css and run-hardening.css. Colors come from the theme variables in styles.css, so both themes apply. */
+.autonomy{display:grid;gap:16px;min-width:0}
+.autonomy h3{font-size:var(--type-heading);margin:0}
+.autonomy-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.autonomy-feedback{display:grid;gap:8px;min-width:0}
+.autonomy-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:1px;margin:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--line)}
+.autonomy-summary>div{min-width:0;padding:16px;background:var(--surface)}
+.autonomy-summary dt{display:block;color:var(--muted);font-size:var(--type-caption);margin-bottom:7px}
+.autonomy-summary dd{margin:0;font-size:var(--type-control);overflow-wrap:anywhere}
+.autonomy-summary code{font-size:var(--type-control);overflow-wrap:anywhere}
+.autonomy-tabs{display:flex;gap:20px;border-bottom:1px solid var(--line)}
+.autonomy-tabs button{padding:10px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--muted);font-size:var(--type-control);font-weight:600}
+.autonomy-tabs button.active{color:var(--text);border-color:var(--orange)}
+.autonomy-tabs span{margin-left:4px;color:var(--muted)}
+.autonomy-list{display:grid}
+.autonomy-row{padding:16px 2px;border-bottom:1px solid var(--line);font-size:var(--type-control);overflow-wrap:anywhere}
+.autonomy-row p,.autonomy-message{margin-top:8px;color:var(--muted);font-size:var(--type-body)}
+.autonomy-row dl{display:flex;flex-wrap:wrap;gap:8px 20px;margin:8px 0 0}
+.autonomy-row dl div{display:flex;gap:5px}
+.autonomy-row dt{color:var(--muted);text-transform:capitalize}
+.autonomy-row dd{margin:0}
+.autonomy-paging{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:16px;font-size:var(--type-control);color:var(--muted)}
+.autonomy-paging span{margin-right:auto}
+.autonomy-warning{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;color:var(--warning);background:var(--surface);font-size:var(--type-control)}
+.autonomy-warning .text-button{display:inline-flex}
+.autonomy-note{margin:0;color:var(--muted);font-size:var(--type-small)}
