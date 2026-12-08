@@ -108,7 +108,8 @@ def _take(seq: int, runner: int) -> bool:
         return True
 
 
-def _drop(seq: int) -> None:
+def drop(seq: int) -> None:
+    """Remove a ticket and release the owner lock this process took for it."""
     with _locked() as root:
         _path(root, seq).unlink(missing_ok=True)
         fd = _owned.pop(seq, None)
@@ -134,7 +135,7 @@ def turn(seq: int, cancelled: Callable[[], bool]) -> Iterator[None]:
         yield
     finally:
         try:
-            _drop(seq)
+            drop(seq)
         finally:
             os.close(runner)
 

@@ -1012,7 +1012,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
             if not missing:
                 return started
             paths = [audits / cohort.audit_id(cid, case["slot"]) for case in missing]
-            owners = []
+            owners, seqs = [], []
             try:
                 # Every receipt is written before any queue ticket, and the tickets follow in slot order, so the control
                 # has the lowest seq. A failure part way removes the receipts it wrote, and a replay starts them again.
@@ -1030,8 +1030,11 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
                 for case, path in zip(missing, paths, strict=True):
                     enqueue = functools.partial(runqueue.enqueue, "audit", path.name, state,
                                                 subjects[case["slot"]]["copy"])
-                    _queue(path, enqueue)
+                    _queue(path, lambda owner, enqueue=enqueue: seqs.append(enqueue(owner)) or seqs[-1])
             except BaseException:
+                # A ticket left behind would read as live once a replay re-claims its owner.lock, and block the queue.
+                for seq in seqs:
+                    runqueue.drop(seq)
                 for owner in owners:
                     os.close(owner)
                 for path in paths:

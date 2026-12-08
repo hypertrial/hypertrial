@@ -117,7 +117,7 @@ def test_turn_releases_runner_lock_even_when_the_ticket_drop_fails(home, owners,
     def failing_drop(seq):
         raise OSError("drop failed")
 
-    monkeypatch.setattr(runqueue, "_drop", failing_drop)
+    monkeypatch.setattr(runqueue, "drop", failing_drop)
     with pytest.raises(OSError, match="drop failed"):
         with runqueue.turn(seq, cancelled=lambda: False):
             pass
