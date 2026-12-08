@@ -79,7 +79,7 @@ def test_the_ticket_exists_before_the_spawn_and_is_pruned_when_the_spawn_fails(t
 
     def spawn(state, aid, copy, owner, argv, env_keys):
         seen.append(runqueue.entries())
-        real_spawn(state, aid, copy, owner, argv)
+        real_spawn(state, aid, copy, owner, argv, env_keys)
 
     monkeypatch.setattr(service, "_spawn", spawn)
     service.audit_start(state, AID, wid, backend="codex", runner_guard=contextlib.nullcontext,
