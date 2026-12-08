@@ -19,4 +19,4 @@ fi
 # Duke's integration tests drive the same Docker runner through the in-tree Mentat build. The run-integration test
 # covers the H2 real-bridge restart, reattach and queue; the pytest queue test is collected by the docker marker above.
 (cd duke && pnpm install --frozen-lockfile)
-(cd duke && DUKE_DOCKER_TESTS=1 pnpm exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts tests/unit/mentat-cohort-integration.test.ts tests/unit/mentat-autonomy-integration.test.ts)
+(cd duke && DUKE_DOCKER_TESTS=1 pnpm exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts tests/unit/mentat-cohort-integration.test.ts tests/unit/mentat-autonomy-integration.test.ts tests/unit/mentat-m10-integration.test.ts)

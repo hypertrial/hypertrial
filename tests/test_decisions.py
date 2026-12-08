@@ -6,6 +6,7 @@ import fnmatch
 import json
 import multiprocessing
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -568,7 +569,8 @@ def test_tampered_new_entry_fails_closed_at_its_line(journal, make, edit):
         decisions.read(state)
 
 
-@pytest.mark.parametrize("kind", ["scopeApprovalEntry", "ruleDecisionEntry", "intentAnswerEntry"])
+@pytest.mark.parametrize("kind", ["scopeApprovalEntry", "ruleDecisionEntry", "intentAnswerEntry",
+                                  "polarisApprovalEntry"])
 def test_fixture_entries_verify_and_the_writer_reproduces_them(tmp_path, monkeypatch, kind):
     entry = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())["examples"][kind]
     assert decisions.parse(json_bytes(entry)) == entry
@@ -702,11 +704,111 @@ def test_decisions_verify_accepts_an_answer_and_fails_on_a_tampered_one(journal)
     assert "entry 4" in json.loads(bad.stdout)["detail"]
 
 
-WRITERS ={"service", "decision_store", "bridge", "cli"}
+POLARIS = "/work/polaris/contract.json"
+POLARIS_RUN = "a" * 32
+
+
+def _polaris_approval(state: Path, contract: str = "1" * 64, request_id: str = "polaris-approval-1") -> dict:
+    return _record(state, kind=decisions.POLARIS_APPROVAL, subject={"spec": POLARIS, "contractDigest": contract},
+                   choice="approve", request_id=request_id)
+
+
+def _polaris_subject(approval: dict, run_id: str = POLARIS_RUN) -> dict:
+    return {"spec": POLARIS, "runId": run_id, "manifest": "e" * 64, "revision": "c" * 40,
+            "contractDigest": approval["subject"]["contractDigest"], "approval": approval["digest"]}
+
+
+def _polaris_accept(state: Path, subject: dict, request_id: str = "polaris-accept-1") -> dict:
+    return _record(state, kind=decisions.POLARIS_ACCEPTANCE, subject=subject, choice="accept", request_id=request_id)
+
+
+@pytest.mark.parametrize(
+    ("kind", "choice", "subject"),
+    [
+        (decisions.POLARIS_APPROVAL, "approve", {"spec": POLARIS, "contractDigest": "1" * 64, "extra": "x"}),
+        (decisions.POLARIS_APPROVAL, "approve", {"spec": "contract.json", "contractDigest": "1" * 64}),
+        (decisions.POLARIS_APPROVAL, "approve", {"spec": POLARIS, "contractDigest": "ABC"}),
+        (decisions.POLARIS_ACCEPTANCE, "accept", {"spec": POLARIS, "runId": "not-a-run", "manifest": "e" * 64,
+                                                  "revision": "c" * 40, "contractDigest": "1" * 64,
+                                                  "approval": "2" * 64}),
+        (decisions.POLARIS_ACCEPTANCE, "accept", {"spec": POLARIS, "runId": POLARIS_RUN, "manifest": "e" * 64,
+                                                  "revision": "c" * 40, "contractDigest": "1" * 64}),
+    ],
+    ids=["approval-extra-key", "approval-relative-spec", "approval-digest", "acceptance-run-id",
+         "acceptance-missing-approval"],
+)
+def test_polaris_subjects_accept_only_exact_keys_and_patterns(journal, kind, choice, subject):
+    state, _ = journal
+    with pytest.raises(DecisionError) as refused:
+        _record(state, kind=kind, subject=subject, choice=choice, request_id="polaris-bad")
+    assert refused.value.code == "invalid_request"
+    assert refused.value.args[0] == f"invalid {kind} subject"
+    assert len(decisions.read(state)) == 3
+
+
+def test_polaris_approval_is_one_per_contract_digest_in_the_writer_and_the_reader(journal):
+    state, path = journal
+    _polaris_approval(state)
+    with pytest.raises(DecisionError, match="Contract is already approved") as again:
+        _polaris_approval(state, request_id="polaris-approval-2")
+    assert again.value.code == "conflict"
+    line = _sealed(decisions.read(state), kind=decisions.POLARIS_APPROVAL,
+                   subject={"spec": POLARIS, "contractDigest": "1" * 64}, choice="approve",
+                   request_id="polaris-approval-3")
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 5: Contract is already approved$"):
+        decisions.read(state)
+
+
+def test_polaris_acceptance_must_name_an_approval_of_its_own_contract(journal):
+    state, path = journal
+    first = _polaris_approval(state, "1" * 64)
+    second = _polaris_approval(state, "2" * 64, request_id="polaris-approval-2")
+    mismatch = {**_polaris_subject(first), "contractDigest": "2" * 64}
+    with pytest.raises(DecisionError, match="Acceptance does not name the approval of its contract") as refused:
+        _polaris_accept(state, mismatch)
+    assert refused.value.code == "conflict"
+    unknown = {**_polaris_subject(second), "approval": "3" * 64}
+    with pytest.raises(DecisionError, match="Acceptance does not name the approval of its contract"):
+        _polaris_accept(state, unknown)
+    line = _sealed(decisions.read(state), kind=decisions.POLARIS_ACCEPTANCE, subject=unknown, choice="accept",
+                   request_id="polaris-accept-2")
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 6: Acceptance does not name"):
+        decisions.read(state)
+
+
+def test_a_run_is_accepted_once_in_the_writer_and_the_reader(journal):
+    state, path = journal
+    approval = _polaris_approval(state)
+    _polaris_accept(state, _polaris_subject(approval))
+    with pytest.raises(DecisionError, match="Run is already accepted") as again:
+        _polaris_accept(state, _polaris_subject(approval), request_id="polaris-accept-2")
+    assert again.value.code == "conflict"
+    line = _sealed(decisions.read(state), kind=decisions.POLARIS_ACCEPTANCE, subject=_polaris_subject(approval),
+                   choice="accept", request_id="polaris-accept-3")
+    path.write_bytes(path.read_bytes() + line)
+    with pytest.raises(ValueError, match=r"^Decision journal is invalid at entry 6: Run is already accepted$"):
+        decisions.read(state)
+
+
+def test_polaris_identity_names_the_target_only(journal):
+    state, _ = journal
+    approval = _polaris_approval(state)
+    assert decisions.subject_identity(decisions.POLARIS_APPROVAL, approval["subject"], "approve", None) == (
+        decisions.POLARIS_APPROVAL, {"spec": POLARIS}, None, "approve", None)
+    accepted = _polaris_accept(state, _polaris_subject(approval))
+    assert decisions.subject_identity(decisions.POLARIS_ACCEPTANCE, accepted["subject"], "accept", None) == (
+        decisions.POLARIS_ACCEPTANCE, {"spec": POLARIS, "runId": POLARIS_RUN}, POLARIS_RUN, "accept", None)
+
+# Modules are named by their path under the package, so showcases/polaris/cli is "showcases/polaris/cli".
+# showcases/polaris/cli is the Polaris terminal shell: it runs the decisions, so nothing guarded may reach it.
+WRITERS = {"service", "decision_store", "bridge", "cli", "showcases/polaris/cli"}
 # Modules that must not reach the writer. workspace.py and scope.py are future modules: the guard checks
 # the ones that exist, so each starts being checked as soon as its file is added.
 GUARDED = ("autonomy*.py", "audit*.py", "local_*.py", "verification.py", "runner.py", "evidence.py",
-           "workspace.py", "scope.py")
+           "workspace.py", "scope.py", "showcases/polaris/*.py")
+UNGUARDED = ("showcases/polaris/cli",)
 
 
 def _imports(package: Path, name: str, modules: set[str]) -> set[str]:
@@ -714,25 +816,27 @@ def _imports(package: Path, name: str, modules: set[str]) -> set[str]:
     found = set()
     for node in ast.walk(ast.parse((package / f"{name}.py").read_text(encoding="utf-8"))):
         if isinstance(node, ast.ImportFrom):
-            parts = (node.module or "").split(".")
-            if node.level == 0 and parts[0] != "mentat":
+            parts = node.module.split(".") if node.module else []
+            if node.level:
+                base = name.split("/")[: -node.level]
+            elif parts[:1] == ["mentat"]:
+                base, parts = [], parts[1:]
+            else:
                 continue
-            if parts[0] == "mentat":
-                parts = parts[1:]
-            found.update(parts[:1])
-            found.update(alias.name for alias in node.names)
+            found.add("/".join([*base, *parts]))
+            found.update("/".join([*base, *parts, alias.name]) for alias in node.names)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 parts = alias.name.split(".")
                 if parts[0] == "mentat" and len(parts) > 1:
-                    found.add(parts[1])
+                    found.add("/".join(parts[1:]))
     return found & modules
 
 
-def test_guarded_modules_cannot_reach_the_decision_writer():
-    package = Path(mentat.__file__).parent
-    modules = {path.stem for path in package.glob("*.py")}
-    guarded = sorted(name for name in modules if any(fnmatch.fnmatch(f"{name}.py", pattern) for pattern in GUARDED))
+def _assert_writer_unreachable(package: Path) -> None:
+    modules = {path.relative_to(package).with_suffix("").as_posix() for path in package.rglob("*.py")}
+    guarded = sorted(name for name in modules if name not in UNGUARDED
+                     and any(fnmatch.fnmatch(f"{name}.py", pattern) for pattern in GUARDED))
     assert len(guarded) > 15
     assert "autonomy_run" in guarded
     for start in guarded:
@@ -743,3 +847,16 @@ def test_guarded_modules_cannot_reach_the_decision_writer():
             for dependency in _imports(package, current, modules) - seen:
                 seen.add(dependency)
                 queue.append(dependency)
+
+
+def test_guarded_modules_cannot_reach_the_decision_writer():
+    _assert_writer_unreachable(Path(mentat.__file__).parent)
+
+
+def test_guard_fails_when_a_polaris_runtime_module_imports_service(tmp_path):
+    package = tmp_path / "mentat"
+    shutil.copytree(Path(mentat.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__"))
+    runtime = package / "showcases" / "polaris" / "docker_runtime.py"
+    runtime.write_text(runtime.read_text(encoding="utf-8") + "\nfrom mentat import service\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match=r"showcases/polaris/docker_runtime can reach the decision writer"):
+        _assert_writer_unreachable(package)

@@ -36,7 +36,7 @@ def import_spec(repo: Path, base: str) -> dict:
     diagnostics = []
     claims = []
     entries = {}
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 25
 
     def diagnostic(path, line, detail):
         if len(diagnostics) < MAX_FILES:

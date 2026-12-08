@@ -1,11 +1,12 @@
-"""Polaris verifier fingerprint and approval."""
+"""Polaris verifier fingerprint, and the reader of its approval and acceptance in the decision journal."""
 
 from pathlib import Path
 
+from mentat import decisions
 from mentat.canonical import digest, json_bytes
-from mentat.evidence import file_digest, read_json
+from mentat.evidence import file_digest, read_run
 
-from .spec import PACK, Spec
+from .spec import PACK, Spec, load_spec
 
 
 def pack_digest(spec: Spec) -> str:
@@ -25,6 +26,7 @@ def pack_digest(spec: Spec) -> str:
         "claims.py",
         "colima.py",
         "command.py",
+        "decisions.py",
         "evidence.py",
         "gitio.py",
         "process.py",
@@ -37,13 +39,38 @@ def pack_digest(spec: Spec) -> str:
     return digest(json_bytes(inputs))
 
 
-def approval(state: Path, contract: str) -> dict:
-    try:
-        record = read_json(state / "approval.json")
-    except FileNotFoundError as exc:
-        raise ValueError("Approve the current specification before verifying a candidate") from exc
-    if not isinstance(record, dict) or not isinstance(record.get("contract_digest"), str):
-        raise ValueError("Approval record is invalid. Check and approve the current contract")
-    if record["contract_digest"] != contract:
+def _approval_entry(entries: list[dict], contract: str) -> dict:
+    approvals = [entry for entry in entries if entry["kind"] == decisions.POLARIS_APPROVAL]
+    if not approvals:
+        raise ValueError("Approve the current specification before verifying a candidate")
+    entry = next((entry for entry in approvals if entry["subject"]["contractDigest"] == contract), None)
+    if entry is None:
         raise ValueError("Contract or verifier inputs changed. Check and approve the new digest")
-    return record
+    return entry
+
+
+def approval(state: Path, contract: str) -> dict:
+    entry = _approval_entry(decisions.read(state), contract)
+    return {"requestId": entry["requestId"], "entryDigest": entry["digest"], "contractDigest": contract}
+
+
+def approval_subject(spec_path: Path) -> dict:
+    return {"spec": str(spec_path.resolve()), "contractDigest": pack_digest(load_spec(spec_path))}
+
+
+def acceptance_subject(state: Path, spec_path: Path, run_id: str, entries: list[dict]) -> dict:
+    subject = approval_subject(spec_path)
+    approved = _approval_entry(entries, subject["contractDigest"])
+    _, record = read_run(state, run_id)
+    if (
+        record.get("kind") != "verification"
+        or record.get("status") != "pass"
+        or record.get("contract_digest") != subject["contractDigest"]
+    ):
+        raise ValueError("Only a complete passing run under the current contract can be accepted")
+    run_approval = record.get("approval")
+    if not isinstance(run_approval, dict) or run_approval.get("entryDigest") != approved["digest"]:
+        raise ValueError("Run was verified under another approval. Verify it again under the current approval")
+    manifest = (state / "receipts" / run_id).read_text()
+    return {**subject, "runId": run_id, "manifest": manifest, "revision": record["revision"],
+            "approval": approved["digest"]}

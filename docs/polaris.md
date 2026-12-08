@@ -29,12 +29,12 @@ POLARIS=/absolute/path/to/polaris
 BEFORE=7bb319e281225b2b63c78f1cbc87726a1c9a7ece
 FIXED=ba152c04f7f985bbaeb487a55ef442df52321afe
 uv run --locked --extra polaris mentat showcase polaris verify --repo "$POLARIS" --rev "$BEFORE" --fresh --json
-FAILED_RUN='paste the failed run ID here'
-uv run --locked --extra polaris mentat evidence export "$FAILED_RUN" --out /absolute/path/to/new-bundle
 uv run --locked --extra polaris mentat showcase polaris verify --repo "$POLARIS" --rev "$FIXED" --fresh --json
 PASSING_RUN='paste the passing run ID here'
 uv run --locked --extra polaris mentat showcase polaris accept "$PASSING_RUN"
 ```
+
+`spec approve` and `accept` each record a `polaris.approval` or `polaris.acceptance` entry in the decision journal, as `cli_tty` entries. `mentat decisions list --kind polaris.acceptance` shows the acceptances, and `mentat decisions verify` checks the chain. Mentat no longer writes `approval.json` or `acceptances/` under the state directory. `mentat evidence export` accepts only project verification runs, so a Polaris run has no evidence bundle.
 
 The fixture gives `["finance.us"]` and `["finance", "us"]` distinct values. The oracle reads Polaris over REST, and the destination receives the source CLI's exact export bytes. The evidence records per-claim differences and command failures. Mentat attempts native reproduction for supported claim violations, including failures during export, apply, and re-export. Every supported violation produces a pytest file, whether or not the native run reproduces it. Verdicts come from the live oracle's comparison, not from native pytest. Native pytest is a convenience reproduction only: candidate code runs inside the pytest container that prints the result marker, so it may influence that result. The result is labeled advisory and never changes the verification or evaluation status. During replay the candidate CLI runs against the replay servers with the replay root credential, so candidate code can write state that the oracle later reads. The verdict therefore still depends on operator review of the candidate. Copy the file into `client/python/tests/` in the repair workspace and run its header command against the failing and repaired revisions.
 
@@ -81,6 +81,6 @@ The smoke command exits nonzero if prerequisites, expected results, or resource 
 
 ## Cleanup and upgrade
 
-The public release exposes the Polaris workflow under `mentat showcase polaris`. Run `spec check` and approve the new fingerprint before replaying. Export existing run IDs with the shared `mentat evidence export` command.
+The public release exposes the Polaris workflow under `mentat showcase polaris`. Run `spec check` and approve the new fingerprint before replaying. Earlier `approval.json` and `acceptances/` files in the state directory are ignored and are not migrated, so approve the contract and verify again before accepting a run.
 
 On interruption, the replay cleans up its disposable resources. After a hard kill, inspect `docker --context colima-mentat-runner ps -a --filter label=org.hypertrial.mentat.run` and `docker --context colima-mentat-runner network ls --filter label=org.hypertrial.mentat.run` and remove only the orphaned run's resources.

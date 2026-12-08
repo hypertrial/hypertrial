@@ -10,7 +10,8 @@
     "initialize",
     "system.status",
     "project.inspect",
-    "specification.get",
+    "spec.check",
+    "spec.importOpenspec",
     "verification.start",
     "verification.cancel",
     "operation.get",
@@ -23,7 +24,6 @@
     "evidence.verify",
     "evidence.compare",
     "evidence.inspect",
-    "evidence.compareScoped",
     "decision.prepare",
     "decision.commit",
     "decision.get",
@@ -151,7 +151,7 @@
         "unrecorded information unavailable"
       ]
     },
-    "compareScopedRequest": {
+    "evidenceCompareRequest": {
       "repo": "/project",
       "before": {
         "runId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -167,7 +167,7 @@
       },
       "acrossContracts": false
     },
-    "compareScopedResponse": {
+    "evidenceCompare": {
       "mode": "same-scope",
       "status": "pass",
       "before": {
@@ -191,6 +191,7 @@
       "claims": [
         {
           "id": "claim",
+          "statement": "Example",
           "checks": [
             {
               "id": "check",
@@ -2721,6 +2722,377 @@
         "progressBytes": 2048,
         "logBytes": 1404
       }
+    },
+    "specCheckFirst": {
+      "repo": "/project",
+      "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "contract_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "contract": {
+        "version": 1,
+        "claims": [
+          {
+            "id": "clamp",
+            "statement": "Map inputs to 0 through 2 and preserve inputs already in range.",
+            "assumptions": [
+              "Inputs are integers from -3 through 3."
+            ]
+          }
+        ],
+        "formal": [
+          {
+            "id": "clamp-model",
+            "claim": "clamp",
+            "engine": "z3",
+            "source": "clamp.smt2",
+            "expected": "unsat",
+            "counterexample": "counterexample.smt2"
+          }
+        ],
+        "behavior": [
+          {
+            "id": "clamp-cli",
+            "claim": "clamp",
+            "argv": [
+              "/bin/sh",
+              "{checks}/check.sh"
+            ],
+            "timeout_seconds": 60,
+            "violation_exit_codes": [
+              1
+            ],
+            "artifacts": [
+              "counterexample.txt"
+            ]
+          }
+        ],
+        "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
+        "base_files": []
+      },
+      "lean_runs_on_host": false,
+      "approved_files": {
+        "check.sh": "1111111111111111111111111111111111111111111111111111111111111111",
+        "clamp.smt2": "2222222222222222222222222222222222222222222222222222222222222222",
+        "contract.json": "4444444444444444444444444444444444444444444444444444444444444444",
+        "counterexample.smt2": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "base_files": {},
+      "review": [
+        {
+          "id": "clamp",
+          "title": null,
+          "statement": "Map inputs to 0 through 2 and preserve inputs already in range.",
+          "assumptions": [
+            "Inputs are integers from -3 through 3."
+          ],
+          "formal": [
+            {
+              "id": "clamp-model",
+              "claim": "clamp",
+              "engine": "z3",
+              "source": "clamp.smt2",
+              "expected": "unsat",
+              "counterexample": "counterexample.smt2"
+            }
+          ],
+          "behavior": [
+            {
+              "id": "clamp-cli",
+              "claim": "clamp",
+              "argv": [
+                "/bin/sh",
+                "{checks}/check.sh"
+              ],
+              "timeout_seconds": 60,
+              "violation_exit_codes": [
+                1
+              ],
+              "artifacts": [
+                "counterexample.txt"
+              ],
+              "effective_argv": [
+                "/bin/sh",
+                "{checks}/check.sh"
+              ]
+            }
+          ]
+        }
+      ],
+      "delta": null
+    },
+    "specCheckChanged": {
+      "repo": "/project",
+      "base": "cccccccccccccccccccccccccccccccccccccccc",
+      "contract_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "contract": {
+        "version": 1,
+        "claims": [
+          {
+            "id": "clamp",
+            "statement": "Changed example statement",
+            "assumptions": [
+              "Inputs are integers from -3 through 3."
+            ]
+          }
+        ],
+        "formal": [
+          {
+            "id": "clamp-model",
+            "claim": "clamp",
+            "engine": "z3",
+            "source": "clamp.smt2",
+            "expected": "unsat",
+            "counterexample": "counterexample.smt2"
+          }
+        ],
+        "behavior": [
+          {
+            "id": "clamp-cli",
+            "claim": "clamp",
+            "argv": [
+              "/bin/sh",
+              "{checks}/check.sh"
+            ],
+            "timeout_seconds": 60,
+            "violation_exit_codes": [
+              1
+            ],
+            "artifacts": [
+              "counterexample.txt"
+            ]
+          }
+        ],
+        "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
+        "base_files": []
+      },
+      "lean_runs_on_host": false,
+      "approved_files": {
+        "check.sh": "1111111111111111111111111111111111111111111111111111111111111111",
+        "clamp.smt2": "2222222222222222222222222222222222222222222222222222222222222222",
+        "contract.json": "5555555555555555555555555555555555555555555555555555555555555555",
+        "counterexample.smt2": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "base_files": {},
+      "review": [
+        {
+          "id": "clamp",
+          "title": null,
+          "statement": "Changed example statement",
+          "assumptions": [
+            "Inputs are integers from -3 through 3."
+          ],
+          "formal": [
+            {
+              "id": "clamp-model",
+              "claim": "clamp",
+              "engine": "z3",
+              "source": "clamp.smt2",
+              "expected": "unsat",
+              "counterexample": "counterexample.smt2"
+            }
+          ],
+          "behavior": [
+            {
+              "id": "clamp-cli",
+              "claim": "clamp",
+              "argv": [
+                "/bin/sh",
+                "{checks}/check.sh"
+              ],
+              "timeout_seconds": 60,
+              "violation_exit_codes": [
+                1
+              ],
+              "artifacts": [
+                "counterexample.txt"
+              ],
+              "effective_argv": [
+                "/bin/sh",
+                "{checks}/check.sh"
+              ]
+            }
+          ]
+        }
+      ],
+      "delta": {
+        "against": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "against_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "base": "cccccccccccccccccccccccccccccccccccccccc",
+        "contract_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "claims": {
+          "clamp": {
+            "before": {
+              "id": "clamp",
+              "statement": "Map inputs to 0 through 2 and preserve inputs already in range.",
+              "assumptions": [
+                "Inputs are integers from -3 through 3."
+              ]
+            },
+            "after": {
+              "id": "clamp",
+              "statement": "Changed example statement",
+              "assumptions": [
+                "Inputs are integers from -3 through 3."
+              ]
+            }
+          }
+        },
+        "formal": {},
+        "behavior": {},
+        "order": {},
+        "settings": {},
+        "approved_files": {
+          "contract.json": {
+            "before": "4444444444444444444444444444444444444444444444444444444444444444",
+            "after": "5555555555555555555555555555555555555555555555555555555555555555"
+          }
+        },
+        "base_files": {},
+        "git_diff": "git --no-replace-objects -C /project diff --no-ext-diff --no-textconv bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccc -- .mentat"
+      }
+    },
+    "openspecDraft": {
+      "schema_version": 1,
+      "status": "pass",
+      "revision": "cccccccccccccccccccccccccccccccccccccccc",
+      "claims": [
+        {
+          "claim": {
+            "id": "openspec.61afbbd75097f0a1ae6b46bc0049d6c38cc8fcd467d64fd59fb9f3be9edd9fc6",
+            "title": "Price Priority",
+            "statement": "Matching follows price and then time priority.",
+            "provenance": {
+              "origin": "declared",
+              "citations": [
+                {
+                  "commit": "cccccccccccccccccccccccccccccccccccccccc",
+                  "blob": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                  "path": "openspec/specs/exchange/spec.md",
+                  "start_line": 3,
+                  "end_line": 9
+                },
+                {
+                  "commit": "cccccccccccccccccccccccccccccccccccccccc",
+                  "blob": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                  "path": "openspec/specs/exchange/spec.md",
+                  "start_line": 10,
+                  "end_line": 14
+                }
+              ]
+            }
+          },
+          "requires_behavior_check": true
+        }
+      ],
+      "diagnostics": []
+    },
+    "openspecEmpty": {
+      "schema_version": 1,
+      "status": "incomplete",
+      "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "claims": [],
+      "diagnostics": [
+        {
+          "path": "openspec/specs",
+          "line": 1,
+          "detail": "no capability specs found"
+        }
+      ]
+    },
+    "evidenceExportRunResult": {
+      "path": "/Users/example/exports/run",
+      "kind": "run",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "manifestDigest": "1275243367d87459ef2f3b245d6c8e721b6ade68f64623d1cecf0025bdea1259",
+      "files": 12
+    },
+    "evidenceVerifyRunPass": {
+      "status": "pass",
+      "kind": "run",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "checks": [
+        {
+          "name": "files",
+          "status": "pass",
+          "detail": "12 files match the manifest"
+        },
+        {
+          "name": "journal",
+          "status": "pass",
+          "detail": "2 entries; the chain holds"
+        },
+        {
+          "name": "run",
+          "status": "pass",
+          "detail": "The receipt, artifacts and record verify"
+        },
+        {
+          "name": "approved_contract",
+          "status": "pass",
+          "detail": "The record's approval names a contract.approval entry for its scope"
+        },
+        {
+          "name": "decisions",
+          "status": "pass",
+          "detail": "1 acceptance and 0 reviews name this run"
+        }
+      ],
+      "counts": {
+        "audits": 0,
+        "entries": 2,
+        "files": 12
+      }
+    },
+    "evidenceVerifyRunViolation": {
+      "status": "violation",
+      "kind": "run",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "checks": [
+        {
+          "name": "files",
+          "status": "pass",
+          "detail": "12 files match the manifest"
+        },
+        {
+          "name": "journal",
+          "status": "pass",
+          "detail": "2 entries; the chain holds"
+        },
+        {
+          "name": "run",
+          "status": "violation",
+          "detail": "runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/stdout.log does not match the artifact digest in its receipt"
+        },
+        {
+          "name": "approved_contract",
+          "status": "pass",
+          "detail": "The record's approval names a contract.approval entry for its scope"
+        },
+        {
+          "name": "decisions",
+          "status": "pass",
+          "detail": "1 acceptance and 0 reviews name this run"
+        }
+      ],
+      "counts": {
+        "audits": 0,
+        "entries": 2,
+        "files": 12
+      }
+    },
+    "polarisApprovalEntry": {
+      "seq": 1,
+      "prev": "0000000000000000000000000000000000000000000000000000000000000000",
+      "at": "2026-12-08T10:00:00+00:00",
+      "kind": "polaris.approval",
+      "subject": {
+        "spec": "/Users/example/mentat/src/mentat/showcases/polaris/pack/contract.json",
+        "contractDigest": "35e9c63bf68cab222528c326907bcda86e585d4a96afd2a2464e69308b309ad6"
+      },
+      "subjectDigest": "9d2e5effa22b64837ddb6dbb24c554f6cf84504fb03d287067e307e8fe9d8a23",
+      "choice": "approve",
+      "requestId": "polaris-approval-1",
+      "actor": "cli_tty",
+      "digest": "5825e920a391059439c1e74f3f293d17e614ad92741d3b1a3e3e99bbdb63f6e5"
     }
   }
 }

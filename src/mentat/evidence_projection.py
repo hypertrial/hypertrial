@@ -13,7 +13,7 @@ OMISSIONS = ["local paths withheld", "commands withheld", "logs withheld", "unre
 REF_KEYS = {"runId", "base", "revision", "contractDigest"}
 
 
-def _root(repo):
+def repo_root(repo):
     if not isinstance(repo, str) or not repo or not Path(repo).is_absolute() or "\x00" in repo:
         raise ValueError("Invalid repo")
     root = Path(repo).resolve(strict=True)
@@ -25,11 +25,13 @@ def _root(repo):
     return root
 
 
-def _read(state, root, ref):
+def pin(state, repo, ref):
+    """Read the run a pinned reference names; refuse unless it is that repository's project verification."""
     if not isinstance(ref, dict) or set(ref) != REF_KEYS:
         raise ValueError("Invalid run reference")
     if any(not isinstance(value, str) or not value or len(value) > 128 for value in ref.values()):
         raise ValueError("Invalid run reference")
+    root = repo_root(repo)
     bundle, record, manifest = saved_run_snapshot(state, ref["runId"])
     if record.get("kind") != "project-verification":
         raise ValueError("Unsupported saved verification record")
@@ -108,10 +110,7 @@ def _bounded(result):
     return result
 
 
-def inspect(state, repo, ref):
-    root = _root(repo)
-    state = evidence.state_directory(state, candidate_root=root)
-    _, record, manifest = _read(state, root, ref)
+def inspect_view(record, manifest):
     return _bounded({"run": _run(record, manifest), "claims": _claims(record),
                      "environment": _environment(record), "omissions": OMISSIONS})
 
@@ -123,15 +122,18 @@ def _comparison_check(check):
     }
 
 
-def compare(state, repo, before_ref, after_ref, across_contracts):
+def _side(run):
+    result = {"runId": run["run_id"], "base": run["base"], "revision": run["revision"],
+              "contractDigest": run["contract_digest"], "manifestDigest": run["manifest_digest"],
+              "status": run["status"]}
+    if "source_qualification_status" in run:
+        result["qualificationStatus"] = run["source_qualification_status"]
+    return result
+
+
+def compare_view(comparison, across_contracts):
     if type(across_contracts) is not bool:
         raise ValueError("Invalid acrossContracts")
-    root = _root(repo)
-    state = evidence.state_directory(state, candidate_root=root)
-    before_path, before, before_manifest = _read(state, root, before_ref)
-    after_path, after, after_manifest = _read(state, root, after_ref)
-    comparison = evidence.compare_saved_runs(before_path, before, after_path, after,
-                                             across_contracts=across_contracts)
     claims = []
     for claim in comparison["claims"]:
         if across_contracts:
@@ -142,19 +144,16 @@ def compare(state, repo, before_ref, after_ref, across_contracts):
                     "checks": [{"id": c["id"], "kind": c["kind"], "status": c["status"]}
                                for c in value["checks"]]}
         else:
-            item = {"id": claim["id"], "checks": [_comparison_check(c) for c in claim["checks"]]}
+            item = {"id": claim["id"], "statement": claim["statement"],
+                    "checks": [_comparison_check(c) for c in claim["checks"]]}
         claims.append(item)
+    before, after = comparison["before"], comparison["after"]
     result = {"mode": "across-contracts" if across_contracts else "same-scope",
-              "status": comparison["status"], "before": _run(before, before_manifest),
-              "after": _run(after, after_manifest),
+              "status": comparison["status"], "before": _side(before), "after": _side(after),
               "scopeDifferences": [key for key in ("base", "contract_digest")
                                    if before[key] != after[key]],
               "environmentChanged": comparison["environment_changed"], "claims": claims,
               "omissions": OMISSIONS}
     if across_contracts:
         result["inputChanges"] = comparison["input_changes"]
-    result = _bounded(result)
-    for ref, manifest in ((before_ref, before_manifest), (after_ref, after_manifest)):
-        if evidence.read_run_manifest(state, ref["runId"])[2] != manifest:
-            raise ValueError("Evidence manifest changed during comparison")
-    return result
+    return _bounded(result)

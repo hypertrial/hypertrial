@@ -57,7 +57,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat clamp integration
     expect(current.assurance).toMatchObject({ revision: candidate.candidateRevision, freshness: 'current', eligible: true, accepted: false });
     expect(current.assurance.runId).not.toBe(failed.runId);
     expect(current.assurance.claims.flatMap((claim: any) => claim.checks?.map((check: any) => check.id) ?? [])).toEqual(expect.arrayContaining(['clamp-model', 'clamp-cli']));
-    const exported = await s.export(task.id); expect(existsSync(join(exported.path, 'manifest.json'))).toBe(true);
+    const exported = await s.exportTaskEvidence(task.id); expect(existsSync(join(exported.path, 'manifest.json'))).toBe(true); expect(exported.verify).toMatchObject({ status: 'pass', kind: 'run' });
 
     s.put('task', task.id, { ...current, candidateRevision: project.baseRevision });
     await expect(s.prepareDecision({ kind: 'acceptance', taskId: task.id })).rejects.toThrow();

@@ -32,6 +32,7 @@ from . import (
     decisions,
     evidence,
     evidence_bundle,
+    evidence_projection,
     gitio,
     keychain,
     runqueue,
@@ -54,6 +55,8 @@ from .decisions import (
     ACCEPTANCE,
     APPROVAL,
     INTENT_ANSWER,
+    POLARIS_ACCEPTANCE,
+    POLARIS_APPROVAL,
     REVIEW,
     RULE_DECISION,
     SCOPE_APPROVAL,
@@ -63,6 +66,7 @@ from .gitio import git_env, verify_revision
 from .project import Project, load_project, safe_relative_path
 
 MAX_MESSAGE = 1_000_000
+MAX_REVIEW = 900_000  # the most one spec_check result may be, in bytes of canonical JSON
 PACKAGE = Path(__file__).resolve().parent
 CHILD = (sys.executable, "-I", "-m", "mentat.audit_run")
 AUTONOMY_CHILD = (sys.executable, "-I", "-m", "mentat.autonomy_run")
@@ -75,7 +79,7 @@ PAGE_BYTES = 512 * 1024  # the bound on one autonomy.records result
 ACTIVE_RUN = "An autonomy run is already active for this repository"
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId"),
-           INTENT_ANSWER: ("auditId", "questionId")}
+           INTENT_ANSWER: ("auditId", "questionId"), **decisions.POLARIS_TARGET}
 _CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME", "DOCKER_CONFIG", "DOCKER_HOST")
 _AUTONOMY_ENV = (*_CHILD_ENV, "SSH_AUTH_SOCK")  # git push and the controller-private merge authenticate over SSH
 _CHILD_ENV_PREFIX = "XDG_"  # the XDG base directories, which Codex reads
@@ -85,6 +89,8 @@ _DETAIL = {
     SCOPE_APPROVAL: "Approve the audit scope for this copy",
     RULE_DECISION: "Record the decision for this rule of the completed audit",
     INTENT_ANSWER: "Record the answer to this question of the completed audit",
+    POLARIS_APPROVAL: "Approve the Polaris contract for verification",
+    POLARIS_ACCEPTANCE: "Accept the reviewed Polaris verification run",
 }
 _STALE = "Reviewed scope, evidence or approval changed"
 
@@ -128,6 +134,31 @@ def inspect(state: Path, project: Project) -> dict:
     return result
 
 
+def _approved_base(entries: list[dict], project: Project) -> str | None:
+    """The base of the newest contract.approval for this repository whose base is not this one."""
+    repo = decision.scope(project)["repo"]
+    return next((entry["subject"]["base"] for entry in reversed(entries) if entry["kind"] == APPROVAL
+                 and entry["subject"]["repo"] == repo and entry["subject"]["base"] != project.base), None)
+
+
+def spec_check(state: Path, project: Project, against: str | None) -> dict:
+    """The contract review of project, and its delta from against: a commit, "approved" for the last approved base, or None."""
+    result = {**decision.scope(project), **spec_review.summary(project), "delta": None}
+    if against == "approved":
+        against = _approved_base(decisions.read(state), project)
+    if against is not None:
+        result["delta"] = spec_review.compare(project, result, load_project(project.root, against))
+    if len(json_bytes(result)) > MAX_REVIEW:
+        raise ValueError("Contract review exceeds the size limit")
+    return result
+
+
+def spec_import_openspec(repo: Path, base: str) -> dict:
+    from .openspec import import_spec  # lazy, as the CLI imported it: openspec needs markdown_it
+
+    return import_spec(repo, base)
+
+
 def _approval_artifacts(project: Project) -> list[dict]:
     """Every committed verification input as bounded review text, or refuse the approval."""
     artifacts = []
@@ -156,6 +187,10 @@ def _choice(kind, run_id, revision, action, reason) -> tuple[str, str | None]:
         if any(value is not None for value in (run_id, revision, action, reason)):
             raise ValueError("contract.approval takes only the project scope")
         return "approve", None
+    if kind in (POLARIS_APPROVAL, POLARIS_ACCEPTANCE):
+        if any(value is not None for value in (run_id, revision, action, reason)):
+            raise ValueError("Polaris decisions take only their target")
+        return decisions.CHOICES[kind][0], None
     if kind == SCOPE_APPROVAL:
         if any(value is not None for value in (run_id, revision, action, reason)):
             raise ValueError("scope.approval takes only the workspace")
@@ -281,6 +316,13 @@ def _build(state: Path, project: Project | None, kind: str, entries: list[dict],
             return {"subject": subject, "revalidate": {"dryRun": digest(json_bytes(record))}}
         if kind == INTENT_ANSWER:
             return {"subject": _answer_subject(state, target), "revalidate": {}}
+        if kind in (POLARIS_APPROVAL, POLARIS_ACCEPTANCE):
+            from .showcases.polaris import model_evidence  # lazy: Polaris needs its optional extra
+
+            spec = Path(target["spec"])
+            subject = (model_evidence.approval_subject(spec) if kind == POLARIS_APPROVAL
+                       else model_evidence.acceptance_subject(state, spec, target["runId"], entries))
+            return {"subject": subject, "revalidate": {}}
         return {"subject": _rule_subject(state, target), "revalidate": {}}
     project = _require_project(project)
     revalidate = {"head": _head(project.root), "base": project.base,
@@ -340,8 +382,26 @@ def _rule_entry(entries: list[dict], subject: dict) -> dict | None:
                  and entry["subject"]["obligationId"] == subject["obligationId"]), None)
 
 
+def _polaris_approval(entries: list[dict], contract: str) -> dict | None:
+    """The polaris.approval of one contract digest; the chain allows at most one."""
+    return next((entry for entry in entries if entry["kind"] == POLARIS_APPROVAL
+                 and entry["subject"]["contractDigest"] == contract), None)
+
+
 def _check_under_lock(entries: list[dict], project: Project | None, kind: str, subject: dict, choice: str) -> None:
     """The journal checks made under the lock: the standing approval and the review transition."""
+    if kind == POLARIS_APPROVAL:
+        if _polaris_approval(entries, subject["contractDigest"]) is not None:
+            raise DecisionError("conflict", "Contract is already approved")
+        return
+    if kind == POLARIS_ACCEPTANCE:
+        if any(entry["kind"] == POLARIS_ACCEPTANCE and entry["subject"]["runId"] == subject["runId"]
+               for entry in entries):
+            raise DecisionError("conflict", "Run is already accepted")
+        approved = _polaris_approval(entries, subject["contractDigest"])
+        if approved is None or approved["digest"] != subject["approval"]:
+            raise DecisionError("stale", _STALE)
+        return
     if kind == SCOPE_APPROVAL:
         if _scope_entry(entries, digest(json_bytes(subject))) is not None:
             raise DecisionError("conflict", "Scope is already approved")
@@ -367,9 +427,24 @@ def _check_under_lock(entries: list[dict], project: Project | None, kind: str, s
         raise DecisionError("conflict", "Decision is not valid for the current review state")
 
 
+def _polaris_artifacts(spec_path: Path) -> list[dict]:
+    """The Polaris approval review: the contract and its formal checks, which must all pass. Commit does not rerun them."""
+    from .showcases.polaris.formal import run_formal
+    from .showcases.polaris.spec import PACK, load_cases, load_spec
+
+    spec = load_spec(spec_path)
+    load_cases(PACK / "public.json", spec)
+    checks = run_formal(spec, PACK / "lean")
+    if evidence.status(checks) != "pass":
+        raise ValueError("Required formal checks must pass before approval")
+    return [_text("contract.json", json_bytes(spec.as_dict())), _text("model-checks.json", json_bytes(checks))]
+
+
 def _artifacts(state: Path, kind: str, project: Project | None, subject: dict) -> list[dict]:
     if kind == APPROVAL:
         return _approval_artifacts(_require_project(project))
+    if kind == POLARIS_APPROVAL:
+        return _polaris_artifacts(Path(subject["spec"]))
     return _scope_artifacts(state, subject) if kind == SCOPE_APPROVAL else []
 
 
@@ -378,13 +453,13 @@ def prepare(state: Path, project: Project | None, kind: str, *, request_id: str,
             reason: str | None = None, target: dict | None = None) -> dict:
     """Validate a decision now and return a token to commit, or the existing entry for an identical request.
 
-    scope.approval takes target {workspaceId} and rule.decision takes {auditId, obligationId}; both run without a project.
+    Targeted kinds (scope.approval, rule.decision, intent.answers and the polaris.* kinds) take a target and no project.
     """
     decisions.check_request_id(request_id)
     choice, reason = _choice(kind, run_id, revision, action, reason)
     target = _target(kind, target)
     if target is not None:
-        wanted = decisions.request_identity(kind, target, None, choice, reason)
+        wanted = _identity(kind, target, choice, reason)
     else:
         wanted = decisions.request_identity(kind, decision.scope(_require_project(project)), run_id, choice, reason)
     entries = decisions.read(state)
@@ -1060,17 +1135,66 @@ def cohort_list(state: Path, wid: str) -> dict:
     return {"cohorts": cohort.summaries(Path(state).expanduser().resolve(), wid)}
 
 
-def evidence_export(state: Path, *, campaign_id: str | None = None, cohort_id: str | None = None, out: Path) -> dict:
-    """Write the evidence bundle of one campaign or one cohort to the new directory out. Give exactly one of them."""
-    if campaign_id is not None and cohort_id is None:
-        return evidence_bundle.export(state, "campaign", campaign_id, out)
-    if cohort_id is not None and campaign_id is None:
-        return evidence_bundle.export(state, "cohort", cohort_id, out)
-    raise workspace.WorkspaceError("invalid_request", "Give exactly one of campaignId or cohortId")
+def evidence_export(state: Path, *, run_id: str | None = None, campaign_id: str | None = None,
+                    cohort_id: str | None = None, out: Path) -> dict:
+    """Write the evidence bundle of one run, campaign or cohort to the new directory out. Give exactly one of them."""
+    given = [(kind, value) for kind, value in (("run", run_id), ("campaign", campaign_id), ("cohort", cohort_id))
+             if value is not None]
+    if len(given) != 1:
+        raise workspace.WorkspaceError("invalid_request", "Give exactly one of runId, campaignId or cohortId")
+    kind, value = given[0]
+    return evidence_bundle.export(state, kind, value, out)
+
+
+def evidence_check(state: Path, run_id: str) -> dict:
+    """The local integrity check of one saved run, and where its bundle is. Nothing is copied."""
+    bundle, record = decision.saved_run(state, run_id)
+    with decision.saved_record():
+        result = {"status": "pass", "run_status": record["status"], "run_id": run_id,
+                  "bundle": str(bundle.resolve()), "manifest": str((bundle / "manifest.json").resolve())}
+        if "source_qualification_status" in record:
+            result["source_qualification_status"] = record["source_qualification_status"]
+    return result
 
 
 def evidence_verify(path: Path) -> dict:
     return evidence_bundle.verify(path)
+
+
+def evidence_inspect(state: Path, run_id: str, pin: dict | None = None) -> dict:
+    """One saved project verification's claims, checks and environment, without local paths, commands or logs.
+
+    pin is {repo, ref}: the run must be the one that pinned reference names in that repository.
+    """
+    if pin is None:
+        _, record, manifest = decision.saved_run_snapshot(state, run_id)
+    else:
+        _, record, manifest = evidence_projection.pin(state, pin["repo"], pin["ref"])
+    if record.get("kind") != "project-verification" or record["run_id"] != run_id:
+        raise ValueError("Unsupported saved verification record")
+    return evidence_projection.inspect_view(record, manifest)
+
+
+def evidence_compare(state: Path, before: str, after: str, *, across_contracts: bool, pins: dict | None = None) -> dict:
+    """The full comparison of two saved runs, by run ID.
+
+    pins is {repo, before, after}: each side must be the run its pinned reference names, and keeps that manifest.
+    """
+    if pins is None:
+        before_path, before_record = evidence.read_run(state, before)
+        after_path, after_record = evidence.read_run(state, after)
+    else:
+        before_path, before_record, before_manifest = evidence_projection.pin(state, pins["repo"], pins["before"])
+        after_path, after_record, after_manifest = evidence_projection.pin(state, pins["repo"], pins["after"])
+        if (before_record["run_id"], after_record["run_id"]) != (before, after):
+            raise ValueError("Run does not match pinned project reference")
+    comparison = evidence.compare_saved_runs(before_path, before_record, after_path, after_record,
+                                             across_contracts=across_contracts)
+    if pins is not None:  # the race check: each run's manifest is still the one its pin named
+        if comparison["before"]["manifest_digest"] != before_manifest or (
+                comparison["after"]["manifest_digest"] != after_manifest):
+            raise ValueError("Evidence changed during comparison")
+    return comparison
 
 
 _NOT_COMPARED = ("copy", "cohortId", "workspaceId")

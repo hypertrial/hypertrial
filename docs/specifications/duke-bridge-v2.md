@@ -54,13 +54,12 @@ A frame that is oversized or not valid UTF-8 JSON gets an `invalid_request` erro
 | --- | --- | --- |
 | `initialize` | `protocol` | `protocol`, `instanceId`, `mentat` |
 | `project.inspect` | project scope | `ContractSummary`, same fields as v1, with approval read from the journal |
-| `specification.get` | project scope | `claims`, `files`, optional `digest` |
 | `verification.start` | candidate scope, `operationId` | `operationId` |
 | `verification.cancel` | `operationId` | operation snapshot |
 | `operation.get` | `operationId` | operation snapshot |
 | `runs.list` | optional project scope | `runs` |
 | `runs.get` | `runId`, optional `revision` or scope | `assurance`, `record` |
-| `evidence.export` / `evidence.compare` / `evidence.inspect` / `evidence.compareScoped` | as in v1, without `state` | as in v1 |
+| `evidence.export` / `evidence.compare` / `evidence.inspect` | as in v1, without `state` | as in v1 |
 | `decision.prepare` | `kind`, kind subject params, `requestId` | `DecisionReview`, or `{entry}` when this `requestId` already has an entry with identical identity (see Idempotency) |
 | `decision.commit` | `token`, `requestId` | `{entry}` |
 | `decision.get` | `requestId` | `{entry}`, or the error `not_found` |
@@ -161,7 +160,6 @@ The three decision commands (`spec approve`, `accept`, `review …`) record `act
 ## Known deviations (M1)
 
 - **Local trial code remains.** The `trial-run` command is removed, but the local-trial paths that it used are still present and are removed in M4. These files still contain them: `autonomy.py`, `autonomy_audit.py`, `autonomy_cli.py` (the trial store and its messages, the `trial state` and `unsafe trial database` errors), `autonomy_final_review.py`, `autonomy_integration.py` (the `trial_expired` event name), `autonomy_policy.py` (`local_trial`, `repair_paths`), `autonomy_state.py` and `local_command.py`.
-- **Polaris showcase decisions remain outside the journal.** `mentat showcase polaris spec approve` and `accept` still write their own `approval.json` and `acceptances/`. Both still require an interactive terminal confirmation, and the Polaris contract is not a Mentat project, so the journal does not apply yet. They move to the journal in M10.
 - **`scripts/compare-audit-composition` still reads the local trial session.** Removed in M8; `mentat audit compare` replaces it.
 - **`decision.commit` can burn a token on a transient git failure.** `gitio` reports transient git failures (timeouts and OS errors) as `ValueError`, so a commit that hits one burns its token and returns `stale`. Nothing was written, so the answer is truthful, but the operator must prepare again. Reclassifying `gitio` errors touches the whole codebase and is deferred to a later milestone.
 - **A failed open or lock before the write returns `internal`.** Such a failure writes nothing, but the conservative code is used, so the caller reconciles with `decision.get` instead of assuming nothing happened.
@@ -1179,3 +1177,93 @@ These are the choices the M9 draft left open, and how this amendment settles eac
 - The fixture's `methods` equals `METHODS`, and includes the eleven autonomy methods above.
 - The examples are `autonomyInitialized`, `autonomyNotInitializedError`, `autonomyRunRequest`, `autonomyQueued`, `autonomyRunning`, `autonomyCanceledPaused`, `autonomyCompletedBlocked`, `autonomyResumeRequest`, `autonomyList`, `autonomyStatus`, `autonomyRecordsPage`, `autonomyRecordsChanged`, `autonomyFeedbackRecorded` and `autonomyUpdatedNotification`.
 - `autonomy.run` replays and conflicts, each refusal leaves STATE unchanged, and the journal sha256 is unchanged across every child mode.
+
+## M10 amendment: evidence parity, contract review and Polaris decisions
+
+This amendment makes evidence export, verify and compare one set of service operations, adds contract review to the bridge, and moves Polaris approval and acceptance into the decision journal for milestone M10. It is normative. It supersedes the M8 `evidence.export` run shape and the M1 `specification.get` and `evidence.compareScoped` methods. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in H2. Duke's routes are in `duke/docs/interfaces.md` (M10 section).
+
+### Methods (M10)
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `spec.check` (new; replaces `specification.get`) | `repo`, `base`, `against?`: a full commit ID or `"approved"` | `{repo, base, contract_digest, contract, lean_runs_on_host, approved_files, base_files, review, delta}`. These are the CLI `spec check` JSON fields, without `schema_version` and `status`. `delta` is `null`, or the `spec_review.compare` shape: `against`, `against_digest`, `base`, `contract_digest`, `claims`, `formal`, `behavior`, `order`, `settings`, `approved_files`, `base_files` and `git_diff`. Each of `claims`, `formal`, `behavior`, `order`, `settings`, `approved_files` and `base_files` maps each changed key to `{before, after}`. The keys of `approved_files` and `base_files` are paths under `.mentat/`, such as `contract.json` and `check.sh`. | `invalid_request`: bad `repo`, `base` or `against`; "base has no .mentat/contract.json"; "Contract review exceeds the size limit" (over 900,000 bytes) |
+| `spec.importOpenspec` (new) | `repo`, `base` | `{schema_version:1, status:"pass"\|"incomplete", revision, claims:[{claim, requires_behavior_check}], diagnostics:[{path, line, detail}]}`, unchanged | `invalid_request`: bad `repo` or `base`; the listing limits; "OpenSpec import timed out" |
+| `evidence.export` (amended) | exactly one of `{runId, out}`, `{campaignId, out}` or `{cohortId, out}`. `repo` and `base` are removed. | One shape for every kind: `{path, kind:"run"\|"campaign"\|"cohort", id, manifestDigest, files}` | as M8, plus `not_found` for an unknown run and `invalid_request` for a run that is not a project verification or fails its integrity check |
+| `evidence.verify` (amended) | `path` | as M8; `kind` may be `run` | as M8 |
+| `evidence.compare` (renamed from `evidence.compareScoped`; the M1 full `evidence.compare` is deleted) | `repo`, `before`, `after` (pinned refs `{runId, base, revision, contractDigest}`), `acrossContracts?` | the M1 `evidence.compareScoped` result. Same-scope claims gain `statement`. | unchanged |
+| `evidence.inspect` | unchanged | unchanged | unchanged |
+| `decision.prepare` | unchanged | unchanged | `invalid_request` "Polaris decisions are made in the terminal" for `polaris.*` kinds |
+
+**`against: "approved"`** resolves to the base of the newest `contract.approval` entry for the same `repo` whose `base` differs from `base`. When there is none, `delta` is `null`. A full commit ID behaves as `--against` does today.
+
+**`spec.importOpenspec` without specs.** A repository with no `openspec/specs` capability files answers `status:"incomplete"`, with `claims:[]` and the diagnostic `{path:"openspec/specs", line:1, detail:"no capability specs found"}`.
+
+### Evidence bundles (M10)
+
+A run bundle is `kind: "run"`, and it has the M8 manifest format: `{version:1, kind, id, exportedAt, mentat:<service identity>, files:[{path, sha256, bytes}]}`. The run part mirrors STATE, so the existing readers run on the bundle unchanged.
+```
+manifest.json                      {version:1, kind:"run", id:<runId>, exportedAt, mentat:{version, packageDigest}, files:[…]}
+decisions/journal.jsonl            the full journal, complete lines only (as M8)
+runs/<runId>/manifest.json         byte copies, read through the digest-checked, O_NOFOLLOW path of the M1 run export
+runs/<runId>/<artifact>…
+receipts/<runId>                   the manifest digest
+```
+- Only `project-verification` runs can be exported as a run bundle. A Polaris run is refused with `invalid_request`.
+- `evidence.verify` runs these checks for `kind: "run"`, in order. The bundle passes only when all five pass. A failure does not stop later checks.
+  1. **`files`**: as M8.
+  2. **`journal`**: as M8.
+  3. **`run`**: `decision.saved_run_snapshot(bundle, id)` succeeds. This checks the receipt, the artifact digests, the record schema and the proof evidence. The kind must be `project-verification`.
+  4. **`approved_contract`**: some `contract.approval` entry has `subject == record.approval`, and its scope equals the record's `{repo, base, contract_digest}`.
+  5. **`decisions`**: every `acceptance` or `review` entry with `subject.runId == id` has `subject.manifest == receipt` and `subject.approval == record.approval`. The detail reports the counts: accepted 0 or 1, and reviews N.
+- `counts.audits` is 0 for a run bundle.
+
+### Polaris decisions (M10)
+
+Polaris decisions are CLI only. `decision.prepare` refuses them, and Duke never lists them. They are entries in `STATE/decisions/journal.jsonl`, and `mentat decisions list` and `decisions verify` cover them.
+
+| Kind | Subject | Choice | Chain rule |
+| --- | --- | --- | --- |
+| `polaris.approval` | `{spec, contractDigest}`. `spec` is the absolute path of the contract JSON; `contractDigest` is the Polaris `pack_digest`. | `approve` | One per `contractDigest` ("Contract is already approved") |
+| `polaris.acceptance` | `{spec, runId, manifest, revision, contractDigest, approval}`. `approval` is the `digest` of the `polaris.approval` entry. | `accept` | One per `runId`. `approval` must name an earlier `polaris.approval` entry with the same `contractDigest`. |
+
+- **Identity** is the target `{spec}` or `{spec, runId}`, as for `scope.approval`. A Polaris run record's `approval` field becomes `{requestId, entryDigest, contractDigest}`.
+- **Prepare, approval.** It runs `load_spec`, then `load_cases`, then `run_formal` (outside the lock). It refuses unless every formal check passes. Its artifacts are the contract JSON and the model checks.
+- **Prepare, acceptance.** It needs the current approval entry for `pack_digest`. The run must have kind `verification` and status `pass`, its `contract_digest` must equal the current digest, its `approval.entryDigest` must equal that entry's digest, and `manifest` is `receipts/<runId>`.
+- **Commit** rebuilds the subject from the digest and the run only. Formal checks are not rerun.
+- **Under the lock**: an approval that already exists is a `conflict`; an acceptance that already exists is a `conflict`; an approval entry that is missing or changed is `stale`.
+
+### State (M10)
+
+Nothing is added to STATE. `STATE/approval.json` and `STATE/acceptances/` are removed, and they are not migrated. Polaris runs whose `approval` has the old shape are ignored, so they must be approved and verified again.
+
+### CLI parity (M10)
+
+Every command calls `mentat.service`. JSON output is the service result plus `status`.
+
+| Command | Service or bridge |
+| --- | --- |
+| `mentat spec check --repo R --base B [--against COMMIT\|approved] [--json]` | `spec_check` / `spec.check` |
+| `mentat spec approve DIGEST --repo R --base B [--against …]` | shows `spec_check`, then `contract.approval` (otherwise unchanged) |
+| `mentat spec import-openspec --repo R --base B [--json]` | `spec_import_openspec` / `spec.importOpenspec` |
+| `mentat evidence export (RUN_ID \| --campaign CID \| --cohort ID) --out DIR [--json]` | `evidence_export` / `evidence.export` |
+| `mentat evidence export RUN_ID` (no `--out`) | `evidence_check`: the local integrity check, kept. It is not an export. |
+| `mentat evidence verify DIR [--json]` | `evidence_verify` / `evidence.verify`. Exit 0 for pass, 1 for violation. |
+| `mentat evidence inspect RUN_ID [--json]` (new) | `evidence_inspect` / `evidence.inspect` |
+| `mentat evidence compare A B [--across-contracts] [--json]` | `evidence_compare`: the full comparison, with its text output unchanged. The bridge applies the `evidence.compare` projection to the same result. |
+| `mentat showcase polaris spec approve DIGEST` and `accept RUN_ID` | A TTY prompt, then `prepare` and `commit` of `polaris.approval` or `polaris.acceptance` with `actor: cli_tty`. There is no bridge method. |
+| `mentat decisions list [--kind K]`, `mentat decisions verify` | unchanged; they cover the Polaris kinds |
+
+A command refuses without an interactive terminal before anything is written, so `pending/` stays empty.
+
+### Supersedes (M10)
+
+- The M8 `evidence.export` run shape `{runId, out, repo?, base?}` and its `{path, runId}` result are replaced by the one shape above.
+- The M1 `specification.get` method and `evidence.compareScoped` method are removed. `evidence.compare` is the pinned comparison above.
+- The Known deviation "Polaris showcase decisions remain outside the journal" is removed.
+
+### Verification (M10)
+
+- Every M10 example is a wire value, except `polarisApprovalEntry`, which is a journal entry. Its `subjectDigest` is the sha256 of the canonical JSON of `subject`, and its `digest` is `decisions.digest_of(entry)`. Its `contractDigest` is the `pack_digest` of the bundled pack. A change to a Polaris module changes that digest, so the fixture is regenerated with it.
+- The fixture's `methods` equals `METHODS`, and includes `spec.check`, `spec.importOpenspec`, `evidence.export`, `evidence.verify`, `evidence.compare` and `evidence.inspect`.
+- The examples are `specCheckFirst`, `specCheckChanged`, `openspecDraft`, `openspecEmpty`, `evidenceExportRunResult`, `evidenceVerifyRunPass`, `evidenceVerifyRunViolation`, `evidenceCompareRequest`, `evidenceCompare` and `polarisApprovalEntry`. `evidenceCompare` replaces `compareScopedResponse`, and `evidenceCompareRequest` replaces `compareScopedRequest`.
+- The M8 examples `evidenceExportCampaignRequest`, `evidenceExportCohortResult`, `evidenceVerifyPass` and `evidenceVerifyViolation` are unchanged.

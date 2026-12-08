@@ -679,21 +679,33 @@ describe('scoped task evidence', () => {
       calls.push({method,params});
       if (method === 'runs.get') return {record:{kind:'project-verification',repo:r.path,run_id:params.runId,revision:params.revision,base:params.runId === before ? oldBase : revision,contract_digest:replaced ? 'wrong' : digest,runner:'docker'}};
       if (method === 'evidence.inspect') return {run:{runId:params.runId,base:params.base,revision:params.revision,contractDigest:params.contractDigest}};
-      if (method === 'evidence.compareScoped') return {before:params.before,after:params.after};
-      if (method === 'evidence.compare') return {before:{run_id:params.before,status:'fail',bundle:'/private'},after:{run_id:params.after,status:'pass'},claims:[{id:'claim',checks:[{id:'check',kind:'formal',before:{status:'fail',detail:'secret command'},after:{status:'pass'}}]}]};
+      if (method === 'evidence.compare') return {before:params.before,after:params.after};
       throw Error('unexpected');
     });
     await expect(s.inspectEvidence('task', before)).resolves.toMatchObject({run:{runId:before,base:oldBase}});
     await expect(s.compareEvidence('task', before, after)).resolves.toBeDefined();
-    const legacy = await s.compare('task', after, after); expect(legacy).toMatchObject({before:{runId:after,status:'fail'},after:{runId:after,status:'pass'},claims:[{id:'claim',checks:[{before:'fail',after:'pass'}]}]}); expect(JSON.stringify(legacy)).not.toMatch(/private|secret command/);
     await expect(s.evidenceDiff('task', before, after)).resolves.toMatchObject({before:{revision},after:{revision:candidate},diff:expect.stringContaining('+changed evidence revision')});
     writeFileSync(join(r.path, 'file'), 'replacement bytes\n'); r.git('add', 'file'); r.git('commit', '-qm', 'replacement'); const replacement = r.git('rev-parse', 'HEAD'); r.git('replace', candidate, replacement);
     const exactDiff = await s.evidenceDiff('task', before, after); expect(exactDiff.diff).toContain('+changed evidence revision'); expect(exactDiff.diff).not.toContain('replacement bytes');
     await expect(s.evidenceDiff('task', 'e'.repeat(32), after)).rejects.toThrow(/recorded task run/);
-    expect(calls.find(call=>call.method === 'evidence.compareScoped')?.params).toMatchObject({repo:r.path,acrossContracts:true,before:{runId:before,base:oldBase},after:{runId:after,base:revision}});
+    expect(calls.find(call=>call.method === 'evidence.compare')?.params).toMatchObject({repo:r.path,acrossContracts:true,before:{runId:before,base:oldBase},after:{runId:after,base:revision}});
     await expect(s.inspectEvidence('task', 'e'.repeat(32))).rejects.toThrow(/recorded task run/);
     replaced = true; await expect(s.inspectEvidence('task', before)).rejects.toThrow(/recorded scope/);
     await expect(s.evidenceDiff('task', before, after)).rejects.toThrow(/recorded scope/);
+  });
+  it('checks compare params against the contract before the bridge is asked', async () => {
+    const r = repo(), {s, bridge} = service(), project = await s.addProject(r.path), revision = r.git('rev-parse', 'HEAD');
+    const before = 'a'.repeat(32), after = 'b'.repeat(32), digest = 'c'.repeat(64);
+    s.put('taskRun', 'task:' + before, {runId:before,revision,base:revision,contractDigest:'not-a-digest',status:'pass',observedAt:'2026-01-01',accepted:false});
+    s.put('task', 'task', {id:'task',projectId:project.id,baseRevision:revision,candidateRevision:revision,assurance:{runId:after,revision,base:revision,contractDigest:digest,status:'pass',freshness:'current',eligible:true,accepted:false,claims:[]}});
+    const methods: string[] = [];
+    vi.spyOn(bridge, 'call').mockImplementation(async (method, params) => {
+      methods.push(method);
+      if (method === 'runs.get') return {record:{kind:'project-verification',repo:r.path,run_id:params.runId,revision,base:revision,contract_digest:params.runId === before ? 'not-a-digest' : digest,runner:'docker'}};
+      throw Error('unexpected');
+    });
+    await expect(s.compareEvidence('task', before, after)).rejects.toThrow();
+    expect(methods).not.toContain('evidence.compare');
   });
 });
 

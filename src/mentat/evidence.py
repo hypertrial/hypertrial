@@ -98,6 +98,8 @@ def state_directory(path: Path, *, create: bool = True, candidate_root: Path | N
         raise ValueError("Mentat state must be outside the candidate repository")
     if create:
         durable_directory(path)
+    elif not path.exists():
+        return path  # a read of absent state sees nothing, and creates nothing
     stat = path.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
         raise ValueError("Mentat state must be an operator-owned directory with mode 0700")
@@ -800,10 +802,12 @@ def _checks_by_id(record: dict) -> dict[tuple[str, str], dict]:
 def _run_reference(path: Path, run: dict) -> dict:
     if run["status"] not in STATUSES:
         raise ValueError("Invalid saved run outcome")
-    reference = {key: run[key] for key in ("run_id", "revision", "status", "behavior_skipped")}
+    reference = {key: run[key] for key in
+                 ("run_id", "revision", "status", "behavior_skipped", "base", "contract_digest")}
     if "source_qualification_status" in run:
         reference["source_qualification_status"] = run["source_qualification_status"]
-    reference.update(bundle=str(path), manifest=str(path / "manifest.json"))
+    reference.update(bundle=str(path), manifest=str(path / "manifest.json"),
+                     manifest_digest=file_digest(path / "manifest.json"))
     return reference
 
 
@@ -864,24 +868,10 @@ def _compare_contract_history(
             key: _changed(old.get(key), new.get(key))
             for key in ("supporting_files", "runner_settings", "verifier")
         },
-        "before": {
-            **_run_reference(before_path, before),
-            **{key: before[key] for key in ("base", "contract_digest")},
-        },
-        "after": {
-            **_run_reference(after_path, after),
-            **{key: after[key] for key in ("base", "contract_digest")},
-        },
+        "before": _run_reference(before_path, before),
+        "after": _run_reference(after_path, after),
         "claims": claims,
     }
-
-
-def compare_runs(
-    state: Path, before_id: str, after_id: str, *, across_contracts: bool = False
-) -> dict:
-    before_path, before = read_run(state, before_id)
-    after_path, after = read_run(state, after_id)
-    return compare_saved_runs(before_path, before, after_path, after, across_contracts=across_contracts)
 
 
 def compare_saved_runs(

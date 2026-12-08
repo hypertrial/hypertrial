@@ -5,6 +5,8 @@ import { Activity, ArrowRight, Bell, Bot, ClipboardCheck, FileCheck, FolderGit2,
 import type { AuditList, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
+import ContractChanges from './ContractChanges';
+import OpenSpecDraft from './OpenSpecDraft';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
 import { RunView } from './AuditRun';
@@ -286,8 +288,17 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
    {reviewAction}
    {baselineAction}
   </div>}
-  {contract.detail ? <p className="notice">{contract.detail}</p> : contract.status === 'unconfigured' && <p className="notice">Add a committed contract to verify candidates.</p>}
+  {contract.detail && <p className="notice">{contract.detail}</p>}
+  {contract.status === 'unconfigured' ? <section className="contract-unconfigured" aria-labelledby="no-contract-title">
+   <h3 id="no-contract-title">No Contract Yet</h3>
+   <p>Draft claims from committed OpenSpec specs, or add <code>.mentat/contract.json</code> and commit.</p>
+   <OpenSpecDraft project={project} primary readOnly={readOnly}/>
+  </section> : <details className="console-disclosure">
+   <summary>OpenSpec Draft</summary>
+   <OpenSpecDraft project={project} primary={false} readOnly={readOnly}/>
+  </details>}
   {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
+  {contract.status === 'needs-approval' && !fixture && <ContractChanges project={project}/>}
   <ContractClaims claims={contract.claims} links={{
    evidence: projectHref(project.id, 'assurance', selectedTask, fixture),
    scope: '#project-exact-scope',

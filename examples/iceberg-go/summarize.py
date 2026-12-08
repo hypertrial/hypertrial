@@ -9,7 +9,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-from mentat.evidence import compare_runs, decode_json, digest, read_run
+from mentat.evidence import compare_saved_runs, decode_json, digest, read_run
 
 BEFORE = "410b789ed781852bbb4376e4f5cb57e76da12c56"
 FIXED = "3fb910983b9674efc6092418af90a1c2b821dd42"
@@ -246,7 +246,9 @@ def main():
     state, out = Path(args.state), Path(args.out)
     try:
         require(not out.exists() and not out.is_symlink(), "output already exists")
-        comparison = compare_runs(state, args.before, args.fixed)
+        before_path, before_record = read_run(state, args.before)
+        fixed_path, fixed_record = read_run(state, args.fixed)
+        comparison = compare_saved_runs(before_path, before_record, fixed_path, fixed_record)
         require(
             comparison["status"] == "pass"
             and [c["id"] for c in comparison["claims"]] == ["compaction.rows"],

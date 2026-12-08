@@ -4,7 +4,6 @@ import getpass
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -89,7 +88,7 @@ showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris confi
 
 Repo = Annotated[Path, typer.Option(exists=True, file_okay=False, help="Local Git repository.")]
 Base = Annotated[str, typer.Option(help="Full commit ID containing the approved contract.")]
-Against = Annotated[str | None, typer.Option(help="Full commit ID to compare with the base.")]
+Against = Annotated[str | None, typer.Option(help="Full commit ID, or approved for the last approved base, to compare with the base.")]
 JsonOutput = Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")]
 Reason = Annotated[str | None, typer.Option(help="Why. Required for reject and defer.")]
 _USER_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
@@ -235,8 +234,8 @@ def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: Ti
     raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
 
 
-def _state(ctx: typer.Context, project: Project) -> Path:
-    return evidence.state_directory(ctx.obj["state"], candidate_root=project.root)
+def _state(ctx: typer.Context, project: Project, *, create: bool = True) -> Path:
+    return evidence.state_directory(ctx.obj["state"], create=create, candidate_root=project.root)
 
 
 def _confirm(message: str, project: Project) -> None:
@@ -255,19 +254,6 @@ def _error(exc: Exception, output_json: bool) -> None:
     if isinstance(exc, colima.RunnerError):  # its next names the operator's next action
         result["next_action"] = exc.next
     finish(result, output_json)
-
-
-def _summary(project: Project, against: str | None = None) -> dict:
-    result = {
-        "schema_version": 2,
-        "status": "pass",
-        **_scope(project),
-        **spec_review.summary(project),
-    }
-    if against is not None:
-        previous = load_project(project.root, against)
-        result["delta"] = spec_review.compare(project, result, previous)
-    return result
 
 
 @claims_app.command("render")
@@ -373,6 +359,7 @@ def doctor(
 
 @spec_app.command("check")
 def check_spec(
+    ctx: typer.Context,
     repo: Repo,
     base: Base,
     output_json: JsonOutput = False,
@@ -381,7 +368,7 @@ def check_spec(
     """Show the committed contract and the digest to approve."""
     try:
         project = load_project(repo, base)
-        result = _summary(project, against)
+        result = {**service.spec_check(_state(ctx, project, create=False), project, against), "status": "pass"}
         if not output_json:
             spec_review.show(result)
         finish(result, output_json)
@@ -396,10 +383,8 @@ def import_openspec(
     output_json: JsonOutput = False,
 ) -> None:
     """Draft claims from committed OpenSpec specs for operator review."""
-    from .openspec import import_spec
-
     try:
-        result = import_spec(repo, base)
+        result = service.spec_import_openspec(repo, base)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
@@ -430,7 +415,7 @@ def approve_spec(
         if digest != project.fingerprint:
             raise ValueError("Approval must name the digest displayed by spec check")
         state = _state(ctx, project)
-        summary = _summary(project, against)
+        summary = service.spec_check(state, project, against)
         spec_review.show(summary)
         decision = f"Approve contract {digest} for candidate execution in the Docker runner"
         if summary["lean_runs_on_host"]:
@@ -528,41 +513,29 @@ def verify(
 @evidence_app.command("export")
 def export_evidence(
     ctx: typer.Context,
-    run_id: Annotated[str | None, typer.Argument(help="Run to check and copy.")] = None,
+    run_id: Annotated[str | None, typer.Argument(help="Run to check, or to export with --out.")] = None,
     campaign_id: Annotated[str | None, typer.Option("--campaign", help="Export this campaign's bundle to --out.")] = None,
     cohort_id: Annotated[str | None, typer.Option("--cohort", help="Export this cohort's bundle to --out.")] = None,
     output: Annotated[Path | None, typer.Option("--out", help="New directory for the bundle; required with --campaign or --cohort.")] = None,
     output_json: JsonOutput = False,
 ) -> None:
-    """Check a run's local integrity and optionally copy its bundle, or export a campaign's or cohort's bundle."""
-    if campaign_id is not None or cohort_id is not None:
-        if run_id is not None or (campaign_id is not None and cohort_id is not None):
+    """Check a run's local integrity, or export a run's, campaign's or cohort's bundle to --out."""
+    if output is not None:
+        if [run_id, campaign_id, cohort_id].count(None) != 2:
             raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
-        if output is None:
-            raise typer.BadParameter("--out is required with --campaign or --cohort")
-        _show(output_json, lambda: service.evidence_export(
-            evidence.state_directory(ctx.obj["state"], create=False), campaign_id=campaign_id, cohort_id=cohort_id,
-            out=output.resolve()))
+        _show(output_json, lambda: {"status": "pass", **service.evidence_export(
+            evidence.state_directory(ctx.obj["state"], create=False), run_id=run_id, campaign_id=campaign_id,
+            cohort_id=cohort_id, out=output.resolve())})
         return
+    if campaign_id is not None or cohort_id is not None:
+        raise typer.BadParameter("--out is required with --campaign or --cohort")
     if run_id is None:
         raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
     try:
-        state = evidence.state_directory(ctx.obj["state"], create=False)
-        bundle, record = _saved_run(state, run_id)
-        if output is not None:
-            bundle = Path(shutil.copytree(bundle, output))
-        result = {
-            "status": "pass",
-            "run_status": record["status"],
-            "run_id": run_id,
-            "bundle": str(bundle.resolve()),
-            "manifest": str((bundle / "manifest.json").resolve()),
-        }
-        if "source_qualification_status" in record:
-            result["source_qualification_status"] = record["source_qualification_status"]
+        result = service.evidence_check(evidence.state_directory(ctx.obj["state"], create=False), run_id)
         emit(result, output_json)
-        if not output_json and "source_qualification_status" in record:
-            typer.echo(f"Source qualification  {record['source_qualification_status']}")
+        if not output_json and "source_qualification_status" in result:
+            typer.echo(f"Source qualification  {result['source_qualification_status']}")
     except _USER_ERRORS as exc:
         _error(exc, output_json)
     except (KeyError, TypeError, AttributeError):
@@ -602,7 +575,7 @@ def compare_evidence(
         state = evidence.state_directory(ctx.obj["state"], create=False)
         _saved_run(state, before_run)
         _saved_run(state, after_run)
-        result = evidence.compare_runs(
+        result = service.evidence_compare(
             state, before_run, after_run, across_contracts=across_contracts
         )
         if not output_json:
@@ -655,6 +628,29 @@ def compare_evidence(
         _error(ValueError("Invalid saved verification record"), output_json)
         return
     finish(result, output_json)
+
+
+@evidence_app.command("inspect")
+def inspect_evidence(
+    ctx: typer.Context,
+    run_id: Annotated[str, typer.Argument(help="Saved project verification run to show.")],
+    output_json: JsonOutput = False,
+) -> None:
+    """Show a saved run's claims and checks, without local paths, commands or logs."""
+    try:
+        result = service.evidence_inspect(evidence.state_directory(ctx.obj["state"], create=False), run_id)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    except (KeyError, TypeError, AttributeError):
+        _error(ValueError("Invalid saved verification record"), output_json)
+        return
+    if not output_json:
+        for claim in result["claims"]:
+            typer.echo(f"Claim {claim['id']}  {visible_text(claim['statement'])}")
+            for check in claim["checks"]:
+                typer.echo(f"  {check['method']} {check['id']}  {check['status']}")
+    finish({"status": "pass", **result}, output_json)
 
 
 @app.command()

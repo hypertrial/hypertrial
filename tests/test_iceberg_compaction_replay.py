@@ -186,8 +186,9 @@ def test_iceberg_fresh_checkout_replay(tmp_path, monkeypatch):
     exported = tmp_path / "exported evidence with spaces"
     invoke(state, ["evidence", "export", before["run_id"], "--out", str(exported), "--json"])
     name, original = artifact(before, "witness.json")
-    assert (exported / name).read_bytes() == original
-    manifest = json.loads((exported / "manifest.json").read_text())
+    run_directory = exported / "runs" / before["run_id"]
+    assert (run_directory / name).read_bytes() == original
+    manifest = json.loads((run_directory / "manifest.json").read_text())
     reproduced = json.loads(command("/bin/sh", "-c", manifest["host_reproduce"], cwd=tmp_path, expected=1))
     assert artifact(reproduced, "witness.json")[1] == original
     second_repo, second_base = setup("second", repo)

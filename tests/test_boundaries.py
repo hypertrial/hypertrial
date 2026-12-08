@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 import mentat
-from mentat import canonical
+from mentat import canonical, decision_store, decisions, evidence
 from mentat.cli import app
 from mentat.evidence import read_run, save_run
 from mentat.project import PRESENTATION_MODULES, VERIFIER_MODULES
@@ -107,26 +107,46 @@ def test_ordered_paths_and_literal_dot_are_distinct(tmp_path, spec):
     assert checks["list-identity"]["nonvacuity"] == "sat"
 
 
-def test_approval_tracks_contract_digest(tmp_path, spec):
+def approve_contract(state, contract):
+    subject = {"spec": str(PACK / "contract.json"), "contractDigest": contract}
+    with decision_store.locked(state):
+        return decision_store.append(state, decisions.read(state), kind=decisions.POLARIS_APPROVAL,
+                                     subject=subject, choice="approve", request_id=f"approve-{contract[:8]}",
+                                     actor="cli_tty")
+
+
+def test_approval_reads_the_journal_entry_for_the_digest(tmp_path, spec):
+    state = evidence.state_directory(tmp_path / "state")
     current = pack_digest(spec)
-    with pytest.raises(ValueError):
-        approval(tmp_path, current)
-    write_json(tmp_path / "approval.json", {"contract_digest": current})
-    assert approval(tmp_path, current)["contract_digest"] == current
-    with pytest.raises(ValueError):
-        approval(tmp_path, "0" * 64)
+    with pytest.raises(ValueError, match="^Approve the current specification"):
+        approval(state, current)
+    approve_contract(state, "0" * 64)
+    with pytest.raises(ValueError, match="^Contract or verifier inputs changed"):
+        approval(state, current)
+    entry = approve_contract(state, current)
+    assert approval(state, current) == {
+        "requestId": "approve-" + current[:8],
+        "entryDigest": entry["digest"],
+        "contractDigest": current,
+    }
 
 
-def test_approval_rejects_malformed_record(tmp_path):
-    write_json(tmp_path / "approval.json", [])
-    with pytest.raises(ValueError, match="Approval record is invalid"):
-        approval(tmp_path, "0" * 64)
+def test_approval_refuses_a_journal_that_fails_its_chain(tmp_path, spec):
+    state = evidence.state_directory(tmp_path / "state")
+    current = pack_digest(spec)
+    path = decisions.directory(state) / decisions.JOURNAL
+    approve_contract(state, current)
+    path.write_bytes(path.read_bytes() + b"[]\n")
+    with pytest.raises(ValueError, match="^Decision journal is invalid at entry 2"):
+        approval(state, current)
 
 
-def test_verify_reports_deeply_nested_approval_as_invalid(tmp_path):
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    (state / "approval.json").write_bytes(b'{"extra":' + b"[" * 100_000 + b"]" * 100_000 + b"}")
+def test_verify_reports_deeply_nested_journal_entry_as_invalid(tmp_path):
+    state = evidence.state_directory(tmp_path / "state")
+    decisions.directory(state).mkdir(mode=0o700, exist_ok=True)
+    (decisions.directory(state) / decisions.JOURNAL).write_bytes(
+        b'{"extra":' + b"[" * 100_000 + b"]" * 100_000 + b"}\n"
+    )
     result = CliRunner().invoke(
         app,
         [
