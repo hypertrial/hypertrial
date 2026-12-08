@@ -7,11 +7,10 @@ import stat
 
 import pytest
 
-from mentat import autonomy_responses, autonomy_runtime
+from mentat import autonomy_responses, autonomy_runtime, keychain
 from mentat.autonomy_runtime import _MODEL, AGENT_SCHEMA, OUTPUT_LIMIT
 
 KEY = "sk-test-1234567890abcdef"
-FILE_KEY = "sk-file-0987654321"
 RESULT = {"schema_version": 1, "decision": "accept", "summary": "ok", "requirements": [], "claims": [],
           "findings": [], "verification_requests": [], "defects": [], "changes": []}
 JOB = {"payload": {"prompt": "review the source", "purpose": "generator"}}
@@ -58,17 +57,19 @@ def with_output(parts):
     return response
 
 
-def write_key_file(path, text=f"OPENAI_API_KEY={FILE_KEY}\n", mode=0o600):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    os.chmod(path, mode)
-    return path
+@pytest.fixture
+def keychain_key(monkeypatch, tmp_path):
+    """Route the Keychain through a fake security that prints the stored key; unset means not found."""
+    fake = tmp_path / "security"
+    fake.write_text('#!/bin/sh\n[ -n "$FAKE_KEYCHAIN_KEY" ] || exit 44\nprintf "%s\\n" "$FAKE_KEYCHAIN_KEY"\n')
+    os.chmod(fake, 0o755)
+    monkeypatch.setattr(keychain, "SECURITY", str(fake))
+    monkeypatch.setenv("FAKE_KEYCHAIN_KEY", KEY)
+    return fake
 
 
 @pytest.fixture
-def fake_http(monkeypatch, tmp_path):
-    monkeypatch.setenv("OPENAI_API_KEY", KEY)
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(tmp_path / "missing.env"))
+def fake_http(monkeypatch, tmp_path, keychain_key):
     state = {"script": [], "requests": [], "sockets": [], "on_request": None, "on_response": None}
 
     class Connection:
@@ -521,95 +522,37 @@ def test_dated_snapshot_of_pinned_model_is_accepted(fake_http, tmp_path):
     assert run_job(tmp_path)["status"] == "succeeded"
 
 
-def test_missing_key_names_both_sources(monkeypatch, tmp_path):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(tmp_path / "missing.env"))
-    result = run_job(tmp_path)
-    assert result["status"] == "failed"
-    assert "OPENAI_API_KEY" in result["error"] and str(tmp_path / "missing.env") in result["error"]
-
-
-def test_environment_key_wins_over_key_file(monkeypatch, tmp_path, fake_http):
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(write_key_file(tmp_path / "openai.env")))
-    assert autonomy_responses.key_status() == {"present": True, "source": "env"}
-    fake_http["script"].append(FakeResponse(200, completed()))
-    run_job(tmp_path)
-    assert fake_http["requests"][0]["headers"]["Authorization"] == f"Bearer {KEY}"
-
-
-def test_blank_environment_key_falls_back_to_key_file(monkeypatch, tmp_path, fake_http):
-    monkeypatch.setenv("OPENAI_API_KEY", "   ")
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(write_key_file(tmp_path / "openai.env")))
-    assert autonomy_responses.key_status() == {"present": True, "source": "file"}
-
-
-def test_default_key_file_is_read_from_home(monkeypatch, tmp_path, fake_http):
+def test_missing_keychain_key_fails_and_ignores_environment_and_dotfile(monkeypatch, tmp_path, fake_http):
+    monkeypatch.delenv("FAKE_KEYCHAIN_KEY")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-1234567890abcdef")
     home = tmp_path / "home"
-    write_key_file(home / ".config" / "mentat" / "openai.env", f'OPENAI_API_KEY="{FILE_KEY}"\n')
+    (home / ".config" / "mentat").mkdir(parents=True)
+    (home / ".config" / "mentat" / "openai.env").write_text("OPENAI_API_KEY=sk-file-1234567890abcdef\n")
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("MENTAT_OPENAI_ENV_FILE")
-    monkeypatch.delenv("OPENAI_API_KEY")
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and "set it in Setup" in result["error"]
+    assert "sk-env" not in result["error"] and "sk-file" not in result["error"]
+    assert fake_http["requests"] == []
+
+
+def test_keychain_key_is_the_bearer_token(fake_http, tmp_path):
     fake_http["script"].append(FakeResponse(200, completed()))
-    assert run_job(tmp_path)["status"] == "succeeded"
-    assert fake_http["requests"][0]["headers"]["Authorization"] == f"Bearer {FILE_KEY}"
-
-
-def test_configured_key_file_does_not_fall_back_to_home(monkeypatch, tmp_path, fake_http):
-    write_key_file(tmp_path / "home" / ".config" / "mentat" / "openai.env")
-    missing = tmp_path / "missing.env"
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(missing))
-    monkeypatch.delenv("OPENAI_API_KEY")
-    status = autonomy_responses.key_status()
-    assert status["present"] is False and str(missing) in status["error"]
-    assert run_job(tmp_path)["status"] == "failed" and fake_http["requests"] == []
-
-
-@pytest.mark.parametrize("line", [f"OPENAI_API_KEY={FILE_KEY}", f"OPENAI_API_KEY='{FILE_KEY}'", f'OPENAI_API_KEY="{FILE_KEY}"'])
-def test_key_file_value_may_be_quoted(monkeypatch, tmp_path, fake_http, line):
-    monkeypatch.delenv("OPENAI_API_KEY")
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(write_key_file(tmp_path / "openai.env", f"# local key\n{line}\n")))
-    assert autonomy_responses.key_status() == {"present": True, "source": "file"}
-    fake_http["script"].append(FakeResponse(200, completed()))
-    run_job(tmp_path)
-    assert fake_http["requests"][0]["headers"]["Authorization"] == f"Bearer {FILE_KEY}"
-
-
-@pytest.mark.parametrize("mode", [0o640, 0o604])
-def test_key_file_readable_by_group_or_other_is_rejected(monkeypatch, tmp_path, fake_http, mode):
-    monkeypatch.delenv("OPENAI_API_KEY")
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(write_key_file(tmp_path / "openai.env", mode=mode)))
-    status = autonomy_responses.key_status()
-    assert status["present"] is False and "chmod 600" in status["error"]
-    assert FILE_KEY not in json.dumps(status)
-    assert run_job(tmp_path)["status"] == "failed" and fake_http["requests"] == []
-
-
-def test_symlinked_key_file_is_rejected(monkeypatch, tmp_path, fake_http):
-    link = tmp_path / "openai.env"
-    link.symlink_to(write_key_file(tmp_path / "real.env"))
-    monkeypatch.delenv("OPENAI_API_KEY")
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(link))
-    status = autonomy_responses.key_status()
-    assert status["present"] is False and "cannot open" in status["error"]
-    assert FILE_KEY not in json.dumps(status)
-    assert run_job(tmp_path)["status"] == "failed" and fake_http["requests"] == []
-
-
-def test_key_file_must_be_private(monkeypatch, tmp_path, fake_http):
-    key_file = tmp_path / "openai.env"
-    key_file.write_text(f"OPENAI_API_KEY=\"{KEY}\"\n")
-    monkeypatch.delenv("OPENAI_API_KEY")
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(key_file))
-    os.chmod(key_file, 0o644)
-    status = autonomy_responses.key_status()
-    assert status["present"] is False and "chmod 600" in status["error"]
-    assert "chmod 600" in run_job(tmp_path)["error"]
-    os.chmod(key_file, 0o600)
-    fake_http["script"].append(FakeResponse(200, completed()))
-    assert autonomy_responses.key_status() == {"present": True, "source": "file"}
     assert run_job(tmp_path)["status"] == "succeeded"
     assert fake_http["requests"][0]["headers"]["Authorization"] == f"Bearer {KEY}"
+
+
+def test_keychain_failure_fails_the_run_without_a_request(tmp_path, fake_http, keychain_key):
+    keychain_key.write_text("#!/bin/sh\nexit 1\n")
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and "macOS Keychain access failed" in result["error"]
+    assert fake_http["requests"] == []
+
+
+def test_keychain_key_with_non_ascii_characters_is_rejected_without_echo(monkeypatch, tmp_path, fake_http):
+    monkeypatch.setenv("FAKE_KEYCHAIN_KEY", "sk-test-\u00e9\u00e9\u00e9abcdef")
+    result = run_job(tmp_path)
+    assert result["status"] == "failed" and "not allowed in a request header" in result["error"]
+    assert "\u00e9" not in result["error"] and fake_http["requests"] == []
 
 
 def test_key_is_redacted_from_errors(fake_http, tmp_path):
@@ -635,7 +578,7 @@ def test_provider_sk_tokens_in_errors_are_redacted(fake_http, tmp_path):
 
 
 def test_configured_key_is_redacted_even_without_sk_prefix(monkeypatch, tmp_path, fake_http):
-    monkeypatch.setenv("OPENAI_API_KEY", "plainsecretvalue")
+    monkeypatch.setenv("FAKE_KEYCHAIN_KEY", "plainsecretvalue")
     fake_http["script"].append(FakeResponse(400, {"error": {"code": "invalid_request_error", "message": "echo plainsecretvalue"}}))
     result = run_job(tmp_path)
     assert "plainsecretvalue" not in result["error"] and "[redacted]" in result["error"]
@@ -646,22 +589,6 @@ def test_key_prefix_at_truncation_boundary_is_redacted(fake_http, tmp_path):
     fake_http["script"].append(FakeResponse(400, {"error": {"code": "invalid_request_error", "message": message}}))
     result = run_job(tmp_path)
     assert KEY[:10] not in result["error"]
-
-
-def test_key_with_non_ascii_characters_is_rejected_without_echo(monkeypatch, tmp_path, fake_http):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-\u00e9\u00e9\u00e9abcdef")
-    result = run_job(tmp_path)
-    assert result["status"] == "failed" and "not allowed in a request header" in result["error"]
-    assert "\u00e9" not in result["error"] and fake_http["requests"] == []
-
-
-def test_fifo_key_file_is_refused_without_blocking(monkeypatch, tmp_path):
-    fifo = tmp_path / "openai.env"
-    os.mkfifo(fifo)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(fifo))
-    status = autonomy_responses.key_status()
-    assert status["present"] is False and "chmod 600" in status["error"]
 
 
 @pytest.mark.parametrize("output, code, expected", [
