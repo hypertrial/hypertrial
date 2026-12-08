@@ -56,6 +56,9 @@ if [ -n "$fill" ]; then
   dl=$fill
   env=$(mktemp -d "${TMPDIR:-/tmp}/duke-fill.XXXXXX")
   trap 'rm -rf "$env"' EXIT
+  # The warm-up writes tool caches under HOME, so HOME is this throwaway directory, never the real one.
+  home=$env
+  set -- "$@" --home "$env"
 else
   env="$root/env/$pair"
   mkdir -p "$root/env"

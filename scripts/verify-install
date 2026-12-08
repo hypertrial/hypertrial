@@ -1,0 +1,13 @@
+#!/bin/sh
+# Installer stand-in: fills the mirror if it is empty, then installs and launches Duke from it in a throwaway HOME.
+# Usage: scripts/verify-install <mirror>. Run it from a clean checkout, since scripts/install refuses a dirty one.
+set -eu
+[ "$#" -eq 1 ] && [ -n "$1" ] || { echo 'usage: scripts/verify-install <mirror>' >&2; exit 2; }
+mkdir -p "$1"
+mirror=$(cd "$1" && pwd -P)
+cd "$(dirname "$0")/.."
+if [ -z "$(ls -A "$mirror")" ]; then
+  scripts/install --fill-mirror "$mirror"
+fi
+(cd duke && pnpm install --frozen-lockfile)
+(cd duke && DUKE_INSTALL_TESTS=1 DUKE_INSTALL_MIRROR="$mirror" pnpm exec vitest run tests/unit/install-standin.test.ts)
