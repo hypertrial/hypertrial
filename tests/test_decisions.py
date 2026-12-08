@@ -838,6 +838,7 @@ def _assert_writer_unreachable(package: Path) -> None:
     guarded = sorted(name for name in modules if name not in UNGUARDED
                      and any(fnmatch.fnmatch(f"{name}.py", pattern) for pattern in GUARDED))
     assert len(guarded) > 15
+    assert "autonomy_run" in guarded
     for start in guarded:
         seen, queue = {start}, [start]
         while queue:

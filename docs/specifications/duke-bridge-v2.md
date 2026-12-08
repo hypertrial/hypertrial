@@ -1157,6 +1157,12 @@ These are the choices the M9 draft left open, and how this amendment settles eac
 18. **Run identity.** `mode` is part of replay identity, and replay is checked before the preflight.
 19. **Queue order.** Autonomy tickets join the H2 FIFO queue. Their queue order is by reservation, as for audits.
 
+### Decisions (M9)
+
+- **D-a. Child environment.** The autonomy child's environment is the audit child's allowlist plus `SSH_AUTH_SOCK`, which git push and the controller-private merge need over SSH. It never gets `GH_TOKEN`, `GITHUB_TOKEN`, `OPENAI_API_KEY` or `CODEX_API_KEY`. The audit child's allowlist is unchanged.
+- **D-b. A stop refunds the attempt.** When the owner stops a session, or a limit is hit, the in-flight job is requeued and its interrupted attempt is refunded, so it does not count toward `max_attempts`. An expired lease still counts.
+- **D-c. Worker wait.** The autonomy child waits up to 60 seconds for the Coordinator's worker tasks before it releases the runner ticket. If they are still running, the receipt is `failed` with exit 2 and the error "Worker termination could not be confirmed; inspect the worker before starting another run".
+
 ### Supersedes (M9)
 
 - The S1 and H2 statements that autonomy runs in the foreground, and the top-level `mentat init|run|resume|status` commands, are superseded by the methods and CLI above.

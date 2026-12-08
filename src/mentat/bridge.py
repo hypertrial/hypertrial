@@ -211,8 +211,8 @@ class Bridge:
         self.notification_gates = {}
         self.api_key = None  # system.status's apiKey; None until read, and after a change that failed
 
-    def state_directory(self, project=None):
-        return evidence.state_directory(self.state, candidate_root=project.root if project else None)
+    def state_directory(self, project=None, *, create=True):
+        return evidence.state_directory(self.state, create=create, candidate_root=project.root if project else None)
 
     def project(self, params):
         return load_project(_path(params, "repo"), _string(params, "base", maximum=64))
@@ -831,7 +831,7 @@ class Bridge:
         if method == "spec.check":
             project = self.project(params)
             against = _string(params, "against", maximum=64) if "against" in params else None
-            return service.spec_check(self.state_directory(project), project, against)
+            return service.spec_check(self.state_directory(project, create=False), project, against)
         if method == "spec.importOpenspec":
             return service.spec_import_openspec(_path(params, "repo"), _string(params, "base", maximum=64))
         if method == "runs.list":

@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { contrast, ex, tabTo } from '../fixtures/audit';
-import { launchPath, mockAutonomy, notify, numbered, pausedAtTimeLimit, pullRequest, resumeError, runId, sessionId, setRun, setSession, stage, startAgain, type Stage } from '../fixtures/autonomy';
+import { canceledQueuedAfterPause, cancelingQueued, launchPath, mockAutonomy, notify, numbered, pausedAtTimeLimit, pullRequest, resumeError, runId, sessionId, setRun, setSession, stage, startAgain, type Stage } from '../fixtures/autonomy';
 
 // Autonomy runs on the bridge: the view starts, follows, stops and resumes sessions, and reads their records (M9).
 const view = '/projects/p1?view=autonomy';
@@ -125,6 +125,24 @@ test('Cancel Run stops a queued run', async ({ page }) => {
   await button(page, 'Cancel Run').click();
   await expect(root(page)).toHaveAttribute('data-stage', 'stopping');
   expect(mock.bodies).toEqual([{ method: 'POST', path: cancelPath }]);
+});
+
+test('a queued run canceled before its runner started says it is canceling the queued run', async ({ page }) => {
+  await mockAutonomy(page, cancelingQueued());
+  await page.goto(view);
+  await expect(root(page)).toHaveAttribute('data-stage', 'stopping');
+  await expect(page.getByText('Canceling the Queued Run…', { exact: true })).toBeVisible();
+  await expect(page.getByText('Stopping agents and containers…', { exact: true })).toHaveCount(0);
+});
+
+test('a run canceled while queued hands its paused session to Resume and the records', async ({ page }) => {
+  const mock = await mockAutonomy(page, canceledQueuedAfterPause());
+  await page.goto(view);
+  await expect(heading(page, 'Session Paused')).toBeVisible();
+  await expect(records(page).getByLabel('Session Summary')).toContainText(sessionId);
+  await button(page, 'Resume Session').click();
+  await expect(root(page)).toHaveAttribute('data-stage', 'queued');
+  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600, sessionId } }]);
 });
 
 test('Stop Session pauses the run, and Resume Session continues the same session', async ({ page }) => {

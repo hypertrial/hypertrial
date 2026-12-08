@@ -804,7 +804,7 @@ def test_configured_checks_run_on_accepted_spec_despite_generator_deferral(tmp_p
     assert git(repo, 'rev-parse', 'HEAD') == base and git(repo, 'status', '--porcelain') == ''
 
 
-@pytest.mark.parametrize('checkpoint_state', ['accepted', 'unaccepted', 'fenced'])
+@pytest.mark.parametrize('checkpoint_state', ['accepted', 'unaccepted', 'active', 'blocked'])
 def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head(
     tmp_path, monkeypatch, checkpoint_state
 ):
@@ -818,13 +818,19 @@ def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head
                     '-p', old_head, '-m', 'corrected specification')
     if checkpoint_state != 'unaccepted':
         _checkpoint(store, coordinator.session_id, corrected)
-    if checkpoint_state == 'fenced':
-        monkeypatch.setattr(store, 'source_head_fenced', lambda session_id, head: head == corrected)
     monkeypatch.setattr(coordinator, '_review_composition', lambda head: {'checkpoint': head})
+    store.register_source_pass(coordinator.session_id, 'cycle', 'root', corrected, base, 'plan', 'check', ['batch'],
+                               continuing=False)
+    if checkpoint_state == 'blocked':
+        store.block_source_cycle(coordinator.session_id, 'cycle', corrected, 'correction made no change')
 
     correction = {'id': 'correction', 'loop': 'scl', 'item_id': 'correction', 'payload': {
         'kind': 'generate_spec', 'source_cycle_id': 'cycle', 'source_cycle_round': 1}}
     coordinator._queue_verification(correction, corrected, {'claims': []}, ['author'])
+    if checkpoint_state == 'active':  # an in-flight correction fences its head after the checks are queued
+        with sqlite3.connect(store.path) as db:
+            db.execute('INSERT INTO source_correction_fences VALUES (?, ?, ?)',
+                       (coordinator.session_id, corrected, 'cycle'))
     snapshot = store.snapshot(coordinator.session_id)
     jobs = [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
     assert len(jobs) == 1
@@ -835,7 +841,7 @@ def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head
     assert not [job for job in store.snapshot(coordinator.session_id)['jobs']
                 if job['payload']['kind'] == PREPARE_KIND]
 
-    if checkpoint_state == 'accepted':
+    if checkpoint_state in {'accepted', 'blocked'}:
         outcome = coordinator._execute(jobs[0], time.time() + 60)
         coordinator._advance(jobs[0], outcome)
         evidence = next(row for row in store.snapshot(coordinator.session_id)['evidence']

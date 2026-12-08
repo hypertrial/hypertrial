@@ -126,7 +126,7 @@ def test_resume_preserves_attempts_and_validates_deadline(tmp_path: Path) -> Non
     store.session_status(session, "paused")  # the pause ends the job's lease, so the session resumes while it was live
     store.resume_session(session, now=4, deadline=7204)
     next_job = store.claim_job(session, "worker", now=5)
-    assert next_job is not None and next_job["attempt"] == 2
+    assert next_job is not None and next_job["attempt"] == 1  # the stopped attempt was refunded
     with pytest.raises(ValueError, match="lease"):
         store.finish_job(job["id"], job["lease_token"], {"status": "succeeded"}, now=5)
     store.invalidate(session, {"head": "changed"})
@@ -144,7 +144,21 @@ def test_pausing_requeues_the_stopped_job_so_its_session_resumes(tmp_path: Path)
         store.finish_job(job_id, job["lease_token"], {"status": "succeeded"}, now=3)
     store.resume_session(session, now=4, deadline=7204)
     next_job = store.claim_job(session, "worker", now=5)
-    assert next_job is not None and next_job["attempt"] == 2
+    assert next_job is not None and next_job["attempt"] == 1  # the stopped attempt was refunded
+
+
+def test_pausing_a_job_at_max_attempts_requeues_and_refunds_it(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    session = store.new_session(str(tmp_path / "repo"), "base", "head", {"max_attempts": 1}, 1, 1000)
+    enqueue(store, session)
+    job = store.claim_job(session, "worker", now=2, lease_seconds=100)
+    assert job is not None and job["attempt"] == 1  # the stopped attempt is at max_attempts
+    store.session_status(session, "paused")
+    assert store.snapshot(session)["jobs"][0]["status"] == "queued"
+    store.resume_session(session, now=4, deadline=1000)
+    again = store.claim_job(session, "worker", now=5)
+    assert again is not None and again["attempt"] == 1
+    assert store.snapshot(session)["jobs"][0]["status"] == "running"
 
 
 def test_revision_compare_and_swap_and_history(tmp_path: Path) -> None:
@@ -554,9 +568,8 @@ def test_pinned_attempt_limit_survives_expiry_reopen_and_resume(tmp_path: Path, 
         store = Store(store.path)
         job = store.claim_job(session, "worker", now=attempt * 2, lease_seconds=1)
         assert job is not None and job["attempt"] == attempt
-        store.session_status(session, "paused")
         store = Store(store.path)
-        store.resume_session(session, now=attempt * 2 + 1, deadline=1000)
+        store.resume_session(session, now=attempt * 2 + 1, deadline=1000)  # the lease expired: the attempt counts
     assert store.snapshot(session)["jobs"][0]["status"] == "failed"
     assert Store(store.path).claim_job(session, "worker", now=20) is None
     with pytest.raises(ValueError, match="lease"):

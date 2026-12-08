@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { auditUpdatedSchema, autonomyUpdatedSchema, imageBuildResultSchema, leanImageBuildResultSchema, proofCheckResultSchema, proofPrepareResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import { auditUpdatedSchema, autonomyUpdatedSchema, evidenceCompareParamsSchema, imageBuildResultSchema, leanImageBuildResultSchema, proofCheckResultSchema, proofPrepareResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
@@ -1179,7 +1179,8 @@ export class DukeService {
     const a = await this.evidenceReference(id, before), b = await this.evidenceReference(id, after);
     if (a.repo !== b.repo) throw new ServiceError('Runs use different repositories.', 409);
     const acrossContracts = a.ref.base !== b.ref.base || a.ref.contractDigest !== b.ref.contractDigest;
-    const result = await this.bridge.call('evidence.compare', {repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
+    const params = evidenceCompareParamsSchema.parse({repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
+    const result = await this.bridge.call('evidence.compare', params);
     const currentA = await this.evidenceReference(id, before), currentB = await this.evidenceReference(id, after);
     if (JSON.stringify(currentA.ref) !== JSON.stringify(a.ref) || JSON.stringify(currentB.ref) !== JSON.stringify(b.ref) || Object.entries(a.ref).some(([key,value]) => result.before?.[key] !== value) || Object.entries(b.ref).some(([key,value]) => result.after?.[key] !== value)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
     return result;
