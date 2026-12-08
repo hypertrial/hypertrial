@@ -377,7 +377,9 @@ class Coordinator:
                     )
             try:  # catch-all: a specification job that queued no further batch ends mapping if it is not verified
                 if job["payload"]["kind"] in {"generate_spec", "review_spec"}:
-                    self._stop_mapping(job, "no further specification batch was queued")
+                    cycle = job["payload"].get("source_cycle_id")
+                    blocked = cycle is not None and self.store.source_cycle_blocked(self.session_id, cycle)
+                    self._stop_mapping(job, "its source cycle is blocked" if blocked else "no further specification batch was queued")
             except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 self.store.put_record(
                     self.session_id,
@@ -2735,8 +2737,8 @@ class Coordinator:
         if autonomy_audit.configured_checks_enabled(self, job["payload"]) and self._check_plan([]):
             audit_payload = {"kind": "audit_configured_checks", "target_head": head}
             self._enqueue("ivl", "verifier", "audit.configured." + head + suffix, audit_payload)
-        if autonomy_audit.blocked_cycle_fences(self, job["payload"], head):
-            return  # the blocked cycle fences this head against verification; the checks above still run
+        if self.store.source_head_fenced(self.session_id, head):
+            return  # a fenced head takes no verification; a blocked cycle's checks above still run
         human = job["payload"].get("human_feedback")
         verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "") + suffix
         self._enqueue(

@@ -43,15 +43,15 @@ accepted specification checkpoint in the session:
    could not be validated.
 
    A source correction that blocks ends its cycle, and the block fences the head it
-   targeted. When that fence belongs to the blocked cycle
-   (`autonomy_audit.blocked_cycle_fences`), the early stop queues the configured
-   checks on that accepted head and no verification there. The fence admits only
-   that check job. It still refuses other jobs on that head that carry a source
-   cycle or target it, except that kinds without a cycle in the enqueue allowlist
-   (`enqueue_job`, `autonomy_state.py`) may still be queued,
-   and `review_fix`, `adjudicate_*` and `investigate_defect` transitions are not
-   staled by the fence (`source_transition_ready`). Both exemptions predate this
-   rule.
+   targeted. The early stop queues the configured checks on the accepted checkpoint
+   when the head is unfenced and the stopping job has no source cycle, or when the
+   fence belongs to a blocked cycle (`autonomy_audit.checks_admitted`). A fenced head
+   takes no verification. A blocked cycle's stop on a checkpoint it did not fence,
+   or on a checkpoint held by an unresolved correction, records a gap finding and
+   queues nothing. The fence still refuses other jobs on that head that carry a
+   source cycle or target it, except allowlisted kinds without a cycle (`enqueue_job`),
+   and `review_fix`, `adjudicate_*` and `investigate_defect` transitions are not staled
+   by the fence (`source_transition_ready`). Both exemptions predate this rule.
 
 ## Invariants
 
@@ -112,7 +112,7 @@ Verified code revision `18aa76e3d4dafad87023b46916b052274bcc51e8`. Later commits
 - Native completion ran `UV_OFFLINE=true PIP_NO_INDEX=1 PYTHONDONTWRITEBYTECODE=1 RUFF_NO_CACHE=true PYTEST_XDIST_AUTO_NUM_WORKERS=6 PYTEST_ADDOPTS='--dist=worksteal --tb=short -r fEs -p no:cacheprovider' scripts/verify` at umask `022` with Hypothesis storage outside the checkout. Ruff and the Claims Spec check passed. Pytest reported **3,287 passed, 53 skipped** in 927.63 seconds. The skips are the Linux checker, Lean and local replay mirrors.
 - The same command on the preceding revision `bcce0d8` failed one static check, which rejects reaching a private name in another module. `18aa76e` renames `autonomy_audit._checkpoint` to `latest_checkpoint` and changes nothing else.
 - Protected Linux verification ran `scripts/verify-worker` on the dedicated aarch64 worker `mentat-autonomy` from `git archive 18aa76e`, with the environment recorded in [inherited inventory gaps](local-audit-inherited-inventory.md). **45 passed, zero skips** in 172.22 seconds.
-- `src/mentat/autonomy.py` is 239,940 bytes against its 240,000-byte limit. The next controller change must move code out first.
+- `src/mentat/autonomy.py` is 226,398 bytes against its 240,000-byte limit (measured with `wc -c` on this revision; the earlier 239,940 figure was measured at 18aa76e; 228,866 at 66ed0ac, the base of this change, and 226,195 at a6a7c4d).
 - Three independent review rounds. The first found that a session-wide once-only guard left a later final checkpoint unverified. The second found that an early stop could fire just before pending owner feedback became specification work. Both led to the per-checkpoint design above and were retested. The third found no blocking defect.
 - Paid re-qualification is recorded in [standalone convergence](standalone-convergence.md).
 

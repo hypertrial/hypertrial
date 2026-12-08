@@ -98,6 +98,7 @@ def test_no_change_correction_drains_to_checks_on_the_fenced_checkpoint(tmp_path
     snapshot = store.snapshot(session)
     assert any(event['kind'] == 'source_correction_blocked' for event in snapshot['events'])
     assert store.source_head_fenced(session, moved) and store.source_cycle_blocked(session, 'cycle')
+    assert any('ended early: its source cycle is blocked' in finding['summary'] for finding in snapshot['findings'])
     assert any('ended early' in finding['summary'] and 'checks are queued' in finding['summary']
                for finding in snapshot['findings'])
     assert not [job for job in snapshot['jobs'] if job['payload']['kind'] == 'generate_verification']
@@ -170,3 +171,45 @@ def test_early_stop_under_an_active_cycle_queues_nothing(tmp_path, monkeypatch):
     snapshot = store.snapshot(session)
     assert not [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
     assert not [finding for finding in snapshot['findings'] if 'ended early' in finding['summary']]
+
+
+def test_fenced_head_takes_no_verification_and_an_active_owner_refuses_the_stop(tmp_path, monkeypatch):
+    repo, base, moved, store, coordinator = _setup(tmp_path, monkeypatch, COMMAND)
+    session = coordinator.session_id
+    store.register_source_pass(session, 'live', 'root', moved, base, 'plan', 'check', ['batch'], continuing=False)
+    _fence(store, session, moved, 'live')  # an in-flight correction holds the checkpoint
+    job = {'id': 'generation', 'loop': 'scl', 'item_id': 'verification.inventory', 'payload': {'kind': 'generate_spec',
+           'target_head': moved}}
+    coordinator._stop_mapping(job, 'generation attempts were exhausted')  # refused without raising
+    snapshot = store.snapshot(session)
+    assert not [j for j in snapshot['jobs'] if j['payload']['kind'] in {'audit_configured_checks', 'generate_verification'}]
+    assert any('fenced by an unresolved source correction' in f['summary'] for f in snapshot['findings'])
+
+
+def test_a_fenced_head_gets_checks_but_never_verification_whatever_the_job(tmp_path, monkeypatch):
+    repo, base, moved, store, coordinator = _setup(tmp_path, monkeypatch, COMMAND)
+    session = coordinator.session_id
+    store.register_source_pass(session, 'cycle', 'root', moved, base, 'plan', 'check', ['batch'], continuing=False)
+    store.block_source_cycle(session, 'cycle', moved, 'correction made no change')
+    job = {'id': 'other', 'loop': 'scl', 'item_id': 'verification.inventory', 'payload': {'kind': 'generate_spec',
+           'target_head': moved}}  # no source cycle: the latent path the fence must still close
+    coordinator._queue_verification(job, moved, {'claims': [], 'surfaces': []}, ['author'])
+    jobs = store.snapshot(session)['jobs']
+    assert [j['payload'] for j in jobs if j['payload']['kind'] == 'audit_configured_checks'] == [
+        {'kind': 'audit_configured_checks', 'target_head': moved}]
+    assert not [j for j in jobs if j['payload']['kind'] == 'generate_verification']
+
+
+def test_blocked_cycle_stop_on_an_unfenced_checkpoint_records_a_gap(tmp_path, monkeypatch):
+    repo, base, moved, store, coordinator = _setup(tmp_path, monkeypatch, COMMAND)
+    session = coordinator.session_id
+    store.register_source_pass(session, 'cycle', 'root', moved, base, 'plan', 'check', ['batch'], continuing=False)
+    store.block_source_cycle(session, 'cycle', moved, 'correction made no change')
+    later = git(repo, 'commit-tree', git(repo, 'rev-parse', f'{moved}^{{tree}}'), '-p', moved, '-m', 'later')
+    _accepted(store, session, repo, later)  # the latest checkpoint is not the head the cycle fenced
+    job = {'id': 'correction', 'loop': 'scl', 'item_id': 'cas.inventory', 'payload': _correction(moved)}
+    coordinator._stop_mapping(job, 'its source cycle is blocked')
+    snapshot = store.snapshot(session)
+    assert not [j for j in snapshot['jobs'] if j['payload']['kind'] == 'audit_configured_checks']
+    assert any('is not fenced by the blocked source correction' in f['summary'] and later in f['summary']
+               for f in snapshot['findings'])
