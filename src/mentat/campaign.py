@@ -106,6 +106,8 @@ def newest_reviewed(state: Path, wid: str, campaign: str) -> dict | None:
         manifest = Path(state) / "audits" / item["auditId"] / "reviewed" / "manifest.json"
         if manifest.is_file():
             body = evidence.read_json(manifest)
+            if body.get("version") != 2:  # version 1 carried the whole checkpoint FAS; it is not carried again
+                continue
             return {"fromAudit": item["auditId"], "checkpoint": body["checkpoint"],
                     "files": [{"path": file["path"], "sha256": file["sha256"]} for file in body["files"]]}
     return None

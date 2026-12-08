@@ -89,15 +89,17 @@ def _commit(repo: Path, files: dict[str, bytes]) -> str:
     return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _checkpoint(run: Path, mode: str) -> str:
-    """The run's snapshot repository, committed with the FAS at the checkpoint and the spec it cites (unless the mode
-    leaves that spec out, or cites a path outside the grammar)."""
+def _checkpoint(run: Path, mode: str) -> tuple[str, str]:
+    """The run's snapshot repository: a base commit whose FAS cites the spec it needs (unless the mode leaves that spec out,
+    or cites a path outside the grammar), then a checkpoint commit whose FAS adds one surface. Returns (base, checkpoint)."""
     spec = "src/engine.py" if mode == "badpath" else SPEC
     fas = {"schema_version": 1, "requirements": [{"id": REQUIREMENT, "spec_path": spec}], "claims": [], "surfaces": []}
     files = {".mentat/fas.json": canonical.json_bytes(fas)}
     if mode not in ("unreviewed", "badpath"):
         files[SPEC] = b"# Engine\n"
-    return _commit(run / "repo", files)
+    base = _commit(run / "repo", files)
+    fas["surfaces"] = [{"path": "src/engine.py", "status": "unexamined", "requirement_ids": []}]
+    return base, _commit(run / "repo", {".mentat/fas.json": canonical.json_bytes(fas)})
 
 
 def _composition(state: Path, aid: str, approved: bytes, mode: str) -> Path:
@@ -107,8 +109,9 @@ def _composition(state: Path, aid: str, approved: bytes, mode: str) -> Path:
     run = audit_run.run_directory(state, Path.cwd(), aid)
     run.mkdir(parents=True, exist_ok=True)
     (run / "audit-scope.json").write_bytes(approved)
-    checkpoint = None if mode == "nocheckpoint" else _checkpoint(run, mode)
-    report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": "e" * 40, "checkpoint": checkpoint,
+    base, head = _checkpoint(run, mode)
+    checkpoint = None if mode == "nocheckpoint" else head
+    report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": base, "checkpoint": checkpoint,
               "scope_digest": canonical.digest(approved), "check_plan_digest": "f" * 64, "selection": "scoped",
               "obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "source": "docs/contract.md",
                                "components": ["engine"], "depends_on": [], "assumptions": [],
