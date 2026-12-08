@@ -21,6 +21,7 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     if (path === '/tasks/t1/evidence/inspect' && request.method() === 'GET') return route.fulfill({ status: 404, json: { error: 'Not part of this workflow.' } });
     if (path === '/tasks/t1/evidence' && request.method() === 'GET') return route.fulfill({ json: { taskId: 't1', runId: candidate.assurance.runId, revision, status: 'unavailable' } });
     if (path === '/queue' && request.method() === 'GET') return route.fulfill({ json: { entries: [] } });
+    if (path === '/projects/p1/contract/changes' && request.method() === 'GET') return route.fulfill({ json: { base, contractDigest: 'fixture-digest', delta: null } });
     const body = request.postDataJSON();
     calls.push({ path, body });
     if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }
