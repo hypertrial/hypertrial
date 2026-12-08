@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -61,23 +61,26 @@ export async function requestNonce(socket: string, pairSha: string): Promise<Non
   return undefined;
 }
 
-// Polls until a server for this config answers. `exited` lets a child that died early fail at once.
-export async function awaitNonce(config: DukeConfig, timeoutMs: number, exited: () => boolean = () => false): Promise<NonceReply> {
+// Polls until a server for this config answers. A child that exited early does not fail it: another click may be
+// starting the server, so `startFailed` is asked only at the deadline, and its message (if any) is the alert.
+export async function awaitNonce(config: DukeConfig, timeoutMs: number, startFailed: () => string | undefined = () => undefined): Promise<NonceReply> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
       const reply = await requestNonce(config.socket, config.pairSha);
       if (reply) return reply;
     } catch { /* the socket may not be ready yet; the deadline below bounds the retries */ }
-    if (exited()) throw new Error(startFailure(config));
-    if (Date.now() >= deadline) throw new Error(`Duke did not answer on ${config.socket} within ${timeoutMs / 1000} s.`);
+    if (Date.now() >= deadline) throw new Error(startFailed() ?? `Duke did not answer on ${config.socket} within ${timeoutMs / 1000} s.`);
     await sleep(POLL_MS);
   }
 }
 
-function startFailure(config: DukeConfig) {
+// Bytes already in the log. A start's failure is read only from what it writes after this point.
+const logSize = (log: string) => statSync(log, { throwIfNoEntry: false })?.size ?? 0;
+
+function startFailure(config: DukeConfig, from: number) {
   let tail = '';
-  try { tail = readFileSync(config.log, 'utf8').slice(-4096); } catch { /* no log yet */ }
+  try { tail = readFileSync(config.log).subarray(from).toString('utf8'); } catch { /* no log yet */ }
   if (tail.includes('EADDRINUSE')) return `Port ${config.port} is in use by another program. Quit it, then click Duke again.`;
   const last = tail.split('\n').filter(line => line.trim()).pop();
   return `Duke stopped while starting.${last ? ` ${last}` : ''} See ${config.log}.`;
@@ -89,12 +92,14 @@ export async function launch(deps: LaunchDeps): Promise<void> {
     let reply = await requestNonce(config.socket, config.pairSha);
     if (!reply) {
       let exited = false;
+      const logOffset = logSize(config.log);
       const child = deps.spawnServer(config);
       child.once('error', () => { exited = true; });
       child.once('exit', () => { exited = true; });
-      reply = await awaitNonce(config, deps.startTimeoutMs ?? START_TIMEOUT_MS, () => exited);
+      reply = await awaitNonce(config, deps.startTimeoutMs ?? START_TIMEOUT_MS, () => exited ? startFailure(config, logOffset) : undefined);
     }
-    await deps.open(`${config.origin}/launch#n=${reply.nonce}`);
+    // The URL and nonce stay out of the alert: a failed open rejects with this fixed message only.
+    await deps.open(`${config.origin}/launch#n=${reply.nonce}`).catch(() => { throw new Error('Could not open Duke in your browser.'); });
   } catch (error) {
     deps.alert((error as Error).message);
     throw error;

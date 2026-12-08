@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useMatch, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { Activity, ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon, Wrench } from 'lucide-react';
 import type { Project, ReadinessCheck, Settings, Snapshot } from '@hypertrial/contracts';
-import { bootstrap, getState, patch, post } from './api';
+import { bootstrap, getState, patch, post, RequestError } from './api';
 import TaskView from './TaskView';
 import MentatSession from './MentatSession';
 import FlightBoard from './FlightBoard';
@@ -89,7 +89,9 @@ export default function App() {
  }, [navigationOpen]);
  useEffect(() => { const theme = state.data?.settings.theme || 'system'; document.documentElement.dataset.theme = theme; }, [state.data?.settings.theme]);
  const act = async <T,>(path: string, body?: unknown): Promise<T | undefined> => { setBusy(true); setError(undefined); try { return await post<T>(path, body); } catch(e) { setError(e); return undefined; } finally { setBusy(false); void client.invalidateQueries({predicate: query => query.queryKey[0] !== 'project-readiness' && !(query.queryKey[0] === 'task-changes' && query.queryKey[2])}); } };
- if (sessionError) return <div className="startup"><div className="brand-mark">✳</div><h1>Can’t Connect to Duke</h1><p>Click Duke in the Dock to sign in.</p><ErrorNotice error={sessionError}/><button className="button secondary" onClick={connect}>Try Again</button></div>;
+ // A 401 from /state means the server restarted (sessions are in memory), so it gets the same Dock sign-in state.
+const signInError = sessionError ?? (!state.data && state.error instanceof RequestError && state.error.status === 401 ? state.error : undefined);
+if (signInError) return <div className="startup"><div className="brand-mark">✳</div><h1>Can’t Connect to Duke</h1><p>Click Duke in the Dock to sign in.</p><ErrorNotice error={signInError}/><button className="button secondary" onClick={connect}>Try Again</button></div>;
  if (!state.data) return <div className="startup"><div className="brand-mark">✳</div><h1>Opening Your Workspace</h1>{state.error ? <><p>Couldn’t load workspace state.</p><ErrorNotice error={state.error}/><button className="button secondary" onClick={() => state.refetch()}>Try Again</button></> : <p>Connecting to the local Duke server…</p>}</div>;
  const data = state.data;
  const resuming = location.pathname === '/' && !search && !location.state?.board

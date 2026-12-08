@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, expect, test } from 'vitest';
 import * as install from '../../../scripts/install.mjs';
@@ -15,6 +15,8 @@ const sha = (bytes: string | Buffer) => createHash('sha256').update(bytes).diges
 const dirs: string[] = [];
 const tmp = () => { const dir = mkdtempSync(join(tmpdir(), 'duke-install-')); dirs.push(dir); return dir; };
 afterAll(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+// scripts/install reads the lock with /usr/bin/plutil and verifies with shasum, so every test that runs it is macOS-only.
+const onMac = process.platform === 'darwin';
 
 // Fake tools on PATH for the sh preconditions. Each value is set per test through the environment.
 const stubs = tmp();
@@ -119,7 +121,21 @@ test('a dirty checkout is refused before anything is created', () => {
   expect(existsSync(join(home, 'Library'))).toBe(false);
 });
 
-test('a Node archive with the wrong sha fails closed and removes the env, including a stale one', () => {
+test('tool children get a minimal environment, so poisoned variables never reach them', () => {
+  const poisoned = { UV_PROJECT_ENVIRONMENT: '/poison', NODE_OPTIONS: '--require /poison.js', npm_config_registry: 'https://poison.example/' };
+  Object.assign(process.env, poisoned);
+  try {
+    const seen = JSON.parse(execFileSync(process.execPath, ['-p', 'JSON.stringify(process.env)'], {
+      encoding: 'utf8', env: install.toolEnv('/x/env', '/x/home', { UV_CACHE_DIR: '/x/cache' }),
+    }));
+    for (const key of Object.keys(poisoned)) expect(seen).not.toHaveProperty(key);
+    expect(seen).toMatchObject({ PATH: '/x/env/bin:/usr/bin:/bin', HOME: '/x/home', LANG: 'en_US.UTF-8', UV_PYTHON_DOWNLOADS: 'never', UV_CACHE_DIR: '/x/cache' });
+  } finally {
+    for (const key of Object.keys(poisoned)) delete process.env[key];
+  }
+});
+
+test.skipIf(!onMac)('a Node archive with the wrong sha fails closed and removes the env, including a stale one', () => {
   const doc = structuredClone(lock);
   doc.tools.node.sha256 = '0'.repeat(64);
   const repo = fixtureRepo(doc), home = tmp(), mirror = tmp();
@@ -135,6 +151,49 @@ test('a Node archive with the wrong sha fails closed and removes the env, includ
   expect(existsSync(join(root, 'config.json'))).toBe(false);
 });
 
+test.skipIf(!onMac)('--fill-mirror warms the caches under its temp HOME and never touches the real one', () => {
+  // Each pinned link becomes a fake executable in a fake archive. uv records the HOME it runs under.
+  const seen = join(tmp(), 'home-seen');
+  const fakeTool = [
+    '#!/bin/sh',
+    'case $(basename "$0") in',
+    `  node) exec '${process.execPath}' "$@" ;;`,
+    `  codex) echo "codex-cli ${lock.tools.codex.version}" ;;`,
+    `  colima) echo "colima version ${lock.tools.colima.version}" ;;`,
+    `  docker) echo "Docker version ${lock.tools.docker.version}" ;;`,
+    `  uv) echo "$HOME" >> '${seen}'`,
+    `    if [ "$1" = sync ]; then mkdir -p .venv/bin && printf '%s\\n' '#!/bin/sh' "echo '{\\"codex\\":\\"${lock.tools.codex.version}\\"}'" > .venv/bin/mentat && chmod +x .venv/bin/mentat; fi ;;`,
+    '  pnpm) if [ "$1" = build ]; then mkdir -p packages/web/dist && : > packages/web/dist/index.html; fi ;;',
+    'esac',
+  ].join('\n') + '\n';
+  const fill = tmp();
+  const doc = structuredClone(lock);
+  for (const [name, tool] of Object.entries(doc.tools) as [string, any][]) {
+    const stage = tmp();
+    for (const rel of Object.values(tool.bin) as string[]) {
+      mkdirSync(join(stage, dirname(rel)), { recursive: true });
+      writeFileSync(join(stage, rel), fakeTool, { mode: 0o755 });
+    }
+    tool.url = `https://github.com/example/${name}.tar.gz`;
+    tool.archive = 'tar.gz';
+    execFileSync('tar', ['-czf', join(fill, `${name}.tar.gz`), '-C', stage, '.']);
+    tool.sha256 = sha(readFileSync(join(fill, `${name}.tar.gz`)));
+  }
+  const repo = fixtureRepo(doc);
+  mkdirSync(join(repo, 'duke'));
+  writeFileSync(join(repo, 'duke', 'package.json'), '{}\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'duke');
+
+  const home = tmp();
+  const result = runInstall(repo, home, ['--fill-mirror', fill]);
+  expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' });
+  expect(result.stdout).toContain(`Warmed the caches in ${fill}.`);
+  const [seenHome] = readFileSync(seen, 'utf8').trim().split('\n');
+  expect(seenHome).toMatch(/duke-fill\./);
+  expect(readdirSync(home)).toEqual([]);
+});
+
 test('config.json is exact, 0600, keeps a valid port and falls back for an invalid one', () => {
   const root = tmp(), file = join(root, 'config.json');
   writeFileSync(file, JSON.stringify({ schemaVersion: 1, pairSha: 'c'.repeat(40), port: 4555 }));
@@ -147,7 +206,7 @@ test('config.json is exact, 0600, keeps a valid port and falls back for an inval
   expect(JSON.parse(readFileSync(file, 'utf8')).port).toBe(4310);
 });
 
-test('the bundle has a lint-clean Info.plist and the launcher from the spec, and a rewrite replaces it', () => {
+test.skipIf(!onMac)('the bundle has a lint-clean Info.plist and the launcher from the spec, and a rewrite replaces it', () => {
   const home = tmp();
   install.writeBundle(home);
   const contents = join(home, 'Applications', 'Duke.app', 'Contents');
@@ -157,9 +216,11 @@ test('the bundle has a lint-clean Info.plist and the launcher from the spec, and
   const launcher = [
     '#!/bin/sh',
     'root="$HOME/Library/Application Support/Hypertrial"',
-    'sha=$(/usr/bin/plutil -extract pairSha raw -o - "$root/config.json") || exit 1',
-    'case $sha in *[!0-9a-f]*|\'\') exit 1;; esac; [ ${#sha} -eq 40 ] || exit 1',
-    'cd "$root/env/$sha/src/duke" || exit 1',
+    'fail() { /usr/bin/osascript -e \'display alert "Duke is not installed correctly." message "Run scripts/install again."\'; exit 1; }',
+    'sha=$(/usr/bin/plutil -extract pairSha raw -o - "$root/config.json") || fail',
+    'case $sha in *[!0-9a-f]*|\'\') fail;; esac; [ ${#sha} -eq 40 ] || fail',
+    'cd "$root/env/$sha/src/duke" || fail',
+    '[ -x "$root/env/$sha/bin/node" ] || fail',
     'exec "$root/env/$sha/bin/node" --import tsx packages/server/src/launch.ts "$root/config.json"',
   ].join('\n') + '\n';
   expect(readFileSync(join(contents, 'MacOS', 'Duke'), 'utf8')).toBe(launcher);

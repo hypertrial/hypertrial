@@ -63,6 +63,26 @@ describe('launch socket', () => {
     await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
   });
 
+  it('refuses a run/ directory that is group-writable', async () => {
+    const root = temp();
+    mkdirSync(join(root, 'run'), { mode: 0o700 });
+    chmodSync(join(root, 'run'), 0o770);
+    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
+  });
+
+  it('refuses a run/ directory owned by another user', async () => {
+    const root = temp();
+    mkdirSync(join(root, 'run'), { mode: 0o700 });
+    // Changing the real owner needs root, so this process claims another uid for the ownership check only.
+    const uid = process.getuid!();
+    const spy = vi.spyOn(process as NodeJS.Process & { getuid: () => number }, 'getuid').mockReturnValue(uid + 1);
+    try {
+      await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('refuses a run/ directory that is a symlink', async () => {
     const root = temp();
     const target = join(root, 'elsewhere');

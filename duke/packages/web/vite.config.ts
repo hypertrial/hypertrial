@@ -5,10 +5,8 @@ export default defineConfig(({ command }) => {
   const plugins = [react()];
   if (command === 'build') return { plugins };
 
-  const backendPort = Number(process.env.PORT || 4310);
-  if (!Number.isInteger(backendPort) || backendPort < 1 || backendPort > 65535) throw new Error('Invalid PORT');
-  // The server accepts one exact Origin, so the proxy sends the backend's origin instead of vite's.
-  const target = `http://127.0.0.1:${backendPort}`;
+  // scripts/dev.mts pins both ports. The server accepts one exact Origin, so the proxy swaps only vite's own Origin.
+  const target = 'http://127.0.0.1:4310', viteOrigin = 'http://127.0.0.1:5173';
   return {
     plugins,
     server: {
@@ -19,7 +17,9 @@ export default defineConfig(({ command }) => {
         '/api': {
           target,
           changeOrigin: true,
-          configure: proxy => proxy.on('proxyReq', request => request.setHeader('origin', target)),
+          configure: proxy => proxy.on('proxyReq', request => {
+            if (request.getHeader('origin') === viteOrigin) request.setHeader('origin', target);
+          }),
         },
       },
     },

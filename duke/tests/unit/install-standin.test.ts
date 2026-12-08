@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { userInfo } from 'node:os';
 import { connect, createServer, type AddressInfo } from 'node:net';
@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import type { Browser } from '@playwright/test';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { SOCKET_PATH_MAX } from '../../packages/server/src/config.js';
 
 // Runs only from scripts/verify-install, which fills the mirror and sets both variables. It installs into a
 // throwaway HOME, runs the installed launcher with open captured, and checks sign-in and server reuse.
@@ -30,13 +31,18 @@ cp.execFile = function (file, args, ...rest) {
 syncBuiltinESMExports();
 `;
 
-// Real-HOME locations the installer or launcher would write. Each must keep its inode and mtime.
-const realOwned = () => ['Applications/Duke.app', '.docker/cli-plugins/docker-buildx', 'Library/Application Support/Hypertrial']
-  .map(path => `${path}=${fingerprint(join(userInfo().homedir, path))}`);
+// Real-HOME locations the installer or launcher would write. Each must keep its inode and mtime. Library/Caches
+// is large and shared, so only its top-level names are compared.
+const realOwned = () => [
+  ...['Applications/Duke.app', '.docker/cli-plugins/docker-buildx', 'Library/Application Support/Hypertrial', 'Library/pnpm', '.cache/uv']
+    .map(path => `${path}=${fingerprint(join(userInfo().homedir, path))}`),
+  `Library/Caches=${listing(join(userInfo().homedir, 'Library', 'Caches'))}`,
+];
 const fingerprint = (path: string) => {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   return stat ? `${stat.ino}:${stat.mtimeMs}` : 'absent';
 };
+const listing = (path: string) => { try { return readdirSync(path).sort().join(','); } catch { return 'absent'; } };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -112,9 +118,11 @@ describe.skipIf(!enabled)('installer stand-in', () => {
 
   beforeAll(() => {
     if (!mirror || !process.env.DUKE_INSTALL_MIRROR) throw new Error('DUKE_INSTALL_MIRROR must name the mirror directory');
-    home = mkdtempSync('/tmp/dk-');
+    // The space checks that the launcher and installer quote HOME. The socket path must still fit sun_path.
+    home = mkdtempSync('/tmp/dk home-');
     root = join(home, 'Library', 'Application Support', 'Hypertrial');
     configPath = join(root, 'config.json');
+    if (Buffer.byteLength(join(root, 'run', 'launch.sock')) > SOCKET_PATH_MAX) throw new Error(`The stand-in HOME makes the launch socket path longer than ${SOCKET_PATH_MAX} bytes.`);
     capture = join(home, 'harness', 'capture.jsonl');
     mkdirSync(join(home, 'tmp'));
     mkdirSync(join(home, 'harness'));

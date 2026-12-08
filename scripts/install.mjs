@@ -20,9 +20,9 @@ const run = (file, args, options = {}) => execFileSync(file, args, { stdio: 'inh
 const output = (file, args, options = {}) => execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], ...options }).trim();
 const fileName = (tool) => basename(new URL(tool.url).pathname);
 
-// Every child process gets the pinned bin directory first, and the real PATH is never used.
+// Every child process gets an explicit environment: the pinned bin directory first, and nothing else from the caller's shell.
 export function toolEnv(env, home, extra = {}) {
-  return { ...process.env, PATH: `${join(env, 'bin')}:/usr/bin:/bin`, HOME: home, UV_PYTHON_DOWNLOADS: 'never', ...extra };
+  return { PATH: `${join(env, 'bin')}:/usr/bin:/bin`, HOME: home, TMPDIR: process.env.TMPDIR ?? '/tmp', LANG: 'en_US.UTF-8', UV_PYTHON_DOWNLOADS: 'never', ...extra };
 }
 
 export function verifyArtifact(path, expected) {
@@ -155,11 +155,14 @@ const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 
 // The launcher does not depend on the pair. It reads pairSha from config.json at each click.
+// Every failure path tells the user what to do, since a Dock click has no terminal.
 const LAUNCHER = `#!/bin/sh
 root="$HOME/Library/Application Support/Hypertrial"
-sha=$(/usr/bin/plutil -extract pairSha raw -o - "$root/config.json") || exit 1
-case $sha in *[!0-9a-f]*|'') exit 1;; esac; [ \${#sha} -eq 40 ] || exit 1
-cd "$root/env/$sha/src/duke" || exit 1
+fail() { /usr/bin/osascript -e 'display alert "Duke is not installed correctly." message "Run scripts/install again."'; exit 1; }
+sha=$(/usr/bin/plutil -extract pairSha raw -o - "$root/config.json") || fail
+case $sha in *[!0-9a-f]*|'') fail;; esac; [ \${#sha} -eq 40 ] || fail
+cd "$root/env/$sha/src/duke" || fail
+[ -x "$root/env/$sha/bin/node" ] || fail
 exec "$root/env/$sha/bin/node" --import tsx packages/server/src/launch.ts "$root/config.json"
 `;
 
