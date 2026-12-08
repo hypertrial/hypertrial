@@ -848,8 +848,8 @@ def test_store_events_fold_to_job_statuses(tmp_path):
             row(6, "job_enqueued", job_id="job-2", **enqueued),
             row(7, "job_retry_limit", job_id="job-2"),
             row(8, "source_epoch_stale", job_id="job-2")]
-    journal = audit_run._Journal(tmp_path / "progress.jsonl")
-    progress = audit_run._Progress(journal, 1800)
+    journal = audit_run.Journal(tmp_path / "progress.jsonl")
+    progress = audit_run.Progress(journal, 1800)
     progress.attach(_Rows(rows), None)
     progress.close()
     jobs = [(line["jobId"], line["status"], line["attempt"])
@@ -860,9 +860,27 @@ def test_store_events_fold_to_job_statuses(tmp_path):
                     ("job-2", "failed", 0), ("job-2", "stale", 0)]
 
 
+def test_progress_follows_the_session_getter_and_reports_the_session_once(tmp_path):
+    class Store(_Rows):
+        def trial_session_id(self):  # a store with two sessions refuses this; the getter must be used instead
+            raise ValueError("trial state contains multiple sessions")
+
+    rows = [{"seq": 1, "kind": "job_enqueued", "payload": {
+        "job_id": "job-1", "role": "reviewer", "loop": "scl", "item_id": "XCHG-002", "input_digest": "x",
+        "payload": {"kind": "fas"}}}]
+    session, seen = {"id": None}, []
+    progress = audit_run.Progress(audit_run.Journal(tmp_path / "progress.jsonl"), 1800)
+    progress.attach(Store(rows), None, session=lambda: session["id"], on_session=seen.append)
+    session["id"] = "session-2"
+    progress.close()  # the watcher has not polled yet, so this is the only poll
+    assert seen == ["session-2"]
+    assert [line["jobId"] for line in map(json.loads, (tmp_path / "progress.jsonl").read_text().splitlines())
+            if line["type"] == "job"] == ["job-1"]
+
+
 def test_the_journal_stops_at_the_line_limit_and_still_takes_usage_and_exit(tmp_path, monkeypatch):
     monkeypatch.setattr(audit_run, "_LINE_LIMIT", 5)
-    journal = audit_run._Journal(tmp_path / "progress.jsonl")
+    journal = audit_run.Journal(tmp_path / "progress.jsonl")
     for _ in range(10):
         journal.emit("phase", name="session")
     journal.emit("usage", tokens=1, calls=0, failed=0, elapsedSeconds=0, limitSeconds=60, spent=None, cap=None)
