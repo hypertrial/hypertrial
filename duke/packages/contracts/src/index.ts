@@ -38,8 +38,8 @@ export interface Model { id: string; name: string; efforts: string[]; defaultEff
 export interface Settings { theme: 'system' | 'dark' | 'light'; model: string; effort: string; concurrency: number }
 export interface RunnerStatus { state: 'missing' | 'stopped' | 'running' | 'drift' | 'error'; mounts: 'unshared' | 'mounted' | 'unknown'; resources?: { cpu: number; memory: number; disk: number }; versions: Record<string, string | null>; detail: string; next: NextAction }
 export type CodexLogin = 'chatgpt' | 'api key' | 'none';
-// operations lists runner and image operations still in progress, so a reloaded page can attach to them.
-export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; codex: { required: string; found: string | null; login: CodexLogin; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; apiKey: ApiKeyStatus; queue: { length: number }; operations?: { runner?: string; image?: { operationId: string; repo: string } } }
+// operations lists runner, image and Lean image operations still in progress, so a reloaded page can attach to them.
+export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; codex: { required: string; found: string | null; login: CodexLogin; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; apiKey: ApiKeyStatus; queue: { length: number }; lean: LeanStatus; operations?: { runner?: string; image?: { operationId: string; repo: string }; leanImage?: string } }
 export interface ImageBuildResult { imageId: string; dockerfileSha256: string; revision: string; logTail: string }
 // Runner and image operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string; next?: NextAction; queuePosition?: number }
@@ -395,6 +395,34 @@ export type SpecCheckChange = z.infer<typeof specCheckChangeSchema>;
 export type SpecCheckDelta = z.infer<typeof specCheckDeltaSchema>;
 export type OpenspecDraftResult = z.infer<typeof openspecDraftSchema>;
 export type EvidenceVerifyResult = z.infer<typeof evidenceVerifyResultSchema>;
+// M11 Lean proofs in the Docker runner. Params are strict; results are checked as Mentat returns them. Campaign and attempt IDs are 32-hex UUIDs, unlike audit campaigns.
+const proofIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
+const proofVerdictSchema = z.enum(['accepted', 'rejected', 'incomplete']);
+const distinctValues = (values: string[]) => new Set(values).size === values.length;
+export const leanStatusSchema = z.object({ version: z.literal('4.35.0'), imageId: imageIdSchema.nullable(), next: z.enum(['build_lean_image', 'start_runner', 'recreate_runner', 'none']) }).strict();
+export const proofImageBuildParamsSchema = z.object({ operationId: operationIdSchema }).strict();
+export const proofPrepareParamsSchema = z.object({ operationId: operationIdSchema, repo: absolutePathSchema, base: revisionSchema, revision: revisionSchema, out: absolutePathSchema, targets: z.array(z.string().min(1)).min(1).refine(distinctValues, { message: 'Targets must be distinct.' }).optional() }).strict();
+export const proofCheckParamsSchema = z.object({ operationId: operationIdSchema, campaignId: proofIdSchema, submission: absolutePathSchema }).strict();
+export const proofGetParamsSchema = z.object({ campaignId: proofIdSchema }).strict();
+export const proofListParamsSchema = z.object({ repo: absolutePathSchema, base: revisionSchema.optional(), revision: revisionSchema.optional() }).strict();
+export const verificationStartParamsSchema = z.object({ operationId: operationIdSchema, repo: absolutePathSchema, base: revisionSchema, revision: revisionSchema, proofCampaigns: z.array(proofIdSchema).min(1).max(8).refine(distinctValues, { message: 'Proof campaigns must be distinct.' }).optional() }).strict();
+export const leanImageBuildResultSchema = z.object({ imageId: imageIdSchema, version: z.literal('4.35.0'), archiveSha256: sha256Schema, dockerfileSha256: sha256Schema }).strict();
+export const proofPrepareResultSchema = z.object({ schema_version: z.literal(1), status: z.literal('pass'), campaign_id: proofIdSchema, targets: z.array(z.string().min(1)).min(1), task_directory: absolutePathSchema }).strict();
+const proofTargetAttemptSchema = z.object({ id: z.string().min(1), attempt: proofIdSchema, target: z.string().min(1), status: proofVerdictSchema, detail: z.string().min(1), duration_seconds: z.number().min(0), logs: z.record(z.string().min(1), sha256Schema) }).strict();
+// The check's status is the worst target verdict: incomplete, then violation, then pass.
+const proofCheckStatus = (targets: { status: string }[]) => targets.some(target => target.status === 'incomplete') ? 'incomplete' : targets.some(target => target.status === 'rejected') ? 'violation' : 'pass';
+// The CLI proof check --json result. completed_lemmas and usage are "unavailable" until the checker reports them.
+export const proofCheckResultSchema = z.object({ schema_version: z.literal(1), status: z.enum(['pass', 'violation', 'incomplete']), campaign_id: proofIdSchema, targets: z.array(proofTargetAttemptSchema), duration_seconds: z.number().min(0), obligations: z.array(z.string().min(1)), dependencies: z.array(z.string().min(1)), completed_lemmas: z.literal('unavailable'), blockers: z.array(z.string().min(1)), usage: z.literal('unavailable') }).strict()
+  .refine(value => value.status === proofCheckStatus(value.targets), { message: 'Proof check status does not match its targets.' });
+const proofLatestSchema = z.object({ attempt: proofIdSchema, status: proofVerdictSchema, detail: z.string().min(1), durationSeconds: z.number().min(0) }).strict();
+export const proofGetResultSchema = z.object({ campaignId: proofIdSchema, repo: absolutePathSchema, base: revisionSchema, revision: revisionSchema, taskDirectory: absolutePathSchema, checker: z.object({ version: z.literal('4.35.0'), imageId: imageIdSchema, current: z.boolean() }).strict(), targets: z.array(z.object({ id: z.string().min(1), claim: z.string().min(1), theorem: z.string().min(1), selected: z.boolean(), rounds: z.number().int().min(0).max(3), latest: proofLatestSchema.nullable() }).strict()), usage: z.object({ seconds: z.number().min(0), limitSeconds: z.literal(1800), attemptSeconds: z.literal(120), maxRounds: z.literal(3) }).strict() }).strict();
+export const proofListResultSchema = z.object({ campaigns: z.array(z.object({ campaignId: proofIdSchema, base: revisionSchema, revision: revisionSchema, targets: z.array(z.string().min(1)), status: z.enum(['open', 'invalid']), detail: z.string().min(1).optional() }).strict()) }).strict();
+export type LeanStatus = z.infer<typeof leanStatusSchema>;
+export type LeanImageBuildResult = z.infer<typeof leanImageBuildResultSchema>;
+export type ProofPrepareResult = z.infer<typeof proofPrepareResultSchema>;
+export type ProofCheckResult = z.infer<typeof proofCheckResultSchema>;
+export type ProofGetResult = z.infer<typeof proofGetResultSchema>;
+export type ProofListResult = z.infer<typeof proofListResultSchema>;
 // M9 autonomy runs and sessions. Params are strict; results and the notification are checked as Mentat returns them.
 const utf8 = new TextEncoder();
 const bytesAtMost = (limit: number) => (value: string) => utf8.encode(value).byteLength <= limit;
@@ -462,9 +490,9 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'spec.check') return specCheckResultSchema.parse(value);
   if (method === 'spec.importOpenspec') return openspecDraftSchema.parse(value);
   if (method === 'initialize') return z.object({protocol:z.literal(2),instanceId:z.string().regex(/\S/),mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema})}).parse(value);
-  if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,queue:queueStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional()}).optional()}).parse(value);
+  if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,queue:queueStatusSchema,lean:leanStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional(),leanImage:z.string().optional()}).optional()}).parse(value);
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
-  if (method === 'runner.start' || method === 'runner.image.build' || method === 'workspace.create' || method === 'scope.draft' || method === 'scope.dryRun') return z.object({operationId:z.string().min(1)}).parse(value);
+  if (method === 'runner.start' || method === 'runner.image.build' || method === 'proof.image.build' || method === 'proof.prepare' || method === 'proof.check' || method === 'workspace.create' || method === 'scope.draft' || method === 'scope.dryRun') return z.object({operationId:z.string().min(1)}).parse(value);
   if (method === 'project.inspect') return z.object({status:z.enum(['unconfigured','needs-approval','approved','error']),claims:z.array(bridgeClaimSchema)}).passthrough().parse(value);
   if (method === 'runs.get') return z.object({assurance:assuranceSchema,record:z.record(z.string(),z.unknown())}).parse(value);
   // An identical committed request returns its entry instead of a new review.
@@ -473,6 +501,8 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'decision.list') return z.object({entries:z.array(decisionEntrySchema), truncated:z.boolean().optional()}).strict().parse(value);
   if (method === 'operation.get' || method === 'verification.cancel') return z.object({operationId:z.string(),kind:z.string().optional(),status:z.enum(['running','completed','failed','incomplete','cancel_requested','interrupted','canceled']),runId:z.string().optional(),assurance:assuranceSchema.optional(),result:z.unknown().optional(),error:z.string().optional(),queuePosition:z.number().int().min(1).optional()}).passthrough().parse(value);
   if (method === 'verification.start') return z.object({operationId:z.string()}).parse(value);
+  if (method === 'proof.get') return proofGetResultSchema.parse(value);
+  if (method === 'proof.list') return proofListResultSchema.parse(value);
   if (method === 'evidence.export') return evidenceExportResultSchema.parse(value);
   if (method === 'evidence.verify') return evidenceVerifyResultSchema.parse(value);
   if (method === 'cohort.import' || method === 'cohort.start' || method === 'cohort.get') return cohortResultSchema.parse(value);
