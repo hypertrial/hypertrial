@@ -158,6 +158,8 @@ def test_a_start_that_fails_after_the_first_ticket_is_completed_by_its_replay(tm
         assert all(receipt["pid"] for receipt in receipts.values())
         assert receipts[cohort.CONTROL]["queueSeq"] == min(receipt["queueSeq"] for receipt in receipts.values())
         assert service.cohort_get(state, COHORT)["status"] == "running"
+        # No ticket of the failed start is left ahead of the replay: the queue holds exactly the replay's tickets.
+        assert sorted(entry["seq"] for entry in runqueue.entries()) == sorted(receipt["queueSeq"] for receipt in receipts.values())
     finally:
         stop(state)
 

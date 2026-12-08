@@ -1,7 +1,7 @@
 """Evidence bundles: export of a campaign and of a cohort, the verify checks, and each named tamper.
 
 The campaign is built through the S1 and H3 service with the stub audit child. The cohort state is written by hand in the
-M8 amendment's layout, since cohort.import is not wired yet; its case receipts and run files follow the same layout. No
+M8 amendment's layout, so each tamper can be placed exactly; its case receipts and run files follow the same layout. No
 model, Docker or Codex runs here.
 """
 
