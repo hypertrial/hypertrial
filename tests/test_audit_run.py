@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 import pytest
-from audit_child_stub import SCOPE_DIGEST, SPEC, STATEMENT, subject
+from audit_child_stub import REQUIREMENT, SCOPE_DIGEST, SPEC, STATEMENT, _commit, subject
 from audit_events import assert_handover, assert_ordered
 
 from mentat import audit_run, canonical, evidence, runqueue, workspace
@@ -400,6 +400,7 @@ def test_exit_codes_and_cost_json_reasons_map_to_terminal_states_and_stops(audit
     audits.create(AID, mode, backend=backend, cost_cap=2.0 if backend == "responses" else None)
     done = wait_for(lambda: terminal(audits.state, AID))
     assert done["status"] == status and done["exitCode"] == code and done["exit"]["stop"] == stop
+    assert receipt_file(audits.state, AID)["stop"] == stop
 
 
 def test_a_scope_edit_after_approval_fails_the_audit_before_it_runs(audits):
@@ -428,8 +429,8 @@ def test_result_carries_the_campaign_run_report_digest_and_questions_of_report_j
     wait_for(lambda: terminal(audits.state, AID))
     result = audit_run.result(audits.state, AID)
     expected = FIXTURE["auditResultWithQuestions"]
-    assert set(result) == set(expected)
-    assert result["campaignId"] == CAMPAIGN and result["run"] == 1
+    assert set(result) == set(expected) | {"carried"}
+    assert result["carried"] is None and result["campaignId"] == CAMPAIGN and result["run"] == 1
     assert result["reportDigest"] == expected["reportDigest"]
     assert result["questions"] == [{key: item[key] for key in ("questionId", "question", "source", "requirementId")}
                                    for item in expected["questions"]]
@@ -501,12 +502,26 @@ def test_run_again_hands_the_child_the_feedback_the_answers_and_the_carried_fas(
     done = wait_for(lambda: terminal(audits.state, OTHER))
     assert done["status"] == "completed" and done["run"] == 2 and done["againOf"] == AID
     assert done["campaignId"] == CAMPAIGN
+    fas = manifest["files"][0]
+    assert audit_run.result(audits.state, OTHER)["carried"] == {"fromAudit": AID, "fasSha256": fas["sha256"]}
     recorded = json.loads((audits.state / f"{OTHER}.owner").read_text())
     assert recorded == {
         "feedback": {"XCHG-002": [FEEDBACK]},
         "answers": [{"questionId": "Q-3f9a1c2b7d", "question": "Is this intended?", "answer": "Yes."}],
         "overlay": {item["path"]: item["sha256"] for item in manifest["files"]},
     }
+
+
+def test_an_owner_context_whose_carried_path_is_not_a_safe_relative_path_is_refused(audits):
+    audits.create(AID, "complete")
+    wait_for(lambda: terminal(audits.state, AID))
+    context = carried_from(audits.state, AID, OTHER)
+    context["carried"]["files"][0]["path"] = "openspec/specs/../spec.md"  # matches the carried grammar, not a safe path
+    path = audits.state / "audits" / OTHER
+    path.mkdir()
+    raw = canonical.json_bytes(context)
+    (path / "owner-context.json").write_bytes(raw)
+    assert audit_run._owner_context(audits.state, path, {"ownerContextDigest": canonical.digest(raw)}) is None
 
 
 @pytest.mark.parametrize("damage", ["owner-context", "carried-bytes", "carried-missing"])
@@ -554,6 +569,66 @@ def test_list_filters_by_workspace_and_lists_the_newest_first(tmp_path):
     with pytest.raises(workspace.WorkspaceError) as malformed:
         audit_run.list(state, "../escape")
     assert unknown.value.code == malformed.value.code == "not_found"
+
+
+def test_members_reads_every_receipt_of_the_campaign_while_list_stops_at_100(tmp_path):
+    state = tmp_path / "state"
+    evidence.write_record(workspace.record_path(state, WID), b"{}")
+    for n in range(1, 102):
+        seed(state, f"{n:032x}", WID, f"2026-12-07T09:{n // 60:02d}:{n % 60:02d}+00:00")
+    assert len(audit_run.list(state, WID)) == 100
+    assert len(audit_run.members(state, WID, CAMPAIGN)) == 101
+    assert audit_run.members(state, WID, "f" * 64) == []
+
+
+def carry_repo(tmp_path: Path, specs: dict[str, bytes]) -> tuple[Path, str]:
+    """A snapshot repository whose checkpoint has a FAS that cites each spec, as a completed run leaves it."""
+    fas = canonical.json_bytes({"schema_version": 1, "claims": [], "surfaces": [],
+                                "requirements": [{"id": REQUIREMENT, "spec_path": name} for name in specs]})
+    repo = tmp_path / "repo"
+    return repo, _commit(repo, {".mentat/fas.json": fas, **specs})
+
+
+@pytest.mark.parametrize("count, carried", [(31, True), (32, False)])  # with the FAS, 32 files is the limit
+def test_a_carry_takes_at_most_32_files(tmp_path, count, carried):
+    repo, checkpoint = carry_repo(tmp_path, {f"openspec/specs/s{n}/spec.md": b"# S\n" for n in range(count)})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert (path / "reviewed").is_dir() is carried
+
+
+@pytest.mark.parametrize("size, carried", [(1_000_000, True), (1_000_001, False)])  # gitio's committed-file limit
+def test_a_carried_file_is_at_most_the_committed_file_limit(tmp_path, size, carried):
+    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"x" * size})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert (path / "reviewed").is_dir() is carried
+
+
+def test_a_carry_refuses_a_spec_path_that_is_not_a_safe_relative_path(tmp_path):
+    repo, checkpoint = carry_repo(tmp_path, {"openspec/specs/../spec.md": b"# Engine\n"})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, checkpoint) is False
+    assert list(path.iterdir()) == []
+
+
+def test_a_carry_that_fails_midway_leaves_no_reviewed_directory(tmp_path, monkeypatch):
+    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"# Engine\n"})
+    path = tmp_path / "audit"
+    path.mkdir()
+    write = evidence.write_record
+
+    def fail_on_manifest(target, data, **options):
+        if target.name == "manifest.json":
+            raise OSError("disk full")
+        write(target, data, **options)
+
+    monkeypatch.setattr(evidence, "write_record", fail_on_manifest)
+    assert audit_run._carry(path, repo, checkpoint) is False
+    assert list(path.iterdir()) == []  # no reviewed/ and no reviewed.partial
 
 
 def test_list_returns_summaries_and_never_reads_progress(tmp_path):

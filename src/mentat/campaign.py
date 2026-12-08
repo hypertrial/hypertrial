@@ -18,8 +18,7 @@ ACTIVE_MESSAGE = "An audit is already active for this copy"
 
 def _members(state: Path, wid: str, campaign: str) -> list[dict]:
     """The campaign's audits in run order. A receipt without a campaignId is not a member."""
-    found = [item for item in audit_run.list(state, wid) if item.get("campaignId") == campaign]
-    return sorted(found, key=lambda item: (item["createdAt"], item["run"]))
+    return sorted(audit_run.members(state, wid, campaign), key=lambda item: (item["createdAt"], item["run"]))
 
 
 def _completed(members: list[dict]) -> list[dict]:
@@ -53,7 +52,7 @@ def _stop(state: Path, completed: list[dict], latest: dict) -> dict | None:
         return {"reason": "all_pass", "detail": ALL_PASS}
     if len(completed) >= CAP:
         return {"reason": "run_cap", "detail": RUN_CAP}
-    if len(completed) >= 2 and all(item["exitCode"] == 3 for item in completed[-2:]):
+    if len(completed) >= 2 and all(item.get("stop") == "time limit" for item in completed[-2:]):
         return {"reason": "two_cutoffs", "detail": TWO_CUTOFFS}
     return None
 

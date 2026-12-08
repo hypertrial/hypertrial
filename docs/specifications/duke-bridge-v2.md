@@ -639,7 +639,7 @@ This amendment adds intent answers, Run Again campaigns, the owner context, carr
 
 **Identifiers.** A `campaignId` is 64 lowercase hex characters, `[a-f0-9]{64}`. A `questionId` is `Q-[a-f0-9]{10}`. `auditId` and `requestId` are as before.
 
-**Campaigns.** A campaign is the set of audits of one approved scope. Its `campaignId` is the `subjectDigest` of that scope's `scope.approval` entry. The chain allows one such entry per subject digest, so each approved scope has one campaign. Editing the scope and approving it again starts a new campaign, and nothing carries over. Membership is read from each audit receipt's `campaignId`. A receipt without one is not a member.
+**Campaigns.** A campaign is the set of audits of one approved scope. Its `campaignId` is the `subjectDigest` of that scope's `scope.approval` entry. The chain allows one such entry per subject digest, so each approved scope has one campaign. Editing the scope and approving it again starts a new campaign, and nothing carries over. Membership is read from each audit receipt's `campaignId`, over every receipt of the workspace with no page limit. A receipt without one is not a member.
 
 State, added to the S1 layout:
 ```
@@ -650,7 +650,7 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 ```
 `campaign.json` is `{version:1, campaignId, workspaceId, approval:{requestId, entryDigest, subjectDigest}, cap:3, createdAt}`. Membership is never stored; it is derived from receipts.
 
-**Receipt fields.** The audit receipt gains `campaignId`, `run`, `againOf` (null for run 1) and `ownerContextDigest` (the sha256 of the `owner-context.json` bytes). It gains `reviewed` (boolean) when the completed run has a checkpoint. The snapshot and the `audit.list` summary carry `campaignId`, `run` and `againOf`.
+**Receipt fields.** The audit receipt gains `campaignId`, `run`, `againOf` (null for run 1) and `ownerContextDigest` (the sha256 of the `owner-context.json` bytes). It gains `stop`, the run's `exit.stop` (`time limit`, `plan limit`, `cost cap`, `interrupted`, `failed`, or null), set when the audit settles. It gains `reviewed` (boolean) when the completed run has a checkpoint. The snapshot and the `audit.list` summary carry `campaignId`, `run` and `againOf`.
 
 **Run number and cap.** `run` is the number of completed members created before the audit, plus 1. Only completed members count toward the cap. A failed, canceled or interrupted run is retried from the same `againOf` and keeps its run number.
 
@@ -660,7 +660,7 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 | --- | --- | --- |
 | `all_pass` | every rule of the latest completed run has status `pass` | Every rule passes. |
 | `run_cap` | three completed runs | Three runs reached. |
-| `two_cutoffs` | the last two completed runs both have `exitCode` 3 | Two runs in a row stopped at the time limit. |
+| `two_cutoffs` | the last two completed runs both have `stop` `time limit`; a plan limit or cost cap stop does not count | Two runs in a row stopped at the time limit. |
 
 **Run Again** is allowed when there is a latest completed run L, no stop rule applies, no member is active, and every rule of L has a `rule.decision`. `unresolved` counts as decided.
 
@@ -713,9 +713,13 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 
 **Reviewed FAS carry-forward.** When a run completes and its composition has a checkpoint, the child copies the checkpoint's requirements into `reviewed/`. The copy is `reviewed/manifest.json`, which is `{version:1, checkpoint, files:[{path, sha256, bytes}]}`, plus one file per path, named by its sha256.
 - The paths are `.mentat/fas.json` and every distinct `spec_path` of that FAS's requirements and claims. Each `spec_path` matches `openspec/specs/[^/]+/spec\.md`, the `notes_path` grammar.
-- At most 32 files, and each at most 1 MiB.
+- At most 32 files, and each at most 1,000,000 bytes, which is the committed-file read limit of `gitio`.
+- Every path must be a safe relative path (`safe_relative_path`) that matches the grammar above, or nothing is carried.
+- The copy is staged in `reviewed.partial/` and renamed to `reviewed/` only when every file and the manifest are written, so `reviewed/` is never partial.
 - On any refusal, nothing is written, the receipt gets `reviewed: false`, and the run's status does not change.
 - The carried files are never committed to the copy. Commit gates depend on the copy's revision, so an overlay is used instead.
+
+**Trust model.** A Run Again carries the last reviewed FAS forward, as the Owner decided. The Owner's Run Again action is the consent for that carry. The carried FAS is produced by Mentat's review jobs, and it is not approved at Gate A. Run N+1 audits it. The approval's `fasDigest` stays the seeded one. The carried file digests are in `owner-context.json`, and the receipt binds that file through `ownerContextDigest`, so the run's FAS is fixed by the receipt. `audit_run.result` reports it as `carried: {fromAudit, fasSha256}` or null. The wire `audit.result` does not carry that field yet, because Duke's `auditResult` schema is strict and has no such field.
 
 **Child.** `audit_run` does the following.
 1. It reads `owner-context.json`. It fails the run with "Owner context does not match its receipt" when the sha256 is not `ownerContextDigest`, or when a carried file is missing or its sha256 differs.
@@ -767,7 +771,7 @@ All of these call `mentat.service`, so the cap is enforced in the service for bo
 | Command | Service |
 | --- | --- |
 | `mentat audit again AID [--time N] [--wait] [--json]` | `audit.start{againOf: AID}` with a new `auditId` in the workspace of AID. A refusal prints the detail and exits non-zero. `--wait` works as in `audit start`. |
-| `mentat campaign show WID [--json]` | `campaign.get` for the subject digest of the workspace's approval |
+| `mentat campaign show CAMPAIGN_ID [--json]` | `campaign.get{campaignId}`, the same `campaignId` as the method |
 | `mentat intent answer AID QUESTION_ID --answer TEXT` | `intent.answers`. Without a TTY it refuses before anything is written, so `pending/` stays empty. With a TTY it prints the question and asks for confirmation. |
 | `mentat audit result AID [--json]` | unchanged command; the output includes `questions` |
 

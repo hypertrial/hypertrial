@@ -683,12 +683,14 @@ def audit_result(state: Path, aid: str) -> dict:
     A question's answer is the campaign's latest intent.answers for its questionId, so it stands across the campaign's runs.
     """
     result = audit_run.result(state, aid)
+    # shortcut: Duke's auditResult schema is strict and has no carried field yet, so it stays off the wire until duke/ accepts it.
+    result.pop("carried")
     entries = decisions.read(state)
     for rule in result["rules"]:
         entry = _rule_entry(entries, {"auditId": aid, "obligationId": rule["obligationId"]})
         rule["decision"] = {"status": entry["choice"], "entry": entry} if entry is not None else {"status": "none"}
     wid = audit_run.get(state, aid)["workspaceId"]
-    members = {item["auditId"] for item in audit_run.list(state, wid) if item.get("campaignId") == result["campaignId"]}
+    members = {item["auditId"] for item in audit_run.members(state, wid, result["campaignId"])}
     answers = {}
     for entry in reversed(entries):
         if entry["kind"] == INTENT_ANSWER and entry["subject"]["auditId"] in members:
