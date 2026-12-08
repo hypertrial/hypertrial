@@ -6,9 +6,8 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DukeService } from '../../packages/server/src/service';
-import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
-import { enterTempHome } from './mentat-home';
+import { enterTempHome, fakeMentat } from './mentat-home';
 
 // Gate A only: Duke starts no model session. The autonomy child runs the real Coordinator, and the fake codex on PATH
 // answers its probes, then sleeps in `exec`, so a session stays open until the test cancels it.
@@ -18,7 +17,7 @@ class NoModelCodex {
 }
 
 const fakeCodexDir = fileURLToPath(new URL('../fixtures/fake-codex', import.meta.url));
-const bin = process.env.MENTAT_BIN || inTreeMentat;
+const bin = fakeMentat;
 // Run IDs are 32 lowercase hex characters, chosen by the caller.
 const RUN_ID = '4f1c8a2e7b9d4e063a5c1f8d2b7e9a40';
 const RESUME_ID = '8e2b6d1f3a5c4b7e9d0f2a6c8b1e4d73';

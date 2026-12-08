@@ -13,7 +13,7 @@ PAGE = "41afbf15-6f89-80a5-854a-c5fc7b82e923"
 TOKEN = "ntn_0123456789abcdefABCDEF0123456789"
 SEED = f"Unrelated content\n\n---\n\n{claims_notion._START}\n\n{claims_notion._END}\n\nOther notes\n\n---"
 LOCAL_STALE = "missing or stale .mentat/claims.md; run mentat claims render"
-UNSET = "Set the Notion token in Setup"
+UNSET = "Set the Notion token in Setup or with mentat settings notion-token set"
 
 
 @pytest.fixture

@@ -24,6 +24,7 @@ export interface ClaimsMock {
   contract: Json;
   notionToken: Json;
   apiKey: Json;
+  theme: 'light' | 'dark';
   // The token PUT is refused with the bridge's invalid-token message, as Duke answers a malformed token.
   refuseToken: boolean;
   // The receipt fields each operation settles with: `{ status: 'completed', result }` or `{ status: 'failed', error }`.
@@ -38,7 +39,7 @@ export interface ClaimsMock {
 // Live mock: a test changes `settled`, `claims` or `notionToken` between steps, as the server would after an operation.
 export async function mockClaims(page: Page, patch: Partial<ClaimsMock> = {}): Promise<ClaimsMock> {
   const mock: ClaimsMock = {
-    claims: claimsWith(), contract: claimsProject.contract, notionToken: ex.notionTokenSet, apiKey: { set: true, last4: '0001' }, refuseToken: false,
+    claims: claimsWith(), contract: claimsProject.contract, notionToken: ex.notionTokenSet, apiKey: { set: true, last4: '0001' }, theme: 'dark', refuseToken: false,
     settled: { status: 'completed', result: ex.claimsResultInSync }, running: 0, polls: 0, bodies: [], ...patch,
   };
   const operations = new Map<string, { kind: string; polls: number }>();
@@ -50,7 +51,7 @@ export async function mockClaims(page: Page, patch: Partial<ClaimsMock> = {}): P
     if (path.endsWith('/events')) return route.abort();
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], attention: [] } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
     if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, notionToken: mock.notionToken, queue: { length: 0 } } });
     if (path === `/projects/${project.id}/readiness`) return route.fulfill({ json: { status: 'ready', base: project.baseRevision, digest, detail: 'Mentat is available.' } });
     if (path === `/projects/${project.id}/claims`) return route.fulfill({ json: mock.claims });

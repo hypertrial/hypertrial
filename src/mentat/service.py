@@ -1677,7 +1677,7 @@ def notion_token_status() -> dict:
     return {"set": status["set"], "last4": status["last4"]}
 
 
-_NOTION_UNSET = "Set the Notion token in Setup"
+_NOTION_UNSET = "Set the Notion token in Setup or with mentat settings notion-token set"
 _LOCAL_STALE = "missing or stale .mentat/claims.md; run mentat claims render"
 
 

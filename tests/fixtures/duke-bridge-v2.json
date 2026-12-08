@@ -1536,7 +1536,7 @@
       "id": 64,
       "error": {
         "code": "invalid_request",
-        "message": "Set the Notion token in Setup"
+        "message": "Set the Notion token in Setup or with mentat settings notion-token set"
       }
     },
     "notionTokenSet": {

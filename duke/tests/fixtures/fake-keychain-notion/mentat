@@ -13,7 +13,9 @@ home = os.environ["HOME"]
 sys.path.insert(0, root)
 from mentat import claims_notion, keychain
 from tests.conftest import FAKE_SECURITY
-api = open(os.path.join(home, "fake-notion.api")).read().strip()
+notion = os.path.join(home, "fake-notion.api")
+# Without a fake Notion (every test but the claims one), Notion is a closed port, as tests/conftest.py makes it.
+api = open(notion).read().strip() if os.path.exists(notion) else "http://127.0.0.1:9/v1"
 if not api.startswith("http://127.0.0.1:"):
     raise SystemExit("the fake Notion API must be on 127.0.0.1")
 # The fake security is a Python script behind a shell wrapper, written atomically because concurrent bridges share it.

@@ -5,10 +5,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DukeService } from '../../packages/server/src/service';
-import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { AuditUpdated, OperationReceipt, QueueList, ScopeManifest } from '@hypertrial/contracts';
-import { enterTempHome } from './mentat-home';
+import { enterTempHome, fakeMentat } from './mentat-home';
 
 // Gate A only: no model session may start. The fake codex on PATH answers the probes and then sleeps in `exec`.
 class NoModelCodex {
@@ -131,13 +130,13 @@ function assertOrdered(first: string, second: string) {
 }
 
 // Needs the Docker runner (Colima). Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
-// Runs the in-tree Mentat build unless MENTAT_BIN overrides it; the bridge checks either one against the in-tree identity.
+// Runs the in-tree Mentat through the fake Keychain and Notion (mentat-home.ts), so MENTAT_BIN is not honored here.
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat run integration (DUKE_DOCKER_TESTS=1)', () => {
   it('reattaches to a running audit after a restart, queues a second copy behind it, and orders the notifications', async () => {
     leaveHome = enterTempHome();
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-run-')));
     process.env.PATH = `${fakeCodexDir}${delimiter}${savedPath ?? ''}`;
-    const options = { dataDir: dir, mentatBin: process.env.MENTAT_BIN || inTreeMentat, codex: NoModelCodex as unknown as typeof CodexClient };
+    const options = { dataDir: dir, mentatBin: fakeMentat, codex: NoModelCodex as unknown as typeof CodexClient };
 
     let s = new DukeService(options); service = s; watch(s, 1);
     const workspaceA = await approvedWorkspace(s);

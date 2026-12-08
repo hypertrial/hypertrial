@@ -180,3 +180,21 @@ test('a keyboard-only pass enters the page, checks Notion, and publishes behind 
     { method: 'POST', path: '/projects/p1/claims/publish', body: { page: notionPage } },
   ]);
 });
+
+// Themes and widths
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`the Claims Spec stays usable in ${theme} at 1280, 1440 and 1920`, async ({ page }) => {
+    await mockClaims(page, { theme });
+    await page.goto(contractPath);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    const view = claimsView(page);
+    for (const width of [1280, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const locator of [heading(view, 'Claims Spec Matches the Contract · 2 Claims'), notionField(page), button(view, 'Check Notion'), button(view, 'Publish to Notion')]) {
+        await expect(locator).toBeVisible();
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${width}px`).toBeLessThanOrEqual(width);
+    }
+  });
+}

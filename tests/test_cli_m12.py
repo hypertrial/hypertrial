@@ -69,7 +69,7 @@ def test_the_environment_token_is_ignored_and_an_unset_keychain_is_refused(
     monkeypatch.setenv("MENTAT_NOTION_TOKEN", TOKEN)
     result = run("claims", "check", "--repo", str(repo), "--base", base, "--notion", PAGE)
     assert result.exit_code == 2
-    assert "Set the Notion token in Setup" in result.output
+    assert "Set the Notion token in Setup or with mentat settings notion-token set" in result.output
     assert fake_notion.requests == []
 
 

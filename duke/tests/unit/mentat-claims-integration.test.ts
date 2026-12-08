@@ -8,12 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from '../../packages/server/src/index';
 import { CodexClient } from '../../packages/server/src/codex';
 import { inTreeMentat } from '../../packages/server/src/bridge';
+import { fakeMentat } from './mentat-home';
 
 // Duke serves the real in-tree Mentat bridge through the fake-keychain-notion wrapper, which swaps the Keychain for the
 // fake `security` and Notion for tests/fake_notion.py. Nothing here reaches the real Keychain or api.notion.com.
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const python = join(repoRoot, '.venv', 'bin', 'python');
-const wrapper = fileURLToPath(new URL('../fixtures/fake-keychain-notion/mentat', import.meta.url));
+const wrapper = fakeMentat;
 const fakeCodexDir = fileURLToPath(new URL('../fixtures/fake-codex', import.meta.url));
 
 const ORIGIN = 'http://127.0.0.1:4316', HOST = '127.0.0.1:4316';
@@ -178,7 +179,7 @@ describe.skipIf(!existsSync(inTreeMentat) || !existsSync(python))('Mentat claims
     expect((await call('DELETE', '/api/v1/settings/notion-token')).json).toEqual({ set: false, last4: null });
     expect((await call('GET', '/api/v1/system')).json.notionToken).toEqual({ set: false, last4: null });
     const refused = await call('POST', `/api/v1/projects/${projectId}/claims/check`, { page: PAGE_URL });
-    expect(refused).toMatchObject({ status: 409, json: { error: 'Set the Notion token in Setup' } });
+    expect(refused).toMatchObject({ status: 409, json: { error: 'Set the Notion token in Setup or with mentat settings notion-token set' } });
     expect(await pageMarkdown()).toBe(published);
 
     // Leak scan: Duke's data directory (SQLite, WAL, bridge state), the rest of the test HOME (the queue, the bridge's
