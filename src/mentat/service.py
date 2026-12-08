@@ -862,13 +862,13 @@ def _key_preflight(backend: str) -> None:
         raise workspace.WorkspaceError("invalid_request", "Set the OpenAI API key in Setup")
 
 
-def _limits(backend: str, seconds, cost_cap) -> float | None:
-    """Refuse a seconds or backend that no run may take, and return the cost cap to store for the backend."""
+def _limits(backend: str | None, seconds, cost_cap) -> tuple[str, float | None]:
+    """Refuse a seconds or backend that no run may take, and return the backend and the cost cap to store for it."""
     if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= 3600:
         raise workspace.WorkspaceError("invalid_request", "seconds must be an integer from 60 to 3600")
     if backend not in ("codex", "responses"):
         raise workspace.WorkspaceError("invalid_request", "backend must be codex or responses")
-    return _cost_cap(backend, cost_cap)
+    return backend, _cost_cap(backend, cost_cap)
 
 
 def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, backend: str | None = None,
@@ -891,7 +891,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
         parent = audit_run.get(state, again_of)
         backend, cost_cap = parent["backend"], parent["costCap"]
         seconds = parent["seconds"] if seconds is None else seconds
-    cost_cap = _limits(backend, seconds, cost_cap)
+    backend, cost_cap = _limits(backend, seconds, cost_cap)
     if _replays(state, aid, wid, seconds, backend, cost_cap, again_of):
         return audit_run.get(state, aid)
     info = workspace.get(state, wid)
@@ -971,7 +971,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
     """
     state = Path(state).expanduser().resolve()
     seconds = 1800 if seconds is None else seconds
-    cost_cap = _limits(backend, seconds, cost_cap)
+    backend, cost_cap = _limits(backend, seconds, cost_cap)
     wanted = {"backend": backend, "seconds": seconds, "costCap": cost_cap}
     started = cohort.status(state, cid)
     if started["start"] is not None:
@@ -1042,11 +1042,11 @@ def cohort_list(state: Path, wid: str) -> dict:
 
 def evidence_export(state: Path, *, campaign_id: str | None = None, cohort_id: str | None = None, out: Path) -> dict:
     """Write the evidence bundle of one campaign or one cohort to the new directory out. Give exactly one of them."""
-    if (campaign_id is None) == (cohort_id is None):
-        raise workspace.WorkspaceError("invalid_request", "Give exactly one of campaignId or cohortId")
-    if campaign_id is not None:
+    if campaign_id is not None and cohort_id is None:
         return evidence_bundle.export(state, "campaign", campaign_id, out)
-    return evidence_bundle.export(state, "cohort", cohort_id, out)
+    if cohort_id is not None and campaign_id is None:
+        return evidence_bundle.export(state, "cohort", cohort_id, out)
+    raise workspace.WorkspaceError("invalid_request", "Give exactly one of campaignId or cohortId")
 
 
 def evidence_verify(path: Path) -> dict:

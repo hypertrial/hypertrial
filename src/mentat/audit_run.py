@@ -70,7 +70,7 @@ def _stamp() -> str:
 
 
 @contextmanager
-def _locked(path: Path):
+def locked(path: Path):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -81,7 +81,7 @@ def _locked(path: Path):
 
 def update(path: Path, change) -> dict:
     """Apply change to the receipt under receipt.lock and write it back atomically. change returns False to write nothing."""
-    with _locked(path / "receipt.lock"):
+    with locked(path / "receipt.lock"):
         receipt = _receipt(path)
         if change(receipt) is not False:
             evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))

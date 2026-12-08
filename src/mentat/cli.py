@@ -481,15 +481,17 @@ def export_evidence(
     output_json: JsonOutput = False,
 ) -> None:
     """Check a run's local integrity and optionally copy its bundle, or export a campaign's or cohort's bundle."""
-    if sum(value is not None for value in (run_id, campaign_id, cohort_id)) != 1:
-        raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
     if campaign_id is not None or cohort_id is not None:
+        if run_id is not None or (campaign_id is not None and cohort_id is not None):
+            raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
         if output is None:
             raise typer.BadParameter("--out is required with --campaign or --cohort")
         _show(output_json, lambda: service.evidence_export(
             evidence.state_directory(ctx.obj["state"], create=False), campaign_id=campaign_id, cohort_id=cohort_id,
             out=output.resolve()))
         return
+    if run_id is None:
+        raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
     try:
         state = evidence.state_directory(ctx.obj["state"], create=False)
         bundle, record = _saved_run(state, run_id)

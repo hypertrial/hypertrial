@@ -884,7 +884,10 @@ describe('M8 cohort and export routes',()=>{
           mkdirSync(params.out);writeFileSync(join(params.out,'manifest.json'),'{}');
           return params.campaignId?{path:params.out,kind:'campaign',id:campaignId,manifestDigest:'d'.repeat(64),files:1}:{...examples.evidenceExportCohortResult,path:params.out};}
         if(method==='evidence.verify')return verify;
+        if(method==='queue.list')return {entries:[]};
         throw new Error(`Unexpected ${method}`);});
+      // The constructor's startup read of the queue runs on a setImmediate; wait for it so it cannot land between the export and its verify.
+      await vi.waitFor(()=>expect(call).toHaveBeenCalledWith('queue.list'));
       const {cookie,csrf}=await login(server,req);
       const headers=headersFor(cookie,csrf);
       const cohort=await req('/api/v1/exports',{method:'POST',headers,body:JSON.stringify({cohortId})});
@@ -893,7 +896,7 @@ describe('M8 cohort and export routes',()=>{
       const exportId=downloadUrl.split('/').pop()!;
       expect(downloadUrl).toBe(`/api/v1/downloads/${exportId}`);
       expect(cohortVerify).toEqual(examples.evidenceVerifyPass);
-      expect(call).toHaveBeenNthCalledWith(1,'evidence.export',{cohortId,out:join(dataDir,'exports',exportId)});
+      expect(call).toHaveBeenCalledWith('evidence.export',{cohortId,out:join(dataDir,'exports',exportId)});
       expect(call).toHaveBeenLastCalledWith('evidence.verify',{path:join(dataDir,'exports',exportId)});
       const tar=join(dataDir,'exports',`${exportId}.tar`);
       expect(execFileSync('/usr/bin/tar',['-tf',tar]).toString().split('\n')).toContain('./manifest.json');
