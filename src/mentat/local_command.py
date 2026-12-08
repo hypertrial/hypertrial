@@ -415,7 +415,7 @@ def _scope_inputs(source: Path, checkout: Path, snapshot: dict) -> tuple[list[st
 _CALL_RESERVE_UNITS = pricing.UNITS_PER_DOLLAR // 2  # $0.50: the worst case each call holds while it is in flight
 
 
-class _CostCap:
+class CostCap:
     """Meters each agent call against the dollar cap on Responses, or counts its tokens on Codex, which has no cap.
     An in-flight call holds a reservation, so settled spend plus reservations never exceeds the cap. Any stop is
     reported by its reason."""
@@ -575,13 +575,13 @@ def exit_stop(reason: str | None) -> str | None:
     return "cost cap" if reason == "cost cap reached" else "failed"
 
 
-def _partial_line(meter: _CostCap) -> str | None:
+def _partial_line(meter: CostCap) -> str | None:
     if meter.succeeded and meter.failed:
         return f"mentat: {meter.failed} of {meter.calls} model calls failed; first error: {meter.first_error}"
     return None
 
 
-def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: bool) -> tuple[int, str | None]:
+def _verdict(session: str, meter: CostCap, *, interrupted: bool, timed_out: bool) -> tuple[int, str | None]:
     if interrupted:
         return 130, None
     if meter.unmetered:
@@ -637,7 +637,7 @@ class Progress(Protocol):
 
     def phase(self, name: str) -> None: ...
 
-    def attach(self, store: Store, meter: _CostCap) -> None: ...
+    def attach(self, store: Store, meter: CostCap) -> None: ...
 
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
@@ -713,7 +713,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
     agent = CodexAgent() if backend == "codex" else ResponsesAgent()
-    meter = _CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
+    meter = CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
     timed_out = threading.Event()
     interrupted = threading.Event()
     done = threading.Event()
@@ -867,7 +867,7 @@ def _open_report(path: Path) -> None:
         typer.echo("mentat: could not open .mentat/report.html in a browser", err=True)
 
 
-def _stop_reason(code: int, session: str, meter: _CostCap, *, interrupted: bool, timed_out: bool) -> str | None:
+def _stop_reason(code: int, session: str, meter: CostCap, *, interrupted: bool, timed_out: bool) -> str | None:
     """Why the run did not finish cleanly, as fixed words; None when it did."""
     if code == 0:
         return None
@@ -898,7 +898,7 @@ def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading
     return thread
 
 
-def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: _CostCap,
+def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: CostCap,
                   stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
                   messages: dict[str, str], hosts: tuple[Path, ...], head: str, uncommitted: bool,
                   retained_questions: list[dict], backend: str) -> tuple[bool, bool]:

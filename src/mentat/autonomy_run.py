@@ -149,7 +149,7 @@ def _pause(store: Store, session: str | None, status: str | None) -> str | None:
     return "paused"
 
 
-def _outcome(path: Path, store: Store, session: str | None, meter: local_command._CostCap,
+def _outcome(path: Path, store: Store, session: str | None, meter: local_command.CostCap,
              timed_out: bool) -> tuple[str, int, dict]:
     """The run's status, exit code and receipt fields once the Coordinator has returned or was interrupted."""
     current = store.session(session)["status"] if session is not None else None
@@ -172,7 +172,7 @@ def _session(state: Path, path: Path, receipt: dict, progress: audit_run.Progres
     repo = Path(receipt["repo"])
     store = Store(state_path(repo, state))
     agent = CodexAgent() if receipt["backend"] == "codex" else ResponsesAgent()
-    meter = local_command._CostCap(agent, receipt["costCap"], lambda: coordinator.stop.set(),
+    meter = local_command.CostCap(agent, receipt["costCap"], lambda: coordinator.stop.set(),
                                    lambda: coordinator.stop.is_set(), receipt["backend"])
     coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), mapping_share_spent=meter.mapping_share_spent)
     progress.attach(store, meter, session=lambda: coordinator.session_id,

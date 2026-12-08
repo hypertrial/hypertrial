@@ -116,7 +116,7 @@ def call(meter):
 def meter_with(behave, cap):
     agent = FakeAgent(behave)
     stops = []
-    meter = local_command._CostCap(agent, cap, lambda: stops.append(True), lambda: False)
+    meter = local_command.CostCap(agent, cap, lambda: stops.append(True), lambda: False)
     return meter, agent, stops
 
 
@@ -145,7 +145,7 @@ def codex_failed(error):
 def codex_meter_with(behave, stopping=lambda: False):
     agent = FakeAgent(behave)
     stops = []
-    meter = local_command._CostCap(agent, None, lambda: stops.append(True), stopping, backend="codex")
+    meter = local_command.CostCap(agent, None, lambda: stops.append(True), stopping, backend="codex")
     return meter, agent, stops
 
 
@@ -933,7 +933,7 @@ def test_failing_agent_exits_two_with_the_first_error(project, home, tmp_path, m
                  "reason": "usage not reported"}, False, 2),
 ])
 def test_exit_code_reflects_success_stop_reason_and_precedence(session, state, timed_out, expected):
-    meter = local_command._CostCap(FakeAgent(lambda: failed()), 1.0, lambda: None, lambda: False)
+    meter = local_command.CostCap(FakeAgent(lambda: failed()), 1.0, lambda: None, lambda: False)
     for name, value in state.items():
         setattr(meter, name, value)
     assert local_command._verdict(session, meter, interrupted=False, timed_out=timed_out)[0] == expected
@@ -1260,7 +1260,7 @@ def test_partial_failures_print_one_line_and_the_run_still_exits_by_session(caps
 
 def test_genuine_400_after_a_stop_still_counts_as_a_failure():
     error = "OpenAI request failed (400, request req_1): invalid_request_error bad input"
-    meter = local_command._CostCap(FakeAgent(lambda: {**failed(), "error": error}), 10, lambda: None, lambda: True)
+    meter = local_command.CostCap(FakeAgent(lambda: {**failed(), "error": error}), 10, lambda: None, lambda: True)
     call(meter)
     assert meter.failed == 1 and meter.cancelled == 0
     code, message = local_command._verdict("blocked", meter, interrupted=False, timed_out=True)
@@ -1293,7 +1293,7 @@ def test_run_end_clock_decides_the_time_limit_not_the_drain_that_follows(project
         created[0].clock = lambda: 1e12  # the drain that follows the run carries the clock past the deadline
 
     monkeypatch.setattr(local_command, "Coordinator", Recorder)
-    monkeypatch.setattr(local_command._CostCap, "drain", late_drain)
+    monkeypatch.setattr(local_command.CostCap, "drain", late_drain)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=60)
     out, err = capsys.readouterr()
@@ -1357,7 +1357,7 @@ def test_cost_report_is_written_even_when_the_drain_is_interrupted(project, home
     def interrupted_drain(self, seconds):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(local_command._CostCap, "drain", interrupted_drain)
+    monkeypatch.setattr(local_command.CostCap, "drain", interrupted_drain)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path.resolve() / "state"
     assert local_command.run(state, cost_cap=2.0, seconds=1800) == 130
@@ -2519,7 +2519,7 @@ def test_progress_reports_phases_in_order_and_attaches_once(project, home, tmp_p
     assert progress.events == ["preflight", "snapshot", "session", "attach", "report"]
     ((store, meter),) = progress.attached
     assert isinstance(store, Store)
-    assert isinstance(meter, local_command._CostCap)
+    assert isinstance(meter, local_command.CostCap)
 
 
 def approved_scope(project, tmp_path, source="app.py"):
