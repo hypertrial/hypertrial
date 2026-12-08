@@ -64,7 +64,7 @@ The installed-wheel tests exercised the stdio clamp and a real saved-session
 loopback adapter. Additional tests covered snapshot eviction, elapsed expiry,
 server replacement, secret redaction, and navigation across a short page.
 
-Enable the read-only view with the [saved-session setup](../README.md#optional-mentat-session-monitoring).
+That saved-session view was replaced in M9 by the Autonomy view, which runs through the bridge; see [autonomy sessions](interfaces.md#autonomy-sessions-m9).
 Pad WORK-33 records the follow-on. The live Docker evidence above remains
 bound to the initial paired Cockpit revision and wheel.
 

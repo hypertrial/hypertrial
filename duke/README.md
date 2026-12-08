@@ -89,7 +89,6 @@ An installed pair reads one settings file, `~/Library/Application Support/Hypert
 | `schemaVersion` | Must be `1`. |
 | `pairSha` | The installed commit; Duke runs from `env/<pairSha>`. |
 | `port` | Loopback service port; `4310` by default. |
-| `mentatSessionFile` | Optional absolute path to a saved Mentat session file. See [session monitoring](#optional-mentat-session-monitoring). |
 
 Duke reads the file when the server starts, so a change takes effect after the server stops at logout.
 
@@ -119,28 +118,14 @@ The smoke uses a disposable repository. It preserves its state path in the outpu
 
 ## v0.1 boundaries
 
-This is a source-installed, single-user local MVP. It supports Codex and existing committed verification contracts. It does not author specifications, discover unrelated native sessions, publish to GitHub, merge changes, or provide remote/mobile access. Evidence, eligibility, freshness and acceptance are separate states; an old acceptance remains historical when verification authority changes.
+This is a source-installed, single-user local MVP. It supports Codex and existing committed verification contracts. It does not author specifications, discover unrelated native sessions, or provide remote/mobile access. Autonomy sessions can publish pull requests and merge them, only under the merge policy pinned when the repository is initialized. Evidence, eligibility, freshness and acceptance are separate states; an old acceptance remains historical when verification authority changes.
 
 See [the product contract](docs/v0.1.md), [UI copy rules](docs/v0.1.md#ui-copy), and [the protocol/interface contract](docs/interfaces.md) for product behavior, text conventions, and authority boundaries.
 
-### Optional Mentat session monitoring
+### Autonomy sessions
 
-To observe a saved session, start its Mentat integration server from the in-tree
-environment. Set `REPO` to the absolute repository path and `SESSION_ID` to its
-saved session ID.
+**Autonomy** runs an autonomous session on a connected repository, with its SCL, IVL and IIL loops, and each job in the Docker runner. Choose **Initialize Autonomy** once per repository. Duke pins the checks, runner image, limits and merge policy, and writes `.mentat/workspace.json`. Commit that file in the repository, outside Duke, then choose **Start Session**. Agents work on branches in the repository and publish pull requests under the pinned merge policy.
 
-```sh
-MENTAT_CONNECTION_DIR=$(mktemp -d /private/tmp/mentat-duke-XXXXXXXX)
-printf '%s\n' "$MENTAT_CONNECTION_DIR/session.json"
-../.venv/bin/mentat integration serve --repo "$REPO" --session "$SESSION_ID" \
-  --connection-file "$MENTAT_CONNECTION_DIR/session.json"
-```
+**Stop Session** pauses the session. **Resume Session** continues it on the same source and policy. A blocked session names what blocks it: send feedback, then resume, or start a new session. A run keeps going if Duke closes. Reopening Duke reattaches to it, with its log and jobs.
 
-Set `mentatSessionFile` in the installed `config.json` to the printed absolute
-path, then log out and click **Duke** in the Dock so the server restarts. Open
-**Mentat Session**. See the
-[interface guide](docs/interfaces.md#mentat-session-monitoring) for file permissions
-and snapshot behavior.
-
-Duke does not check the identity of this operator-started process. Monitoring is
-read-only.
+The session's records are read from Mentat, 25 per page, and the view shows the revision it read. Autonomy is driven through the bridge, not through a separately launched Mentat server. See the [interface guide](docs/interfaces.md#autonomy-sessions-m9).
