@@ -71,6 +71,8 @@ def test_fixture_result_examples_match_the_real_results(approved, api, lean):  #
     checked = wait_operation(api, "check-1")["result"]
     assert set(EXAMPLES["proofCheckAccepted"]) <= set(checked)
     assert checked["status"] == "pass"
+    # The wire target has exactly the fixture's keys, so Duke's strict target schema accepts it.
+    assert all(set(target) == set(EXAMPLES["proofCheckAccepted"]["targets"][0]) for target in checked["targets"])
     assert same_shape(api.call("proof.get", {"campaignId": campaign}), EXAMPLES["proofGet"])
     assert same_shape(api.call("proof.list", {"repo": str(approved.repo)}), EXAMPLES["proofList"])
 
@@ -136,18 +138,19 @@ def test_cancel_kills_the_labelled_step_containers_of_a_running_check(approved, 
     assert wait_operation(api, "check-1")["status"] == "incomplete"
 
 
-def test_a_queued_proof_operation_is_cancelled_from_the_queue(approved, api, monkeypatch):  # noqa: F811
+def test_a_queued_proof_operation_is_cancelled_from_the_queue(approved, api, monkeypatch, lean):  # noqa: F811
     def never_runs(*args):
         raise AssertionError("the check ran")
 
     monkeypatch.setattr(service, "proof_check", never_runs)
+    campaign = _campaign(approved)
     owner = approved.tmp / "ahead.lock"
     with owner.open("x+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # a live ticket ahead of the check holds the turn
         ahead = runqueue.enqueue("audit", "ahead", approved.state, "ahead", owner)
         try:
-            api.call("proof.check", {"operationId": "check-2", "campaignId": "0" * 32,
-                                     "submission": str(approved.tmp / "none")})
+            api.call("proof.check", {"operationId": "check-2", "campaignId": campaign,
+                                     "submission": str(_submission(approved.tmp, "fee-proof"))})
             assert api.call("verification.cancel", {"operationId": "check-2"})["status"] == "cancel_requested"
             assert wait_operation(api, "check-2")["status"] == "canceled"
         finally:
@@ -177,11 +180,73 @@ def test_a_proof_step_container_carries_the_operation_label_and_stops_when_cance
     assert not any(proof_checker.OPERATION_LABEL in arg for arg in replies[-1])
 
     def cancelled():
-        raise InterruptedError("Verification cancellation requested")
+        raise proof_checker.Cancelled("Verification cancellation requested")
 
-    with pytest.raises(InterruptedError), proof_checker.operation_scope("op-2", cancelled):
+    with pytest.raises(proof_checker.Cancelled), proof_checker.operation_scope("op-2", cancelled):
         proof_checker._step(IMAGE, ["true"], {}, {}, deadline)
     assert len(replies) == 2  # the cancelled step started no container
+
+
+def test_a_container_started_after_the_cancel_sweep_is_removed_and_its_attempt_is_charged(monkeypatch):
+    cancelled, removed = threading.Event(), threading.Event()
+    calls = []
+
+    def checkpoint():
+        if cancelled.is_set():
+            raise proof_checker.Cancelled("Verification cancellation requested")
+
+    def fake_docker(context, *args, **kwargs):
+        calls.append(args)
+        if args[0] == "run":
+            cancelled.set()  # the cancel arrives after the bridge's sweep found no container
+            assert removed.wait(10), "the running step container was never removed"
+            return 137, b"", b""  # the removed container's run exits without a verdict
+        if args[:2] == ("rm", "-f"):
+            removed.set()
+        return 0, b"", b""
+
+    monkeypatch.setattr(proof_checker, "local_context", lambda: "context")
+    monkeypatch.setattr(proof_checker, "docker", fake_docker)
+    with pytest.raises(proof_checker.Cancelled), proof_checker.operation_scope("op-3", checkpoint):
+        proof_checker._step(IMAGE, ["true"], {}, {}, time.monotonic() + 60)
+    run = next(args for args in calls if args[0] == "run")
+    assert ("rm", "-f", run[run.index("--name") + 1]) in calls
+
+
+def test_cancelling_a_verification_stops_its_recheck_lean_steps(approved, api, lean, docker, monkeypatch):  # noqa: F811
+    started, release = threading.Event(), threading.Event()
+
+    def recheck_in_flight(*args, **kwargs):
+        started.set()
+        release.wait(60)
+        proof_checker._step(IMAGE, ["true"], {}, {}, time.monotonic() + 60)  # the recheck's next Lean step
+        raise AssertionError("a Lean step ran after the cancel")
+
+    monkeypatch.setattr(verification, "verify", recheck_in_flight)
+    campaign = _campaign(approved)
+    api.call("verification.start", {"operationId": "verify-1", "repo": str(approved.repo), "base": approved.base,
+                                    "revision": approved.base, "proofCampaigns": [campaign]})
+    assert started.wait(60)
+    docker.listed = b"c1\n"
+    assert api.call("verification.cancel", {"operationId": "verify-1"})["status"] == "cancel_requested"
+    release.set()
+    assert wait_operation(api, "verify-1")["status"] == "incomplete"
+    assert ("ps", "-aq", "--filter", f"label={proof_checker.OPERATION_LABEL}=verify-1") in docker.calls
+    assert ("kill", "c1") in docker.calls
+    assert not any(args[0] == "run" for args in docker.calls)
+
+
+def test_a_proof_refusal_is_synchronous_and_starts_no_operation(approved, api, lean):  # noqa: F811
+    with pytest.raises(WorkspaceError) as missing:
+        api.call("proof.check", {"operationId": "check-3", "campaignId": CAMPAIGN,
+                                 "submission": str(_submission(approved.tmp, "fee-proof"))})
+    assert missing.value.code == "not_found"
+    with pytest.raises(ValueError, match="Select distinct declared lean-comparator target IDs"):
+        api.call("proof.prepare", _prepare_params(approved, "prep-3", approved.tmp / "task", targets=["unknown"]))
+    with pytest.raises(ValueError, match="must be outside"):
+        api.call("proof.prepare", _prepare_params(approved, "prep-4", approved.repo / "task"))
+    for operation_id in ("check-3", "prep-3", "prep-4"):
+        assert not (approved.state / "bridge-operations" / operation_id).exists()
 
 
 def test_system_status_reports_the_lean_image_and_a_running_build(approved, api, lean, quiet_status):  # noqa: F811

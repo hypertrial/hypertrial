@@ -404,10 +404,7 @@ def _targets(project):
     return all_targets, groups
 
 
-def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targets=None) -> dict:
-    from . import proof_checker
-
-    state = Path(state).resolve()
+def _task_out(state: Path, project, out) -> Path:
     out = Path(out).expanduser().absolute()
     resolved = out.resolve()
     for protected in (project.root.resolve(), state):
@@ -415,10 +412,10 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
             raise ValueError(
                 "Proof task directory must be outside the candidate and operator state"
             )
-    project, candidate = _fresh(state, project, candidate, approval)
-    identity = proof_checker.checker_identity()
-    all_targets, groups = _targets(project)
-    ids = [target["id"] for target in all_targets]
+    return out
+
+
+def _selected(ids, targets):
     selected = list(ids) if targets is None else targets
     if (
         not isinstance(selected, list)
@@ -427,7 +424,24 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
         or len(selected) != len(set(selected))
     ):
         raise ValueError("Select distinct declared lean-comparator target IDs")
-    selected = [item for item in ids if item in selected]
+    return [item for item in ids if item in selected]
+
+
+def prepare_refusals(state: Path, project, out: Path, targets) -> None:
+    """The refusals of prepare that need no runner, so the bridge makes them before its operation exists."""
+    _task_out(Path(state).resolve(), project, out)
+    _selected([target["id"] for target in _targets(project)[0]], targets)
+
+
+def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targets=None) -> dict:
+    from . import proof_checker
+
+    state = Path(state).resolve()
+    out = _task_out(state, project, out)
+    project, candidate = _fresh(state, project, candidate, approval)
+    identity = proof_checker.checker_identity()
+    all_targets, groups = _targets(project)
+    selected = _selected([target["id"] for target in all_targets], targets)
     with _lock(state / "proof-build.lock", blocking=False):
         for source, group in groups.items():
             audit = proof_checker.audit_approved(
@@ -659,7 +673,15 @@ def _run_attempt(path, manifest, ledger, target, solution, approved, carried, *,
     return record
 
 
+def check_refusals(state: Path, campaign_id: str, submission: Path) -> None:
+    """The refusals of check that need no runner: an invalid campaign, or a submission its targets do not admit."""
+    _, manifest = _campaign(Path(state).resolve(), campaign_id)
+    _submissions(submission, set(manifest["targets"]))
+
+
 def check(state: Path, campaign_id: str, submission: Path) -> dict:
+    from . import proof_checker
+
     state = Path(state).resolve()
     path, _ = _campaign(state, campaign_id)
     with _lock(path / "ledger.lock"):
@@ -673,11 +695,13 @@ def check(state: Path, campaign_id: str, submission: Path) -> dict:
             project, _ = _current(state, manifest)
             carried = _carried(state, path, manifest)
             for target_id, solution in solutions.items():
+                proof_checker.checkpoint()  # a cancelled check reserves no further target
                 target = targets[target_id]
                 outcome = _run_attempt(
                     path, manifest, ledger, target, solution, project.files[target["source"]], carried
                 )
-                outcomes.append({"id": target_id, **outcome})
+                # The wire target has the fixture's keys; kind only marks the ledger record.
+                outcomes.append({"id": target_id, **{key: value for key, value in outcome.items() if key != "kind"}})
         status = (
             "incomplete"
             if any(item["status"] == "incomplete" for item in outcomes)
@@ -881,22 +905,38 @@ def summary(state: Path, campaign_id: str) -> dict:
     }
 
 
+def _unreceipted(state, campaign_id):
+    """The manifest of a campaign whose receipt failed, if it still has a manifest's shape; None otherwise."""
+    try:
+        manifest = evidence.decode_json(_regular(state / "proof-campaigns" / campaign_id / "manifest.json"))
+    except (ValueError, OSError):
+        return None
+    return manifest if _manifest_shape(manifest) else None
+
+
 def summaries(
     state: Path, repo: str, base: str | None = None, revision: str | None = None
 ) -> list[dict]:
     """Campaigns of one repo (its root as prepare records it), as open or invalid.
 
-    A campaign whose manifest cannot be read names no repo, so it is skipped.
+    A campaign whose manifest is unreadable or malformed names no repo, so it is skipped.
     """
     state = Path(state).resolve()
+    root = state / "proof-campaigns"
+    if not root.is_dir():  # prepare creates it, so a state with no campaigns has none
+        return []
     listed = []
-    for name in sorted(entry.name for entry in (state / "proof-campaigns").iterdir()):
+    for name in sorted(entry.name for entry in root.iterdir()):
         if not _ID.fullmatch(name):
             continue
+        failure = None
         try:
             _, manifest = _receipted(state, name)
-        except (ValueError, OSError):
-            continue
+        except (ValueError, OSError) as exc:
+            failure = str(exc)
+            manifest = _unreceipted(state, name)
+            if manifest is None:
+                continue
         if manifest["repo"] != repo or (base is not None and manifest["base"] != base) or (
             revision is not None and manifest["revision"] != revision
         ):
@@ -908,10 +948,13 @@ def summaries(
             "targets": manifest["targets"],
             "status": "open",
         }
-        try:
-            path, _ = _campaign(state, name)
-            _ledger(path)
-        except (ValueError, OSError) as exc:
-            item.update(status="invalid", detail=str(exc))
+        if failure is not None:
+            item.update(status="invalid", detail=failure)
+        else:
+            try:
+                path, _ = _campaign(state, name)
+                _ledger(path)
+            except (ValueError, OSError) as exc:
+                item.update(status="invalid", detail=str(exc))
         listed.append(item)
     return listed

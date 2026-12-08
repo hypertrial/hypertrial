@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -43,6 +44,10 @@ OPERATION_LABEL = "org.hypertrial.mentat.proof_operation"  # names the proof ope
 _OPERATION = ContextVar("proof_operation", default=None)
 
 
+class Cancelled(BaseException):
+    """The running operation was cancelled at a checkpoint. A BaseException, so no check path records it as a verdict."""
+
+
 @contextmanager
 def operation_scope(operation_id, checkpoint):
     token = _OPERATION.set((operation_id, checkpoint))
@@ -50,6 +55,13 @@ def operation_scope(operation_id, checkpoint):
         yield
     finally:
         _OPERATION.reset(token)
+
+
+def checkpoint() -> None:
+    """Raise Cancelled once the operation on this thread is cancelled; a no-op outside an operation."""
+    current = _OPERATION.get()
+    if current is not None:
+        current[1]()
 
 
 class _Rejected(Exception):
@@ -123,11 +135,21 @@ def _unpack(stream, outputs):
     return files
 
 
+def _remove_when_cancelled(check, context, name, stop):
+    """Remove the step container while the operation is cancelled. A cancel can sweep before the container exists, so this repeats until the step ends."""
+    while not stop.wait(0.5):
+        try:
+            check()
+        except Cancelled:
+            _removed(context, name)
+
+
 def _step(image_id, argv, inputs, outputs, deadline):
     """Run argv in one fresh container that sees only `inputs`; return its exit code and the files it returned.
 
     `outputs` maps each file the step may return to its size cap. A timeout, a cancel or a refused reply
-    removes the container by name before the step is reported incomplete.
+    removes the container by name before the step is reported incomplete. A cancel while the container
+    runs raises Cancelled, so the attempt is charged and reports no verdict.
     """
     labels = {LABEL: uuid4().hex, OWNER_LABEL: str(os.getpid())}
     current = _OPERATION.get()
@@ -143,6 +165,12 @@ def _step(image_id, argv, inputs, outputs, deadline):
     with tempfile.TemporaryFile() as stdin:
         stdin.write(source_archive({path: (0o644, data) for path, data in inputs.items()}))
         stdin.seek(0)
+        stop = threading.Event()
+        watcher = None
+        if current is not None:
+            watcher = threading.Thread(target=_remove_when_cancelled, args=(current[1], context, name, stop),
+                                       daemon=True)
+            watcher.start()
         try:
             code, stream, _ = docker(
                 context, "run", "--rm", "-i", "--name", name,
@@ -161,6 +189,12 @@ def _step(image_id, argv, inputs, outputs, deadline):
         except BaseException:
             _removed(context, name)  # a cancel (SIGINT) must not leave the container running
             raise
+        finally:
+            stop.set()
+            if watcher is not None:
+                watcher.join()
+    if current is not None:
+        current[1]()  # a cancel that arrived while the container ran: the step's result is discarded
     if code:
         raise ValueError(_INCOMPLETE)
     files = _unpack(stream, outputs)

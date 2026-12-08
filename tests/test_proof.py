@@ -57,7 +57,8 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, 
                 "logs": {"audit.log": b"synthetic audit output"}, **overrides}
 
     fake = SimpleNamespace(checker_identity=lambda: identity.copy(), lean_image=lambda: identity["image_id"],
-                           audit_approved=audit_approved, check_submission=check_submission)
+                           audit_approved=audit_approved, check_submission=check_submission,
+                           checkpoint=lambda: None)
     patch.setitem(sys.modules, "mentat.proof_checker", fake)
     patch.setattr(mentat, "proof_checker", fake, raising=False)
     repo = root / "repo"
@@ -1350,3 +1351,15 @@ def test_summaries_list_the_repos_campaigns_as_open_or_invalid(campaign):
     assert listed[ident]["status"] == "open"
     assert listed[other]["status"] == "invalid"
     assert listed[other]["detail"] == "Proof task instructions failed integrity validation"
+
+
+def test_a_campaign_whose_receipt_fails_is_listed_invalid_and_an_unreadable_manifest_is_not(campaign):
+    c = campaign
+    ident, _ = c.prepare("task", targets=["first"])
+    (c.state / "proof-campaign-receipts" / ident).write_text("0" * 64)
+    assert proof.summaries(c.state, str(c.repo)) == [
+        {"campaignId": ident, "base": c.base, "revision": c.candidate.revision, "targets": ["first"],
+         "status": "invalid", "detail": "Proof campaign manifest failed integrity validation"}
+    ]
+    (c.state / "proof-campaigns" / ident / "manifest.json").write_text("not json")
+    assert proof.summaries(c.state, str(c.repo)) == []

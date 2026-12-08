@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn
@@ -106,13 +106,16 @@ def _failure(exc: Exception) -> NoReturn:
 
 
 @contextmanager
-def queue_turn(kind: str, ref: str, state: Path, label: str) -> Iterator[None]:
+def queue_turn(kind: str, ref: str, state: Path, label: str,
+               reserved: Callable[[], AbstractContextManager] = nullcontext) -> Iterator[None]:
     """Hold a CLI ticket in the per-user runner queue for the whole block, so the command waits behind queued work.
+    `reserved` is held only while the ticket is enqueued, as the bridge holds its reservation for an enqueue.
     A reaper ends this process's grandchildren if it is killed, and a clean exit tells it to kill nothing."""
     guard = reaper.start(os.getpid())
     Cancellable.tracker = guard.track
     try:
-        seq = runqueue.enqueue(kind, ref, state, label, None)
+        with reserved():
+            seq = runqueue.enqueue(kind, ref, state, label, None)
         with runqueue.turn(seq, cancelled=lambda: False):
             yield
     finally:
@@ -454,8 +457,11 @@ def prepare_proof(
     output_json: JsonOutput = False,
 ) -> None:
     """Freeze approved targets and create separate editable source tasks."""
+    from .bridge import Bridge
+
     try:
-        with queue_turn("proof", "mentat proof prepare", evidence.resolve_state(ctx.obj["state"]), str(repo.resolve())):
+        state = evidence.resolve_state(ctx.obj["state"])
+        with queue_turn("proof", "mentat proof prepare", state, str(repo.resolve()), Bridge(state).proof_reservation):
             result = service.proof_prepare(ctx.obj["state"], repo, base, rev, str(output.resolve()), targets=target)
         finish(result, output_json)
     except _USER_ERRORS as exc:
@@ -470,8 +476,11 @@ def check_proof(
     output_json: JsonOutput = False,
 ) -> None:
     """Snapshot source submissions and record an independently checked attempt."""
+    from .bridge import Bridge
+
     try:
-        with queue_turn("proof", "mentat proof check", evidence.resolve_state(ctx.obj["state"]), str(submission.resolve())):
+        state = evidence.resolve_state(ctx.obj["state"])
+        with queue_turn("proof", "mentat proof check", state, str(submission.resolve()), Bridge(state).proof_reservation):
             result = service.proof_check(ctx.obj["state"], campaign_id, str(submission.resolve()))
         finish(result, output_json)
     except _USER_ERRORS as exc:

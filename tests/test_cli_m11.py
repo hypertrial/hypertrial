@@ -7,6 +7,7 @@ import json
 from contextlib import contextmanager
 
 import pytest
+from test_bridge_runner import running
 from test_service_m11 import IMAGE, _submission, approved, lean  # noqa: F401
 from typer.testing import CliRunner
 
@@ -19,7 +20,7 @@ def queued(monkeypatch):
     turns = []
 
     @contextmanager
-    def turn(kind, ref, state, label):
+    def turn(kind, ref, state, label, reserved=None):
         turns.append((kind, label))
         yield
 
@@ -72,6 +73,19 @@ def test_check_keeps_its_exit_codes(approved, queued, lean, verdict, code):  # n
                     "--json")
     assert result.exit_code == code, result.output
     assert queued[-1][0] == "proof"
+
+
+def test_a_proof_check_is_refused_while_a_runner_operation_runs(approved, lean):  # noqa: F811
+    campaign = service.proof_prepare(approved.state, approved.repo, approved.base, approved.base,
+                                     str(approved.tmp / "task"))["campaign_id"]
+    owner = running(approved.state, "image-1", {"kind": "proof.image.build"})
+    try:
+        result = invoke(approved, "check", campaign, "--submission", str(_submission(approved.tmp, "capacity-proof")),
+                        "--json")
+    finally:
+        owner.close()
+    assert result.exit_code == 2, result.output
+    assert "Runner operation image-1 is in progress" in json.loads(result.output)["detail"]
 
 
 def test_get_and_list_print_the_service_results(approved, lean):  # noqa: F811
