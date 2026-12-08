@@ -20,6 +20,7 @@ BUDGET = 400_000  # bytes of file text in the prompt
 FILE_LIMIT = 100_000  # a larger file is named in the prompt, not inlined
 BUILD_FILES = frozenset({"Makefile", "Cargo.toml", "package.json", "pyproject.toml"})
 NO_DRAFT = "The agent returned no usable draft"
+ERROR_LIMIT = 200  # the stored draft holds at most this many errors; the last one counts the rest
 EXAMPLE = {
     "summary": "Order book coverage audit",
     "plan": [["sh", "scripts/run-suite.sh", "book"]],
@@ -227,6 +228,8 @@ def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = 
     except workspace.WorkspaceError as exc:
         raise ValueError(f"{NO_DRAFT}: {exc}") from exc
     _requirement_bounds(form)
+    if len(errors) > ERROR_LIMIT:
+        errors = [*errors[: ERROR_LIMIT - 1], f"... and {len(errors) - ERROR_LIMIT + 1} more errors"]
     tokens = sum(
         pricing.tokens(event.get("usage"))
         for event in answer["events"]

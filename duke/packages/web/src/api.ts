@@ -1,30 +1,16 @@
 import type { Snapshot, TaskDetail, TaskLogPage, TaskChanges } from '@hypertrial/contracts';
 let csrf = '';
-let pendingToken: string | null = null;
-let attemptedBootstrap = false;
+let pendingNonce: string | null = null;
+// The launch nonce is single use, so it is posted once and then dropped.
+export function setLaunchNonce(nonce: string | null) { pendingNonce = nonce; }
 export async function bootstrap() {
-  const token = new URLSearchParams(location.hash.slice(1)).get('token');
-  if (token) {
-    pendingToken = token;
-    history.replaceState(null, '', location.pathname + location.search);
-    attemptedBootstrap = false;
+  if (pendingNonce) {
+    const nonce = pendingNonce;
+    pendingNonce = null;
+    csrf = (await request<{ csrfToken: string }>('/launch', { method: 'POST', body: JSON.stringify({ nonce }) })).csrfToken;
+    return;
   }
-  const retry = attemptedBootstrap;
-  attemptedBootstrap = true;
-  if (retry) {
-    try {
-      const session = await request<{ csrfToken: string }>('/session');
-      csrf = session.csrfToken;
-      pendingToken = null;
-      return;
-    } catch (error) {
-      if (!(error instanceof RequestError) || error.status !== 401 || !pendingToken) throw error;
-    }
-  }
-  if (pendingToken) await request('/session', { method: 'POST', body: JSON.stringify({ token: pendingToken }) });
-  const session = await request<{ csrfToken: string }>('/session');
-  csrf = session.csrfToken;
-  pendingToken = null;
+  csrf = (await request<{ csrfToken: string }>('/session')).csrfToken;
 }
 export class RequestError extends Error {
   constructor(message: string, public status: number) { super(message); }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
-import { MentatError, expectedMentatPin } from '../src/bridge';
+import { MentatError, expectedMentatPin, inTreeMentat } from '../src/bridge';
 import { CodexClient } from '../src/codex';
 import { DukeService } from '../src/service';
 import { EventEmitter } from 'node:events';
@@ -16,18 +16,18 @@ const pairedBridge=(service:DukeService)=>vi.spyOn((service as any).bridge,'call
 const identityProbe=()=>`if [ "$1" = --version ]; then printf '%s' '${JSON.stringify(expectedMentatPin())}'; exit 0; fi\n`;
 function temp(){const path=mkdtempSync(join(tmpdir(),'duke-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
-function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat',launchToken:'test-launch-token'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
-async function login(req:ReturnType<typeof setup>['req']){const response=await req('/api/v1/session',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({token:'test-launch-token'})});return {cookie:response.headers.get('set-cookie')!.split(';')[0],csrf:(await response.json() as {csrfToken:string}).csrfToken};}
+function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
+async function login(server:ReturnType<typeof setup>['server'],req:ReturnType<typeof setup>['req']){const response=await req('/api/v1/launch',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({nonce:server.sessions.issueNonce()})});return {cookie:response.headers.get('set-cookie')!.split(';')[0],csrf:(await response.json() as {csrfToken:string}).csrfToken};}
 describe('local API',()=>{
-  it('requires a one-use bootstrap, exact host and CSRF on mutations',async()=>{const {server,req}=setup();try{expect((await req('/api/v1/state')).status).toBe(401);const {cookie,csrf}=await login(req);expect((await req('/api/v1/session',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({token:'test-launch-token'})})).status).toBe(401);expect((await req('/api/v1/state',{headers:{host:'localhost:4310',cookie}})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','content-type':'application/json'},body:'{}'})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'},body:'{"concurrency":3}'})).status).toBe(200);}finally{server.close();}});
-  it('registers a real repository and refuses task execution without a verified sandbox',async()=>{const repo=temp();const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'});git('init');git('config','user.name','Test');git('config','user.email','test@example.com');writeFileSync(join(repo,'file'),'fixture');git('add','file');git('commit','-m','initial');const {server,req}=setup();try{const {cookie,csrf}=await login(req);const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};const response=await req('/api/v1/projects',{method:'POST',headers,body:JSON.stringify({path:repo})});expect(response.status).toBe(201);const project=await response.json() as {id:string};const task=await req('/api/v1/tasks',{method:'POST',headers,body:JSON.stringify({projectId:project.id,title:'Example',goal:'Do work'})});expect(task.status).toBe(503);expect((await task.json() as {error:string}).error).toBeTruthy();expect(server.service.all('task')).toEqual([]);expect(git('status','--porcelain').toString()).toBe('');}finally{server.close();}});
+  it('requires a sign-in nonce, exact host and CSRF on mutations',async()=>{const {server,req}=setup();try{expect((await req('/api/v1/state')).status).toBe(401);const {cookie,csrf}=await login(server,req);expect((await req('/api/v1/launch',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({nonce:'unknown'})})).status).toBe(401);expect((await req('/api/v1/state',{headers:{host:'localhost:4310',cookie}})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','content-type':'application/json'},body:'{}'})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'},body:'{"concurrency":3}'})).status).toBe(200);}finally{server.close();}});
+  it('registers a real repository and refuses task execution without a verified sandbox',async()=>{const repo=temp();const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'},stdio:'pipe'});git('init');git('config','user.name','Test');git('config','user.email','test@example.com');writeFileSync(join(repo,'file'),'fixture');git('add','file');git('commit','-m','initial');const {server,req}=setup();try{const {cookie,csrf}=await login(server,req);const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};const response=await req('/api/v1/projects',{method:'POST',headers,body:JSON.stringify({path:repo})});expect(response.status).toBe(201);const project=await response.json() as {id:string};const task=await req('/api/v1/tasks',{method:'POST',headers,body:JSON.stringify({projectId:project.id,title:'Example',goal:'Do work'})});expect(task.status).toBe(503);expect((await task.json() as {error:string}).error).toBeTruthy();expect(server.service.all('task')).toEqual([]);expect(git('status','--porcelain').toString()).toBe('');}finally{server.close();}});
   it('authenticates readiness and rejects invalid or stale baseline scopes without saving a task',async()=>{
     const {server,req}=setup(); try {
       const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',digest,claims:[]}};
       server.service.put('project','p',project);
       vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project); pairedBridge(server.service);
       expect((await req('/api/v1/projects/p/readiness')).status).toBe(401);
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       expect(await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json()).toMatchObject({status:'blocked',base,digest});
       const baseline=(body:string)=>req('/api/v1/projects/p/baseline',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf},body});
       expect((await baseline(' \n ')).status).toBe(400);
@@ -40,12 +40,12 @@ describe('local API',()=>{
       const base='a'.repeat(40), digest='b'.repeat(64), project={id:'p',path:temp(),baseRevision:base,contract:{status:'approved',digest,claims:[]}};
       server.service.put('project','p',project); vi.spyOn(server.service as any,'refreshProject').mockResolvedValue(project);
       vi.spyOn((server.service as any).bridge,'call').mockRejectedValue(new Error('Mentat bridge is not the paired build.'));
-      const {cookie}=await login(req);
+      const {cookie}=await login(server,req);
       const body=await (await req('/api/v1/projects/p/readiness',{headers:{cookie}})).json();
       expect(body.status).toBe('blocked'); expect(body.detail).toMatch(/not the paired build/);
     } finally {server.close();}
   });
-  it('accepts only scoped doctor results and handles failed or malformed output',async()=>{
+  it.skipIf(!existsSync(inTreeMentat))('accepts only scoped doctor results and handles failed or malformed output',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
     const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
@@ -66,7 +66,7 @@ describe('local API',()=>{
       writeFileSync(bin,`#!/bin/sh\n${identityProbe()}printf broken\n`);chmodSync(bin,0o700);expect(await service.projectReadiness('p')).toMatchObject({status:'unknown'});
     } finally {service.close();}
   });
-  it('lets the active Mentat doctor clean up when Duke stops',async()=>{
+  it.skipIf(!existsSync(inTreeMentat))('lets the active Mentat doctor clean up when Duke stops',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), marker=join(dir,'signal');
     const project={id:'p',path:temp(),baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     writeFileSync(bin,`#!/usr/bin/env node
@@ -88,7 +88,7 @@ setInterval(() => {}, 1000);
       await vi.waitFor(()=>expect(readFileSync(marker,'utf8')).toBe('interrupted'));
     } finally {service.close();}
   });
-  it('does not run the doctor from a binary that is not the paired build',async()=>{
+  it.skipIf(!existsSync(inTreeMentat))('does not run the doctor from a binary that is not the paired build',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), repo=temp();
     const project={id:'p',path:repo,baseRevision:'a'.repeat(40),contract:{status:'needs-approval',digest:'b'.repeat(64),claims:[]}};
     const other={...expectedMentatPin(),packageDigest:'c'.repeat(64)};
@@ -122,7 +122,7 @@ setInterval(() => {}, 1000);
     } finally {server.close();}
   });
   it('ends event streams and releases their subscriptions when the app closes',async()=>{
-    const {server,req}=setup();const {cookie}=await login(req);
+    const {server,req}=setup();const {cookie}=await login(server,req);
     const response=await req('/api/v1/events',{headers:{cookie}});const reader=response.body!.getReader();
     try {
       expect((await reader.read()).done).toBe(false);
@@ -141,7 +141,7 @@ setInterval(() => {}, 1000);
     const mapping={schema_version:1,path:'.mentat/contract.json',claims:[{id:'active',statement:'Active',requirement_ids:['r'],gap:'Partial overlap only.',expected_outcome:{malformed:true},assumptions:'invalid'}]};
     writeFileSync(join(repo,'.mentat/project-contract-links.json'),JSON.stringify(mapping));
     writeFileSync(join(repo,'.mentat/fas.json'),JSON.stringify(fas)); git('add','.'); git('commit','-m','initial'); const base=git('rev-parse','HEAD');
-    const {server,req}=setup(); try { const {cookie}=await login(req); server.service.put('project','p',{id:'p',path:repo,baseRevision:base,contract:{claims:[{id:'active',statement:'Active',assumptions:[]}]}});
+    const {server,req}=setup(); try { const {cookie}=await login(server,req); server.service.put('project','p',{id:'p',path:repo,baseRevision:base,contract:{claims:[{id:'active',statement:'Active',assumptions:[]}]}});
       writeFileSync(join(repo,'.mentat/fas.json'),'uncommitted');
       writeFileSync(join(repo,'.mentat/project-contract-links.json'),'uncommitted');
       const response=await req(`/api/v1/projects/p/requirements?base=${base}`,{headers:{cookie}}); expect(response.status).toBe(200);
@@ -294,13 +294,79 @@ setInterval(() => {}, 1000);
 // Setup routes stand in for the paired bridge: each test answers the methods it exercises and fails on any other.
 const bridgeAnswers=(service:DukeService,answer:(method:string,params:any)=>unknown)=>vi.spyOn((service as any).bridge as {call(method:string,params:any):unknown},'call').mockImplementation(async(method:string,params:any)=>answer(method,params));
 const runnerStatus={state:'running',mounts:'unshared',resources:{cpu:4,memory:8,disk:60},versions:{colima:'0.10.3',docker:'29.5.2',buildx:'0.36.1'},detail:'Runner is running.',next:'none'};
+describe('sign-in routes',()=>{
+  const origin='http://127.0.0.1:4310';
+  const launch=(req:ReturnType<typeof setup>['req'],nonce:unknown,headers:Record<string,string>={origin,'content-type':'application/json'})=>req('/api/v1/launch',{method:'POST',headers,body:JSON.stringify({nonce})});
+  afterEach(()=>vi.useRealTimers());
+  it('exchanges a nonce once for a session',async()=>{
+    const {server,req}=setup(); try {
+      const nonce=server.sessions.issueNonce(), first=await launch(req,nonce);
+      expect(first.status).toBe(200);expect(await first.json()).toMatchObject({csrfToken:expect.any(String)});
+      expect((await launch(req,nonce)).status).toBe(401);
+      expect((await launch(req,'x'.repeat(43))).status).toBe(401);
+    } finally {server.close();}
+  });
+  it('accepts a nonce at 14.9 seconds and refuses it at 15.1 seconds',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    const {server,req}=setup(); try {
+      const start=Date.now(), early=server.sessions.issueNonce();
+      vi.setSystemTime(start+14_900);
+      expect((await launch(req,early)).status).toBe(200);
+      const late=server.sessions.issueNonce();
+      vi.setSystemTime(start+14_900+15_100);
+      expect((await launch(req,late)).status).toBe(401);
+    } finally {server.close();}
+  });
+  it('refuses another Host or Origin before the nonce is used',async()=>{
+    const {server,req}=setup(); try {
+      const nonce=server.sessions.issueNonce(), json={'content-type':'application/json'};
+      expect((await launch(req,nonce,{origin:'http://localhost:4310',...json})).status).toBe(403);
+      expect((await launch(req,nonce,json)).status).toBe(403);
+      expect((await launch(req,nonce,{host:'localhost:4310',origin,...json})).status).toBe(403);
+      expect((await launch(req,nonce,{host:'127.0.0.1:4311',origin,...json})).status).toBe(403);
+      expect((await launch(req,nonce)).status).toBe(200);
+    } finally {server.close();}
+  });
+  it('requires the CSRF token on state-changing routes',async()=>{
+    const {server,req}=setup(); try {
+      const {cookie,csrf}=await login(server,req);
+      const patch=(headers:Record<string,string>)=>req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin,'content-type':'application/json',...headers},body:'{"concurrency":3}'});
+      expect((await patch({})).status).toBe(403);
+      expect((await patch({'x-csrf-token':'wrong'})).status).toBe(403);
+      expect((await patch({'x-csrf-token':csrf})).status).toBe(200);
+    } finally {server.close();}
+  });
+  it('sets the session cookie HttpOnly, SameSite=Strict, Path=/ and a 12 hour Max-Age',async()=>{
+    const {server,req}=setup(); try {
+      const cookie=(await launch(req,server.sessions.issueNonce())).headers.get('set-cookie')!;
+      expect(cookie).toMatch(/^duke_session=[^;]+/);
+      for(const attribute of ['HttpOnly','SameSite=Strict','Path=/','Max-Age=43200']) expect(cookie).toContain(attribute);
+    } finally {server.close();}
+  });
+  it('re-sets the cookie at most once a minute while the session is used',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    const {server,req}=setup(); try {
+      const start=Date.now(), {cookie}=await login(server,req);
+      vi.setSystemTime(start+30_000);
+      expect((await req('/api/v1/state',{headers:{cookie}})).headers.get('set-cookie')).toBeNull();
+      vi.setSystemTime(start+61_000);
+      expect((await req('/api/v1/state',{headers:{cookie}})).headers.get('set-cookie')).toContain('duke_session=');
+    } finally {server.close();}
+  });
+  it('answers an unsigned GET /api/v1/session with a short message',async()=>{
+    const {server,req}=setup(); try {
+      const response=await req('/api/v1/session');
+      expect(response.status).toBe(401);expect(await response.json()).toEqual({error:'Not signed in.'});
+    } finally {server.close();}
+  });
+});
 const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus,apiKey:{set:false,last4:null},queue:{length:0}};
 describe('Setup routes',()=>{
   it('serves system status behind the session and probes the bridge at most once per five seconds',async()=>{
     const {server,req}=setup(); try {
       const answer=bridgeAnswers(server.service,method=>{if(method==='system.status')return systemStatus;throw new Error(`Unexpected ${method}`);});
       expect((await req('/api/v1/system')).status).toBe(401);
-      const {cookie}=await login(req);
+      const {cookie}=await login(server,req);
       expect(await (await req('/api/v1/system',{headers:{cookie}})).json()).toEqual(systemStatus);
       expect(await (await req('/api/v1/system',{headers:{cookie}})).json()).toEqual(systemStatus);
       expect(answer.mock.calls.filter(([method])=>method==='system.status')).toHaveLength(1);
@@ -310,7 +376,7 @@ describe('Setup routes',()=>{
     const {server,req}=setup(); try {
       const calls:[string,any][]=[];
       bridgeAnswers(server.service,(method,params)=>{calls.push([method,params]);if(method==='runner.start')return {operationId:params.operationId};if(method==='runner.stop')return runnerStatus;if(method==='operation.get')return {operationId:params.operationId,kind:'runner.start',status:'completed'};throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};
       expect((await req('/api/v1/runner/start',{method:'POST',headers,body:JSON.stringify({recreate:'yes'})})).status).toBe(400);
       const started=await req('/api/v1/runner/start',{method:'POST',headers,body:JSON.stringify({recreate:true})});
@@ -327,7 +393,7 @@ describe('Setup routes',()=>{
       server.service.put('project','p',{id:'p',path,baseRevision:base,contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
       const calls:[string,any][]=[];
       bridgeAnswers(server.service,(method,params)=>{calls.push([method,params]);if(method==='runner.image.build')return {operationId:params.operationId};if(method==='operation.get')return {operationId:params.operationId,kind:'runner.image.build',status:'completed',result:{imageId,dockerfileSha256:'d'.repeat(64),revision:base,logTail:'Successfully built'}};throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const started=await req('/api/v1/projects/p/image',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf}});
       expect(started.status).toBe(202);
       const {operationId}=await started.json() as {operationId:string};
@@ -368,7 +434,7 @@ describe('Setup routes',()=>{
   it('refuses Setup mutations without the CSRF token or from another origin',async()=>{
     const {server,req}=setup(); try {
       const answer=bridgeAnswers(server.service,()=>{throw new Error('Mentat must not be reached.');});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       for(const path of ['/api/v1/runner/start','/api/v1/runner/stop','/api/v1/projects/p/image']) {
         expect((await req(path,{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310'}})).status).toBe(403);
         expect((await req(path,{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf}})).status).toBe(403);
@@ -380,7 +446,7 @@ describe('Setup routes',()=>{
     const {server,req}=setup(); try {
       const bad='11111111-1111-4111-8111-111111111111', other='22222222-2222-4222-8222-222222222222';
       bridgeAnswers(server.service,(method,params)=>{if(method==='operation.get'&&params.operationId===bad)return {operationId:bad,kind:'runner.start',status:'banana'};if(method==='operation.get'&&params.operationId===other)return {operationId:other,kind:'verification.start',status:'running'};throw new Error(`Unexpected ${method}`);});
-      const {cookie}=await login(req);
+      const {cookie}=await login(server,req);
       const incomplete=await (await req(`/api/v1/operations/${bad}`,{headers:{cookie}})).json() as {status:string;error:string};
       expect(incomplete).toMatchObject({operationId:bad,status:'incomplete'});expect(incomplete.error).toContain('invalid operation receipt');
       expect((await req(`/api/v1/operations/${other}`,{headers:{cookie}})).status).toBe(404);
@@ -421,7 +487,7 @@ describe('Setup routes',()=>{
   });
   it('stores and reads only the current settings keys',async()=>{
     const {server,req}=setup(); try {
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'};
       expect((await req('/api/v1/settings',{method:'PATCH',headers,body:JSON.stringify({runner:'host'})})).status).toBe(400);
       expect((await req('/api/v1/settings',{method:'PATCH',headers,body:JSON.stringify({theme:'dark'})})).status).toBe(200);
@@ -447,7 +513,7 @@ describe('S1 exchange routes',()=>{
   it('requires the session, CSRF and an exact origin on every S1 route',async()=>{
     const {server,req}=setup(); try {
       withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       for(const [path,body] of mutations){
         expect((await req(path,{method:'POST',headers:{origin,'content-type':'application/json'},body})).status,path).toBe(401);
         expect((await req(path,{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body})).status,path).toBe(403);
@@ -460,7 +526,7 @@ describe('S1 exchange routes',()=>{
   it('bounds the body of every S1 mutation',async()=>{
     const {server,req}=setup(); try {
       withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'}, pad='x'.repeat(70000);
       expect((await req('/api/v1/projects/p/workspace',{method:'POST',headers:{...headers,'content-length':'70000'},body:JSON.stringify({template:'rust',pad})})).status).toBe(413);
       expect((await req('/api/v1/projects/p/workspace',{method:'POST',headers,body:JSON.stringify({template:'rust',pad})})).status).toBe(413);
@@ -473,7 +539,7 @@ describe('S1 exchange routes',()=>{
   it('rejects malformed S1 bodies and path IDs before Mentat is called',async()=>{
     const {server,req}=setup(); try {
       withProject(server.service); const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
       const post=(path:string,value:unknown)=>req(path,{method:'POST',headers,body:JSON.stringify(value)});
       expect((await post('/api/v1/projects/p/workspace',{template:'go'})).status).toBe(400);
@@ -509,7 +575,7 @@ describe('S1 exchange routes',()=>{
         if(method==='audit.get')return queued(params.auditId);
         if(method==='decision.prepare')return {token:'t'.repeat(32),kind:'scope.approval',subject:{workspaceId,copy:`/copies/${workspaceId}`,revision:'c'.repeat(40),scopeDigest:'1'.repeat(64),fasDigest:'2'.repeat(64),workspaceDigest:'3'.repeat(64),imageId:`sha256:${'c'.repeat(64)}`},subjectDigest:'4'.repeat(64),choice:'approve',detail:'Review this scope.',artifacts:[{path:'.mentat/fas.json',content:'{}'}],expiresAt:'2099-01-01T00:00:00Z'};
         throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
       const workspace=await req('/api/v1/projects/p/workspace',{method:'POST',headers,body:JSON.stringify({template:'rust'})});
       expect(workspace.status).toBe(202);
@@ -538,7 +604,7 @@ describe('S1 exchange routes',()=>{
         if(method==='operation.get'&&kinds.get(params.operationId)==='scope.dryRun')return {operationId:params.operationId,kind:'scope.dryRun',status:'completed',result:{workspaceId,subjectDigest:'4'.repeat(64),passed:2,failed:0,incomplete:0}};
         if(method==='scope.save')return {status:'saved',scopeDigest:'1'.repeat(64),revision:'c'.repeat(40),committed:true,fas:{records:7,areas:6},subjectDigest:'4'.repeat(64)};
         throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
       const draft=await req(`/api/v1/workspaces/${workspaceId}/scope/draft`,{method:'POST',headers});
       expect(draft.status).toBe(202);
@@ -559,7 +625,7 @@ describe('S1 exchange routes',()=>{
     const {server,req}=setup(); try {
       withProject(server.service);
       bridgeAnswers(server.service,()=>{throw new MentatError('An audit is running.','conflict');});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf};
       for(const path of ['scope/draft','scope/dry-run']){
         const response=await req(`/api/v1/workspaces/${workspaceId}/${path}`,{method:'POST',headers});
@@ -574,7 +640,7 @@ describe('S1 exchange routes',()=>{
         if(method==='audit.get')throw new MentatError('Audit was not found.','not_found');
         if(method==='audit.start')throw new MentatError('Audit ID is already used.','conflict');
         throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const missing=await req(`/api/v1/audits/${auditId}`,{headers:{cookie}});
       expect(missing.status).toBe(404);
       expect(await missing.json()).toEqual({error:'Audit was not found.'});
@@ -590,7 +656,7 @@ describe('H2 run routes',()=>{
         if(method==='audit.log')return {text:'08:11:04Z phase preflight\n',next:27,size:27,done:true};
         if(method==='queue.list')return {entries:[{position:1,kind:'audit',ref:auditId,label:'/repo-copy',local:true,running:true,createdAt:'2026-12-07T09:30:00+00:00'}]};
         throw new Error(`Unexpected ${method}`);});
-      const {cookie}=await login(req);
+      const {cookie}=await login(server,req);
       expect((await req(`/api/v1/audits/${auditId}/log?after=1210`,{headers:{cookie}})).status).toBe(200);
       expect(call).toHaveBeenLastCalledWith('audit.log',{auditId,after:1210});
       expect(await (await req(`/api/v1/audits/${auditId}/log`,{headers:{cookie}})).json()).toEqual({text:'08:11:04Z phase preflight\n',next:27,size:27,done:true});
@@ -607,7 +673,7 @@ describe('H2 run routes',()=>{
         if(method==='settings.setApiKey')return {set:true,last4:'0001'};
         if(method==='settings.clearApiKey')return {set:false,last4:null};
         throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
       expect((await req('/api/v1/settings/api-key',{method:'PUT',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf,'content-type':'application/json'},body:JSON.stringify({key})})).status).toBe(403);
       const set=await req('/api/v1/settings/api-key',{method:'PUT',headers,body:JSON.stringify({key})});
@@ -628,7 +694,7 @@ describe('H2 run routes',()=>{
   it('publishes audit and queue notifications as named events and drops malformed ones',async()=>{
     const {server,req}=setup(); const decoder=new TextDecoder(); let reader:ReadableStreamDefaultReader<Uint8Array>|undefined;
     try {
-      const {cookie}=await login(req);
+      const {cookie}=await login(server,req);
       const response=await req('/api/v1/events',{headers:{cookie}}); reader=response.body!.getReader();
       const bridge=(server.service as unknown as {bridge:EventEmitter}).bridge;
       bridge.emit('audit.updated',{auditId,workspaceId,status:'running',progressBytes:12,logBytes:34});

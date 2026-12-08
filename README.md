@@ -20,27 +20,22 @@ This repository holds Mentat at the root and Duke, the presentation app, in [`du
 
 ## Install
 
-Install Hypertrial Mentat v0.1.2 from GitHub with Python 3.12 and uv. The
-distribution is `hypertrial-mentat` and provides the `mentat` command.
-[Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+On Apple Silicon macOS 13 or newer, with the Xcode Command Line Tools installed,
+run this from a clean checkout of this repository.
 
 ```sh
-uv tool install --python 3.12 \
-  'hypertrial-mentat @ git+https://github.com/hypertrial/mentat.git@v0.1.2'
-export PATH="$(uv tool dir --bin):$PATH"
-mentat --version
+scripts/install
 ```
 
-For the walkthroughs, clone the same tag to get the example scripts.
+The installer fetches the pinned tools and builds Mentat and Duke from this
+commit. It adds **Duke** to `~/Applications` and the Dock. Click it to open the
+workspace. The installed files live under `~/Library/Application Support/Hypertrial`.
 
-```sh
-git clone --branch v0.1.2 https://github.com/hypertrial/mentat.git
-cd mentat
-```
-
-If your internal Hypertrial Mentat install used the old `mentat` distribution
-name, remove that tool with `uv tool uninstall mentat` first. Verify the new
-contract digest and reapprove it when the verifier fingerprint changes.
+Where `<root>` is that directory and `<sha>` is the `pairSha` in `<root>/config.json`,
+the `mentat` command is `<root>/env/<sha>/src/.venv/bin/mentat`. The commands
+below run `mentat`, so use that path in its place. Pass
+`--state <root>/data/assurance` to read the evidence Duke shows. The walkthroughs
+set their own `--state`.
 
 The v0.1.2 release checks target Linux x86-64 and Apple Silicon macOS. Docker is
 the only behavior-check runner, so start it with `mentat runner start` first. The
