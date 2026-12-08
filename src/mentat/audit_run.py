@@ -557,6 +557,8 @@ def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.Owne
         overlay = {}
         if context["carried"] is not None:
             source = _directory(state, context["carried"]["fromAudit"]) / "reviewed"
+            if evidence.read_json(source / "manifest.json").get("version") != 2:  # a version 1 carry holds observations
+                return None
             for item in context["carried"]["files"]:
                 if not _carried(item["path"]) or _SHA256.fullmatch(item["sha256"]) is None:
                     return None
@@ -574,29 +576,42 @@ def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.Owne
         return None
 
 
-def _carry(path: Path, repo: Path, checkpoint: str) -> bool:
-    """Copy the checkpoint's FAS and the specs it cites into reviewed/, each named by its sha256, then the manifest. The
-    copy is staged in reviewed.partial and renamed once whole, so reviewed/ is never partial. A refusal writes nothing
-    and returns False; the run's status does not change."""
+def _mapping(row: dict, ids: set[str]) -> dict:
+    """A checkpoint surface as a carried row: a mapped row keeps the base requirements it names, and every other row, or a
+    mapped row that names none of them, is unexamined. Observations are never carried."""
+    kept = [rid for rid in row.get("requirement_ids", []) if rid in ids] if row.get("status") == "mapped" else []
+    return {"path": row["path"], "status": "mapped" if kept else "unexamined", "requirement_ids": kept}
+
+
+def _carry(path: Path, repo: Path, base: str, checkpoint: str) -> bool:
+    """Copy the checkpoint's file mappings, with the requirements and specs of the base revision, into reviewed/, each
+    file named by its sha256, then the manifest. The FAS is rebuilt here, so claims, notes and other observations are never
+    carried. The copy is staged in reviewed.partial and renamed once whole, so reviewed/ is never partial. A refusal writes
+    nothing and returns False; the run's status does not change."""
     try:
+        approved = canonical.decode_json(gitio.read_file(repo, base, _FAS))
         fas = canonical.decode_json(gitio.read_file(repo, checkpoint, _FAS))
-        names = {_FAS, *(item["spec_path"] for item in [*fas["requirements"], *fas["claims"]] if "spec_path" in item)}
-        if len(names) > _CARRY_FILES or not all(_carried(name) for name in names):
-            return False
-        files = {name: gitio.read_file(repo, checkpoint, name) for name in sorted(names)}
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        names = {item["spec_path"] for item in approved["requirements"]}
+        if _FAS in names or len(names) + 1 > _CARRY_FILES or not all(_carried(name) for name in names):
+            return False  # _FAS is rebuilt from the checkpoint, so a base spec may not be it
+        ids = {item["id"] for item in approved["requirements"]}
+        reviewed = {"schema_version": 1, "requirements": approved["requirements"], "claims": [],
+                    "surfaces": [_mapping(row, ids) for row in fas["surfaces"]]}
+        files = {_FAS: canonical.json_bytes(reviewed),
+                 **{name: gitio.read_file(repo, base, name) for name in sorted(names)}}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
         return False
     if any(len(content) > _CARRY_BYTES for content in files.values()):
         return False
     entries = [{"path": name, "sha256": canonical.digest(content), "bytes": len(content)}
-               for name, content in files.items()]
+               for name, content in sorted(files.items())]
     staging = path / "reviewed.partial"
     try:
         staging.mkdir(mode=0o700)
         for entry in entries:
             evidence.write_record(staging / entry["sha256"], files[entry["path"]])
         evidence.write_record(staging / "manifest.json",
-                              canonical.json_bytes({"version": 1, "checkpoint": checkpoint, "files": entries}))
+                              canonical.json_bytes({"version": 2, "checkpoint": checkpoint, "files": entries}))
         staging.rename(path / "reviewed")
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
@@ -654,7 +669,7 @@ def _audit(state: Path, path: Path, receipt: dict, progress: Progress) -> tuple[
             if composition["checkpoint"] is not None:
                 # shortcut: local_command.run has returned, so a retention prune in the gap loses the carry (reviewed false);
                 # carry inside local_command, before its run is pruned, to close it.
-                fields["reviewed"] = _carry(path, run / "repo", composition["checkpoint"])
+                fields["reviewed"] = _carry(path, run / "repo", composition["snapshot_revision"], composition["checkpoint"])
             return "completed", code, fields
         return "failed", 2, {"error": "Composition does not match the approved scope"}
     return "failed", 2, {"error": "The audit did not complete; see the run log"}

@@ -709,12 +709,13 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 ```
 - `suggestions` holds the latest `rule.decision` of `againOf` for each rule, where its choice is `suggest`. `feedback` is its reason.
 - `answers` holds the latest `intent.answers` entry for each `questionId` over all completed members of the campaign. `auditId` names the run it was given on.
-- `carried` comes from the newest member with `reviewed/manifest.json`, and is null when there is none. Run 1 has empty lists and `carried: null`.
+- `carried` comes from the newest member with a version 2 `reviewed/manifest.json`, and is null when there is none. Run 1 has empty lists and `carried: null`.
 - The parent builds the file from Mentat's journal. The audit child never reads the journal.
 
-**Reviewed FAS carry-forward.** When a run completes and its composition has a checkpoint, the child copies the checkpoint's requirements into `reviewed/`. The copy is `reviewed/manifest.json`, which is `{version:1, checkpoint, files:[{path, sha256, bytes}]}`, plus one file per path, named by its sha256.
-- The paths are `.mentat/fas.json` and every distinct `spec_path` of that FAS's requirements and claims. Each `spec_path` matches `openspec/specs/[^/]+/spec\.md`, the `notes_path` grammar.
-- At most 32 files, and each at most 1,000,000 bytes, which is the committed-file read limit of `gitio`.
+**Reviewed FAS carry-forward.** When a run completes and its composition has a checkpoint, the child copies the checkpoint's file mappings into `reviewed/`. The copy is `reviewed/manifest.json`, which is `{version:2, checkpoint, files:[{path, sha256, bytes}]}`, plus one file per path, named by its sha256. Only mappings are carried, never observations; see `local-audit-mapping-carry.md`.
+- The requirements and the specs they cite are read from the run's base revision (`composition.snapshot_revision`). `.mentat/fas.json` is rebuilt from them: the base requirements unchanged, `claims` empty, and the checkpoint's surfaces. A surface keeps its `mapped` status and the requirement IDs that are in the base; every other surface, and any mapped surface with no base ID left, is `unexamined` with no IDs. Notes are dropped.
+- The paths are `.mentat/fas.json` and every distinct `spec_path` of the base FAS's requirements. Each `spec_path` matches `openspec/specs/[^/]+/spec\.md`, the `notes_path` grammar.
+- At most 32 files including the FAS, and each at most 1,000,000 bytes, which is the committed-file read limit of `gitio`.
 - Every path must be a safe relative path (`safe_relative_path`) that matches the grammar above, or nothing is carried.
 - The copy is staged in `reviewed.partial/` and renamed to `reviewed/` only when every file and the manifest are written, so `reviewed/` is never partial.
 - On any refusal, nothing is written, the receipt gets `reviewed: false`, and the run's status does not change.
@@ -763,7 +764,7 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 - `stop` is the first stop rule that applies, or null.
 - `again.from` is the `auditId` of the latest completed run, or null when there is none. `again.allowed` follows the Run Again rule above.
 - `again.detail` is present when Run Again is not allowed and a completed run exists. It is the message of the first failing condition in the `audit.start` table.
-- `again.carries` is present only when allowed. `suggestions` and `answers` are the counts in the owner context. `fasFrom` is the `auditId` of the newest member with `reviewed/`, or null.
+- `again.carries` is present only when allowed. `suggestions` and `answers` are the counts in the owner context. `fasFrom` is the `auditId` of the newest member with a version 2 `reviewed/`, or null.
 
 ### CLI parity (H3)
 
@@ -818,7 +819,7 @@ STATE/cohorts/<cohortId>/files/<sha256>           applied bytes: workspace.json,
 
 Where the applied files come from:
 - `config` is the bytes of `.mentat/workspace.json` at the approved revision of the source copy (`gitio.read_file`).
-- `fas` is the newest member of the approved scope's campaign that has `reviewed/manifest.json` (the H3 rule). Its files are copied from `audits/<aid>/reviewed/`.
+- `fas` is the newest member of the approved scope's campaign that has a version 2 `reviewed/manifest.json` (the H3 rule). A version 1 manifest is ignored. Its files are copied from `audits/<aid>/reviewed/`.
 - If no member has one, `fas` is the approved FAS and the `notes_path` spec at the approved revision, with origin `approved`.
 
 **Case subject.** This is a cohort audit's `receipt.subject`:
@@ -939,7 +940,7 @@ audits/<aid>/{receipt.json, owner-context.json, composition.json, audit-scope.js
    - For each bundled audit, `sha256(audit-scope.json)`, `composition.scope_digest` and `receipt.subject.scopeDigest` are equal.
    - `owner-context.json` hashes to `ownerContextDigest`.
    - Every carried or applied file exists at its bundle path with its sha256. The applied config is one of them.
-   - The FAS a run used is the `.mentat/fas.json` of its carried files (campaign) or of its applied files (cohort), or the approved `fas.json` when there is none. It must match the `reviewed/` file of the audit the run names (`carried.fromAudit`, or the cohort's `applied.fas.fromAudit`), or the approved `fas.json`. For a cohort case it must also equal `subject.fasDigest`.
+   - The FAS a run used is the `.mentat/fas.json` of its carried files (campaign) or of its applied files (cohort), or the approved `fas.json` when there is none. It must match the `reviewed/` file of the audit the run names (`carried.fromAudit`, or the cohort's `applied.fas.fromAudit`), or the approved `fas.json`. For a cohort case it must also equal `subject.fasDigest`. The manifest version is not checked, so bundles with version 1 or version 2 reviewed manifests both verify.
    - Every receipt's `imageId` equals the approved one.
    - Every receipt has `owner-context.json`, except a cohort's `applied.fas.fromAudit` provenance member, which has only its receipt and `reviewed/`.
    - For a cohort case, the owner context's `applied` equals `cohort.json`'s `applied.config.sha256` and `applied.files`.

@@ -101,11 +101,14 @@ def admit(state: Path, wid: str, campaign: str, again_of: str | None) -> int:
 
 
 def newest_reviewed(state: Path, wid: str, campaign: str) -> dict | None:
-    """The newest member's reviewed FAS as a carried record {fromAudit, checkpoint, files}, or None when no member has one."""
+    """The newest member's version 2 reviewed FAS mappings as a carried record {fromAudit, checkpoint, files}, or None when
+    no member has one. Version 1 manifests are skipped."""
     for item in reversed(_members(state, wid, campaign)):
         manifest = Path(state) / "audits" / item["auditId"] / "reviewed" / "manifest.json"
         if manifest.is_file():
             body = evidence.read_json(manifest)
+            if body.get("version") != 2:  # version 1 carried the whole checkpoint FAS; it is not carried again
+                continue
             return {"fromAudit": item["auditId"], "checkpoint": body["checkpoint"],
                     "files": [{"path": file["path"], "sha256": file["sha256"]} for file in body["files"]]}
     return None

@@ -183,6 +183,14 @@ def test_a_campaign_bundle_verifies_in_a_fresh_state_directory(campaign, tmp_pat
     assert not any(name.endswith(("run.log", "progress.jsonl")) or "/repo/" in name for name in names)
 
 
+def test_a_bundle_with_a_version_1_reviewed_manifest_still_verifies(campaign, tmp_path):
+    state, _, cid = campaign
+    manifest = state / "audits" / AGAIN / "reviewed" / "manifest.json"
+    manifest.write_bytes(json_bytes({**evidence.read_json(manifest), "version": 1}))
+    report = evidence_bundle.verify(bundle(state, "campaign", cid, tmp_path))
+    assert report["status"] == "pass", report
+
+
 def test_a_cohort_bundle_verifies_in_a_fresh_state_directory(cohort, tmp_path):
     state, cid = cohort
     result = evidence_bundle.export(state, "cohort", cid, tmp_path / "bundle")
