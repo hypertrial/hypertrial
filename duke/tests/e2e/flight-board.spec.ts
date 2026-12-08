@@ -132,6 +132,7 @@ async function liveFixture(page: Page, initialStatus: string) {
       onmessage: (() => void) | null = null;
       onerror: (() => void) | null = null;
       constructor() { (window as any).__fixtureEvents = this; queueMicrotask(() => this.onopen?.()); }
+      addEventListener() {}
       close() {}
     }
     (window as any).EventSource = FakeEvents;
