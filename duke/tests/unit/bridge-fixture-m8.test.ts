@@ -36,7 +36,7 @@ describe('M8 bridge fixture', () => {
   it('validates the evidence export request shapes and results', () => {
     expect(() => evidenceExportParamsSchema.parse(examples.evidenceExportCampaignRequest.params)).not.toThrow();
     expect(() => validateBridgeResult('evidence.export', examples.evidenceExportCohortResult)).not.toThrow();
-    expect(() => validateBridgeResult('evidence.export', { path: '/Users/example/exports/run', runId: RUN_ID })).not.toThrow();
+    expect(() => validateBridgeResult('evidence.export', examples.evidenceExportRunResult)).not.toThrow();
   });
   it('validates evidence verify results', () => {
     expect(() => validateBridgeResult('evidence.verify', examples.evidenceVerifyPass)).not.toThrow();
@@ -95,7 +95,8 @@ describe('M8 bridge strictness', () => {
     expect(evidenceExportParamsSchema.safeParse({ runId: RUN_ID, campaignId: CAMPAIGN_ID, out }).success).toBe(false);
     expect(evidenceExportParamsSchema.safeParse({ campaignId: CAMPAIGN_ID, repo: '/Users/example/repo', out }).success).toBe(false);
     expect(evidenceExportParamsSchema.safeParse({ cohortId: COHORT_ID, out: 'exports/cohort' }).success).toBe(false);
-    expect(evidenceExportParamsSchema.safeParse({ runId: RUN_ID, out, repo: '/Users/example/repo' }).success).toBe(true);
+    expect(evidenceExportParamsSchema.safeParse({ runId: RUN_ID, out, repo: '/Users/example/repo' }).success).toBe(false);
+    expect(evidenceExportParamsSchema.safeParse({ runId: RUN_ID, out }).success).toBe(true);
   });
   it('refuses an evidence export result whose kind does not match its id', () => {
     expect(() => validateBridgeResult('evidence.export', { ...examples.evidenceExportCohortResult, kind: 'campaign' })).toThrow();

@@ -814,7 +814,7 @@ describe('M8 cohort and export routes',()=>{
   const examples=JSON.parse(readFileSync(fileURLToPath(new URL('../../../../tests/fixtures/duke-bridge-v2.json',import.meta.url)),'utf8')).examples;
   const cohortBody={cohortId,workspaceId,folder:examples.cohortImportRequest.params.folder};
   const headersFor=(cookie:string,csrf:string)=>({cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'});
-  const mutations:[string,string][]=[['/api/v1/cohorts',JSON.stringify(cohortBody)],[`/api/v1/cohorts/${cohortId}/start`,JSON.stringify({backend:'codex'})],['/api/v1/exports',JSON.stringify({cohortId})]];
+  const mutations:[string,string][]=[['/api/v1/cohorts',JSON.stringify(cohortBody)],[`/api/v1/cohorts/${cohortId}/start`,JSON.stringify({backend:'codex'})],['/api/v1/exports',JSON.stringify({cohortId})],['/api/v1/tasks/task/export','']];
   it('requires the session, CSRF and an exact origin on every M8 route',async()=>{
     const {server,req}=setup(); try {
       const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
@@ -916,6 +916,33 @@ describe('M8 cohort and export routes',()=>{
       const refused=await req('/api/v1/exports',{method:'POST',headers,body:JSON.stringify({campaignId})});
       expect(refused.status).toBe(409);
       expect(await refused.json()).toEqual({error:'The campaign has no audits yet'});
+    } finally {server.close();}
+  });
+  it('exports a task run as a verified bundle, and refuses a task with no evidence',async()=>{
+    const dataDir=realpathSync(temp()), {server,req}=setup(dataDir); try {
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='evidence.export'){mkdirSync(params.out);writeFileSync(join(params.out,'manifest.json'),'{}');return {...examples.evidenceExportRunResult,path:params.out};}
+        if(method==='evidence.verify')return examples.evidenceVerifyRunPass;
+        if(method==='queue.list')return {entries:[]};
+        throw new Error(`Unexpected ${method}`);});
+      await vi.waitFor(()=>expect(call).toHaveBeenCalledWith('queue.list'));
+      server.service.put('task','task',{id:'task',status:'review',assurance:{runId:examples.evidenceExportRunResult.id}});
+      server.service.put('task','bare',{id:'bare',status:'review',assurance:{}});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf);
+      const exported=await req('/api/v1/tasks/task/export',{method:'POST',headers});
+      expect(exported.status).toBe(200);
+      const {downloadUrl,verify}=await exported.json() as {downloadUrl:string;verify:unknown};
+      const exportId=downloadUrl.split('/').pop()!;
+      expect(downloadUrl).toBe(`/api/v1/downloads/${exportId}`);
+      expect(verify).toEqual(examples.evidenceVerifyRunPass);
+      expect(call).toHaveBeenCalledWith('evidence.export',{runId:examples.evidenceExportRunResult.id,out:join(dataDir,'exports',exportId)});
+      expect(call).toHaveBeenLastCalledWith('evidence.verify',{path:join(dataDir,'exports',exportId)});
+      expect(execFileSync('/usr/bin/tar',['-tf',join(dataDir,'exports',`${exportId}.tar`)]).toString().split('\n')).toContain('./manifest.json');
+      expect((await req(downloadUrl,{headers:{cookie}})).status).toBe(200);
+      const bare=await req('/api/v1/tasks/bare/export',{method:'POST',headers});
+      expect(bare.status).toBe(409);
+      expect(await bare.json()).toEqual({error:'No evidence exists for this task.'});
     } finally {server.close();}
   });
 });

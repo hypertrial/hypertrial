@@ -592,6 +592,18 @@ export class DukeService {
     } catch { /* Invalid output or a failed scope refresh cannot establish readiness. */ }
     return result('unknown', 'Mentat returned an invalid or stale readiness result.');
   }
+  // M10 contract review: the change since the newest earlier approval. A base or digest that moves during the call is a conflict.
+  async contractChanges(projectId: string) {
+    const project = this.project(projectId);
+    const result = validateBridgeResult('spec.check', await this.bridge.call('spec.check', { repo: project.path, base: project.baseRevision, against: 'approved' }));
+    const current = this.project(projectId);
+    if (current.baseRevision !== project.baseRevision || current.contract.digest !== project.contract.digest) throw new ServiceError('The project contract changed. Load the changes again.', 409);
+    return { base: result.base, contractDigest: result.contract_digest, delta: result.delta };
+  }
+  async openspecDraft(projectId: string) {
+    const project = this.project(projectId);
+    return validateBridgeResult('spec.importOpenspec', await this.bridge.call('spec.importOpenspec', { repo: project.path, base: project.baseRevision }));
+  }
   async baseline(projectId: string, guard?: BaselineScope) {
     const project = await this.refreshProject(this.project(projectId), !!guard);
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
@@ -1141,7 +1153,7 @@ export class DukeService {
     const a = await this.evidenceReference(id, before), b = await this.evidenceReference(id, after);
     if (a.repo !== b.repo) throw new ServiceError('Runs use different repositories.', 409);
     const acrossContracts = a.ref.base !== b.ref.base || a.ref.contractDigest !== b.ref.contractDigest;
-    const result = await this.bridge.call('evidence.compareScoped', {repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
+    const result = await this.bridge.call('evidence.compare', {repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
     const currentA = await this.evidenceReference(id, before), currentB = await this.evidenceReference(id, after);
     if (JSON.stringify(currentA.ref) !== JSON.stringify(a.ref) || JSON.stringify(currentB.ref) !== JSON.stringify(b.ref) || Object.entries(a.ref).some(([key,value]) => result.before?.[key] !== value) || Object.entries(b.ref).some(([key,value]) => result.after?.[key] !== value)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
     return result;
@@ -1155,9 +1167,9 @@ export class DukeService {
     if (JSON.stringify(currentA.ref) !== JSON.stringify(a.ref) || JSON.stringify(currentB.ref) !== JSON.stringify(b.ref)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
     return {before:a.ref, after:b.ref, diff};
   }
-  async export(id: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence exists for this task.', 409); const exportId = randomUUID(); const parent = join(this.dataDir, 'exports'); mkdirSync(parent, { recursive: true, mode: 0o700 }); const result = await this.bridge.call('evidence.export', { runId: task.assurance.runId, out: join(parent, exportId) }); return { exportId, path: result.path }; }
+  async exportTaskEvidence(id: string) { const runId = this.task(id).assurance.runId; if (!runId) throw new ServiceError('No evidence exists for this task.', 409); return this.exportEvidence({ runId }); }
   // The bundle is written to a new directory that the server names, then verified where it was written (M8).
-  async exportEvidence(input: { campaignId: string } | { cohortId: string }) {
+  async exportEvidence(input: { runId: string } | { campaignId: string } | { cohortId: string }) {
     const exportId = randomUUID(), parent = join(this.dataDir, 'exports');
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     const exported = validateBridgeResult('evidence.export', await this.bridge.call('evidence.export', { ...input, out: join(parent, exportId) }));
@@ -1165,17 +1177,6 @@ export class DukeService {
     if (exported.path !== join(parent, exportId)) throw new Error('Mentat wrote the evidence bundle outside the export directory.');
     const verify = validateBridgeResult('evidence.verify', await this.bridge.call('evidence.verify', { path: exported.path }));
     return { exportId, path: exported.path, verify };
-  }
-  async compare(id: string, before: string, expectedAfter?: string) {
-    const after = this.task(id).assurance.runId;
-    if (!after || (expectedAfter && after !== expectedAfter)) throw new ServiceError('The comparison run changed. Select the current evidence again.', 409);
-    const first = await this.evidenceReference(id, before), second = await this.evidenceReference(id, after);
-    if (first.repo !== second.repo || first.ref.base !== second.ref.base || first.ref.contractDigest !== second.ref.contractDigest) throw new ServiceError('Legacy comparison requires matching recorded scope.', 409);
-    const result = await this.bridge.call('evidence.compare', { before, after });
-    const currentFirst = await this.evidenceReference(id, before), currentSecond = await this.evidenceReference(id, after);
-    if (this.task(id).assurance.runId !== after || JSON.stringify(currentFirst.ref) !== JSON.stringify(first.ref) || JSON.stringify(currentSecond.ref) !== JSON.stringify(second.ref) || result.before?.run_id !== before || result.after?.run_id !== after) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
-    const side = (value: any) => ({runId:typeof value?.run_id === 'string' ? value.run_id : '', status:typeof value?.status === 'string' ? value.status : 'unavailable'});
-    return {before:side(result.before),after:side(result.after),claims:Array.isArray(result.claims) ? result.claims.map((claim: any) => ({id:claim.id, checks:Array.isArray(claim.checks) ? claim.checks.map((check: any) => ({id:check.id,kind:check.kind,before:check.before?.status ?? 'unavailable',after:check.after?.status ?? 'unavailable'})) : []})) : []};
   }
   close() { if (this.closed) return; this.closed = true; for (const child of this.readinessProcesses) if (!child.killed) child.kill('SIGINT'); if (this.refreshTimer) clearTimeout(this.refreshTimer); if (this.queueTimer) clearTimeout(this.queueTimer); for (const timer of this.polling.values()) clearTimeout(timer); for (const client of this.active.values()) client.close(); this.bridge.close(); if (this.get<{nonce:string}>('runtime','owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime','owner'); this.db.close(); }
 }

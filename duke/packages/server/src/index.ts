@@ -108,6 +108,8 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  });
  app.post('/api/v1/tasks',async c=>c.json(await service.createTask(await body(c,createTaskSchema)),201));
  app.get('/api/v1/projects/:id/requirements',async c=>c.json(await service.requirements(c.req.param('id'),c.req.query('base'))));
+ app.get('/api/v1/projects/:id/contract/changes',async c=>c.json(await service.contractChanges(c.req.param('id'))));
+ app.get('/api/v1/projects/:id/openspec',async c=>c.json(await service.openspecDraft(c.req.param('id'))));
  app.get('/api/v1/tasks/:id/evidence',async c=>c.json(await service.evidence(c.req.param('id'))));
  app.get('/api/v1/tasks/:id/log',async c=>{const raw=c.req.query('limit');if(raw !== undefined && (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw)))) throw new ServiceError('Provide a valid page limit.');return c.json(await service.logPage(c.req.param('id'),c.req.query('before'),raw === undefined ? undefined : Number(raw)));});
  app.get('/api/v1/tasks/:id/changes',async c=>c.json(await service.changes(c.req.param('id'),c.req.query('revision'))));
@@ -123,12 +125,11 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/decisions/prepare',async c=>c.json(await service.prepareDecision(await body<DecisionPrepareInput>(c,decisionPrepareSchema))));
  app.post('/api/v1/decisions/commit',async c=>{const input=await body<{requestId:string;token:string}>(c,decisionCommitSchema);return c.json(await service.commitDecision(input.requestId,input.token));});
  app.post('/api/v1/decisions/reconcile',async c=>{const input=await body<{requestId:string}>(c,decisionReconcileSchema);return c.json(await service.reconcileDecision(input.requestId));});
- app.post('/api/v1/tasks/:id/export',async c=>{const result=await service.export(c.req.param('id'));return c.json({downloadUrl:await publishExport(result.exportId,result.path)});});
+ app.post('/api/v1/tasks/:id/export',async c=>{const result=await service.exportTaskEvidence(c.req.param('id'));return c.json({downloadUrl:await publishExport(result.exportId,result.path),verify:result.verify});});
  app.get('/api/v1/downloads/:id',async c=>{const file=downloads.get(c.req.param('id'));if(!file)return c.json({error:'Export not found. Prepare it again.'},404);return new Response(await readFile(file),{headers:{'Content-Type':'application/x-tar','Content-Disposition':`attachment; filename="hypertrial-evidence-${c.req.param('id')}.tar"`,'X-Content-Type-Options':'nosniff'}});});
  app.get('/api/v1/tasks/:id/evidence/inspect',async c=>{const run=c.req.query('run');if(!run||!/^[a-f0-9]{32}$/.test(run))throw new ServiceError('Provide a saved run ID.');return c.json(await service.inspectEvidence(c.req.param('id'),run));});
  app.get('/api/v1/tasks/:id/evidence/compare',async c=>{const before=c.req.query('before'),after=c.req.query('after');if(!before||!after||!/^[a-f0-9]{32}$/.test(before)||!/^[a-f0-9]{32}$/.test(after))throw new ServiceError('Provide saved run IDs.');return c.json(await service.compareEvidence(c.req.param('id'),before,after));});
  app.get('/api/v1/tasks/:id/evidence/diff',async c=>{const before=c.req.query('before'),after=c.req.query('after');if(!before||!after||!/^[a-f0-9]{32}$/.test(before)||!/^[a-f0-9]{32}$/.test(after))throw new ServiceError('Provide saved run IDs.');return c.json(await service.evidenceDiff(c.req.param('id'),before,after));});
- app.get('/api/v1/tasks/:id/compare',async c=>{const before=c.req.query('run'), after=c.req.query('against');if(!before||!/^[a-f0-9]{32}$/.test(before)||(after!==undefined&&!/^[a-f0-9]{32}$/.test(after)))throw new ServiceError('Provide saved run IDs.');return c.json(await service.compare(c.req.param('id'),before,after));});
  app.post('/api/v1/projects/:id/workspace',async c=>c.json(await service.createWorkspace(c.req.param('id'),(await body<{template:Parameters<typeof service.createWorkspace>[1]}>(c,workspaceCreateParamsSchema.pick({template:true}))).template),202));
  app.get('/api/v1/projects/:id/workspace',async c=>c.json(await service.listWorkspaces(c.req.param('id'))));
  app.get('/api/v1/workspaces/:id/scope',async c=>c.json(await service.getWorkspaceScope(workspaceParam(c))));
