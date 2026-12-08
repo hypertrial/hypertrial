@@ -29,6 +29,9 @@
     "proof.check",
     "proof.get",
     "proof.list",
+    "claims.render",
+    "claims.check",
+    "claims.publish",
     "decision.prepare",
     "decision.commit",
     "decision.get",
@@ -56,6 +59,8 @@
     "queue.list",
     "settings.setApiKey",
     "settings.clearApiKey",
+    "settings.setNotionToken",
+    "settings.clearNotionToken",
     "autonomy.init",
     "autonomy.run",
     "autonomy.resume",
@@ -1479,6 +1484,80 @@
         "set": false,
         "last4": null,
         "error": "macOS Keychain access failed (security exited 1); unlock your login keychain"
+      },
+      "queue": {
+        "length": 0
+      }
+    },
+    "claimsRenderRequest": {
+      "id": 63,
+      "method": "claims.render",
+      "params": {
+        "repo": "/Users/example/application",
+        "base": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1"
+      }
+    },
+    "claimsRenderResult": {
+      "base": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1",
+      "digest": "6ec1d0cf64d0a35e39856da107e319f47b59793d4e68faa510c76baa03001cb4",
+      "claims": 2,
+      "inSync": true,
+      "markdown": "# Claims Spec\n\nGenerated from `contract.json`. Edit the contract and regenerate.\n\n## offers.capacity-proof\n\nAccepted offers never exceed the listed capacity.\n\n## offers.fee-proof\n\nEach fee equals the listed rate applied to the accepted amount.\n"
+    },
+    "claimsCheckRequest": {
+      "id": 64,
+      "method": "claims.check",
+      "params": {
+        "operationId": "claims-check-1",
+        "repo": "/Users/example/application",
+        "base": "9e0b5d7a1c3f2e4b8d6a0c9f7e1b3d52a8c4f6e1",
+        "notion": "https://www.notion.so/Claims-Spec-3a1f0c5e9b7d4e2a8f6c1b0d9e8a7f65"
+      }
+    },
+    "claimsResultStale": {
+      "local": "pass",
+      "notion": "violation",
+      "pageId": "3a1f0c5e-9b7d-4e2a-8f6c-1b0d9e8a7f65",
+      "detail": "Notion Claims Spec is missing or stale"
+    },
+    "claimsResultInSync": {
+      "local": "pass",
+      "notion": "pass",
+      "pageId": "3a1f0c5e-9b7d-4e2a-8f6c-1b0d9e8a7f65",
+      "detail": "Notion Claims Spec is in sync"
+    },
+    "claimsResultLocalStale": {
+      "local": "violation",
+      "notion": null,
+      "pageId": "3a1f0c5e-9b7d-4e2a-8f6c-1b0d9e8a7f65",
+      "detail": "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it."
+    },
+    "claimsTokenUnsetError": {
+      "id": 64,
+      "error": {
+        "code": "invalid_request",
+        "message": "Set the Notion token in Setup"
+      }
+    },
+    "notionTokenSet": {
+      "set": true,
+      "last4": "Q7vX"
+    },
+    "notionTokenCleared": {
+      "set": false,
+      "last4": null
+    },
+    "notionTokenInvalidError": {
+      "id": 65,
+      "error": {
+        "code": "invalid_request",
+        "message": "The token must be ntn_ or secret_ followed by 20 to 200 letters or digits"
+      }
+    },
+    "systemStatusWithNotionToken": {
+      "notionToken": {
+        "set": true,
+        "last4": "Q7vX"
       },
       "queue": {
         "length": 0

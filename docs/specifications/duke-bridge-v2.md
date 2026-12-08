@@ -1333,3 +1333,73 @@ Every bridge method has a CLI command that calls the same service function. The 
 - Every M11 example is a wire value. The fixture's `methods` equals `METHODS`, and includes `proof.image.build`, `proof.prepare`, `proof.check`, `proof.get` and `proof.list`.
 - The examples are `leanImageBuilt`, `systemStatusLean`, `proofPrepareRequest`, `proofPrepared`, `proofCheckAccepted`, `proofCheckRejected`, `proofGet`, `proofList` and `verificationStartWithProofs`.
 - The proof examples follow one campaign. `proofCheckAccepted` accepts `offers.capacity-proof`, `proofCheckRejected` rejects `offers.fee-proof`, and `proofGet` shows both latest attempts.
+
+## M12 amendment: Claims Spec in Duke and the Notion token in the Keychain
+
+This amendment makes the Claims Spec a bridge surface and moves the Notion token into the macOS Keychain for milestone M12. Duke can render the Claims Spec for a project's committed base, check it against a Notion page and publish it there. It is normative. It supersedes the `MENTAT_NOTION_TOKEN` environment variable, which is no longer read. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in H2. Duke's routes are in `duke/docs/interfaces.md` (M12 section).
+
+### Methods (M12)
+
+Params are strict. `base` on every `claims.*` method must match `^([0-9a-f]{40}|[0-9a-f]{64})$`. `notion` is a Notion page URL or ID of at most 2048 characters, parsed as the CLI parses it. Each refusal writes nothing.
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `claims.render` (new; sync, read-only) | `repo`, `base` | `{base, digest, claims, inSync, markdown}`. `digest` is the sha256 of the rendered bytes, `claims` is the claim count, and `inSync` says whether the committed `.mentat/claims.md` at `base` equals the rendering. | `invalid_request`: no contract at base, invalid contract, bad base |
+| `claims.check` (new; operation) | `operationId`, `repo`, `base`, `notion` | `{operationId}`. The completed snapshot's `result` is a claims result (below). | Checked synchronously at start, each `invalid_request`: bad base or page; "Set the Notion token in Setup" when it is unset (status only, the value is not read) |
+| `claims.publish` (new; operation) | `operationId`, `repo`, `base`, `notion` | the same as `claims.check` | the same as `claims.check` |
+| `settings.setNotionToken` (new) | `token` | `{set:true, last4}` | `invalid_request`: "The token must be ntn_ or secret_ followed by 20 to 200 letters or digits" (never echoes it). `internal` when `security` fails. |
+| `settings.clearNotionToken` (new) | none | `{set:false, last4:null}` | Idempotent |
+| `system.status` (amended) | none | adds `notionToken:{set, last4}` | none |
+
+### Claims result (M12)
+
+`operation.get` returns this as `result` for both claims kinds:
+```
+{local: "pass"|"violation", notion: "pass"|"violation"|null, pageId, detail}
+```
+- `pageId` is the normalized page ID, a UUID.
+- `detail` is "Notion Claims Spec is in sync" or "Notion Claims Spec is missing or stale" when Notion was checked. It is "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it." when `local` is `violation`.
+- When `local` is `violation`, Notion is not contacted and `notion` is `null`.
+- `claims.publish` writes only when `local` is `pass` and Notion is stale. It reads the page back and returns `notion:"pass"`. A page already in sync is left unchanged.
+- Notion failures complete the operation as `failed`, with the existing sanitized messages (for example "Notion API returned HTTP 404; check page access or retry later"). These messages never contain the token.
+
+### Operations (M12)
+
+- `claims.check` and `claims.publish` reuse `operation.get` and `operation.updated`. `kind` is the method name.
+- **Operation binding:** `{kind, state, repo, base, pageId}`. The page ID is normalized. Replaying the same `operationId` with the same binding returns the existing operation. A different binding is refused with `invalid_request`.
+- Claims kinds skip the runner exclusion (D6). They make no runner or queue calls.
+- Receipts hold no token.
+
+### Notifications (M12)
+
+`operation.updated` as today. No new notification kinds.
+
+### Token (M12)
+
+- The token is stored in the macOS Keychain, set and cleared as the OpenAI key is. Only `{set, last4}` leaves Mentat.
+- The token is never in argv, logs, receipts, SQLite or a Duke response, including an error. `settings.setNotionToken` takes it once and returns `{set, last4}`.
+- A claims start with the token unset is refused before any Notion request. The token is read once per claims operation.
+
+### CLI parity (M12)
+
+| Command | Service or bridge |
+| --- | --- |
+| `mentat claims render --repo R [--base B] [--json]` | Without `--base`, writes `.mentat/claims.md` in the working tree, as today. With `--base`, `claims_render` / `claims.render`, and writes nothing. |
+| `mentat claims check --repo R [--base B] [--notion N] [--json]` | Without `--notion`, the local check only, with no token read. With `--notion`, `claims_sync` with `publish` false / `claims.check`. Exit codes are unchanged. |
+| `mentat claims publish --repo R --base B --notion N [--json]` | `claims_sync` with `publish` true / `claims.publish` |
+| `mentat settings notion-token set` | `set_secret("notion")` / `settings.setNotionToken`. The value is read with a hidden prompt on a TTY, or from one stdin line, never from argv. |
+| `mentat settings notion-token clear` | `clear_secret("notion")` / `settings.clearNotionToken` |
+| `mentat settings notion-token status` | `secret_status("notion")` / `system.status` |
+
+`mentat settings api-key` is unchanged.
+
+### Supersedes (M12)
+
+- The `MENTAT_NOTION_TOKEN` environment variable and its "set MENTAT_NOTION_TOKEN" error are removed. The Notion token comes only from the Keychain.
+- The Claims Spec is no longer CLI only. `claims.render`, `claims.check` and `claims.publish` are bridge methods, and Duke reaches them through the routes in `duke/docs/interfaces.md`.
+
+### Verification (M12)
+
+- Every M12 example is a wire value. The fixture's `methods` equals `METHODS`, and includes `claims.render`, `claims.check`, `claims.publish`, `settings.setNotionToken` and `settings.clearNotionToken`.
+- The examples are `claimsRenderRequest`, `claimsRenderResult`, `claimsCheckRequest`, `claimsResultStale`, `claimsResultInSync`, `claimsResultLocalStale`, `claimsTokenUnsetError`, `notionTokenSet`, `notionTokenCleared`, `notionTokenInvalidError` and `systemStatusWithNotionToken`.
+- `claimsRenderResult.digest` is the sha256 of its `markdown`. Its `markdown` is a short example, not a render of a real contract.
