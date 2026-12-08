@@ -217,7 +217,7 @@ def _check_rows(scope: AuditScope, records: list, base: str, head: str, session_
     return "", {}
 
 
-def _native_result(
+def native_result(
     row: dict | None, *, base: str, head: str, witness: Witness | None,
 ) -> str:
     if not row or row.get("base") != base or row.get("head") != head:
@@ -309,7 +309,7 @@ def composition_report(
         if missing_dependencies:
             gaps.append({"unestablished_dependencies": missing_dependencies})
         checks = [
-            {"command": command, "status": _native_result(
+            {"command": command, "status": native_result(
                 rows.get(command), base=base, head=head,
                 witness=item.witness if item.witness and item.witness.command == command else None,
             ) if isinstance(head, str) else "incomplete"}

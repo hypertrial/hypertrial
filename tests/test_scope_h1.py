@@ -107,8 +107,6 @@ def test_source_citation_is_the_verbatim_line_at_source_head(tmp_path):
     [
         pytest.param(CONTRACT, {"area": "bogus"}, "area", id="bad-area"),
         pytest.param(CONTRACT, {"origin": "guessed"}, "origin", id="bad-origin"),
-        pytest.param(CONTRACT, {"statement": "   "}, "statement", id="blank-statement"),
-        pytest.param(CONTRACT, {"statement": "x" * 1001}, "statement", id="long-statement"),
         pytest.param(CONTRACT, {"id": GIVEN_ID}, "obligation", id="id-of-an-obligation"),
         pytest.param(CONTRACT, {"source": "docs/missing.md"}, "tracked", id="untracked-source"),
         pytest.param(
@@ -155,6 +153,12 @@ def test_duplicate_requirement_ids_are_invalid(tmp_path):
         pytest.param([owner(extra=1)], id="unknown-key"),
         pytest.param([{"area": "functional", "statement": "x"}], id="missing-origin"),
         pytest.param([owner(id=7)], id="non-string-id"),
+        pytest.param([owner(id="22222222-2222-4222-8222-22222222222A")], id="uppercase-id"),
+        pytest.param([owner(id="22222222222242228222222222222222")], id="unhyphenated-id"),
+        pytest.param([owner(statement="   ")], id="blank-statement"),
+        pytest.param([owner(statement="x" * 1001)], id="long-statement"),
+        pytest.param([owner(statement="\U0001F600" * 501)], id="astral-statement-over-1000-units"),
+        pytest.param([owner(source="x" * 4097, area="functional")], id="long-source"),
         pytest.param([owner()] * 65, id="too-many"),
     ],
 )
@@ -351,3 +355,69 @@ def test_get_reports_requirements_of_the_saved_form(tmp_path):
 
     assert got["status"] == "saved" and got["requirements"] == normalised["requirements"]
     assert got["dryRun"] == {"status": "none"} and got["changes"] == {"draft": None}
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda m: m["components"][0].update(id="bad id"), id="component-id"),
+        pytest.param(lambda m: m["components"][0].update(paths="src/engine.rs"), id="component-paths-not-a-list"),
+        pytest.param(lambda m: m["components"][0].update(paths=[]), id="component-paths-empty"),
+        pytest.param(lambda m: m["components"][0].update(extra=1), id="component-unknown-key"),
+        pytest.param(lambda m: m["obligations"][0].pop("id"), id="obligation-without-id"),
+        pytest.param(lambda m: m["obligations"][0].update(statement="   "), id="obligation-blank-statement"),
+        pytest.param(lambda m: m["obligations"][0].update(requirement_id=GIVEN_ID.upper()), id="obligation-uuid"),
+        pytest.param(lambda m: m["obligations"][0].update(assumptions=[1]), id="obligation-assumption-type"),
+        pytest.param(lambda m: m.update(version=2), id="version"),
+        pytest.param(lambda m: m.update(notes_path="docs/notes.md"), id="notes-path"),
+        pytest.param(lambda m: m.update(source_revision="a" * 40), id="source-revision"),
+        pytest.param(
+            lambda m: m["obligations"][0].update(witness={"command": PLAN[0], "exit_code": 0, "stdout_line": "FAILED"}),
+            id="witness-exit-zero",
+        ),
+        pytest.param(
+            lambda m: m["obligations"][0].update(witness={"command": PLAN[0], "exit_code": 1, "stdout_line": "a\nb"}),
+            id="witness-two-lines",
+        ),
+    ],
+)
+def test_manifest_outside_the_contract_is_an_invalid_request(tmp_path, edit):
+    state, wid, copy = make_workspace(tmp_path)
+    before = (git(copy, "rev-parse", "HEAD"), tree_digest(state))
+    document = manifest()
+    edit(document)
+
+    with pytest.raises(workspace.WorkspaceError) as error:
+        scope.save(state, wid, form(manifest=document))
+
+    assert error.value.code == "invalid_request"
+    assert (git(copy, "rev-parse", "HEAD"), tree_digest(state)) == before
+
+
+def test_source_added_after_the_copy_was_made_is_a_validation_error(tmp_path):
+    state, wid, copy = make_workspace(tmp_path)
+    (copy / "docs" / "notes.md").write_text(NONFUNCTIONAL + "\n")
+    git(copy, "add", "docs/notes.md")
+    git(copy, "commit", "-m", "add a source")
+
+    result = scope.save(state, wid, form(requirements=[owner(source="docs/notes.md")]))
+
+    assert result["status"] == "invalid"
+    assert any("missing Git file: docs/notes.md" in error for error in result["errors"]), result["errors"]
+
+
+def test_statement_lengths_count_utf16_code_units(tmp_path):
+    state, wid, _ = make_workspace(tmp_path)
+
+    normalised, errors = scope.validate_form(state, wid, form(requirements=[owner(statement="\U0001F600" * 500)]))
+
+    assert errors == [] and len(normalised["requirements"]) == 1
+
+
+def test_diff_skips_items_without_a_string_id():
+    before = {"requirements": [5, {"id": 3, "statement": "x"}, {"id": "R1", "statement": "a"}]}
+    after = {"requirements": [{"id": "R1", "statement": "b"}]}
+
+    assert scope.diff(before, after) == [
+        {"path": "requirements/R1/statement", "before": "a", "after": "b"}
+    ]

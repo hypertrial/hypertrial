@@ -149,6 +149,20 @@ def scope_form(**changes) -> dict:
 
 GOOD = json.dumps(scope_form())
 REQUIREMENT_BAD_AREA = {"area": "bogus", "statement": "Orders persist.", "origin": "intended"}
+UPPER_ID = "22222222-2222-4222-8222-22222222222A"
+ASTRAL = "\U0001F600"
+
+
+def requirement(**changes) -> dict:
+    return {"area": "functional", "statement": "Orders persist.", "origin": "intended", **changes}
+
+
+def with_witness(exit_code: int) -> dict:
+    form = scope_form()
+    form["manifest"]["obligations"][0]["witness"] = {
+        "command": PLAN[0], "exit_code": exit_code, "stdout_line": "FAILED XCHG-001"
+    }
+    return form
 
 ANSWERS = [
     pytest.param(succeeded([]), id="no change"),
@@ -161,6 +175,15 @@ ANSWERS = [
     pytest.param(
         succeeded([write(json.dumps(scope_form(requirements=[REQUIREMENT_BAD_AREA])))]),
         id="requirement area outside the schema",
+    ),
+    pytest.param(succeeded([write(json.dumps(with_witness(0)))]), id="witness exit code 0"),
+    pytest.param(
+        succeeded([write(json.dumps(scope_form(requirements=[requirement(id=UPPER_ID)])))]),
+        id="uppercase requirement id",
+    ),
+    pytest.param(
+        succeeded([write(json.dumps(scope_form(requirements=[requirement(statement=ASTRAL * 501)])))]),
+        id="astral statement over 1000 UTF-16 units",
     ),
     pytest.param(
         {
@@ -330,3 +353,36 @@ def test_dirty_copy_is_refused_before_the_agent_runs(tmp_path):
 
     assert caught.value.code == "invalid_request"
     assert agent.calls == []
+
+
+class MovingAgent(FakeAgent):
+    """Commits to the copy while it answers, as a concurrent change to HEAD would."""
+
+    def run(self, repo, job, output_dir, *, timeout_seconds):
+        (repo / "src" / "engine.rs").write_text("fn moved() {}\n")
+        git(repo, "commit", "-qam", "move HEAD")
+        return super().run(repo, job, output_dir, timeout_seconds=timeout_seconds)
+
+
+def test_head_moving_during_the_draft_keeps_the_previous_draft(tmp_path):
+    state, wid, _ = make_workspace(tmp_path)
+    scope_draft.run(state, wid, "op-good", agent=FakeAgent(succeeded([write(GOOD)])))
+    before = scope.draft(state, wid)
+
+    with pytest.raises(workspace.WorkspaceError, match="The copy changed while the draft ran; draft again"):
+        scope_draft.run(state, wid, "op-moved", agent=MovingAgent(succeeded([write(GOOD)])))
+
+    assert scope.draft(state, wid) == before
+
+
+def test_large_path_list_counts_against_the_budget(tmp_path):
+    extra = {f"src/{'n' * 150}{number:04}.rs": "fn n() {}\n" for number in range(3000)}
+    state, wid, copy = make_workspace(tmp_path, extra)
+    head = workspace.get(state, wid)["head"]
+
+    text = scope_draft.prompt(copy, head)
+
+    assert len(text.encode()) < scope_draft.BUDGET + 10_000
+    assert "... and " in text and " more not listed" in text
+    assert "=== docs/contract.md ===" not in text
+    assert "src/engine.rs (over the 400,000-byte budget)" not in text  # the count replaces the names

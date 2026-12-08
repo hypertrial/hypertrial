@@ -27,22 +27,30 @@ from .autonomy_spec_scope import AREAS, FAS_PATH, validate_specification
 COMMIT = "Approve-ready audit scope"
 STALE = "The copy changed since this scope was saved. Save the scope again."
 FORM_KEYS = frozenset({"summary", "plan", "manifest", "requirements"})
+MANIFEST_KEYS = frozenset({"version", "notes_path", "components", "obligations"})
+COMPONENT_KEYS = frozenset({"id", "paths"})
+OBLIGATION_KEYS = frozenset({"id", "statement", "source", "components", "depends_on", "assumptions", "checks"})
+OBLIGATION_OPTIONAL = frozenset({"requirement_id", "witness"})
+WITNESS_KEYS = frozenset({"command", "exit_code", "stdout_line"})
 REQUIREMENT_KEYS = frozenset({"id", "area", "statement", "origin", "source"})
 ORIGINS = ("intended", "observed", "inferred", "uncertain")
 MAX_REQUIREMENTS = 64
+# The contract's label and notes_path patterns (duke/packages/contracts/src/index.ts).
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+NOTES = re.compile(r"openspec/specs/[^/]+/spec\.md")
 
 
 def _invalid(message: str) -> workspace.WorkspaceError:
     return workspace.WorkspaceError("invalid_request", message)
 
 
-def _scope_path(state: Path, wid: str) -> Path:
+def scope_path(state: Path, wid: str) -> Path:
     # workspace.record_path refuses a malformed workspace ID before a path is built from it.
     return workspace.record_path(state, wid).with_name("scope.json")
 
 
 def _wdir(state: Path, wid: str) -> Path:
-    return _scope_path(state, wid).parent
+    return scope_path(state, wid).parent
 
 
 def _record_path(state: Path, wid: str, folder: str, digest: str) -> Path:
@@ -87,7 +95,7 @@ def _counts(fas: dict) -> dict:
     }
 
 
-def _load(path: Path, copy: Path, head: str, plan: list) -> AuditScope:
+def load(path: Path, copy: Path, head: str, plan: list) -> AuditScope:
     return load_scope(path, source=head, paths=tracked_files(copy, head), commands=plan)
 
 
@@ -106,45 +114,138 @@ def _candidate(wid: str, manifest: dict, head: str) -> dict:
     return candidate
 
 
+def units(text: str) -> int:
+    """The length of text in UTF-16 code units, which is how Duke's schema (JavaScript) measures a string."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _text(value: object, high: int | None = None) -> bool:
+    return isinstance(value, str) and value != "" and (high is None or units(value) <= high)
+
+
+def _statement(value: object, high: int | None = None) -> bool:
+    return isinstance(value, str) and _text(value, high) and value.strip() != "" and "\0" not in value
+
+
+def _str(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _label(value: object) -> bool:
+    return isinstance(value, str) and LABEL.fullmatch(value) is not None
+
+
+def _canonical_uuid(value: object) -> bool:
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _items(value: object, check, *, low: int = 0, high: int | None = None) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) >= low
+        and (high is None or len(value) <= high)
+        and all(check(item) for item in value)
+    )
+
+
+def _argv(value: object) -> bool:
+    return _items(value, _text, low=1)
+
+
+def _component(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == COMPONENT_KEYS
+        and _label(value["id"])
+        and _items(value["paths"], _text, low=1)
+    )
+
+
+def _witness(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == WITNESS_KEYS
+        and _argv(value["command"])
+        and type(value["exit_code"]) is int
+        and 1 <= value["exit_code"] <= 125
+        and _text(value["stdout_line"], 1024)
+        and value["stdout_line"].strip() != ""
+        and not re.search(r"[\r\n\0]", value["stdout_line"])
+    )
+
+
+def _obligation(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and OBLIGATION_KEYS <= set(value) <= OBLIGATION_KEYS | OBLIGATION_OPTIONAL
+        and _label(value["id"])
+        and _statement(value["statement"])
+        and _text(value["source"])
+        and _items(value["components"], _label)
+        and _items(value["depends_on"], _label)
+        and _items(value["assumptions"], _str)
+        and _items(value["checks"], _argv)
+        and ("requirement_id" not in value or _canonical_uuid(value["requirement_id"]))
+        and ("witness" not in value or _witness(value["witness"]))
+    )
+
+
+def _manifest(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == MANIFEST_KEYS
+        and type(value["version"]) is int
+        and value["version"] == 1
+        and isinstance(value["notes_path"], str)
+        and NOTES.fullmatch(value["notes_path"]) is not None
+        and _items(value["components"], _component)
+        and _items(value["obligations"], _obligation)
+    )
+
+
+def _requirement(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and {"area", "statement", "origin"} <= set(value) <= REQUIREMENT_KEYS
+        and _str(value["area"])
+        and _str(value["origin"])
+        and _statement(value["statement"], 1000)
+        and ("id" not in value or _canonical_uuid(value["id"]))
+        and ("source" not in value or _text(value["source"], 4096))
+    )
+
+
 def _shape(form: object) -> None:
-    """Refuse a form with the wrong keys or parameter types. These are invalid_request, not validation errors."""
+    """Refuse a form that Duke's scope schema would reject. These are invalid_request, not validation errors."""
     if not isinstance(form, dict) or set(form) != FORM_KEYS:
         raise _invalid("scope form must have exactly summary, plan, manifest and requirements")
-    summary, plan = form["summary"], form["plan"]
-    manifest, requirements = form["manifest"], form["requirements"]
+    summary = form["summary"]
     if (
         not isinstance(summary, str)
         or not summary.strip()
-        or len(summary) > 500
-        or re.search(r"[\r\n]", summary)
+        or units(summary) > 500
+        or re.search(r"[\r\n\0]", summary)
     ):
         raise _invalid("summary must be one line of 1 to 500 characters")
-    if not isinstance(plan, list) or not 1 <= len(plan) <= 32:
-        raise _invalid("plan must be a list of 1 to 32 check commands")
-    if (
-        not isinstance(manifest, dict)
-        or "source_revision" in manifest
-        or "notes_path" not in manifest
-    ):
+    if not _items(form["plan"], _argv, low=1, high=32):
+        raise _invalid("plan must be a list of 1 to 32 check commands, each a list of non-empty strings")
+    if not _manifest(form["manifest"]):
         raise _invalid(
-            "manifest must be an audit scope without source_revision and with notes_path"
+            "manifest must be an audit scope with version 1, notes_path, components and obligations, "
+            "and without source_revision"
         )
-    if not isinstance(requirements, list) or len(requirements) > MAX_REQUIREMENTS:
-        raise _invalid(f"requirements must be a list of at most {MAX_REQUIREMENTS} requirements")
-    for requirement in requirements:
-        if (
-            not isinstance(requirement, dict)
-            or not {"area", "statement", "origin"} <= set(requirement)
-            or not set(requirement) <= REQUIREMENT_KEYS
-            or not all(isinstance(value, str) for value in requirement.values())
-        ):
-            raise _invalid(
-                "each requirement has area, statement, origin and optionally id and source, as strings"
-            )
+    if not _items(form["requirements"], _requirement, high=MAX_REQUIREMENTS):
+        raise _invalid(
+            f"requirements must be a list of at most {MAX_REQUIREMENTS} requirements, each with area, "
+            "statement and origin and optionally id and source"
+        )
 
 
 def _requirements(wid: str, requirements: list, reserved: set) -> tuple[list[dict], list[str]]:
-    """Fill in each missing requirement id, then check area, origin, statement and id distinctness."""
+    """Fill in each missing requirement id, then check area, origin and id distinctness."""
     normalised, errors, seen = [], [], set()
     for requirement in requirements:
         statement = requirement["statement"]
@@ -168,8 +269,6 @@ def _requirements(wid: str, requirements: list, reserved: set) -> tuple[list[dic
             errors.append(f"{rid}: area must be one of {', '.join(AREAS)}")
         if item["origin"] not in ORIGINS:
             errors.append(f"{rid}: origin must be one of {', '.join(ORIGINS)}")
-        if not statement.strip() or len(statement) > 1000:
-            errors.append(f"{rid}: statement must be 1 to 1000 characters and not blank")
         normalised.append(item)
     return normalised, errors
 
@@ -178,7 +277,10 @@ def _locate(
     copy: Path, source_head: str, source: str, statement: str, label: str
 ) -> tuple[str | None, str | None]:
     """The citation location of a statement that occurs exactly once in source at source_head, or why not."""
-    _, blob, data = gitio.read_file_entry(copy, source_head, source)
+    try:
+        _, blob, data = gitio.read_file_entry(copy, source_head, source)
+    except ValueError as exc:  # a file added after source_head is missing there
+        return None, f"{label}: {exc}"
     try:
         text = data.decode()
     except UnicodeDecodeError:
@@ -401,7 +503,7 @@ def _build(state: Path, wid: str, form: dict) -> tuple[dict, list[str], dict[str
         path = Path(temp) / "scope.json"
         try:
             path.write_bytes(canonical.json_bytes(candidate))
-            scope = _load(path, copy, head, plan)
+            scope = load(path, copy, head, plan)
         except ValueError as exc:
             return normalised, [*errors, str(exc)], None
     notes_path = scope.notes_path
@@ -461,9 +563,9 @@ def _save_locked(state: Path, wid: str, form: dict) -> dict:
     if changed:
         head = workspace.git_commit(copy, COMMIT, changed)
     raw = canonical.json_bytes({**normalised["manifest"], "source_revision": head})
-    evidence.write_record(_scope_path(state, wid), raw)
-    _load(
-        _scope_path(state, wid), copy, head, form["plan"]
+    evidence.write_record(scope_path(state, wid), raw)
+    load(
+        scope_path(state, wid), copy, head, form["plan"]
     )  # the stored manifest is checked again at the new HEAD
     subject = approval_subject(state, wid)
     subject_digest = canonical.digest(canonical.json_bytes(subject))
@@ -497,7 +599,7 @@ def approval_subject(state: Path, wid: str) -> dict:
     """The exact Gate A subject for the saved scope. It refuses unless the scope is current, valid and pinned."""
     info = workspace.get(state, wid)
     copy, head = Path(info["copy"]), info["head"]
-    path = _scope_path(state, wid)
+    path = scope_path(state, wid)
     if not path.is_file():
         raise _invalid("Save the scope before approving it")
     if not info["clean"]:
@@ -508,7 +610,7 @@ def approval_subject(state: Path, wid: str) -> dict:
     if info["imageId"] is None:
         raise _invalid("The runner image is not pinned; create the workspace again")
     try:
-        _load(path, copy, head, _head_config(copy, head)["worker_checks"])
+        load(path, copy, head, _head_config(copy, head)["worker_checks"])
     except ValueError as exc:
         raise _invalid(f"The saved scope is invalid: {exc}") from exc
     return _subject(wid, info, raw)
@@ -521,7 +623,7 @@ def saved_form(state: Path, wid: str, subject_digest: str) -> dict | None:
 
 def current_form(state: Path, wid: str) -> dict | None:
     """The form saved for the current subject, or None when no scope is saved or its subject has moved on."""
-    path = _scope_path(state, wid)
+    path = scope_path(state, wid)
     if not path.is_file():
         return None
     info = workspace.get(state, wid)
@@ -550,6 +652,10 @@ def store_dry_run(state: Path, wid: str, record: dict) -> None:
     evidence.write_record(path, canonical.json_bytes(record))
 
 
+def _keyed(item: object) -> bool:
+    return isinstance(item, dict) and isinstance(item.get("id"), str)
+
+
 def diff(before: dict | None, after: dict | None) -> list[dict]:
     """The Change list from one form to another, sorted by path. A side with no form is empty."""
     old, new = before or {}, after or {}
@@ -560,8 +666,8 @@ def diff(before: dict | None, after: dict | None) -> list[dict]:
             changes.append({"path": path, "before": left, "after": right})
 
     def keyed(kind: str, left_items: list, right_items: list, whole: bool) -> None:
-        left = {item["id"]: item for item in left_items}
-        right = {item["id"]: item for item in right_items}
+        left = {item["id"]: item for item in left_items if _keyed(item)}
+        right = {item["id"]: item for item in right_items if _keyed(item)}
         for key in left.keys() | right.keys():
             a, b = left.get(key), right.get(key)
             if a is None or b is None or whole:
@@ -609,7 +715,7 @@ def get(state: Path, wid: str) -> dict:
         extra["requirements"] = saved["requirements"]
     if stored_draft is not None:
         extra["draft"] = stored_draft
-    path = _scope_path(state, wid)
+    path = scope_path(state, wid)
     if not path.is_file():
         return {"status": "empty", **extra}
     raw = path.read_bytes()

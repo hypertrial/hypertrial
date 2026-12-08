@@ -116,18 +116,28 @@ def test_prediction_follows_the_native_rule(tmp_path, result, form, predicted):
     assert obligation_verdicts(record)["XCHG-001"] == predicted
 
 
-def test_timeout_is_incomplete_with_its_reason(tmp_path):
+def test_timeout_is_incomplete_with_no_reason_and_predicted_incomplete(tmp_path):
     state, wid, _ = make_workspace(tmp_path)
 
     result, _, record = dry(state, wid, {tuple(PLAN[0]): incomplete("execution timed out"), tuple(PLAN[1]): passed()})
 
     assert result["incomplete"] == 1 and result["passed"] == 1
-    assert record["checks"][0] == {"command": PLAN[0], "status": "incomplete", "exitCode": None, "stdoutTail": "",
-                                   "reason": "execution timed out"}
+    assert record["checks"][0] == {"command": PLAN[0], "status": "incomplete", "exitCode": None, "stdoutTail": ""}
     assert obligation_verdicts(record)["XCHG-001"] == "incomplete"
 
 
-def test_first_failed_line_is_recorded_as_the_reason(tmp_path):
+def test_reason_is_the_witness_line_the_prediction_matched(tmp_path):
+    state, wid, _ = make_workspace(tmp_path)
+    stdout = "start\n" + WITNESS_LINE + "\nFAILED other case\n"
+
+    _, _, record = dry(state, wid, {tuple(PLAN[0]): failed(1, stdout), tuple(PLAN[1]): passed()}, form=witnessed())
+
+    assert record["checks"][0]["status"] == "failed"
+    assert record["checks"][0]["reason"] == WITNESS_LINE
+    assert "reason" not in record["checks"][1]
+
+
+def test_failed_line_without_a_matching_witness_is_no_reason(tmp_path):
     state, wid, _ = make_workspace(tmp_path)
     stdout = "start\nFAILED first case\nFAILED second case\n"
 
@@ -135,7 +145,7 @@ def test_first_failed_line_is_recorded_as_the_reason(tmp_path):
 
     assert record["checks"][0]["status"] == "failed"
     assert record["checks"][0]["exitCode"] == 1
-    assert record["checks"][0]["reason"] == "FAILED first case"
+    assert "reason" not in record["checks"][0]
 
 
 def test_stdout_tail_keeps_the_last_4096_characters(tmp_path):
@@ -146,6 +156,17 @@ def test_stdout_tail_keeps_the_last_4096_characters(tmp_path):
 
     assert record["checks"][0]["stdoutTail"] == stdout[-4096:]
     assert len(record["checks"][0]["stdoutTail"]) == 4096
+
+
+def test_stdout_tail_counts_utf16_code_units(tmp_path):
+    state, wid, _ = make_workspace(tmp_path)
+    stdout = "x" + "\U0001F600" * 3000  # 6001 UTF-16 code units, 3001 characters
+
+    _, _, record = dry(state, wid, {tuple(PLAN[0]): passed(stdout), tuple(PLAN[1]): passed()})
+
+    tail = record["checks"][0]["stdoutTail"]
+    assert tail == "\U0001F600" * 2048
+    assert scope.units(tail) == 4096
 
 
 def test_record_is_stored_under_the_subject_digest(tmp_path):
@@ -256,3 +277,47 @@ def test_runner_not_ready_fails_with_its_next_action(tmp_path, monkeypatch):
 
     assert error.value.next == "start_runner"
     assert worker.calls == []
+
+
+def test_approval_during_the_run_stores_nothing(tmp_path, monkeypatch):
+    state, wid, _ = make_workspace(tmp_path)
+    save(state, wid, witnessed())
+    digest = canonical.digest(canonical.json_bytes(scope.approval_subject(state, wid)))
+
+    def approve():
+        approved = [{"kind": decisions.SCOPE_APPROVAL, "subjectDigest": digest}]
+        monkeypatch.setattr(decisions, "read", lambda state: approved)
+
+    worker = FakeWorker({tuple(PLAN[0]): passed(), tuple(PLAN[1]): passed()}, on_run=approve)
+    with pytest.raises(workspace.WorkspaceError, match="approved while the dry run ran") as error:
+        scope_dry_run.run(state, wid, "op-1", worker=worker)
+
+    assert error.value.code == "conflict"
+    assert scope.dry_run(state, wid, digest) is None
+
+
+def test_bound_subject_that_moved_is_refused_before_any_command(tmp_path):
+    state, wid, _ = make_workspace(tmp_path)
+    save(state, wid, witnessed())
+    worker = FakeWorker({})
+
+    with pytest.raises(workspace.WorkspaceError, match="The scope changed during the dry run") as error:
+        scope_dry_run.run(state, wid, "op-1", subject_digest="0" * 64, worker=worker)
+
+    assert error.value.code == "invalid_request"
+    assert worker.calls == []
+
+
+def test_commands_not_started_by_the_deadline_are_incomplete(tmp_path, monkeypatch):
+    state, wid, _ = make_workspace(tmp_path)
+    save(state, wid, witnessed())
+    monkeypatch.setattr(scope_dry_run, "TOTAL_SECONDS", -1)
+    worker = FakeWorker({})
+
+    result = scope_dry_run.run(state, wid, "op-1", worker=worker)
+    record = scope.dry_run(state, wid, result["subjectDigest"])
+
+    assert worker.calls == []
+    assert result["incomplete"] == 2 and result["passed"] == 0 and result["failed"] == 0
+    assert [check["reason"] for check in record["checks"]] == ["Dry run time limit reached"] * 2
+    assert obligation_verdicts(record) == {"XCHG-001": "incomplete", "XCHG-002": "incomplete"}

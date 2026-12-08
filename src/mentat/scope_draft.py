@@ -80,10 +80,27 @@ def _sizes(copy: Path, head: str) -> dict[str, int]:
     return sizes
 
 
+def _listing(lines: list[str], room: int) -> tuple[str, int]:
+    """The lines that fit in room bytes, one per line, and the room left. Lines past the budget are counted, not named."""
+    kept = []
+    for line in lines:
+        cost = len(line.encode()) + 1
+        if cost > room:
+            break
+        kept.append(line)
+        room -= cost
+    if len(kept) < len(lines):
+        kept.append(f"... and {len(lines) - len(kept)} more not listed")
+    return "\n".join(kept), room
+
+
 def _inline(
-    copy: Path, head: str, tracked: list[str], sizes: dict[str, int]
-) -> tuple[list[tuple[str, str]], list[str]]:
-    """The text of the files that fit the budget, in priority order, and the files left out with the reason."""
+    copy: Path, head: str, tracked: list[str], sizes: dict[str, int], room: int
+) -> tuple[list[tuple[str, str]], list[str], int]:
+    """The text of the files that fit in room, in priority order, the files left out with the reason, and the room left.
+
+    A blob is read only when its size fits, so reading stops once the budget is spent.
+    """
 
     def rank(path: str) -> tuple:
         # Markdown and docs first, then build files, then other sources, smallest first.
@@ -95,11 +112,17 @@ def _inline(
             group = 2
         return (group, sizes[path] if group == 2 else 0, path)
 
-    ordered = sorted(tracked, key=rank)
-    skipped = [f"{path} (over 100 KB)" for path in ordered if sizes[path] > FILE_LIMIT]
-    shown, used = [], 0
-    readable = [path for path in ordered if sizes[path] <= FILE_LIMIT]
-    for path, data in gitio.read_files(copy, head, readable):
+    skipped, attempt = [], []
+    for path in sorted(tracked, key=rank):
+        if sizes[path] > FILE_LIMIT:
+            skipped.append(f"{path} (over 100 KB)")
+        elif sizes[path] <= room:
+            attempt.append(path)
+            room -= sizes[path]
+        else:
+            skipped.append(f"{path} (over the 400,000-byte budget)")
+    shown = []
+    for path, data in gitio.read_files(copy, head, attempt):
         if isinstance(data, ValueError):
             skipped.append(f"{path} (unreadable)")
             continue
@@ -108,18 +131,19 @@ def _inline(
         except UnicodeDecodeError:
             skipped.append(f"{path} (not UTF-8 text)")
             continue
-        if used + len(data) > BUDGET:
-            skipped.append(f"{path} (over the 400,000-byte budget)")
-            continue
-        used += len(data)
         shown.append((path, text))
-    return shown, skipped
+    return shown, skipped, room
 
 
 def prompt(copy: Path, head: str) -> str:
-    """The draft prompt: the answer format, the form and its rules, the tracked files, their text and the omissions."""
+    """The draft prompt: the answer format, the form and its rules, the tracked files, their text and the omissions.
+
+    The tracked list, the file text and the omitted names share the 400,000-byte budget.
+    """
     tracked = scope.tracked_files(copy, head)
-    shown, skipped = _inline(copy, head, tracked, _sizes(copy, head))
+    names, room = _listing(tracked, BUDGET)
+    shown, skipped, room = _inline(copy, head, tracked, _sizes(copy, head), room)
+    omitted, _ = _listing(skipped, room)
     parts = [
         f"You propose the audit scope for one repository at {head}. Mentat keeps your proposal as a draft for the "
         "Owner to review. Nothing is saved, applied or approved. You cannot run commands or read files beyond those "
@@ -134,13 +158,11 @@ def prompt(copy: Path, head: str) -> str:
         "source_revision) and requirements (at most 64). Example:\n"
         + json.dumps(EXAMPLE, indent=2),
         "Rules:\n" + "\n".join(f"{number}. {rule}" for number, rule in enumerate(RULES, 1)),
-        "Tracked files:\n" + "\n".join(tracked),
+        "Tracked files:\n" + names,
         "File text, Markdown and docs first, then build files, then other sources, smallest first:",
     ]
     parts += [f"=== {path} ===\n{text}" for path, text in shown]
-    parts.append(
-        "Files not shown:\n" + "\n".join(skipped) if skipped else "No tracked file was left out."
-    )
+    parts.append("Files not shown:\n" + omitted if skipped else "No file text was left out.")
     return "\n\n".join(parts)
 
 
@@ -167,16 +189,9 @@ def _answer_form(answer: dict) -> dict:
 
 
 def _requirement_bounds(form: dict) -> None:
-    """Area, origin and statement length are shape, so a draft with one of them out of range is not stored."""
-    for requirement in form["requirements"]:
-        statement = requirement["statement"]
-        if (
-            requirement["area"] not in AREAS
-            or requirement["origin"] not in scope.ORIGINS
-            or not statement.strip()
-            or len(statement) > 1000
-        ):
-            raise ValueError(f"{NO_DRAFT}: a requirement is outside the form schema")
+    """Area and origin are enums, so a draft with one out of range is not stored."""
+    if any(item["area"] not in AREAS or item["origin"] not in scope.ORIGINS for item in form["requirements"]):
+        raise ValueError(f"{NO_DRAFT}: a requirement is outside the form schema")
 
 
 def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = None) -> dict:
@@ -204,6 +219,8 @@ def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = 
     started = time.monotonic()
     answer = (agent or CodexAgent()).run(copy, job, output, timeout_seconds=TIMEOUT_SECONDS)
     seconds = int(time.monotonic() - started)
+    if workspace.get(state, wid)["head"] != head:  # the draft describes a copy that has moved on
+        raise workspace.WorkspaceError("conflict", "The copy changed while the draft ran; draft again")
     form = _answer_form(answer)
     try:
         normalised, errors = scope.validate_form(state, wid, form)

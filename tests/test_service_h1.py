@@ -48,6 +48,16 @@ def test_scope_get_reports_the_approved_form_and_no_changes_after_approval(tmp_p
     assert after["changes"]["approved"] == []
 
 
+def test_an_approval_without_a_saved_form_omits_approved(tmp_path, monkeypatch):
+    state, wid, _, _ = approved(tmp_path)
+    monkeypatch.setattr(scope, "saved_form", lambda state, wid, subject_digest: None)
+
+    result = service.scope_get(state, wid)
+
+    assert "approved" not in result
+    assert result["approval"]["status"] == "approved"
+
+
 def test_an_edit_after_approval_shows_in_the_approved_changes(tmp_path):
     state, wid, _, _ = approved(tmp_path)
     rid = requirement_id(wid)

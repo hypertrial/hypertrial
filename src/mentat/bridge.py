@@ -20,14 +20,14 @@ from . import (
     evidence,
     evidence_projection,
     image,
-    scope,
+    scope_dry_run,
     service,
     verification,
     worker_docker,
     workspace,
 )
 from .autonomy_runtime import codex_status
-from .canonical import decode_json, digest, json_bytes
+from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
 from .image_templates import TEMPLATES
 from .project import load_project
@@ -179,16 +179,6 @@ def _workspace_source(params, state):
     if template not in TEMPLATES:
         raise ValueError("template must be rust, python or node")
     return workspace.check_source(state, _path(params, "repo")), template
-
-
-def _dry_run_subject(state, wid):
-    """The Gate A subject digest a dry run binds. An approved subject is refused: its dry run is final."""
-    subject = scope.approval_subject(state, wid)
-    subject_digest = digest(json_bytes(subject))
-    if any(entry["kind"] == decisions.SCOPE_APPROVAL and entry["subjectDigest"] == subject_digest
-           for entry in decisions.read(state)):
-        raise workspace.WorkspaceError("conflict", "Scope is already approved; its dry run is final")
-    return subject_digest
 
 
 class Bridge:
@@ -418,8 +408,8 @@ class Bridge:
                           "revision": workspace.get(state, wid)["head"]}
         if kind == "scope.dryRun":
             wid = _string(params, "workspaceId", maximum=64)
-            return None, {"kind": kind, "state": str(state), "workspaceId": wid,
-                          "subjectDigest": _dry_run_subject(state, wid)}
+            _, subject_digest = scope_dry_run.dry_run_subject(state, wid)
+            return None, {"kind": kind, "state": str(state), "workspaceId": wid, "subjectDigest": subject_digest}
         repo = _path(params, "repo")
         revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
         return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
@@ -512,7 +502,8 @@ class Bridge:
                 result = service.scope_draft(state, scope["workspaceId"], receipt["operationId"])
                 outcome = {"status": "completed", "result": result}
             elif scope["kind"] == "scope.dryRun":
-                result = service.scope_dry_run(state, scope["workspaceId"], receipt["operationId"])
+                result = service.scope_dry_run(state, scope["workspaceId"], receipt["operationId"],
+                                               subject_digest=scope["subjectDigest"])
                 outcome = {"status": "completed", "result": result}
             else:
                 record = verification.verify(

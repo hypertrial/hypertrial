@@ -790,7 +790,8 @@ def scope_dry_run(ctx: typer.Context, wid: str, output_json: JsonOutput = False)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
-    status = "incomplete" if counts["incomplete"] else "violation" if counts["failed"] else "pass"
+    verdicts = {check["predicted"] for obligation in record["obligations"] for check in obligation["checks"]}
+    status = "incomplete" if "incomplete" in verdicts else "violation" if "violation" in verdicts else "pass"
     exit_code = {"pass": 0, "violation": 1, "incomplete": 2}[status]
     if output_json:
         _print({**counts, "status": status, "obligations": record["obligations"]})
@@ -843,6 +844,8 @@ def _form(result: dict, which: str) -> dict:
     if which == "saved":
         if result["status"] == "empty":
             raise ValueError("No scope is saved for this workspace")
+        if result["status"] == "stale" or "requirements" not in result:
+            raise ValueError("The saved scope is not current; save the scope again")
         return {key: result[key] for key in ("summary", "plan", "manifest", "requirements")}
     if which == "draft" and "draft" in result:
         return result["draft"]["form"]

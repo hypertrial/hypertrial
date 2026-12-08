@@ -576,9 +576,9 @@ def scope_draft(state: Path, wid: str, operation_id: str, *, agent: CodexAgent |
     return draft_job.run(state, wid, operation_id, agent=agent)
 
 
-def scope_dry_run(state: Path, wid: str, operation_id: str, *,
+def scope_dry_run(state: Path, wid: str, operation_id: str, *, subject_digest: str | None = None,
                   worker: worker_docker.DockerWorker | None = None) -> dict:
-    return dry_run_job.run(state, wid, operation_id, worker=worker)
+    return dry_run_job.run(state, wid, operation_id, subject_digest=subject_digest, worker=worker)
 
 
 def scope_diff(state: Path, wid: str, against: str) -> dict:
@@ -611,7 +611,8 @@ def scope_get(state: Path, wid: str) -> dict:
         result["changes"]["approved"] = None
     else:
         form = scope.saved_form(state, wid, latest["subjectDigest"])
-        result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
+        if form is not None:  # an approval made before H1 has no saved form
+            result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
         result["changes"]["approved"] = scope.diff(form, scope.current_form(state, wid))
     try:
         subject = scope.approval_subject(state, wid)

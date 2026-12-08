@@ -5,6 +5,7 @@ answer and the worker is a fake, as in test_service_s1.py. The fakes come from t
 """
 
 import json
+import subprocess
 
 import pytest
 from test_scope_draft import FakeAgent, succeeded, write
@@ -142,14 +143,49 @@ def test_scope_dry_run_json_carries_the_counts_and_obligations(saved, worker):
     assert [obligation["id"] for obligation in dry["obligations"]] == ["XCHG-001", "XCHG-002"]
 
 
-def test_scope_dry_run_exits_1_when_a_check_fails(saved, worker):
+def witnessed_manifest() -> dict:
+    """Each obligation witnessed by its own check: exit 1 with the FAILED line is a violation."""
+    form = manifest()
+    for obligation, command in zip(form["obligations"], PLAN, strict=True):
+        obligation["witness"] = {"command": command, "exit_code": 1, "stdout_line": "FAILED engine"}
+    return form
+
+
+def test_scope_dry_run_exits_1_when_every_failure_matches_its_witness(saved, worker):
     state, wid = saved
+    assert scope.save(state, wid, scope_form(manifest=witnessed_manifest()))["status"] == "saved"
     worker(FailingWorker())
 
     result = invoke(state, "scope", "dry-run", wid)
 
     assert result.exit_code == 1, result.output
     assert "Check  violation" in result.output and "failed 2" in result.output
+
+
+def test_scope_dry_run_exits_2_when_a_failure_matches_no_witness(saved, worker):
+    state, wid = saved
+    worker(FailingWorker())
+
+    result = invoke(state, "scope", "dry-run", wid)
+
+    assert result.exit_code == 2, result.output
+    assert "Check  incomplete" in result.output and "failed 2" in result.output
+
+
+def test_show_saved_form_on_a_stale_scope_is_an_error(saved):
+    state, wid = saved
+    copy = workspace.get(state, wid)["copy"]
+    subprocess.run(
+        ["git", "-C", copy, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "--allow-empty", "-qm", "move HEAD"],
+        check=True,
+    )
+
+    result = invoke(state, "scope", "show", wid, "--form", "saved")
+
+    assert result.exit_code != 0
+    assert "save the scope again" in result.output
+    assert "KeyError" not in result.output
 
 
 def test_scope_dry_run_refuses_an_unsaved_scope_with_exit_2(tmp_path, worker):
