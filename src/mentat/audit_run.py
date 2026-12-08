@@ -512,6 +512,8 @@ def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.Owne
         overlay = {}
         if context["carried"] is not None:
             source = _directory(state, context["carried"]["fromAudit"]) / "reviewed"
+            if evidence.read_json(source / "manifest.json").get("version") != 2:  # a version 1 carry holds observations
+                return None
             for item in context["carried"]["files"]:
                 if not _carried(item["path"]) or _SHA256.fullmatch(item["sha256"]) is None:
                     return None
@@ -545,8 +547,8 @@ def _carry(path: Path, repo: Path, base: str, checkpoint: str) -> bool:
         approved = canonical.decode_json(gitio.read_file(repo, base, _FAS))
         fas = canonical.decode_json(gitio.read_file(repo, checkpoint, _FAS))
         names = {item["spec_path"] for item in approved["requirements"]}
-        if len(names | {_FAS}) > _CARRY_FILES or not all(_carried(name) for name in names):
-            return False
+        if _FAS in names or len(names) + 1 > _CARRY_FILES or not all(_carried(name) for name in names):
+            return False  # _FAS is rebuilt from the checkpoint, so a base spec may not be it
         ids = {item["id"] for item in approved["requirements"]}
         reviewed = {"schema_version": 1, "requirements": approved["requirements"], "claims": [],
                     "surfaces": [_mapping(row, ids) for row in fas["surfaces"]]}

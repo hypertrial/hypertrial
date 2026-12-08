@@ -24,6 +24,8 @@ notes and the other observations are never carried.
 - Requirement revisions made during the run are not carried. The base requirements are the ones that were approved.
 - A version 1 manifest is never carried. `campaign.newest_reviewed` ignores it, so a cohort with no version 2 member falls back
   to origin `approved`. Nothing is migrated.
+- A Run Again whose carried manifest is version 1, for example one queued before this change, is refused with the owner
+  mismatch error. Its observations are never overlaid.
 
 ## Backstop
 

@@ -709,7 +709,7 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 ```
 - `suggestions` holds the latest `rule.decision` of `againOf` for each rule, where its choice is `suggest`. `feedback` is its reason.
 - `answers` holds the latest `intent.answers` entry for each `questionId` over all completed members of the campaign. `auditId` names the run it was given on.
-- `carried` comes from the newest member with `reviewed/manifest.json`, and is null when there is none. Run 1 has empty lists and `carried: null`.
+- `carried` comes from the newest member with a version 2 `reviewed/manifest.json`, and is null when there is none. Run 1 has empty lists and `carried: null`.
 - The parent builds the file from Mentat's journal. The audit child never reads the journal.
 
 **Reviewed FAS carry-forward.** When a run completes and its composition has a checkpoint, the child copies the checkpoint's file mappings into `reviewed/`. The copy is `reviewed/manifest.json`, which is `{version:2, checkpoint, files:[{path, sha256, bytes}]}`, plus one file per path, named by its sha256. Only mappings are carried, never observations; see `local-audit-mapping-carry.md`.
@@ -764,7 +764,7 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 - `stop` is the first stop rule that applies, or null.
 - `again.from` is the `auditId` of the latest completed run, or null when there is none. `again.allowed` follows the Run Again rule above.
 - `again.detail` is present when Run Again is not allowed and a completed run exists. It is the message of the first failing condition in the `audit.start` table.
-- `again.carries` is present only when allowed. `suggestions` and `answers` are the counts in the owner context. `fasFrom` is the `auditId` of the newest member with `reviewed/`, or null.
+- `again.carries` is present only when allowed. `suggestions` and `answers` are the counts in the owner context. `fasFrom` is the `auditId` of the newest member with a version 2 `reviewed/`, or null.
 
 ### CLI parity (H3)
 

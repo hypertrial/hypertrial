@@ -91,15 +91,20 @@ def _commit(repo: Path, files: dict[str, bytes]) -> str:
 
 def _checkpoint(run: Path, mode: str) -> tuple[str, str]:
     """The run's snapshot repository: a base commit whose FAS cites the spec it needs (unless the mode leaves that spec out,
-    or cites a path outside the grammar), then a checkpoint commit whose FAS adds one surface. Returns (base, checkpoint)."""
+    or cites a path outside the grammar), then a checkpoint commit that revises the requirement and the spec and maps one
+    surface. Returns (base, checkpoint)."""
     spec = "src/engine.py" if mode == "badpath" else SPEC
-    fas = {"schema_version": 1, "requirements": [{"id": REQUIREMENT, "spec_path": spec}], "claims": [], "surfaces": []}
-    files = {".mentat/fas.json": canonical.json_bytes(fas)}
+    base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
+                "requirements": [{"id": REQUIREMENT, "spec_path": spec, "statement": "original"}]}
+    files = {".mentat/fas.json": canonical.json_bytes(base_fas)}
     if mode not in ("unreviewed", "badpath"):
         files[SPEC] = b"# Engine\n"
     base = _commit(run / "repo", files)
-    fas["surfaces"] = [{"path": "src/engine.py", "status": "unexamined", "requirement_ids": []}]
-    return base, _commit(run / "repo", {".mentat/fas.json": canonical.json_bytes(fas)})
+    checkpoint_fas = {"schema_version": 1, "claims": [],
+                      "requirements": [{"id": REQUIREMENT, "spec_path": spec, "statement": "revised"}],
+                      "surfaces": [{"path": "src/engine.py", "status": "mapped", "requirement_ids": [REQUIREMENT]}]}
+    files = {".mentat/fas.json": canonical.json_bytes(checkpoint_fas), SPEC: b"# Engine\nrevised at the checkpoint\n"}
+    return base, _commit(run / "repo", files)
 
 
 def _composition(state: Path, aid: str, approved: bytes, mode: str) -> Path:

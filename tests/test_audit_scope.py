@@ -195,6 +195,19 @@ def test_a_fired_witness_beside_only_an_unmapped_path_is_a_violation(ledger, tmp
     assert (obligation["status"], obligation["checks"][0]["status"]) == ("violation", "violation")
 
 
+def test_a_fired_witness_beside_a_changed_contract_stays_incomplete(ledger, tmp_path, monkeypatch):
+    _, snapshot = ledger
+    row = snapshot["evidence"][0]["checks"][2]
+    row.update(status="failed", returncode=19)
+    row["worker_result"].update(status="failed", returncode=19, stdout=WITNESS)
+    monkeypatch.setattr(audit_scope.gitio, "read_files",
+                        lambda _repo, revision, paths: ((path, b"old" if revision == BASE else b"new") for path in paths))
+    obligation = report(ledger, tmp_path)["obligations"][2]
+    assert obligation["checks"][0]["status"] == "violation"
+    assert {"unestablished_requirement": REQUIREMENTS[2]["id"]} in obligation["gaps"]  # the changed contract
+    assert obligation["status"] == "incomplete"
+
+
 def test_a_fired_witness_beside_another_gap_stays_incomplete(ledger, tmp_path, monkeypatch):
     _, snapshot = ledger
     _fired_witness_with_source_unmapped_for_boundary(ledger, monkeypatch)
