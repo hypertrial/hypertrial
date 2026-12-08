@@ -556,7 +556,7 @@ def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple
         raw = (run / "composition.json").read_bytes()
         composition = canonical.decode_json(raw, limit=None)
         if composition["scope_digest"] == receipt["subject"]["scopeDigest"]:
-            fields = {"compositionDigest": canonical.digest(raw), "runDir": str(run)}
+            fields: dict[str, object] = {"compositionDigest": canonical.digest(raw), "runDir": str(run)}
             if composition["checkpoint"] is not None:
                 # shortcut: local_command.run has returned, so a retention prune in the gap loses the carry (reviewed false);
                 # carry inside local_command, before its run is pruned, to close it.
