@@ -34,7 +34,10 @@ from . import (
     evidence_bundle,
     evidence_projection,
     gitio,
+    image,
     keychain,
+    proof,
+    proof_checker,
     runqueue,
     scope,
     spec_review,
@@ -62,8 +65,8 @@ from .decisions import (
     SCOPE_APPROVAL,
     DecisionError,
 )
-from .gitio import git_env, verify_revision
-from .project import Project, load_project, safe_relative_path
+from .gitio import git_env, repo_root, verify_revision
+from .project import Project, load_project, safe_relative_path, snapshot
 
 MAX_MESSAGE = 1_000_000
 MAX_REVIEW = 900_000  # the most one spec_check result may be, in bytes of canonical JSON
@@ -76,6 +79,8 @@ SESSION_ID = re.compile(r"[a-f0-9]{32}")
 REQUEST_ID = re.compile(r"[A-Za-z0-9._~-]{1,128}")
 RESOURCES = ("requirements", "claims", "jobs", "findings", "decisions", "evidence", "inventory")
 PAGE_BYTES = 512 * 1024  # the bound on one autonomy.records result
+PROOF_ID = re.compile(r"[0-9a-f]{32}")
+PROOF_CAMPAIGNS = 8  # the most campaigns one verification rechecks
 ACTIVE_RUN = "An autonomy run is already active for this repository"
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId"),
@@ -1579,3 +1584,83 @@ def settings_clear_api_key() -> dict:
     except keychain.KeychainError as exc:
         raise workspace.WorkspaceError("internal", str(exc)) from exc
     return {"set": False, "last4": None}
+
+
+def lean_image_build() -> dict:
+    """Build the Mentat Lean image. Network is used only by this build."""
+    return image.build_lean()
+
+
+def lean_status() -> dict:
+    """The Lean version and the current image ID, or the next action that gets one. Reads only."""
+    version = proof_checker.LEAN_VERSION
+    try:
+        return {"version": version, "imageId": proof_checker.lean_image(), "next": "none"}
+    except colima.RunnerError as exc:
+        if exc.next == "build_lean_image":
+            return {"version": version, "imageId": None, "next": "build_lean_image"}
+        # The runner is not running, so no image can be read; install_colima is shown as starting the runner.
+        return {"version": version, "imageId": None,
+                "next": "recreate_runner" if exc.next == "recreate_runner" else "start_runner"}
+
+
+def _proof_campaign(state: Path, campaign_id) -> None:
+    """Refuse a well-formed ID that names no campaign. A malformed ID is refused by proof as invalid."""
+    if isinstance(campaign_id, str) and PROOF_ID.fullmatch(campaign_id) and not (
+            state / "proof-campaigns" / campaign_id).exists():
+        raise workspace.WorkspaceError("not_found", "Proof campaign not found")
+
+
+def proof_prepare(state: Path, repo: Path, base: str, revision: str, out: str, targets: list[str] | None = None) -> dict:
+    """Freeze the approved targets of a candidate into a new campaign and its task folder. A refusal writes nothing.
+
+    The caller holds the runner queue turn. out is an absolute path that must not exist.
+    """
+    if not isinstance(out, str) or not Path(out).is_absolute():
+        raise workspace.WorkspaceError("invalid_request", "out must be an absolute path")
+    project = load_project(repo, base)
+    state = evidence.state_directory(state, candidate_root=project.root)
+    result = proof.prepare(state, project, snapshot(project.root, revision), decision.approval(state, project),
+                           Path(out), targets=targets)
+    return {**result, "task_directory": str(Path(out))}  # the manifest's form of out
+
+
+def proof_check_refusals(state: Path, campaign_id: str, submission: str) -> None:
+    """The refusals of proof_check that need no runner, so the bridge makes them before its operation exists."""
+    state = evidence.state_directory(state, create=False)
+    _proof_campaign(state, campaign_id)
+    if not isinstance(submission, str) or not Path(submission).is_absolute():
+        raise workspace.WorkspaceError("invalid_request", "submission must be an absolute directory")
+    proof.check_refusals(state, campaign_id, Path(submission))
+
+
+def proof_check(state: Path, campaign_id: str, submission: str) -> dict:
+    """Check one submission directory against a campaign. The caller holds the runner queue turn."""
+    proof_check_refusals(state, campaign_id, submission)
+    return proof.check(evidence.state_directory(state, create=False), campaign_id, Path(submission))
+
+
+def proof_get(state: Path, campaign_id: str) -> dict:
+    state = evidence.state_directory(state, create=False)
+    _proof_campaign(state, campaign_id)
+    return proof.summary(state, campaign_id)
+
+
+def proof_list(state: Path, repo: Path, base: str | None = None, revision: str | None = None) -> dict:
+    state = evidence.state_directory(state, create=False)
+    try:
+        root = repo_root(repo)
+    except ValueError as exc:
+        raise workspace.WorkspaceError("invalid_request", "repo must be a Git repository") from exc
+    return {"campaigns": proof.summaries(state, str(root), base, revision)}
+
+
+def proof_campaign_ids(value: list[str] | None) -> list[str] | None:
+    """The proofCampaigns of a verification: none, or from 1 to 8 distinct campaign IDs."""
+    if value is None:
+        return None
+    if (not isinstance(value, list) or not 1 <= len(value) <= PROOF_CAMPAIGNS
+            or not all(isinstance(item, str) and PROOF_ID.fullmatch(item) for item in value)
+            or len(set(value)) != len(value)):
+        raise workspace.WorkspaceError("invalid_request", "proofCampaigns must be 1 to 8 distinct campaign IDs")
+    return value

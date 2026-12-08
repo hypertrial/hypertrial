@@ -9,29 +9,17 @@ scripts/verify
 
 `make help` lists the Make targets that wrap these commands. Mentat is at the root; Duke is in `duke/` with its own [AGENTS.md](duke/AGENTS.md). In a source checkout Duke runs against the Mentat built from this checkout, so there is no committed Mentat pin to update; a release records the Mentat identity in its manifest.
 
-Changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`) also require the real
-protected Linux checker gate on the dedicated local worker. Those changes are
-blocked until the Lean checker moves into the Docker runner (milestone M11).
-Other changes do not need this gate. After provisioning that worker as described in
-[the checker setup](docs/proofs.md#environment-and-contract), run this command
-inside its trusted verification environment:
-
-```sh
-scripts/verify-worker
-```
-
-`scripts/verify-docker` is required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner, then Duke's Docker integration test (`duke/tests/unit/mentat-integration.test.ts`, enabled by `DUKE_DOCKER_TESTS=1`); `scripts/verify` skips them. Run it from the checkout while the runner is running:
+`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), since the Lean checker runs in the Docker runner, and for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner, then Duke's Docker integration test (`duke/tests/unit/mentat-integration.test.ts`, enabled by `DUKE_DOCKER_TESTS=1`); `scripts/verify` skips them. Run it from the checkout while the runner is running:
 
 ```sh
 scripts/verify-docker
 ```
 
-The worker gate sets `MENTAT_REQUIRE_PROOF_CHECKER=1`, runs the real checker fixtures,
-and rejects skipped tests. The worker and release gates read pytest's structured
-test results. An absent or invalid report fails the gate, and expected failures
-retain pytest's xfail handling. For those five files, the protected Linux gate is required alongside
-the macOS `scripts/verify` run.
-If a worker or prerequisite is unavailable, record the check as incomplete and
+The Docker and release gates reject skipped tests. They read pytest's structured
+test results: an absent or invalid report fails the gate, and expected failures
+retain pytest's xfail handling. For the five checker inputs, `scripts/verify-docker`
+is required alongside the `scripts/verify` run.
+If the runner or a prerequisite is unavailable, record the check as incomplete and
 leave the PR unmerged. Include both local gate results and their exact revision
 in the PR. The full no-skip upstream replay matrix remains a pre-release gate.
 
@@ -39,7 +27,7 @@ in the PR. The full no-skip upstream replay matrix remains a pre-release gate.
 
 The gate also lints with ruff's bugbear (`B`) and pyupgrade (`UP`) groups and type-checks `src/mentat` with pyright in basic mode (`showcases/` is excluded for now). `tests/test_static_checks.py` runs pyright once; pyright and its Node engine come from the `dev` group (`pyright[nodejs]`), so the check runs offline after `uv sync`. Keep `# noqa` and `# pyright: ignore[rule]` comments narrow, naming the rule, with a short reason. Pyright reports stale ignores as errors.
 
-Expect the Lean tests and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent, and the real proof-checker fixtures to skip outside Linux.
+Expect the Lean tests and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent.
 
 The **Mentat checks** job parses tracked Python files and checks the changed
 commit's whitespace. The **Duke checks** job installs Duke's pnpm workspace with
@@ -49,8 +37,7 @@ administrators can bypass it for a manual push to Mentat's `main`. The local
 gates provide the test results. Record their exact-revision outcomes in the PR
 or implementation evidence, including any gates still pending at publication.
 
-Before release, run `scripts/verify-release` on both Linux and Apple Silicon
-macOS. It checks the complete applicable suite without skips, builds both
+Before release, run `scripts/verify-release` on Apple Silicon macOS. It checks the complete applicable suite without skips, builds both
 artifacts, and verifies their contents and installed behavior. Install Python
 3.12, uv, Node.js 26.10.0, Go 1.26.3, Lean 4.31.0, and the local replay
 mirrors first, then set `MENTAT_NANOID_SOURCE` and
@@ -67,19 +54,9 @@ scripts/verify-release
 The Lean 4.31.0 release archive SHA-256 pins are
 `07a633cc8d9151cbc08825ea4cdda50d4b02a2c9cb852c0131b13046f49cad7f`
 for Linux and `264105500c8abdf37b68ffe03390a783ed259807807222698da8dd92d6ce0a27`
-for Apple Silicon macOS. Verify the archive before installing it. On Linux,
-install the protected proof checker separately with `bash scripts/install-proof-checker`;
-the release command requires the real checker and fails if it is unavailable. It
-does not provision the checker or use sudo. On macOS the Linux-only checker
-tests are excluded; all remaining tests must run without skips.
-
-To print and verify the pinned checker tree digest, run the installer and then:
-
-```sh
-python3 -I -c 'import platform, sys; sys.path.insert(0, "src"); from mentat import proof_checker; print(platform.machine(), proof_checker._toolchain_digest()); proof_checker._pinned_toolchain_digest()'
-```
-
-Run it on each supported Linux architecture when updating the toolchain pin.
+for Apple Silicon macOS. Verify the archive before installing it. The release gate
+runs every test without skips. The Lean 4.35.0 image is built with `mentat proof build-image`
+and needs no separate install.
 
 Open a focused pull request with the behavior change, its reproduction, and the
 checks you ran. When claim text or check associations change, regenerate and
@@ -105,8 +82,7 @@ scripts/test-dev tests/test_check_discovery.py::test_imported_or_assigned_load_t
 
 Pass one or more test files or node IDs to run only those tests, serially
 and stopping at the first failure. Relative paths start at the root of the
-checkout containing the script. Before pushing, run `scripts/verify` and the
-[required Linux gate](docs/proofs.md#environment-and-contract).
+checkout containing the script. Before pushing, run `scripts/verify` and, for changes to the five checker inputs, `scripts/verify-docker`.
 
 ## Measure import and runtime costs
 
@@ -118,10 +94,9 @@ MENTAT_TEST_TIMINGS="$TIMING_DIR/native.jsonl" \
   PYTEST_XDIST_AUTO_NUM_WORKERS=6 PYTEST_ADDOPTS=--dist=worksteal scripts/verify
 ```
 
-`scripts/verify-worker` and `scripts/verify-release` also accept
-`MENTAT_TEST_TIMINGS`. The timing option is applied to the gate's pytest
-process. Nested invocations run with their own settings. The protected worker
-and release gates still enforce their structured skip checks.
+`scripts/verify-release` also accepts `MENTAT_TEST_TIMINGS`. The timing option is applied to the gate's pytest
+process. Nested invocations run with their own settings. The release gate
+still enforces its structured skip checks.
 
 The private JSONL report contains one event per test phase with the node ID,
 worker ID, start and stop times, elapsed seconds, result, and any skip or xfail

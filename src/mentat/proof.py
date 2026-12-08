@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from . import decision, evidence, records
+from . import colima, decision, evidence, records
 from .project import load_project, snapshot
 from .proof_checker import LEAN_VERSION
 
@@ -113,27 +113,6 @@ def _lock(path, *, blocking=True):
         os.close(fd)
 
 
-def _host_lock_path():
-    return Path("/tmp") / f"mentat-proof-build-{os.getuid()}.lock"
-
-
-@contextmanager
-def _host_lock():
-    # Machine-wide, held by the caller before any reservation is written. Contention records nothing.
-    fd = os.open(_host_lock_path(), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-            raise ValueError("Invalid Linux proof build lock")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("Another protected proof check is running") from exc
-        yield
-    finally:
-        os.close(fd)
-
-
 def _fresh(state, project, candidate, approval):
     current = load_project(project.root, project.base)
     revision = snapshot(current.root, candidate.revision)
@@ -152,6 +131,7 @@ def _manifest_shape(manifest):
     # Fields this module dereferences; wrong types or missing keys are user errors, not crashes.
     return (
         _valid(records.ProofManifest, manifest)
+        and isinstance(manifest.get("task_directory"), str)
         and all(isinstance(item, str) for item in manifest["targets"])
         and all(_valid(records.ProofTarget, item) for item in manifest["all_targets"])
     )
@@ -346,6 +326,16 @@ def _usage(ledger):
     return reserved, finished, total
 
 
+def _charged(reserved, finished):
+    # Rechecks are not proof work, so they are not charged. An attempt with no completion is charged
+    # in full.
+    return sum(
+        finished[key]["duration_seconds"] if key in finished else _ATTEMPT_SECONDS
+        for key, item in reserved.items()
+        if not item.get("recheck")
+    )
+
+
 def _valid_checker_result(value, identity):
     if (
         not _valid(records.CheckerResult, value)
@@ -414,10 +404,7 @@ def _targets(project):
     return all_targets, groups
 
 
-def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targets=None) -> dict:
-    from . import proof_checker
-
-    state = Path(state).resolve()
+def _task_out(state: Path, project, out) -> Path:
     out = Path(out).expanduser().absolute()
     resolved = out.resolve()
     for protected in (project.root.resolve(), state):
@@ -425,10 +412,10 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
             raise ValueError(
                 "Proof task directory must be outside the candidate and operator state"
             )
-    project, candidate = _fresh(state, project, candidate, approval)
-    identity = proof_checker.checker_identity()
-    all_targets, groups = _targets(project)
-    ids = [target["id"] for target in all_targets]
+    return out
+
+
+def _selected(ids, targets):
     selected = list(ids) if targets is None else targets
     if (
         not isinstance(selected, list)
@@ -437,8 +424,25 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
         or len(selected) != len(set(selected))
     ):
         raise ValueError("Select distinct declared lean-comparator target IDs")
-    selected = [item for item in ids if item in selected]
-    with _lock(state / "proof-build.lock", blocking=False), _host_lock():
+    return [item for item in ids if item in selected]
+
+
+def prepare_refusals(state: Path, project, out: Path, targets) -> None:
+    """The refusals of prepare that need no runner, so the bridge makes them before its operation exists."""
+    _task_out(Path(state).resolve(), project, out)
+    _selected([target["id"] for target in _targets(project)[0]], targets)
+
+
+def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targets=None) -> dict:
+    from . import proof_checker
+
+    state = Path(state).resolve()
+    out = _task_out(state, project, out)
+    project, candidate = _fresh(state, project, candidate, approval)
+    identity = proof_checker.checker_identity()
+    all_targets, groups = _targets(project)
+    selected = _selected([target["id"] for target in all_targets], targets)
+    with _lock(state / "proof-build.lock", blocking=False):
         for source, group in groups.items():
             audit = proof_checker.audit_approved(
                 project.files[source],
@@ -462,6 +466,7 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
         "verifier_digest": project.verifier_digest,
         "approval": approval,
         "checker_identity": identity,
+        "task_directory": str(out),
         "targets": selected,
         "all_targets": all_targets,
         "obligations": selected,
@@ -532,7 +537,6 @@ def prepare(state: Path, project, candidate, approval: dict, out: Path, *, targe
         "status": "pass",
         "campaign_id": campaign_id,
         "targets": selected,
-        "task_directory": str(out),
     }
 
 
@@ -574,11 +578,7 @@ def _carried(state, path, manifest):
             sibling, _ = _campaign(state, name)
             reserved, finished, _ = _usage(_ledger(sibling))
             # Verification rechecks are not proof work, so they do not use up sibling budgets.
-            seconds += sum(
-                finished[key]["duration_seconds"] if key in finished else _ATTEMPT_SECONDS
-                for key, item in reserved.items()
-                if not item.get("recheck")
-            )
+            seconds += _charged(reserved, finished)
             for item in reserved.values():
                 if not item.get("recheck") and not item.get("denied"):
                     rounds[item["target"]] = rounds.get(item["target"], 0) + 1
@@ -673,7 +673,15 @@ def _run_attempt(path, manifest, ledger, target, solution, approved, carried, *,
     return record
 
 
+def check_refusals(state: Path, campaign_id: str, submission: Path) -> None:
+    """The refusals of check that need no runner: an invalid campaign, or a submission its targets do not admit."""
+    _, manifest = _campaign(Path(state).resolve(), campaign_id)
+    _submissions(submission, set(manifest["targets"]))
+
+
 def check(state: Path, campaign_id: str, submission: Path) -> dict:
+    from . import proof_checker
+
     state = Path(state).resolve()
     path, _ = _campaign(state, campaign_id)
     with _lock(path / "ledger.lock"):
@@ -681,17 +689,19 @@ def check(state: Path, campaign_id: str, submission: Path) -> dict:
         solutions = _submissions(submission, set(manifest["targets"]))
         targets = {target["id"]: target for target in manifest["all_targets"]}
         outcomes = []
-        with _lock(state / "proof-build.lock", blocking=False), _host_lock():
+        with _lock(state / "proof-build.lock", blocking=False):
             # Appends happen only under proof-build, so the chain and inputs are read here, not earlier.
             path, ledger = _rebind(state, campaign_id, manifest)
             project, _ = _current(state, manifest)
             carried = _carried(state, path, manifest)
             for target_id, solution in solutions.items():
+                proof_checker.checkpoint()  # a cancelled check reserves no further target
                 target = targets[target_id]
                 outcome = _run_attempt(
                     path, manifest, ledger, target, solution, project.files[target["source"]], carried
                 )
-                outcomes.append({"id": target_id, **outcome})
+                # The wire target has the fixture's keys; kind only marks the ledger record.
+                outcomes.append({"id": target_id, **{key: value for key, value in outcome.items() if key != "kind"}})
         status = (
             "incomplete"
             if any(item["status"] == "incomplete" for item in outcomes)
@@ -755,7 +765,7 @@ def recheck(state: Path, project, candidate, approval: dict, campaign_ids: list[
         seen.update(manifest["targets"])
         bound.append((campaign_id, manifest))
     results, artifacts = [], {}
-    with _lock(state / "proof-build.lock", blocking=False), _host_lock():
+    with _lock(state / "proof-build.lock", blocking=False):
         # Inputs are re-checked after the locks and before the first write, so an approval or
         # contract changed since pass 1 writes nothing. Each campaign's current inputs are not
         # re-run here: _current's checker identity is costly and pass 1 has just checked it.
@@ -832,3 +842,119 @@ def recheck(state: Path, project, candidate, approval: dict, campaign_ids: list[
                     result.setdefault("artifacts", {})[name] = key
                 results.append(result)
     return results, artifacts
+
+
+def _attempt_status(reserved, finished, target_id):
+    # A reserve with no completion never reached its verdict, so it is reported as incomplete.
+    latest = [
+        key for key, item in reserved.items() if item["target"] == target_id and not item.get("recheck")
+    ]
+    if not latest:
+        return None
+    attempt = latest[-1]
+    if attempt not in finished:
+        return {"attempt": attempt, "status": "incomplete",
+                "detail": "Protected proof checker did not finish", "durationSeconds": _ATTEMPT_SECONDS}
+    done = finished[attempt]
+    return {"attempt": attempt, "status": done["status"], "detail": done["detail"],
+            "durationSeconds": done["duration_seconds"]}
+
+
+def summary(state: Path, campaign_id: str) -> dict:
+    """The campaign as proof.get reports it. Reads take no lock, so a torn ledger append fails them: retry."""
+    from . import proof_checker
+
+    state = Path(state).resolve()
+    path, manifest = _campaign(state, campaign_id)
+    reserved, finished, _ = _usage(_ledger(path))
+    carried_rounds, carried_seconds = _carried(state, path, manifest)
+    identity = manifest["checker_identity"]
+    try:
+        current = proof_checker.lean_image() == identity["image_id"]
+    except colima.RunnerError:  # no image with the Lean label: the campaign's checker is stale
+        current = False
+    targets = []
+    for target in manifest["all_targets"]:
+        rounds = sum(
+            1
+            for item in reserved.values()
+            if item["target"] == target["id"] and not item.get("recheck") and not item.get("denied")
+        )
+        targets.append({
+            "id": target["id"],
+            "claim": target["claim"],
+            "theorem": target["theorem"],
+            "selected": target["id"] in manifest["targets"],
+            "rounds": carried_rounds.get(target["id"], 0) + rounds,
+            "latest": _attempt_status(reserved, finished, target["id"]),
+        })
+    return {
+        "campaignId": campaign_id,
+        "repo": manifest["repo"],
+        "base": manifest["base"],
+        "revision": manifest["revision"],
+        "taskDirectory": manifest["task_directory"],
+        "checker": {"version": LEAN_VERSION, "imageId": identity["image_id"], "current": current},
+        "targets": targets,
+        "usage": {
+            "seconds": carried_seconds + _charged(reserved, finished),
+            "limitSeconds": _CAMPAIGN_SECONDS,
+            "attemptSeconds": _ATTEMPT_SECONDS,
+            "maxRounds": _ROUNDS,
+        },
+    }
+
+
+def _unreceipted(state, campaign_id):
+    """The manifest of a campaign whose receipt failed, if it still has a manifest's shape; None otherwise."""
+    try:
+        manifest = evidence.decode_json(_regular(state / "proof-campaigns" / campaign_id / "manifest.json"))
+    except (ValueError, OSError):
+        return None
+    return manifest if _manifest_shape(manifest) else None
+
+
+def summaries(
+    state: Path, repo: str, base: str | None = None, revision: str | None = None
+) -> list[dict]:
+    """Campaigns of one repo (its root as prepare records it), as open or invalid.
+
+    A campaign whose manifest is unreadable or malformed names no repo, so it is skipped.
+    """
+    state = Path(state).resolve()
+    root = state / "proof-campaigns"
+    if not root.is_dir():  # prepare creates it, so a state with no campaigns has none
+        return []
+    listed = []
+    for name in sorted(entry.name for entry in root.iterdir()):
+        if not _ID.fullmatch(name):
+            continue
+        failure = None
+        try:
+            _, manifest = _receipted(state, name)
+        except (ValueError, OSError) as exc:
+            failure = str(exc)
+            manifest = _unreceipted(state, name)
+            if manifest is None:
+                continue
+        if manifest["repo"] != repo or (base is not None and manifest["base"] != base) or (
+            revision is not None and manifest["revision"] != revision
+        ):
+            continue
+        item = {
+            "campaignId": name,
+            "base": manifest["base"],
+            "revision": manifest["revision"],
+            "targets": manifest["targets"],
+            "status": "open",
+        }
+        if failure is not None:
+            item.update(status="invalid", detail=failure)
+        else:
+            try:
+                path, _ = _campaign(state, name)
+                _ledger(path)
+            except (ValueError, OSError) as exc:
+                item.update(status="invalid", detail=str(exc))
+        listed.append(item)
+    return listed

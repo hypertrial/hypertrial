@@ -13,8 +13,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 export MENTAT_ICEBERG_FORMAL_TRACE="$tmp/iceberg-formal-trace.jsonl"
 set --
 case $(uname -s) in
-    Linux) export MENTAT_REQUIRE_PROOF_CHECKER=1 ;;
-    Darwin) set -- --ignore=tests/test_proof_checker.py ;;
+    Linux | Darwin) ;;
     *) echo 'Release verification requires Linux or macOS' >&2; exit 1 ;;
 esac
 if [[ -n ${MENTAT_TEST_TIMINGS:-} ]]; then

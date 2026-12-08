@@ -22,12 +22,7 @@ Completion gate: `scripts/verify`
 
 Both gates include Duke, which lives in `duke/` with its own `AGENTS.md`. Work inside `duke/` follows that file; the root gates only run its checks.
 
-Checker gate: `scripts/verify-worker` is required only for changes to the five checker inputs
-(`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`). Those changes are blocked until M11 moves the Lean checker into
-the runner. Run the gate on the dedicated local worker with no skipped checker fixtures;
-a passing macOS suite does not replace it. Changes outside those five files do not need it.
-
-`scripts/verify-docker` is required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner; `scripts/verify` skips them.
+`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), because the Lean checker runs in the Docker runner. It is also required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner, with no skipped tests; `scripts/verify` skips them.
 
 A change is not complete while required verification is failing or unrun. Record why if a required command cannot run.
 

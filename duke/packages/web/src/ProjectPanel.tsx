@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowRight, Bell, Bot, ClipboardCheck, FileCheck, FolderGit2, GitCompare, Grid3x3, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
+import { Activity, ArrowRight, Bell, Bot, ClipboardCheck, FileCheck, FlaskConical, FolderGit2, GitCompare, Grid3x3, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
 import type { AuditList, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import ContractChanges from './ContractChanges';
 import OpenSpecDraft from './OpenSpecDraft';
+import ProofsView, { proofTargets } from './ProofsView';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
 import { RunView } from './AuditRun';
@@ -27,6 +28,7 @@ const views = [
  ['operations', 'Operations', Activity],
  ['contract', 'Contract', ClipboardCheck],
  ['assurance', 'Assurance', FileCheck],
+ ['proofs', 'Proofs', FlaskConical],
  ['requirements', 'Requirements', ListChecks],
  ['changes', 'Changes', GitCompare],
  ['attention', 'Attention', Bell],
@@ -103,6 +105,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
    : undefined;
  const reviewScope = !!task && (view === 'assurance' || view === 'changes');
  const viewTitle = views.find(([key]) => key === view)![1];
+ const hasProofTargets = proofTargets(project).length > 0;
  const selectedBase = view === 'contract' || view === 'requirements' ? project.baseRevision : task?.baseRevision ?? project.baseRevision;
  const selectedDigest = view === 'contract' || view === 'requirements' || !task
   ? project.contract.digest : task.assurance.contractDigest ?? (selectedBase === project.baseRevision ? project.contract.digest : undefined);
@@ -154,7 +157,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
      : !fixture && !task && view !== 'contract' ? <button className="button primary console-next" onClick={newTask}>New Task</button> : null}
    </div>
    <nav className="console-nav" aria-label="Project Views">
-    {views.map(([key, label, Icon]) => <NavLink key={key} to={taskHref(key)} className={() => view === key ? 'active' : ''} aria-current={view === key ? 'page' : false}>
+    {views.filter(([key]) => key !== 'proofs' || hasProofTargets).map(([key, label, Icon]) => <NavLink key={key} to={taskHref(key)} className={() => view === key ? 'active' : ''} aria-current={view === key ? 'page' : false}>
      <Icon size={16} aria-hidden="true"/> {label}{key === 'attention' && attention.length > 0 && <span className="console-count">{attention.length}</span>}
     </NavLink>)}
    </nav>
@@ -162,7 +165,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
   <section className="console-content" aria-labelledby="console-view-title">
    <div className="console-view-header">
     <h2 id="console-view-title">{viewTitle}</h2>
-    {view !== 'contract' && view !== 'requirements' && view !== 'autonomy' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
+    {view !== 'contract' && view !== 'requirements' && view !== 'autonomy' && view !== 'proofs' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
      <TaskPicker projectId={project.id} tasks={tasks} view={view} taskId={taskId} fixture={!!fixture}/>
     </label>}
    </div>
@@ -170,6 +173,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
    {exchangeViews.includes(view) && <ExchangeViews view={view} project={project} href={taskHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
    {view === 'autonomy' && <Autonomy projectId={project.id} readOnly={readOnly}/>}
+   {view === 'proofs' && <ProofsView project={project} readOnly={readOnly}/>}
    {view === 'operations' && (task ? <>
     <TaskView key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="controls" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
     <LogDisclosure key={task.id} task={task} project={project} boardHref={taskHref('operations')} expanded onToggleExpanded={() => {}} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/>
