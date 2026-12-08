@@ -1467,7 +1467,7 @@ class Store:
                     raise ValueError("control conflict")
                 return json.loads(old["receipt"]), False
             session = self._session(db, session_id)
-            if session["status"] == "invalidated" or (action == "stop" and (not active or session["status"] != "running")):
+            if session["status"] in ("completed", "invalidated") or (action == "stop" and (not active or session["status"] != "running")):
                 raise ValueError("control unavailable")
             if db.execute("SELECT count(*) FROM integration_receipts WHERE session_id=?", (session_id,)).fetchone()[0] >= 1000:
                 raise ValueError("control capacity")
@@ -1524,6 +1524,13 @@ class Store:
             session = dict(self._session(db, session_id))
             session["policy"] = json.loads(session["policy"])
             return session
+
+    def sessions(self, limit: int = 100) -> list[dict]:
+        """The newest sessions first: their metadata without the policy or the ledger history."""
+        with self._connect() as db:
+            rows = db.execute("SELECT id, status, repo, base, head, started_at, deadline FROM sessions "
+                              "ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(row) for row in rows]
 
     def pending_feedback(self, session_id: str, limit: int = 100) -> list[dict]:
         """Read a bounded batch of feedback without a durable acknowledgement."""

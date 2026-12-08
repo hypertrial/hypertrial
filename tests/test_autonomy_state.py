@@ -621,3 +621,15 @@ def test_snapshot_releases_read_transaction_before_decoding(tmp_path: Path, monk
     assert finished.is_set() and not failures
     assert all(event["kind"] != "concurrent_write" for event in captured[0]["events"])
     assert store.snapshot(session)["revision"] > captured[0]["revision"]
+
+
+def test_sessions_list_the_newest_first_up_to_the_limit(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.sqlite")
+    assert store.sessions() == []
+    first = store.new_session(str(tmp_path / "repo"), "base", "head", {}, 1, 1000)
+    second = store.new_session(str(tmp_path / "repo"), "base", "head", {}, 2, 1000)
+    listed = store.sessions()
+    assert [row["id"] for row in listed] == [second, first]
+    assert set(listed[0]) == {"id", "status", "repo", "base", "head", "started_at", "deadline"}
+    assert (listed[0]["started_at"], listed[0]["deadline"], listed[0]["head"]) == (2, 1000, "head")
+    assert [row["id"] for row in store.sessions(limit=1)] == [second]

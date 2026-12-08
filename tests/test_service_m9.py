@@ -153,15 +153,19 @@ def test_init_refuses_a_bad_merge_policy_before_anything_is_written(ready):
     assert not (repo / ".mentat").exists() and not (state / "autonomy").exists()
 
 
-@pytest.mark.xfail(strict=True, reason="workspace.check_source raises a bare ValueError for a directory that is not a "
-                   "repository, because the filter check runs git config first; the amendment wants invalid_request")
 def test_a_directory_that_is_not_a_repository_is_invalid_request(ready, tmp_path):
     state, _ = ready
-    not_git = tmp_path / "plain"
-    not_git.mkdir()
-    with pytest.raises(workspace.WorkspaceError, match="repo must be a Git repository") as bad:
-        service.autonomy_init(state, not_git)
-    assert bad.value.code == "invalid_request"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    calls = (lambda: service.autonomy_init(state, plain),
+             lambda: service.autonomy_list(state, plain),
+             lambda: service.autonomy_start(state, RID, plain, backend="codex", runner_guard=refused_guard),
+             lambda: service.autonomy_status(state, plain, SESSION))
+    for call in calls:
+        with pytest.raises(workspace.WorkspaceError, match="repo must be a Git repository") as bad:
+            call()
+        assert bad.value.code == "invalid_request"
+    assert not (state / "autonomy").exists() and not (plain / ".mentat").exists()
 
 
 # Each refusal's code (None for the runner's own refusal) and its message.
@@ -412,6 +416,18 @@ def test_feedback_validates_its_request_id_and_message(ready, request_id, messag
     with pytest.raises(workspace.WorkspaceError) as bad:
         service.autonomy_feedback(state, repo, sid, request_id, message)
     assert bad.value.code == "invalid_request"
+
+
+def test_a_replay_of_feedback_returns_its_seq_after_the_session_completes(ready):
+    state, repo = ready
+    initialized(state, repo)
+    sid = session(state, repo)
+    recorded = service.autonomy_feedback(state, repo, sid, "feedback.1", "Check the gate")
+    Store(state_path(repo, state)).session_status(sid, "completed")
+    assert service.autonomy_feedback(state, repo, sid, "feedback.1", "Check the gate") == recorded
+    with pytest.raises(workspace.WorkspaceError, match="The session is completed") as refused:
+        service.autonomy_feedback(state, repo, sid, "feedback.2", "Too late")
+    assert refused.value.code == "invalid_request"
 
 
 def test_feedback_is_refused_for_a_completed_session(ready):

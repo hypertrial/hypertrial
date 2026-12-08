@@ -59,7 +59,7 @@ from .decisions import (
     SCOPE_APPROVAL,
     DecisionError,
 )
-from .gitio import verify_revision
+from .gitio import git_env, verify_revision
 from .project import Project, load_project, safe_relative_path
 
 MAX_MESSAGE = 1_000_000
@@ -1137,11 +1137,20 @@ def _policy_view(policy: dict) -> dict:
             "imageId": policy["worker_profile"]["image_id"]}
 
 
+def _source(state: Path, repo: Path) -> Path:
+    """The repository rule of the M9 amendment. A directory that is not a Git repository is refused here: check_source's
+    filter check runs git config first, which fails there with an error instead of the refusal."""
+    if subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=git_env(), timeout=10).returncode != 0:
+        raise workspace.WorkspaceError("invalid_request", "repo must be a Git repository")
+    return workspace.check_source(state, repo)
+
+
 def autonomy_init(state: Path, repo: Path, merge_policy: str = "github-protected", trust: bool = False) -> dict:
     """Write .mentat/workspace.json when it is missing, then pin the policy once per state, as `mentat init` does.
     Refused while a run of this repository is active, before anything is written."""
     state = Path(state).expanduser().resolve()
-    repo = workspace.check_source(state, repo)
+    repo = _source(state, repo)
     if merge_policy not in MERGE_POLICIES:
         raise workspace.WorkspaceError("invalid_request", "mergePolicy must be github-protected or controller-private")
     _runs_dir(state).mkdir(parents=True, exist_ok=True)
@@ -1164,11 +1173,8 @@ def autonomy_init(state: Path, repo: Path, merge_policy: str = "github-protected
 
 
 def _sessions(store: Store) -> list[dict]:
-    # shortcut: Store has no session listing, so this reads the sessions table directly; move it into Store.sessions, which autonomy_state.py owns.
-    with store._connect() as db:
-        rows = db.execute("SELECT id, status, head, base, started_at, deadline FROM sessions ORDER BY rowid DESC LIMIT 100").fetchall()
     return [{"sessionId": row["id"], "status": row["status"], "head": row["head"], "base": row["base"],
-             "createdAt": _iso(row["started_at"]), "deadline": _iso(row["deadline"])} for row in rows]
+             "createdAt": _iso(row["started_at"]), "deadline": _iso(row["deadline"])} for row in store.sessions(100)]
 
 
 def _iso(seconds: float) -> str:
@@ -1177,7 +1183,7 @@ def _iso(seconds: float) -> str:
 
 def autonomy_list(state: Path, repo: Path) -> dict:
     state = Path(state).expanduser().resolve()
-    repo = workspace.check_source(state, repo)
+    repo = _source(state, repo)
     path = state_path(repo, state)
     return {"initialized": _policy_path(state, repo).is_file(), "configCommitted": _committed(repo),
             "runs": autonomy_run.runs(state, str(repo)),
@@ -1213,7 +1219,7 @@ def autonomy_start(state: Path, rid: str, repo: Path, *, session: str | None = N
     """
     state = Path(state).expanduser().resolve()
     path = autonomy_run.directory(state, rid)
-    repo = workspace.check_source(state, repo)
+    repo = _source(state, repo)
     if session is not None and (not isinstance(session, str) or SESSION_ID.fullmatch(session) is None):
         raise workspace.WorkspaceError("invalid_request", "sessionId must be 32 lowercase hexadecimal characters")
     if spec_surface is not None:
@@ -1331,7 +1337,7 @@ def _blocked_by(events: list[dict]) -> list[str]:
 
 def autonomy_status(state: Path, repo: Path, session: str) -> dict:
     state = Path(state).expanduser().resolve()
-    repo = workspace.check_source(state, repo)
+    repo = _source(state, repo)
     store = _session_store(state, repo, session)
     raw, projection = _projected(store, session)
     return {"sessionId": session, "status": projection["session"]["status"], "head": projection["session"]["head"],
@@ -1361,7 +1367,7 @@ def _page(resource: str, items: list[dict], offset: int, limit: int, revision: i
 def autonomy_records(state: Path, repo: Path, session: str, resource: str, offset: int = 0, limit: int = 25,
                      revision: int | None = None) -> dict:
     state = Path(state).expanduser().resolve()
-    repo = workspace.check_source(state, repo)
+    repo = _source(state, repo)
     if resource not in RESOURCES:
         raise workspace.WorkspaceError("invalid_request", f"resource must be one of {', '.join(RESOURCES)}")
     if isinstance(offset, bool) or type(offset) is not int or offset < 0:
@@ -1378,23 +1384,23 @@ def autonomy_records(state: Path, repo: Path, session: str, resource: str, offse
 def autonomy_feedback(state: Path, repo: Path, session: str, request_id: str, message: str) -> dict:
     """Record feedback in the session ledger, never in the decision journal. A replay of request_id returns its seq."""
     state = Path(state).expanduser().resolve()
-    repo = workspace.check_source(state, repo)
+    repo = _source(state, repo)
     if not isinstance(request_id, str) or REQUEST_ID.fullmatch(request_id) is None:
         raise workspace.WorkspaceError("invalid_request", "requestId must be 1 to 128 letters, digits, dots, underscores, tildes or hyphens")
     if not isinstance(message, str) or not message.strip() or len(message.encode()) > 8192:
         raise workspace.WorkspaceError("invalid_request", "message must be nonblank and at most 8192 bytes")
     store = _session_store(state, repo, session)
-    status = store.session(session)["status"]
-    if status in ("completed", "invalidated"):
-        raise workspace.WorkspaceError("invalid_request", f"The session is {status}; start a new session")
-    try:
+    try:  # the Store answers a replay before it checks the session, so a replay of a finished session returns its seq
         receipt, _ = store.integration_control(session, request_id, "feedback", {"message": message}, None, active=True)
     except ValueError as exc:
         if str(exc) == "control conflict":
             raise workspace.WorkspaceError("conflict", "The request ID was already used for another message") from exc
         if str(exc) == "control capacity":
             raise workspace.WorkspaceError("conflict", "The session has too many feedback messages") from exc
-        raise workspace.WorkspaceError("invalid_request", "The session is invalidated; start a new session") from exc
+        if str(exc) == "control unavailable":  # completed or invalidated
+            status = store.session(session)["status"]
+            raise workspace.WorkspaceError("invalid_request", f"The session is {status}; start a new session") from exc
+        raise
     return {"status": "recorded", "seq": receipt["event_seq"]}
 
 
