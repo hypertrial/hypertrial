@@ -72,15 +72,8 @@ scope is approved. The whole-repository arm is an unscoped `mentat` run, so comp
 against its retained run directory. Keep the Mentat build,
 backend, model, check plan, and time limit matched.
 
-Use the comparator on the retained private run directories. Supply
-`--controls-passed` after the registered controls pass. Comparisons with a
-notes destination require both arms to have registered the manifest before
-execution. For historical manifests without `notes_path`, the comparator can
-still grade a baseline that ran before whole-repo registration was available.
-
-```sh
-uv run --locked --no-sync python scripts/compare-audit-composition SCOPE BASELINE_RUN SCOPED_RUN --controls-passed
-```
+Compare two scoped audits rule by rule with `mentat audit compare AUDIT_A AUDIT_B`
+(verdict, witness exit code and FAILED line).
 
 ## Verification
 
