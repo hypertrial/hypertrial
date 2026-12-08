@@ -756,12 +756,6 @@
       "reason": "Awaiting independently reviewed source correspondence."
     },
     {
-      "path": "scripts/install-proof-checker",
-      "status": "gap",
-      "requirement_ids": [],
-      "reason": "Awaiting independently reviewed source correspondence."
-    },
-    {
       "path": "scripts/profile_runtime.py",
       "status": "gap",
       "requirement_ids": [],
@@ -787,12 +781,6 @@
     },
     {
       "path": "scripts/verify-release",
-      "status": "gap",
-      "requirement_ids": [],
-      "reason": "Awaiting independently reviewed source correspondence."
-    },
-    {
-      "path": "scripts/verify-worker",
       "status": "gap",
       "requirement_ids": [],
       "reason": "Awaiting independently reviewed source correspondence."

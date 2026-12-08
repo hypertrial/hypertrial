@@ -211,7 +211,7 @@ reports changes in shared supporting files, runner settings, the verifier, and t
 tools and runtime. Consider those differences when interpreting a result transition.
 The command reads saved evidence and uses the same comparison exit conventions.
 
-See [approved proof campaigns](proofs.md) for pinned Linux model proving and the
-host's falsification, author, amendment and budget workflow.
+See [approved proof campaigns](proofs.md) for pinned Lean model proving in the
+Docker runner and the host's falsification, author, amendment and budget workflow.
 
 State defaults to `$XDG_STATE_HOME/mentat` when `XDG_STATE_HOME` is an absolute path, and to `~/.local/state/mentat` otherwise. Set `--state PATH` before the command to use a different operator-owned directory outside the project checkout. The state directory has mode `0700`. Bundle integrity receipts are local, so protect state from other same-user processes.
