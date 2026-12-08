@@ -35,6 +35,9 @@ WITNESS_KEYS = frozenset({"command", "exit_code", "stdout_line"})
 REQUIREMENT_KEYS = frozenset({"id", "area", "statement", "origin", "source"})
 ORIGINS = ("intended", "observed", "inferred", "uncertain")
 MAX_REQUIREMENTS = 64
+# Duke's dry-run and change caps are derived from these (duke/packages/contracts/src/index.ts).
+MAX_COMPONENTS = 64
+MAX_OBLIGATIONS = 500
 # The contract's label and notes_path patterns (duke/packages/contracts/src/index.ts).
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 NOTES = re.compile(r"openspec/specs/[^/]+/spec\.md")
@@ -201,8 +204,8 @@ def _manifest(value: object) -> bool:
         and value["version"] == 1
         and isinstance(value["notes_path"], str)
         and NOTES.fullmatch(value["notes_path"]) is not None
-        and _items(value["components"], _component)
-        and _items(value["obligations"], _obligation)
+        and _items(value["components"], _component, high=MAX_COMPONENTS)
+        and _items(value["obligations"], _obligation, high=MAX_OBLIGATIONS)
     )
 
 

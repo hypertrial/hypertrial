@@ -7,6 +7,5 @@ playwright-report/
 output/
 .env
 .env.*
-!.env.example
 .DS_Store
 *.sqlite*

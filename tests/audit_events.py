@@ -1,6 +1,9 @@
-"""The ordering invariants of an audit's progress.jsonl events (H2 amendment, "Events"), shared by the Python tests.
+"""The ordering invariants of an audit's progress.jsonl events (H2 amendment, "Events").
 
-tests/test_bridge_h2.py and the Duke integration test mirror this checker, so keep the two in step.
+tests/test_audit_run.py uses assert_ordered and assert_handover on the events themselves. The Duke integration test
+(duke/tests/unit/mentat-run-integration.test.ts, assertOrdered) mirrors only the part its notifications carry: each
+audit's status moves forward to one terminal state, byte counts never shrink, and no queue view puts the second audit
+ahead of the first. Invariants 1 to 7 are checked only here, so keep the mirror to what the notifications carry.
 """
 
 PHASES = ["waiting_for_runner", "preflight", "snapshot", "session", "report", "finished"]

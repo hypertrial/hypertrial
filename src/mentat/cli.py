@@ -126,8 +126,9 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
         raise typer.BadParameter(str(exc)) from exc
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
-    return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
-                             open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
+    with queue_turn("audit", "mentat check", evidence.resolve_state(ctx.obj["state"]), os.getcwd()):
+        return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
+                                 open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
 
 
 @app.callback(invoke_without_command=True)
@@ -449,7 +450,7 @@ def verify(
 ) -> None:
     """Run the approved formal and behavior checks for a commit."""
     try:
-        with queue_turn("verification", "mentat verify", _mentat_state(ctx), str(repo.resolve())):
+        with queue_turn("verification", "mentat verify", evidence.resolve_state(ctx.obj["state"]), str(repo.resolve())):
             record = verification.verify(
                 repo,
                 base,
@@ -818,7 +819,10 @@ def scope_dry_run(ctx: typer.Context, wid: str, output_json: JsonOutput = False)
     try:
         with Bridge(ctx.obj["state"]).runner_change():
             counts = service.scope_dry_run(state, wid, uuid4().hex)
-        record = service.scope_get(state, wid)["dryRun"]["record"]
+        dry_run = service.scope_get(state, wid)["dryRun"]
+        if dry_run["status"] == "none":  # the scope moved after the run stored its record
+            raise ValueError("The scope changed after the dry run; run it again")
+        record = dry_run["record"]
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return

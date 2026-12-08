@@ -645,9 +645,9 @@ describe('worktree recovery and bridge shutdown races', () => {
 
 describe('local request boundary', () => {
   it('serves the v2 decision routes and refuses the retired ones', async () => {
-    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', launchToken: '0123456789abcdef' }); services.push(app);
+    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310' }); services.push(app);
     const headers = { host: '127.0.0.1:4310', origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' };
-    const login = await app.app.request('/api/v1/session', { method: 'POST', headers, body: JSON.stringify({ token: '0123456789abcdef' }) }); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string };
+    const login = await app.app.request('/api/v1/launch', { method: 'POST', headers, body: JSON.stringify({ nonce: app.sessions.issueNonce() }) }); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string };
     const post = (path: string, body: unknown) => app.app.request(path, { method: 'POST', headers: { ...headers, cookie, 'x-csrf-token': csrfToken }, body: JSON.stringify(body) });
     expect((await post('/api/v1/decisions/prepare', { kind: 'review', taskId: 't', action: 'reject', reason: ' ' })).status).toBe(400);
     expect((await post('/api/v1/decisions/prepare', { kind: 'acceptance', taskId: 'missing' })).status).toBe(404);
@@ -655,10 +655,10 @@ describe('local request boundary', () => {
     expect((await post('/api/v1/decisions/reconcile', { requestId: 'request-1' })).status).toBe(404);
     for (const path of ['/api/v1/tasks/t/accept/prepare', '/api/v1/tasks/t/review-decision/prepare', '/api/v1/projects/p/approval/prepare']) expect((await post(path, {})).status).toBe(404);
   });
-  it('requires exact origin and CSRF, and consumes launch tokens once', async () => {
-    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310', launchToken: '0123456789abcdef' }); services.push(app);
+  it('requires exact origin and CSRF, and consumes sign-in nonces once', async () => {
+    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310' }); services.push(app);
     const request = (path: string, init: RequestInit = {}) => app.app.request(path, { ...init, headers: { host: '127.0.0.1:4310', ...init.headers } });
-    const bootstrap = () => request('/api/v1/session', { method: 'POST', headers: { origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' }, body: JSON.stringify({ token: '0123456789abcdef' }) });
+    const nonce = app.sessions.issueNonce(); const bootstrap = () => request('/api/v1/launch', { method: 'POST', headers: { origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' }, body: JSON.stringify({ nonce }) });
     expect((await request('/api/v1/state')).status).toBe(401); const login = await bootstrap(); expect(login.status).toBe(200); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string }; expect((await bootstrap()).status).toBe(401);
     const mutate = (origin: string | undefined, csrf: string) => request('/api/v1/settings', { method: 'PATCH', headers: { cookie, ...(origin ? { origin } : {}), 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' });
     expect((await mutate('http://localhost:4310', csrfToken)).status).toBe(403); expect((await mutate(undefined, csrfToken)).status).toBe(403); expect((await mutate('http://127.0.0.1:4310', 'wrong')).status).toBe(403); expect((await mutate('http://127.0.0.1:4310', csrfToken)).status).toBe(200);

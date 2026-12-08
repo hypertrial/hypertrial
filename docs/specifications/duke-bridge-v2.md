@@ -457,7 +457,7 @@ Job events come from `Progress.attach(store, meter)`, which reads store events e
 
 This amendment adds the scope draft, dry run, owner requirements and diff to the scope surface for milestone H1. It is normative. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in S1, so an unknown key is `invalid_request`. Duke's routes are documented in `duke/docs/interfaces.md`.
 
-**Scope form.** A scope form is `{summary, plan, manifest, requirements}`. `summary`, `plan` and `manifest` are as in S1. `requirements` is required and may be `[]`. It holds at most 64 owner requirements, each `{id?, area, statement, origin, source?}` with strict keys:
+**Scope form.** A scope form is `{summary, plan, manifest, requirements}`. `summary`, `plan` and `manifest` are as in S1. `requirements` is required and may be `[]`. It holds at most 64 owner requirements, each `{id?, area, statement, origin, source?}` with strict keys. Its manifest holds at most 64 components and 500 obligations; a larger manifest is `invalid_request`.
 - `area` is one of the six FAS areas, and `origin` is one of `intended`, `observed`, `inferred` or `uncertain`. A bad value is an `invalid` result.
 - `statement` is 1 to 1000 characters and not blank.
 - `source`, when given, is a tracked regular file at HEAD, and the statement must occur in it exactly once at `sourceHead`, as for obligations.
@@ -465,7 +465,7 @@ This amendment adds the scope draft, dry run, owner requirements and diff to the
 
 The stored form is normalised: every obligation `requirement_id` and requirement `id` is filled in. Seeding adds one FAS record per requirement after the obligation records and before the area placeholders. Its `citations` is `[]` when `source` is absent.
 
-**Draft record.** `scope.get` returns the stored draft as `draft`: `{version:1, operationId, workspaceId, createdAt, revision, status: valid|invalid, form, errors:[string], agent:{backend, model, tokens, seconds}}`. `revision` is the copy HEAD that was drafted. `form` is normalised whenever it parses, and `errors` are the errors that scope validation reports for it. A draft is never applied to the copy or approved. One draft is kept per workspace, and the next draft replaces it.
+**Draft record.** `scope.get` returns the stored draft as `draft`: `{version:1, operationId, workspaceId, createdAt, revision, status: valid|invalid, form, errors:[string], agent:{backend, model, tokens, seconds}}`. `revision` is the copy HEAD that was drafted. `form` is normalised whenever it parses, and `errors` are the errors that scope validation reports for it, at most 200; when there are more, the last one reads `... and N more errors`. A draft is never applied to the copy or approved. One draft is kept per workspace, and the next draft replaces it.
 
 **Dry-run record.** `scope.get` returns the record for the current subject as `dryRun.record`: `{version:1, workspaceId, subjectDigest, revision, imageId, scopeDigest, startedAt, finishedAt, checks:[{command, status: passed|failed|incomplete, exitCode: int|null, stdoutTail, reason?}], obligations:[{id, checks:[{command, predicted: pass|violation|incomplete}]}]}`.
 - Each distinct plan command runs once, in plan order, with a 600-second timeout, sequentially at the copy HEAD.
@@ -512,7 +512,7 @@ The stored form is normalised: every obligation `requirement_id` and requirement
 **`scope.get` (H1)**
 - `requirements` is the stored form's requirements, when a scope is saved.
 - `draft` is the stored draft record, when one exists.
-- `approved` is `{subjectDigest, requestId, form}` from the newest `scope.approval` entry for the workspace, with `form` as saved at approval. It is absent when there is no approval.
+- `approved` is `{subjectDigest, requestId, form}` from the newest `scope.approval` entry for the workspace, with `form` as saved at approval. It is present exactly when there is an approval, that is, when `changes.approved` is not null. Every approval has a saved form, written at save before approval, so an approval without one is `internal`.
 - `dryRun` is `{status:"none"}`, or `{status:"done", record}` when a record exists for the current subject. After an edit it is `none`.
 - `changes` is `{draft, approved}`. Each is a `Change[]`, or `null` when that side does not exist (no draft, or no approval).
 - `running` holds the operation IDs of in-progress `draft` and `dryRun` operations, and is `{}` when neither runs.
@@ -546,18 +546,19 @@ This amendment adds the runner queue, reattach, the `responses` backend, the Key
 **Keychain.** The API key is a generic password, service `org.hypertrial.mentat.openai`, account `api-key`. It is the only key source. The environment and dotfile sources are removed, but Codex's own environment scrub stays.
 - Every access goes through `/usr/bin/security`. The secret enters only on stdin. Set runs `security -i` with `add-generic-password -U -s … -a … -w <key>`. Read runs `find-generic-password -s … -a … -w`. Clear runs `delete-generic-password -s … -a …`.
 - The accepted format is `sk-[A-Za-z0-9_-]{20,200}`. The key never appears in argv, in an error, in a log or in SQLite.
-- A `security` failure other than "not found" is `internal`.
+- A set reads the key back and requires it to equal the new key. A clear requires the key to be absent. Any `security:` diagnostic on stderr is a failure, even when the exit code is 0. A failure other than "not found" is `internal`.
 
 **Backends and caps.**
 - `backend` is required and is `codex` or `responses`.
 - Both backends: `seconds` is 60–3600, default 1800.
 - `responses` only: `costCap` is in dollars, 0.50–50, default 2.00. On `codex`, `costCap` is refused with `invalid_request`.
-- Preflight: on `codex`, `codex_status().ready` must be true. On `responses`, a key must be set; otherwise `invalid_request` with "Set the OpenAI API key in Setup".
+- Preflight: on `codex`, `codex_status().ready` must be true. On `responses`, a key must be set; otherwise `invalid_request` with "Set the OpenAI API key in Setup". The key check runs before the runner guard, so a Keychain read never holds the runner.
+- Each in-flight call on `responses` holds a reservation of $0.50 (a shortcut, see `local_command`), and a call starts only when its reservation fits under the cap beside settled spend and the other reservations. Spend therefore stays within the cap when each call costs no more than its reservation.
 - Usage: on `responses`, `tokens` is null and `spent` and `cap` are numbers. On `codex`, `spent` and `cap` are null.
 
 **Process model.**
 - `runqueue.py` (no journal imports) provides `enqueue(kind, ref, state, label, owner) -> seq`, `turn(seq, cancelled)`, `entries()` and `position(seq)`.
-- `turn` is a context manager. It polls every 0.2 s, takes `runner.lock` only at the head, writes `startedAt` into the ticket and, on exit, unlinks the ticket and then releases the lock. It raises `Canceled` when `cancelled()` is true.
+- `turn` is a context manager. It polls every 0.2 s, takes `runner.lock` only at the head, writes `startedAt` into the ticket and, on exit, unlinks the ticket and then releases the lock. It raises `Canceled` when `cancelled()` is true. A verification cancelled before its turn settles `canceled`.
 - `position` is the 1-based index of a ticket among live tickets in `seq` order. The head is position 1, whether it runs or is about to start.
 - `audit.start`, after its reservation under `audits/.lock`, enqueues the audit with `owner = audits/<aid>/owner.lock` and stores `queueSeq` in the receipt before the spawn. A spawn failure prunes the ticket.
 - The child first starts a reaper, `python -I -m mentat.reaper --owner-pid <pid>`, with `start_new_session=True` and a stdin pipe the child keeps open. Every spawn writes `+<pgid>` to the reaper and every reap writes `-<pgid>`.
@@ -602,18 +603,18 @@ This amendment adds the runner queue, reattach, the `responses` backend, the Key
 | `queue.list` | none | `{entries}` |
 | `settings.setApiKey` | `key` | `{set:true, last4}` |
 | `settings.clearApiKey` | none | `{set:false, last4:null}` |
-| `system.status` (amended) | none | adds `apiKey: {set, last4}` (`last4` null when unset) and `queue: {length}` |
+| `system.status` (amended) | none | adds `apiKey: {set, last4, error?}` (`last4` null when unset; `error` only when the Keychain could not be read, with its message and never the key) and `queue: {length}` |
 | `operation.get` (amended) | `operationId` | verification snapshots add `queuePosition` while waiting |
 
 - **`audit.start`**: `backend` must be `codex` or `responses`. `costCap` is valid only on `responses`, and a missing `costCap` is stored as 2.00. The `seconds` and `costCap` rules are in Backends and caps. Preflight writes nothing on failure. A reused `auditId` with another `{workspaceId, seconds, backend, costCap}` is `conflict`.
 - **`audit.log`**: `after` is a byte offset, an integer from 0 to `size`; a larger value is `invalid_request`. `limit` is 1–65536, default 65536. `size` is the length of `run.log` and `done` is true when the audit is terminal and `next == size`. The status is read before the file, so a terminal audit's log is complete.
-  - With `after`, `text` is the bytes from `after` up to `limit`. When the audit is not terminal, `text` is cut back to its last `\n`. `next` is `after + len(text)`. With no `\n` in a non-terminal window, `text` is empty and `next` is `after`; the caller then reads with a larger `limit`.
-  - Without `after`, the window is the last `limit` bytes. If the window does not start at offset 0 and the byte before it is not `\n`, `text` starts after the window's first `\n`. The same cut applies. Terminal and no-`\n` cases: `text` is empty and `next` is `size`.
+  - With `after`, `text` is the bytes from `after` up to `limit`. When the audit is not terminal and the window holds a `\n`, `text` is cut back to its last `\n`. `next` is `after + len(text)`. With no `\n` in the window, `text` is the whole window and `next` advances past it, so a terminal unterminated tail is never dropped.
+  - Without `after`, the window is the last `limit` bytes. If the window does not start at offset 0 and the byte before it is not `\n`, `text` starts after the window's first `\n`, and the same cut applies. With no `\n` in the window, `text` is the whole window.
   - `text` is decoded as UTF-8 with `replace`. `not_found` for an unknown audit.
 - **`queue.list`**: `entries` is ordered by `position` and holds `{position, kind, ref, label, local, running, createdAt}`. `local` is true when the ticket's `state` is this bridge's STATE. A foreign entry shows only `kind`, `position`, `running` and `local: false`.
 - **`settings.setApiKey`**: the key must match `sk-[A-Za-z0-9_-]{20,200}`, or the result is `invalid_request` with "The key must be sk- followed by 20 to 200 letters, digits, - or _". The error never echoes the key. Keychain failure is `internal`.
 - **`settings.clearApiKey`** is idempotent.
-- **`system.status`**: `apiKey` and `queue` come from the Keychain and the queue.
+- **`system.status`**: `apiKey` is read from the Keychain on first use and then kept current by `settings.setApiKey` and `settings.clearApiKey`, so a status poll never runs `security`. `queue` comes from the queue.
 - **`operation.get`**: a verification waiting in the queue has `status: running` and `queuePosition`.
 - Methods with no params (`queue.list`, `settings.clearApiKey`, `system.status`) refuse any key with `invalid_request`.
 - Each error code is as in the table at the top. `conflict` is used for the runner guard and for a reused `auditId`. No new codes are added.

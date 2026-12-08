@@ -11,13 +11,13 @@ from typing import Annotated, NoReturn
 
 import typer
 
-from . import runqueue
+from . import reaper, runqueue
 from .autonomy import Coordinator, initialize, load_config, state_path
 from .autonomy_integration import create_adapter
 from .autonomy_policy import pin_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent
-from .autonomy_runtime import CodexAgent, GitHub, git
+from .autonomy_runtime import Cancellable, CodexAgent, GitHub, git
 from .autonomy_state import Store
 from .source_verify import verify_source
 from .worker_docker import DockerWorker, runner_ready
@@ -37,10 +37,17 @@ def _failure(exc: Exception) -> NoReturn:
 
 @contextmanager
 def queue_turn(kind: str, ref: str, state: Path, label: str) -> Iterator[None]:
-    """Hold a CLI ticket in the per-user runner queue for the whole block, so the command waits behind queued work."""
-    seq = runqueue.enqueue(kind, ref, state, label, None)
-    with runqueue.turn(seq, cancelled=lambda: False):
-        yield
+    """Hold a CLI ticket in the per-user runner queue for the whole block, so the command waits behind queued work.
+    A reaper ends this process's grandchildren if it is killed, and a clean exit tells it to kill nothing."""
+    guard = reaper.start(os.getpid())
+    Cancellable.tracker = guard.track
+    try:
+        seq = runqueue.enqueue(kind, ref, state, label, None)
+        with runqueue.turn(seq, cancelled=lambda: False):
+            yield
+    finally:
+        Cancellable.tracker = None
+        guard.finish()
 
 
 AgentBackend = Annotated[str | None, typer.Option("--agent-backend", help="Agent backend: responses (default, API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]

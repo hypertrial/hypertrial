@@ -368,6 +368,9 @@ def test_get_reports_requirements_of_the_saved_form(tmp_path):
         pytest.param(lambda m: m["obligations"][0].update(statement="   "), id="obligation-blank-statement"),
         pytest.param(lambda m: m["obligations"][0].update(requirement_id=GIVEN_ID.upper()), id="obligation-uuid"),
         pytest.param(lambda m: m["obligations"][0].update(assumptions=[1]), id="obligation-assumption-type"),
+        pytest.param(lambda m: m.update(components=[{"id": f"c{n}", "paths": ["src/engine.rs"]} for n in range(65)]),
+                     id="too-many-components"),
+        pytest.param(lambda m: m.update(obligations=[m["obligations"][0]] * 501), id="too-many-obligations"),
         pytest.param(lambda m: m.update(version=2), id="version"),
         pytest.param(lambda m: m.update(notes_path="docs/notes.md"), id="notes-path"),
         pytest.param(lambda m: m.update(source_revision="a" * 40), id="source-revision"),
@@ -421,3 +424,32 @@ def test_diff_skips_items_without_a_string_id():
     assert scope.diff(before, after) == [
         {"path": "requirements/R1/statement", "before": "a", "after": "b"}
     ]
+
+
+def test_a_diff_of_two_valid_forms_is_at_most_the_duke_change_bound():
+    """The largest diff of two valid forms is 4,418 changes, the bound in duke's scopeChangesSchema:
+    summary, notes_path and 32 plan entries, 2 x 64 components, 8 fields of each of 500 obligations and 4 of each of 64 requirements."""
+    plan_before = [[f"a{n}"] for n in range(32)]
+    plan_after = [[f"b{n}"] for n in range(32)]
+    before = {
+        "summary": "a", "plan": plan_before,
+        "manifest": {"notes_path": "n/a", "components": [{"id": f"c{n}", "paths": ["p"]} for n in range(64)],
+                     "obligations": [{"id": f"o{n}", "statement": "s", "source": "a", "components": [],
+                                      "depends_on": [], "assumptions": [], "checks": [], "requirement_id": "q"}
+                                     for n in range(500)]},
+        "requirements": [{"id": f"r{n}", "area": "product", "statement": "s", "origin": "intended", "source": "a"}
+                         for n in range(64)],
+    }
+    after = {
+        "summary": "b", "plan": plan_after,
+        "manifest": {"notes_path": "m/b", "components": [{"id": f"d{n}", "paths": ["p"]} for n in range(64)],
+                     "obligations": [{"id": f"o{n}", "statement": "t", "source": "b", "components": ["c"],
+                                      "depends_on": ["d"], "assumptions": ["e"], "checks": [["x"]],
+                                      "requirement_id": "w", "witness": {"command": ["x"], "exit_code": 1,
+                                                                         "stdout_line": "FAILED"}}
+                                     for n in range(500)]},
+        "requirements": [{"id": f"r{n}", "area": "data-api", "statement": "t", "origin": "observed", "source": "b"}
+                         for n in range(64)],
+    }
+
+    assert len(scope.diff(before, after)) == 4418

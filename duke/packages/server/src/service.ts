@@ -118,8 +118,8 @@ export class DukeService {
         }
       }
     })();
-    // Eager connect: the bridge connects on its first call, so reading the queue now reattaches to running audits.
-    void this.readQueue();
+    // Eager connect: the bridge connects on its first call, so reading the queue reattaches to running audits. Deferred so the blocking identity check does not run in the constructor.
+    setImmediate(() => void this.readQueue());
   }
   get<T>(kind: string, id: string): T | undefined { const row = this.db.prepare('SELECT value FROM records WHERE kind=? AND id=?').get(kind, id) as { value: string } | undefined; return row ? JSON.parse(row.value) : undefined; }
   all<T>(kind: string): T[] { return (this.db.prepare('SELECT value FROM records WHERE kind=? ORDER BY rowid').all(kind) as { value: string }[]).map(row => JSON.parse(row.value)); }

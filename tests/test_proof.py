@@ -808,6 +808,8 @@ def recorded_source(tmp_path_factory):
         # The autouse fake_runner fixture is function-scoped, so this module-scoped setup installs its own.
         patch.setattr(runner, "local_context", lambda: FAKE_CONTEXT)
         patch.setattr(runner, "docker", FakeEngine(tmp_path_factory.mktemp("engine")))
+        # Module setup runs before the per-test autouse HOME, and verify enqueues on the per-user queue under HOME.
+        patch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
         c = _build_campaign(tmp_path_factory.mktemp("recorded"), patch)
         ident, _ = c.prepare(targets=["first", "second"])
         submission = c.submission("saved-submission", "first", "second")

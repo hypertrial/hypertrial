@@ -99,7 +99,7 @@ export interface AuditLogPage { text: string; next: number; size: number; done: 
 export interface AuditUpdated { auditId: string; workspaceId: string; status: AuditStatus; progressBytes: number; logBytes: number }
 export type QueueEntry = { position: number; kind: 'audit' | 'verification' | 'autonomy'; running: boolean } & ({ local: true; ref: string; label: string; createdAt: string } | { local: false });
 export interface QueueList { entries: QueueEntry[] }
-export type ApiKeyStatus = { set: true; last4: string } | { set: false; last4: null };
+export type ApiKeyStatus = { set: true; last4: string; error?: string } | { set: false; last4: null; error?: string };
 export const baselineScopeSchema =z.object({ base: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/), digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export type BaselineScope = z.infer<typeof baselineScopeSchema>;
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
@@ -209,9 +209,11 @@ const scopeRequirementSchema = z.object({ id: uuidSchema.optional(), area: z.enu
 // A scope form is what scope.save takes, what a draft proposes and what approval records.
 const scopeFormSchema = z.object({ summary: oneLineSchema, plan: z.array(argvSchema).min(1).max(32), manifest: scopeManifestSchema, requirements: z.array(scopeRequirementSchema).max(64) }).strict();
 export const scopeSaveParamsSchema = scopeFormSchema.extend({ workspaceId: uuidSchema }).strict();
-const scopeChangesSchema = z.array(z.object({ path: z.string().min(1).max(512), before: z.unknown(), after: z.unknown() }).strict()).max(1000);
+// Mentat's largest diff of two valid forms: 1 summary + 1 notes_path + 32 plan + 2*64 components + 8*500 obligation fields + 4*64 requirement fields.
+const scopeChangesSchema = z.array(z.object({ path: z.string().min(1).max(512), before: z.unknown(), after: z.unknown() }).strict()).max(4418);
 // A draft is valid exactly when it has no errors.
 const scopeDraftStatusMatchesErrors = (value: { status: string; errors: string[] }) => value.status === 'valid' ? value.errors.length === 0 : value.errors.length > 0;
+// Mentat's scope_draft keeps at most 200 errors, the last one counting the rest.
 const scopeDraftErrorsSchema = z.array(z.string().min(1).max(2000)).max(200);
 export const scopeDraftParamsSchema = z.object({ operationId: operationIdSchema, workspaceId: uuidSchema }).strict();
 export const scopeDryRunParamsSchema = z.object({ operationId: operationIdSchema, workspaceId: uuidSchema }).strict();
@@ -226,7 +228,8 @@ const dryRunRecordSchema = z.object({ version: z.literal(1), workspaceId: uuidSc
 export const scopeDryRunResultSchema = z.object({ workspaceId: uuidSchema, subjectDigest: sha256Schema, passed: z.number().int().min(0), failed: z.number().int().min(0), incomplete: z.number().int().min(0) }).strict();
 const scopeApprovalStateSchema = z.object({ status: z.enum(['approved', 'needs-approval', 'unavailable']), subject: scopeApprovalSubjectSchema.optional(), subjectDigest: sha256Schema.optional(), entry: decisionEntrySchema.optional(), detail: z.string().max(2000).optional() }).strict()
   .refine(value => value.status === 'approved' ? !!value.entry : !value.entry, { message: 'Scope approval state is inconsistent.' });
-const scopeGetSchema = z.object({ status: z.enum(['empty', 'saved', 'stale']), summary: oneLineSchema.optional(), plan: z.array(argvSchema).min(1).max(32).optional(), manifest: scopeManifestSchema.optional(), scopeDigest: sha256Schema.optional(), revision: revisionSchema.optional(), fas: scopeFasSchema.optional(), approval: scopeApprovalStateSchema, detail: z.string().optional(), requirements: z.array(scopeRequirementSchema).max(64).optional(), approved: z.object({ subjectDigest: sha256Schema, requestId: reviewRequestIdSchema, form: scopeFormSchema }).strict().optional(), draft: scopeDraftSchema.optional(), dryRun: z.union([z.object({ status: z.literal('none') }).strict(), z.object({ status: z.literal('done'), record: dryRunRecordSchema }).strict()]), changes: z.object({ draft: scopeChangesSchema.nullable(), approved: scopeChangesSchema.nullable() }).strict(), running: z.object({ draft: operationIdSchema.optional(), dryRun: operationIdSchema.optional() }).strict() }).strict();
+const scopeGetSchema = z.object({ status: z.enum(['empty', 'saved', 'stale']), summary: oneLineSchema.optional(), plan: z.array(argvSchema).min(1).max(32).optional(), manifest: scopeManifestSchema.optional(), scopeDigest: sha256Schema.optional(), revision: revisionSchema.optional(), fas: scopeFasSchema.optional(), approval: scopeApprovalStateSchema, detail: z.string().optional(), requirements: z.array(scopeRequirementSchema).max(64).optional(), approved: z.object({ subjectDigest: sha256Schema, requestId: reviewRequestIdSchema, form: scopeFormSchema }).strict().optional(), draft: scopeDraftSchema.optional(), dryRun: z.union([z.object({ status: z.literal('none') }).strict(), z.object({ status: z.literal('done'), record: dryRunRecordSchema }).strict()]), changes: z.object({ draft: scopeChangesSchema.nullable(), approved: scopeChangesSchema.nullable() }).strict(), running: z.object({ draft: operationIdSchema.optional(), dryRun: operationIdSchema.optional() }).strict() }).strict()
+  .refine(value => (value.approved !== undefined) === (value.changes.approved !== null), { message: 'Approved form and approved changes disagree.' });
 const scopeSaveResultSchema = z.union([
   z.object({ status: z.literal('saved'), scopeDigest: sha256Schema, revision: revisionSchema, committed: z.boolean(), fas: scopeFasSchema, subjectDigest: sha256Schema }).strict(),
   z.object({ status: z.literal('invalid'), errors: z.array(z.string().min(1)).min(1) }).strict(),
@@ -311,7 +314,8 @@ export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-[A-Za
 const apiKeyLast4Schema = z.string().regex(/^[A-Za-z0-9_-]{4}$/);
 export const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
 export const apiKeyClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
-export const apiKeyStatusSchema = z.union([apiKeySetResultSchema, apiKeyClearResultSchema]);
+// error is set when the Keychain could not be read (for example, it is locked); the key state is then unknown.
+export const apiKeyStatusSchema = z.union([apiKeySetResultSchema.extend({ error: z.string().min(1).optional() }), apiKeyClearResultSchema.extend({ error: z.string().min(1).optional() })]);
 export const queueStatusSchema = z.object({ length: z.number().int().min(0) }).strict();
 // Mentat's decision.prepare params for the S1 kinds: the route body plus the requestId that Duke generates.
 export const s1DecisionPrepareParamsSchema = z.union([

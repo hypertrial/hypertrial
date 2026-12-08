@@ -36,6 +36,7 @@ DOCKERFILE = (
 )
 # Read before any test changes HOME: the Docker context is under the real home, and the child is given it explicitly.
 DOCKER_CONFIG = os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker")
+COLIMA_HOME = os.environ.get("COLIMA_HOME") or str(Path.home() / ".colima")
 # The child runs with -I, so it finds the tests directory only through this path. It runs one real container check
 # inside audit_run's queue turn, then the stub's model-free run, and records the check's wall-clock window.
 CHILD = """
@@ -107,7 +108,7 @@ def reserve(state: Path, copy: Path, aid: str) -> int:
 
 
 def spawn(state: Path, copy: Path, aid: str, owner: int, *, home: Path, image_id: str, rev: str, check_log: Path):
-    child_env = {"PATH": os.environ["PATH"], "HOME": str(home), "DOCKER_CONFIG": DOCKER_CONFIG, "LANG": "en_US.UTF-8",
+    child_env = {"PATH": os.environ["PATH"], "HOME": str(home), "DOCKER_CONFIG": DOCKER_CONFIG, "COLIMA_HOME": COLIMA_HOME, "LANG": "en_US.UTF-8",
                  "CHECK_TESTS": str(Path(__file__).parent), "CHECK_IMAGE": image_id, "CHECK_COPY": str(copy),
                  "CHECK_REV": rev, "CHECK_LOG": str(check_log), "CHECK_AUDIT": aid, "CHECK_LIMITS": json.dumps(LIMITS)}
     with (state / "audits" / aid / "run.log").open("ab") as log:

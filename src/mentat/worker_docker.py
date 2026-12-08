@@ -15,6 +15,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -118,10 +119,15 @@ class DockerWorker(Cancellable):
             if colima.status()["state"] in ("missing", "stopped"):
                 return
             raise
-        if ids:
+        # A killed docker client can leave the daemon finishing a create it already accepted, so a container may appear
+        # after the first listing; remove until the label lists nothing, within a bound.
+        for _ in range(10):
+            if not ids:
+                return
             docker(colima.CONTEXT, "rm", "-f", "-v", *ids, timeout=60)
-        if self._listed():
-            raise RuntimeError("containers remain")
+            time.sleep(0.5)
+            ids = self._listed()
+        raise RuntimeError("containers remain")
 
     def _listed(self) -> list[str]:
         code, out, _ = docker(

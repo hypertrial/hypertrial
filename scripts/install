@@ -1,0 +1,89 @@
+#!/bin/sh
+# Installs Duke for this Mac user. Owners run it with no flags. The test-only flags --home, --mirror
+# and --fill-mirror are passed through to scripts/install.mjs, which owns the rest of the install.
+set -eu
+
+fail() { echo "install: $*" >&2; exit 1; }
+
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+home=${HOME:-}
+mirror= fill=
+flag=
+for arg in "$@"; do
+  if [ -n "$flag" ]; then
+    case $arg in '') fail "$flag needs a directory" ;; esac
+    case $flag in
+      --home) home=$arg ;;
+      --mirror) mirror=$arg ;;
+      *) fill=$arg ;;
+    esac
+    flag=
+  else
+    case $arg in
+      --home|--mirror|--fill-mirror) flag=$arg ;;
+      *) fail "unknown argument: $arg" ;;
+    esac
+  fi
+done
+[ -z "$flag" ] || fail "$flag needs a directory"
+[ -z "$mirror" ] || [ -z "$fill" ] || fail "--mirror and --fill-mirror cannot be combined"
+[ -n "$home" ] || fail "HOME is not set"
+
+# Preconditions: this runs on an Apple silicon Mac with macOS 13+ and the Command Line Tools.
+[ "$(uname -s)" = Darwin ] || fail "Duke installs only on macOS."
+[ "$(uname -m)" = arm64 ] || fail "Duke needs an Apple silicon (arm64) Mac."
+[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ] || fail "This shell runs under Rosetta. Open a native terminal and run it again."
+major=$(sw_vers -productVersion | cut -d. -f1)
+case $major in ''|*[!0-9]*) fail "Cannot read the macOS version." ;; esac
+[ "$major" -ge 13 ] || fail "Duke needs macOS 13 or later."
+xcode-select -p >/dev/null 2>&1 || fail "Install the Command Line Tools first: xcode-select --install"
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || fail "scripts/install must run from a git checkout."
+[ -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ] || fail "The checkout has changes. Commit or remove them, then run it again."
+pair=$(git -C "$repo" rev-parse HEAD)
+
+# The lock is plist-readable JSON, so plutil reads it without a Python or jq dependency.
+lock="$repo/scripts/install.lock.json"
+lockget() { /usr/bin/plutil -extract "tools.node.$1" raw -o - "$lock" || fail "cannot read tools.node.$1 from scripts/install.lock.json"; }
+node_url=$(lockget url)
+node_sha=$(lockget sha256)
+node_bin=$(lockget bin.node)
+file=$(basename "$node_url")
+case $node_url in https://*) ;; *) fail "the Node URL is not https" ;; esac
+
+root="$home/Library/Application Support/Hypertrial"
+if [ -n "$fill" ]; then
+  mkdir -p "$fill"
+  dl=$fill
+  env=$(mktemp -d "${TMPDIR:-/tmp}/duke-fill.XXXXXX")
+  trap 'rm -rf "$env"' EXIT
+  # The warm-up writes tool caches under HOME, so HOME is this throwaway directory, never the real one.
+  home=$env
+  set -- "$@" --home "$env"
+else
+  env="$root/env/$pair"
+  mkdir -p "$root/env"
+  chmod 700 "$root"
+  # An env without install.json is an interrupted build, so it is removed and rebuilt.
+  [ -f "$env/install.json" ] || rm -rf "$env"
+  mkdir -p "$env/downloads"
+  dl="$env/downloads"
+  trap '[ -f "$env/install.json" ] || rm -rf "$env"' EXIT
+fi
+
+if [ ! -f "$dl/$file" ]; then
+  if [ -n "$mirror" ]; then
+    [ -f "$mirror/$file" ] || fail "$file is missing from $mirror"
+    cp "$mirror/$file" "$dl/$file"
+  else
+    curl -fsSL --proto '=https' --proto-redir '=https' -o "$dl/$file" "$node_url" || { rm -f "$dl/$file"; fail "download failed: $node_url"; }
+  fi
+fi
+# Verify before any extraction. A mismatch fails closed and leaves no archive behind.
+got=$(shasum -a 256 "$dl/$file" | cut -d' ' -f1)
+[ "$got" = "$node_sha" ] || { rm -f "$dl/$file"; fail "sha256 mismatch for $file"; }
+mkdir -p "$env/tools/node"
+tar -xf "$dl/$file" -C "$env/tools/node"
+[ -x "$env/tools/node/$node_bin" ] || fail "the Node archive has no $node_bin"
+
+# The trap above does not run after exec, so scripts/install.mjs removes its own partial env.
+exec "$env/tools/node/$node_bin" "$repo/scripts/install.mjs" "$@" --env "$env" --pair "$pair"

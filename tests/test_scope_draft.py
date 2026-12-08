@@ -263,6 +263,18 @@ def test_semantic_error_is_kept_in_the_stored_draft(tmp_path):
     assert stored["status"] == "invalid" and stored["errors"] == result["errors"]
 
 
+def test_draft_keeps_at_most_200_errors_and_counts_the_rest(tmp_path, monkeypatch):
+    state, wid, _ = make_workspace(tmp_path)
+    errors = [f"error {number}" for number in range(250)]
+    monkeypatch.setattr(scope, "validate_form", lambda state, wid, form: (form, errors))
+
+    result = scope_draft.run(state, wid, "op-many", agent=FakeAgent(succeeded([write(GOOD)])))
+
+    assert len(result["errors"]) == 200
+    assert result["errors"][:199] == errors[:199] and result["errors"][-1] == "... and 51 more errors"
+    assert scope.draft(state, wid)["errors"] == result["errors"]
+
+
 @pytest.mark.parametrize("answer", ANSWERS)
 def test_shape_invalid_answer_fails_and_keeps_the_previous_draft(tmp_path, answer):
     state, wid, _ = make_workspace(tmp_path)

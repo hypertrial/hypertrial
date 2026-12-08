@@ -188,6 +188,25 @@ def test_show_saved_form_on_a_stale_scope_is_an_error(saved):
     assert "KeyError" not in result.output
 
 
+def test_scope_dry_run_reports_a_scope_that_moved_after_its_run_as_an_error(saved, worker, monkeypatch):
+    state, wid = saved
+    worker(PassingWorker())
+    run = service.scope_dry_run
+
+    def run_then_edit(state, wid, operation_id, **kwargs):
+        counts = run(state, wid, operation_id, **kwargs)
+        assert scope.save(state, wid, scope_form(summary="Exchange coverage audit, edited"))["status"] == "saved"
+        return counts
+
+    monkeypatch.setattr(service, "scope_dry_run", run_then_edit)
+
+    result = invoke(state, "scope", "dry-run", wid)
+
+    assert result.exit_code == 2, result.output
+    assert "The scope changed after the dry run; run it again" in result.output
+    assert "KeyError" not in result.output
+
+
 def test_scope_dry_run_refuses_an_unsaved_scope_with_exit_2(tmp_path, worker):
     state = tmp_path / "state"
     wid = workspace.create(state, source_repo(tmp_path / "src"), "rust")["workspaceId"]

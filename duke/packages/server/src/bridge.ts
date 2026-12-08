@@ -23,26 +23,10 @@ export function mentatIdentity(bin: string): MentatPin {
 }
 
 const sameIdentity = (a: MentatPin, b: MentatPin) => a.version === b.version && a.packageDigest === b.packageDigest && a.codex === b.codex;
-// A source checkout always expects its in-tree build. The release identity (DUKE_MENTAT_IDENTITY, set by duke-local.mjs)
-// applies only where there is no in-tree build, and must agree with it where both exist.
+// The exact pair: Duke expects the identity of the in-tree Mentat build. Read on every call, so a rebuilt build is seen without restarting Duke.
 export function expectedMentatPin(tree = inTreeMentat): MentatPin {
-  const released = process.env.DUKE_MENTAT_IDENTITY;
-  let releasedPin: MentatPin | undefined;
-  if (released !== undefined) {
-    let value: unknown;
-    try { value = JSON.parse(released); } catch { value = undefined; }
-    const pin = mentatPinSchema.safeParse(value);
-    if (!pin.success) throw new Error('DUKE_MENTAT_IDENTITY must hold the release manifest identity {version, packageDigest, codex}.');
-    releasedPin = pin.data;
-  }
-  if (!existsSync(tree)) {
-    if (releasedPin) return releasedPin;
-    throw new Error('The in-tree Mentat build is missing at .venv/bin/mentat. Run `uv sync --locked` at the repository root.');
-  }
-  // Read on every call, so a rebuilt in-tree build is seen without restarting Duke.
-  const pin = mentatIdentity(tree);
-  if (releasedPin && !sameIdentity(releasedPin, pin)) throw new Error(`DUKE_MENTAT_IDENTITY (Mentat ${releasedPin.version} ${releasedPin.packageDigest}, Codex ${releasedPin.codex}) does not match the in-tree Mentat build (Mentat ${pin.version} ${pin.packageDigest}, Codex ${pin.codex}) in this checkout. Unset DUKE_MENTAT_IDENTITY or run uv sync --locked at the repository root.`);
-  return pin;
+  if (!existsSync(tree)) throw new Error('The in-tree Mentat build is missing at .venv/bin/mentat. Run `uv sync --locked` at the repository root.');
+  return mentatIdentity(tree);
 }
 // Checks a Mentat executable before Duke runs it directly. The bridge checks its identity during initialize instead.
 export function assertPairedMentat(bin: string): void {

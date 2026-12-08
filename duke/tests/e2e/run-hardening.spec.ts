@@ -40,7 +40,7 @@ test('with a saved key, the API key backend shows Cost Cap, defaulting to $2, an
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'responses', seconds: 3600, costCap: 10 } }]);
 });
 
-// docs/interfaces.md: the browser sends auditId so a retried request keeps its identity. This fails while AuditRun.tsx (line 181) gives a new ID after any RequestError.
+// docs/interfaces.md: the browser sends auditId so a retried request keeps its identity. A 5xx keeps the ID; a 4xx replaces it (next test).
 test('a retried start after a 503 resends the same audit ID', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], startUnavailable: true });
   await page.goto(runRoute);
@@ -49,6 +49,29 @@ test('a retried start after a 503 resends the same audit ID', async ({ page }) =
   await button(page, 'Start Audit').click();
   await expect.poll(() => mock.bodies.length).toBe(2);
   expect(mock.bodies[1].body?.auditId).toBe(mock.bodies[0].body?.auditId);
+  await expect(queuedStatus(page, 2)).toBeVisible();
+});
+
+// A 4xx is a definite refusal, so the retry must not reuse the refused ID: AuditRun.tsx onError gives a new one below 500.
+test('a retried start after a 409 sends a new audit ID', async ({ page }) => {
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [] });
+  const starts: string[] = [];
+  // Routes registered later run first. The first start is refused here; anything else falls through to the mock.
+  await page.route('**/api/v1/audits', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    starts.push(route.request().postDataJSON().auditId);
+    if (starts.length === 1) return route.fulfill({ status: 409, json: { error: 'Audit is already starting.' } });
+    return route.fallback();
+  });
+  await page.goto(runRoute);
+  await button(page, 'Start Audit').click();
+  await expect(page.getByRole('alert')).toContainText('Audit is already starting.');
+  await button(page, 'Start Audit').click();
+  await expect.poll(() => mock.bodies.length).toBe(1);
+  expect(starts).toHaveLength(2);
+  expect(starts[1]).toMatch(idPattern);
+  expect(starts[1]).not.toBe(starts[0]);
+  expect(mock.bodies[0].body?.auditId).toBe(starts[1]);
   await expect(queuedStatus(page, 2)).toBeVisible();
 });
 
@@ -162,6 +185,26 @@ test('the API key is set, replaced and removed in Setup, and only its last four 
 });
 
 // Live updates and reattach
+
+test('an unreadable Keychain shows its error instead of Not Set, and Check Again picks up the saved key', async ({ page }) => {
+  const keychainError = 'Mentat could not read the macOS Keychain.';
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [], apiKey: { set: false, last4: null, error: keychainError } });
+  await page.goto('/setup');
+  const section = page.locator('section.api-key-section');
+  await expect(section.getByText(keychainError, { exact: true })).toBeVisible();
+  await expect(section.getByText('Unlock your login keychain, then select Check Again.')).toBeVisible();
+  await expect(section.getByText('Not Set', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('API Key', { exact: true })).toHaveCount(0);
+  await page.goto(runRoute);
+  await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeDisabled();
+  await expect(page.getByText('Unlock your login keychain, then select Check Again.')).toBeVisible();
+  await page.goto('/setup');
+  await expect(section.getByText(keychainError, { exact: true })).toBeVisible();
+  mock.apiKey = savedKey;
+  await button(section, 'Check Again').click();
+  await expect(section.getByText('Key Set · Ends in 0001')).toBeVisible();
+  await expect(section.getByText(keychainError)).toHaveCount(0);
+});
 
 test('an audit event refreshes the running audit and its log without a reload', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\n' } });

@@ -41,15 +41,19 @@ class Reaper:
         self._fd = fd
 
     def track(self, message: str) -> None:
-        """Send a `+<pgid>` or `-<pgid>` line. Set as `Cancellable.tracker`; raises OSError if the reaper is gone."""
+        """Send a `+<pgid>` or `-<pgid>` line. Set as `Cancellable.tracker`; raises OSError if the reaper is gone or finished."""
+        if self._fd is None:
+            raise OSError("the reaper has finished")
         os.write(self._fd, f"{message}\n".encode("ascii"))
 
     def finish(self) -> None:
         """Mark the audit as finished cleanly, so the reaper kills nothing and removes no containers."""
-        try:
-            os.write(self._fd, b"done\n")
-        finally:
-            os.close(self._fd)
+        if self._fd is not None:
+            fd, self._fd = self._fd, None
+            try:
+                os.write(fd, b"done\n")
+            finally:
+                os.close(fd)
         self._process.wait()
 
 
