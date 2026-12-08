@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type UseMutationResult } from '@tanstack/react-query';
 import type { AuditList, AuditQuestion, AuditResult, AuditRule, AuditRuleDecision, CampaignGetResult } from '@hypertrial/contracts';
 import { post, request, RequestError } from './api';
 import { campaignCap, limits, newAuditId } from './AuditRun';
@@ -61,6 +61,27 @@ export function ResultsView({ workspaceId, campaign, onDecideRule, onAnswerQuest
       void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
     },
   });
+  // Run Again's request state is held here, not in RunAgain: a refetch that moves the latest run shows Loading results, which
+  // unmounts RunAgain, and that would drop a refusal and the audit ID a retry must keep. One ID per form, as in StartAudit:
+  // a 5xx keeps it so a retry cannot start a second run; a 4xx gets a new one.
+  const [limit, setLimit] = useState<number>();
+  const [auditId, setAuditId] = useState(newAuditId);
+  const seconds = audits.data?.audits.find(item => item.auditId === latest?.auditId)?.seconds;
+  const current = limit ?? seconds ?? limits[0].seconds;
+  const runAgain = useMutation({
+    mutationFn: (from: string) => post<{ auditId: string }>(`/audits/${encodeURIComponent(from)}/again`, { auditId, seconds: current }),
+    onSuccess: () => {
+      setAuditId(newAuditId());
+      void client.invalidateQueries({ queryKey: ['audits', campaign.workspaceId] });
+      void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
+      onRunAgain();
+    },
+    onError: error => {
+      if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId());
+      // A refusal means the campaign changed, so its stop or active note is refetched.
+      if (error instanceof RequestError && error.status === 409) void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
+    },
+  });
   const [deciding, setDeciding] = useState<AuditRule>();
   const [answering, setAnswering] = useState<ResultQuestion>();
   if (!selected || !latest) return <Empty title="No Results Yet">Start an audit in Run to see its results.</Empty>;
@@ -100,7 +121,7 @@ export function ResultsView({ workspaceId, campaign, onDecideRule, onAnswerQuest
         </table>
       </div>
       : <p className="page-description">No questions in this run.</p>}
-    <RunAgain campaign={campaign} latest={latest} selected={selected} seconds={audits.data?.audits.find(item => item.auditId === latest.auditId)?.seconds} onRunAgain={onRunAgain}/>
+    <RunAgain campaign={campaign} latest={latest} selected={selected} current={current} runAgain={runAgain} setLimit={setLimit}/>
     <dl className="review-scope">
       <div><dt>Composition Digest</dt><dd>{data.compositionDigest}</dd></div>
       <div><dt>Scope Digest</dt><dd>{data.scopeDigest}</dd></div>
@@ -114,30 +135,11 @@ export function ResultsView({ workspaceId, campaign, onDecideRule, onAnswerQuest
 }
 
 // Run Again is on the latest completed run. It is disabled with the reason when the campaign has stopped, a run is active, an older run is selected, or rules are undecided.
-function RunAgain({ campaign, latest, selected, seconds, onRunAgain }: { campaign: CampaignGetResult; latest: CampaignRun; selected: CampaignRun; seconds?: number; onRunAgain: () => void }) {
-  const client = useQueryClient();
+function RunAgain({ campaign, latest, selected, current, runAgain, setLimit }: { campaign: CampaignGetResult; latest: CampaignRun; selected: CampaignRun; current: number; runAgain: UseMutationResult<{ auditId: string }, Error, string>; setLimit: (seconds: number) => void }) {
   const limitId = useId();
   const noteId = useId();
-  const [limit, setLimit] = useState<number>();
-  // One ID per form instance, as in StartAudit: a 5xx keeps it so a retry cannot start a second run; a 4xx gets a new one.
-  const [auditId, setAuditId] = useState(newAuditId);
   const carries = campaign.again.carries;
   const carriedFrom = campaign.runs.find(run => run.auditId === carries?.fasFrom)?.run;
-  const current = limit ?? seconds ?? limits[0].seconds;
-  const runAgain = useMutation({
-    mutationFn: () => post<{ auditId: string }>(`/audits/${encodeURIComponent(latest.auditId)}/again`, { auditId, seconds: current }),
-    onSuccess: () => {
-      setAuditId(newAuditId());
-      void client.invalidateQueries({ queryKey: ['audits', campaign.workspaceId] });
-      void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
-      onRunAgain();
-    },
-    onError: error => {
-      if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId());
-      // A refusal means the campaign changed, so its stop or active note is refetched.
-      if (error instanceof RequestError && error.status === 409) void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
-    },
-  });
   const active = campaign.runs.find(run => run.status === 'queued' || run.status === 'running' || run.status === 'cancel_requested');
   const note: ReactNode = active ? `Run ${active.run} is in progress. Follow it in Run.`
     : campaign.stop ? <><strong>Campaign Finished: {stopTitles[campaign.stop.reason]}</strong> Edit and approve the scope to start a new campaign.</>
@@ -154,7 +156,7 @@ function RunAgain({ campaign, latest, selected, seconds, onRunAgain }: { campaig
     </div>}
     <ErrorNotice error={runAgain.error}/>
     <div className="section-actions">
-      <button className="button primary" aria-describedby={noteId} disabled={selected !== latest || !carries || runAgain.isPending} onClick={() => runAgain.mutate()}>Run Again</button>
+      <button className="button primary" aria-describedby={noteId} disabled={selected !== latest || !carries || runAgain.isPending} onClick={() => runAgain.mutate(latest.auditId)}>Run Again</button>
     </div>
   </div>;
 }

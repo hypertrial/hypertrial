@@ -87,23 +87,35 @@ def runner_image(tmp_path_factory):
     return repo, rev, image.build(repo, rev)["imageId"]
 
 
-def receipt(copy: Path, aid: str, seq: int) -> dict:
+CAMPAIGN = "e" * 64  # the service's campaignId is the subject digest, the same value as approval.subjectDigest
+
+
+def owner_context(aid: str) -> dict:
+    """The first run's owner context, as the service writes it before the spawn."""
+    return {"version": 1, "auditId": aid, "campaignId": CAMPAIGN, "run": 1, "againOf": None, "suggestions": [],
+            "answers": [], "carried": None}
+
+
+def receipt(copy: Path, aid: str, seq: int, context: dict) -> dict:
     return {"version": 1, "auditId": aid, "workspaceId": WID, "copy": str(copy), "seconds": 1800, "backend": "codex",
             "costCap": None, "queueSeq": seq, "createdAt": "2026-12-07T09:30:00+00:00",
             "approval": {"requestId": "scope-approval-1", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
-            "subject": subject(WID), "status": "queued"}
+            "subject": subject(WID), "status": "queued", "campaignId": context["campaignId"], "run": context["run"],
+            "againOf": context["againOf"], "ownerContextDigest": canonical.digest(canonical.json_bytes(context))}
 
 
 def reserve(state: Path, copy: Path, aid: str) -> int:
-    """What the service does before the spawn: the audit directory, owner.lock held, the queue ticket, the queued receipt.
-    Returns the held owner descriptor; the child keeps the lock once it is spawned."""
+    """What the service does before the spawn: the audit directory, owner.lock held, owner-context.json, the queue ticket,
+    the queued receipt. Returns the held owner descriptor; the child keeps the lock once it is spawned."""
     path = state / "audits" / aid
     path.mkdir(parents=True)
     owner_path = path / "owner.lock"
     owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(owner, fcntl.LOCK_EX)
+    context = owner_context(aid)
+    evidence.write_record(path / "owner-context.json", canonical.json_bytes(context))
     seq = runqueue.enqueue("audit", aid, state, str(copy), owner_path)
-    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt(copy, aid, seq)))
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt(copy, aid, seq, context)))
     return owner
 
 
