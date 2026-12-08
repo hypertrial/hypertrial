@@ -1,6 +1,6 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AuditBackend, AuditJob, AuditPhase, AuditStatus, AuditStop, AuditUsage, SystemStatus } from '@hypertrial/contracts';
+import type { AuditStatus, AutonomyBlockedReason, AutonomyList, AutonomyRecordItem, AutonomyRecordsPage, AutonomyResource, AutonomyRunSnapshot, AutonomyRunSummary, AutonomySessionStatus, AutonomySessionStatusResult, SystemStatus } from '@hypertrial/contracts';
 import { post, request, RequestError } from './api';
 import { JobTable, newAuditId, RunMeter, RunSettings, stopLabels, type RunSettingsValue } from './AuditRun';
 import { RunLog } from './RunLog';
@@ -12,26 +12,12 @@ import './autonomy.css';
 // (the list), ['autonomy-run', runId], ['autonomy-session', sessionId, runStatus], ['autonomy-records', …] and ['autonomy-log-bytes', runId]
 // (the last set by App.tsx). Mentat reads the repository; the browser sends only the project ID.
 
-// The wire shapes this view reads. contracts/src/index.ts has the schemas only.
-type SessionStatus = 'queued' | 'running' | 'paused' | 'completed' | 'blocked' | 'failed' | 'stopped' | 'invalidated';
-type BlockedReason = 'failed_jobs' | 'deferred_decisions' | 'gap_findings' | 'unresolved_claims';
-type Resource = 'claims' | 'requirements' | 'findings' | 'evidence' | 'jobs' | 'inventory';
-type RunSummary = { runId: string; sessionId: string | null; seconds: number; backend: AuditBackend; status: AuditStatus; stop?: AuditStop | null; error?: string };
-type RunSnapshot = RunSummary & { phase: AuditPhase | null; jobs: AuditJob[]; usage: AuditUsage | null; queuePosition?: number };
-type AutonomyList = { initialized: boolean; configCommitted: boolean; runs: RunSummary[]; sessions: { sessionId: string; status: SessionStatus }[] };
-type SessionStatusResult = {
-  sessionId: string; status: SessionStatus; base: string; revision: number; freshness: { status: 'current' | 'unknown' };
-  counts: Record<Resource | 'decisions', number>; blockedBy: BlockedReason[];
-  publications: { status: string; url?: string }[]; merges: { status: string }[];
-};
-type RecordItem = { id?: string; path?: string; unavailable_fields?: string[]; status?: string; freshness?: string; summary?: string; statement?: string; role?: string; loop?: string; severity?: string; method?: string; reason?: string };
-type RecordsPage = { offset: number; total: number; next: number | null; revision: number; items: RecordItem[] };
 type Stage = 'start' | 'queued' | 'running' | 'stopping' | 'paused' | 'blocked' | 'completed' | 'invalidated' | 'failed' | 'interrupted';
 
 const sessionLimits = [{ seconds: 1800, label: '30 Minutes' }, { seconds: 3600, label: '60 Minutes' }, { seconds: 7200, label: '120 Minutes' }];
-const sessionLabels: Record<SessionStatus, string> = { queued: 'Queued', running: 'Running', paused: 'Paused', completed: 'Completed', blocked: 'Blocked', failed: 'Failed', stopped: 'Stopped', invalidated: 'Invalidated' };
-const blockedLabels: Record<BlockedReason, string> = { failed_jobs: 'Failed Jobs', deferred_decisions: 'Deferred Decisions', gap_findings: 'Gap Findings', unresolved_claims: 'Unresolved Claims' };
-const resources: { value: Resource; label: string }[] = [
+const sessionLabels: Record<AutonomySessionStatus, string> = { queued: 'Queued', running: 'Running', paused: 'Paused', completed: 'Completed', blocked: 'Blocked', failed: 'Failed', stopped: 'Stopped', invalidated: 'Invalidated' };
+const blockedLabels: Record<AutonomyBlockedReason, string> = { failed_jobs: 'Failed Jobs', deferred_decisions: 'Deferred Decisions', gap_findings: 'Gap Findings', unresolved_claims: 'Unresolved Claims' };
+const resources: { value: AutonomyResource; label: string }[] = [
   { value: 'claims', label: 'Claims' }, { value: 'requirements', label: 'Requirements' }, { value: 'findings', label: 'Findings' },
   { value: 'evidence', label: 'Evidence' }, { value: 'jobs', label: 'Jobs' }, { value: 'inventory', label: 'Inventory' },
 ];
@@ -40,7 +26,7 @@ const recordFields = [['status', 'Status'], ['freshness', 'Freshness'], ['role',
 const active = (status?: AuditStatus) => status === 'queued' || status === 'running' || status === 'cancel_requested';
 
 // The session status decides the stage once no run is active. A run that ended before its session was created has no session.
-function stageOf(run?: RunSummary, session?: SessionStatusResult): Stage {
+function stageOf(run?: AutonomyRunSummary, session?: AutonomySessionStatusResult): Stage {
   if (run && active(run.status)) return run.status === 'queued' ? 'queued' : run.status === 'running' ? 'running' : 'stopping';
   if (run?.status === 'failed') return 'failed';
   if (run?.status === 'interrupted') return 'interrupted';
@@ -71,7 +57,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   const summary = list.data?.runs.find(run => run.runId === current);
   const detail = useQuery({
     queryKey: ['autonomy-run', current],
-    queryFn: () => request<RunSnapshot>(`/autonomy/runs/${encodeURIComponent(current!)}`),
+    queryFn: () => request<AutonomyRunSnapshot>(`/autonomy/runs/${encodeURIComponent(current!)}`),
     enabled: !!current,
     // Bridge events push progress (App.tsx); this is the 15 s safety refetch while the run is active.
     refetchInterval: query => active(query.state.data?.status) ? 15_000 : false,
@@ -79,17 +65,20 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   const snapshot = detail.data;
   const run = snapshot ?? summary;
   const live = active(run?.status);
-  const sessionId = run ? run.sessionId ?? undefined : list.data?.sessions[0]?.sessionId;
+  // A run that ended without a session (canceled while queued, or refused) hands over the newest session when it is paused or blocked.
+  const newest = list.data?.sessions[0];
+  const handoff = !!run && !live && (newest?.status === 'paused' || newest?.status === 'blocked');
+  const sessionId = run?.sessionId ?? (!run || handoff ? newest?.sessionId : undefined);
   // The status is read again when the run changes state, so a finished run shows its outcome at once.
   const session = useQuery({
     queryKey: ['autonomy-session', sessionId, run?.status],
-    queryFn: () => request<SessionStatusResult>(`${base}/sessions/${encodeURIComponent(sessionId!)}`),
+    queryFn: () => request<AutonomySessionStatusResult>(`${base}/sessions/${encodeURIComponent(sessionId!)}`),
     enabled: !!sessionId,
     refetchInterval: live ? 15_000 : false,
   });
   const logBytes = useQuery<number>({ queryKey: ['autonomy-log-bytes', current], queryFn: () => 0, enabled: false }).data;
   const launch = useMutation({
-    mutationFn: (resumeId?: string) => post<RunSnapshot>(`${base}/runs`, { runId, backend: settings.backend, seconds: settings.seconds, ...(settings.backend === 'responses' ? { costCap: settings.costCap } : {}), ...(resumeId ? { sessionId: resumeId } : {}) }),
+    mutationFn: (resumeId?: string) => post<AutonomyRunSnapshot>(`${base}/runs`, { runId, backend: settings.backend, seconds: settings.seconds, ...(settings.backend === 'responses' ? { costCap: settings.costCap } : {}), ...(resumeId ? { sessionId: resumeId } : {}) }),
     onSuccess: result => {
       client.setQueryData(['autonomy-run', result.runId], result);
       setStarted(result.runId);
@@ -99,7 +88,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
     onError: error => { if (error instanceof RequestError && error.status < 500) setRunId(newAuditId()); },
   });
   const cancel = useMutation({
-    mutationFn: (id: string) => post<RunSnapshot>(`/autonomy/runs/${encodeURIComponent(id)}/cancel`),
+    mutationFn: (id: string) => post<AutonomyRunSnapshot>(`/autonomy/runs/${encodeURIComponent(id)}/cancel`),
     onSuccess: result => {
       client.setQueryData(['autonomy-run', result.runId], result);
       void client.invalidateQueries({ queryKey: ['autonomy', projectId] });
@@ -131,7 +120,9 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   const launchDisabled = readOnly || unavailable || launch.isPending;
   const settingsFields = <RunSettings value={settings} onChange={setSettings} limits={sessionLimits} keySet={keySet} keyError={keyError} disabled={launch.isPending}/>;
   const feedback = sessionId && <Feedback projectId={projectId} sessionId={sessionId} disabled={readOnly}/>;
-  const resumeNamed = !!run?.sessionId && /\bresume\b/i.test(run.error ?? '');
+  const resumeNamed = !!sessionId && /\bresume\b/i.test(run?.error ?? '');
+  // A run canceled before its runner started has no start time, or still waits for the runner.
+  const neverStarted = !run?.startedAt || snapshot?.phase === 'waiting_for_runner';
   let content: ReactNode;
   switch (stage) {
     case 'start': content = <div className="audit-start-form">
@@ -154,7 +145,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
       {feedback}
     </div>; break;
     case 'stopping': content = <div className="audit-progress">
-      <p role="status">Stopping agents and containers…</p>
+      <p role="status">{neverStarted ? 'Canceling the Queued Run…' : 'Stopping agents and containers…'}</p>
       {snapshot && <RunMeter audit={snapshot}/>}
       {snapshot && <JobTable jobs={snapshot.jobs} label="Session Jobs"/>}
     </div>; break;
@@ -199,7 +190,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
       <ErrorNotice error={run?.error ?? 'The run stopped unexpectedly.'}/>
       <div className="autonomy-actions">
         {resumeNamed
-          ? <button className="button primary" disabled={launchDisabled} onClick={() => launch.mutate(run?.sessionId ?? undefined)}>Resume Session</button>
+          ? <button className="button primary" disabled={launchDisabled} onClick={() => launch.mutate(sessionId)}>Resume Session</button>
           : <button className="button primary" disabled={launchDisabled} onClick={() => launch.mutate(undefined)}>Start New Session</button>}
       </div>
     </div>; break;
@@ -268,21 +259,21 @@ function Feedback({ projectId, sessionId, disabled }: { projectId: string; sessi
 
 // The records of the session, 25 a page. A page after the first is pinned to the ledger revision it was read at, so a changed ledger
 // returns 409; the view then goes back to the first page and says so.
-function SessionRecords({ projectId, session }: { projectId: string; session: SessionStatusResult }) {
+function SessionRecords({ projectId, session }: { projectId: string; session: AutonomySessionStatusResult }) {
   const titleId = useId();
-  const [resource, setResource] = useState<Resource>('claims');
+  const [resource, setResource] = useState<AutonomyResource>('claims');
   const [offsets, setOffsets] = useState([0]);
   const [pinned, setPinned] = useState<number>();
   const [changed, setChanged] = useState(false);
   const offset = offsets[offsets.length - 1];
   const page = useQuery({
     queryKey: ['autonomy-records', session.sessionId, session.revision, resource, offset, pinned],
-    queryFn: () => request<RecordsPage>(`/projects/${encodeURIComponent(projectId)}/autonomy/sessions/${encodeURIComponent(session.sessionId)}/records?resource=${resource}&offset=${offset}${pinned === undefined ? '' : `&revision=${pinned}`}`),
+    queryFn: () => request<AutonomyRecordsPage>(`/projects/${encodeURIComponent(projectId)}/autonomy/sessions/${encodeURIComponent(session.sessionId)}/records?resource=${resource}&offset=${offset}${pinned === undefined ? '' : `&revision=${pinned}`}`),
     retry: false,
   });
   const expired = page.error instanceof RequestError && page.error.status === 409;
   useEffect(() => { if (expired) { setOffsets([0]); setPinned(undefined); setChanged(true); } }, [expired]);
-  const choose = (next: Resource) => { setResource(next); setOffsets([0]); setPinned(undefined); setChanged(false); };
+  const choose = (next: AutonomyResource) => { setResource(next); setOffsets([0]); setPinned(undefined); setChanged(false); };
   const label = resources.find(item => item.value === resource)!.label;
   const data = page.data;
   return <section className="autonomy-records" data-testid="autonomy-records" aria-labelledby={titleId}>
@@ -301,12 +292,7 @@ function SessionRecords({ projectId, session }: { projectId: string; session: Se
     {page.isPending && !expired && <p className="autonomy-message" role="status">Loading {label}…</p>}
     {page.isError && !expired && <p className="autonomy-warning" role="alert">Couldn’t load these readings. <button className="text-button" disabled={page.isFetching} onClick={() => void page.refetch()}>Retry Readings</button></p>}
     {data && <>
-      <div className="autonomy-list">{data.items.map(item => <article className="autonomy-row" key={item.path ?? item.id}>
-        <strong>{item.path ?? item.id}</strong>
-        {(item.statement ?? item.summary) && <p>{item.statement ?? item.summary}</p>}
-        <dl>{recordFields.map(([key, name]) => item[key] !== undefined && <div key={key}><dt>{name}</dt><dd>{item[key]}</dd></div>)}</dl>
-        {item.unavailable_fields && item.unavailable_fields.length > 0 && <p className="autonomy-message">Unavailable: {item.unavailable_fields.join(', ')}</p>}
-      </article>)}</div>
+      <div className="autonomy-list">{data.items.map(item => <RecordRow key={'path' in item ? item.path : item.id} item={item}/>)}</div>
       {data.items.length === 0 && <p className="autonomy-message">No {label} Yet.</p>}
       <div className="autonomy-paging">
         <span>{data.total ? `${data.offset + 1}–${data.offset + data.items.length} of ${data.total}` : '0 Results'}</span>
@@ -315,4 +301,18 @@ function SessionRecords({ projectId, session }: { projectId: string; session: Se
       </div>
     </>}
   </section>;
+}
+
+// An inventory item is a surface with its mapping status; a record is a ledger entry with the fields the projection kept.
+function RecordRow({ item }: { item: AutonomyRecordItem }) {
+  if ('path' in item) return <article className="autonomy-row">
+    <strong>{item.path}</strong>
+    <dl><div><dt>Status</dt><dd>{item.status}</dd></div><div><dt>Reason</dt><dd>{item.reason}</dd></div></dl>
+  </article>;
+  return <article className="autonomy-row">
+    <strong>{item.id}</strong>
+    {(item.statement ?? item.summary) && <p>{item.statement ?? item.summary}</p>}
+    <dl>{recordFields.map(([key, name]) => item[key] !== undefined && <div key={key}><dt>{name}</dt><dd>{item[key]}</dd></div>)}</dl>
+    {item.unavailable_fields && item.unavailable_fields.length > 0 && <p className="autonomy-message">Unavailable: {item.unavailable_fields.join(', ')}</p>}
+  </article>;
 }

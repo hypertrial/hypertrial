@@ -20,6 +20,7 @@ from . import (
     evidence,
     evidence_projection,
     image,
+    proof_checker,
     reaper,
     runqueue,
     scope_dry_run,
@@ -34,7 +35,7 @@ from .gitio import verify_revision
 from .image_templates import TEMPLATES
 from .project import load_project
 from .project_formal import run_formal, tool_info
-from .runner import run_behavior, runner_info
+from .runner import docker, run_behavior, runner_info
 from .service import MAX_MESSAGE
 
 PROTOCOL = 2
@@ -48,10 +49,14 @@ _ALLOWED = {
     "initialize": {"protocol"},
     "system.status": set(),
     "project.inspect": _SCOPE, "spec.check": _SCOPE | {"against"}, "spec.importOpenspec": _SCOPE,
-    "verification.start": _CANDIDATE | {"operationId"},
+    "verification.start": _CANDIDATE | {"operationId", "proofCampaigns"},
     "verification.cancel": {"operationId"}, "operation.get": {"operationId"},
     "runner.start": {"operationId", "recreate"}, "runner.stop": set(),
     "runner.image.build": {"operationId", "repo", "revision"},
+    "proof.image.build": {"operationId"},
+    "proof.prepare": {"operationId", "repo", "base", "revision", "out", "targets"},
+    "proof.check": {"operationId", "campaignId", "submission"},
+    "proof.get": {"campaignId"}, "proof.list": {"repo", "base", "revision"},
     "runs.list": _SCOPE, "runs.get": _SCOPE | {"runId", "revision"},
     "evidence.export": {"runId", "out", "campaignId", "cohortId"},
     "evidence.verify": {"path"},
@@ -108,6 +113,13 @@ def _path(params, key):
     return value
 
 
+def _targets(params):
+    targets = params.get("targets")
+    if targets is not None and (not isinstance(targets, list) or not all(isinstance(item, str) and item for item in targets)):
+        raise ValueError("Invalid targets")
+    return targets
+
+
 def _sync_cancel(directory):
     fd = os.open(directory / "cancel", os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -117,7 +129,9 @@ def _sync_cancel(directory):
     evidence.sync_directory(directory)
 
 
-_RUNNER_KINDS = ("runner.start", "runner.image.build", "workspace.create", "scope.draft", "scope.dryRun")
+_RUNNER_KINDS = ("runner.start", "runner.image.build", "proof.image.build", "workspace.create", "scope.draft", "scope.dryRun")
+_QUEUED_KINDS = ("verification", "proof.prepare", "proof.check")  # these take a runner queue turn
+_PROOF_KINDS = ("proof.prepare", "proof.check")  # their Lean step containers carry the operation label
 
 
 class BridgeConflict(ValueError):
@@ -171,6 +185,18 @@ def _clear_termination_markers(state):
         marker.unlink(missing_ok=True)
 
 
+def _kill_proof_steps(operation_id):
+    """Kill the Lean step containers of a proof operation by label; each killed step fails, so its check is incomplete."""
+    try:
+        _, out, _ = docker(colima.CONTEXT, "ps", "-aq", "--filter",
+                           f"label={proof_checker.OPERATION_LABEL}={operation_id}", timeout=20)
+        ids = out.decode("ascii").split()
+        if ids:
+            docker(colima.CONTEXT, "kill", *ids, timeout=20)
+    except ValueError as exc:  # runner.docker wraps every failure in ValueError
+        raise BridgeInternal("Proof step containers could not be stopped") from exc
+
+
 def _queued_position(seq):
     """The 1-based queue position of a ticket that has not started yet, or None once it runs or is gone."""
     waiting = [entry for entry in runqueue.entries() if entry["seq"] == seq and not entry["running"]]
@@ -190,8 +216,8 @@ class Bridge:
         self.api_key = None  # system.status's apiKey; None until read, and after a change that failed
         self.notion_token = None  # system.status's notionToken, cached the same way
 
-    def state_directory(self, project=None):
-        return evidence.state_directory(self.state, candidate_root=project.root if project else None)
+    def state_directory(self, project=None, *, create=True):
+        return evidence.state_directory(self.state, create=create, candidate_root=project.root if project else None)
 
     def project(self, params):
         return load_project(_path(params, "repo"), _string(params, "base", maximum=64))
@@ -337,12 +363,13 @@ class Bridge:
         """Runner and image operations still in progress, for system.status."""
         found = {}
         for receipt in self.active_operations(state):
-            if receipt.get("kind") not in _RUNNER_KINDS or receipt["kind"].startswith("scope."):
-                continue
-            if receipt["kind"] == "runner.start":
-                found["runner"] = receipt["operationId"]
-            else:
-                found["image"] = {"operationId": receipt["operationId"], "repo": receipt["scope"]["repo"]}
+            if receipt.get("kind") == "proof.image.build":
+                found["leanImage"] = receipt["operationId"]
+            elif receipt.get("kind") in _RUNNER_KINDS and not receipt["kind"].startswith("scope."):
+                if receipt["kind"] == "runner.start":
+                    found["runner"] = receipt["operationId"]
+                else:
+                    found["image"] = {"operationId": receipt["operationId"], "repo": receipt["scope"]["repo"]}
         return found
 
     def scope_running(self, state, wid):
@@ -437,7 +464,8 @@ class Bridge:
             project = self.project(params)
             self.state_directory(project)
             revision = verify_revision(project.root, _string(params, "revision", maximum=64))
-            return project, {**decision.scope(project), "kind": kind, "revision": revision, "state": str(state)}
+            return project, {**decision.scope(project), "kind": kind, "revision": revision, "state": str(state),
+                             "proofCampaigns": service.proof_campaign_ids(params.get("proofCampaigns"))}
         if kind in _CLAIMS_KINDS:
             repo = _path(params, "repo")
             base = verify_revision(repo, _string(params, "base", maximum=64))
@@ -458,6 +486,21 @@ class Bridge:
             wid = _string(params, "workspaceId", maximum=64)
             _, subject_digest = scope_dry_run.dry_run_subject(state, wid)
             return None, {"kind": kind, "state": str(state), "workspaceId": wid, "subjectDigest": subject_digest}
+        if kind == "proof.image.build":
+            return None, {"kind": kind, "state": str(state)}
+        if kind == "proof.prepare":
+            project = self.project(params)
+            prepared_state = self.state_directory(project)
+            out = _path(params, "out")
+            if out.exists():
+                raise ValueError("out must not exist")
+            decision.approval(prepared_state, project)  # refused before any operation exists
+            return None, {"kind": kind, "state": str(prepared_state), "repo": str(project.root), "base": project.base,
+                          "revision": verify_revision(project.root, _string(params, "revision", maximum=64)),
+                          "out": str(out), "targets": _targets(params)}
+        if kind == "proof.check":
+            return None, {"kind": kind, "state": str(state), "campaignId": _string(params, "campaignId", maximum=64),
+                          "submission": str(_path(params, "submission"))}
         repo = _path(params, "repo")
         revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
         return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
@@ -495,8 +538,9 @@ class Bridge:
                 try:
                     approved = decision.approval(state, project) if project is not None else None
                     receipt = {"operationId": operation_id, "kind": kind, "scope": binding, "status": "running"}
-                    if kind == "verification":
-                        receipt["queueSeq"] = runqueue.enqueue(kind, operation_id, state, binding["repo"],
+                    if kind in _QUEUED_KINDS:
+                        receipt["queueSeq"] = runqueue.enqueue(kind, operation_id, state,
+                                                               binding.get("repo") or binding.get("campaignId", ""),
                                                                directory / "owner.lock")
                     evidence.write_record(path, json_bytes(receipt))
                     gate = threading.Event()
@@ -563,13 +607,25 @@ class Bridge:
                 result = service.claims_sync(Path(scope["repo"]), scope["base"], scope["pageId"],
                                              publish=scope["kind"] == "claims.publish")
                 outcome = {"status": "completed", "result": result}
+            elif scope["kind"] == "proof.image.build":
+                outcome = {"status": "completed", "result": service.lean_image_build()}
+            elif scope["kind"] in _PROOF_KINDS:
+                with runqueue.turn(receipt["queueSeq"], cancelled=lambda: (directory / "cancel").exists()), \
+                        proof_checker.operation_scope(receipt["operationId"], checkpoint):
+                    if scope["kind"] == "proof.prepare":
+                        result = service.proof_prepare(state, Path(scope["repo"]), scope["base"], scope["revision"],
+                                                       scope["out"], scope["targets"])
+                    else:
+                        result = service.proof_check(state, scope["campaignId"], scope["submission"])
+                checkpoint()  # a cancel during the check leaves the operation incomplete, as a verification does
+                outcome = {"status": "completed", "result": result}
             else:
                 with runqueue.turn(receipt["queueSeq"], cancelled=lambda: (directory / "cancel").exists()):
                     guard = reaper.start(os.getpid())  # if the bridge dies, the reaper ends this verification's grandchildren
                     Cancellable.tracker = guard.track
                     try:
                         record = verification.verify(
-                            Path(scope["repo"]), scope["base"], scope["revision"], None,
+                            Path(scope["repo"]), scope["base"], scope["revision"], scope["proofCampaigns"],
                             state_root=state, read_approval=approval,
                             scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
                             runner_info=checked(runner_info), run_behavior=checked(run_behavior),
@@ -631,6 +687,8 @@ class Bridge:
                     else:
                         os.close(fd)
                     _sync_cancel(directory)
+                    if snapshot.get("kind") in _PROOF_KINDS:
+                        _kill_proof_steps(operation_id)
                     snapshot["status"] = "cancel_requested"
                     if not self.closing:
                         self.notify(snapshot)
@@ -676,13 +734,15 @@ class Bridge:
         if method == "system.status":
             state = self.state_directory()
             return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
+                    "lean": service.lean_status(),
                     "operations": self.runner_operations(state), "apiKey": self.api_key_status(),
                     "notionToken": self.notion_token_status(),
                     "queue": {"length": len(service.queue_list(state)["entries"])}}
         if method == "runner.stop":
             return self.runner_stop()
         if method in ("verification.start", "runner.start", "runner.image.build", "workspace.create",
-                      "scope.draft", "scope.dryRun", "claims.check", "claims.publish"):
+                      "scope.draft", "scope.dryRun", "proof.image.build", "proof.prepare", "proof.check",
+                      "claims.check", "claims.publish"):
             return self.operation_start(params, {"verification.start": "verification"}.get(method, method))
         if method == "queue.list":
             return service.queue_list(self.state_directory())
@@ -804,7 +864,7 @@ class Bridge:
         if method == "spec.check":
             project = self.project(params)
             against = _string(params, "against", maximum=64) if "against" in params else None
-            return service.spec_check(self.state_directory(project), project, against)
+            return service.spec_check(self.state_directory(project, create=False), project, against)
         if method == "spec.importOpenspec":
             return service.spec_import_openspec(_path(params, "repo"), _string(params, "base", maximum=64))
         if method == "runs.list":
@@ -865,6 +925,12 @@ class Bridge:
             ref = {key: params.get(key) for key in evidence_projection.REF_KEYS}
             return service.evidence_inspect(self.pinned_state(params), ref["runId"],
                                             pin={"repo": repo, "ref": ref})
+        if method == "proof.get":
+            return service.proof_get(self.state_directory(), _string(params, "campaignId", maximum=64))
+        if method == "proof.list":
+            optional = {key: _string(params, key, maximum=64) for key in ("base", "revision") if key in params}
+            return service.proof_list(self.pinned_state(params), _path(params, "repo"),
+                                      optional.get("base"), optional.get("revision"))
         if method == "evidence.compare":
             repo, before, after = _string(params, "repo"), params.get("before"), params.get("after")
             if not isinstance(before, dict) or not isinstance(after, dict):

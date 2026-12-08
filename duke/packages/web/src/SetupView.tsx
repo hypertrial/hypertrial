@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import type { CodexLogin, ImageBuildResult, NextAction, OperationReceipt, Project, RunnerStatus, Snapshot, SystemStatus } from '@hypertrial/contracts';
+import type { CodexLogin, ImageBuildResult, LeanStatus, NextAction, OperationReceipt, Project, RunnerStatus, Snapshot, SystemStatus } from '@hypertrial/contracts';
 import { request } from './api';
 import { KeychainSection } from './KeychainSection';
 import { Dialog, ErrorNotice, Status } from './ui';
@@ -10,6 +10,7 @@ type Act = <T>(path: string, body?: unknown) => Promise<T | undefined>;
 const nextAction: Record<NextAction, string> = {
   install_colima: 'Install Colima, then select Check Again.',
   start_runner: 'Start the runner before verifying candidates.',
+  build_lean_image: 'Build the Lean image below, then select Check Again.',
   recreate_runner: 'Recreate the runner, then select Check Again.',
   build_image: 'Build each project image below to check its committed .mentat/Dockerfile.',
   install_codex: 'Install the pinned Codex on PATH, then select Check Again.',
@@ -17,6 +18,12 @@ const nextAction: Record<NextAction, string> = {
   none: 'Resolve the detail above, then select Check Again.',
 };
 const guidance = (next: NextAction, ready: boolean) => ready && next === 'none' ? 'No action needed.' : nextAction[next];
+const leanGuidance: Record<LeanStatus['next'], string> = {
+  build_lean_image: 'Build the Lean image before preparing proofs.',
+  start_runner: 'Start the runner, then build the Lean image.',
+  recreate_runner: 'Recreate the runner, then build the Lean image.',
+  none: 'No action needed.',
+};
 const signIn: Record<CodexLogin, string> = { chatgpt: 'Signed in with ChatGPT', 'api key': 'Signed in with an API key', none: 'Not signed in' };
 const mounts: Record<RunnerStatus['mounts'], string> = { unshared: 'Unshared', mounted: 'Mounted', unknown: 'Unknown' };
 const versionNames: Record<string, string> = { colima: 'Colima', docker: 'Docker', buildx: 'Buildx' };
@@ -45,6 +52,16 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
   const runnerBusy = !!status?.operations?.runner || active(runnerReceipt.data);
   const runner = status?.runner;
   const codex = status?.codex;
+  const lean = status?.lean;
+  const [leanOperation, setLeanOperation] = useState<string>();
+  const leanReceipt = useOperation(status?.operations?.leanImage ?? leanOperation);
+  const leanBuilding = active(leanReceipt.data);
+  // A settled build refreshes the system status, which names the image ID.
+  useEffect(() => { if (leanReceipt.data && !active(leanReceipt.data)) void system.refetch(); }, [leanReceipt.data]);
+  const buildLean = async () => {
+    const result = await act<{ operationId: string }>('/proof/image');
+    if (result) setLeanOperation(result.operationId);
+  };
   const startRunner = async (recreate: boolean) => {
     const result = await act<{ operationId: string }>('/runner/start', { recreate });
     if (result) { setRunnerOperation(result.operationId); setConfirmRecreate(false); }
@@ -96,6 +113,21 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
         {runnerBusy && <p role="status">Runner operation running…</p>}
         <OperationOutcome receipt={runnerReceipt.data} retry="select a runner action again"/>
         <div className="section-actions">{runnerActions}</div>
+      </div>
+    </section>}
+    {lean && <section className="settings-section" aria-labelledby="setup-lean">
+      <div><h2 id="setup-lean">Lean Image</h2><p>The Lean checker that proof campaigns run in the runner.</p></div>
+      <div>
+        <Status value={lean.imageId ? 'ready' : 'missing'}/>
+        <dl className="review-scope">
+          <div><dt>Version</dt><dd>Lean {lean.version}</dd></div>
+          <div><dt>Image ID</dt><dd>{lean.imageId ?? 'Not built'}</dd></div>
+        </dl>
+        <p>Downloads the official Lean 4.35.0 release into the runner VM. Nothing is installed on this Mac.</p>
+        <p>{leanGuidance[lean.next]}</p>
+        {leanBuilding && <p role="status">Building the Lean image…</p>}
+        <OperationOutcome receipt={leanReceipt.data} retry="select Build Lean Image again"/>
+        <div className="section-actions">{lean.next === 'build_lean_image' && <button className="button primary" disabled={busy || runnerBusy || leanBuilding || !!status?.operations?.leanImage} onClick={() => void buildLean()}>Build Lean Image</button>}</div>
       </div>
     </section>}
     <section className="settings-section" aria-labelledby="setup-images">

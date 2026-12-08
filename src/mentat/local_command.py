@@ -605,7 +605,7 @@ def _retention_settled(store: Store, coordinator: Coordinator, session_id: str, 
     try:
         if os.path.lexists(store.path.with_suffix(".termination-unconfirmed")):
             return False
-        if any(not task.done() for task in coordinator._pending_tasks):
+        if not coordinator.wait_idle(0):
             return False
         if audit:
             return True

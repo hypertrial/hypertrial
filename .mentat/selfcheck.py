@@ -296,7 +296,13 @@ def integrity(root):
     exported = f.invoke("evidence", "export", run_id, "--out", str(destination), "--json")
     assert exported.exit_code == 0, exported.output
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert manifest["bundle_format"] == 2 and not (destination / "report.md").exists()
+    assert manifest["kind"] == "run" and manifest["id"] == run_id, manifest
+    assert {row["path"] for row in manifest["files"]} == {
+        p.relative_to(destination).as_posix() for p in destination.rglob("*")
+        if p.is_file() and p != destination / "manifest.json"
+    }, manifest
+    run = destination / "runs" / run_id
+    run_record = json.loads((run / "manifest.json").read_text())
     for key in (
         "base",
         "revision",
@@ -304,10 +310,11 @@ def integrity(root):
         "snapshot_digest",
         "reproduce",
     ):
-        assert manifest[key] == record[key], (key, manifest)
-    assert {p.name: p.read_bytes() for p in destination.iterdir()} == {
+        assert run_record[key] == record[key], (key, run_record)
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == {
         p.name: p.read_bytes() for p in bundle.iterdir()
     }
+    assert (destination / "receipts" / run_id).read_bytes() == (f.state / "receipts" / run_id).read_bytes()
     for name in (
         "manifest.json",
         record["cases"][0]["checks"][0]["artifacts"]["result0.txt"],

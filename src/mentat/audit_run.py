@@ -448,7 +448,7 @@ class Progress:
                 _quietly(self._usage)
 
     def _poll(self) -> None:
-        if self._store is None:
+        if self._store is None or self._session is None:
             return
         session = self._session()
         if session is not None and session != self._seen:

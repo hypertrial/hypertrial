@@ -20,7 +20,7 @@ def test_known_repository_pins_all_minimum_gates_outside_repo(tmp_path):
     path = state_path(repo, tmp_path / "state")
     assert not path.is_relative_to(repo)
     assert policy["mandatory_local_checks"] == [["scripts/verify"], ["scripts/check-autonomy-package"]]
-    assert policy["mandatory_worker_checks"] == []  # verify-worker gates only the checker inputs (until M11)
+    assert policy["mandatory_worker_checks"] == []
     assert policy["auto_merge"] is True
     assert load_policy_path(path) == policy
     changed = {**config, "local_checks": [["true"]]}
@@ -133,7 +133,7 @@ def _trial_fixture(tmp_path, monkeypatch, *, protected=True, controller_kind='cl
     _init_repo(target)
     (target / 'app.py').write_text('print("evaluated target")\n')
     config = pinned(default_config(target))
-    config.update(local_checks=[], worker_checks=[['scripts/verify-worker']] if protected else [],
+    config.update(local_checks=[], worker_checks=[['scripts/verify-docker']] if protected else [],
                   source_checks=[], auto_merge=False)
     (target / '.mentat').mkdir()
     (target / '.mentat/workspace.json').write_text(json.dumps(config))

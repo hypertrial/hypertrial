@@ -9,6 +9,7 @@ import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
 import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, cohortIdParamsSchema, cohortImportParamsSchema, cohortStartParamsSchema, evidenceExportParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, setNotionTokenParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { autonomyFeedbackParamsSchema, autonomyInitParamsSchema, autonomyResumeParamsSchema, autonomyRunIdParamsSchema, autonomyRunParamsSchema } from '@hypertrial/contracts';
+import { proofCheckParamsSchema, proofGetParamsSchema, proofListParamsSchema, proofPrepareParamsSchema, verificationStartParamsSchema } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
 import { MentatError, MentatNotSent } from './bridge.js';
 import { Sessions, secretEqual } from './auth.js';
@@ -63,6 +64,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  const auditParam=(c:any)=>{const auditId=c.req.param('id');if(!auditIdParamsSchema.safeParse({auditId}).success)throw new ServiceError('Provide an audit ID.');return auditId as string;};
  const cohortParam=(c:any)=>{const cohortId=c.req.param('id');if(!cohortIdParamsSchema.safeParse({cohortId}).success)throw new ServiceError('Provide a cohort ID.');return cohortId as string;};
  const autonomyRunParam=(c:any)=>{const runId=c.req.param('id');if(!autonomyRunIdParamsSchema.safeParse({runId}).success)throw new ServiceError('Provide a run ID.');return runId as string;};
+ const proofParam=(c:any)=>{const campaignId=c.req.param('campaignId');if(!proofGetParamsSchema.safeParse({campaignId}).success)throw new ServiceError('Provide a campaign ID.');return campaignId as string;};
  const sessionParam=(c:any)=>{const sessionId=c.req.param('sid');if(!/^[a-f0-9]{32}$/.test(sessionId))throw new ServiceError('Provide a session ID.');return sessionId as string;};
  async function body<T>(c:any,schema:{safeParse(v:unknown):any}):Promise<T> {
   const raw=await c.req.text(); if(Buffer.byteLength(raw)>65536) throw new ServiceError('Request exceeds 64 KiB.',413);
@@ -97,7 +99,9 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/runner/start',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{recreate?:boolean}>(c,runnerStartSchema):{};return c.json(await service.startRunner(input.recreate===true),202);});
  app.post('/api/v1/runner/stop',async c=>c.json(await service.stopRunner()));
  app.post('/api/v1/projects/:id/image',async c=>c.json(await service.buildImage(c.req.param('id')),202));
- app.get('/api/v1/operations/:id',async c=>{const id=c.req.param('id');if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))throw new ServiceError('Provide an operation ID.');return c.json(await service.operation(id));});
+ const operationParam=(c:any)=>{const id=c.req.param('id');if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))throw new ServiceError('Provide an operation ID.');return id as string;};
+ app.get('/api/v1/operations/:id',async c=>c.json(await service.operation(operationParam(c))));
+ app.post('/api/v1/operations/:id/cancel',async c=>c.json(await service.cancelProof(operationParam(c))));
  app.post('/api/v1/projects/:id/baseline',async c=>{
   const id=c.req.param('id'), raw=await c.req.text();
   if(Buffer.byteLength(raw)>65536)throw new ServiceError('Request exceeds 64 KiB.',413);
@@ -121,7 +125,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/tasks/:id/recover',async c=>{const raw=await c.req.json().catch(()=>({}));return c.json(await service.recover(c.req.param('id'),raw.confirmedStopped===true));});
  app.post('/api/v1/tasks/:id/archive',c=>c.json(service.archive(c.req.param('id'))));
  app.post('/api/v1/tasks/:id/cleanup',async c=>c.json(await service.cleanup(c.req.param('id'))));
- app.post('/api/v1/tasks/:id/verify',async c=>c.json(await service.verify(c.req.param('id'))));
+ app.post('/api/v1/tasks/:id/verify',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{proofCampaigns?:string[]}>(c,verificationStartParamsSchema.pick({proofCampaigns:true})):{};return c.json(await service.verify(c.req.param('id'),false,input.proofCampaigns));});
  app.post('/api/v1/tasks/:id/requests/:requestId',async c=>{const input=await body<{decision:'approved'|'declined';answers?:Record<string,string>}>(c,requestDecisionSchema);return c.json(await service.respond(c.req.param('id'),c.req.param('requestId'),input.decision,input.answers));});
  app.patch('/api/v1/settings',async c=>c.json(service.updateSettings(await body(c,settingsSchema))));
  app.post('/api/v1/decisions/prepare',async c=>c.json(await service.prepareDecision(await body<DecisionPrepareInput>(c,decisionPrepareSchema))));
@@ -161,6 +165,12 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/cohorts/:id',async c=>c.json(await service.getCohort(cohortParam(c))));
  app.post('/api/v1/cohorts/:id/start',async c=>{const cohortId=cohortParam(c);return c.json(await service.startCohort(cohortId,await body<Parameters<typeof service.startCohort>[1]>(c,cohortStartBody(cohortId))),202);});
  app.post('/api/v1/exports',async c=>{const result=await service.exportEvidence(await body<Parameters<typeof service.exportEvidence>[0]>(c,exportSourceSchema));return c.json({downloadUrl:await publishExport(result.exportId,result.path),verify:result.verify},201);});
+ // M11 Lean proofs. The browser names a revision, targets and a submission folder; Duke supplies the repository, base and task folder.
+ app.post('/api/v1/proof/image',async c=>c.json(await service.buildLeanImage(),202));
+ app.get('/api/v1/projects/:id/proofs',async c=>{const revision=c.req.query('revision');if(revision!==undefined&&!proofListParamsSchema.pick({revision:true}).safeParse({revision}).success)throw new ServiceError('Provide a valid revision.');return c.json(await service.listProofs(c.req.param('id'),revision));});
+ app.post('/api/v1/projects/:id/proofs',async c=>c.json(await service.prepareProof(c.req.param('id'),await body<Parameters<typeof service.prepareProof>[1]>(c,proofPrepareParamsSchema.pick({revision:true,targets:true}))),202));
+ app.get('/api/v1/proofs/:campaignId',async c=>c.json(await service.getProof(proofParam(c))));
+ app.post('/api/v1/proofs/:campaignId/check',async c=>{const campaignId=proofParam(c);return c.json(await service.checkProof(campaignId,await body<Parameters<typeof service.checkProof>[1]>(c,proofCheckParamsSchema.pick({submission:true}))),202);});
  // M9 autonomy. The mutations are session- and CSRF-checked by the middleware above, like every /api route.
  app.get('/api/v1/projects/:id/autonomy',async c=>c.json(await service.listAutonomy(c.req.param('id'))));
  app.post('/api/v1/projects/:id/autonomy/init',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<Parameters<typeof service.initAutonomy>[1]>(c,autonomyInitParamsSchema.omit({repo:true})):{};return c.json(await service.initAutonomy(c.req.param('id'),input));});

@@ -7,6 +7,7 @@ Codex or GitHub. HOME is temporary (the autouse fixture in conftest), so the per
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -71,6 +72,14 @@ def wait_terminal(state: Path, rid: str, timeout: float = 60) -> dict:
             return snapshot
         assert time.monotonic() < deadline, "timed out waiting for the autonomy run"
         time.sleep(0.05)
+
+
+def environment_dump(tmp_path: Path) -> tuple[list[str], Path]:
+    """A child that writes its environment to a file and exits, so a test sees what the spawn passed it."""
+    out = tmp_path / "child-env.json"
+    script = tmp_path / "dump-env.py"
+    script.write_text(f"import json, os\nwith open({str(out)!r}, 'w') as f:\n    json.dump(dict(os.environ), f)\n")
+    return [sys.executable, "-I", str(script)], out
 
 
 def refused_guard():
@@ -309,9 +318,9 @@ def test_the_ticket_exists_before_the_spawn_and_is_pruned_when_the_spawn_fails(r
     seen = []
     real_spawn = service._spawn
 
-    def spawn(state, path, cwd, owner, child):
+    def spawn(state, path, cwd, owner, child, env_keys):
         seen.append(runqueue.entries())
-        real_spawn(state, path, cwd, owner, child)
+        real_spawn(state, path, cwd, owner, child, env_keys)
 
     monkeypatch.setattr(service, "_spawn", spawn)
     snapshot = service.autonomy_start(state, RID, repo, backend="codex", runner_guard=contextlib.nullcontext,
@@ -321,6 +330,50 @@ def test_the_ticket_exists_before_the_spawn_and_is_pruned_when_the_spawn_fails(r
     assert snapshot["status"] == "failed" and snapshot["error"] == "The autonomy process could not be started"
     assert evidence.read_json(state / "autonomy" / "runs" / RID / "receipt.json")["queueSeq"] == entry["seq"]
     assert runqueue.entries() == []
+
+
+def test_the_autonomy_child_gets_the_ssh_agent_and_no_api_keys(ready, tmp_path, monkeypatch):
+    state, repo = ready
+    initialized(state, repo)
+    agent = tmp_path / "agent.sock"
+    for key, value in {"SSH_AUTH_SOCK": str(agent), "OPENAI_API_KEY": "sk-test", "CODEX_API_KEY": "sk-codex",
+                       "GITHUB_TOKEN": "ghp-test", "GH_TOKEN": "gh-test"}.items():
+        monkeypatch.setenv(key, value)
+    child, out = environment_dump(tmp_path)
+    service.autonomy_start(state, RID, repo, backend="codex", runner_guard=contextlib.nullcontext, child=child)
+    deadline = time.monotonic() + 60
+    while not out.exists() or not out.read_text():
+        assert time.monotonic() < deadline, "timed out waiting for the child"
+        time.sleep(0.05)
+    env = json.loads(out.read_text())
+    assert env["SSH_AUTH_SOCK"] == str(agent) and "PATH" in env
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "GITHUB_TOKEN", "GH_TOKEN"):
+        assert key not in env
+
+
+def test_the_autonomy_child_is_spawned_inside_the_runner_guard(ready, tmp_path, monkeypatch):
+    state, repo = ready
+    initialized(state, repo)
+    held, seen = [], []
+
+    @contextlib.contextmanager
+    def guard():
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.pop()
+
+    real_spawn = service._spawn
+
+    def spawn(*args):
+        seen.append(bool(held))
+        real_spawn(*args)
+
+    monkeypatch.setattr(service, "_spawn", spawn)
+    service.autonomy_start(state, RID, repo, backend="codex", runner_guard=guard, child=stub(tmp_path))
+    assert seen == [True]
+    assert wait_terminal(state, RID)["status"] == "completed"
 
 
 def test_init_run_and_feedback_never_write_the_decision_journal(ready, tmp_path):

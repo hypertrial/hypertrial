@@ -2230,8 +2230,7 @@ def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, trans
 
     if marker:
         State.path.with_suffix(".termination-unconfirmed").touch()
-    task = SimpleNamespace(done=lambda: not unfinished)
-    coordinator = SimpleNamespace(_pending_tasks=[task])
+    coordinator = SimpleNamespace(wait_idle=lambda timeout: not unfinished)
     assert local_command._retention_settled(State(), coordinator, "session", audit=audit) is expected
 
 

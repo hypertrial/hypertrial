@@ -71,9 +71,9 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None,
     executable(scripts / "check-release-artifacts.sh", "#!/bin/sh\nexit 0\n")
     tests = tmp_path / "tests"
     tests.mkdir()
-    (tests / ("test_proof_checker.py" if gate == "verify-worker" else "test_fixture.py")).write_text(
-        "import pytest\n\n" + test_body
-    )
+    (tests / "test_fixture.py").write_text("import pytest\n\n" + test_body)
+    if gate == "verify-docker":  # the gate names this file, so it must exist in the fixture tree
+        (tests / "test_proof_docker.py").write_text("import pytest\n\n" + test_body)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     runner = "" if runner_status is None else (
@@ -94,7 +94,7 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None,
     )
     for name in ("lean", "node", "go", "git"):
         executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
-    platform = platform or ("Linux" if gate == "verify-worker" else "Darwin")
+    platform = platform or "Darwin"
     executable(bin_dir / "uname", f"#!/bin/sh\necho {platform}\n")
     # Duke steps run `pnpm` in duke/; the fake records cwd, DUKE_DOCKER_TESTS and args.
     (tmp_path / "duke").mkdir()
@@ -114,39 +114,35 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None,
     )
 
 
-@pytest.mark.parametrize("gate", ["verify-release", "verify-worker"])
 @pytest.mark.parametrize("addopts", ["--color=yes", "--no-summary"])
-def test_gate_rejects_skipped_tests_even_when_summary_changes(tmp_path, gate, addopts):
-    result = run_gate(tmp_path, gate, "def test_fixture():\n    pytest.skip('fixture')\n", addopts)
+def test_gate_rejects_skipped_tests_even_when_summary_changes(tmp_path, addopts):
+    result = run_gate(tmp_path, "verify-release", "def test_fixture():\n    pytest.skip('fixture')\n", addopts)
     assert "1 skipped" in result.stdout + result.stderr
     assert result.returncode != 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("gate", ["verify-release", "verify-worker"])
 @pytest.mark.parametrize(
     ("body", "expected"),
     [("def test_fixture():\n    assert True\n", 0), ("def test_fixture():\n    assert False\n", 1)],
     ids=["passing", "failing"],
 )
-def test_gate_preserves_pytest_success_and_failure(tmp_path, gate, body, expected):
-    result = run_gate(tmp_path, gate, body, "")
+def test_gate_preserves_pytest_success_and_failure(tmp_path, body, expected):
+    result = run_gate(tmp_path, "verify-release", body, "")
     assert (result.returncode == 0) == (expected == 0), result.stdout + result.stderr
     assert ("1 passed" if expected == 0 else "1 failed") in result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("gate,platform", [("verify-release", "Linux"), ("verify-worker", "Linux")])
-def test_linux_gate_allows_xfail(tmp_path, gate, platform):
-    result = run_gate(tmp_path, gate, "@pytest.mark.xfail\ndef test_fixture():\n    assert False\n",
-                      "--no-summary", platform=platform)
+def test_linux_gate_allows_xfail(tmp_path):
+    result = run_gate(tmp_path, "verify-release", "@pytest.mark.xfail\ndef test_fixture():\n    assert False\n",
+                      "--no-summary", platform="Linux")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 xfailed" in result.stdout
 
 
-@pytest.mark.parametrize("gate", ["verify-release", "verify-worker"])
-def test_timed_gate_still_rejects_skips_and_consumes_options(tmp_path, gate):
+def test_timed_gate_still_rejects_skips_and_consumes_options(tmp_path):
     timings = tmp_path / "gate timings.jsonl"
     result = run_gate(
-        tmp_path, gate,
+        tmp_path, "verify-release",
         "def test_fixture():\n"
         "    import os\n"
         "    assert 'MENTAT_TEST_TIMINGS' not in os.environ\n"
@@ -187,7 +183,7 @@ def test_docker_gate_runs_docker_tests_and_rejects_their_skips(tmp_path):
     duke = (tmp_path / "passing" / "duke").resolve()
     assert (tmp_path / "passing" / "pnpm.log").read_text().splitlines() == [
         f"{duke}|{os.environ.get('DUKE_DOCKER_TESTS', '')}|install --frozen-lockfile",
-        f"{duke}|1|exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts tests/unit/mentat-cohort-integration.test.ts tests/unit/mentat-autonomy-integration.test.ts",
+        f"{duke}|1|exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts tests/unit/mentat-cohort-integration.test.ts tests/unit/mentat-autonomy-integration.test.ts tests/unit/mentat-m10-integration.test.ts tests/unit/mentat-proof-integration.test.ts",
     ]
     skipped = run_gate(tmp_path / "skipped", "verify-docker",
                        "@pytest.mark.docker\ndef test_fixture():\n    pytest.skip('fixture')\n", "",

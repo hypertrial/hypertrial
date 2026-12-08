@@ -18,8 +18,7 @@ from helpers import git
 from typer.testing import CliRunner
 
 import mentat
-from mentat import cli, decision, decisions, evidence, proof, service
-from mentat import proof_checker as real_checker
+from mentat import cli, colima, decision, decisions, evidence, proof, runqueue, service
 from mentat.project import load_project, snapshot
 
 
@@ -31,8 +30,8 @@ def _approve(state, project):
 
 
 def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, approve_via_cli=False):
-    identity = {"checker": "synthetic-v1", "version": "4.35.0", "toolchain_sha256": "a" * 64,
-                "bwrap_sha256": "b" * 64, "policy_sha256": "c" * 64}
+    identity = {"engine": "lean-comparator", "version": "4.35.0", "image_id": "sha256:" + "d" * 64,
+                "dockerfile_sha256": "b" * 64, "archive_sha256": "a" * 64, "policy_sha256": "c" * 64}
     outcomes = []
     audits = []
     calls = []
@@ -57,12 +56,10 @@ def _build_campaign(root, patch, param=None, check_argv=None, first="first", *, 
         return {"status": "accepted", "detail": "synthetic audit", "identity": identity.copy(),
                 "logs": {"audit.log": b"synthetic audit output"}, **overrides}
 
-    fake = SimpleNamespace(checker_identity=lambda: identity.copy(), audit_approved=audit_approved,
-                           check_submission=check_submission)
+    fake = SimpleNamespace(checker_identity=lambda: identity.copy(), lean_image=lambda: identity["image_id"],
+                           audit_approved=audit_approved, check_submission=check_submission)
     patch.setitem(sys.modules, "mentat.proof_checker", fake)
     patch.setattr(mentat, "proof_checker", fake, raising=False)
-    # Each campaign gets its own host lock file, so xdist workers never contend on the real one.
-    patch.setattr(proof, "_host_lock_path", lambda: root / "host.lock")
     repo = root / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
@@ -136,6 +133,7 @@ def test_prepare_check_recheck_bind_exact_inputs_with_synthetic_checker(campaign
     assert manifest["revision"] == c.candidate.revision and manifest["snapshot_digest"] == c.candidate.digest
     assert manifest["contract_digest"] == c.project.fingerprint and manifest["verifier_digest"] == c.project.verifier_digest
     assert manifest["approval"] == c.approval and manifest["checker_identity"] == c.identity
+    assert manifest["task_directory"] == str(task)
     assert manifest["targets"] == ["first"]
     assert (task / "targets" / "first" / "Solution.lean").read_bytes() == c.project.files["proof.lean"]
     submitted = c.submission("submission", "first")
@@ -203,10 +201,10 @@ def test_changed_candidate_approval_verifier_and_checker_are_not_reusable(campai
         scoped.setattr(project_module, "__file__", str(copied / "project.py"))
         with pytest.raises(ValueError, match="Verifier source changed; restart Mentat"):
             proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
-    c.identity["checker"] = "synthetic-v2"
+    c.identity["image_id"] = "sha256:" + "e" * 64
     with pytest.raises(ValueError, match="Proof checker identity changed"):
         proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
-    c.identity["checker"] = "synthetic-v1"
+    c.identity["image_id"] = "sha256:" + "d" * 64
 
 
 @pytest.mark.parametrize(
@@ -406,7 +404,7 @@ def test_partial_submission_and_overlapping_campaigns(campaign):
     assert proof._ledger(c.state / "proof-campaigns" / first) == before
 
 
-def test_recheck_writes_nothing_when_the_host_lock_is_taken_mid_run(campaign, monkeypatch):
+def test_recheck_writes_nothing_when_the_build_lock_is_taken_mid_run(campaign, monkeypatch):
     c = campaign
     first, _ = c.prepare("task-first", targets=["first"])
     second, _ = c.prepare("task-second", targets=["second"])
@@ -417,9 +415,9 @@ def test_recheck_writes_nothing_when_the_host_lock_is_taken_mid_run(campaign, mo
     original, taken = proof._campaign, []
 
     def taken_mid_run(state, campaign_id):
-        # Another checker takes the host lock when the second campaign is first reached.
+        # Another proof build takes the state's build lock when the second campaign is first reached.
         if campaign_id == second and not taken:
-            taken.append(stack.enter_context(_held_host_checker_lock()))
+            taken.append(stack.enter_context(_held_build_lock(c.state)))
         return original(state, campaign_id)
 
     with ExitStack() as stack:
@@ -887,9 +885,9 @@ def test_saved_passing_proof_rejects_corrupted_source_or_bindings(recorded_proof
         elif damage == "environment":
             check["evidence"]["environment"]["version"] = "wrong"
         elif damage == "environment-hash":
-            check["evidence"]["environment"]["toolchain_sha256"] = "/private/not-a-hash"
+            check["evidence"]["environment"]["archive_sha256"] = "/private/not-a-hash"
         elif damage == "environment-conflict":
-            check["evidence"]["environment"]["toolchain_sha256"] = "f" * 64
+            check["evidence"]["environment"]["image_id"] = "sha256:" + "f" * 64
         elif damage == "theorem":
             check["evidence"]["theorem"] = "../private"
         else:
@@ -1144,9 +1142,9 @@ def test_prepare_failure_cleans_only_its_owned_state(campaign, tmp_path, monkeyp
 
 
 @contextmanager
-def _held_host_checker_lock():
-    """Hold the host-wide checker lock as a concurrent checker process would."""
-    fd = os.open(proof._host_lock_path(), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _held_build_lock(state):
+    """Hold the state's proof-build lock as a concurrent proof build would."""
+    fd = os.open(state / "proof-build.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -1155,7 +1153,7 @@ def _held_host_checker_lock():
 
 
 @pytest.mark.parametrize("mode", ["check", "recheck"])
-def test_held_host_checker_lock_refuses_without_recording(campaign, monkeypatch, mode):
+def test_held_build_lock_refuses_without_recording(campaign, monkeypatch, mode):
     c = campaign
     ident, _ = c.prepare(targets=["first"])
     submission = c.submission("submission", "first")
@@ -1170,11 +1168,9 @@ def test_held_host_checker_lock_refuses_without_recording(campaign, monkeypatch,
             return proof.check(c.state, ident, submission)
         return proof.recheck(c.state, c.project, c.candidate, c.approval, [ident])
 
-    # The real checker and its host-wide lock; the protected service must never start.
-    monkeypatch.setattr(fake, "check_submission", real_checker.check_submission)
-    monkeypatch.setattr(real_checker, "checker_identity", lambda: c.identity.copy())
-    monkeypatch.setattr(real_checker, "_service", lambda *a: pytest.fail("service started"))
-    with _held_host_checker_lock():
+    # The checker must never start while another proof build holds the state's lock.
+    monkeypatch.setattr(fake, "check_submission", lambda *a, **k: pytest.fail("checker started"))
+    with _held_build_lock(c.state):
         with pytest.raises(ValueError, match="running"):
             run()
     assert len(proof._ledger(path)) == recorded
@@ -1276,3 +1272,81 @@ def test_formal_check_ids_named_like_task_files_prepare(tmp_path, monkeypatch, f
     ident, out = c.prepare(targets=None)
     assert (out / "targets" / first / "Solution.lean").is_file()
     assert proof.check(c.state, ident, c.submission("submission", first))["status"] == "pass"
+
+
+def test_proof_takes_no_machine_wide_lock():
+    # Runs of different states are serialized by the shells' runner turn and the state's proof-build lock.
+    assert not hasattr(proof, "_host_lock") and not hasattr(proof, "_host_lock_path")
+
+
+def test_second_state_waits_behind_the_runner_turn_of_the_first(tmp_path):
+    held = runqueue.enqueue("proof", "held", tmp_path / "first", "repo", None)
+    polls = []
+
+    def cancelled():
+        # The first poll finds the ticket queued behind the head; the second cancels the wait.
+        polls.append(None)
+        return len(polls) > 1
+
+    with runqueue.turn(held, cancelled=lambda: False):
+        waiting = runqueue.enqueue("proof", "waiting", tmp_path / "second", "repo", None)
+        with pytest.raises(runqueue.Canceled):
+            with runqueue.turn(waiting, cancelled=cancelled):
+                pytest.fail("the second state ran while the first held the runner turn")
+    assert len(polls) == 2
+
+
+def test_summary_reports_latest_status_rounds_and_checker_currency(campaign, monkeypatch):
+    c = campaign
+    fake = sys.modules["mentat.proof_checker"]
+    ident, task = c.prepare("task", targets=["first"])
+    fresh = proof.summary(c.state, ident)
+    assert fresh["campaignId"] == ident and fresh["taskDirectory"] == str(task)
+    assert [(item["id"], item["selected"], item["rounds"], item["latest"]) for item in fresh["targets"]] == [
+        ("first", True, 0, None), ("second", False, 0, None),
+    ]
+    assert fresh["checker"] == {"version": "4.35.0", "imageId": c.identity["image_id"], "current": True}
+    assert fresh["usage"] == {"seconds": 0, "limitSeconds": 1800, "attemptSeconds": 120, "maxRounds": 3}
+
+    assert proof.check(c.state, ident, c.submission("accepted", "first"))["status"] == "pass"
+    accepted = proof.summary(c.state, ident)["targets"][0]
+    assert accepted["rounds"] == 1 and accepted["latest"]["status"] == "accepted"
+
+    c.outcomes.append("rejected")
+    assert proof.check(c.state, ident, c.submission("rejected", "first"))["status"] == "violation"
+    rejected = proof.summary(c.state, ident)["targets"][0]
+    assert rejected["rounds"] == 2 and rejected["latest"]["status"] == "rejected"
+
+    # A cancel reaches the checker as KeyboardInterrupt: the reserve stays without a completion.
+    c.outcomes.append(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        proof.check(c.state, ident, c.submission("cancelled", "first"))
+    cancelled = proof.summary(c.state, ident)
+    assert cancelled["targets"][0]["rounds"] == 3
+    assert cancelled["targets"][0]["latest"] == {
+        "attempt": cancelled["targets"][0]["latest"]["attempt"], "status": "incomplete",
+        "detail": "Protected proof checker did not finish", "durationSeconds": 120,
+    }
+    assert cancelled["usage"]["seconds"] >= 120
+
+    monkeypatch.setattr(fake, "lean_image", lambda: (_ for _ in ()).throw(colima.RunnerError("missing", "build")))
+    assert proof.summary(c.state, ident)["checker"]["current"] is False
+
+
+def test_summaries_list_the_repos_campaigns_as_open_or_invalid(campaign):
+    c = campaign
+    ident, _ = c.prepare("task", targets=["first"])
+    other, _ = c.prepare("other", targets=["second"])
+    assert proof.summaries(c.state, str(c.repo)) == [
+        {"campaignId": item, "base": c.base, "revision": c.candidate.revision,
+         "targets": [target], "status": "open"}
+        for item, target in sorted([(ident, "first"), (other, "second")])
+    ]
+    assert proof.summaries(c.state, str(c.repo), base="0" * 40) == []
+    assert proof.summaries(c.state, str(c.repo / "elsewhere")) == []
+
+    (c.state / "proof-campaigns" / other / "TASK.md").write_text("tampered")
+    listed = {item["campaignId"]: item for item in proof.summaries(c.state, str(c.repo))}
+    assert listed[ident]["status"] == "open"
+    assert listed[other]["status"] == "invalid"
+    assert listed[other]["detail"] == "Proof task instructions failed integrity validation"

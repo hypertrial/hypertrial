@@ -98,6 +98,8 @@ def state_directory(path: Path, *, create: bool = True, candidate_root: Path | N
         raise ValueError("Mentat state must be outside the candidate repository")
     if create:
         durable_directory(path)
+    elif not path.exists():
+        return path  # a read of absent state sees nothing, and creates nothing
     stat = path.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
         raise ValueError("Mentat state must be an operator-owned directory with mode 0700")
@@ -252,9 +254,13 @@ def proof_evidence(record: dict) -> None:
         version = environment.get("version") if isinstance(environment, dict) else None
         if not isinstance(version, str) or version not in _SAVED_CHECKER_VERSIONS:
             raise ValueError("Invalid saved proof environment")
-        for key in ("toolchain_sha256", "bwrap_sha256", "policy_sha256"):
+        for key, pattern in (
+            ("image_id", r"sha256:[0-9a-f]{64}"),
+            ("archive_sha256", r"[0-9a-f]{64}"),
+            ("policy_sha256", r"[0-9a-f]{64}"),
+        ):
             value = environment.get(key)
-            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
                 raise ValueError("Invalid saved proof environment hash")
         if environments and environment != environments[0]:
             raise ValueError("Saved proofs have conflicting checker environments")

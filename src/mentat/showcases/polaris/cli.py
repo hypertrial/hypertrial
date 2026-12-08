@@ -109,6 +109,9 @@ def approve_spec(ctx: typer.Context, digest: str) -> None:
         if digest != fingerprint:
             raise ValueError("Approval must name the digest displayed by spec check")
         load_cases(PACK / "public.json", spec)
+        checks = run_formal(spec, PACK / "lean")
+        if evidence.status(checks) != "pass":
+            raise ValueError("Required formal checks must pass before approval")
         typer.echo(evidence.json_bytes(spec.as_dict()).decode().rstrip())
         subject = model_evidence.approval_subject(ctx.obj["spec"])
         operator_confirm(f"Approve contract {fingerprint} for verification?")

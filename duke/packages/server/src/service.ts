@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { auditUpdatedSchema, autonomyUpdatedSchema, claimsResultSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import { auditUpdatedSchema, autonomyUpdatedSchema, claimsResultSchema, evidenceCompareParamsSchema, imageBuildResultSchema, leanImageBuildResultSchema, proofCheckResultSchema, proofPrepareResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
@@ -42,7 +42,7 @@ const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Decis
   const record = result.record, assurance = result.assurance, scope = evaluation.scope;
   return record?.kind === 'project-verification' && record.run_id === evaluation.runId && record.revision === evaluation.revision && record.repo === scope.repo && record.base === scope.base && record.contract_digest === scope.contract_digest && isDeepStrictEqual(record.approval, evaluation.approval) && assurance?.runId === evaluation.runId && assurance.revision === evaluation.revision && assurance.base === scope.base && assurance.contractDigest === scope.contract_digest;
 };
-type VerificationIntent = { queueId?: string; priorStatus?: Task['status'] };
+type VerificationIntent = { queueId?: string; priorStatus?: Task['status']; proofCampaigns?: string[] };
 const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running','waiting','capturing','verifying'].includes(task.status) || quarantined;
 const execReadiness = promisify(execFile);
 // The Claims Spec page the Owner last checked or published. It is not secret.
@@ -201,7 +201,7 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
-  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'workspace.create' | 'scope.draft' | 'scope.dryRun' | 'claims.check' | 'claims.publish', params: { operationId: string } & Record<string, unknown>) {
+  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'proof.image.build' | 'proof.prepare' | 'proof.check' | 'workspace.create' | 'scope.draft' | 'scope.dryRun' | 'claims.check' | 'claims.publish', params: { operationId: string } & Record<string, unknown>) {
     this.systemCache = undefined;
     try {
       const started = validateBridgeResult(method, await this.bridge.call(method, params));
@@ -223,6 +223,29 @@ export class DukeService {
   async buildImage(id: string) {
     const project = this.project(id);
     return this.startOperation('runner.image.build', { operationId: randomUUID(), repo: project.path, revision: project.baseRevision });
+  }
+  // M11 Lean proofs. Campaigns are always read from Mentat; Duke stores nothing about them.
+  async buildLeanImage() { return this.startOperation('proof.image.build', { operationId: randomUUID() }); }
+  async prepareProof(projectId: string, input: { revision: string; targets?: string[] }) {
+    const project = this.project(projectId), tasks = join(this.dataDir, 'proof-tasks');
+    mkdirSync(tasks, { recursive: true, mode: 0o700 });
+    return this.startOperation('proof.prepare', { operationId: randomUUID(), repo: project.path, base: project.baseRevision, revision: input.revision, out: join(tasks, randomUUID()), targets: input.targets });
+  }
+  async checkProof(campaignId: string, input: { submission: string }) {
+    return this.startOperation('proof.check', { operationId: randomUUID(), campaignId, submission: input.submission });
+  }
+  async getProof(campaignId: string) { return validateBridgeResult('proof.get', await this.bridge.call('proof.get', { campaignId })); }
+  async listProofs(projectId: string, revision?: string) {
+    const project = this.project(projectId);
+    return validateBridgeResult('proof.list', await this.bridge.call('proof.list', { repo: project.path, base: project.baseRevision, revision }));
+  }
+  // The browser cancels a proof preparation or check through verification.cancel. Other operations are not canceled here.
+  async cancelProof(operationId: string) {
+    const receipt = await this.receipt(operationId);
+    if (receipt.kind !== 'proof.prepare' && receipt.kind !== 'proof.check') throw new ServiceError('Operation not found.', 404);
+    const canceled = validateBridgeResult('verification.cancel', await this.bridge.call('verification.cancel', { operationId }));
+    if (canceled.operationId !== operationId) throw new Error('Cancellation response identity mismatch.');
+    return this.operation(operationId);
   }
   // S1 exchange slice. Each method forwards the bridge params exactly; Duke stores no workspace IDs.
   createWorkspace(projectId: string, template: WorkspaceTemplate) {
@@ -368,6 +391,9 @@ export class DukeService {
     try {
       receipt = validateBridgeResult('operation.get', raw) as OperationReceipt;
       if (receipt.kind === 'runner.image.build' && receipt.status === 'completed') receipt.result = imageBuildResultSchema.parse(receipt.result);
+      if (receipt.kind === 'proof.image.build' && receipt.status === 'completed') receipt.result = leanImageBuildResultSchema.parse(receipt.result);
+      if (receipt.kind === 'proof.prepare' && receipt.status === 'completed') receipt.result = proofPrepareResultSchema.parse(receipt.result);
+      if (receipt.kind === 'proof.check' && receipt.status === 'completed') receipt.result = proofCheckResultSchema.parse(receipt.result);
       if (receipt.kind === 'workspace.create' && receipt.status === 'completed') receipt.result = workspaceCreateResultSchema.parse(receipt.result);
       if (receipt.kind === 'scope.draft' && receipt.status === 'completed') receipt.result = scopeDraftResultSchema.parse(receipt.result);
       if (receipt.kind === 'scope.dryRun' && receipt.status === 'completed') receipt.result = scopeDryRunResultSchema.parse(receipt.result);
@@ -379,13 +405,13 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Only runner, image, workspace, scope and claims operations are answered: those in progress, or receipts of those kinds.
+  // Only runner, image, proof, workspace, scope and claims operations are answered: those in progress, or receipts of those kinds.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
     const inProgress = this.systemLast?.operations?.runner === operationId || this.systemLast?.operations?.image?.operationId === operationId;
     const scopeKind = receipt.kind === 'scope.draft' || receipt.kind === 'scope.dryRun';
     const claimsKind = receipt.kind === 'claims.check' || receipt.kind === 'claims.publish';
-    if (!inProgress && !receipt.kind?.startsWith('runner.') && receipt.kind !== 'workspace.create' && !scopeKind && !claimsKind) throw new ServiceError('Operation not found.', 404);
+    if (!inProgress && !receipt.kind?.startsWith('runner.') && !receipt.kind?.startsWith('proof.') && receipt.kind !== 'workspace.create' && !scopeKind && !claimsKind) throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.
@@ -711,7 +737,7 @@ export class DukeService {
       if (!quarantine.has(task.id)) occupied++;
       if (verification) {
         task.status = 'review'; this.saveTask(task);
-        void this.verify(task.id, true).catch(error => { if (this.closed) return; const current = this.task(task.id); current.status = 'review'; current.assurance = { ...emptyAssurance(), status: 'incomplete', detail: error.message }; this.saveTask(current); });
+        void this.verify(task.id, true, verification.proofCampaigns).catch(error => { if (this.closed) return; const current = this.task(task.id); current.status = 'review'; current.assurance = { ...emptyAssurance(), status: 'incomplete', detail: error.message }; this.saveTask(current); });
         continue;
       }
       const client = this.makeClient(task); this.active.set(task.id, client);
@@ -831,12 +857,12 @@ export class DukeService {
     if (!client || request?.status !== 'pending') throw new ServiceError('This native request has expired.', 409);
     await client.respond(requestId, decision, answers); if (this.closed) return { decision }; request.status = decision; const task = this.task(id); task.status = 'running'; this.saveTask(task); return { decision };
   }
-  async verify(id: string, reserved = false) {
+  async verify(id: string, reserved = false, proofCampaigns?: string[]) {
     const task = this.task(id); if (!task.candidateRevision) throw new ServiceError('No committed candidate is available.', 409);
     if (!['review','accepted'].includes(task.status) || this.taskLocks.has(id)) throw new ServiceError('Verification requires an idle, captured candidate.', 409);
     const project = this.project(task.projectId);
     const occupied = reserved ? 0 : this.all<Task>('task').filter(item => item.id !== id && occupiesSlot(item, !!this.get<boolean>('quarantine', item.id))).length;
-    if (!reserved && occupied >= this.settings().concurrency) { this.db.transaction(() => { this.put('verifyIntent', id, { queueId: randomUUID(), priorStatus: task.status }); task.status = 'queued'; this.saveTask(task); })(); return task; }
+    if (!reserved && occupied >= this.settings().concurrency) { this.db.transaction(() => { this.put('verifyIntent', id, { queueId: randomUUID(), priorStatus: task.status, proofCampaigns }); task.status = 'queued'; this.saveTask(task); })(); return task; }
     this.taskLocks.add(id); this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id); task.status = 'starting'; this.saveTask(task);
     let requested = false;
     try {
@@ -857,7 +883,7 @@ export class DukeService {
       if (current.candidateRevision !== task.candidateRevision || current.baseRevision !== task.baseRevision || currentProject.path !== project.path || (currentProject.baseRevision === task.baseRevision && currentProject.contract.digest !== project.contract.digest)) throw new ServiceError('Candidate changed during verification preparation.', 409);
       this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('verifyIntent', id);
       requested = true;
-      await this.bridge.call('verification.start', { ...this.scope(project, task), operationId });
+      await this.bridge.call('verification.start', { ...this.scope(project, task), operationId, proofCampaigns });
       if (this.closed) return task;
       task.status = 'verifying'; task.assurance = { ...task.assurance, status: 'running', eligible: false, accepted: false }; this.saveTask(task);
       this.pollOperation(id, operationId); return task;
@@ -1181,7 +1207,8 @@ export class DukeService {
     const a = await this.evidenceReference(id, before), b = await this.evidenceReference(id, after);
     if (a.repo !== b.repo) throw new ServiceError('Runs use different repositories.', 409);
     const acrossContracts = a.ref.base !== b.ref.base || a.ref.contractDigest !== b.ref.contractDigest;
-    const result = await this.bridge.call('evidence.compare', {repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
+    const params = evidenceCompareParamsSchema.parse({repo:a.repo, before:a.ref, after:b.ref, acrossContracts});
+    const result = await this.bridge.call('evidence.compare', params);
     const currentA = await this.evidenceReference(id, before), currentB = await this.evidenceReference(id, after);
     if (JSON.stringify(currentA.ref) !== JSON.stringify(a.ref) || JSON.stringify(currentB.ref) !== JSON.stringify(b.ref) || Object.entries(a.ref).some(([key,value]) => result.before?.[key] !== value) || Object.entries(b.ref).some(([key,value]) => result.after?.[key] !== value)) throw new ServiceError('The selected evidence changed. Refresh the task.', 409);
     return result;

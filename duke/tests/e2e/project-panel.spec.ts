@@ -20,6 +20,7 @@ test('checks the exact Docker scope before approving and running a baseline', as
    if (checks === 2) await secondCheck;
    return route.fulfill({ json: { status: checks === 1 ? 'blocked' : 'ready', base: checks === 2 ? 'stale-base' : base, digest, detail: checks === 1 ? 'Mentat image is missing; install it locally.' : 'Mentat is available.' } });
   }
+  if (path.endsWith('/contract/changes')) return route.fulfill({ json: { base, contractDigest: digest, delta: null } });
   if (path.endsWith('/decisions/prepare')) return route.fulfill({ json: { token: 'token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: project.path, base, contract_digest: digest }, detail: 'Review scope', expiresAt: '2099-01-01T00:00:00Z', artifacts: [{ path: 'contract.yaml', content: 'contract', truncated: false }] } });
   if (path.endsWith('/decisions/commit')) { approved = true; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: project.path, base, contract_digest: digest, approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
   if (path.endsWith('/projects/p1/baseline')) { baselineBody = route.request().postDataJSON(); baselineCreated = true; return route.fulfill({ json: baseline }); }

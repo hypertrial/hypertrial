@@ -35,7 +35,10 @@ from . import (
     evidence_bundle,
     evidence_projection,
     gitio,
+    image,
     keychain,
+    proof,
+    proof_checker,
     runqueue,
     scope,
     spec_review,
@@ -64,8 +67,8 @@ from .decisions import (
     SCOPE_APPROVAL,
     DecisionError,
 )
-from .gitio import git_env, verify_revision
-from .project import Project, contract_inputs, load_project, safe_relative_path
+from .gitio import git_env, repo_root, verify_revision
+from .project import Project, contract_inputs, load_project, safe_relative_path, snapshot
 
 MAX_MESSAGE = 1_000_000
 MAX_REVIEW = 900_000  # the most one spec_check result may be, in bytes of canonical JSON
@@ -78,11 +81,14 @@ SESSION_ID = re.compile(r"[a-f0-9]{32}")
 REQUEST_ID = re.compile(r"[A-Za-z0-9._~-]{1,128}")
 RESOURCES = ("requirements", "claims", "jobs", "findings", "decisions", "evidence", "inventory")
 PAGE_BYTES = 512 * 1024  # the bound on one autonomy.records result
+PROOF_ID = re.compile(r"[0-9a-f]{32}")
+PROOF_CAMPAIGNS = 8  # the most campaigns one verification rechecks
 ACTIVE_RUN = "An autonomy run is already active for this repository"
 _SCOPE_KEYS = ("repo", "base", "contract_digest")
 _TARGET = {SCOPE_APPROVAL: ("workspaceId",), RULE_DECISION: ("auditId", "obligationId"),
            INTENT_ANSWER: ("auditId", "questionId"), **decisions.POLARIS_TARGET}
 _CHILD_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME", "DOCKER_CONFIG", "DOCKER_HOST")
+_AUTONOMY_ENV = (*_CHILD_ENV, "SSH_AUTH_SOCK")  # git push and the controller-private merge authenticate over SSH
 _CHILD_ENV_PREFIX = "XDG_"  # the XDG base directories, which Codex reads
 _DETAIL = {
     APPROVAL: "Approve the reviewed contract and execution scope",
@@ -904,10 +910,11 @@ def _spawn_failed(receipt: dict) -> None:
     receipt.update(status="failed", finishedAt=evidence.now(), error=f"The {what} process could not be started")
 
 
-def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child) -> None:
-    """Start the child for the run directory path, in its own session, holding owner.lock, and record its process group."""
+def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child, env_keys: tuple[str, ...]) -> None:
+    """Start the child for the run directory path, in its own session, holding owner.lock, and record its process group.
+    The child's environment is the variables named in env_keys, and the XDG ones."""
     env = {key: value for key, value in os.environ.items()
-           if key in _CHILD_ENV or key.startswith(_CHILD_ENV_PREFIX)}
+           if key in env_keys or key.startswith(_CHILD_ENV_PREFIX)}
     try:
         with (path / "run.log").open("ab") as log:
             proc = subprocess.Popen(
@@ -1017,7 +1024,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
                 "againOf": again_of, "ownerContextDigest": digest(context),
             }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock), context)
         try:
-            _spawn(state, audits / aid, info["copy"], owner, child)
+            _spawn(state, audits / aid, info["copy"], owner, child, _CHILD_ENV)
         finally:
             os.close(owner)
     return audit_run.get(state, aid)
@@ -1120,7 +1127,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
             reserved = list(zip(missing, paths, owners, strict=True))
         try:
             for case, path, owner in reserved:
-                _spawn(state, path, subjects[case["slot"]]["copy"], owner, child)
+                _spawn(state, path, subjects[case["slot"]]["copy"], owner, child, _CHILD_ENV)
         finally:
             for _, _, owner in reserved:
                 os.close(owner)
@@ -1398,10 +1405,10 @@ def autonomy_start(state: Path, rid: str, repo: Path, *, session: str | None = N
                        "specSurface": spec_surface, "seconds": seconds, "backend": backend, "costCap": cost_cap,
                        "head": head, "createdAt": evidence.now(), "status": "queued"}
             owner = _reserve(path, receipt, lambda owner_lock: runqueue.enqueue("autonomy", rid, state, str(repo), owner_lock), None)
-    try:
-        _spawn(state, path, repo, owner, child)
-    finally:
-        os.close(owner)
+        try:
+            _spawn(state, path, repo, owner, child, _AUTONOMY_ENV)
+        finally:
+            os.close(owner)
     return autonomy_run.get(state, rid)
 
 
@@ -1582,6 +1589,80 @@ def clear_secret(name: str) -> dict:
     except keychain.KeychainError as exc:
         raise workspace.WorkspaceError("internal", str(exc)) from exc
     return {"set": False, "last4": None}
+
+
+def lean_image_build() -> dict:
+    """Build the Mentat Lean image. Network is used only by this build."""
+    return image.build_lean()
+
+
+def lean_status() -> dict:
+    """The Lean version and the current image ID, or the next action that gets one. Reads only."""
+    version = proof_checker.LEAN_VERSION
+    try:
+        return {"version": version, "imageId": proof_checker.lean_image(), "next": "none"}
+    except colima.RunnerError as exc:
+        if exc.next == "build_lean_image":
+            return {"version": version, "imageId": None, "next": "build_lean_image"}
+        # The runner is not running, so no image can be read; install_colima is shown as starting the runner.
+        return {"version": version, "imageId": None,
+                "next": "recreate_runner" if exc.next == "recreate_runner" else "start_runner"}
+
+
+def _proof_campaign(state: Path, campaign_id) -> None:
+    """Refuse a well-formed ID that names no campaign. A malformed ID is refused by proof as invalid."""
+    if isinstance(campaign_id, str) and PROOF_ID.fullmatch(campaign_id) and not (
+            state / "proof-campaigns" / campaign_id).exists():
+        raise workspace.WorkspaceError("not_found", "Proof campaign not found")
+
+
+def proof_prepare(state: Path, repo: Path, base: str, revision: str, out: str, targets: list[str] | None = None) -> dict:
+    """Freeze the approved targets of a candidate into a new campaign and its task folder. A refusal writes nothing.
+
+    The caller holds the runner queue turn. out is an absolute path that must not exist.
+    """
+    if not isinstance(out, str) or not Path(out).is_absolute():
+        raise workspace.WorkspaceError("invalid_request", "out must be an absolute path")
+    project = load_project(repo, base)
+    state = evidence.state_directory(state, candidate_root=project.root)
+    result = proof.prepare(state, project, snapshot(project.root, revision), decision.approval(state, project),
+                           Path(out), targets=targets)
+    return {**result, "task_directory": str(Path(out))}  # the manifest's form of out
+
+
+def proof_check(state: Path, campaign_id: str, submission: str) -> dict:
+    """Check one submission directory against a campaign. The caller holds the runner queue turn."""
+    state = evidence.state_directory(state, create=False)
+    _proof_campaign(state, campaign_id)
+    if not isinstance(submission, str) or not Path(submission).is_absolute():
+        raise workspace.WorkspaceError("invalid_request", "submission must be an absolute directory")
+    return proof.check(state, campaign_id, Path(submission))
+
+
+def proof_get(state: Path, campaign_id: str) -> dict:
+    state = evidence.state_directory(state, create=False)
+    _proof_campaign(state, campaign_id)
+    return proof.summary(state, campaign_id)
+
+
+def proof_list(state: Path, repo: Path, base: str | None = None, revision: str | None = None) -> dict:
+    state = evidence.state_directory(state, create=False)
+    try:
+        root = repo_root(repo)
+    except ValueError as exc:
+        raise workspace.WorkspaceError("invalid_request", "repo must be a Git repository") from exc
+    return {"campaigns": proof.summaries(state, str(root), base, revision)}
+
+
+def proof_campaign_ids(value: list[str] | None) -> list[str] | None:
+    """The proofCampaigns of a verification: none, or from 1 to 8 distinct campaign IDs."""
+    if value is None:
+        return None
+    if (not isinstance(value, list) or not 1 <= len(value) <= PROOF_CAMPAIGNS
+            or not all(isinstance(item, str) and PROOF_ID.fullmatch(item) for item in value)
+            or len(set(value)) != len(value)):
+        raise workspace.WorkspaceError("invalid_request", "proofCampaigns must be 1 to 8 distinct campaign IDs")
+    return value
 
 
 def notion_token_status() -> dict:

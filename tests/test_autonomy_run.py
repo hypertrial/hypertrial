@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from audit_child_stub import _commit
@@ -275,6 +276,9 @@ def test_a_stopped_session_leaves_no_live_lease(tmp_path, monkeypatch):
             assert self.store.claim_job(self.session_id, "worker", now=2, lease_seconds=7200) is not None
             self.store.session_status(self.session_id, "paused")
 
+        def wait_idle(self, timeout):
+            return True
+
     monkeypatch.setattr(autonomy_run, "Coordinator", StoppedCoordinator)
     monkeypatch.setattr(autonomy_run, "DockerWorker", lambda *args, **kwargs: None)
     monkeypatch.setattr(autonomy_run, "GitHub", lambda *args, **kwargs: None)
@@ -287,6 +291,129 @@ def test_a_stopped_session_leaves_no_live_lease(tmp_path, monkeypatch):
     store = Store(state_path(repo, state))
     store.resume_session(session_ids[0], now=4, deadline=7204)
     assert store.snapshot(session_ids[0])["jobs"][0]["status"] == "queued"
+
+
+def _receipt_at(tmp_path: Path, status: str) -> Path:
+    path = tmp_path / "run"
+    path.mkdir()
+    evidence.write_record(path / "receipt.json", canonical.json_bytes({"version": 1, "runId": RID, "status": status}))
+    return path
+
+
+def _stored(tmp_path: Path, status: str) -> tuple[Store, str]:
+    store = Store(tmp_path / "state.sqlite")
+    session = store.new_session(str(tmp_path / "repo"), "base", "head", {}, 1, 5000)
+    if status == "invalidated":
+        store.invalidate(session, {"head": "changed"})
+    elif status != "running":
+        store.session_status(session, status)
+    return store, session
+
+
+@pytest.mark.parametrize("session_status, receipt_status, meter, timed_out, idle, expected", [
+    # A stop or a limit never turns a blocked session into paused, and the limit is still the exit 3.
+    ("running", "running", {"reason": "cost cap reached"}, False, True,
+     ("completed", 3, {"stop": "cost cap", "sessionStatus": "paused"})),
+    ("running", "running", {"reason": "ChatGPT plan usage or rate limit reached"}, False, True,
+     ("completed", 3, {"stop": "plan limit", "sessionStatus": "paused"})),
+    ("running", "running", {}, True, True, ("completed", 3, {"stop": "time limit", "sessionStatus": "paused"})),
+    ("blocked", "running", {"reason": "cost cap reached"}, False, True,
+     ("completed", 3, {"stop": "cost cap", "sessionStatus": "blocked"})),
+    ("blocked", "running", {}, True, True, ("completed", 3, {"stop": "time limit", "sessionStatus": "blocked"})),
+    ("blocked", "cancel_requested", {}, False, True,
+     ("canceled", 130, {"stop": "interrupted", "sessionStatus": "blocked"})),
+    ("blocked", "running", {}, False, True, ("completed", 1, {"sessionStatus": "blocked"})),
+    ("completed", "running", {}, False, True, ("completed", 0, {"sessionStatus": "completed"})),
+    ("running", "running", {"unmetered": 1}, False, True, ("failed", 2, {"error": autonomy_run.UNMETERED})),
+    ("invalidated", "running", {}, False, True,
+     ("failed", 2, {"error": autonomy_run.INVALIDATED, "sessionStatus": "invalidated"})),
+    ("running", "running", {}, False, False,
+     ("failed", 2, {"error": autonomy_run.UNCONFIRMED, "sessionStatus": "paused"})),
+    ("blocked", "running", {}, False, False,
+     ("failed", 2, {"error": autonomy_run.UNCONFIRMED, "sessionStatus": "blocked"})),
+])
+def test_outcome_by_session_status_and_stop(tmp_path, session_status, receipt_status, meter, timed_out, idle, expected):
+    store, session = _stored(tmp_path, session_status)
+    path = _receipt_at(tmp_path, receipt_status)
+    fields = {"unmetered": 0, "reason": None, **meter}
+    assert autonomy_run._outcome(path, store, session, SimpleNamespace(**fields), timed_out, idle) == expected
+    if "sessionStatus" in expected[2]:
+        assert store.session(session)["status"] == expected[2]["sessionStatus"]
+
+
+def test_worker_tasks_that_outlive_the_wait_are_reported_unconfirmed(tmp_path, monkeypatch):
+    state, repo = tmp_path / "state", tmp_path / "repo"
+    state.mkdir()
+    repo.mkdir()
+    path = state / "autonomy" / "runs" / RID
+    path.mkdir(parents=True)
+    receipt = {"version": 1, "runId": RID, "repo": str(repo), "mode": "run", "sessionId": None, "specSurface": None,
+               "seconds": 60, "backend": "codex", "costCap": None, "head": "head", "createdAt": "2026-12-08T09:00:00Z",
+               "queueSeq": 0, "status": "running"}
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+    waits = []
+
+    class BusyCoordinator:
+        def __init__(self, _repo, store, meter, worker, github, *, mapping_share_spent=None):
+            self.store, self.session_id, self.stop = store, None, threading.Event()
+
+        def run(self, *, resume=None, spec_surface=None):
+            self.session_id = self.store.new_session(str(repo), "base", "head", {}, 1, 5000)
+
+        def wait_idle(self, timeout):
+            waits.append(timeout)  # a worker that ignores cancel is still running after the wait
+            return False
+
+    monkeypatch.setattr(autonomy_run, "Coordinator", BusyCoordinator)
+    monkeypatch.setattr(autonomy_run, "DockerWorker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "GitHub", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "CodexAgent", lambda: None)
+    progress = audit_run.Progress(audit_run.Journal(path / "progress.jsonl"), receipt["seconds"])
+    try:
+        outcome = autonomy_run._session(state, path, receipt, progress)
+    finally:
+        progress.close()
+    assert waits == [autonomy_run.WORKER_WAIT_SECONDS] == [60]
+    assert outcome == ("failed", 2, {"error": autonomy_run.UNCONFIRMED, "sessionStatus": "paused"})
+
+
+def test_cancel_before_a_resumed_run_adopts_its_session_still_pauses_it(tmp_path, monkeypatch):
+    """A cancel's SIGINT can land in Coordinator.run before it adopts the resumed session. The receipt names that session,
+    so the exit must still report it as paused."""
+    state, repo = tmp_path / "state", tmp_path / "repo"
+    state.mkdir()
+    repo.mkdir()
+    path = state / "autonomy" / "runs" / RID
+    path.mkdir(parents=True)
+    store = Store(state_path(repo, state))
+    session = store.new_session(str(repo), "base", "head", {}, 1, 5000)
+    store.session_status(session, "paused")
+    receipt = {"version": 1, "runId": RID, "repo": str(repo), "mode": "resume", "sessionId": session, "specSurface": None,
+               "seconds": 60, "backend": "codex", "costCap": None, "head": "head", "createdAt": "2026-12-08T09:00:00Z",
+               "queueSeq": 0, "status": "cancel_requested"}
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+
+    class InterruptedCoordinator:
+        def __init__(self, _repo, store, meter, worker, github, *, mapping_share_spent=None):
+            self.store, self.session_id, self.stop = store, None, threading.Event()
+
+        def run(self, *, resume=None, spec_surface=None):
+            raise KeyboardInterrupt  # the cancel lands before run() sets self.session_id
+
+        def wait_idle(self, timeout):
+            return True
+
+    monkeypatch.setattr(autonomy_run, "Coordinator", InterruptedCoordinator)
+    monkeypatch.setattr(autonomy_run, "DockerWorker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "GitHub", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "CodexAgent", lambda: None)
+    progress = audit_run.Progress(audit_run.Journal(path / "progress.jsonl"), receipt["seconds"])
+    try:
+        outcome = autonomy_run._session(state, path, receipt, progress)
+    finally:
+        progress.close()
+    assert outcome == ("canceled", 130, {"stop": "interrupted", "sessionStatus": "paused"})
+    assert store.session(session)["status"] == "paused"
 
 
 def test_active_lists_a_running_run(runs):

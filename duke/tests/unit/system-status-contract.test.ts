@@ -7,6 +7,7 @@ const status = {
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
   notionToken: { set: false, last4: null },
+  lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' },
   queue: { length: 0 },
 };
 

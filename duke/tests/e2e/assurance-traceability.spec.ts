@@ -8,7 +8,7 @@ const runs = [
   { runId: 'historical', revision: oldRevision, base, contractDigest: 'old-contract', status: 'fail', observedAt: '2025-12-31T00:00:00Z', accepted: true },
 ];
 const historical = {
-  run: { runId: 'historical', base, revision: oldRevision, runner: 'docker', contractDigest: 'old-contract', manifestDigest: 'old-manifest', status: 'fail', qualificationStatus: 'qualified' },
+  run: { runId: 'historical', base, revision: oldRevision, contractDigest: 'old-contract', manifestDigest: 'old-manifest', status: 'fail', qualificationStatus: 'qualified' },
   environment: { runner: 'docker', tools: { checker: '1.2.3' } }, omissions: [],
   claims: [{ id: 'old-claim', statement: 'Historical claim only', assumptions: ['Historical condition'], locations: [{ path: 'old.ts', start_line: 4, end_line: 8, commit: oldRevision, blob: 'old-blob' }], checks: [{ id: 'check-old', method: 'behavior', status: 'fail', artifacts: { report: { name: 'historical-report.json', sha256: 'abc123' } }, artifactOmissions: [], logOmissions: [] }] }],
 };
@@ -49,6 +49,7 @@ test('history opens the selected historical evidence with its own scope and disc
   await scope.locator(':scope > summary').click();
   await expect(scope.getByText('old-contract', { exact: true })).toBeVisible();
   await expect(scope.getByText(oldRevision, { exact: true })).toBeVisible();
+  await expect(scope.locator('div').filter({ has: page.locator('dt', { hasText: /^Runner$/ }) }).locator('code')).toHaveText('docker');
   const claim = page.locator('details').filter({ has: page.locator('summary').getByText(/Claim 1/) });
   await expect(claim.getByText('Historical condition', { exact: false })).toBeHidden();
   await claim.locator(':scope > summary').click();
