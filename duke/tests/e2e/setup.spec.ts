@@ -4,7 +4,7 @@ import { snapshot } from '../fixtures/ui';
 const operation = '11111111-1111-4111-8111-111111111111';
 const digest = 'a'.repeat(64);
 const project = snapshot.projects[0];
-const pinned = { mentat: { version: '0.1.3.dev0', packageDigest: digest, codex: '0.174.0' }, codex: { required: '0.174.0', found: 'codex-cli 0.174.0', login: 'chatgpt', ready: true, detail: 'Native sandbox and no-inference thread initialization passed.', next: 'none' }, apiKey: { set: false, last4: null }, queue: { length: 0 } };
+const pinned = { mentat: { version: '0.1.3.dev0', packageDigest: digest, codex: '0.174.0' }, codex: { required: '0.174.0', found: 'codex-cli 0.174.0', login: 'chatgpt', ready: true, detail: 'Native sandbox and no-inference thread initialization passed.', next: 'none' }, apiKey: { set: false, last4: null }, notionToken: { set: false, last4: null }, queue: { length: 0 } };
 const runnerStatus = (state: string, detail: string, next: string) => ({ state, mounts: 'unshared', resources: { cpu: 4, memory: 8, disk: 60 }, versions: { colima: '0.10.3', docker: '29.5.2', buildx: '0.36.1' }, detail, next });
 const runners = {
   missing: runnerStatus('missing', 'The runner VM does not exist.', 'start_runner'),
