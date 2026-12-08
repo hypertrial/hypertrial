@@ -124,6 +124,33 @@ test('a Run Again retry after a 409 sends a new audit ID', async ({ page }) => {
   expect(second.body?.auditId).not.toBe(first.body?.auditId);
 });
 
+test('an older run selected disables Run Again, and the note says to select the latest run', async ({ page }) => {
+  // Runs 1 and 2 are completed and the campaign is open, so run 2 is the latest and Run Again is available from it.
+  const campaign = { ...ex.campaignStopped, stop: null, runs: ex.campaignStopped.runs.slice(0, 2) };
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign, result: ex.auditResultWithQuestions });
+  await page.goto(resultsRoute);
+  await expect(page.getByRole('heading', { name: 'Run 2 of 3', exact: true })).toBeVisible();
+  await expect(button(page, 'Run Again')).toBeEnabled();
+  await page.getByLabel('Run', { exact: true }).selectOption(run1Id);
+  await expect(page.getByRole('heading', { name: 'Run 1 of 3', exact: true })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Select the latest run to run again.' })).toBeVisible();
+  await expect(button(page, 'Run Again')).toBeDisabled();
+  expect(again(mock)).toEqual([]);
+});
+
+test('a Run Again refused with 409 refetches the campaign, so its stop note shows', async ({ page }) => {
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: ex.auditResultWithQuestions, againFailures: [{ status: 409, error: 'Three runs reached.' }] });
+  await page.goto(resultsRoute);
+  await expect(button(page, 'Run Again')).toBeEnabled();
+  // Duke finished the campaign after the page loaded; the browser learns of it from the refused request.
+  mock.campaign = ex.campaignStopped;
+  await button(page, 'Run Again').click();
+  await expect(page.getByRole('alert')).toHaveText('Three runs reached.');
+  await expect(page.getByRole('status').filter({ hasText: 'Campaign Finished' })).toHaveText('Campaign Finished: Three Runs Edit and approve the scope to start a new campaign.');
+  await expect(button(page, 'Run Again')).toBeDisabled();
+  expect(again(mock)).toHaveLength(1);
+});
+
 // Keyboard
 
 test('a keyboard-only pass answers a question, reviews it and records it', async ({ page }) => {

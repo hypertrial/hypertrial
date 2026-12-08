@@ -394,13 +394,14 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
    unavailable={readOnly ? 'Duke is offline. Reconnect before recording a decision.' : undefined}
    confirm={async () => {
     const {auditId} = auditReview.subject as RuleDecisionSubject | IntentAnswersSubject;
-    await act('/decisions/commit', {requestId: auditReview.requestId, token: auditReview.token});
+    const result = await act('/decisions/commit', {requestId: auditReview.requestId, token: auditReview.token});
     // The outcome may be unknown after a failed commit; Results shows Check Decision for that rule or question.
     void client.invalidateQueries({queryKey: ['audits', workspaceId]});
     void client.invalidateQueries({queryKey: ['audit', auditId]});
     void client.invalidateQueries({queryKey: ['audit-result', auditId]});
     void client.invalidateQueries({queryKey: ['campaign', campaignId]});
-    setAuditReview(undefined);
+    // A failed commit keeps the review open with its error, as the other reviews do.
+    if (result !== undefined) setAuditReview(undefined);
    }}/>}
  </>;
 }

@@ -30,7 +30,9 @@ export function createApp(config: Config) {
  const sessions=new Map<string,{csrf:string;expires:number}>(), downloads=new Map<string,string>();
  const eventStreams=new Set<()=>void>(); let closed=false;
  // Run Again's body is the new audit ID and optional seconds; the parent run supplies the workspace.
- const runAgainSchema=auditStartParamsSchema.options[1].omit({workspaceId:true,againOf:true});
+ // The againOf branch is found by its key, so reordering the contract union cannot break it.
+ type AgainOfStart=Extract<(typeof auditStartParamsSchema.options)[number],{shape:{againOf:unknown}}>;
+ const runAgainSchema=auditStartParamsSchema.options.find((option): option is AgainOfStart=>'againOf' in option.shape)!.omit({workspaceId:true,againOf:true});
  app.use('*',async(c,next)=>{
   c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer');
   c.header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
