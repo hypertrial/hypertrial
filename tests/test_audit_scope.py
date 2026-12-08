@@ -139,6 +139,8 @@ def test_clean_current_configuration(ledger, tmp_path):
     result = report(ledger, tmp_path)
     assert result["checkpoint"] == HEAD
     assert [item["status"] for item in result["obligations"]] == ["pass"] * 3
+    checks = [check for item in result["obligations"] for check in item["checks"]]
+    assert [(check["exitCode"], check["failedLine"]) for check in checks] == [(0, None)] * 3
 
 
 @pytest.mark.parametrize("failure", ["stale", "missing", "reordered", "wrong_manifest", "missing_requirement", "fenced"])
@@ -159,13 +161,24 @@ def test_composition_does_not_use_wrong_evidence(ledger, tmp_path, failure):
     assert report(ledger, tmp_path)["obligations"][2]["status"] == "incomplete"
 
 
-@pytest.mark.parametrize(("line", "expected"), [(WITNESS, "violation"), ("compilation failed", "incomplete")])
-def test_native_failure_needs_the_registered_witness(ledger, tmp_path, line, expected):
+@pytest.mark.parametrize(("line", "expected", "failed_line"),
+                         [(WITNESS, "violation", WITNESS), ("compilation failed", "incomplete", None)])
+def test_native_failure_needs_the_registered_witness(ledger, tmp_path, line, expected, failed_line):
     _, snapshot = ledger
     row = snapshot["evidence"][0]["checks"][2]
     row.update(status="failed", returncode=19)
     row["worker_result"].update(status="failed", returncode=19, stdout=line)
-    assert report(ledger, tmp_path)["obligations"][2]["status"] == expected
+    obligation = report(ledger, tmp_path)["obligations"][2]
+    assert obligation["status"] == expected
+    assert obligation["checks"][0] == {"command": COMMANDS[2], "status": expected, "exitCode": 19,
+                                       "failedLine": failed_line}
+
+
+def test_a_check_for_another_head_has_no_exit_code_or_line(ledger, tmp_path):
+    _, snapshot = ledger
+    snapshot["evidence"] = [_record(OTHER_HEAD)]
+    checks = [check for item in report(ledger, tmp_path)["obligations"] for check in item["checks"]]
+    assert [(check["status"], check["exitCode"], check["failedLine"]) for check in checks] == [("incomplete", None, None)] * 3
 
 
 def test_baseline_uses_same_grader_without_claiming_opt_in(ledger, tmp_path):

@@ -219,22 +219,26 @@ def _check_rows(scope: AuditScope, records: list, base: str, head: str, session_
 
 def native_result(
     row: dict | None, *, base: str, head: str, witness: Witness | None,
-) -> str:
+) -> tuple[str, int | None, str | None]:
+    """The check's status, then its exitCode (the worker's returncode) and failedLine (the witness line it printed)."""
     if not row or row.get("base") != base or row.get("head") != head:
-        return "incomplete"
+        return "incomplete", None, None
     result = row.get("worker_result")
-    if not isinstance(result, dict) or result.get("revision") != head or not result.get("tools"):
-        return "incomplete"
+    if not isinstance(result, dict):
+        return "incomplete", None, None
     code = result.get("returncode")
-    if type(code) is not int or row.get("returncode") != code:
-        return "incomplete"
-    if row.get("status") == "passed" and result.get("status") == "succeeded" and code == 0:
-        return "pass"
     stdout = result.get("stdout")
-    if (witness and row.get("status") == "failed" and result.get("status") == "failed"
-            and code == witness.exit_code and isinstance(stdout, str) and witness.stdout_line in stdout.splitlines()):
-        return "violation"
-    return "incomplete"
+    lines = stdout.splitlines() if isinstance(stdout, str) else []
+    exit_code = code if type(code) is int else None
+    failed_line = witness.stdout_line if witness and witness.stdout_line in lines else None
+    if result.get("revision") != head or not result.get("tools") or exit_code is None or row.get("returncode") != code:
+        return "incomplete", exit_code, failed_line
+    if row.get("status") == "passed" and result.get("status") == "succeeded" and code == 0:
+        return "pass", exit_code, failed_line
+    if (witness is not None and failed_line is not None and row.get("status") == "failed" and result.get("status") == "failed"
+            and code == witness.exit_code):
+        return "violation", exit_code, failed_line
+    return "incomplete", exit_code, failed_line
 
 
 def matches_selection(scope: AuditScope, start: dict, selection: str) -> bool:
@@ -308,13 +312,13 @@ def composition_report(
         missing_dependencies = [dep for dep in item.dependencies if results.get(dep) != "pass"]
         if missing_dependencies:
             gaps.append({"unestablished_dependencies": missing_dependencies})
-        checks = [
-            {"command": command, "status": native_result(
-                rows.get(command), base=base, head=head,
-                witness=item.witness if item.witness and item.witness.command == command else None,
-            ) if isinstance(head, str) else "incomplete"}
-            for command in item.checks
-        ]
+        checks = []
+        for command in item.checks:
+            witness = item.witness if item.witness and item.witness.command == command else None
+            status, exit_code, failed_line = (
+                native_result(rows.get(command), base=base, head=head, witness=witness)
+                if isinstance(head, str) else ("incomplete", None, None))
+            checks.append({"command": command, "status": status, "exitCode": exit_code, "failedLine": failed_line})
         if any(check["status"] == "incomplete" for check in checks):
             gaps.append({"reason": "required native check evidence is absent, stale, or inconclusive"})
         status = "incomplete" if gaps else canonical.status(checks)

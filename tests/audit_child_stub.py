@@ -109,7 +109,8 @@ def _composition(state: Path, aid: str, approved: bytes, mode: str) -> Path:
               "obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "source": "docs/contract.md",
                                "components": ["engine"], "depends_on": [], "assumptions": [],
                                "checks": [{"command": ["sh", "scripts/run-suite.sh", "x002", "--locked"],
-                                           "status": "violation"}],
+                                           "status": "violation", "exitCode": 1,
+                                           "failedLine": "FAILED x002: accepted quantity 4, filled 3, cancelled 0, remaining 0"}],
                                "evidence_id": None, "status": "violation", "gaps": []}]}
     (run / "composition.json").write_bytes(canonical.json_bytes(report))
     (run / "report.json").write_bytes((json.dumps(REPORT, indent=2, sort_keys=True) + "\n").encode())

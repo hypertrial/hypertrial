@@ -70,11 +70,13 @@ class OwnerContext:
 
     feedback maps an obligation ID to the owner's suggestions on it. answers are the campaign's intent answers,
     each {questionId, question, answer}. overlay maps a carried reviewed file to its bytes; it is written into the
-    private snapshot only, so the copy's commit and its Gate A revision never change.
+    private snapshot only, so the copy's commit and its Gate A revision never change. config, when set, is the workspace
+    config the run uses in place of the checkout's .mentat/workspace.json, which is then never read.
     """
     feedback: Mapping[str, tuple[str, ...]]
     answers: Sequence[Mapping[str, str]]
     overlay: Mapping[str, bytes]
+    config: bytes | None = None
 
 
 def _shown(text: object) -> str:
@@ -156,9 +158,10 @@ def _open_selected(source: Path, name: str) -> int:
         os.close(directory)
 
 
-def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
+def _copy_listed(source: Path, target: Path, *, owner_config: bool = False) -> tuple[list[str], int, int]:
     """Copy each working-tree path Git lists, leaving the source repository untouched.
 
+    owner_config leaves the checkout's .mentat/workspace.json out, since the owner's config replaces it.
     Returns the gaps, the number of files copied and their total bytes.
     """
     env = gitio.git_env()
@@ -181,6 +184,8 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
     gaps, files, size = [], 0, 0
     for name in [*tracked, *untracked]:
         path = source / name
+        if owner_config and name == _CONFIG:
+            continue
         if ".git" in Path(name).parts:
             gaps.append(f"not copied: {name} (Git metadata)")
             continue
@@ -325,14 +330,16 @@ def _overlay(target: Path, files: Mapping[str, bytes]) -> None:
             stream.write(content)
 
 
-def _snapshot(source: Path, target: Path, seconds: int, overlay: Mapping[str, bytes] | None = None) -> dict:
+def _snapshot(source: Path, target: Path, seconds: int, overlay: Mapping[str, bytes] | None = None,
+              owner_config: bytes | None = None) -> dict:
     """Commit a private copy of the working tree in target, parented on the checkout's HEAD; return its base and check plan.
 
-    overlay files replace the copied ones in the commit only; the source checkout is never written.
+    overlay files replace the copied ones in the commit only; the source checkout is never written. owner_config, when
+    set, is the config the copy gets in place of the checkout's .mentat/workspace.json.
     """
     before = _checkout_identity(source)
     identities = _file_identities(source, before)
-    gaps, files, size = _copy_listed(source, target)
+    gaps, files, size = _copy_listed(source, target, owner_config=owner_config is not None)
     after = _checkout_identity(source)
     if before != after or identities != _file_identities(source, after):
         raise ValueError("checkout changed during snapshot capture")
@@ -347,7 +354,11 @@ def _snapshot(source: Path, target: Path, seconds: int, overlay: Mapping[str, by
              env={**_snapshot_env(), "GIT_ALLOW_PROTOCOL": "file"})
         _git(target, "update-ref", "HEAD", head, env=_snapshot_env())
     path = target / _CONFIG
-    if os.path.lexists(path):
+    if owner_config is not None:
+        config = validate_config(json.loads(owner_config))
+        private_directory(target / ".mentat")
+        checks = "Mentat state .mentat/workspace.json"
+    elif os.path.lexists(path):
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"{_CONFIG} must be a regular file")
         config = validate_config(json.loads(path.read_text()))
@@ -587,8 +598,10 @@ def _retention_settled(store: Store, coordinator: Coordinator, session_id: str, 
         return False
 
 
-def _working_config(toplevel: Path) -> dict:
-    """The workspace config the snapshot will copy, read from the working tree before any copy."""
+def _working_config(toplevel: Path, owner_config: bytes | None = None) -> dict:
+    """The workspace config the snapshot will copy: the owner's when given, else the working tree's, read before any copy."""
+    if owner_config is not None:
+        return validate_config(json.loads(owner_config))
     path = toplevel / _CONFIG
     if not os.path.lexists(path):
         return default_config(toplevel)
@@ -627,7 +640,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     else:
         typer.echo(_auth_line())
     # Before the snapshot, so a missing runner or image spends nothing on model calls. RunnerError is a ValueError.
-    runner_ready(_working_config(toplevel))
+    owner_config = None if owner is None else owner.config
+    runner_ready(_working_config(toplevel, owner_config))
     project = hashlib.sha256(str(toplevel).encode()).hexdigest()[:16]
     request_id = run_id or f"local-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -641,7 +655,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
             progress.phase("snapshot")
         repo = private_directory(run / "repo")
         store = private_store(run / "state", repo)
-        snapshot = _snapshot(toplevel, repo, seconds, None if owner is None else owner.overlay)
+        snapshot = _snapshot(toplevel, repo, seconds, None if owner is None else owner.overlay, owner_config)
         local_retention.size(repo)  # refuse an oversized staged repository before any model calls
         scope = None
         if audit_scope is not None:
