@@ -79,8 +79,8 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration
     const listed = await s.listWorkspaces(project.id);
     expect(listed).toMatchObject({ creating: null, workspace: { workspaceId: created.workspaceId, sourceHead, template: 'python' } });
 
-    // Each bridge read below is parsed by the Duke schema, so a contract drift fails here rather than live.
-    expect(await s.bridge.call('system.status')).toMatchObject({ codex: { login: expect.any(String) } });
+    // Each read below goes through a schema-validating service method, so a contract drift fails here rather than live.
+    expect(await s.system()).toMatchObject({ codex: { login: expect.any(String) } });
     expect(await s.getWorkspaceScope(created.workspaceId)).toMatchObject({ status: 'empty' });
     expect(await s.listAudits(created.workspaceId)).toEqual({ audits: [] });
 

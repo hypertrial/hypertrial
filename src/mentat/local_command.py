@@ -38,6 +38,7 @@ _SNAPSHOT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false
 _DRAIN_SECONDS = 30
 # A run directory name: no leading dot or hyphen, so "." and ".." can never name it.
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
+_REVISION = re.compile(r"[0-9a-f]{40}")
 _MAX_FILE_BYTES = 5 * 1024 * 1024
 _MAX_CAPTURE_BYTES = 256 * 1024 * 1024
 _MAX_CAPTURE_ENTRIES = 16_384
@@ -249,6 +250,42 @@ def _head(source: Path) -> bytes:
         return b""
 
 
+def _cited_revisions(source: Path) -> set[str]:
+    """Every 40-hex string under a "revision" key of the checkout's .mentat/fas.json; none if the file is missing or unparseable."""
+    path = source / ".mentat" / "fas.json"
+    try:
+        if (_symlinked_parent(source, ".mentat/fas.json") or path.is_symlink() or not path.is_file()
+                or path.stat().st_size > _MAX_FILE_BYTES):
+            return set()
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return set()
+    found: set[str] = set()
+    pending = [(data, False)]
+    while pending:
+        value, cited = pending.pop()
+        if isinstance(value, dict):
+            pending.extend((item, cited or key == "revision") for key, item in value.items())
+        elif isinstance(value, list):
+            pending.extend((item, cited) for item in value)
+        elif cited and isinstance(value, str) and _REVISION.fullmatch(value):
+            found.add(value)
+    return found
+
+
+def _fetch_depth(source: Path, head: str) -> int:
+    """Commits of history to copy from HEAD: back to the deepest cited revision that is an ancestor of HEAD, else HEAD alone."""
+    env = gitio.git_env()
+    depth = 1
+    for revision in _cited_revisions(source):
+        try:
+            _git(source, "merge-base", "--is-ancestor", revision, head, env=env)
+        except ValueError:  # not an ancestor of HEAD, or not a commit of this repository
+            continue
+        depth = max(depth, 1 + int(_git(source, "rev-list", "--count", f"{revision}..{head}", env=env)))
+    return depth
+
+
 def _checkout_identity(source: Path) -> tuple:
     env = gitio.git_env()
     commands = (("status", "--porcelain", "-z", "--untracked-files=all"),
@@ -287,8 +324,9 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
         raise ValueError(".mentat must be a real directory in the repository, not a link or a file")
     _git(target, "-c", "init.templateDir=", "init", "-q", env=_snapshot_env())
     head = before[0].decode().strip()
-    if head:  # objects are copied, never shared, so the source is never written and cited ancestors resolve here
-        _git(target, *_SNAPSHOT_FLAGS, "fetch", "--no-tags", "--quiet", str(source), head,
+    if head:  # objects are copied, never shared, so the source is never written; only the history cited resolves here
+        _git(target, *_SNAPSHOT_FLAGS, "fetch", "--no-tags", "--no-write-fetch-head", "--quiet",
+             f"--depth={_fetch_depth(source, head)}", str(source), head,
              env={**_snapshot_env(), "GIT_ALLOW_PROTOCOL": "file"})
         _git(target, "update-ref", "HEAD", head, env=_snapshot_env())
     path = target / _CONFIG
@@ -498,18 +536,21 @@ def _verdict(session: str, meter: _CostCap, *, interrupted: bool, timed_out: boo
 
 
 def _retention_settled(store: Store, coordinator: Coordinator, session_id: str, *, audit: bool = False) -> bool:
-    """Only a durably terminal session with no remaining work may be pruned.
+    """Only a settled session with no remaining work may be pruned.
 
-    A blocked local session keeps its snapshot so it can be resolved. An audit is never resumed (each audit is a
-    new session whose results live in its run directory), so for an audit a blocked session is terminal too.
+    A local session that is not completed keeps its snapshot so it can be resumed. An audit is never resumed (each audit
+    is a new session whose results live in its run directory), so once no worker can still be running it settles,
+    whatever its session status and whatever jobs, transitions or feedback it left unfinished.
     """
     try:
         if os.path.lexists(store.path.with_suffix(".termination-unconfirmed")):
             return False
         if any(not task.done() for task in coordinator._pending_tasks):
             return False
+        if audit:
+            return True
         current = store.snapshot(session_id)
-        return (current["session"]["status"] in ({"completed", "blocked"} if audit else {"completed"})
+        return (current["session"]["status"] == "completed"
                 and not any(job["status"] in {"queued", "running"} for job in current["jobs"])
                 and not store.pending_transitions(session_id)
                 and not store.pending_feedback(session_id, limit=1))
@@ -706,7 +747,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
                                             timed_out=timed))
     if scope is not None and not composition_written and code == 0:
         code = 2
-    if wrote and code == 0 and not meter.report()["in_flight"]:
+    # An audit is never resumed, so it settles on any exit code; a local run settles only when it completed.
+    if wrote and (code == 0 or scope is not None) and not meter.report()["in_flight"]:
         with local_retention.locked(cache):
             if _retention_settled(store, coordinator, session["id"], audit=scope is not None):
                 local_retention.complete(run, snapshot["base"])

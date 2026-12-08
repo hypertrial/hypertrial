@@ -13,7 +13,7 @@
 .audit-table th{padding:8px 10px;text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);white-space:nowrap}
 .audit-table td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:break-word;line-height:1.5}
 .audit-table code{font-family:ui-monospace,monospace;font-size:var(--type-caption);overflow-wrap:anywhere}
-/* Rule IDs and short words stay whole; long tokens still break. */
+/* Rule IDs (short, such as XCHG-001) stay on one line; other cells wrap at word boundaries. */
 .audit-table td:first-child code{white-space:nowrap;overflow-wrap:normal}
 .audit-list{margin:0;padding-left:18px}
 .audit-list li+li{margin-top:6px}

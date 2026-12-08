@@ -510,6 +510,12 @@ def _git_dir_bytes(repo):
     return {p.relative_to(repo / ".git"): p.read_bytes() for p in (repo / ".git").rglob("*") if p.is_file()}
 
 
+def cite(repo, revision):
+    (repo / ".mentat").mkdir(exist_ok=True)
+    (repo / ".mentat" / "fas.json").write_text(json.dumps({"requirements": [
+        {"id": "req", "citations": [{"path": "app.py", "revision": revision}]}]}))
+
+
 def test_snapshot_commit_is_a_child_of_the_source_head(project, tmp_path):
     source_head = git(project, "rev-parse", "HEAD").strip()
     target = tmp_path.resolve() / "snap"
@@ -522,6 +528,7 @@ def test_cited_ancestor_of_the_source_head_resolves_in_the_snapshot(project, tmp
     cited = git(project, "rev-parse", "HEAD").strip()
     (project / "app.py").write_text("print('bye')\n")
     git(project, "commit", "-qam", "second")
+    cite(project, cited)
     target = tmp_path.resolve() / "snap"
     target.mkdir(mode=0o700)
     local_command._snapshot(project, target, 1800)
@@ -544,11 +551,76 @@ def test_snapshot_never_writes_to_the_source_repository(project, tmp_path):
     (project / "app.py").write_text("print('bye')\n")
     git(project, "commit", "-qam", "second")
     (project / "new.txt").write_text("untracked\n")
+    cite(project, git(project, "rev-parse", "HEAD~1").strip())
     before = _git_dir_bytes(project)
     target = tmp_path.resolve() / "snap"
     target.mkdir(mode=0o700)
     local_command._snapshot(project, target, 1800)
     assert _git_dir_bytes(project) == before
+
+
+def _commits(repo, count):
+    """Commit app.py count times on top of the current HEAD; return every commit id, oldest first."""
+    revisions = [git(repo, "rev-parse", "HEAD").strip()]
+    for number in range(count):
+        (repo / "app.py").write_text(f"print({number})\n")
+        git(repo, "commit", "-qam", f"change {number}")
+        revisions.append(git(repo, "rev-parse", "HEAD").strip())
+    return revisions
+
+
+def test_citation_of_head_minus_two_fetches_three_commits_and_resolves(project, tmp_path):
+    revisions = _commits(project, 3)  # revisions[1] is HEAD~2
+    cite(project, revisions[1])
+    before = _git_dir_bytes(project)
+    assert local_command._fetch_depth(project, revisions[3]) == 3
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    assert _git_dir_bytes(project) == before
+    assert git(target, "rev-list", "--count", "HEAD").strip() == "4"  # the snapshot commit and three fetched commits
+    assert git(target, "rev-list", "--count", revisions[1]).strip() == "1"  # the cited commit is the shallow boundary
+    git(target, "cat-file", "-e", f"{revisions[1]}:app.py")
+    git(target, "merge-base", "--is-ancestor", revisions[1], "HEAD")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(target, "cat-file", "-e", revisions[0])  # older than the cited depth
+    assert not (target / ".git" / "FETCH_HEAD").exists()
+    assert str(project).encode() not in b"".join(_git_dir_bytes(target).values())
+
+
+def test_uncited_checkout_fetches_only_head(project, tmp_path):
+    older = git(project, "rev-parse", "HEAD").strip()
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    head = git(project, "rev-parse", "HEAD").strip()
+    assert local_command._fetch_depth(project, head) == 1
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    assert git(target, "rev-parse", "--is-shallow-repository").strip() == "true"
+    assert git(target, "rev-list", "--count", head).strip() == "1"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(target, "cat-file", "-e", older)
+    assert not (target / ".git" / "FETCH_HEAD").exists()
+
+
+@pytest.mark.parametrize("content", [b"{not json", b'{"requirements": []}', json.dumps(["a" * 40]).encode()])
+def test_unparseable_or_uncited_fas_fetches_only_head(project, content):
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "fas.json").write_bytes(content)
+    assert local_command._fetch_depth(project, git(project, "rev-parse", "HEAD").strip()) == 1
+
+
+def test_citation_of_a_revision_outside_head_history_is_not_fetched(project, tmp_path):
+    other = new_repo(tmp_path / "other")
+    (other / "x.py").write_text("x = 1\n")
+    git(other, "add", ".")
+    git(other, "commit", "-qm", "elsewhere")
+    foreign = git(other, "rev-parse", "HEAD").strip()
+    cite(project, foreign)
+    assert local_command._fetch_depth(project, git(project, "rev-parse", "HEAD").strip()) == 1
 
 
 def test_paths_reached_through_a_symlinked_directory_are_not_read(project, tmp_path):
@@ -2118,10 +2190,14 @@ def test_capture_refusal_preserves_previous_report(project, home, tmp_path, monk
     ("completed", [], [object()], False, False, False, False),
     ("completed", [], [], True, False, False, False),
     ("completed", [], [], False, True, False, False),
-    # An audit is never resumed, so its blocked session settles; paused or unfinished work still does not.
+    # An audit is never resumed: it settles whatever its status or leftover jobs; a live task or a marker holds it.
     ("blocked", [], [], False, False, True, True),
-    ("paused", [], [], False, False, False, True),
-    ("blocked", [{"status": "running"}], [], False, False, False, True),
+    ("completed", [], [], False, False, True, True),
+    ("paused", [], [], False, False, True, True),
+    ("paused", [], [], True, False, False, True),
+    ("blocked", [], [], True, False, False, True),
+    ("paused", [], [], False, True, False, True),
+    ("blocked", [{"status": "queued"}, {"status": "running"}], [object()], False, False, True, True),
     ("blocked", [], [], False, True, False, True),
 ])
 def test_retention_requires_terminal_settled_state(tmp_path, status, jobs, transitions, unfinished, marker, expected,
@@ -2196,6 +2272,41 @@ def test_timed_out_snapshot_remains_reserved(project, home, tmp_path, monkeypatc
     run = next(state.glob("local/*/runs/*"))
     assert local_retention._metadata(run)["status"] == "active"
     assert (run / "repo").is_dir()
+
+
+def test_audits_that_hit_the_time_limit_release_their_reservations(project, home, tmp_path, monkeypatch):
+    from mentat import local_retention
+
+    class ExpiredTimer:
+        def __init__(self, seconds, callback):
+            self.callback = callback
+
+        def start(self):
+            self.callback()
+
+        def cancel(self):
+            pass
+
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({
+        "version": 1,
+        "source_revision": git(project, "rev-parse", "HEAD").strip(),
+        "components": [{"id": "app", "paths": ["app.py"]}],
+        "obligations": [{
+            "id": "behavior", "source": "app.py", "components": ["app"],
+            "requirement_id": "ed468500-3c83-4dcf-837e-23d2c5f8ee00", "statement": "Preserve application behavior",
+            "depends_on": [], "assumptions": [], "checks": [["make", "check"]],
+        }],
+    }))
+    monkeypatch.setattr(local_command.threading, "Timer", ExpiredTimer)
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    state = tmp_path / "state"
+    for _ in range(3):  # three reservations fill the 2 GiB budget unless audits settle
+        assert local_command.run(state, cost_cap=2, seconds=60, audit_scope=scope_file) == 3
+    cache = next((state / "local").iterdir())
+    with local_retention.locked(cache):
+        fourth = local_retention.admit(cache, "fourth", keep=False, toplevel=project)
+    assert fourth.is_dir()
 
 
 def test_exact_cost_cap_refuses_the_next_call():
