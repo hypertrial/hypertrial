@@ -313,18 +313,23 @@ def campaign_repo(tmp_path):
 def test_a_submission_is_checked_and_verified_with_its_campaign(lean_image, campaign_repo, tmp_path):
     repo, base, state = campaign_repo.repo, campaign_repo.base, campaign_repo.state
     out = tmp_path / "task"
-    prepared = service.proof_prepare(state, repo, base, base, str(out), targets=["first"])
-    assert prepared["status"] == "pass" and prepared["targets"] == ["first"]
+    # verify needs a checked campaign for every declared lean-comparator target, so the campaign covers both.
+    prepared = service.proof_prepare(state, repo, base, base, str(out), targets=["first", "second"])
+    assert prepared["status"] == "pass" and prepared["targets"] == ["first", "second"]
     campaign = prepared["campaign_id"]
     assert (out / "targets" / "first" / "Solution.lean").read_bytes() == APPROVED
+    assert (out / "targets" / "second" / "Solution.lean").read_bytes() == APPROVED
     assert service.proof_get(state, campaign)["checker"]["current"] is True
 
     submission = tmp_path / "submission"
     (submission / "first").mkdir(parents=True)
     (submission / "first" / "Solution.lean").write_bytes(VALID)
+    (submission / "second").mkdir()
+    (submission / "second" / "Solution.lean").write_bytes(
+        APPROVED.replace(b"theorem second (n : Nat) : n = n := by sorry", b"theorem second (n : Nat) : n = n := by rfl"))
     checked = service.proof_check(state, campaign, str(submission))
     assert checked["status"] == "pass", checked
-    assert [item["status"] for item in checked["targets"]] == ["accepted"]
+    assert {item["id"]: item["status"] for item in checked["targets"]} == {"first": "accepted", "second": "accepted"}
     listed = service.proof_list(state, repo, base, base)["campaigns"]
     assert [item["campaignId"] for item in listed] == [campaign] and listed[0]["status"] == "open"
 
@@ -333,7 +338,9 @@ def test_a_submission_is_checked_and_verified_with_its_campaign(lean_image, camp
     assert result.exit_code == 0, result.output
     record = json.loads(result.output)
     assert record["status"] == "pass"
-    assert record["environment"]["image_id"] == lean_image
+    comparator = [item for item in record["model_checks"] if item["kind"] == "lean-comparator"]
+    assert [item["status"] for item in comparator] == ["pass", "pass"]
+    assert [item["evidence"]["environment"]["image_id"] for item in comparator] == [lean_image, lean_image]
 
 
 def test_a_rebuild_from_an_unchanged_dockerfile_keeps_the_image_id(lean_image):
