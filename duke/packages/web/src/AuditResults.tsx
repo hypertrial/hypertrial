@@ -65,7 +65,10 @@ export function ResultsView({ workspaceId, campaign, onDecideRule, onAnswerQuest
   const [answering, setAnswering] = useState<ResultQuestion>();
   if (!selected || !latest) return <Empty title="No Results Yet">Start an audit in Run to see its results.</Empty>;
   if (result.isPending) return <p className="page-description" role="status">Loading results…</p>;
-  if (result.isError || !result.data) return <ErrorNotice error={result.error ?? 'The results could not be loaded.'}/>;
+  if (result.isError || !result.data) return <>
+    <ErrorNotice error={result.error ?? 'The results could not be loaded.'}/>
+    <button className="button secondary" onClick={() => void result.refetch()}>Retry Loading Results</button>
+  </>;
   const data = result.data;
   const questions = data.questions ?? [];
   const runOf = (auditId: string) => campaign.runs.find(run => run.auditId === auditId)?.run;
@@ -110,7 +113,7 @@ export function ResultsView({ workspaceId, campaign, onDecideRule, onAnswerQuest
   </div>;
 }
 
-// Run Again is on the latest completed run. It is disabled with the reason when the campaign has stopped, a run is active, or rules are undecided.
+// Run Again is on the latest completed run. It is disabled with the reason when the campaign has stopped, a run is active, an older run is selected, or rules are undecided.
 function RunAgain({ campaign, latest, selected, seconds, onRunAgain }: { campaign: CampaignGetResult; latest: CampaignRun; selected: CampaignRun; seconds?: number; onRunAgain: () => void }) {
   const client = useQueryClient();
   const limitId = useId();
@@ -129,12 +132,16 @@ function RunAgain({ campaign, latest, selected, seconds, onRunAgain }: { campaig
       void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
       onRunAgain();
     },
-    onError: error => { if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId()); },
+    onError: error => {
+      if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId());
+      // A refusal means the campaign changed, so its stop or active note is refetched.
+      if (error instanceof RequestError && error.status === 409) void client.invalidateQueries({ queryKey: ['campaign', campaign.campaignId] });
+    },
   });
   const active = campaign.runs.find(run => run.status === 'queued' || run.status === 'running' || run.status === 'cancel_requested');
   const note: ReactNode = active ? `Run ${active.run} is in progress. Follow it in Run.`
     : campaign.stop ? <><strong>Campaign Finished: {stopTitles[campaign.stop.reason]}</strong> Edit and approve the scope to start a new campaign.</>
-    : selected !== latest ? 'Run Again is available from the latest run.'
+    : selected !== latest ? 'Select the latest run to run again.'
     : !carries ? 'Decide every rule above to run again.'
     : `Run Again starts run ${latest.run + 1} of ${campaignCap} with a fresh state. It carries ${count(carries.suggestions, 'suggestion')}, ${count(carries.answers, 'answer')}${carriedFrom ? ` and the reviewed requirements from run ${carriedFrom}` : ''}.`;
   return <div className="audit-again">
@@ -147,7 +154,7 @@ function RunAgain({ campaign, latest, selected, seconds, onRunAgain }: { campaig
     </div>}
     <ErrorNotice error={runAgain.error}/>
     <div className="section-actions">
-      <button className="button primary" aria-describedby={noteId} disabled={!carries || runAgain.isPending} onClick={() => runAgain.mutate()}>Run Again</button>
+      <button className="button primary" aria-describedby={noteId} disabled={selected !== latest || !carries || runAgain.isPending} onClick={() => runAgain.mutate()}>Run Again</button>
     </div>
   </div>;
 }
