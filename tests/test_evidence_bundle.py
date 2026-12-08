@@ -111,7 +111,7 @@ def write_cohort(state: Path, tmp_path: Path, wid: str, entry: dict) -> None:
                      "subjectDigest": entry["subjectDigest"]},
         "applied": {"config": {"path": workspace.CONFIG, "sha256": digest(config)}, "files": applied,
                     "fas": {"origin": "reviewed", "fromAudit": AID, "checkpoint": reviewed_manifest["checkpoint"]}},
-        "obligations": ["XCHG-002"], "cases": cases,
+        "obligations": [item["id"] for item in form["manifest"]["obligations"]], "cases": cases,
         "deviations": [{"kind": "source_revision_replaced",
                         "detail": "Each case runs the approved scope with source_revision set to the case's commit."}],
     }
@@ -290,6 +290,72 @@ def test_a_cohort_image_id_that_differs_from_the_approved_image_fails_inputs(coh
     assert "inputs" in violations(report)
 
 
+def case_audit_id(cid: str, slot: str) -> str:
+    return hashlib.sha256(f"{cid}/{slot}".encode()).hexdigest()[:32]
+
+
+def test_a_campaign_run_without_its_owner_context_fails_inputs(campaign, tmp_path):
+    state, _, cid = campaign
+    path = bundle(state, "campaign", cid, tmp_path)
+    (path / "audits" / AGAIN / "owner-context.json").unlink()
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"inputs"}
+    assert f"{AGAIN} has no owner context" in next(check["detail"] for check in report["checks"] if check["name"] == "inputs")
+
+
+def test_a_cohort_case_without_its_owner_context_fails_inputs(cohort, tmp_path):
+    state, cid = cohort
+    path = bundle(state, "cohort", cid, tmp_path)
+    (path / "audits" / case_audit_id(cid, CASE) / "owner-context.json").unlink()
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {"inputs"}
+
+
+# Each edit to cohort.json, named by its field, and the check that must catch it.
+COHORT_EDITS = [
+    ("approval", "approved_scope", lambda record, case: record["approval"].update(entryDigest="0" * 64)),
+    ("cases[].revision", "approved_scope", lambda record, case: case.update(revision="cd" * 20)),
+    ("cases[].scopeDigest", "approved_scope", lambda record, case: case.update(scopeDigest="0" * 64)),
+    ("obligations", "approved_scope", lambda record, case: record.update(obligations=record["obligations"][::-1])),
+    ("applied.config.sha256", "inputs", lambda record, case: record["applied"]["config"].update(sha256="0" * 64)),
+    ("applied.files", "inputs", lambda record, case: record["applied"]["files"][0].update(sha256="0" * 64)),
+]
+
+
+@pytest.mark.parametrize(("field", "check", "edit"), COHORT_EDITS, ids=[item[0] for item in COHORT_EDITS])
+def test_a_cohort_json_field_that_differs_from_its_receipts_or_contexts_fails_its_check(cohort, tmp_path, field, check,
+                                                                                       edit):
+    state, cid = cohort
+    path = bundle(state, "cohort", cid, tmp_path)
+    record_path = path / "cohorts" / cid / "cohort.json"
+    record = evidence.read_json(record_path)
+    edit(record, next(item for item in record["cases"] if item["slot"] == CASE))
+    record_path.write_bytes(json_bytes(record))
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert violations(report) == {check}
+
+
+def test_an_approved_config_whose_image_differs_from_the_approved_subject_fails_approved_scope(campaign, tmp_path):
+    state, _, cid = campaign
+    path = bundle(state, "campaign", cid, tmp_path)
+    config_path = next((path / "approvals").glob("*/workspace.json"))
+    config = canonical.decode_json(config_path.read_bytes(), limit=None)
+    config["runner"]["image"] = "sha256:" + "1" * 64
+    config_path.write_bytes(json_bytes(config))
+    resign(path)
+    report = evidence_bundle.verify(path)
+    assert report["status"] == "violation"
+    assert "approved_scope" in violations(report)
+    assert "has an image that differs from its config" in next(
+        check["detail"] for check in report["checks"] if check["name"] == "approved_scope")
+
+
 @pytest.mark.parametrize("tamper", ["missing", "extra", "symlink"])
 def test_a_missing_or_extra_file_fails_files(campaign, tmp_path, tamper):
     state, _, cid = campaign
@@ -306,6 +372,45 @@ def test_a_missing_or_extra_file_fails_files(campaign, tmp_path, tamper):
     assert files["status"] == "violation"
     assert report["status"] == "violation"
     assert violations(report) == {"files"}
+
+
+def test_an_unreadable_file_fails_files_and_does_not_raise(campaign, tmp_path):
+    state, _, cid = campaign
+    path = bundle(state, "campaign", cid, tmp_path)
+    target = path / "audits" / AID / "report.json"
+    target.chmod(0)
+    try:
+        report = evidence_bundle.verify(path)
+    finally:
+        target.chmod(0o600)
+    assert report["status"] == "violation"
+    assert violations(report) == {"files"}
+    assert f"unreadable audits/{AID}/report.json" in next(check["detail"] for check in report["checks"]
+                                                          if check["name"] == "files")
+
+
+def test_export_refuses_an_out_inside_state_its_copies_or_a_cohort_folder(cohort, tmp_path):
+    state, cid = cohort
+    copy = Path(workspace.list(state)[0]["copy"])
+    folder = tmp_path / "folder"  # the cohort's source folder, which the fixture does not create
+    folder.mkdir()
+    for out in [state / "bundle", workspace.copies_root(state) / "bundle", copy / "bundle", folder / "bundle"]:
+        with pytest.raises(workspace.WorkspaceError, match="must not be inside or contain") as refused:
+            evidence_bundle.export(state, "cohort", cid, out)
+        assert refused.value.code == "invalid_request"
+        assert not out.exists()
+
+
+def test_export_refuses_an_out_that_contains_a_cohort_folder(cohort, tmp_path):
+    state, cid = cohort
+    record_path = state / "cohorts" / cid / "cohort.json"
+    record = evidence.read_json(record_path)
+    record["folder"] = str(tmp_path / "moved" / "folder")  # the folder was moved away, so out may not hold it
+    record_path.write_bytes(json_bytes(record))
+    with pytest.raises(workspace.WorkspaceError, match="must not be inside or contain") as refused:
+        evidence_bundle.export(state, "cohort", cid, tmp_path / "moved")
+    assert refused.value.code == "invalid_request"
+    assert not (tmp_path / "moved").exists()
 
 
 def test_export_refuses_a_relative_or_existing_out_and_an_unknown_campaign(campaign, tmp_path):

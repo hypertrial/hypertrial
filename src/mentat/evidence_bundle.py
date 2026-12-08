@@ -36,6 +36,9 @@ def export(state: Path, kind: str, id: str, out: Path) -> dict:
     if not out.parent.is_dir():
         raise workspace.WorkspaceError("invalid_request", "The parent of out must be an existing directory")
     state = Path(state).expanduser().resolve()
+    if any(_overlaps(out.parent.resolve() / out.name, path) for path in _reserved(state)):
+        raise workspace.WorkspaceError("invalid_request", "out must not be inside or contain Mentat state, its copies, "
+                                                          "a workspace copy or a cohort folder")
     entries = decisions.read(state)
     if kind == "campaign":
         files, approvals = _campaign(state, entries, id)
@@ -80,16 +83,16 @@ def verify(path: Path) -> dict:
     # The ID names a directory below, so it is checked before any path is built from it.
     if not isinstance(cid, str) or (_CAMPAIGN_ID if kind == "campaign" else _COHORT_ID).fullmatch(cid) is None:
         raise workspace.WorkspaceError("invalid_request", "The bundle manifest is not valid")
-    data, unexpected = _tree(root)
-    checks = [_run("files", _files, rows, data, unexpected)]
+    data, found = _tree(root)
+    checks = [_run("files", _files, rows, data, found)]
     try:
         entries = decisions.read(root)
         checks.append({"name": "journal", "status": "pass", "detail": f"{len(entries)} entries verify"})
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:  # OSError: the journal is unreadable, which the files check reports too
         entries = None
         checks.append({"name": "journal", "status": "violation", "detail": str(exc)})
     checks += [
-        _run("approved_scope", _approved_scope, data, entries, cid),
+        _run("approved_scope", _approved_scope, data, entries, kind, cid),
         _run("gate_b", _gate_b, data, entries),
         _run("inputs", _inputs, data, kind, cid),
         _deviations(data, kind, cid),
@@ -101,6 +104,17 @@ def verify(path: Path) -> dict:
 
 
 # export
+
+def _overlaps(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _reserved(state: Path) -> list[Path]:
+    """What an export's out must not overlap: STATE, its copies, every workspace copy and every cohort's source folder."""
+    copies = [record["copy"] for record in workspace.list(state)]
+    folders = [evidence.read_json(path)["folder"] for path in (state / "cohorts").glob("*/cohort.json")]
+    return [state, workspace.copies_root(state), *(Path(item).resolve() for item in [*copies, *folders])]
+
 
 def _include(files: dict[str, bytes], name: str, path: Path) -> None:
     """Add a file that exists. A missing file is left out, which is not a failure."""
@@ -198,21 +212,24 @@ def _run(name: str, check, *args) -> dict:
 
 
 def _tree(root: Path) -> tuple[dict[str, bytes], list[str]]:
-    """Every regular file except manifest.json, by relative path, and the entries that are not regular files. Symlinks
-    are reported and never followed."""
-    data, unexpected = {}, []
+    """Every readable regular file except manifest.json, by relative path, and the problems found with the others:
+    entries that are not regular files, and files that cannot be read. Symlinks are reported and never followed."""
+    data, problems = {}, []
     for current, dirnames, filenames in os.walk(root):
         for name in [*dirnames, *filenames]:
             path = Path(current) / name
             relative = path.relative_to(root).as_posix()
             if path.is_symlink():
-                unexpected.append(relative)
+                problems.append(f"unexpected entry {relative}")
             elif path.is_file():
-                data[relative] = path.read_bytes()
+                try:
+                    data[relative] = path.read_bytes()
+                except OSError:
+                    problems.append(f"unreadable {relative}")
             elif not path.is_dir():
-                unexpected.append(relative)
+                problems.append(f"unexpected entry {relative}")
     data.pop("manifest.json", None)
-    return data, unexpected
+    return data, problems
 
 
 def _bytes(data: dict[str, bytes], name: str) -> bytes:
@@ -245,8 +262,8 @@ def _reviewed_fas(data: dict[str, bytes], aid: str) -> str | None:
     return next((item["sha256"] for item in manifest["files"] if item["path"] == scope.FAS_PATH), None)
 
 
-def _files(rows: list, data: dict[str, bytes], unexpected: list[str]) -> str:
-    problems = [f"unexpected entry {name}" for name in unexpected]
+def _files(rows: list, data: dict[str, bytes], found: list[str]) -> str:
+    problems = list(found)
     listed = {row["path"] for row in rows}
     for row in rows:
         content = data.get(row["path"])
@@ -264,19 +281,31 @@ def _files(rows: list, data: dict[str, bytes], unexpected: list[str]) -> str:
     return f"{len(rows)} files match the manifest"
 
 
-def _approved_scope(data: dict[str, bytes], entries: list[dict] | None, cid: str) -> str:
+def _scope_entry(entries: list[dict], approval: dict) -> dict | None:
+    """The scope.approval journal entry that an approval names, or None when it names none."""
+    return next((item for item in entries if item["kind"] == decisions.SCOPE_APPROVAL
+                 and item["requestId"] == approval["requestId"] and item["digest"] == approval["entryDigest"]
+                 and item["subjectDigest"] == approval["subjectDigest"]), None)
+
+
+def _approved_scope(data: dict[str, bytes], entries: list[dict] | None, kind: str, cid: str) -> str:
     if entries is None:
         raise ValueError(_NOT_CHECKED)
     problems, approvals = [], {}
     receipts = _receipts(data)
+    record = _load(data, f"cohorts/{cid}/cohort.json") if kind == "cohort" else None
     for aid, receipt in receipts.items():
-        approval = receipt["approval"]
-        entry = next((item for item in entries if item["kind"] == decisions.SCOPE_APPROVAL
-                      and item["requestId"] == approval["requestId"]), None)
-        if entry is None or entry["digest"] != approval["entryDigest"] or entry["subjectDigest"] != approval["subjectDigest"]:
+        entry = _scope_entry(entries, receipt["approval"])
+        if entry is None:
             problems.append(f"{aid} names no scope approval entry")
         else:
-            approvals.setdefault(approval["subjectDigest"], entry["subject"])
+            approvals.setdefault(receipt["approval"]["subjectDigest"], entry["subject"])
+    if record is not None:
+        entry = _scope_entry(entries, record["approval"])
+        if entry is None:
+            problems.append("cohort.json names no scope approval entry")
+        else:
+            approvals.setdefault(record["approval"]["subjectDigest"], entry["subject"])
     forms = {}
     for subject_digest, approved in approvals.items():
         form, fas, config = _approval_files(data, subject_digest)
@@ -287,6 +316,8 @@ def _approved_scope(data: dict[str, bytes], entries: list[dict] | None, cid: str
             problems.append(f"approval {subject_digest} has a FAS that differs from its subject")
         if digest(config) != approved["workspaceDigest"]:
             problems.append(f"approval {subject_digest} has a config that differs from its subject")
+        if decode_json(config, limit=None)["runner"]["image"] != approved["imageId"]:
+            problems.append(f"approval {subject_digest} has an image that differs from its config")
     for aid, receipt in receipts.items():
         subject_digest = receipt["approval"]["subjectDigest"]
         if subject_digest not in approvals:
@@ -309,9 +340,34 @@ def _approved_scope(data: dict[str, bytes], entries: list[dict] | None, cid: str
                 revision = case.pop("source_revision", None)
                 if case != forms[subject_digest] or revision != subject["revision"]:
                     problems.append(f"{aid} case scope differs from the approved scope beyond source_revision")
+    if record is not None:
+        problems += _cohort_binding(data, record, cid, receipts, forms)
     if problems:
         raise ValueError("; ".join(problems))
     return f"{len(receipts)} receipts name their approval"
+
+
+def _cohort_binding(data: dict[str, bytes], record: dict, cid: str, receipts: dict[str, dict],
+                    forms: dict[str, dict]) -> list[str]:
+    """cohort.json agrees with the approved obligations, each case's scope and each case receipt."""
+    problems = []
+    approved = forms.get(record["approval"]["subjectDigest"])
+    if approved is not None and record["obligations"] != [item["id"] for item in approved["obligations"]]:
+        problems.append("cohort.json obligations differ from the approved form")
+    for case in record["cases"]:
+        slot = case["slot"]
+        raw = data.get(f"cohorts/{cid}/cases/{slot}/scope.json")
+        if raw is None or digest(raw) != case["scopeDigest"]:
+            problems.append(f"case {slot} scope differs from cohort.json")
+        aid = cohort_audit_id(cid, slot)
+        receipt = receipts.get(aid)
+        if receipt is None:  # a case not yet run has no receipt
+            continue
+        if receipt["approval"] != record["approval"]:
+            problems.append(f"{aid} approval differs from cohort.json")
+        if receipt["subject"]["revision"] != case["revision"] or receipt["subject"]["scopeDigest"] != case["scopeDigest"]:
+            problems.append(f"{aid} revision or scope differs from its case in cohort.json")
+    return problems
 
 
 def _gate_b(data: dict[str, bytes], entries: list[dict] | None) -> str:
@@ -350,17 +406,20 @@ def _gate_b(data: dict[str, bytes], entries: list[dict] | None) -> str:
 def _inputs(data: dict[str, bytes], kind: str, cid: str) -> str:
     problems = []
     cohort = _load(data, f"cohorts/{cid}/cohort.json") if kind == "cohort" else None
+    provenance = None if cohort is None else cohort["applied"]["fas"]["fromAudit"]
     receipts = _receipts(data)
     for aid, receipt in receipts.items():
         _, fas, config = _approval_files(data, receipt["approval"]["subjectDigest"])
         if receipt["subject"]["imageId"] != decode_json(config, limit=None)["runner"]["image"]:
             problems.append(f"{aid} image differs from the approved image")
-        raw = data.get(f"audits/{aid}/owner-context.json")  # a provenance member has no owner context in its bundle
-        if raw is not None:
-            if digest(raw) != receipt["ownerContextDigest"]:
-                problems.append(f"{aid} owner context does not match its receipt")
-            else:
-                problems += _used_files(data, kind, cid, aid, receipt, decode_json(raw, limit=None), cohort, digest(fas))
+        raw = data.get(f"audits/{aid}/owner-context.json")
+        if raw is None:  # the provenance member has only its receipt and reviewed/ in the bundle
+            if aid != provenance:
+                problems.append(f"{aid} has no owner context")
+        elif digest(raw) != receipt["ownerContextDigest"]:
+            problems.append(f"{aid} owner context does not match its receipt")
+        else:
+            problems += _used_files(data, kind, cid, aid, receipt, decode_json(raw, limit=None), cohort, digest(fas))
         if f"audits/{aid}/composition.json" in data:
             problems += _scope_inputs(data, aid, receipt)
     if problems:
@@ -389,6 +448,8 @@ def _used_files(data: dict[str, bytes], kind: str, cid: str, aid: str, receipt: 
         expected = approved_fas if from_audit is None else _reviewed_fas(data, from_audit)
         base = f"cohorts/{cid}/files/"
         problems = [] if fas_sha == expected == receipt["subject"]["fasDigest"] else [f"{aid} used a FAS that differs from its cohort"]
+        if applied != {"config": cohort["applied"]["config"]["sha256"], "files": cohort["applied"]["files"]}:
+            problems.append(f"{aid} applied files differ from cohort.json")
     else:
         if context["carried"] is None:
             return []
