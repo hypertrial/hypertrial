@@ -186,3 +186,15 @@ test('a malformed derived summary remains available among review inputs', async 
   await dialog.getByText('.mentat/contract.json', { exact: true }).click();
   await expect(dialog.getByText('original contract', { exact: true })).toBeVisible();
 });
+
+test('planned checks of the same kind name their targets, and a single check stays short', async ({ page }) => {
+  const state = { ...snapshot, projects: [{ ...project, contract: {
+    ...project.contract, claims: [
+      { id: 'first', statement: 'The first theorem holds.', assumptions: [], plannedSignals: [{ id: 'behavior.first', kind: 'behavior' }, { id: 'first', kind: 'lean-comparator' }, { id: 'second', kind: 'lean-comparator' }] },
+    ],
+  } }] };
+  await mock(page, state);
+  await page.goto('/projects/p1');
+  const badges = page.locator('summary .contract-check-badge');
+  await expect(badges).toHaveText(['Behavior', 'Lean Comparator: first', 'Lean Comparator: second']);
+});
