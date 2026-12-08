@@ -2,8 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUp, Check, ChevronLeft, Download, Expand, GitCompare, PanelRightClose, Square, ShieldCheck } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
-import { getTask, getTaskChanges, getTaskLog, post, request } from './api';
+import type { ApprovalRequest, AuditQuestion, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
+import { getTask, getTaskChanges, getTaskLog, post, request, RequestError } from './api';
 import ContractClaims from './ContractClaims';
 import EvidenceInspector from './EvidenceInspector';
 import { taskPhase, canReviewAcceptance, canVerifyCandidate, evidenceFreshness } from './taskPresentation';
@@ -173,6 +173,7 @@ function readExecutionSummary(content: string) {
 }
 
 const ruleChoiceLabels: Partial<Record<DecisionChoice, string>> = { approve: 'Approve', suggest: 'Suggest a Change', unresolved: 'Leave Unresolved' };
+const questionSources: Record<AuditQuestion['source'], string> = { uncertain_requirement: 'Uncertain Requirement', deferral: 'Deferral', agent: 'Agent' };
 
 type Json = Record<string, unknown>;
 const isJson = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -274,7 +275,7 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
   </>;
 }
 
-// Shared decision dialog for every DecisionSubject kind (contract, scope.approval, rule.decision).
+// Shared decision dialog for every DecisionSubject kind (contract, scope.approval, rule.decision, intent.answers).
 // `review` is the prepared decision; `confirm` commits it and owns the request; `unavailable` blocks
 // confirmation with a message; `error` shows the last failure; `close` and `returnFocus` handle dismissal.
 export function DecisionDialog({ review, error, close, confirm, returnFocus, unavailable }: {
@@ -289,6 +290,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   const approval = review.kind === 'contract.approval';
   const scopeApproval = review.kind === 'scope.approval';
   const ruleDecision = review.kind === 'rule.decision';
+  const intentAnswer = review.kind === 'intent.answers';
   const artifacts = review.artifacts ?? [];
   const incomplete = artifacts.some(file => file.truncated) || ((approval || scopeApproval) && artifacts.length === 0);
   // Mentat appends the derived summary after the committed files.
@@ -306,6 +308,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   const contract = contractReview ? (evaluation?.scope ?? review.subject as DecisionScope) : undefined;
   const repository = contract ? contract.repo.split('/').filter(Boolean).at(-1) ?? contract.repo : '';
   const scopeSubject = scopeApproval ? review.subject as ScopeApprovalSubject : undefined;
+  const intentSubject = intentAnswer ? review.subject as IntentAnswersSubject : undefined;
   const ruleSubject = review.subject as RuleDecisionSubject;
   const scope = contract ? <dl className="review-scope">
     <div><dt>Repository</dt><dd>{contract.repo}</dd></div>
@@ -321,6 +324,11 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     <div><dt>FAS Digest</dt><dd>{scopeSubject.fasDigest}</dd></div>
     <div><dt>Workspace Digest</dt><dd>{scopeSubject.workspaceDigest}</dd></div>
     <div><dt>Image ID</dt><dd>{scopeSubject.imageId}</dd></div>
+  </dl> : intentSubject ? <dl className="review-scope">
+    <div><dt>Audit ID</dt><dd>{intentSubject.auditId}</dd></div>
+    <div><dt>Question ID</dt><dd>{intentSubject.questionId}</dd></div>
+    <div><dt>Report Digest</dt><dd>{intentSubject.reportDigest}</dd></div>
+    {review.reason && <div><dt>Answer</dt><dd>{review.reason}</dd></div>}
   </dl> : <dl className="review-scope">
     <div><dt>Audit ID</dt><dd>{ruleSubject.auditId}</dd></div>
     <div><dt>Rule</dt><dd>{ruleSubject.obligationId}</dd></div>
@@ -344,10 +352,10 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       setPending(true);
       try { await confirm(); } finally { setPending(false); }
     }}>
-      {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
+      {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : intentAnswer ? 'Record Answer' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
     </button>
   </div>;
-  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Audit Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
+  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Audit Scope' : intentAnswer ? 'Review Answer' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
     returnFocus={returnFocus} className="approval-dialog">
     {approval ? <>
       <div className="approval-body">
@@ -385,12 +393,13 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
        <p className="dialog-copy">{review.detail}</p>
        {scope}
        {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
-       {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
+       {!ruleDecision && !intentAnswer && review.reason && <p>Reason: {review.reason}</p>}
        {scopeApproval && <ScopeReadout artifacts={artifacts}/>}
        {inputs.length > 0 && <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section>}
        {filesInScope}
       </div>
       <div className="approval-footer">
+       {intentAnswer && error instanceof RequestError && error.status === 409 && <p className="notice">The answer was not recorded. If the report changed, close this review and answer the question again from the current run.</p>}
        <ErrorNotice error={blocked || error}/>
        <div className="approval-footer-row">
         <p>Expires <time dateTime={review.expiresAt}>{date(review.expiresAt)}</time></p>
@@ -398,5 +407,25 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
        </div>
       </div>
     </>}
+  </Dialog>;
+}
+
+// intent.answers, choose step: the Owner's answer is the decision's reason. The parent prepares it and opens DecisionDialog to review it.
+export function IntentAnswerDialog({ auditId, question, close, onReview }: {
+  auditId: string; question: AuditQuestion; close: () => void; onReview: (answer: string) => void;
+}) {
+  const [answer, setAnswer] = useState('');
+  const ready = !!answer.trim() && !answer.includes('\0');
+  return <Dialog title="Answer Question" close={close}>
+    <p className="dialog-copy">{question.question}</p>
+    <dl className="review-scope">
+      <div><dt>Audit ID</dt><dd>{auditId}</dd></div>
+      <div><dt>Source</dt><dd>{questionSources[question.source]}</dd></div>
+    </dl>
+    <label>Answer<textarea data-autofocus maxLength={2000} rows={5} value={answer} onChange={event => setAnswer(event.target.value)}/></label>
+    <div className="dialog-actions">
+      <button className="button secondary" onClick={close}>Cancel</button>
+      <button className="button primary" disabled={!ready} onClick={() => { onReview(answer); close(); }}>Review Answer</button>
+    </div>
   </Dialog>;
 }
