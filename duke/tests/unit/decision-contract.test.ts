@@ -100,7 +100,7 @@ describe('S1 decision kinds', () => {
     expect(passes({ ...ruleEntry, kind: 'scope.approval', choice: 'approve' })).toBe(false);
   });
   it('requires audit.result decision status to match its entry', () => {
-    const result = { auditId, compositionDigest: '5'.repeat(64), scopeDigest: '1'.repeat(64), sourceRevision: 'c'.repeat(40), checkpoint: 'c'.repeat(40), exitCode: 0, rules: [{ obligationId: 'XCHG-002', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', statement: 'Each order is accepted.', source: 'docs/contract.md', components: ['engine'], status: 'pass', gaps: [], checks: [{ command: ['sh', 'x.sh'], status: 'pass' }], decision: { status: 'none' } }] };
+    const result = { auditId, compositionDigest: '5'.repeat(64), scopeDigest: '1'.repeat(64), sourceRevision: 'c'.repeat(40), checkpoint: 'c'.repeat(40), exitCode: 0, rules: [{ obligationId: 'XCHG-002', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', statement: 'Each order is accepted.', source: 'docs/contract.md', components: ['engine'], status: 'pass', gaps: [], checks: [{ command: ['sh', 'x.sh'], status: 'pass', exitCode: 0, failedLine: null }], decision: { status: 'none' } }] };
     expect(() => validateBridgeResult('audit.result', result)).not.toThrow();
     const suggested = { ...result, rules: [{ ...result.rules[0], decision: { status: 'suggest', entry: ruleEntry } }] };
     expect(() => validateBridgeResult('audit.result', suggested)).not.toThrow();

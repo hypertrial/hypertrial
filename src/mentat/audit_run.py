@@ -70,7 +70,7 @@ def _stamp() -> str:
 
 
 @contextmanager
-def _locked(path: Path):
+def locked(path: Path):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -81,7 +81,7 @@ def _locked(path: Path):
 
 def _update(path: Path, change) -> dict:
     """Apply change to the receipt under receipt.lock and write it back atomically. change returns False to write nothing."""
-    with _locked(path / "receipt.lock"):
+    with locked(path / "receipt.lock"):
         receipt = _receipt(path)
         if change(receipt) is not False:
             evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
@@ -282,10 +282,12 @@ def active(state: Path) -> list[str]:
 
 
 def list(state: Path, wid: str) -> list[dict]:
-    """The workspace's audit summaries, newest first, at most 100. Summaries are the receipt fields; get adds progress."""
+    """The workspace's campaign audit summaries, newest first, at most 100. Cohort audits are never listed. Summaries are
+    the receipt fields; get adds progress."""
     if not workspace.record_path(state, wid).is_file():  # record_path refuses a malformed workspace ID
         raise workspace.WorkspaceError("not_found", "Workspace not found")
-    found = sorted((receipt for receipt in _reconciled(state) if receipt["workspaceId"] == wid),
+    found = sorted((receipt for receipt in _reconciled(state)
+                    if receipt["workspaceId"] == wid and receipt.get("cohortId") is None),
                    key=lambda receipt: receipt["createdAt"], reverse=True)
     return [_summary(receipt) for receipt in found[:100]]
 
@@ -473,9 +475,35 @@ def _carried(name: str) -> bool:
     return _CARRIED.fullmatch(name) is not None
 
 
+def _cohort_owner_context(state: Path, path: Path, receipt: dict) -> local_command.OwnerContext | None:
+    """A cohort audit's owner context: its config and applied files, read by digest from cohorts/<cid>/files. None when the
+    owner context or any of those bytes does not have the digest it is named by."""
+    files = state / "cohorts" / receipt["cohortId"] / "files"
+
+    def named(digest: str) -> bytes:
+        if _SHA256.fullmatch(digest) is None:
+            raise ValueError(digest)
+        content = (files / digest).read_bytes()
+        if canonical.digest(content) != digest:
+            raise ValueError(digest)
+        return content
+
+    try:
+        raw = (path / "owner-context.json").read_bytes()
+        if canonical.digest(raw) != receipt["ownerContextDigest"]:
+            return None
+        applied = canonical.decode_json(raw, limit=None)["applied"]
+        overlay = {item["path"]: named(item["sha256"]) for item in applied["files"]}
+        return local_command.OwnerContext(feedback={}, answers=(), overlay=overlay, config=named(applied["config"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.OwnerContext | None:
     """The owner context the service wrote before the spawn, with the carried files it names. None when the file or any
     carried file does not have the digest it is named by, so the run is refused before any model call."""
+    if receipt.get("cohortId") is not None:
+        return _cohort_owner_context(state, path, receipt)
     try:
         raw = (path / "owner-context.json").read_bytes()
         if canonical.digest(raw) != receipt["ownerContextDigest"]:
@@ -484,6 +512,8 @@ def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.Owne
         overlay = {}
         if context["carried"] is not None:
             source = _directory(state, context["carried"]["fromAudit"]) / "reviewed"
+            if evidence.read_json(source / "manifest.json").get("version") != 2:  # a version 1 carry holds observations
+                return None
             for item in context["carried"]["files"]:
                 if not _carried(item["path"]) or _SHA256.fullmatch(item["sha256"]) is None:
                     return None
@@ -501,29 +531,42 @@ def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.Owne
         return None
 
 
-def _carry(path: Path, repo: Path, checkpoint: str) -> bool:
-    """Copy the checkpoint's FAS and the specs it cites into reviewed/, each named by its sha256, then the manifest. The
-    copy is staged in reviewed.partial and renamed once whole, so reviewed/ is never partial. A refusal writes nothing
-    and returns False; the run's status does not change."""
+def _mapping(row: dict, ids: set[str]) -> dict:
+    """A checkpoint surface as a carried row: a mapped row keeps the base requirements it names, and every other row, or a
+    mapped row that names none of them, is unexamined. Observations are never carried."""
+    kept = [rid for rid in row.get("requirement_ids", []) if rid in ids] if row.get("status") == "mapped" else []
+    return {"path": row["path"], "status": "mapped" if kept else "unexamined", "requirement_ids": kept}
+
+
+def _carry(path: Path, repo: Path, base: str, checkpoint: str) -> bool:
+    """Copy the checkpoint's file mappings, with the requirements and specs of the base revision, into reviewed/, each
+    file named by its sha256, then the manifest. The FAS is rebuilt here, so claims, notes and other observations are never
+    carried. The copy is staged in reviewed.partial and renamed once whole, so reviewed/ is never partial. A refusal writes
+    nothing and returns False; the run's status does not change."""
     try:
+        approved = canonical.decode_json(gitio.read_file(repo, base, _FAS))
         fas = canonical.decode_json(gitio.read_file(repo, checkpoint, _FAS))
-        names = {_FAS, *(item["spec_path"] for item in [*fas["requirements"], *fas["claims"]] if "spec_path" in item)}
-        if len(names) > _CARRY_FILES or not all(_carried(name) for name in names):
-            return False
-        files = {name: gitio.read_file(repo, checkpoint, name) for name in sorted(names)}
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        names = {item["spec_path"] for item in approved["requirements"]}
+        if _FAS in names or len(names) + 1 > _CARRY_FILES or not all(_carried(name) for name in names):
+            return False  # _FAS is rebuilt from the checkpoint, so a base spec may not be it
+        ids = {item["id"] for item in approved["requirements"]}
+        reviewed = {"schema_version": 1, "requirements": approved["requirements"], "claims": [],
+                    "surfaces": [_mapping(row, ids) for row in fas["surfaces"]]}
+        files = {_FAS: canonical.json_bytes(reviewed),
+                 **{name: gitio.read_file(repo, base, name) for name in sorted(names)}}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
         return False
     if any(len(content) > _CARRY_BYTES for content in files.values()):
         return False
     entries = [{"path": name, "sha256": canonical.digest(content), "bytes": len(content)}
-               for name, content in files.items()]
+               for name, content in sorted(files.items())]
     staging = path / "reviewed.partial"
     try:
         staging.mkdir(mode=0o700)
         for entry in entries:
             evidence.write_record(staging / entry["sha256"], files[entry["path"]])
         evidence.write_record(staging / "manifest.json",
-                              canonical.json_bytes({"version": 1, "checkpoint": checkpoint, "files": entries}))
+                              canonical.json_bytes({"version": 2, "checkpoint": checkpoint, "files": entries}))
         staging.rename(path / "reviewed")
     except OSError:
         shutil.rmtree(staging, ignore_errors=True)
@@ -531,23 +574,44 @@ def _carry(path: Path, repo: Path, checkpoint: str) -> bool:
     return True
 
 
+def _approved_scope(state: Path, receipt: dict) -> Path:
+    """The scope a run is given: the workspace's approved scope, or a cohort case's own scope.json."""
+    if receipt.get("cohortId") is None:
+        return state / "workspaces" / receipt["workspaceId"] / "scope.json"
+    return state / "cohorts" / receipt["cohortId"] / "cases" / receipt["slot"] / "scope.json"
+
+
+def _control_passed(state: Path, aid: str) -> bool:
+    """Whether a cohort's control completed with every rule of its result passing. A control that is missing or unreadable
+    has not passed."""
+    try:
+        receipt = _receipt(_directory(state, aid))
+        return receipt["status"] == "completed" and all(rule["status"] == "pass"
+                                                        for rule in result(state, aid)["rules"])
+    except (OSError, KeyError, TypeError, ValueError, workspace.WorkspaceError):
+        return False
+
+
 def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
     """Check the approved scope and the owner context, run the audit and return its outcome as (status, exit code,
     receipt fields)."""
+    from . import cohort  # cohort imports this module, so it is imported here
+
+    cohorted = receipt.get("cohortId") is not None
     try:
-        current = scope.approval_subject(state, receipt["workspaceId"])
-    except ValueError:
+        current = (cohort.case_subject(state, receipt["cohortId"], receipt["slot"]) if cohorted
+                   else scope.approval_subject(state, receipt["workspaceId"]))
+    except (ValueError, workspace.WorkspaceError):
         current = None
     if current != receipt["subject"]:
-        return "failed", 2, {"error": SCOPE_CHANGED}
+        return "failed", 2, {"error": cohort.COPY_CHANGED if cohorted else SCOPE_CHANGED}
     owner = _owner_context(state, path, receipt)
     if owner is None:
         return "failed", 2, {"error": OWNER_MISMATCH}
     aid = receipt["auditId"]
     code = local_command.run(
         state, cost_cap=receipt["costCap"], seconds=receipt["seconds"], backend=receipt["backend"],
-        audit_scope=state / "workspaces" / receipt["workspaceId"] / "scope.json", run_id=f"audit-{aid}",
-        progress=progress, owner=owner,
+        audit_scope=_approved_scope(state, receipt), run_id=f"audit-{aid}", progress=progress, owner=owner,
     )
     run = run_directory(state, receipt["copy"], aid)
     if code == 130:
@@ -560,7 +624,7 @@ def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple
             if composition["checkpoint"] is not None:
                 # shortcut: local_command.run has returned, so a retention prune in the gap loses the carry (reviewed false);
                 # carry inside local_command, before its run is pruned, to close it.
-                fields["reviewed"] = _carry(path, run / "repo", composition["checkpoint"])
+                fields["reviewed"] = _carry(path, run / "repo", composition["snapshot_revision"], composition["checkpoint"])
             return "completed", code, fields
         return "failed", 2, {"error": "Composition does not match the approved scope"}
     return "failed", 2, {"error": "The audit did not complete; see the run log"}
@@ -594,6 +658,13 @@ def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner
         return "canceled", 130, {}
     if _update(path, _start)["status"] != "running":
         return "canceled", 130, {}
+    if receipt.get("cohortId") is not None:
+        from . import cohort  # cohort imports this module, so it is imported here
+
+        # The control has the lower seq, so its receipt is final by now. A case makes no model call unless it passed.
+        control = cohort.audit_id(receipt["cohortId"], cohort.CONTROL)
+        if receipt["slot"] != cohort.CONTROL and not _control_passed(state, control):
+            return "canceled", 130, {"error": cohort.CONTROL_STOPPED}
     return _audit(state, path, receipt, progress)
 
 

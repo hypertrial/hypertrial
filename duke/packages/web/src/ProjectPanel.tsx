@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, FolderGit2, GitCompare, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
+import { Activity, ArrowRight, Bell, ClipboardCheck, FileCheck, FolderGit2, GitCompare, Grid3x3, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
 import type { AuditList, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ContractClaims from './ContractClaims';
 import TaskView, { DecisionDialog } from './TaskView';
 import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
 import { RunView } from './AuditRun';
+import { Cohort, EvidenceExport } from './Cohort';
 import { ResultsView, type QuestionAnswerRequest, type RuleDecisionRequest } from './AuditResults';
 import { ScopeView, WorkspaceView } from './WorkspaceScope';
 import { canReviewAcceptance, canVerifyCandidate, evidenceFreshness, taskPhase } from './taskPresentation';
@@ -18,6 +19,7 @@ const views = [
  ['scope', 'Scope', ListTree],
  ['run', 'Run', Play],
  ['results', 'Results', Table2],
+ ['cohort', 'Cohort', Grid3x3],
  ['operations', 'Operations', Activity],
  ['contract', 'Contract', ClipboardCheck],
  ['assurance', 'Assurance', FileCheck],
@@ -27,7 +29,7 @@ const views = [
  ['history', 'History', History],
 ] as const;
 type View = typeof views[number][0];
-const exchangeViews: View[] = ['workspace', 'scope', 'run', 'results'];
+const exchangeViews: View[] = ['workspace', 'scope', 'run', 'results', 'cohort'];
 type ProjectWorkspace = { workspace: WorkspaceRecord | null; creating: { operationId: string } | null };
 type ScopeState = ScopeSnapshot & { unknownDecision?: { requestId: string } };
 const contractLabel = { 'needs-approval': 'Needs approval', approved: 'Contract approved', error: 'Contract Error', unconfigured: 'Unconfigured' } as const;
@@ -375,7 +377,11 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
     <button className="button secondary" onClick={() => void campaign.refetch()}>Retry Loading Results</button>
    </>
    : !campaign.data ? <p className="page-description" role="status">Loading results…</p>
-   : <ResultsView workspaceId={workspaceId} campaign={campaign.data} onDecideRule={decideRule} onAnswerQuestion={answerQuestion} onRunAgain={() => navigate(href('run'))}/>)
+   : <>
+    <ResultsView workspaceId={workspaceId} campaign={campaign.data} onDecideRule={decideRule} onAnswerQuestion={answerQuestion} onRunAgain={() => navigate(href('run'))}/>
+    <EvidenceExport campaignId={campaignId}/>
+   </>)
+  : view === 'cohort' ? <Cohort workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} readOnly={readOnly}/>
   : <>
    {campaign.isError && <ErrorNotice error={campaign.error}/>}
    <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} onViewResults={() => navigate(href('results'))}/>

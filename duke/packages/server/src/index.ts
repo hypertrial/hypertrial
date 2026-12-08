@@ -7,7 +7,7 @@ import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
-import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
+import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, cohortIdParamsSchema, cohortImportParamsSchema, cohortStartParamsSchema, evidenceExportParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
@@ -27,6 +27,13 @@ export function createApp(config: Config) {
  // The againOf branch is found by its key, so reordering the contract union cannot break it.
  type AgainOfStart=Extract<(typeof auditStartParamsSchema.options)[number],{shape:{againOf:unknown}}>;
  const runAgainSchema=auditStartParamsSchema.options.find((option): option is AgainOfStart=>'againOf' in option.shape)!.omit({workspaceId:true,againOf:true});
+ // The browser names a campaign or a cohort, never a run or an output directory (M8).
+ const [,campaignExportSchema,cohortExportSchema]=evidenceExportParamsSchema.options;
+ // The path names the cohort, so a body that names one is refused. zod cannot omit a refined schema's key.
+ const cohortStartBody=(cohortId:string)=>({safeParse:(value:unknown)=>{const fields={...(value as object)};return cohortStartParamsSchema.safeParse({...fields,cohortId:'cohortId' in fields?undefined:cohortId});}});
+ const exportSourceSchema={safeParse:(value:unknown)=>{const campaign=campaignExportSchema.omit({out:true}).safeParse(value);return campaign.success?campaign:cohortExportSchema.omit({out:true}).safeParse(value);}};
+ // An export is tarred once into dataDir/exports and served from downloads.
+ const publishExport=async(exportId:string,path:string)=>{const file=join(config.dataDir,'exports',exportId+'.tar');await exec('/usr/bin/tar',['-cf',file,'-C',path,'.'],{timeout:30000});downloads.set(exportId,file);return `/api/v1/downloads/${exportId}`;};
  app.use('*',async(c,next)=>{
   c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer');
   c.header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -49,6 +56,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  // Path IDs are checked before they reach Mentat, as operation IDs are.
  const workspaceParam=(c:any)=>{const workspaceId=c.req.param('id');if(!workspaceIdParamsSchema.safeParse({workspaceId}).success)throw new ServiceError('Provide a workspace ID.');return workspaceId as string;};
  const auditParam=(c:any)=>{const auditId=c.req.param('id');if(!auditIdParamsSchema.safeParse({auditId}).success)throw new ServiceError('Provide an audit ID.');return auditId as string;};
+ const cohortParam=(c:any)=>{const cohortId=c.req.param('id');if(!cohortIdParamsSchema.safeParse({cohortId}).success)throw new ServiceError('Provide a cohort ID.');return cohortId as string;};
  async function body<T>(c:any,schema:{safeParse(v:unknown):any}):Promise<T> {
   const raw=await c.req.text(); if(Buffer.byteLength(raw)>65536) throw new ServiceError('Request exceeds 64 KiB.',413);
   let value; try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
@@ -112,7 +120,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/decisions/prepare',async c=>c.json(await service.prepareDecision(await body<DecisionPrepareInput>(c,decisionPrepareSchema))));
  app.post('/api/v1/decisions/commit',async c=>{const input=await body<{requestId:string;token:string}>(c,decisionCommitSchema);return c.json(await service.commitDecision(input.requestId,input.token));});
  app.post('/api/v1/decisions/reconcile',async c=>{const input=await body<{requestId:string}>(c,decisionReconcileSchema);return c.json(await service.reconcileDecision(input.requestId));});
- app.post('/api/v1/tasks/:id/export',async c=>{const result=await service.export(c.req.param('id'));const file=join(config.dataDir,'exports',result.exportId+'.tar');await exec('/usr/bin/tar',['-cf',file,'-C',result.path,'.'],{timeout:30000});downloads.set(result.exportId,file);return c.json({downloadUrl:`/api/v1/downloads/${result.exportId}`});});
+ app.post('/api/v1/tasks/:id/export',async c=>{const result=await service.export(c.req.param('id'));return c.json({downloadUrl:await publishExport(result.exportId,result.path)});});
  app.get('/api/v1/downloads/:id',async c=>{const file=downloads.get(c.req.param('id'));if(!file)return c.json({error:'Export not found. Prepare it again.'},404);return new Response(await readFile(file),{headers:{'Content-Type':'application/x-tar','Content-Disposition':`attachment; filename="hypertrial-evidence-${c.req.param('id')}.tar"`,'X-Content-Type-Options':'nosniff'}});});
  app.get('/api/v1/tasks/:id/evidence/inspect',async c=>{const run=c.req.query('run');if(!run||!/^[a-f0-9]{32}$/.test(run))throw new ServiceError('Provide a saved run ID.');return c.json(await service.inspectEvidence(c.req.param('id'),run));});
  app.get('/api/v1/tasks/:id/evidence/compare',async c=>{const before=c.req.query('before'),after=c.req.query('after');if(!before||!after||!/^[a-f0-9]{32}$/.test(before)||!/^[a-f0-9]{32}$/.test(after))throw new ServiceError('Provide saved run IDs.');return c.json(await service.compareEvidence(c.req.param('id'),before,after));});
@@ -136,6 +144,11 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/audits/:id/again',async c=>c.json(await service.runAgain(auditParam(c),await body<Parameters<typeof service.runAgain>[1]>(c,runAgainSchema)),202));
  app.get('/api/v1/audits/:id/result',async c=>c.json(await service.getAuditResult(auditParam(c))));
  app.get('/api/v1/campaigns/:id',async c=>{const campaignId=c.req.param('id');if(!campaignGetParamsSchema.safeParse({campaignId}).success)throw new ServiceError('Provide a campaign ID.');return c.json(await service.getCampaign(campaignId));});
+ app.get('/api/v1/workspaces/:id/cohorts',async c=>c.json(await service.listCohorts(workspaceParam(c))));
+ app.post('/api/v1/cohorts',async c=>c.json(await service.importCohort(await body(c,cohortImportParamsSchema)),201));
+ app.get('/api/v1/cohorts/:id',async c=>c.json(await service.getCohort(cohortParam(c))));
+ app.post('/api/v1/cohorts/:id/start',async c=>{const cohortId=cohortParam(c);return c.json(await service.startCohort(cohortId,await body<Parameters<typeof service.startCohort>[1]>(c,cohortStartBody(cohortId))),202);});
+ app.post('/api/v1/exports',async c=>{const result=await service.exportEvidence(await body<Parameters<typeof service.exportEvidence>[0]>(c,exportSourceSchema));return c.json({downloadUrl:await publishExport(result.exportId,result.path),verify:result.verify},201);});
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{

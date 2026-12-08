@@ -6,7 +6,7 @@ import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { auditUpdatedSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
-import type { BaselineScope, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
+import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
@@ -249,6 +249,20 @@ export class DukeService {
   }
   async getCampaign(campaignId: string) {
     return validateBridgeResult('campaign.get', await this.bridge.call('campaign.get', { campaignId }));
+  }
+  // Cohorts are read from Mentat on every call; Duke stores no cohort records (M8).
+  async listCohorts(workspaceId: string) {
+    return validateBridgeResult('cohort.list', await this.bridge.call('cohort.list', { workspaceId }));
+  }
+  // The browser names the cohort, so a retried import replays.
+  async importCohort(input: CohortImportParams) {
+    return validateBridgeResult('cohort.import', await this.bridge.call('cohort.import', input));
+  }
+  async getCohort(cohortId: string) {
+    return validateBridgeResult('cohort.get', await this.bridge.call('cohort.get', { cohortId }));
+  }
+  async startCohort(cohortId: string, input: Omit<CohortStartParams, 'cohortId'>) {
+    return validateBridgeResult('cohort.start', await this.bridge.call('cohort.start', { cohortId, ...input }));
   }
   async auditLog(auditId: string, after?: number) {
     return validateBridgeResult('audit.log', await this.bridge.call('audit.log', { auditId, after }));
@@ -1107,6 +1121,16 @@ export class DukeService {
     return {before:a.ref, after:b.ref, diff};
   }
   async export(id: string) { const task = this.task(id); if (!task.assurance.runId) throw new ServiceError('No evidence exists for this task.', 409); const exportId = randomUUID(); const parent = join(this.dataDir, 'exports'); mkdirSync(parent, { recursive: true, mode: 0o700 }); const result = await this.bridge.call('evidence.export', { runId: task.assurance.runId, out: join(parent, exportId) }); return { exportId, path: result.path }; }
+  // The bundle is written to a new directory that the server names, then verified where it was written (M8).
+  async exportEvidence(input: { campaignId: string } | { cohortId: string }) {
+    const exportId = randomUUID(), parent = join(this.dataDir, 'exports');
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const exported = validateBridgeResult('evidence.export', await this.bridge.call('evidence.export', { ...input, out: join(parent, exportId) }));
+    // The server archives this path, so a bundle written anywhere else is refused before it is archived or verified.
+    if (exported.path !== join(parent, exportId)) throw new Error('Mentat wrote the evidence bundle outside the export directory.');
+    const verify = validateBridgeResult('evidence.verify', await this.bridge.call('evidence.verify', { path: exported.path }));
+    return { exportId, path: exported.path, verify };
+  }
   async compare(id: string, before: string, expectedAfter?: string) {
     const after = this.task(id).assurance.runId;
     if (!after || (expectedAfter && after !== expectedAfter)) throw new ServiceError('The comparison run changed. Select the current evidence again.', 409);

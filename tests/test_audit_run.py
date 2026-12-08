@@ -16,13 +16,17 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
 from audit_child_stub import REQUIREMENT, SCOPE_DIGEST, SPEC, STATEMENT, _commit, subject
 from audit_events import assert_handover, assert_ordered
+from test_cohort import SLOT_A, cohort_folder
+from test_service_s1 import approved, fakes  # noqa: F401
 
-from mentat import audit_run, canonical, evidence, runqueue, workspace
+from mentat import audit_run, canonical, cohort, evidence, runqueue, workspace
+from mentat.autonomy_spec_scope import validate_specification
 
 STUB = Path(__file__).with_name("audit_child_stub.py")
 FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("duke-bridge-v2.json").read_text())["examples"]
@@ -32,6 +36,7 @@ AID = "9c1e4f7a2b3d4e5f8a6b7c8d9e0f1a2b"
 OTHER = "0123456789abcdef0123456789abcdef"
 THIRD = "fedcba9876543210fedcba9876543210"
 CAMPAIGN = FIXTURE["auditResultWithQuestions"]["campaignId"]
+COHORT = "5e1c2d3a4b5c6d7e8f9a0b1c2d3e4f50"
 FEEDBACK = "Add a case where a cancel races a fill."
 TERMINAL = audit_run.TERMINAL
 RUN_LOG_LINE = re.compile(r"^\d\d:\d\d:\d\dZ (phase|job|queue) ", re.M)
@@ -70,14 +75,15 @@ class Audits:
         return {"version": 1, "auditId": aid, "workspaceId": wid, "copy": str(self.copy), "seconds": 1800,
                 "backend": backend, "costCap": cost_cap, "queueSeq": seq, "createdAt": created,
                 "approval": {"requestId": "scope-approval-1", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
-                "subject": subject(wid), "status": "queued", "campaignId": context["campaignId"],
-                "run": context["run"], "againOf": context["againOf"],
+                "subject": subject(wid), "status": "queued", "campaignId": context.get("campaignId"),
+                "run": context.get("run"), "againOf": context.get("againOf"),
                 "ownerContextDigest": canonical.digest(canonical.json_bytes(context))}
 
     def reserve(self, aid: str, *, backend: str = "codex", cost_cap: float | None = None,
-                context: dict | None = None) -> int:
+                context: dict | None = None, extra: dict | None = None) -> int:
         """What the service does before the spawn: the audit directory, owner-context.json, owner.lock held, the queue
-        ticket and the queued receipt. Returns the held owner descriptor; closing it lets the ticket die."""
+        ticket and the queued receipt, which takes the extra fields. Returns the held owner descriptor; closing it lets the
+        ticket die."""
         context = owner_context(aid) if context is None else context
         path = self.state / "audits" / aid
         path.mkdir(parents=True)
@@ -86,8 +92,8 @@ class Audits:
         owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(owner, fcntl.LOCK_EX)
         seq = runqueue.enqueue("audit", aid, self.state, str(self.copy), owner_path)
-        evidence.write_record(path / "receipt.json", canonical.json_bytes(self.receipt(
-            aid, seq, context, backend=backend, cost_cap=cost_cap)))
+        receipt = {**self.receipt(aid, seq, context, backend=backend, cost_cap=cost_cap), **(extra or {})}
+        evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
         return owner
 
     def block(self) -> int:
@@ -99,9 +105,9 @@ class Audits:
         return owner
 
     def create(self, aid: str, mode: str, *, edited: bool = False, backend: str = "codex",
-               cost_cap: float | None = None, context: dict | None = None) -> subprocess.Popen:
-        return self.spawn(aid, mode, self.reserve(aid, backend=backend, cost_cap=cost_cap, context=context),
-                          edited=edited)
+               cost_cap: float | None = None, context: dict | None = None, extra: dict | None = None) -> subprocess.Popen:
+        return self.spawn(aid, mode, self.reserve(aid, backend=backend, cost_cap=cost_cap, context=context,
+                                                  extra=extra), edited=edited)
 
     def spawn(self, aid: str, mode: str, owner: int, *, edited: bool = False) -> subprocess.Popen:
         """The spawn of a reserved audit's child, which keeps owner.lock. Closes nothing but the parent's copy."""
@@ -120,6 +126,15 @@ class Audits:
         return proc
 
 
+def end(procs: list[subprocess.Popen]) -> None:
+    """Kill whatever a test left running, group first."""
+    for proc in procs:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
 @pytest.fixture
 def audits(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -134,11 +149,53 @@ def audits(tmp_path, monkeypatch):
     (bin_dir / "docker").chmod(0o755)
     harness = Audits(state, copy, docker_log, bin_dir)
     yield harness
-    for proc in harness.procs:
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+    end(harness.procs)
+
+
+class Cohorted:
+    """A cohort's audits, reserved as the service reserves them: each slot's receipt with its case subject and cohort
+    fields, its owner context and its queue ticket, in the harness of the slot's own copy."""
+
+    def __init__(self, state: Path, docker_log: Path, bin_dir: Path) -> None:
+        self.state, self.docker_log, self.bin_dir = state, docker_log, bin_dir
+        self.record = evidence.read_json(state / "cohorts" / COHORT / "cohort.json")
+        self.harnesses: dict[str, Audits] = {}
+
+    def harness(self, slot: str) -> Audits:
+        if slot not in self.harnesses:
+            copy = next(case["copy"] for case in self.record["cases"] if case["slot"] == slot)
+            self.harnesses[slot] = Audits(self.state, Path(copy), self.docker_log, self.bin_dir)
+        return self.harnesses[slot]
+
+    def reserve(self, slot: str) -> tuple[Audits, str, int]:
+        """The slot's audit reserved, with the owner context the service writes for a cohort audit."""
+        applied = self.record["applied"]
+        aid = cohort.audit_id(COHORT, slot)
+        context = {"version": 1, "auditId": aid, "cohortId": COHORT, "slot": slot, "suggestions": [], "answers": [],
+                   "carried": None, "applied": {"config": applied["config"]["sha256"], "files": applied["files"]}}
+        extra = {"cohortId": COHORT, "slot": slot, "approval": self.record["approval"],
+                 "subject": cohort.case_subject(self.state, COHORT, slot)}
+        harness = self.harness(slot)
+        return harness, aid, harness.reserve(aid, context=context, extra=extra)
+
+    def create(self, slot: str, mode: str) -> subprocess.Popen:
+        harness, aid, owner = self.reserve(slot)
+        return harness.spawn(aid, mode, owner)
+
+
+@pytest.fixture
+def cohorted(tmp_path, monkeypatch):
+    """An approved workspace with a cohort imported from it: a control and the case SLOT_A, each in its own copy."""
+    state, wid, _, entry = approved(tmp_path)
+    cohort.create(state, COHORT, wid, cohort_folder(tmp_path), entry)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text(FAKE_DOCKER.format(log=tmp_path / "docker.log"))
+    (bin_dir / "docker").chmod(0o755)
+    run = Cohorted(state, tmp_path / "docker.log", bin_dir)
+    yield run
+    for harness in run.harnesses.values():
+        end(harness.procs)
 
 
 def wait_for(check, timeout: float = 60):
@@ -468,12 +525,16 @@ def test_a_completed_run_carries_its_checkpoint_fas_and_specs_before_its_snapsho
     reviewed = audits.state / "audits" / AID / "reviewed"
     manifest = json.loads((reviewed / "manifest.json").read_text())
     composition = json.loads((run_dir(audits, AID) / "composition.json").read_text())
-    assert manifest["checkpoint"] == composition["checkpoint"]
+    assert manifest["version"] == 2 and manifest["checkpoint"] == composition["checkpoint"]
     assert [item["path"] for item in manifest["files"]] == [".mentat/fas.json", SPEC]
     for item in manifest["files"]:
         content = (reviewed / item["sha256"]).read_bytes()
         assert canonical.digest(content) == item["sha256"] and len(content) == item["bytes"]
     assert (reviewed / manifest["files"][1]["sha256"]).read_bytes() == b"# Engine\n"
+    fas = json.loads((reviewed / manifest["files"][0]["sha256"]).read_bytes())  # the base requirement, one mapped surface
+    assert fas["requirements"] == [{"id": REQUIREMENT, "spec_path": SPEC, "statement": "original"}]
+    assert fas["surfaces"] == [{"path": "src/engine.py", "status": "mapped", "requirement_ids": [REQUIREMENT]}]
+    assert fas["claims"] == []
     shutil.rmtree(run_dir(audits, AID))  # the snapshot is gone; the carried copies are not
     assert (reviewed / manifest["files"][0]["sha256"]).is_file()
 
@@ -524,7 +585,7 @@ def test_an_owner_context_whose_carried_path_is_not_a_safe_relative_path_is_refu
     assert audit_run._owner_context(audits.state, path, {"ownerContextDigest": canonical.digest(raw)}) is None
 
 
-@pytest.mark.parametrize("damage", ["owner-context", "carried-bytes", "carried-missing"])
+@pytest.mark.parametrize("damage", ["owner-context", "carried-bytes", "carried-missing", "manifest-version-1"])
 def test_an_owner_context_that_does_not_match_its_receipt_fails_before_the_model_run(audits, damage):
     audits.create(AID, "complete")
     wait_for(lambda: terminal(audits.state, AID))
@@ -535,6 +596,9 @@ def test_an_owner_context_that_does_not_match_its_receipt_fails_before_the_model
         (audits.state / "audits" / OTHER / "owner-context.json").write_bytes(canonical.json_bytes({**context, "run": 3}))
     elif damage == "carried-bytes":
         carried.write_bytes(b"edited")
+    elif damage == "manifest-version-1":  # a Run Again queued before the carry became version 2
+        manifest = audits.state / "audits" / AID / "reviewed" / "manifest.json"
+        manifest.write_bytes(canonical.json_bytes({**evidence.read_json(manifest), "version": 1}))
     else:
         carried.unlink()
     proc = audits.spawn(OTHER, "complete", owner)
@@ -545,13 +609,13 @@ def test_an_owner_context_that_does_not_match_its_receipt_fails_before_the_model
     assert not run_dir(audits, OTHER).exists()
 
 
-def seed(state: Path, aid: str, wid: str, created: str) -> None:
+def seed(state: Path, aid: str, wid: str, created: str, **fields) -> None:
     path = state / "audits" / aid
     path.mkdir(parents=True)
     receipt = {"version": 1, "auditId": aid, "workspaceId": wid, "copy": "/unused", "seconds": 60,
                "backend": "codex", "costCap": None, "queueSeq": 1, "createdAt": created, "status": "completed",
                "finishedAt": created, "approval": {"requestId": "r", "entryDigest": "a" * 64, "subjectDigest": "e" * 64},
-               "subject": subject(wid), "campaignId": CAMPAIGN, "run": 1, "againOf": None}
+               "subject": subject(wid), "campaignId": CAMPAIGN, "run": 1, "againOf": None, **fields}
     evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
 
 
@@ -571,6 +635,15 @@ def test_list_filters_by_workspace_and_lists_the_newest_first(tmp_path):
     assert unknown.value.code == malformed.value.code == "not_found"
 
 
+def test_list_and_members_skip_cohort_receipts(tmp_path):
+    state = tmp_path / "state"
+    evidence.write_record(workspace.record_path(state, WID), b"{}")
+    seed(state, AID, WID, "2026-12-07T09:00:00+00:00")
+    seed(state, OTHER, WID, "2026-12-07T10:00:00+00:00", cohortId=COHORT, slot="control", campaignId=None, run=None)
+    assert [item["auditId"] for item in audit_run.list(state, WID)] == [AID]
+    assert [item["auditId"] for item in audit_run.members(state, WID, CAMPAIGN)] == [AID]
+
+
 def test_members_reads_every_receipt_of_the_campaign_while_list_stops_at_100(tmp_path):
     state = tmp_path / "state"
     evidence.write_record(workspace.record_path(state, WID), b"{}")
@@ -581,42 +654,45 @@ def test_members_reads_every_receipt_of_the_campaign_while_list_stops_at_100(tmp
     assert audit_run.members(state, WID, "f" * 64) == []
 
 
-def carry_repo(tmp_path: Path, specs: dict[str, bytes]) -> tuple[Path, str]:
-    """A snapshot repository whose checkpoint has a FAS that cites each spec, as a completed run leaves it."""
-    fas = canonical.json_bytes({"schema_version": 1, "claims": [], "surfaces": [],
-                                "requirements": [{"id": REQUIREMENT, "spec_path": name} for name in specs]})
+def carry_repo(tmp_path: Path, specs: dict[str, bytes]) -> tuple[Path, str, str]:
+    """A snapshot repository as a completed run leaves it: a base commit whose FAS cites each spec, then a checkpoint
+    commit whose FAS adds one surface. Returns (repo, base, checkpoint)."""
+    base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
+                "requirements": [{"id": REQUIREMENT, "spec_path": name} for name in specs]}
+    checkpoint_fas = {**base_fas, "surfaces": [{"path": "src/engine.py", "status": "unexamined", "requirement_ids": []}]}
     repo = tmp_path / "repo"
-    return repo, _commit(repo, {".mentat/fas.json": fas, **specs})
+    base = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base_fas), **specs})
+    return repo, base, _commit(repo, {".mentat/fas.json": canonical.json_bytes(checkpoint_fas)})
 
 
 @pytest.mark.parametrize("count, carried", [(31, True), (32, False)])  # with the FAS, 32 files is the limit
 def test_a_carry_takes_at_most_32_files(tmp_path, count, carried):
-    repo, checkpoint = carry_repo(tmp_path, {f"openspec/specs/s{n}/spec.md": b"# S\n" for n in range(count)})
+    repo, base, checkpoint = carry_repo(tmp_path, {f"openspec/specs/s{n}/spec.md": b"# S\n" for n in range(count)})
     path = tmp_path / "audit"
     path.mkdir()
-    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert audit_run._carry(path, repo, base, checkpoint) is carried
     assert (path / "reviewed").is_dir() is carried
 
 
 @pytest.mark.parametrize("size, carried", [(1_000_000, True), (1_000_001, False)])  # gitio's committed-file limit
 def test_a_carried_file_is_at_most_the_committed_file_limit(tmp_path, size, carried):
-    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"x" * size})
+    repo, base, checkpoint = carry_repo(tmp_path, {SPEC: b"x" * size})
     path = tmp_path / "audit"
     path.mkdir()
-    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert audit_run._carry(path, repo, base, checkpoint) is carried
     assert (path / "reviewed").is_dir() is carried
 
 
 def test_a_carry_refuses_a_spec_path_that_is_not_a_safe_relative_path(tmp_path):
-    repo, checkpoint = carry_repo(tmp_path, {"openspec/specs/../spec.md": b"# Engine\n"})
+    repo, base, checkpoint = carry_repo(tmp_path, {"openspec/specs/../spec.md": b"# Engine\n"})
     path = tmp_path / "audit"
     path.mkdir()
-    assert audit_run._carry(path, repo, checkpoint) is False
+    assert audit_run._carry(path, repo, base, checkpoint) is False
     assert list(path.iterdir()) == []
 
 
 def test_a_carry_that_fails_midway_leaves_no_reviewed_directory(tmp_path, monkeypatch):
-    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"# Engine\n"})
+    repo, base, checkpoint = carry_repo(tmp_path, {SPEC: b"# Engine\n"})
     path = tmp_path / "audit"
     path.mkdir()
     write = evidence.write_record
@@ -627,8 +703,67 @@ def test_a_carry_that_fails_midway_leaves_no_reviewed_directory(tmp_path, monkey
         write(target, data, **options)
 
     monkeypatch.setattr(evidence, "write_record", fail_on_manifest)
-    assert audit_run._carry(path, repo, checkpoint) is False
+    assert audit_run._carry(path, repo, base, checkpoint) is False
     assert list(path.iterdir()) == []  # no reviewed/ and no reviewed.partial
+
+
+def test_a_carry_keeps_only_the_checkpoint_mappings_to_base_requirements_and_validates(tmp_path):
+    areas = ["product", "functional", "nonfunctional", "architecture", "data-api", "acceptance"]
+    ids = [str(uuid.UUID(int=n)) for n in range(1, 8)]  # six base requirements and one the checkpoint adds
+    requirements = [{"id": rid, "area": area, "origin": "intended", "statement": f"{area} statement", "spec_path": SPEC}
+                    for rid, area in zip(ids[:6], areas, strict=True)]
+    spec = "# Engine\n" + "".join(f"<!-- {rid} -->\n" for rid in ids[:6])
+    base = {"schema_version": 1, "requirements": requirements[:6], "claims": [], "surfaces": []}
+    revised = {**requirements[0], "statement": "a revised statement"}  # a checkpoint revision is not carried
+    checkpoint = {"schema_version": 1, "requirements": [revised, *requirements[1:]],
+                  "claims": [{"id": str(uuid.UUID(int=99)), "requirement_ids": [ids[1]], "statement": "a claim",
+                              "assumptions": []}],
+                  "surfaces": [
+                      {"path": "src/a.py", "status": "mapped", "requirement_ids": [ids[0], ids[6]], "note": "seen"},
+                      {"path": "src/b.py", "status": "mapped", "requirement_ids": [ids[6]]},
+                      {"path": "src/c.py", "status": "gap", "requirement_ids": [], "note": "contradicts"},
+                      {"path": "src/d.py", "status": "mapped", "requirement_ids": []},
+                      {"path": "src/e.py", "status": "unsupported", "requirement_ids": [ids[1]]},
+                  ]}
+    repo = tmp_path / "repo"
+    base_rev = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base), SPEC: spec.encode()})
+    checkpoint_rev = _commit(repo, {".mentat/fas.json": canonical.json_bytes(checkpoint),
+                                    SPEC: (spec + "<!-- an observation made at the checkpoint -->\n").encode()})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, base_rev, checkpoint_rev) is True
+    manifest = json.loads((path / "reviewed" / "manifest.json").read_text())
+    assert manifest["version"] == 2 and manifest["checkpoint"] == checkpoint_rev
+    fas = next(item["sha256"] for item in manifest["files"] if item["path"] == ".mentat/fas.json")
+    carried = json.loads((path / "reviewed" / fas).read_bytes())
+    assert (path / "reviewed" / next(item["sha256"] for item in manifest["files"] if item["path"] == SPEC)).read_bytes() \
+        == spec.encode()  # the base spec, not the checkpoint's
+    assert carried == {"schema_version": 1, "requirements": requirements[:6], "claims": [], "surfaces": [
+        {"path": "src/a.py", "status": "mapped", "requirement_ids": [ids[0]]},
+        {"path": "src/b.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/c.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/d.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/e.py", "status": "unexamined", "requirement_ids": []},
+    ]}
+    check = tmp_path / "check"  # the carried files, laid out as the repository they name
+    (check / ".mentat").mkdir(parents=True)
+    (check / ".mentat" / "fas.json").write_bytes((path / "reviewed" / fas).read_bytes())
+    (check / SPEC).parent.mkdir(parents=True)
+    (check / SPEC).write_bytes(spec.encode())
+    assert validate_specification(check, tracked=[row["path"] for row in carried["surfaces"]])["requirements"] == requirements[:6]
+
+
+def test_a_carry_refuses_a_base_requirement_whose_spec_is_the_fas_itself(tmp_path):
+    base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
+                "requirements": [{"id": REQUIREMENT, "spec_path": ".mentat/fas.json"}]}
+    repo = tmp_path / "repo"
+    base = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base_fas)})
+    checkpoint = _commit(repo, {".mentat/fas.json": canonical.json_bytes(
+        {**base_fas, "surfaces": [{"path": "src/engine.py", "status": "unexamined", "requirement_ids": []}]})})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, base, checkpoint) is False
+    assert list(path.iterdir()) == []
 
 
 def test_list_returns_summaries_and_never_reads_progress(tmp_path):
@@ -806,3 +941,96 @@ def test_the_journal_stops_at_the_line_limit_and_still_takes_usage_and_exit(tmp_
     lines = [json.loads(line) for line in (tmp_path / "progress.jsonl").read_text().splitlines()]
     assert [line["type"] for line in lines] == ["phase"] * 4 + ["truncated", "usage", "exit"]
     assert [line["seq"] for line in lines] == list(range(1, 8))
+
+
+CONTROL = cohort.audit_id(COHORT, cohort.CONTROL)
+CASE = cohort.audit_id(COHORT, SLOT_A)
+
+
+def test_a_cohort_case_after_a_passing_control_runs_with_its_config_and_applied_files(cohorted):
+    cohorted.create(cohort.CONTROL, "pass")
+    proc = cohorted.create(SLOT_A, "complete")
+    done = wait_for(lambda: terminal(cohorted.state, CASE))
+    assert done["status"] == "completed" and done["exitCode"] == 0 and proc.wait(timeout=10) == 0
+    assert done["campaignId"] is None and done["run"] is None
+    assert audit_run.result(cohorted.state, CASE)["campaignId"] is None
+    stored = receipt_file(cohorted.state, CASE)
+    assert stored["cohortId"] == COHORT and stored["slot"] == SLOT_A and stored["againOf"] is None
+    applied = cohorted.record["applied"]
+    recorded = json.loads((cohorted.state / f"{CASE}.owner").read_text())
+    assert recorded == {
+        "feedback": {}, "answers": [], "config": applied["config"]["sha256"],
+        "overlay": {item["path"]: item["sha256"] for item in applied["files"]},
+    }
+
+
+def test_a_cohort_owner_context_names_its_bytes_by_digest_and_refuses_damaged_ones(cohorted):
+    state, applied = cohorted.state, cohorted.record["applied"]
+    context = {"version": 1, "auditId": CASE, "cohortId": COHORT, "slot": SLOT_A, "suggestions": [], "answers": [],
+               "carried": None, "applied": {"config": applied["config"]["sha256"], "files": applied["files"]}}
+    raw = canonical.json_bytes(context)
+    path = state / "audits" / CASE
+    path.mkdir(parents=True)
+    (path / "owner-context.json").write_bytes(raw)
+    receipt = {"cohortId": COHORT, "ownerContextDigest": canonical.digest(raw)}
+    owner = audit_run._owner_context(state, path, receipt)
+    assert canonical.digest(owner.config) == applied["config"]["sha256"]
+    assert {name: canonical.digest(content) for name, content in owner.overlay.items()} == \
+        {item["path"]: item["sha256"] for item in applied["files"]}
+    assert owner.feedback == {} and tuple(owner.answers) == ()
+    (state / "cohorts" / COHORT / "files" / applied["config"]["sha256"]).write_bytes(b"edited")
+    assert audit_run._owner_context(state, path, receipt) is None
+
+
+def test_a_cohort_owner_context_that_does_not_match_its_receipt_fails_before_the_run(cohorted):
+    cohorted.create(cohort.CONTROL, "pass")
+    harness, aid, owner = cohorted.reserve(SLOT_A)
+    path = cohorted.state / "audits" / aid
+    context = evidence.read_json(path / "owner-context.json")
+    (path / "owner-context.json").write_bytes(canonical.json_bytes({**context, "version": 2}))
+    proc = harness.spawn(aid, "complete", owner)
+    done = wait_for(lambda: terminal(cohorted.state, aid))
+    assert done["status"] == "failed" and done["error"] == audit_run.OWNER_MISMATCH and done["exitCode"] == 2
+    assert proc.wait(timeout=10) == 2
+    assert not (cohorted.state / f"{aid}.owner").exists()  # local_command never ran
+    assert not run_dir(harness, aid).exists()
+
+
+def test_a_cohort_case_whose_copy_changed_settles_with_the_cohort_copy_message(cohorted):
+    cohorted.create(cohort.CONTROL, "pass")
+    harness, aid, owner = cohorted.reserve(SLOT_A)
+    (harness.copy / "stray.txt").write_text("uncommitted\n")
+    proc = harness.spawn(aid, "complete", owner)
+    done = wait_for(lambda: terminal(cohorted.state, aid))
+    assert done["status"] == "failed" and done["error"] == cohort.COPY_CHANGED and done["exitCode"] == 2
+    assert proc.wait(timeout=10) == 2
+    assert not run_dir(harness, aid).exists()
+
+
+@pytest.mark.parametrize("control", ["failing", "failed", "canceled", "interrupted"])
+def test_a_cohort_case_after_a_control_that_did_not_pass_is_canceled_and_never_runs(cohorted, control):
+    state = cohorted.state
+    if control == "canceled":  # queued behind a ticket of its own, so the cancel settles it before it runs
+        blocker = cohorted.harness(cohort.CONTROL).block()
+        cohorted.create(cohort.CONTROL, "complete")
+        audit_run.cancel(state, CONTROL)
+        wait_for(lambda: terminal(state, CONTROL))
+        case_proc = cohorted.create(SLOT_A, "complete")
+        os.close(blocker)
+    elif control == "interrupted":  # killed while running: its receipt is reconciled to interrupted before the case
+        control_proc = cohorted.create(cohort.CONTROL, "hang")
+        wait_for(lambda: (state / f"{CONTROL}.grandchild").exists())
+        control_proc.kill()
+        control_proc.wait(timeout=10)
+        assert audit_run.get(state, CONTROL)["status"] == "interrupted"
+        case_proc = cohorted.create(SLOT_A, "complete")
+    else:
+        mode = {"failing": "complete", "failed": "fail"}[control]
+        cohorted.create(cohort.CONTROL, mode)
+        wait_for(lambda: terminal(state, CONTROL))
+        case_proc = cohorted.create(SLOT_A, "complete")
+    done = wait_for(lambda: terminal(state, CASE))
+    assert done["status"] == "canceled" and done["exitCode"] == 130 and done["error"] == cohort.CONTROL_STOPPED
+    assert case_proc.wait(timeout=10) == 130
+    assert not (state / f"{CASE}.owner").exists()  # local_command.run was never called
+    assert not run_dir(cohorted.harness(SLOT_A), CASE).exists()

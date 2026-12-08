@@ -8,6 +8,7 @@ import { MentatError, expectedMentatPin, inTreeMentat } from '../src/bridge';
 import { CodexClient } from '../src/codex';
 import { DukeService } from '../src/service';
 import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 
 const directories:string[]=[];
 // Readiness reports only a paired Mentat build, so these tests stand in for a bridge that answers initialize with the pinned identity.
@@ -16,7 +17,7 @@ const pairedBridge=(service:DukeService)=>vi.spyOn((service as any).bridge,'call
 const identityProbe=()=>`if [ "$1" = --version ]; then printf '%s' '${JSON.stringify(expectedMentatPin())}'; exit 0; fi\n`;
 function temp(){const path=mkdtempSync(join(tmpdir(),'duke-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
-function setup(){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir:temp(),origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
+function setup(dataDir=temp()){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});const server=createApp({dataDir,origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
 async function login(server:ReturnType<typeof setup>['server'],req:ReturnType<typeof setup>['req']){const response=await req('/api/v1/launch',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({nonce:server.sessions.issueNonce()})});return {cookie:response.headers.get('set-cookie')!.split(';')[0],csrf:(await response.json() as {csrfToken:string}).csrfToken};}
 describe('local API',()=>{
   it('requires a sign-in nonce, exact host and CSRF on mutations',async()=>{const {server,req}=setup();try{expect((await req('/api/v1/state')).status).toBe(401);const {cookie,csrf}=await login(server,req);expect((await req('/api/v1/launch',{method:'POST',headers:{origin:'http://127.0.0.1:4310','content-type':'application/json'},body:JSON.stringify({nonce:'unknown'})})).status).toBe(401);expect((await req('/api/v1/state',{headers:{host:'localhost:4310',cookie}})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','content-type':'application/json'},body:'{}'})).status).toBe(403);expect((await req('/api/v1/settings',{method:'PATCH',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf,'content-type':'application/json'},body:'{"concurrency":3}'})).status).toBe(200);}finally{server.close();}});
@@ -806,5 +807,115 @@ describe('H2 run routes',()=>{
       expect(text).not.toContain('"progressBytes":undefined');
       expect(text.split('event: audit').length-1).toBe(1);
     } finally {await reader?.cancel();server.close();}
+  });
+});
+describe('M8 cohort and export routes',()=>{
+  const origin='http://127.0.0.1:4310', workspaceId='5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', cohortId='7d3f0a9c4e2b41d8a6f15c0e9b7a2d34', campaignId='e597b830f2b5acb1fefb9f31e7655c46e700833a26d856ba1e093657ceb88cbc';
+  const examples=JSON.parse(readFileSync(fileURLToPath(new URL('../../../../tests/fixtures/duke-bridge-v2.json',import.meta.url)),'utf8')).examples;
+  const cohortBody={cohortId,workspaceId,folder:examples.cohortImportRequest.params.folder};
+  const headersFor=(cookie:string,csrf:string)=>({cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'});
+  const mutations:[string,string][]=[['/api/v1/cohorts',JSON.stringify(cohortBody)],[`/api/v1/cohorts/${cohortId}/start`,JSON.stringify({backend:'codex'})],['/api/v1/exports',JSON.stringify({cohortId})]];
+  it('requires the session, CSRF and an exact origin on every M8 route',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(server,req);
+      for(const [path,body] of mutations){
+        expect((await req(path,{method:'POST',headers:{origin,'content-type':'application/json'},body})).status,path).toBe(401);
+        expect((await req(path,{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body})).status,path).toBe(403);
+        expect((await req(path,{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf,'content-type':'application/json'},body})).status,path).toBe(403);
+      }
+      for(const path of [`/api/v1/workspaces/${workspaceId}/cohorts`,`/api/v1/cohorts/${cohortId}`]) expect((await req(path)).status,path).toBe(401);
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('bounds and rejects malformed M8 bodies and path IDs before Mentat is called',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,()=>{throw new Error('Bridge must not be reached.');});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf), pad='x'.repeat(70000);
+      const post=(path:string,value:unknown)=>req(path,{method:'POST',headers,body:JSON.stringify(value)});
+      expect((await req('/api/v1/cohorts',{method:'POST',headers:{...headers,'content-length':'70000'},body:JSON.stringify({...cohortBody,pad})})).status).toBe(413);
+      expect((await post('/api/v1/cohorts',{...cohortBody,pad})).status).toBe(413);
+      for(const value of [{...cohortBody,cohortId:'not-hex'},{...cohortBody,workspaceId:'not-a-uuid'},{...cohortBody,folder:'cohorts/exchange'},{...cohortBody,extra:true},{workspaceId,folder:cohortBody.folder}]) expect((await post('/api/v1/cohorts',value)).status,JSON.stringify(value)).toBe(400);
+      expect((await post(`/api/v1/cohorts/not-hex/start`,{backend:'codex'})).status).toBe(400);
+      for(const value of [{},{backend:'openai'},{backend:'codex',costCap:2},{backend:'responses',costCap:60},{backend:'responses',seconds:30},{backend:'codex',extra:true},{backend:'codex',cohortId}]) expect((await post(`/api/v1/cohorts/${cohortId}/start`,value)).status,JSON.stringify(value)).toBe(400);
+      for(const value of [{runId:'9f2d4c6a0b1e4f7a8c3d5e9b0a1f2c4d'},{campaignId:'not-hex'},{campaignId,cohortId},{cohortId,out:'/tmp/out'},{}]) expect((await post('/api/v1/exports',value)).status,JSON.stringify(value)).toBe(400);
+      expect((await req('/api/v1/cohorts/not-hex',{headers:{cookie}})).status).toBe(400);
+      expect((await req('/api/v1/workspaces/not-a-uuid/cohorts',{headers:{cookie}})).status).toBe(400);
+      expect(call).not.toHaveBeenCalled();
+    } finally {server.close();}
+  });
+  it('imports and starts a cohort with the exact params, and maps Mentat refusals',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,method=>{
+        if(method==='cohort.import')return examples.cohortImported;
+        if(method==='cohort.start'||method==='cohort.get')return examples.cohortRunning;
+        if(method==='cohort.list')return examples.cohortList;
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf);
+      const imported=await req('/api/v1/cohorts',{method:'POST',headers,body:JSON.stringify(cohortBody)});
+      expect(imported.status).toBe(201);
+      expect(await imported.json()).toEqual(examples.cohortImported);
+      expect(call).toHaveBeenLastCalledWith('cohort.import',cohortBody);
+      const started=await req(`/api/v1/cohorts/${cohortId}/start`,{method:'POST',headers,body:JSON.stringify({backend:'responses',seconds:1800,costCap:2})});
+      expect(started.status).toBe(202);
+      expect(await started.json()).toEqual(examples.cohortRunning);
+      expect(call).toHaveBeenLastCalledWith('cohort.start',{cohortId,backend:'responses',seconds:1800,costCap:2});
+      const read=await req(`/api/v1/cohorts/${cohortId}`,{headers:{cookie}});
+      expect(read.status).toBe(200);
+      expect(call).toHaveBeenLastCalledWith('cohort.get',{cohortId});
+      expect(await (await req(`/api/v1/workspaces/${workspaceId}/cohorts`,{headers:{cookie}})).json()).toEqual(examples.cohortList);
+      expect(call).toHaveBeenLastCalledWith('cohort.list',{workspaceId});
+      call.mockImplementation(async()=>{throw new MentatError('Cohort is already started with other parameters.','conflict');});
+      const conflict=await req(`/api/v1/cohorts/${cohortId}/start`,{method:'POST',headers,body:JSON.stringify({backend:'codex'})});
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toEqual({error:'Cohort is already started with other parameters.'});
+      call.mockImplementation(async()=>{throw new MentatError('Cohort was not found.','not_found');});
+      expect((await req(`/api/v1/cohorts/${cohortId}`,{headers:{cookie}})).status).toBe(404);
+    } finally {server.close();}
+  });
+  it('exports a cohort or campaign as a tar with its verify result, and serves the download behind the session',async()=>{
+    const dataDir=realpathSync(temp()), {server,req}=setup(dataDir); try {
+      let verify:unknown=examples.evidenceVerifyPass, refusal:MentatError|undefined;
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='evidence.export'){
+          if(refusal)throw refusal;
+          mkdirSync(params.out);writeFileSync(join(params.out,'manifest.json'),'{}');
+          return params.campaignId?{path:params.out,kind:'campaign',id:campaignId,manifestDigest:'d'.repeat(64),files:1}:{...examples.evidenceExportCohortResult,path:params.out};}
+        if(method==='evidence.verify')return verify;
+        if(method==='queue.list')return {entries:[]};
+        throw new Error(`Unexpected ${method}`);});
+      // The constructor's startup read of the queue runs on a setImmediate; wait for it so it cannot land between the export and its verify.
+      await vi.waitFor(()=>expect(call).toHaveBeenCalledWith('queue.list'));
+      const {cookie,csrf}=await login(server,req);
+      const headers=headersFor(cookie,csrf);
+      const cohort=await req('/api/v1/exports',{method:'POST',headers,body:JSON.stringify({cohortId})});
+      expect(cohort.status).toBe(201);
+      const {downloadUrl,verify:cohortVerify}=await cohort.json() as {downloadUrl:string;verify:unknown};
+      const exportId=downloadUrl.split('/').pop()!;
+      expect(downloadUrl).toBe(`/api/v1/downloads/${exportId}`);
+      expect(cohortVerify).toEqual(examples.evidenceVerifyPass);
+      expect(call).toHaveBeenCalledWith('evidence.export',{cohortId,out:join(dataDir,'exports',exportId)});
+      expect(call).toHaveBeenLastCalledWith('evidence.verify',{path:join(dataDir,'exports',exportId)});
+      const tar=join(dataDir,'exports',`${exportId}.tar`);
+      expect(execFileSync('/usr/bin/tar',['-tf',tar]).toString().split('\n')).toContain('./manifest.json');
+      const download=await req(downloadUrl,{headers:{cookie}});
+      expect(download.status).toBe(200);
+      expect(download.headers.get('content-type')).toBe('application/x-tar');
+      expect(download.headers.get('content-disposition')).toBe(`attachment; filename="hypertrial-evidence-${exportId}.tar"`);
+      expect((await req(downloadUrl)).status).toBe(401);
+      verify=examples.evidenceVerifyViolation;
+      const campaign=await req('/api/v1/exports',{method:'POST',headers,body:JSON.stringify({campaignId})});
+      expect(campaign.status).toBe(201);
+      const {downloadUrl:campaignUrl,verify:campaignVerify}=await campaign.json() as {downloadUrl:string;verify:unknown};
+      expect(campaignVerify).toEqual(examples.evidenceVerifyViolation);
+      expect(campaignUrl).not.toBe(downloadUrl);
+      expect(call).toHaveBeenLastCalledWith('evidence.verify',{path:join(dataDir,'exports',campaignUrl.split('/').pop()!)});
+      refusal=new MentatError('The campaign has no audits yet','invalid_request');
+      const refused=await req('/api/v1/exports',{method:'POST',headers,body:JSON.stringify({campaignId})});
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({error:'The campaign has no audits yet'});
+    } finally {server.close();}
   });
 });

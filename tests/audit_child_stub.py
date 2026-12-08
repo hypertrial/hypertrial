@@ -5,11 +5,12 @@ complete (exit 0 and a composition, with a checkpoint whose FAS cites a committe
 plan-limit reason), cap (exit 3, the cost-cap reason), time (exit 3 with no reason, the time limit), fail (exit 2),
 hang (wait until SIGINT, then exit 130), late (complete, with a SIGINT sent during the final writes, which the child must
 ignore), unreviewed (complete, but the FAS cites a spec the checkpoint does not have), badpath (complete, but the FAS cites
-a path that is not an OpenSpec capability spec) or nocheckpoint (complete, with a null checkpoint). Late also records in
+a path that is not an OpenSpec capability spec), nocheckpoint (complete, with a null checkpoint) or pass (complete, with
+every rule passing, as a cohort control must). Late also records in
 state/settle-free whether the queue's runner.lock was free when the final receipt was written; it must not be.
 hang also starts a grandchild process group and records its pid in STATE/<auditId>.grandchild. A SIGINT kills it; a
 SIGKILL leaves it for the reaper.
-Every run records the owner context local_command received in STATE/<auditId>.owner.
+Every run records the owner context local_command received in STATE/<auditId>.owner, with the config's digest when it has one.
 MENTAT_STUB_EDITED makes the scope check report a changed subject. MENTAT_STUB_SIGNALS names a file that gets a line per
 SIGINT.
 Nothing here calls a model, Docker or Codex; the job events come from a scripted store.
@@ -88,29 +89,39 @@ def _commit(repo: Path, files: dict[str, bytes]) -> str:
     return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _checkpoint(run: Path, mode: str) -> str:
-    """The run's snapshot repository, committed with the FAS at the checkpoint and the spec it cites (unless the mode
-    leaves that spec out, or cites a path outside the grammar)."""
+def _checkpoint(run: Path, mode: str) -> tuple[str, str]:
+    """The run's snapshot repository: a base commit whose FAS cites the spec it needs (unless the mode leaves that spec out,
+    or cites a path outside the grammar), then a checkpoint commit that revises the requirement and the spec and maps one
+    surface. Returns (base, checkpoint)."""
     spec = "src/engine.py" if mode == "badpath" else SPEC
-    fas = {"schema_version": 1, "requirements": [{"id": REQUIREMENT, "spec_path": spec}], "claims": [], "surfaces": []}
-    files = {".mentat/fas.json": canonical.json_bytes(fas)}
+    base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
+                "requirements": [{"id": REQUIREMENT, "spec_path": spec, "statement": "original"}]}
+    files = {".mentat/fas.json": canonical.json_bytes(base_fas)}
     if mode not in ("unreviewed", "badpath"):
         files[SPEC] = b"# Engine\n"
-    return _commit(run / "repo", files)
+    base = _commit(run / "repo", files)
+    checkpoint_fas = {"schema_version": 1, "claims": [],
+                      "requirements": [{"id": REQUIREMENT, "spec_path": spec, "statement": "revised"}],
+                      "surfaces": [{"path": "src/engine.py", "status": "mapped", "requirement_ids": [REQUIREMENT]}]}
+    files = {".mentat/fas.json": canonical.json_bytes(checkpoint_fas), SPEC: b"# Engine\nrevised at the checkpoint\n"}
+    return base, _commit(run / "repo", files)
 
 
 def _composition(state: Path, aid: str, approved: bytes, mode: str) -> Path:
+    verdict = ({"status": "pass", "exitCode": 0, "failedLine": None} if mode == "pass" else
+               {"status": "violation", "exitCode": 1,
+                "failedLine": "FAILED x002: accepted quantity 4, filled 3, cancelled 0, remaining 0"})
     run = audit_run.run_directory(state, Path.cwd(), aid)
     run.mkdir(parents=True, exist_ok=True)
     (run / "audit-scope.json").write_bytes(approved)
-    checkpoint = None if mode == "nocheckpoint" else _checkpoint(run, mode)
-    report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": "e" * 40, "checkpoint": checkpoint,
+    base, head = _checkpoint(run, mode)
+    checkpoint = None if mode == "nocheckpoint" else head
+    report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": base, "checkpoint": checkpoint,
               "scope_digest": canonical.digest(approved), "check_plan_digest": "f" * 64, "selection": "scoped",
               "obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "source": "docs/contract.md",
                                "components": ["engine"], "depends_on": [], "assumptions": [],
-                               "checks": [{"command": ["sh", "scripts/run-suite.sh", "x002", "--locked"],
-                                           "status": "violation"}],
-                               "evidence_id": None, "status": "violation", "gaps": []}]}
+                               "checks": [{"command": ["sh", "scripts/run-suite.sh", "x002", "--locked"], **verdict}],
+                               "evidence_id": None, "status": verdict["status"], "gaps": []}]}
     (run / "composition.json").write_bytes(canonical.json_bytes(report))
     (run / "report.json").write_bytes((json.dumps(REPORT, indent=2, sort_keys=True) + "\n").encode())
     return run
@@ -142,6 +153,8 @@ def _run(state, *, run_id, progress, audit_scope=None, backend="codex", cost_cap
         recorded = {"feedback": {key: list(value) for key, value in owner.feedback.items()},
                     "answers": list(owner.answers),
                     "overlay": {name: canonical.digest(content) for name, content in owner.overlay.items()}}
+        if owner.config is not None:
+            recorded["config"] = canonical.digest(owner.config)
         (state / f"{aid}.owner").write_bytes(canonical.json_bytes(recorded))
     meter = _Meter(backend, cost_cap, REASONS.get(mode))
     progress.attach(_Store(), meter)

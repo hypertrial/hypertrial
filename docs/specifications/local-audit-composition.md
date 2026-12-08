@@ -4,7 +4,7 @@
 
 `mentat scope save` accepts a reviewed JSON manifest for a workspace: a clean, pinned copy of a source checkout. `mentat audit start` runs it. The manifest groups tracked regular files into components and records obligations, their source files, dependencies, and commands drawn from the existing configured checks. Scope controls which source groups Mentat works through. The accepted FAS continues to account for the whole repository, including unexamined paths.
 
-The local run pins the manifest and ordered check plan. It retains `composition.json` alongside the ordinary report. Each outcome is scoped to the named obligation and the latest accepted checkpoint. A boundary obligation depends on current component evidence and its own configured check. An incomplete dependency or absent or stale check leaves an inconclusive outcome. A failed check is a reproducible native violation only when its result matches a registered exit code and exact witness line. Other failures remain inconclusive for that obligation. The report retains evidence IDs for inspection without copying application output or treating model proofs as native execution evidence.
+The local run pins the manifest and ordered check plan. It retains `composition.json` alongside the ordinary report. Each outcome is scoped to the named obligation and the latest accepted checkpoint. A boundary obligation depends on current component evidence and its own configured check. An incomplete dependency or absent or stale check leaves an inconclusive outcome. A failed check is a reproducible native violation only when its result matches a registered exit code and exact witness line. Other failures remain inconclusive for that obligation. A fired witness is a violation even when its only gap is an unmapped path; any other gap keeps the obligation inconclusive. The report retains evidence IDs for inspection without copying application output or treating model proofs as native execution evidence.
 
 ## Manifest
 
@@ -72,15 +72,8 @@ scope is approved. The whole-repository arm is an unscoped `mentat` run, so comp
 against its retained run directory. Keep the Mentat build,
 backend, model, check plan, and time limit matched.
 
-Use the comparator on the retained private run directories. Supply
-`--controls-passed` after the registered controls pass. Comparisons with a
-notes destination require both arms to have registered the manifest before
-execution. For historical manifests without `notes_path`, the comparator can
-still grade a baseline that ran before whole-repo registration was available.
-
-```sh
-uv run --locked --no-sync python scripts/compare-audit-composition SCOPE BASELINE_RUN SCOPED_RUN --controls-passed
-```
+Compare two scoped audits rule by rule with `mentat audit compare AUDIT_A AUDIT_B`
+(verdict, witness exit code and FAILED line).
 
 ## Verification
 

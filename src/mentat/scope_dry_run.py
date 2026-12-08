@@ -61,7 +61,7 @@ def _check(head: str, command: tuple[str, ...], result: dict, witnesses: list) -
     check = {"command": list(command), "status": status, "exitCode": code, "stdoutTail": _tail(stdout)}
     row = {"base": head, "head": head, "status": status, "returncode": code, "worker_result": result}
     matched = [witness for witness in witnesses if witness.command == command
-               and native_result(row, base=head, head=head, witness=witness) == "violation"]
+               and native_result(row, base=head, head=head, witness=witness)[0] == "violation"]
     if matched:
         check["reason"] = matched[0].stdout_line
     return check, row
@@ -99,7 +99,7 @@ def run(state: Path, wid: str, operation_id: str, *, subject_digest: str | None 
         {"id": item.id, "checks": [{"command": list(command), "predicted": native_result(
             rows.get(command), base=head, head=head,
             witness=item.witness if item.witness and item.witness.command == command else None,
-        )} for command in item.checks]}
+        )[0]} for command in item.checks]}
         for item in audit.obligations
     ]
 

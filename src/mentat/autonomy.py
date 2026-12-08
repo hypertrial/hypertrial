@@ -377,7 +377,9 @@ class Coordinator:
                     )
             try:  # catch-all: a specification job that queued no further batch ends mapping if it is not verified
                 if job["payload"]["kind"] in {"generate_spec", "review_spec"}:
-                    self._stop_mapping(job, "no further specification batch was queued")
+                    cycle = job["payload"].get("source_cycle_id")
+                    blocked = cycle is not None and self.store.source_cycle_blocked(self.session_id, cycle)
+                    self._stop_mapping(job, "its source cycle is blocked" if blocked else "no further specification batch was queued")
             except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 self.store.put_record(
                     self.session_id,
@@ -1136,7 +1138,7 @@ class Coordinator:
             if audit_checks:
                 if (set(job["payload"]) != {"kind", "target_head"}
                         or not autonomy_audit.enabled(self, job["payload"])
-                        or not commands or self.store.source_head_fenced(self.session_id, head)):
+                        or not commands or self.store.source_job_fenced(self.session_id, job)):
                     raise ValueError("invalid configured Audit check scope")
                 reviewed = self.store.snapshot(self.session_id)["events"]
                 if (not any(event["kind"] == "fas_reviewed" and event["payload"].get("head") == head
@@ -2727,56 +2729,7 @@ class Coordinator:
         return self.clock() >= session["deadline"] - self.config["session_seconds"] / 2
 
     def _stop_mapping(self, job: dict, reason: str) -> None:
-        """End local Audit mapping early on the latest accepted checkpoint, once per checkpoint head."""
-        assert self.session_id
-        if (not autonomy_audit.enabled(self, job["payload"]) or self.store.specification_work_active(self.session_id, job["id"])
-                or self.store.pending_feedback(self.session_id, limit=1)):
-            return  # unfinished specification work or owner feedback reaches its own end and stops mapping then
-        snapshot = self.store.snapshot(self.session_id)
-        checkpoint = autonomy_audit.latest_checkpoint(snapshot)
-        if checkpoint is None:
-            return
-        head = checkpoint["head"]
-        if self.store.verification_queued(self.session_id, head):
-            return  # the final path, or an earlier early stop, already verifies this checkpoint
-        try:
-            composed = self._review_composition(head)["checkpoint"] == head
-            error = ""
-        except ValueError as exc:  # e.g. a sibling checkpoint that needs reconciliation
-            composed, error = False, f" ({exc})"
-        if not composed:
-            self.store.put_record(
-                self.session_id,
-                "finding",
-                {
-                    "id": digest({"head": head, "record": "mapping-unvalidated"}),
-                    "status": "inconclusive",
-                    "loop": "scl",
-                    "summary": f"The latest accepted specification checkpoint could not be validated{error}, "
-                               "so no checks or verification were queued.",
-                },
-            )
-            return
-        if "authors" not in checkpoint:
-            raise ValueError("accepted specification checkpoint lacks its review chain; cannot queue verification")
-        fas = json.loads(gitio.read_file(self.repo, head, FAS_PATH))
-        mapped = {surface["path"] for surface in fas["surfaces"] if surface["status"] == "mapped"}
-        unmapped = sum(1 for entry in inventory(self.repo, head) if entry["path"] not in mapped)
-        # Each stopping job gets its own items, so a stale verification is replaced; a restart re-finds the same items.
-        self._queue_verification(job, head, fas, checkpoint["authors"], suffix="." + job["id"])
-        gap = digest({"head": head, "record": "mapping-stopped"})
-        if not any(finding["id"] == gap for finding in snapshot["findings"]):  # the first stop's gap stands
-            self.store.put_record(
-                self.session_id,
-                "finding",
-                {
-                    "id": gap,
-                    "status": "inconclusive",
-                    "loop": "scl",
-                    "summary": f"Specification mapping ended early: {reason}. {unmapped} tracked paths are not mapped; "
-                               "checks and verification are queued on the latest accepted checkpoint.",
-                },
-            )
+        autonomy_audit.stop_mapping(self, job, reason)
 
     def _queue_verification(self, job: dict, head: str, fas: dict, authors: list[str], suffix: str = "") -> None:
         """Queue Audit checks and verification on one accepted checkpoint; the final batch and early stops share this."""
@@ -2784,6 +2737,8 @@ class Coordinator:
         if autonomy_audit.configured_checks_enabled(self, job["payload"]) and self._check_plan([]):
             audit_payload = {"kind": "audit_configured_checks", "target_head": head}
             self._enqueue("ivl", "verifier", "audit.configured." + head + suffix, audit_payload)
+        if self.store.source_head_fenced(self.session_id, head):
+            return  # a fenced head takes no verification; a blocked cycle's checks above still run
         human = job["payload"].get("human_feedback")
         verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "") + suffix
         self._enqueue(

@@ -7,6 +7,7 @@ from typing import Any
 from . import autonomy_audit_runtime as native
 from . import gitio
 from .autonomy_config import validate_source_checks
+from .autonomy_review_composition import inventory
 from .autonomy_runtime import git, git_paths
 from .autonomy_spec_scope import INTENT_QUESTION_INSTRUCTION, digest
 from .autonomy_state import ordinary_review_pair, record_digest
@@ -59,6 +60,17 @@ def configured_checks_enabled(controller: Any, payload: dict) -> bool:
 
 def enabled(controller: Any, payload: dict) -> bool:
     return configured_checks_enabled(controller, payload) and not payload.get("source_cycle_id")
+
+
+def checks_admitted(controller: Any, payload: dict, head: str) -> bool:
+    """Whether an early stop by this job may queue configured checks on this checkpoint head. An unfenced head
+    admits only a job without a source cycle; a fenced head admits checks only when a blocked cycle fenced it."""
+    if not configured_checks_enabled(controller, payload):
+        return False
+    owner = controller.store.source_head_fence_owner(controller.session_id, head)
+    if owner is None:
+        return not payload.get("source_cycle_id")
+    return controller.store.source_cycle_blocked(controller.session_id, owner)
 
 
 def latest_checkpoint(snapshot: dict) -> dict | None:
@@ -588,3 +600,69 @@ def advance(controller: Any, job: dict, outcome: dict) -> None:
         for event in controller.store.snapshot(controller.session_id)["events"]
     ):
         controller._event("domain_adjudicated", {"reviewer_id": outcome["author_id"], "defect": defects[0]})
+
+
+def stop_mapping(controller: Any, job: dict, reason: str) -> None:
+    """End local Audit mapping early on the latest accepted checkpoint, once per checkpoint head."""
+    assert controller.session_id
+    if (not configured_checks_enabled(controller, job["payload"])
+            or controller.store.specification_work_active(controller.session_id, job["id"])
+            or controller.store.pending_feedback(controller.session_id, limit=1)):
+        return  # unfinished specification work or owner feedback reaches its own end and stops mapping then
+    snapshot = controller.store.snapshot(controller.session_id)
+    checkpoint = latest_checkpoint(snapshot)
+    if checkpoint is None:
+        return
+    head = checkpoint["head"]
+    if not checks_admitted(controller, job["payload"], head):
+        cycle = job["payload"].get("source_cycle_id")
+        if cycle is None or controller.store.source_cycle_blocked(controller.session_id, cycle):  # an active cycle ends itself
+            gap = digest({"head": head, "record": "mapping-refused"})
+            if not any(finding["id"] == gap for finding in snapshot["findings"]):
+                summary = (f"The latest accepted specification checkpoint {head} is not fenced by the blocked source correction"
+                           if cycle else f"The latest accepted specification checkpoint {head} is fenced by an unresolved source correction")
+                controller.store.put_record(controller.session_id, "finding", {
+                    "id": gap, "status": "inconclusive", "loop": "scl",
+                    "summary": summary + ", so no checks or verification were queued."})
+        return
+    if controller.store.verification_queued(controller.session_id, head):
+        return  # the final path, or an earlier early stop, already verifies this checkpoint
+    try:
+        composed = controller._review_composition(head)["checkpoint"] == head
+        error = ""
+    except ValueError as exc:  # e.g. a sibling checkpoint that needs reconciliation
+        composed, error = False, f" ({exc})"
+    if not composed:
+        controller.store.put_record(
+            controller.session_id,
+            "finding",
+            {
+                "id": digest({"head": head, "record": "mapping-unvalidated"}),
+                "status": "inconclusive",
+                "loop": "scl",
+                "summary": f"The latest accepted specification checkpoint could not be validated{error}, "
+                           "so no checks or verification were queued.",
+            },
+        )
+        return
+    if "authors" not in checkpoint:
+        raise ValueError("accepted specification checkpoint lacks its review chain; cannot queue verification")
+    fas = json.loads(gitio.read_file(controller.repo, head, FAS_PATH))
+    mapped = {surface["path"] for surface in fas["surfaces"] if surface["status"] == "mapped"}
+    unmapped = sum(1 for entry in inventory(controller.repo, head) if entry["path"] not in mapped)
+    # Each stopping job gets its own items, so a stale verification is replaced; a restart re-finds the same items.
+    controller._queue_verification(job, head, fas, checkpoint["authors"], suffix="." + job["id"])
+    gap = digest({"head": head, "record": "mapping-stopped"})
+    if not any(finding["id"] == gap for finding in snapshot["findings"]):  # the first stop's gap stands
+        controller.store.put_record(
+            controller.session_id,
+            "finding",
+            {
+                "id": gap,
+                "status": "inconclusive",
+                "loop": "scl",
+                "summary": f"Specification mapping ended early: {reason}. {unmapped} tracked paths are not mapped; "
+                           + ("checks are queued" if job["payload"].get("source_cycle_id") else "checks and verification are queued")
+                           + " on the latest accepted checkpoint.",
+            },
+        )

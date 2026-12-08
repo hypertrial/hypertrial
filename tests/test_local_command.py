@@ -2023,8 +2023,8 @@ def test_snapshot_refuses_checkout_drift(project, tmp_path, monkeypatch):
     target.mkdir(mode=0o700)
     copy = local_command._copy_listed
 
-    def mutate_after_copy(source, destination):
-        result = copy(source, destination)
+    def mutate_after_copy(source, destination, **kwargs):
+        result = copy(source, destination, **kwargs)
         (source / "app.py").write_text("changed during capture\n")
         return result
 
@@ -2554,6 +2554,48 @@ def test_overlay_replaces_files_in_the_snapshot_commit_and_never_the_source(proj
     assert git(project, "rev-parse", "HEAD") == before
     assert (project / "openspec" / "specs" / "cap" / "spec.md").read_text() == "# Cap\n"
     assert not (project / ".mentat").exists()
+
+
+def test_owner_config_replaces_the_checkout_config_and_the_checkout_file_is_never_read(project, tmp_path):
+    custom = {**default_config(project), "session_seconds": 900, "local_checks": [["custom", "check"]]}
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "workspace.json").write_text("{not json")  # would fail to parse if it were read
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "config")
+    before = (git(project, "rev-parse", "HEAD"), git(project, "for-each-ref"), git(project, "status", "--porcelain"))
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+
+    result = local_command._snapshot(project, target, 1800, owner_config=json.dumps(custom).encode())
+
+    assert json.loads((target / ".mentat" / "workspace.json").read_text()) == {**custom, "session_seconds": 1800}
+    assert result["checks"] == "Mentat state .mentat/workspace.json"
+    assert (project / ".mentat" / "workspace.json").read_text() == "{not json"
+    assert (git(project, "rev-parse", "HEAD"), git(project, "for-each-ref"), git(project, "status", "--porcelain")) == before
+
+
+def test_owner_config_is_the_preflight_and_snapshot_config(project, home, tmp_path, monkeypatch):
+    custom = {**pinned(default_config(project)), "local_checks": [["custom", "check"]]}
+    (project / ".mentat").mkdir()
+    (project / ".mentat" / "workspace.json").write_text("{not json")
+    git(project, "add", ".mentat")
+    git(project, "commit", "-qm", "config")
+    preflight = []
+    monkeypatch.setattr(local_command, "runner_ready", preflight.append)
+
+    class Stopped:  # ends the run once the snapshot exists, which is what is under test
+        def __init__(self, *args, **kwargs):
+            raise ValueError("controller stopped before checkpoint")
+
+    monkeypatch.setattr(local_command, "Coordinator", Stopped)
+    use_agent(monkeypatch, lambda: pytest.fail("model called"))
+    state = tmp_path.resolve() / "state"
+    owner = local_command.OwnerContext(feedback={}, answers=(), overlay={}, config=json.dumps(custom).encode())
+
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, owner=owner) == 2
+    assert preflight == [custom]
+    (copy,) = state.rglob("workspace.json")
+    assert json.loads(copy.read_text()) == {**custom, "session_seconds": 1800}
 
 
 @pytest.mark.parametrize("name", ["app.py", ".mentat/workspace.json", "openspec/specs/cap/notes.md",

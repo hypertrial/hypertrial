@@ -87,12 +87,12 @@ export interface AuditExit { code: number; status: AuditStatus; stop: AuditStop 
 export type AuditEvent = { seq: number; at: string } & ({ type: 'phase'; name: AuditPhase } | ({ type: 'job' } & AuditJob) | ({ type: 'usage' } & AuditUsage) | ({ type: 'exit' } & AuditExit) | { type: 'queue'; position: number } | { type: 'truncated' });
 export interface AuditEvents { events: AuditEvent[]; next: number; done: boolean }
 export interface AuditApproval { requestId: string; entryDigest: string; subjectDigest: string }
-export interface AuditSnapshot { auditId: string; workspaceId: string; status: AuditStatus; createdAt: string; startedAt?: string; finishedAt?: string; seconds: number; backend: AuditBackend; costCap: number | null; queuePosition?: number; phase: AuditPhase | null; jobs: AuditJob[]; usage: AuditUsage | null; exit?: AuditExit; exitCode?: number; compositionDigest?: string; error?: string; logTail?: string; approval: AuditApproval; campaignId: string; run: number; againOf: string | null }
+export interface AuditSnapshot { auditId: string; workspaceId: string; status: AuditStatus; createdAt: string; startedAt?: string; finishedAt?: string; seconds: number; backend: AuditBackend; costCap: number | null; queuePosition?: number; phase: AuditPhase | null; jobs: AuditJob[]; usage: AuditUsage | null; exit?: AuditExit; exitCode?: number; compositionDigest?: string; error?: string; logTail?: string; approval: AuditApproval; campaignId: string | null; run: number | null; againOf: string | null }
 export interface AuditRuleDecision { status: 'none' | 'approve' | 'suggest' | 'unresolved'; entry?: DecisionEntry }
-export interface AuditRule { obligationId: string; requirementId: string; statement: string; source: string; components: string[]; status: 'pass' | 'violation' | 'incomplete'; gaps: Record<string, unknown>[]; checks: { command: string[]; status: string }[]; decision: AuditRuleDecision; unknownDecision?: { requestId: string } }
+export interface AuditRule { obligationId: string; requirementId: string; statement: string; source: string; components: string[]; status: 'pass' | 'violation' | 'incomplete'; gaps: Record<string, unknown>[]; checks: { command: string[]; status: string; exitCode: number | null; failedLine: string | null }[]; decision: AuditRuleDecision; unknownDecision?: { requestId: string } }
 export interface AuditQuestion { questionId: string; question: string; source: 'uncertain_requirement' | 'deferral' | 'agent'; requirementId: string | null; answer: { status: 'none' } | { status: 'answered'; entry: DecisionEntry; auditId: string } }
 // campaignId, run, reportDigest and questions are H3 fields; the S1 result omits them all.
-export interface AuditResult { auditId: string; compositionDigest: string; scopeDigest: string; sourceRevision: string; checkpoint: string; exitCode: number; rules: AuditRule[]; campaignId?: string; run?: number; reportDigest?: string; questions?: AuditQuestion[] }
+export interface AuditResult { auditId: string; compositionDigest: string; scopeDigest: string; sourceRevision: string; checkpoint: string; exitCode: number; rules: AuditRule[]; campaignId?: string | null; run?: number | null; reportDigest?: string; questions?: AuditQuestion[] }
 export type AuditSummary = Omit<AuditSnapshot, 'phase' | 'jobs' | 'usage' | 'exit' | 'logTail'>;
 export interface AuditList { audits: AuditSummary[] }
 export interface AuditLogPage { text: string; next: number; size: number; done: boolean }
@@ -117,6 +117,9 @@ const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const uuidSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 const auditIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
 const campaignIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const cohortIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
+const cohortSlotSchema = z.string().regex(/^(?:control|[a-f0-9]{8,64})$/);
+const runIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
 const questionIdSchema = z.string().regex(/^Q-[a-f0-9]{10}$/);
 const imageIdSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 // Mentat's audit-scope identifier grammar.
@@ -251,7 +254,8 @@ const auditPhaseSchema = z.enum(['waiting_for_runner', 'preflight', 'snapshot', 
 const auditJobSchema = z.object({ jobId: z.string().min(1), kind: z.string().min(1), role: z.string().min(1), loop: z.string().min(1), item: z.string().min(1), status: z.enum(['queued', 'running', 'succeeded', 'failed', 'retrying', 'stale']), attempt: z.number().int().min(0) }).strict();
 const auditUsageSchema = z.object({ tokens: z.number().int().min(0).nullable(), calls: z.number().int().min(0), failed: z.number().int().min(0), elapsedSeconds: z.number().min(0), limitSeconds: z.number().min(0), spent: z.number().nullable(), cap: z.number().nullable() }).strict();
 const auditExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: z.enum(['time limit', 'plan limit', 'cost cap', 'interrupted', 'failed']).nullable() }).strict();
-const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), backend: auditBackendSchema, costCap: costCapSchema.nullable(), queuePosition: z.number().int().min(1).optional(), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict(), campaignId: campaignIdSchema, run: z.number().int().min(1), againOf: auditIdSchema.nullable() }).strict();
+// A cohort audit is not a campaign member, so its campaignId and run are null (M8).
+const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), backend: auditBackendSchema, costCap: costCapSchema.nullable(), queuePosition: z.number().int().min(1).optional(), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict(), campaignId: campaignIdSchema.nullable(), run: z.number().int().min(1).nullable(), againOf: auditIdSchema.nullable() }).strict();
 const auditSummarySchema = auditSnapshotSchema.omit({ phase: true, jobs: true, usage: true, exit: true, logTail: true });
 const auditEventBase = { seq: z.number().int().min(1), at: datetimeSchema };
 const auditEventSchema = z.discriminatedUnion('type', [
@@ -265,7 +269,8 @@ const auditEventSchema = z.discriminatedUnion('type', [
 const auditEventsSchema = z.object({ events: z.array(auditEventSchema).max(1000), next: z.number().int().min(0), done: z.boolean() }).strict();
 const auditRuleDecisionSchema = z.object({ status: z.enum(['none', 'approve', 'suggest', 'unresolved']), entry: decisionEntrySchema.optional() }).strict()
   .refine(value => value.entry ? value.entry.kind === 'rule.decision' && value.entry.choice === value.status : value.status === 'none', { message: 'Rule decision status does not match its entry.' });
-const auditRuleSchema = z.object({ obligationId: labelSchema, requirementId: uuidSchema, statement: z.string().min(1), source: z.string().min(1), components: z.array(labelSchema), status: z.enum(['pass', 'violation', 'incomplete']), gaps: z.array(z.record(z.string(), z.unknown())), checks: z.array(z.object({ command: argvSchema, status: z.string().min(1) }).strict()), decision: auditRuleDecisionSchema }).strict();
+// M8: exitCode is the check's returncode when its row matches the base and head, and failedLine is the witness line when it is among the stdout lines; each is null otherwise, and always present.
+const auditRuleSchema = z.object({ obligationId: labelSchema, requirementId: uuidSchema, statement: z.string().min(1), source: z.string().min(1), components: z.array(labelSchema), status: z.enum(['pass', 'violation', 'incomplete']), gaps: z.array(z.record(z.string(), z.unknown())), checks: z.array(z.object({ command: argvSchema, status: z.string().min(1), exitCode: z.number().int().nullable(), failedLine: z.string().nullable() }).strict()), decision: auditRuleDecisionSchema }).strict();
 // An answer names the run it was given on; its entry is the campaign's latest answer to that question.
 const auditAnswerSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('none') }).strict(),
@@ -275,7 +280,7 @@ const auditQuestionSchema = z.object({ questionId: questionIdSchema, question: z
   .refine(value => value.answer.status === 'none' || (value.answer.entry.kind === 'intent.answers' && value.answer.entry.choice === 'answer'
     && 'questionId' in value.answer.entry.subject && value.answer.entry.subject.questionId === value.questionId && value.answer.entry.subject.auditId === value.answer.auditId), { message: 'Audit answer does not match its question.' });
 // The H3 fields arrive together or not at all, so the S1 result stays a valid subset.
-const auditResultSchema = z.object({ auditId: auditIdSchema, compositionDigest: sha256Schema, scopeDigest: sha256Schema, sourceRevision: revisionSchema, checkpoint: revisionSchema.nullable(), exitCode: z.number().int(), rules: z.array(auditRuleSchema), campaignId: campaignIdSchema.optional(), run: z.number().int().min(1).optional(), reportDigest: sha256Schema.optional(), questions: z.array(auditQuestionSchema).optional() }).strict()
+const auditResultSchema = z.object({ auditId: auditIdSchema, compositionDigest: sha256Schema, scopeDigest: sha256Schema, sourceRevision: revisionSchema, checkpoint: revisionSchema.nullable(), exitCode: z.number().int(), rules: z.array(auditRuleSchema), campaignId: campaignIdSchema.nullable().optional(), run: z.number().int().min(1).nullable().optional(), reportDigest: sha256Schema.optional(), questions: z.array(auditQuestionSchema).optional() }).strict()
   .refine(value => [value.campaignId, value.run, value.reportDigest, value.questions].every(field => field === undefined) || [value.campaignId, value.run, value.reportDigest, value.questions].every(field => field !== undefined), { message: 'Audit result is missing H3 fields.' });
 export const auditLogPageSchema = z.object({ text: z.string(), next: z.number().int().min(0), size: z.number().int().min(0), done: z.boolean() }).strict().refine(value => value.next <= value.size, { message: 'Log page ends past its size.' });
 export const auditUpdatedSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, progressBytes: z.number().int().min(0), logBytes: z.number().int().min(0) }).strict();
@@ -323,6 +328,52 @@ export const s1DecisionPrepareParamsSchema = z.union([
   ruleDecisionPrepareBaseSchema.extend({ requestId: reviewRequestIdSchema }).refine(ruleDecisionReasonRequired, { message: 'A reason is required.' }),
   intentAnswerPrepareBaseSchema.extend({ requestId: reviewRequestIdSchema }).refine(intentAnswerReasonRequired, { message: 'A reason is required.' }),
 ]);
+// M8 cohort runs and evidence bundles. Params are strict, and results are checked as Duke returns them.
+export const cohortImportParamsSchema = z.object({ cohortId: cohortIdSchema, workspaceId: uuidSchema, folder: absolutePathSchema }).strict();
+export const cohortStartParamsSchema = z.object({ cohortId: cohortIdSchema, backend: auditBackendSchema, seconds: z.number().int().min(60).max(3600).optional(), costCap: costCapSchema.optional() }).strict()
+  .refine(value => value.backend === 'responses' || value.costCap === undefined, { message: 'costCap is only valid with the responses backend.' });
+export const cohortIdParamsSchema = z.object({ cohortId: cohortIdSchema }).strict();
+export const cohortListParamsSchema = z.object({ workspaceId: uuidSchema }).strict();
+const cohortStatusSchema = z.enum(['imported', 'running', 'stopped', 'finished']);
+const cohortRuleSchema = z.object({ obligationId: labelSchema, status: z.enum(['pass', 'violation', 'incomplete']) }).strict();
+// rules is empty unless the case is completed, and a case has a receipt unless it is not_started.
+const cohortCaseSchema = z.object({ slot: cohortSlotSchema, revision: revisionSchema, auditId: auditIdSchema.nullable(), status: z.enum(['not_started', 'queued', 'running', 'cancel_requested', 'completed', 'failed', 'canceled', 'interrupted', 'skipped']), queuePosition: z.number().int().min(1).optional(), phase: auditPhaseSchema.optional(), exitCode: z.number().int().optional(), rules: z.array(cohortRuleSchema) }).strict()
+  .refine(value => (value.status === 'not_started') === (value.auditId === null), { message: 'Cohort case does not match its receipt.' })
+  .refine(value => value.status === 'completed' || value.rules.length === 0, { message: 'Only a completed case has rules.' });
+const cohortStopSchema = z.discriminatedUnion('reason', [
+  z.object({ reason: z.literal('control_failed'), detail: z.string().regex(/^The control did not pass: .+\.$/), rules: z.array(cohortRuleSchema) }).strict(),
+  z.object({ reason: z.literal('control_incomplete'), detail: z.literal('The control run did not complete.') }).strict(),
+]);
+const cohortStartSchema = z.object({ backend: auditBackendSchema, seconds: z.number().int().min(60).max(3600), costCap: costCapSchema.nullable() }).strict();
+// A cohort is imported, then running once started, then stopped or finished; start and stop follow from its receipts.
+export const cohortResultSchema = z.object({ cohortId: cohortIdSchema, workspaceId: uuidSchema, folder: absolutePathSchema, createdAt: datetimeSchema, status: cohortStatusSchema, approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict(), fas: z.object({ origin: z.enum(['reviewed', 'approved']), fromAudit: auditIdSchema.nullable() }).strict(), obligations: z.array(labelSchema), deviations: z.array(z.object({ kind: z.literal('source_revision_replaced'), detail: z.string().min(1) }).strict()), start: cohortStartSchema.nullable(), cases: z.array(cohortCaseSchema).min(1), stop: cohortStopSchema.nullable() }).strict()
+  .refine(value => (value.status === 'imported') === (value.start === null), { message: 'Cohort status does not match its start.' })
+  .refine(value => (value.status === 'stopped') === (value.stop !== null), { message: 'Cohort status does not match its stop.' });
+export const cohortListResultSchema = z.object({ cohorts: z.array(z.object({ cohortId: cohortIdSchema, createdAt: datetimeSchema, status: cohortStatusSchema, cases: z.number().int().min(1) }).strict()) }).strict();
+export const evidenceExportParamsSchema = z.union([
+  z.object({ runId: runIdSchema, out: absolutePathSchema, repo: z.string().min(1).optional(), base: revisionSchema.optional() }).strict(),
+  z.object({ campaignId: campaignIdSchema, out: absolutePathSchema }).strict(),
+  z.object({ cohortId: cohortIdSchema, out: absolutePathSchema }).strict(),
+]);
+const evidenceExportBundleSchema = z.discriminatedUnion('kind', [
+  z.object({ path: absolutePathSchema, kind: z.literal('campaign'), id: campaignIdSchema, manifestDigest: sha256Schema, files: z.number().int().min(0) }).strict(),
+  z.object({ path: absolutePathSchema, kind: z.literal('cohort'), id: cohortIdSchema, manifestDigest: sha256Schema, files: z.number().int().min(0) }).strict(),
+]);
+export const evidenceExportResultSchema = z.union([z.object({ path: absolutePathSchema, runId: runIdSchema }).strict(), evidenceExportBundleSchema]);
+export const evidenceVerifyParamsSchema = z.object({ path: absolutePathSchema }).strict();
+const evidenceVerifyCheckSchema = z.object({ name: z.enum(['files', 'journal', 'approved_scope', 'gate_b', 'inputs', 'deviations']), status: z.enum(['pass', 'violation']), detail: z.string().min(1) }).strict();
+const evidenceVerifyBase = { status: z.enum(['pass', 'violation']), checks: z.array(evidenceVerifyCheckSchema).length(6), counts: z.object({ audits: z.number().int().min(0), entries: z.number().int().min(0), files: z.number().int().min(0) }).strict() };
+// A bundle passes exactly when every check passes; deviations always passes.
+export const evidenceVerifyResultSchema = z.discriminatedUnion('kind', [
+  z.object({ ...evidenceVerifyBase, kind: z.literal('campaign'), id: campaignIdSchema }).strict(),
+  z.object({ ...evidenceVerifyBase, kind: z.literal('cohort'), id: cohortIdSchema }).strict(),
+]).refine(value => value.status === 'pass' ? value.checks.every(check => check.status === 'pass') : value.checks.some(check => check.status === 'violation'), { message: 'Evidence status does not match its checks.' });
+export type CohortResult = z.infer<typeof cohortResultSchema>;
+export type CohortCase = z.infer<typeof cohortCaseSchema>;
+export type CohortStop = z.infer<typeof cohortStopSchema>;
+export type CohortList = z.infer<typeof cohortListResultSchema>;
+export type CohortImportParams = z.infer<typeof cohortImportParamsSchema>;
+export type CohortStartParams = z.infer<typeof cohortStartParamsSchema>;
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'evidence.inspect') return z.object({run:projectedRun,claims:z.array(z.object({id:z.string(),statement:z.string(),assumptions:z.array(z.string()),locations:z.array(citation).optional(),assurance:projectedAssurance.optional(),checks:z.array(projectedCheck)})),environment:z.object({runner:z.string(),tools:z.record(z.string(),z.string()),platform:z.string().optional(),image:z.string().optional(),image_id:z.string().optional()}),omissions:z.array(z.string())}).parse(value);
   if (method === 'evidence.compareScoped') return z.object({mode:z.string(),status:z.string(),before:projectedRun,after:projectedRun,scopeDifferences:z.array(z.string()),environmentChanged:z.boolean(),inputChanges:z.record(z.string(),z.string()).optional(),claims:z.array(z.object({id:z.string(),definition:z.string().optional(),checks:z.array(comparedCheck).optional(),before:comparedSide,after:comparedSide})),omissions:z.array(z.string())}).parse(value);
@@ -338,7 +389,10 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'decision.list') return z.object({entries:z.array(decisionEntrySchema), truncated:z.boolean().optional()}).strict().parse(value);
   if (method === 'operation.get' || method === 'verification.cancel') return z.object({operationId:z.string(),kind:z.string().optional(),status:z.enum(['running','completed','failed','incomplete','cancel_requested','interrupted','canceled']),runId:z.string().optional(),assurance:assuranceSchema.optional(),result:z.unknown().optional(),error:z.string().optional(),queuePosition:z.number().int().min(1).optional()}).passthrough().parse(value);
   if (method === 'verification.start') return z.object({operationId:z.string()}).parse(value);
-  if (method === 'evidence.export') return z.object({path:z.string(),runId:z.string()}).parse(value);
+  if (method === 'evidence.export') return evidenceExportResultSchema.parse(value);
+  if (method === 'evidence.verify') return evidenceVerifyResultSchema.parse(value);
+  if (method === 'cohort.import' || method === 'cohort.start' || method === 'cohort.get') return cohortResultSchema.parse(value);
+  if (method === 'cohort.list') return cohortListResultSchema.parse(value);
   if (method === 'workspace.get') return workspaceSnapshotSchema.parse(value);
   if (method === 'workspace.list') return z.object({ workspaces: z.array(workspaceRecordSchema), creating: z.array(z.object({ operationId: z.string().min(1), repo: absolutePathSchema }).strict()) }).strict().parse(value);
   if (method === 'scope.get') return scopeGetSchema.parse(value);

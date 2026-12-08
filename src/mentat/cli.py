@@ -68,6 +68,7 @@ app.add_typer(image_app, name="image", help="Create, build and pin a repository'
 workspace_app = typer.Typer(no_args_is_help=True)
 scope_app = typer.Typer(no_args_is_help=True)
 audit_app = typer.Typer(no_args_is_help=True)
+cohort_app = typer.Typer(no_args_is_help=True)
 rule_app = typer.Typer(no_args_is_help=True)
 intent_app = typer.Typer(no_args_is_help=True)
 campaign_app = typer.Typer(no_args_is_help=True)
@@ -76,6 +77,7 @@ api_key_app = typer.Typer(no_args_is_help=True)
 app.add_typer(workspace_app, name="workspace", help="Create and inspect workspaces.")
 app.add_typer(scope_app, name="scope", help="Save and approve the audit scope of a workspace.")
 app.add_typer(audit_app, name="audit", help="Start, inspect and cancel module-scoped audits.")
+app.add_typer(cohort_app, name="cohort", help="Import and start a blind cohort of case folders, and inspect it.")
 app.add_typer(rule_app, name="rule", help="Decide one rule of a completed audit.")
 app.add_typer(intent_app, name="intent", help="Answer one question of a completed audit.")
 app.add_typer(campaign_app, name="campaign", help="Show the Run Again campaign of an approved scope.")
@@ -472,11 +474,24 @@ def verify(
 @evidence_app.command("export")
 def export_evidence(
     ctx: typer.Context,
-    run_id: str,
-    output: Annotated[Path | None, typer.Option("--out")] = None,
+    run_id: Annotated[str | None, typer.Argument(help="Run to check and copy.")] = None,
+    campaign_id: Annotated[str | None, typer.Option("--campaign", help="Export this campaign's bundle to --out.")] = None,
+    cohort_id: Annotated[str | None, typer.Option("--cohort", help="Export this cohort's bundle to --out.")] = None,
+    output: Annotated[Path | None, typer.Option("--out", help="New directory for the bundle; required with --campaign or --cohort.")] = None,
     output_json: JsonOutput = False,
 ) -> None:
-    """Check a run's local integrity and optionally copy its bundle."""
+    """Check a run's local integrity and optionally copy its bundle, or export a campaign's or cohort's bundle."""
+    if campaign_id is not None or cohort_id is not None:
+        if run_id is not None or (campaign_id is not None and cohort_id is not None):
+            raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
+        if output is None:
+            raise typer.BadParameter("--out is required with --campaign or --cohort")
+        _show(output_json, lambda: service.evidence_export(
+            evidence.state_directory(ctx.obj["state"], create=False), campaign_id=campaign_id, cohort_id=cohort_id,
+            out=output.resolve()))
+        return
+    if run_id is None:
+        raise typer.BadParameter("Give exactly one of RUN_ID, --campaign or --cohort")
     try:
         state = evidence.state_directory(ctx.obj["state"], create=False)
         bundle, record = _saved_run(state, run_id)
@@ -498,6 +513,23 @@ def export_evidence(
         _error(exc, output_json)
     except (KeyError, TypeError, AttributeError):
         _error(ValueError("Invalid saved verification record"), output_json)
+
+
+@evidence_app.command("verify")
+def verify_evidence(
+    bundle: Annotated[Path, typer.Argument(exists=True, file_okay=False, help="An evidence bundle directory.")],
+    output_json: JsonOutput = False,
+) -> None:
+    """Check a bundle alone, without the state it came from; exit 0 when it passes and 1 when not."""
+    try:
+        result = service.evidence_verify(bundle.resolve())
+    except _USER_ERRORS as exc:
+        finish({"status": "violation", "detail": str(exc)}, output_json)
+        return
+    if not output_json:
+        for check in result["checks"]:
+            typer.echo(f"{check['name']}  {check['status']}  {check['detail']}")
+    finish(result, output_json)
 
 
 @evidence_app.command("compare")
@@ -1068,6 +1100,74 @@ def audit_list(ctx: typer.Context, wid: str) -> None:
         return
     for audit in audits:
         typer.echo(f"{audit['auditId']}  {audit['status']}  {audit['createdAt']}")
+
+
+@audit_app.command("compare")
+def audit_compare(ctx: typer.Context, a: str, b: str, output_json: JsonOutput = False) -> None:
+    """Compare two completed audits rule by rule and by input. Exit 0 when everything matches, 1 otherwise."""
+    try:
+        result = service.audit_compare(_mentat_state(ctx), a, b)
+    except _USER_ERRORS as exc:
+        finish({"status": "violation", "detail": str(exc)}, output_json)
+        return
+    same = result["inputs"]["same"] and all(rule["same"] for rule in result["rules"])
+    if not output_json:
+        for rule in result["rules"]:
+            typer.echo(f"{rule['obligationId']}  {'same' if rule['same'] else 'differs'}")
+        if result["inputs"]["differences"]:
+            typer.echo(f"Inputs differ  {', '.join(result['inputs']['differences'])}")
+    finish({"status": "pass" if same else "violation", **result}, output_json)
+
+
+@cohort_app.command("import")
+def cohort_import(
+    ctx: typer.Context,
+    folder: Annotated[Path, typer.Argument(exists=True, file_okay=False,
+                                           help="Cohort folder: control/ and hexadecimal case folders.")],
+    wid: Annotated[str, typer.Option("--workspace", help="Workspace whose approved scope the cohort runs.")],
+    output_json: JsonOutput = False,
+) -> None:
+    """Import a blind cohort for a workspace's approved scope, under a new cohort ID."""
+    _show(output_json, lambda: service.cohort_import(_mentat_state(ctx), uuid4().hex, wid, folder.resolve()))
+
+
+@cohort_app.command("start")
+def cohort_start(
+    ctx: typer.Context,
+    cid: Annotated[str, typer.Argument(help="Cohort ID from cohort import.")],
+    backend: Annotated[Literal["codex", "responses"],
+                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    time_limit: AuditTime = 1800,
+    cost_cap: Annotated[float | None,
+                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+    wait: Annotated[bool, typer.Option("--wait", help="Follow each case in order. Exit 0 when finished, 1 when stopped, 2 on error.")] = False,
+    output_json: JsonOutput = False,
+) -> None:
+    """Start a cohort's runs: the control first, then each case in order."""
+    from .bridge import Bridge
+
+    try:
+        state = _mentat_state(ctx)
+        started = service.cohort_start(state, cid, backend, time_limit, cost_cap=cost_cap,
+                                       runner_guard=Bridge(state).audit_guard)
+        if not wait:
+            _report(started, output_json)
+            return
+        for case in started["cases"]:
+            _wait(state, case["auditId"], output_json)
+        finished = service.cohort_get(state, cid)
+        _report(finished, output_json)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    raise typer.Exit({"finished": 0, "stopped": 1}.get(finished["status"], 2))
+
+
+@cohort_app.command("get")
+def cohort_get(ctx: typer.Context, cid: Annotated[str, typer.Argument(help="Cohort ID.")],
+               output_json: JsonOutput = False) -> None:
+    """Show a cohort's status, its cases and the control's stop, if any."""
+    _show(output_json, lambda: service.cohort_get(_mentat_state(ctx), cid))
 
 
 @rule_app.command("decide")

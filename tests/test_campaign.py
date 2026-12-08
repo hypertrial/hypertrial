@@ -78,10 +78,10 @@ def seed(state: Path, results: dict, aid: str, cid: str, run: int, *, status: st
                     "questions": [{"questionId": q, "question": text} for q, text in questions]}
 
 
-def carry(state: Path, aid: str, checkpoint: str) -> None:
+def carry(state: Path, aid: str, checkpoint: str, version: int = 2) -> None:
     """The reviewed/ manifest that a completed run with a checkpoint leaves behind."""
     (state / "audits" / aid / "reviewed").mkdir()
-    body = {"version": 1, "checkpoint": checkpoint, "files": [FAS]}
+    body = {"version": version, "checkpoint": checkpoint, "files": [FAS]}
     (state / "audits" / aid / "reviewed" / "manifest.json").write_bytes(canonical.json_bytes(body))
 
 
@@ -370,3 +370,29 @@ def test_carried_fas_comes_from_the_newest_member_with_a_reviewed_manifest(world
     assert campaign.owner_context(state, cid, audit(2))["carried"] == carried
     carry(state, audit(2), "b" * 40)
     assert campaign.owner_context(state, cid, audit(2))["carried"]["fromAudit"] == audit(2)
+
+
+def test_newest_reviewed_is_the_carried_record_of_the_newest_member_or_none(world):
+    state, results = world
+    cid = approve(state)
+    assert campaign.newest_reviewed(state, WID, cid) is None
+    seed(state, results, audit(1), cid, 1, exit_code=0, rules=[("XCHG-002", "violation")])
+    carry(state, audit(1), "c" * 40)
+    seed(state, results, audit(2), cid, 2, exit_code=0, again_of=audit(1), rules=[("XCHG-002", "violation")])
+    carried = {"fromAudit": audit(1), "checkpoint": "c" * 40, "files": [{"path": FAS["path"], "sha256": FAS["sha256"]}]}
+    assert campaign.newest_reviewed(state, WID, cid) == carried
+    assert campaign.owner_context(state, cid, audit(2))["carried"] == carried
+    carry(state, audit(2), "b" * 40)
+    assert campaign.newest_reviewed(state, WID, cid)["fromAudit"] == audit(2)
+    assert campaign.newest_reviewed(state, WID, approve(state, 2)) is None
+
+
+def test_a_version_1_manifest_is_not_carried_so_the_older_version_2_one_is(world):
+    state, results = world
+    cid = approve(state)
+    seed(state, results, audit(1), cid, 1, exit_code=0, rules=[("XCHG-002", "violation")])
+    carry(state, audit(1), "c" * 40)
+    seed(state, results, audit(2), cid, 2, exit_code=0, again_of=audit(1), rules=[("XCHG-002", "violation")])
+    carry(state, audit(2), "b" * 40, version=1)
+    assert campaign.newest_reviewed(state, WID, cid)["fromAudit"] == audit(1)
+    assert campaign.owner_context(state, cid, audit(2))["carried"]["fromAudit"] == audit(1)

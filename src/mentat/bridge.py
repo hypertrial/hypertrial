@@ -51,7 +51,8 @@ _ALLOWED = {
     "runner.start": {"operationId", "recreate"}, "runner.stop": set(),
     "runner.image.build": {"operationId", "repo", "revision"},
     "runs.list": _SCOPE, "runs.get": _SCOPE | {"runId", "revision"},
-    "evidence.export": _SCOPE | {"runId", "out"},
+    "evidence.export": _SCOPE | {"runId", "out", "campaignId", "cohortId"},
+    "evidence.verify": {"path"},
     "evidence.compare": _SCOPE | {"before", "after"},
     "evidence.inspect": _SCOPE | {"runId", "revision", "contractDigest"},
     "evidence.compareScoped": {"repo", "before", "after", "acrossContracts"},
@@ -69,6 +70,8 @@ _ALLOWED = {
     "audit.events": {"auditId", "after", "limit"}, "audit.log": {"auditId", "after", "limit"},
     "audit.cancel": {"auditId"}, "audit.result": {"auditId"}, "audit.list": {"workspaceId"},
     "campaign.get": {"campaignId"},
+    "cohort.import": {"cohortId", "workspaceId", "folder"}, "cohort.start": {"cohortId", "backend", "seconds", "costCap"},
+    "cohort.get": {"cohortId"}, "cohort.list": {"workspaceId"},
     "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
 }
 # The keys of each decision kind that names a target. reason is optional, except for intent.answers, where the service
@@ -214,6 +217,22 @@ class Bridge:
             if any(record.get(k) != v for k, v in decision.scope(project).items() if k != "contract_digest"):
                 raise ValueError("Run does not match project scope")
         return state, bundle, record, manifest
+
+    def evidence_export(self, params):
+        """One of three disjoint shapes: {runId, out, repo?, base?}, {campaignId, out} or {cohortId, out}."""
+        sources = [key for key in ("runId", "campaignId", "cohortId") if key in params]
+        if len(sources) != 1 or (sources[0] != "runId" and {"repo", "base"} & set(params)):
+            raise ValueError("Unexpected method parameters")
+        if sources[0] == "runId":
+            state, bundle, record, manifest = self.saved(params)
+            out = _path(params, "out")
+            _export(bundle, record, manifest, out)
+            return {"path": str(out.resolve()), "runId": record["run_id"]}
+        out = _path(params, "out")
+        state = self.state_directory()
+        if sources[0] == "campaignId":
+            return service.evidence_export(state, campaign_id=_string(params, "campaignId", maximum=64), out=out)
+        return service.evidence_export(state, cohort_id=_string(params, "cohortId", maximum=64), out=out)
 
     def decision_prepare(self, params):
         kind = _string(params, "kind", maximum=32)
@@ -749,16 +768,27 @@ class Bridge:
                 if len(runs) > 1000:
                     raise ValueError("Too many runs to list")
             return {"runs": runs}
-        if method in ("runs.get", "evidence.export"):
-            state, bundle, record, manifest = self.saved(params)
-            if method == "runs.get":
-                revision = params.get("revision")
-                if revision is not None:
-                    revision = verify_revision(Path(record["repo"]), _string(params, "revision", maximum=64))
-                return {"assurance": service.assurance(state, record, manifest, revision), "record": record}
-            out = _path(params, "out")
-            _export(bundle, record, manifest, out)
-            return {"path": str(out.resolve()), "runId": record["run_id"]}
+        if method == "evidence.export":
+            return self.evidence_export(params)
+        if method == "evidence.verify":
+            return service.evidence_verify(_path(params, "path"))
+        if method == "runs.get":
+            state, _, record, manifest = self.saved(params)
+            revision = params.get("revision")
+            if revision is not None:
+                revision = verify_revision(Path(record["repo"]), _string(params, "revision", maximum=64))
+            return {"assurance": service.assurance(state, record, manifest, revision), "record": record}
+        if method == "cohort.import":
+            return service.cohort_import(self.state_directory(), _string(params, "cohortId", maximum=64),
+                                         _string(params, "workspaceId", maximum=64), _path(params, "folder"))
+        if method == "cohort.start":
+            return service.cohort_start(self.state_directory(), _string(params, "cohortId", maximum=64),
+                                        params.get("backend"), params.get("seconds"),
+                                        cost_cap=params.get("costCap"), runner_guard=self.audit_guard)
+        if method == "cohort.get":
+            return service.cohort_get(self.state_directory(), _string(params, "cohortId", maximum=64))
+        if method == "cohort.list":
+            return service.cohort_list(self.state_directory(), _string(params, "workspaceId", maximum=64))
         if method == "evidence.inspect":
             ref = {key: params.get(key) for key in evidence_projection.REF_KEYS}
             return evidence_projection.inspect(self.state_directory(), _string(params, "repo"), ref)
