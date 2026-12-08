@@ -128,15 +128,15 @@ test('a check polls its operation while Notion is checked, then reports a stale 
   expect(mock.bodies.map(item => item.path)).toEqual(['/projects/p1/claims/check', '/projects/p1/claims/check']);
 });
 
-test('a failed check shows its error, then Check Again runs the check once more', async ({ page }) => {
+test('a failed check shows its error, then Check Claims Again runs the check once more', async ({ page }) => {
   const mock = await mockClaims(page, { settled: { status: 'failed', error: 'Notion did not accept the page ID.' } });
   await page.goto(contractPath);
   const view = claimsView(page);
   await button(view, 'Check Notion').click();
   await expect(view.getByRole('alert')).toHaveText('Notion did not accept the page ID.');
-  await expect(view.getByText('Fix the reported error, then select Check Again.')).toBeVisible();
+  await expect(view.getByText('Fix the reported error, then select Check Claims Again.')).toBeVisible();
   mock.settled = { status: 'completed', result: ex.claimsResultStale };
-  await button(view, 'Check Again').click();
+  await button(view, 'Check Claims Again').click();
   await expect(heading(view, 'Notion Page Is Missing or Stale')).toBeVisible();
   expect(mock.bodies).toHaveLength(2);
 });

@@ -47,8 +47,8 @@ export default function ClaimsSpec({ project, readOnly }: { project: Project; re
     <h3 id={titleId}>Claims Spec</h3>
     {claims.isError && <>
       <ErrorNotice error={claims.error}/>
-      <p>Select Check Again to read the committed spec.</p>
-      <div className="section-actions"><button className="button secondary" onClick={() => void claims.refetch()}>Check Again</button></div>
+      <p>Select Check Claims Again to read the committed spec.</p>
+      <div className="section-actions"><button className="button secondary" onClick={() => void claims.refetch()}>Check Claims Again</button></div>
     </>}
     {!claims.data && !claims.isError && <p role="status">Reading the committed spec…</p>}
     {claims.data && (inSync
@@ -72,7 +72,7 @@ export default function ClaimsSpec({ project, readOnly }: { project: Project; re
       <ErrorNotice error={receipt.error}/>
       {failed && <>
         <ErrorNotice error={failed.error ?? 'Mentat did not finish the Notion check.'}/>
-        <p>Fix the reported error, then select Check Again.</p>
+        <p>Fix the reported error, then select Check Claims Again.</p>
       </>}
       {result && (result.local === 'violation'
         ? <p role="status">{result.detail}</p>
@@ -80,7 +80,7 @@ export default function ClaimsSpec({ project, readOnly }: { project: Project; re
           ? <div><h4>Notion Page Matches</h4><p>No action needed. Publish again after the committed spec changes.</p></div>
           : <div><h4>Notion Page Is Missing or Stale</h4><p>Publish to Notion to write the committed spec to the managed section.</p></div>)}
       <div className="section-actions">
-        <button className="button secondary" disabled={notionOff || !page} onClick={check}>{failed ? 'Check Again' : 'Check Notion'}</button>
+        <button className="button secondary" disabled={notionOff || !page} onClick={check}>{failed ? 'Check Claims Again' : 'Check Notion'}</button>
         <button className="button primary" disabled={notionOff || !page || !inSync} onClick={() => setConfirmPublish(true)}>Publish to Notion</button>
       </div>
     </div>
