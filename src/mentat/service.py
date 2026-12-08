@@ -704,12 +704,10 @@ def campaign_get(state: Path, campaign_id: str) -> dict:
     """The campaign of one approved scope, found by its subject digest in the journal."""
     if not isinstance(campaign_id, str) or re.fullmatch(r"[a-f0-9]{64}", campaign_id) is None:
         raise workspace.WorkspaceError("invalid_request", "campaignId must be 64 lowercase hexadecimal characters")
-    entries = decisions.read(state)
-    entry = _scope_entry(entries, campaign_id)
-    # campaign.status reports the workspace's newest approval, so only that campaign is reported.
-    if entry is None or _approved_entry(entries, entry["subject"]["workspaceId"]) is not entry:
+    entry = _scope_entry(decisions.read(state), campaign_id)
+    if entry is None:
         raise workspace.WorkspaceError("not_found", "Campaign not found")
-    return campaign.status(state, entry["subject"]["workspaceId"])
+    return campaign.status(state, entry["subject"]["workspaceId"], campaign_id)
 
 
 @contextmanager
@@ -876,15 +874,15 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
             # A retry under a new auditId, after a timeout or error, must not start a second audit for this copy.
             if any(audit["status"] in audit_run.ACTIVE for audit in audit_run.list(state, wid)):
                 raise workspace.WorkspaceError("conflict", "An audit is already active for this copy")
-            run, campaign_id = campaign.admit(state, wid, again_of)
-            _campaign_record(state, campaign_id, wid, entry)
-            context = _owner_context(state, campaign_id, aid, run, again_of)
+            run = campaign.admit(state, wid, subject_digest, again_of)
+            _campaign_record(state, subject_digest, wid, entry)
+            context = _owner_context(state, subject_digest, aid, run, again_of)
             owner = _reserve(audits / aid, {
                 "version": 1, "auditId": aid, "workspaceId": wid, "copy": info["copy"], "seconds": seconds,
                 "backend": backend, "costCap": cost_cap, "createdAt": evidence.now(),
                 "approval": {"requestId": entry["requestId"], "entryDigest": entry["digest"],
                              "subjectDigest": subject_digest},
-                "subject": subject, "status": "queued", "campaignId": campaign_id, "run": run,
+                "subject": subject, "status": "queued", "campaignId": subject_digest, "run": run,
                 "againOf": again_of, "ownerContextDigest": digest(context),
             }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock), context)
         try:

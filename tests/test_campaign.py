@@ -94,9 +94,9 @@ def running(state: Path, aid: str):
         os.close(fd)
 
 
-def refused(state: Path, again_of: str | None) -> tuple[str, str]:
+def refused(state: Path, cid: str, again_of: str | None) -> tuple[str, str]:
     with pytest.raises(workspace.WorkspaceError) as caught:
-        campaign.admit(state, WID, again_of)
+        campaign.admit(state, WID, cid, again_of)
     return caught.value.code, str(caught.value)
 
 
@@ -122,7 +122,7 @@ def test_status_matches_the_fixture_examples(world, name, runs):
             if choice is not None:
                 reason = "Map src/engine.rs to this rule's requirement." if choice == "suggest" else ""
                 decide(state, aid, obligation, choice, reason)
-    assert campaign.status(state, WID) == {**FIXTURE[name], "campaignId": cid}
+    assert campaign.status(state, WID, cid) == {**FIXTURE[name], "campaignId": cid}
 
 
 def test_an_open_campaign_carries_its_suggestion_answer_and_reviewed_fas(world):
@@ -135,7 +135,7 @@ def test_an_open_campaign_carries_its_suggestion_answer_and_reviewed_fas(world):
     decide(state, aid, "XCHG-005", "unresolved")
     answer(state, aid, QA, "Yes.")
     carry(state, aid, "c" * 40)
-    assert campaign.status(state, WID) == {**FIXTURE["campaignOpen"], "campaignId": cid}
+    assert campaign.status(state, WID, cid) == {**FIXTURE["campaignOpen"], "campaignId": cid}
 
 
 @pytest.mark.parametrize("exits, last_passes, reason", [
@@ -159,7 +159,7 @@ def test_the_first_stop_rule_that_applies_is_the_one_reported(world, exits, last
              rules=[("XCHG-002", "pass" if passes else "violation")])
         decide(state, aid, "XCHG-002", "approve")
         previous = aid
-    stop = campaign.status(state, WID)["stop"]
+    stop = campaign.status(state, WID, cid)["stop"]
     assert stop == (None if reason is None else {"reason": reason, "detail": details[reason]})
 
 
@@ -168,7 +168,7 @@ def test_run_again_from_the_latest_completed_run_is_run_two(world):
     cid = approve(state)
     seed(state, results, audit(1), cid, 1, exit_code=0, rules=[("XCHG-002", "violation")])
     decide(state, audit(1), "XCHG-002", "approve")
-    assert campaign.admit(state, WID, audit(1)) == (2, cid)
+    assert campaign.admit(state, WID, cid, audit(1)) == 2
 
 
 def test_a_retry_after_a_failed_run_keeps_its_run_number(world):
@@ -177,13 +177,13 @@ def test_a_retry_after_a_failed_run_keeps_its_run_number(world):
     seed(state, results, audit(1), cid, 1, exit_code=0, rules=[("XCHG-002", "violation")])
     decide(state, audit(1), "XCHG-002", "approve")
     seed(state, results, audit(2), cid, 2, status="failed", again_of=audit(1))
-    assert campaign.admit(state, WID, audit(1)) == (2, cid)
+    assert campaign.admit(state, WID, cid, audit(1)) == 2
 
 
 def test_a_plain_start_before_any_run_is_run_one(world):
     state, _ = world
     cid = approve(state)
-    assert campaign.admit(state, WID, None) == (1, cid)
+    assert campaign.admit(state, WID, cid, None) == 1
 
 
 def test_a_new_approval_starts_a_new_campaign_with_no_carry(world):
@@ -192,21 +192,21 @@ def test_a_new_approval_starts_a_new_campaign_with_no_carry(world):
     seed(state, results, audit(1), old, 1, exit_code=0, rules=[("XCHG-002", "pass")])
     decide(state, audit(1), "XCHG-002", "approve")
     new = approve(state, 2)
-    assert campaign.admit(state, WID, None) == (1, new)
-    assert campaign.status(state, WID)["runs"] == []
+    assert campaign.admit(state, WID, new, None) == 1
+    assert campaign.status(state, WID, new)["runs"] == []
 
 
 def test_an_unknown_run_to_run_again_from_is_not_found(world):
     state, _ = world
-    approve(state)
-    assert refused(state, "f" * 32) == ("not_found", "Audit not found")
+    cid = approve(state)
+    assert refused(state, cid, "f" * 32) == ("not_found", "Audit not found")
 
 
 def test_a_run_from_another_workspace_is_refused(world):
     state, results = world
     cid = approve(state)
     seed(state, results, audit(1), cid, 1, exit_code=0, wid=OTHER_WID)
-    assert refused(state, audit(1)) == ("invalid_request", "That audit belongs to another workspace")
+    assert refused(state, cid, audit(1)) == ("invalid_request", "That audit belongs to another workspace")
 
 
 def test_a_run_of_an_earlier_scope_is_refused_as_changed(world):
@@ -214,8 +214,8 @@ def test_a_run_of_an_earlier_scope_is_refused_as_changed(world):
     old = approve(state, 1)
     seed(state, results, audit(1), old, 1, exit_code=0, rules=[("XCHG-002", "pass")])
     decide(state, audit(1), "XCHG-002", "approve")
-    approve(state, 2)
-    assert refused(state, audit(1)) == ("conflict", "The scope changed after that run. Start a new audit.")
+    new = approve(state, 2)
+    assert refused(state, new, audit(1)) == ("conflict", "The scope changed after that run. Start a new audit.")
 
 
 def test_an_active_member_refuses_run_again_and_a_plain_start(world):
@@ -225,8 +225,8 @@ def test_an_active_member_refuses_run_again_and_a_plain_start(world):
     decide(state, audit(1), "XCHG-002", "approve")
     seed(state, results, audit(2), cid, 2, status="running", again_of=audit(1))
     with running(state, audit(2)):
-        assert refused(state, audit(1)) == ("conflict", "An audit is already active for this copy")
-        assert refused(state, None) == ("conflict", "An audit is already active for this copy")
+        assert refused(state, cid, audit(1)) == ("conflict", "An audit is already active for this copy")
+        assert refused(state, cid, None) == ("conflict", "An audit is already active for this copy")
 
 
 def test_a_plain_start_after_results_says_to_use_run_again(world):
@@ -234,7 +234,7 @@ def test_a_plain_start_after_results_says_to_use_run_again(world):
     cid = approve(state)
     seed(state, results, audit(1), cid, 1, exit_code=0, rules=[("XCHG-002", "pass")])
     decide(state, audit(1), "XCHG-002", "approve")
-    assert refused(state, None) == ("conflict", "This scope already has results. Use Run Again.")
+    assert refused(state, cid, None) == ("conflict", "This scope already has results. Use Run Again.")
 
 
 def test_only_the_latest_completed_run_can_be_run_again(world):
@@ -244,7 +244,7 @@ def test_only_the_latest_completed_run_can_be_run_again(world):
     decide(state, audit(1), "XCHG-002", "approve")
     seed(state, results, audit(2), cid, 2, exit_code=0, again_of=audit(1), rules=[("XCHG-002", "violation")])
     decide(state, audit(2), "XCHG-002", "approve")
-    assert refused(state, audit(1)) == ("conflict", "Run Again starts from the latest completed run (run 2).")
+    assert refused(state, cid, audit(1)) == ("conflict", "Run Again starts from the latest completed run (run 2).")
 
 
 def test_undecided_rules_block_run_again_until_each_has_a_decision(world):
@@ -252,7 +252,7 @@ def test_undecided_rules_block_run_again_until_each_has_a_decision(world):
     cid = approve(state)
     seed(state, results, audit(1), cid, 1, exit_code=3, rules=[("XCHG-002", "violation"), ("XCHG-005", "incomplete")])
     decide(state, audit(1), "XCHG-002", "approve")
-    assert refused(state, audit(1)) == ("conflict", "Decide every rule of run 1 before running again.")
+    assert refused(state, cid, audit(1)) == ("conflict", "Decide every rule of run 1 before running again.")
 
 
 def test_a_finished_campaign_refuses_a_fourth_run(world):
@@ -264,14 +264,14 @@ def test_a_finished_campaign_refuses_a_fourth_run(world):
         seed(state, results, aid, cid, number, exit_code=0, again_of=previous, rules=[("XCHG-002", "violation")])
         decide(state, aid, "XCHG-002", "approve")
         previous = aid
-    assert refused(state, audit(3)) == ("conflict", "Campaign finished: Three runs reached.")
+    assert refused(state, cid, audit(3)) == ("conflict", "Campaign finished: Three runs reached.")
 
 
 def test_run_again_with_no_completed_run_is_refused(world):
     state, results = world
     cid = approve(state)
     seed(state, results, audit(1), cid, 1, status="failed")
-    assert refused(state, audit(1)) == ("conflict", "There is no completed run to run again from.")
+    assert refused(state, cid, audit(1)) == ("conflict", "There is no completed run to run again from.")
 
 
 def test_owner_context_of_a_first_run_is_empty(world):

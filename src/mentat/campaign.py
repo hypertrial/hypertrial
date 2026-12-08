@@ -16,15 +16,6 @@ TWO_CUTOFFS = "Two runs in a row stopped at the time limit."
 ACTIVE_MESSAGE = "An audit is already active for this copy"
 
 
-def _approval(entries: list[dict], wid: str) -> dict:
-    """The newest scope.approval of the workspace. Its subject digest names the campaign."""
-    entry = next((entry for entry in reversed(entries) if entry["kind"] == decisions.SCOPE_APPROVAL
-                  and entry["subject"]["workspaceId"] == wid), None)
-    if entry is None:
-        raise workspace.WorkspaceError("not_found", "Campaign not found")
-    return entry
-
-
 def _members(state: Path, wid: str, campaign: str) -> list[dict]:
     """The campaign's audits in run order. A receipt without a campaignId is not a member."""
     found = [item for item in audit_run.list(state, wid) if item.get("campaignId") == campaign]
@@ -78,13 +69,13 @@ def _closed(state: Path, completed: list[dict], latest: dict) -> str | None:
     return None
 
 
-def admit(state: Path, wid: str, again_of: str | None) -> tuple[int, str]:
-    """Admit one more audit of the workspace's approved scope and return (run, campaignId), or raise the refusal.
+def admit(state: Path, wid: str, campaign: str, again_of: str | None) -> int:
+    """Admit one more audit of the campaign and return its run number, or raise the refusal.
 
-    again_of is None for a plain start, or the auditId of the run to run again from. Nothing is written.
+    campaign is the subject digest of the approved scope the audit runs under. again_of is None for a plain start, or
+    the auditId of the run to run again from. Nothing is written.
     """
     entries = decisions.read(state)
-    campaign = _approval(entries, wid)["subjectDigest"]
     members = _members(state, wid, campaign)
     completed = _completed(members)
     if again_of is not None:
@@ -98,7 +89,7 @@ def admit(state: Path, wid: str, again_of: str | None) -> tuple[int, str]:
     if again_of is None:
         if completed:
             raise workspace.WorkspaceError("conflict", "This scope already has results. Use Run Again.")
-        return 1, campaign
+        return 1
     if not completed:
         raise workspace.WorkspaceError("conflict", "There is no completed run to run again from.")
     if completed[-1]["auditId"] != again_of:
@@ -107,7 +98,7 @@ def admit(state: Path, wid: str, again_of: str | None) -> tuple[int, str]:
     closed = _closed(state, completed, _latest_decisions(entries))
     if closed is not None:
         raise workspace.WorkspaceError("conflict", closed)
-    return len(completed) + 1, campaign
+    return len(completed) + 1
 
 
 def owner_context(state: Path, campaign: str, again_of: str) -> dict:
@@ -147,10 +138,9 @@ def owner_context(state: Path, campaign: str, again_of: str) -> dict:
             "answers": answered, "carried": carried}
 
 
-def status(state: Path, wid: str) -> dict:
-    """The workspace's campaign for campaign.get: its runs, the stop rule, and whether Run Again is allowed."""
+def status(state: Path, wid: str, campaign: str) -> dict:
+    """The campaign for campaign.get: its runs, the stop rule, and whether Run Again is allowed."""
     entries = decisions.read(state)
-    campaign = _approval(entries, wid)["subjectDigest"]
     members = _members(state, wid, campaign)
     completed = _completed(members)
     latest = _latest_decisions(entries)

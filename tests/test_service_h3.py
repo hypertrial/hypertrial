@@ -13,6 +13,7 @@ from test_service_s1 import (  # noqa: F401
     AID,
     OTHER,
     TARGET,
+    approve,
     approved,
     child,
     fakes,
@@ -57,6 +58,12 @@ def run_again(state, tmp_path, wid, aid, *, parent=AID, mode="complete", **optio
                                child=child(tmp_path, scope_digest, mode), **options)
 
 
+def approve_moved_scope(state, wid) -> str:
+    """Save a different summary and approve it, which makes a new campaign the workspace's newest."""
+    assert scope.save(state, wid, {**scope.current_form(state, wid), "summary": "Moved on"})["status"] == "saved"
+    return approve(state, wid, "gate-b")["subjectDigest"]
+
+
 def owner_context(state, aid) -> tuple[bytes, dict]:
     raw = (state / "audits" / aid / "owner-context.json").read_bytes()
     return raw, json.loads(raw)
@@ -77,6 +84,19 @@ def test_the_first_run_writes_its_owner_context_and_campaign_record(tmp_path):
     record = evidence.read_json(state / "campaigns" / cid / "campaign.json")
     assert record["campaignId"] == cid and record["workspaceId"] == wid and record["cap"] == 3
     assert record["approval"] == {"requestId": "gate-a", "entryDigest": entry["digest"], "subjectDigest": cid}
+
+
+def test_a_receipt_names_its_own_approvals_campaign_after_the_scope_moves_on(tmp_path, monkeypatch):
+    state, wid, _, first = approved(tmp_path)
+    first_subject = scope.approval_subject(state, wid)
+    approve_moved_scope(state, wid)
+    # A save-back commits a new revision, so the current subject is pinned to the first approval's subject here.
+    monkeypatch.setattr(scope, "approval_subject", lambda state, wid: first_subject)
+
+    start(state, wid, AID, tmp_path)
+    wait_terminal(state, AID)  # the child checks the scope again and refuses the pinned subject; the receipt is under test
+    receipt = evidence.read_json(state / "audits" / AID / "receipt.json")
+    assert receipt["campaignId"] == receipt["approval"]["subjectDigest"] == first["subjectDigest"]
 
 
 def test_run_again_carries_the_owner_context_and_an_answer_stands_across_runs(tmp_path):
@@ -207,6 +227,11 @@ def test_campaign_get_reports_the_campaign_of_an_approved_scope(completed):
     result = service.campaign_get(state, cid)
     assert (result["campaignId"], result["workspaceId"], result["cap"]) == (cid, wid, 3)
     assert [run["auditId"] for run in result["runs"]] == [AID]
+    newer = approve_moved_scope(state, wid)
+    assert service.campaign_get(state, newer)["runs"] == []
+    older = service.campaign_get(state, cid)
+    assert (older["campaignId"], older["workspaceId"]) == (cid, wid)
+    assert [run["auditId"] for run in older["runs"]] == [AID]
     with pytest.raises(workspace.WorkspaceError, match="Campaign not found") as unknown:
         service.campaign_get(state, "0" * 64)
     assert unknown.value.code == "not_found"
