@@ -72,6 +72,15 @@ def read(item: Item) -> str | None:
     return result.stdout.rstrip("\n") or None
 
 
+def present(item: Item) -> bool:
+    """Whether the item exists. find without -w never prints the secret."""
+    result = _run(["find-generic-password", "-s", item.service, "-a", item.account])
+    if result.returncode == _NOT_FOUND:
+        return False
+    _checked(result)
+    return True
+
+
 def status(item: Item) -> dict[str, Any]:
     """Report presence, source and the last 4 characters for diagnostics and Duke; the secret is never returned."""
     try:

@@ -95,7 +95,7 @@ def test_unknown_write_result_is_read_back_before_retry(monkeypatch):
 
 def test_notion_round_trip_inline_code(monkeypatch):
     body = notion._body(CLAIMS).replace("`check.id`", "<code>check.id</code>")
-    contents = f"Source commit: <code>{BASE}</code> · 1 claims\n\n{body}\n\n{notion._END}"
+    contents = f"Source commit: <code>{BASE}</code> · 1 claim\n\n{body}\n\n{notion._END}"
     monkeypatch.setattr(notion, "_request", lambda page_id, **_: contents)
     assert notion.notion_claims(PAGE, CLAIMS, BASE, token=TOKEN, publish=True)
 
@@ -702,6 +702,31 @@ def test_fake_notion_failures_never_expose_the_token(fake_notion, status, body):
         notion.notion_claims(PAGE, CLAIMS, BASE, token=TOKEN)
     assert TOKEN not in f"{caught.value!r}{caught.value.__context__!r}"
     assert fake_notion.requests[0]["authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(401, "set it again in Setup"), (429, "rate limiting requests; retry later")],
+)
+def test_token_rejection_and_rate_limit_have_their_own_messages(fake_notion, status, message):
+    fake_notion.reply_next(status, b'{"object": "error"}')
+    with pytest.raises(ValueError, match=message) as caught:
+        notion.notion_claims(PAGE, CLAIMS, BASE, token=TOKEN)
+    assert TOKEN not in f"{caught.value!r}{caught.value.__context__!r}"
+
+
+def test_stale_source_commit_is_drift_until_publish_repairs_it(fake_notion):
+    fake_notion.pages[PAGE] = f"Unrelated\n\n---\n\n{notion._START}\n\n{notion._END}\n\nNotes\n\n---"
+    assert notion.notion_claims(PAGE, CLAIMS, BASE, token=TOKEN, publish=True)
+    current = "c" * 40
+    fake_notion.requests.clear()
+    assert not notion.notion_claims(PAGE, CLAIMS, current, token=TOKEN)
+    assert notion.notion_claims(PAGE, CLAIMS, current, token=TOKEN, publish=True)
+    assert notion.notion_claims(PAGE, CLAIMS, current, token=TOKEN)
+    assert [request["method"] for request in fake_notion.requests] == ["GET", "GET", "PATCH", "GET", "GET"]
+    assert f"Source commit: `{current}` · 1 claim\n" in fake_notion.pages[PAGE]
+    assert BASE not in fake_notion.pages[PAGE]
+    assert "Notes\n\n---" in fake_notion.pages[PAGE]
 
 
 def test_refused_connection_never_exposes_the_token(monkeypatch):

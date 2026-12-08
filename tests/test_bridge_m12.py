@@ -147,6 +147,30 @@ def test_an_operation_binds_its_scope_and_replays_only_with_the_same_binding(
     assert len(fake_notion.requests) == requests
 
 
+def test_a_replay_returns_its_receipt_after_the_token_is_cleared(
+    state, repos, keychain_fake, fake_notion, api
+):
+    repo, _, base = repos
+    set_token(api)
+    fake_notion.pages[PAGE] = SEED
+    assert api.call("claims.check", params(repo, base, operation_id="replay-1")) == {
+        "operationId": "replay-1"
+    }
+    wait_operation(api, "replay-1")
+    assert api.call("settings.clearNotionToken", {}) == EXAMPLES["notionTokenCleared"]
+    requests = len(fake_notion.requests)
+
+    assert api.call("claims.check", params(repo, base, operation_id="replay-1")) == {
+        "operationId": "replay-1"
+    }
+    assert refused(state, "claims.check", params(repo, base, OTHER_PAGE, "replay-1"))["code"] == "invalid_request"
+    assert refused(state, "claims.check", params(repo, base, operation_id="fresh-1")) == {
+        "code": "invalid_request",
+        "message": UNSET,
+    }
+    assert len(fake_notion.requests) == requests
+
+
 @pytest.mark.parametrize("method", ["claims.check", "claims.publish"])
 @pytest.mark.parametrize(
     "overrides, message",

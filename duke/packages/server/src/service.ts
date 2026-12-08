@@ -45,8 +45,6 @@ const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Decis
 type VerificationIntent = { queueId?: string; priorStatus?: Task['status']; proofCampaigns?: string[] };
 const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running','waiting','capturing','verifying'].includes(task.status) || quarantined;
 const execReadiness = promisify(execFile);
-// The Claims Spec page the Owner last checked or published. It is not secret.
-type ClaimsProject = Project & { claimsPage?: string };
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; codex?: typeof CodexClient; bridge?: MentatBridge }
 // The autonomy notification with its repository replaced by the project it belongs to.
@@ -266,7 +264,7 @@ export class DukeService {
   scopeDryRun(workspaceId: string) { return this.startOperation('scope.dryRun', { operationId: randomUUID(), workspaceId }); }
   // Claims kinds are not runner operations, so Mentat does not exclude them. The page is saved only after Mentat accepts the start.
   async claimsRender(projectId: string) {
-    const project = this.project(projectId) as ClaimsProject;
+    const project = this.project(projectId);
     const result = validateBridgeResult('claims.render', await this.bridge.call('claims.render', { repo: project.path, base: project.baseRevision }));
     return { ...result, page: project.claimsPage ?? null };
   }

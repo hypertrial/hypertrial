@@ -14,6 +14,7 @@ from pathlib import Path
 from . import (
     audit_run,
     autonomy_run,
+    claims_notion,
     colima,
     decision,
     decisions,
@@ -469,7 +470,7 @@ class Bridge:
         if kind in _CLAIMS_KINDS:
             repo = _path(params, "repo")
             base = verify_revision(repo, _string(params, "base", maximum=64))
-            page = service.claims_notion_preflight(_string(params, "notion", maximum=2048))
+            page = claims_notion.page_id(_string(params, "notion", maximum=2048))
             return None, {"kind": kind, "state": str(state), "repo": str(repo), "base": base, "pageId": page}
         if kind == "runner.start":
             if type(params.get("recreate", False)) is not bool:
@@ -508,6 +509,8 @@ class Bridge:
     def operation_start(self, params, kind):
         operation_id, state, directory = self.operation_path(params)
         project, binding = self.operation_scope(kind, params, state)
+        if kind in _CLAIMS_KINDS and not directory.exists():  # a replay returns its receipt without the token
+            service.claims_notion_preflight(binding["pageId"])
         evidence.durable_directory(directory.parent)
         with (directory.parent / ".reservation.lock").open("a+b") as reservation:
             fcntl.flock(reservation, fcntl.LOCK_EX)

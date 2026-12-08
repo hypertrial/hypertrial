@@ -13,9 +13,7 @@ runner = CliRunner()
 TOKEN = "ntn_0123456789abcdefABCDEFQ7vX"  # its last four are Q7vX
 PAGE = "3a1f0c5e-9b7d-4e2a-8f6c-1b0d9e8a7f65"
 SEED = f"Unrelated content\n\n---\n\n{claims_notion._START}\n\n{claims_notion._END}\n\nOther notes\n\n---"
-LOCAL_STALE = (
-    "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it."
-)
+LOCAL_STALE = "missing or stale .mentat/claims.md; run mentat claims render"
 
 
 @pytest.fixture

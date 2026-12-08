@@ -65,6 +65,18 @@ test('a committed spec that is out of date says so, and names the next action wi
   await expect(button(view, 'Publish to Notion')).toBeDisabled();
 });
 
+test('a committed spec that is stale still shows Out of Date when the contract reports an error', async ({ page }) => {
+  await mockClaims(page, {
+    claims: claimsWith({ inSync: false }),
+    contract: { status: 'error', claims: [], detail: 'stale .mentat/claims.md; run mentat claims render and commit it.' },
+  });
+  await page.goto(contractPath);
+  const view = claimsView(page);
+  await expect(heading(view, 'Claims Spec Out of Date')).toBeVisible();
+  await expect(view).toContainText('Run mentat claims render in the repository and commit it.');
+  await expect(button(view, 'Publish to Notion')).toBeDisabled();
+});
+
 test('a committed spec in sync shows its claim count and a Preview, and Publish is enabled for the saved page', async ({ page }) => {
   await mockClaims(page);
   await page.goto(contractPath);

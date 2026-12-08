@@ -1672,7 +1672,7 @@ def notion_token_status() -> dict:
 
 
 _NOTION_UNSET = "Set the Notion token in Setup"
-_LOCAL_STALE = "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it."
+_LOCAL_STALE = "missing or stale .mentat/claims.md; run mentat claims render"
 
 
 def claims_render(repo: Path, base: str) -> dict:
@@ -1694,10 +1694,11 @@ def claims_notion_preflight(page: str) -> str:
         target = claims_notion.page_id(page)
     except ValueError as exc:
         raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
-    status = keychain.status(keychain.NOTION)  # presence only: the token is not returned
-    if "error" in status:
-        raise workspace.WorkspaceError("internal", status["error"])
-    if not status["present"]:
+    try:
+        present = keychain.present(keychain.NOTION)
+    except keychain.KeychainError as exc:
+        raise workspace.WorkspaceError("internal", str(exc)) from exc
+    if not present:
         raise workspace.WorkspaceError("invalid_request", _NOTION_UNSET)
     return target
 

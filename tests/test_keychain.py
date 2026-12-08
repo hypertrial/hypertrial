@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from mentat import keychain
+from mentat import claims_notion, keychain
 
 KEY = "sk-test-1234567890abcdef"
 NEW_KEY = "sk-test-replaced-0987654321"
@@ -150,3 +150,8 @@ def test_the_guard_keeps_the_real_keychain_out_of_reach():
     assert keychain.SECURITY != "/usr/bin/security"
     with pytest.raises(keychain.KeychainError):
         keychain.read(keychain.OPENAI)
+
+
+def test_conftest_guard(tmp_path):
+    assert keychain.SECURITY == str(tmp_path / "absent-security")
+    assert claims_notion.API == "http://127.0.0.1:9/v1"

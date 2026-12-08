@@ -1364,7 +1364,7 @@ Params are strict. `base` on every `claims.*` method must match `^([0-9a-f]{40}|
 {local: "pass"|"violation", notion: "pass"|"violation"|null, pageId, detail}
 ```
 - `pageId` is the normalized page ID, a UUID.
-- `detail` is "Notion Claims Spec is in sync" or "Notion Claims Spec is missing or stale" when Notion was checked. It is "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it." when `local` is `violation`.
+- `detail` is "Notion Claims Spec is in sync" or "Notion Claims Spec is missing or stale" when Notion was checked. It is "missing or stale .mentat/claims.md; run mentat claims render" when `local` is `violation`.
 - When `local` is `violation`, Notion is not contacted and `notion` is `null`.
 - `claims.publish` writes only when `local` is `pass` and Notion is stale. It reads the page back and returns `notion:"pass"`. A page already in sync is left unchanged.
 - Notion failures complete the operation as `failed`, with the existing sanitized messages (for example "Notion API returned HTTP 404; check page access or retry later"). These messages never contain the token.

@@ -308,7 +308,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
    evidence: projectHref(project.id, 'assurance', selectedTask, fixture),
    scope: '#project-exact-scope',
   }}/>
-  {dockerScope && <ClaimsSpec project={project} readOnly={readOnly}/>}
+  {!fixture && contract.status !== 'unconfigured' && <ClaimsSpec project={project} readOnly={readOnly}/>}
   <details className="console-disclosure" id="project-exact-scope">
    <summary>Exact Scope</summary>
    <dl className="review-scope">

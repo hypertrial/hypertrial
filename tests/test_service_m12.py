@@ -12,9 +12,7 @@ pytest_plugins = ["test_project", "fake_notion"]
 PAGE = "41afbf15-6f89-80a5-854a-c5fc7b82e923"
 TOKEN = "ntn_0123456789abcdefABCDEF0123456789"
 SEED = f"Unrelated content\n\n---\n\n{claims_notion._START}\n\n{claims_notion._END}\n\nOther notes\n\n---"
-LOCAL_STALE = (
-    "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it."
-)
+LOCAL_STALE = "missing or stale .mentat/claims.md; run mentat claims render"
 UNSET = "Set the Notion token in Setup"
 
 
@@ -80,6 +78,18 @@ def test_notion_check_needs_a_base(spec_repo, fake_security):
     with pytest.raises(WorkspaceError, match="require --base") as caught:
         service.claims_sync(repo, None, PAGE, publish=False)
     assert caught.value.code == "invalid_request"
+
+
+def test_stale_committed_copy_names_the_render_fix(spec_repo):
+    repo, _ = spec_repo
+    (repo / ".mentat/claims.md").write_text("stale\n")
+    base = commit(repo, "stale claims")
+    assert service.claims_sync(repo, base, None, publish=False) == {
+        "local": "violation",
+        "notion": None,
+        "pageId": None,
+        "detail": LOCAL_STALE,
+    }
 
 
 def test_stale_local_copy_never_contacts_notion(project_repo, fake_security, fake_notion):
@@ -164,7 +174,7 @@ def test_notion_failure_message_never_carries_the_token(spec_repo, fake_security
     service.set_secret("notion", TOKEN)
     fake_notion.pages[PAGE] = SEED
     fake_notion.reply_next(401)
-    with pytest.raises(ValueError, match="HTTP 401") as caught:
+    with pytest.raises(ValueError, match="set it again in Setup") as caught:
         service.claims_sync(repo, base, PAGE, publish=False)
     assert TOKEN not in str(caught.value)
 
@@ -184,6 +194,14 @@ def test_notion_preflight_refuses_a_bad_page_and_an_unset_token(fake_security):
     with pytest.raises(WorkspaceError, match=UNSET) as unset:
         service.claims_notion_preflight(PAGE)
     assert unset.value.code == "invalid_request"
+
+
+def test_notion_preflight_checks_presence_without_reading_the_token(fake_security):
+    service.set_secret("notion", TOKEN)
+    fake_security.write_text("")
+    service.claims_notion_preflight(PAGE)
+    calls = [json.loads(line)["argv"] for line in fake_security.read_text().splitlines()]
+    assert calls == [["find-generic-password", "-s", "org.hypertrial.mentat.notion", "-a", "token"]]
 
 
 def test_notion_preflight_reports_a_keychain_failure_as_internal(fake_security, monkeypatch):

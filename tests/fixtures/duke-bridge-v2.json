@@ -1530,7 +1530,7 @@
       "local": "violation",
       "notion": null,
       "pageId": "3a1f0c5e-9b7d-4e2a-8f6c-1b0d9e8a7f65",
-      "detail": "The committed .mentat/claims.md is missing or stale; run mentat claims render and commit it."
+      "detail": "missing or stale .mentat/claims.md; run mentat claims render"
     },
     "claimsTokenUnsetError": {
       "id": 64,
