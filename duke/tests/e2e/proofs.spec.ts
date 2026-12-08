@@ -90,6 +90,11 @@ test('the prepare form names what is missing before a campaign can be prepared',
   await expect(proofs(page).getByText('Enter the candidate revision to prepare.', { exact: true })).toBeVisible();
   await page.getByLabel('Candidate Revision').fill(revision);
   await expect(button(page, 'Prepare Campaign')).toBeEnabled();
+  // A target is one row: a normal-size checkbox beside its ID.
+  const target = await page.getByRole('checkbox', { name: capacityTarget, exact: true }).boundingBox();
+  const row = await proofs(page).locator('label.check-label', { hasText: capacityTarget }).boundingBox();
+  expect(target!.width).toBeLessThan(32);
+  expect(row!.height).toBeLessThan(40);
   await page.getByRole('checkbox', { name: capacityTarget, exact: true }).uncheck();
   await page.getByRole('checkbox', { name: feeTarget, exact: true }).uncheck();
   await expect(proofs(page).getByText('Choose at least one target.', { exact: true })).toBeVisible();
