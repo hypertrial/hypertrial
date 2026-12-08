@@ -32,7 +32,7 @@ from .project_formal import LEAN_NAME_PATTERN
 
 CHECKS_PREFIX = "{checks}/"
 # Presentation modules stay out of the verifier digest, and only cli may import them.
-PRESENTATION_MODULES = ("claims_notion", "openspec")
+PRESENTATION_MODULES = ("claims_notion",)
 # Every other module directly under src/mentat must be listed here; tests enforce this.
 VERIFIER_MODULES = (
     "__init__",
@@ -97,6 +97,7 @@ VERIFIER_MODULES = (
     "scope_dry_run",
     "worker_docker",
     "workspace",
+    "openspec",
     "service",
     "source_verify",
     "spec_review",

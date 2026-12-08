@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import typer
 
-from mentat import colima, evidence, gitio
+from mentat import colima, decisions, evidence, gitio, service
 from mentat.command import emit, error, finish, operator_confirm
 
 from . import docker_runtime, model_evidence
@@ -109,18 +109,21 @@ def approve_spec(ctx: typer.Context, digest: str) -> None:
         if digest != fingerprint:
             raise ValueError("Approval must name the digest displayed by spec check")
         load_cases(PACK / "public.json", spec)
-        state = evidence.state_directory(ctx.obj["state"])
-        checks = run_formal(spec, PACK / "lean")
-        if evidence.status(checks) != "pass":
-            raise ValueError("Required formal checks must pass before approval")
         typer.echo(evidence.json_bytes(spec.as_dict()).decode().rstrip())
+        subject = model_evidence.approval_subject(ctx.obj["spec"])
         operator_confirm(f"Approve contract {fingerprint} for verification?")
-        if model_evidence.pack_digest(load_spec(ctx.obj["spec"])) != fingerprint:
-            raise ValueError("Contract changed during approval")
-        evidence.write_record(
-            state / "approval.json",
-            evidence.json_bytes({"contract_digest": fingerprint, "approved_at": evidence.now()}),
+        state = evidence.state_directory(ctx.obj["state"])
+        request = uuid4().hex
+        review = service.prepare(
+            state,
+            None,
+            decisions.POLARIS_APPROVAL,
+            request_id=request,
+            target={"spec": str(ctx.obj["spec"])},
         )
+        if review["subject"] != subject:
+            raise ValueError("Contract changed during approval")
+        service.commit(state, review["token"], request, actor="cli_tty")
         emit({"status": "pass", "contract_digest": fingerprint}, False)
     except (OSError, ValueError, KeyError) as exc:
         error(exc, False)
@@ -334,37 +337,23 @@ def evaluate(
 def accept(ctx: typer.Context, run_id: str) -> None:
     try:
         state = evidence.state_directory(ctx.obj["state"])
-        _, fingerprint = contract_inputs(ctx)
-        model_evidence.approval(state, fingerprint)
-        _, record = evidence.read_run(state, run_id)
-        if (
-            record.get("kind") != "verification"
-            or record["status"] != "pass"
-            or record["contract_digest"] != fingerprint
-        ):
-            raise ValueError(
-                "Only a complete passing run under the current contract can be accepted"
-            )
-        receipt = (state / "receipts" / run_id).read_text()
-        operator_confirm(f"Accept candidate {record['revision']} from run {run_id}?")
-        if contract_inputs(ctx)[1] != fingerprint:
-            raise ValueError("Contract changed during acceptance")
-        evidence.read_run(state, run_id)
-        if (state / "receipts" / run_id).read_text() != receipt:
-            raise ValueError("Evidence changed during acceptance")
-        model_evidence.approval(state, fingerprint)
-        evidence.write_record(
-            state / "acceptances" / f"{run_id}.json",
-            evidence.json_bytes(
-                {
-                    "run_id": run_id,
-                    "manifest_digest": receipt,
-                    "revision": record["revision"],
-                    "contract_digest": fingerprint,
-                    "accepted_at": evidence.now(),
-                }
-            ),
+        spec, _ = contract_inputs(ctx)
+        typer.echo(evidence.json_bytes(spec.as_dict()).decode().rstrip())
+        subject = model_evidence.acceptance_subject(
+            state, ctx.obj["spec"], run_id, decisions.read(state)
         )
+        operator_confirm(f"Accept candidate {subject['revision']} from run {run_id}?")
+        request = uuid4().hex
+        review = service.prepare(
+            state,
+            None,
+            decisions.POLARIS_ACCEPTANCE,
+            request_id=request,
+            target={"spec": str(ctx.obj["spec"]), "runId": run_id},
+        )
+        if review["subject"] != subject:
+            raise ValueError("Contract or evidence changed during acceptance")
+        service.commit(state, review["token"], request, actor="cli_tty")
         emit({"status": "pass", "run_id": run_id}, False)
     except (OSError, ValueError, KeyError) as exc:
         error(exc, False)

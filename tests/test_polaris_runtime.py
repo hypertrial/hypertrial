@@ -545,38 +545,38 @@ def test_evaluation_does_not_expose_native_diagnostic_or_held_out_content(
 
 
 def test_polaris_decisions_require_an_operator_and_record_no_agent_source(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+    from mentat import decision_store, decisions, evidence
+    from mentat.showcases.polaris import cli, model_evidence
 
-    from mentat import evidence
-    from mentat.showcases.polaris import cli
-
+    monkeypatch.setattr("mentat.showcases.polaris.formal.run_formal", lambda *_: [{"status": "pass"}])
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
-    digest = "a" * 64
-    spec = SimpleNamespace(as_dict=lambda: {})
-    monkeypatch.setattr(cli, "contract_inputs", lambda _: (spec, digest))
-    monkeypatch.setattr(cli, "load_spec", lambda _: spec)
-    monkeypatch.setattr(cli.model_evidence, "pack_digest", lambda _: digest)
-    monkeypatch.setattr(cli, "load_cases", lambda *_: None)
-    monkeypatch.setattr(cli, "run_formal", lambda *_: [{"status": "pass"}])
+    digest = model_evidence.pack_digest(load_spec(PACK / "contract.json"))
     runner = CliRunner()
     prefix = ["--state", str(state_dir), "showcase", "polaris"]
-    assert runner.invoke(app, prefix + ["spec", "approve", digest, "--trusted-chat-approval"]).exit_code == 2
-    assert runner.invoke(app, prefix + ["spec", "approve", digest]).exit_code != 0
-    assert not (state_dir / "approval.json").exists()
+    assert runner.invoke(app, prefix + ["spec", "approve", digest]).exit_code != 0  # no terminal
+    assert decisions.read(state_dir) == [] and decision_store.pending_count(state_dir) == 0
     monkeypatch.setattr(cli, "operator_confirm", lambda _: None)
     assert runner.invoke(app, prefix + ["spec", "approve", "bad"]).exit_code != 0
     result = runner.invoke(app, prefix + ["spec", "approve", digest])
     assert result.exit_code == 0, result.output
-    assert "decision_source" not in evidence.read_json(state_dir / "approval.json")
-    run_id = "b" * 32
-    evidence.save_run(state_dir, {"run_id": run_id, "kind": "verification", "status": "pass",
-                      "revision": "c" * 40, "contract_digest": digest, "reproduce": "example"}, {})
-    result = runner.invoke(app, prefix + ["accept", run_id])
+    assert not (state_dir / "approval.json").exists()
+    [approval] = decisions.read(state_dir)
+    assert (approval["kind"], approval["actor"]) == (decisions.POLARIS_APPROVAL, "cli_tty")
+    assert "decision_source" not in approval
+    good, tampered = "b" * 32, "d" * 32
+    for run_id in (good, tampered):
+        evidence.save_run(state_dir, {"run_id": run_id, "kind": "verification", "status": "pass",
+                          "revision": "c" * 40, "contract_digest": digest, "reproduce": "example",
+                          "approval": model_evidence.approval(state_dir, digest)}, {})
+    (state_dir / "runs" / tampered / "manifest.json").write_text("tampered")
+    assert runner.invoke(app, prefix + ["accept", tampered]).exit_code != 0
+    result = runner.invoke(app, prefix + ["accept", good])
     assert result.exit_code == 0, result.output
-    assert "decision_source" not in evidence.read_json(state_dir / "acceptances" / f"{run_id}.json")
-    (state_dir / "runs" / run_id / "manifest.json").write_text("tampered")
-    assert runner.invoke(app, prefix + ["accept", run_id]).exit_code != 0
+    assert not (state_dir / "acceptances").exists()
+    acceptance = decisions.read(state_dir)[-1]
+    assert (acceptance["kind"], acceptance["actor"]) == (decisions.POLARIS_ACCEPTANCE, "cli_tty")
+    assert "decision_source" not in acceptance
 
 
 @pytest.mark.parametrize(
