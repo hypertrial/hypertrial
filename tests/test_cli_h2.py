@@ -7,6 +7,7 @@ test. The Keychain is a fake security binary that logs argv and stdin apart. The
 
 import fcntl
 import json
+import os
 import sys
 import threading
 import time
@@ -22,11 +23,14 @@ from mentat import (
     cli,
     image,
     keychain,
+    local_command,
+    reaper,
     runqueue,
     service,
     verification,
     worker_docker,
 )
+from mentat.autonomy_runtime import Cancellable
 from mentat.bridge import Bridge
 from mentat.cli import app
 
@@ -115,6 +119,38 @@ def keychain_fake(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_SECURITY_LOG", str(log))
     monkeypatch.setattr(keychain, "SECURITY", str(wrapper))
     return store, log
+
+
+def test_bare_analysis_holds_a_queue_ticket_while_it_runs(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    seen = []
+
+    def run(state, **kwargs):
+        seen.append([(entry["kind"], entry["running"]) for entry in runqueue.entries()])
+        return 0
+
+    monkeypatch.setattr(local_command, "run", run)
+    assert invoke(state).exit_code == 0 and invoke(state, "check").exit_code == 0
+    assert seen == [[("audit", True)], [("audit", True)]]
+    assert runqueue.entries() == []
+
+
+def test_queue_turn_runs_a_reaper_for_the_block_and_finishes_it_on_a_clean_exit(tmp_path, monkeypatch):
+    events = []
+
+    class Guard:
+        def track(self, message):
+            events.append(("track", message))
+
+        def finish(self):
+            events.append("finish")
+
+    monkeypatch.setattr(reaper, "start", lambda pid: events.append(("start", pid)) or Guard())
+    with autonomy_cli.queue_turn("audit", "mentat check", tmp_path, "/repo"):
+        assert Cancellable.tracker is not None
+        Cancellable.tracker("+7")
+    assert Cancellable.tracker is None
+    assert events == [("start", os.getpid()), ("track", "+7"), "finish"]
 
 
 def invoke(state: Path, *args: str, **kwargs):

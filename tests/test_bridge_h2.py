@@ -8,6 +8,7 @@ is a fake security binary. The S1 helpers and fixtures come from test_bridge_s1.
 import fcntl
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -114,11 +115,45 @@ def test_api_key_is_set_reported_and_cleared_without_being_echoed(state, quiet, 
     assert bridge.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
 
 
-def test_a_keychain_failure_is_internal_and_reports_the_key_unset(state, quiet, fake_security, monkeypatch):
+def test_a_keychain_failure_is_internal_and_reports_the_key_unset_with_its_error(state, quiet, fake_security, monkeypatch):
     monkeypatch.setattr(keychain, "SECURITY", "/nonexistent/security")
     assert refused(state, "settings.setApiKey", {"key": KEY})["code"] == "internal"
     assert refused(state, "settings.clearApiKey", {})["code"] == "internal"
-    assert Bridge(state).call("system.status", {})["apiKey"] == {"set": False, "last4": None}
+    assert Bridge(state).call("system.status", {})["apiKey"] == {
+        "set": False, "last4": None, "error": "macOS Keychain access failed (FileNotFoundError)"}
+
+
+def test_watcher_skips_a_bad_audit_receipt_and_still_pushes_the_others(state, monkeypatch):
+    bad, good = "b" * 32, AID
+    audit = {"auditId": good, "workspaceId": "w", "status": "running", "progressBytes": 0, "logBytes": 0}
+
+    def status(state, aid):
+        if aid == bad:
+            raise ValueError("receipt is unreadable")
+        return dict(audit)
+
+    monkeypatch.setattr(audit_run, "active", lambda state: [bad, good])
+    monkeypatch.setattr(audit_run, "status", status)
+    monkeypatch.setattr(service, "queue_list", lambda state: {"entries": []})
+    pushed = []
+    watcher = AuditWatcher(Bridge(state), pushed.append)
+    watcher.tick()
+    assert pushed == [{"method": "audit.updated", "params": audit}]
+    monkeypatch.setattr(service, "queue_list", lambda state: (_ for _ in ()).throw(OSError("queue unreadable")))
+    watcher.tick()  # a failing section does not raise out of the tick
+
+
+def test_system_status_reads_the_keychain_once_and_settings_keep_it_current(state, quiet, fake_security, monkeypatch):
+    reads = []
+    real_key_status = keychain.key_status
+    monkeypatch.setattr(keychain, "key_status", lambda: reads.append(1) or real_key_status())
+    bridge = Bridge(state)
+    assert bridge.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
+    assert bridge.call("settings.setApiKey", {"key": KEY}) == {"set": True, "last4": "0001"}
+    assert bridge.call("system.status", {})["apiKey"] == {"set": True, "last4": "0001"}
+    assert bridge.call("settings.clearApiKey", {}) == {"set": False, "last4": None}
+    assert bridge.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
+    assert len(reads) == 1
 
 
 def test_queue_list_marks_this_state_local_and_hides_a_foreign_ticket(state, quiet, tmp_path):
@@ -134,6 +169,29 @@ def test_queue_list_marks_this_state_local_and_hides_a_foreign_ticket(state, qui
         local.close()
         foreign.close()
     assert Bridge(state).call("queue.list", {}) == {"entries": []}
+
+
+def test_a_verification_cancelled_before_its_turn_settles_as_canceled(state, repo, tmp_path):
+    blocker = ticket(tmp_path, state, ref=AID)
+    bridge = Bridge(state)
+    directory = bridge.state_directory() / "bridge-operations" / "verify-1"
+    directory.mkdir(parents=True)
+    (directory / "cancel").touch()
+    owner = (directory / "owner.lock").open("x+b")
+    fcntl.flock(owner, fcntl.LOCK_EX)
+    state_text = str(Path(state).resolve())
+    scope = {"kind": "verification", "state": state_text, "repo": str(repo), "base": "a" * 40, "revision": "b" * 40}
+    seq = runqueue.enqueue("verification", "verify-1", Path(state).resolve(), str(repo), directory / "owner.lock")
+    receipt = {"operationId": "verify-1", "kind": "verification", "scope": scope, "status": "running", "queueSeq": seq}
+    (directory / "receipt.json").write_text(json.dumps(receipt))
+    gate = threading.Event()
+    gate.set()
+    bridge.notification_gates[(state_text, "verify-1")] = gate
+    try:
+        bridge.operation_run(directory, receipt, None, owner)
+    finally:
+        blocker.close()
+    assert json.loads((directory / "receipt.json").read_text())["status"] == "canceled"
 
 
 def test_a_verification_waiting_behind_the_queue_reports_its_position(state, repo, tmp_path):

@@ -121,6 +121,14 @@ def test_reaped_group_is_not_killed_when_the_owner_dies(docker_log: Path) -> Non
             os.kill(group, signal.SIGKILL)
 
 
+def test_finish_is_idempotent_and_track_refuses_after_it() -> None:
+    handle = reaper.start(os.getpid())
+    handle.finish()
+    with pytest.raises(OSError):
+        handle.track("+1")
+    handle.finish()
+
+
 def test_clean_finish_kills_nothing_and_removes_no_containers(docker_log: Path) -> None:
     handle = reaper.start(os.getpid())
     untracked = subprocess.Popen(["sleep", "600"], start_new_session=True)

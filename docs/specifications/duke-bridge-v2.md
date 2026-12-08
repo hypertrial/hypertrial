@@ -546,18 +546,19 @@ This amendment adds the runner queue, reattach, the `responses` backend, the Key
 **Keychain.** The API key is a generic password, service `org.hypertrial.mentat.openai`, account `api-key`. It is the only key source. The environment and dotfile sources are removed, but Codex's own environment scrub stays.
 - Every access goes through `/usr/bin/security`. The secret enters only on stdin. Set runs `security -i` with `add-generic-password -U -s … -a … -w <key>`. Read runs `find-generic-password -s … -a … -w`. Clear runs `delete-generic-password -s … -a …`.
 - The accepted format is `sk-[A-Za-z0-9_-]{20,200}`. The key never appears in argv, in an error, in a log or in SQLite.
-- A `security` failure other than "not found" is `internal`.
+- A set reads the key back and requires it to equal the new key. A clear requires the key to be absent. Any `security:` diagnostic on stderr is a failure, even when the exit code is 0. A failure other than "not found" is `internal`.
 
 **Backends and caps.**
 - `backend` is required and is `codex` or `responses`.
 - Both backends: `seconds` is 60–3600, default 1800.
 - `responses` only: `costCap` is in dollars, 0.50–50, default 2.00. On `codex`, `costCap` is refused with `invalid_request`.
-- Preflight: on `codex`, `codex_status().ready` must be true. On `responses`, a key must be set; otherwise `invalid_request` with "Set the OpenAI API key in Setup".
+- Preflight: on `codex`, `codex_status().ready` must be true. On `responses`, a key must be set; otherwise `invalid_request` with "Set the OpenAI API key in Setup". The key check runs before the runner guard, so a Keychain read never holds the runner.
+- Each in-flight call on `responses` holds a reservation of $0.50 (a shortcut, see `local_command`), and a call starts only when its reservation fits under the cap beside settled spend and the other reservations. Spend therefore stays within the cap when each call costs no more than its reservation.
 - Usage: on `responses`, `tokens` is null and `spent` and `cap` are numbers. On `codex`, `spent` and `cap` are null.
 
 **Process model.**
 - `runqueue.py` (no journal imports) provides `enqueue(kind, ref, state, label, owner) -> seq`, `turn(seq, cancelled)`, `entries()` and `position(seq)`.
-- `turn` is a context manager. It polls every 0.2 s, takes `runner.lock` only at the head, writes `startedAt` into the ticket and, on exit, unlinks the ticket and then releases the lock. It raises `Canceled` when `cancelled()` is true.
+- `turn` is a context manager. It polls every 0.2 s, takes `runner.lock` only at the head, writes `startedAt` into the ticket and, on exit, unlinks the ticket and then releases the lock. It raises `Canceled` when `cancelled()` is true. A verification cancelled before its turn settles `canceled`.
 - `position` is the 1-based index of a ticket among live tickets in `seq` order. The head is position 1, whether it runs or is about to start.
 - `audit.start`, after its reservation under `audits/.lock`, enqueues the audit with `owner = audits/<aid>/owner.lock` and stores `queueSeq` in the receipt before the spawn. A spawn failure prunes the ticket.
 - The child first starts a reaper, `python -I -m mentat.reaper --owner-pid <pid>`, with `start_new_session=True` and a stdin pipe the child keeps open. Every spawn writes `+<pgid>` to the reaper and every reap writes `-<pgid>`.
@@ -602,18 +603,18 @@ This amendment adds the runner queue, reattach, the `responses` backend, the Key
 | `queue.list` | none | `{entries}` |
 | `settings.setApiKey` | `key` | `{set:true, last4}` |
 | `settings.clearApiKey` | none | `{set:false, last4:null}` |
-| `system.status` (amended) | none | adds `apiKey: {set, last4}` (`last4` null when unset) and `queue: {length}` |
+| `system.status` (amended) | none | adds `apiKey: {set, last4, error?}` (`last4` null when unset; `error` only when the Keychain could not be read, with its message and never the key) and `queue: {length}` |
 | `operation.get` (amended) | `operationId` | verification snapshots add `queuePosition` while waiting |
 
 - **`audit.start`**: `backend` must be `codex` or `responses`. `costCap` is valid only on `responses`, and a missing `costCap` is stored as 2.00. The `seconds` and `costCap` rules are in Backends and caps. Preflight writes nothing on failure. A reused `auditId` with another `{workspaceId, seconds, backend, costCap}` is `conflict`.
 - **`audit.log`**: `after` is a byte offset, an integer from 0 to `size`; a larger value is `invalid_request`. `limit` is 1–65536, default 65536. `size` is the length of `run.log` and `done` is true when the audit is terminal and `next == size`. The status is read before the file, so a terminal audit's log is complete.
-  - With `after`, `text` is the bytes from `after` up to `limit`. When the audit is not terminal, `text` is cut back to its last `\n`. `next` is `after + len(text)`. With no `\n` in a non-terminal window, `text` is empty and `next` is `after`; the caller then reads with a larger `limit`.
-  - Without `after`, the window is the last `limit` bytes. If the window does not start at offset 0 and the byte before it is not `\n`, `text` starts after the window's first `\n`. The same cut applies. Terminal and no-`\n` cases: `text` is empty and `next` is `size`.
+  - With `after`, `text` is the bytes from `after` up to `limit`. When the audit is not terminal and the window holds a `\n`, `text` is cut back to its last `\n`. `next` is `after + len(text)`. With no `\n` in the window, `text` is the whole window and `next` advances past it, so a terminal unterminated tail is never dropped.
+  - Without `after`, the window is the last `limit` bytes. If the window does not start at offset 0 and the byte before it is not `\n`, `text` starts after the window's first `\n`, and the same cut applies. With no `\n` in the window, `text` is the whole window.
   - `text` is decoded as UTF-8 with `replace`. `not_found` for an unknown audit.
 - **`queue.list`**: `entries` is ordered by `position` and holds `{position, kind, ref, label, local, running, createdAt}`. `local` is true when the ticket's `state` is this bridge's STATE. A foreign entry shows only `kind`, `position`, `running` and `local: false`.
 - **`settings.setApiKey`**: the key must match `sk-[A-Za-z0-9_-]{20,200}`, or the result is `invalid_request` with "The key must be sk- followed by 20 to 200 letters, digits, - or _". The error never echoes the key. Keychain failure is `internal`.
 - **`settings.clearApiKey`** is idempotent.
-- **`system.status`**: `apiKey` and `queue` come from the Keychain and the queue.
+- **`system.status`**: `apiKey` is read from the Keychain on first use and then kept current by `settings.setApiKey` and `settings.clearApiKey`, so a status poll never runs `security`. `queue` comes from the queue.
 - **`operation.get`**: a verification waiting in the queue has `status: running` and `queuePosition`.
 - Methods with no params (`queue.list`, `settings.clearApiKey`, `system.status`) refuse any key with `invalid_request`.
 - Each error code is as in the table at the top. `conflict` is used for the runner guard and for a reused `auditId`. No new codes are added.
