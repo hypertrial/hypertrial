@@ -171,7 +171,7 @@ def diagnostics(repo: Path, backend: str = "responses") -> dict:
     result: dict[str, Any] = {"backend": backend,
                               "gh": {"available": bool(shutil.which("gh"))}}
     if backend == "responses":
-        from .autonomy_responses import key_status
+        from .keychain import key_status
 
         result["responses"] = {"model": _MODEL, "reasoning_effort": "high", "api_key": key_status()}
     else:
@@ -459,10 +459,19 @@ class CommandFailed(RuntimeError):
 
 
 class Cancellable:
+    # Set by an audit child to its reaper (reaper.py). Receives "+<pgid>" when a grandchild group starts
+    # and "-<pgid>" once that group is killed.
+    tracker: Callable[[str], None] | None = None
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._children: set[subprocess.Popen] = set()
         self._cancelled = False
+
+    @staticmethod
+    def _track(message: str) -> None:
+        if Cancellable.tracker is not None:
+            Cancellable.tracker(message)
 
     def cancel_all(self) -> None:
         with self._lock:
@@ -482,6 +491,7 @@ class Cancellable:
         output: dict[Any, bytearray] = {child.stdout: bytearray(), child.stderr: bytearray()}
         deadline = time.monotonic() + timeout
         try:
+            self._track(f"+{child.pid}")  # inside the try: a failed record still kills the group below
             with selectors.DefaultSelector() as selector:
                 for stream in output:
                     selector.register(stream, selectors.EVENT_READ)
@@ -524,6 +534,9 @@ class Cancellable:
                         child.kill()  # macOS reports EPERM for an exited but unreaped group leader.
                     finally:
                         self._children.discard(child)
+                        # After the kill and before the reap: the unreaped leader keeps the pgid from being reused.
+                        with contextlib.suppress(OSError):
+                            self._track(f"-{child.pid}")
                 # Reaping outside the lock: a child that will not exit must not block other calls or cancel_all.
                 try:
                     child.wait(timeout=10)

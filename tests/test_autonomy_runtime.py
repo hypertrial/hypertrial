@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -884,3 +885,24 @@ def test_codex_agent_failure_without_cancel_is_not_marked_cancelled(tmp_path: Pa
     monkeypatch.setattr(runtime.CodexAgent, "_execute", broken)
     result = runtime.CodexAgent().run(tmp_path, {"payload": {"prompt": "review", "purpose": "discriminator"}}, tmp_path / "out", timeout_seconds=5)
     assert result["status"] == "failed" and "cancelled" not in result
+
+
+def test_tracker_sees_each_grandchild_group_start_and_end(monkeypatch) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr(runtime.Cancellable, "tracker", messages.append)
+    assert runtime.Cancellable()._execute(["echo", "ok"], timeout=10) == "ok\n"
+    assert len(messages) == 2 and messages[0].startswith("+") and messages[1] == "-" + messages[0][1:]
+
+
+def test_grandchild_is_killed_when_the_tracker_cannot_record_it(monkeypatch) -> None:
+    started: list[str] = []
+    def unreachable(message: str) -> None:
+        started.append(message)
+        raise OSError("reaper gone")
+    monkeypatch.setattr(runtime.Cancellable, "tracker", unreachable)
+    agent = runtime.Cancellable()
+    with pytest.raises(OSError, match="reaper gone"):
+        agent._execute(["sleep", "60"], timeout=60)
+    assert agent._children == set()
+    with pytest.raises(ProcessLookupError):  # reaped by _execute, so a live pid would answer
+        os.kill(int(started[0][1:]), 0)
