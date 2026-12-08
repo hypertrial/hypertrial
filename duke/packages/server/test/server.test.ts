@@ -597,7 +597,7 @@ describe('S1 exchange routes',()=>{
         if(method==='operation.get'&&kinds.get(params.operationId)==='scope.dryRun')return {operationId:params.operationId,kind:'scope.dryRun',status:'completed',result:{workspaceId,subjectDigest:'4'.repeat(64),passed:2,failed:0,incomplete:0}};
         if(method==='scope.save')return {status:'saved',scopeDigest:'1'.repeat(64),revision:'c'.repeat(40),committed:true,fas:{records:7,areas:6},subjectDigest:'4'.repeat(64)};
         throw new Error(`Unexpected ${method}`);});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
       const draft=await req(`/api/v1/workspaces/${workspaceId}/scope/draft`,{method:'POST',headers});
       expect(draft.status).toBe(202);
@@ -618,7 +618,7 @@ describe('S1 exchange routes',()=>{
     const {server,req}=setup(); try {
       withProject(server.service);
       bridgeAnswers(server.service,()=>{throw new MentatError('An audit is running.','conflict');});
-      const {cookie,csrf}=await login(req);
+      const {cookie,csrf}=await login(server,req);
       const headers={cookie,origin,'x-csrf-token':csrf};
       for(const path of ['scope/draft','scope/dry-run']){
         const response=await req(`/api/v1/workspaces/${workspaceId}/${path}`,{method:'POST',headers});
