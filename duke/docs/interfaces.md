@@ -210,7 +210,7 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 | Results | questions | A table with Question, Requirement, Answer and Action columns. The action is **Answer Question**, then "Recorded", or **Check Decision** when the outcome is unknown. With no questions: "No questions in this run." |
 | Answer dialog | choose | A textarea (required, at most 2000 characters), then **Review Answer** |
 | Answer dialog | review | `DecisionDialog` shows the audit ID, question ID, report digest and answer, with **Record Answer** |
-| Results | Run Again allowed | "Run Again starts run N+1 of 3 with a fresh state. It carries X suggestions, Y answers and the reviewed requirements from run K." A time limit select, then **Run Again**. On success, the view navigates to Run. |
+| Results | Run Again allowed | "Run Again starts run N+1 of 3 with a fresh state. It carries X suggestions, Y answers and the reviewed file mappings from run K." A time limit select, then **Run Again**. On success, the view navigates to Run. |
 | Results | rules undecided | "Decide every rule above to run again." **Run Again** is disabled. |
 | Results | stopped | "Campaign Finished: Every Rule Passes", "…: Three Runs" or "…: Two Time-Limit Stops in a Row", followed by "Edit and approve the scope to start a new campaign." |
 | Results | older run selected | "Run Again is available from the latest run." |

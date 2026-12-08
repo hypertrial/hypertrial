@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from test_cohort import SLOT_A, cohort_folder
 from test_service_s1 import approved, fakes  # noqa: F401
 
 from mentat import audit_run, canonical, cohort, evidence, runqueue, workspace
+from mentat.autonomy_spec_scope import validate_specification
 
 STUB = Path(__file__).with_name("audit_child_stub.py")
 FIXTURE = json.loads(Path(__file__).with_name("fixtures").joinpath("duke-bridge-v2.json").read_text())["examples"]
@@ -532,12 +534,16 @@ def test_a_completed_run_carries_its_checkpoint_fas_and_specs_before_its_snapsho
     reviewed = audits.state / "audits" / AID / "reviewed"
     manifest = json.loads((reviewed / "manifest.json").read_text())
     composition = json.loads((run_dir(audits, AID) / "composition.json").read_text())
-    assert manifest["checkpoint"] == composition["checkpoint"]
+    assert manifest["version"] == 2 and manifest["checkpoint"] == composition["checkpoint"]
     assert [item["path"] for item in manifest["files"]] == [".mentat/fas.json", SPEC]
     for item in manifest["files"]:
         content = (reviewed / item["sha256"]).read_bytes()
         assert canonical.digest(content) == item["sha256"] and len(content) == item["bytes"]
     assert (reviewed / manifest["files"][1]["sha256"]).read_bytes() == b"# Engine\n"
+    fas = json.loads((reviewed / manifest["files"][0]["sha256"]).read_bytes())  # the base requirement, one mapped surface
+    assert fas["requirements"] == [{"id": REQUIREMENT, "spec_path": SPEC, "statement": "original"}]
+    assert fas["surfaces"] == [{"path": "src/engine.py", "status": "mapped", "requirement_ids": [REQUIREMENT]}]
+    assert fas["claims"] == []
     shutil.rmtree(run_dir(audits, AID))  # the snapshot is gone; the carried copies are not
     assert (reviewed / manifest["files"][0]["sha256"]).is_file()
 
@@ -588,7 +594,7 @@ def test_an_owner_context_whose_carried_path_is_not_a_safe_relative_path_is_refu
     assert audit_run._owner_context(audits.state, path, {"ownerContextDigest": canonical.digest(raw)}) is None
 
 
-@pytest.mark.parametrize("damage", ["owner-context", "carried-bytes", "carried-missing"])
+@pytest.mark.parametrize("damage", ["owner-context", "carried-bytes", "carried-missing", "manifest-version-1"])
 def test_an_owner_context_that_does_not_match_its_receipt_fails_before_the_model_run(audits, damage):
     audits.create(AID, "complete")
     wait_for(lambda: terminal(audits.state, AID))
@@ -599,6 +605,9 @@ def test_an_owner_context_that_does_not_match_its_receipt_fails_before_the_model
         (audits.state / "audits" / OTHER / "owner-context.json").write_bytes(canonical.json_bytes({**context, "run": 3}))
     elif damage == "carried-bytes":
         carried.write_bytes(b"edited")
+    elif damage == "manifest-version-1":  # a Run Again queued before the carry became version 2
+        manifest = audits.state / "audits" / AID / "reviewed" / "manifest.json"
+        manifest.write_bytes(canonical.json_bytes({**evidence.read_json(manifest), "version": 1}))
     else:
         carried.unlink()
     proc = audits.spawn(OTHER, "complete", owner)
@@ -654,42 +663,45 @@ def test_members_reads_every_receipt_of_the_campaign_while_list_stops_at_100(tmp
     assert audit_run.members(state, WID, "f" * 64) == []
 
 
-def carry_repo(tmp_path: Path, specs: dict[str, bytes]) -> tuple[Path, str]:
-    """A snapshot repository whose checkpoint has a FAS that cites each spec, as a completed run leaves it."""
-    fas = canonical.json_bytes({"schema_version": 1, "claims": [], "surfaces": [],
-                                "requirements": [{"id": REQUIREMENT, "spec_path": name} for name in specs]})
+def carry_repo(tmp_path: Path, specs: dict[str, bytes]) -> tuple[Path, str, str]:
+    """A snapshot repository as a completed run leaves it: a base commit whose FAS cites each spec, then a checkpoint
+    commit whose FAS adds one surface. Returns (repo, base, checkpoint)."""
+    base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
+                "requirements": [{"id": REQUIREMENT, "spec_path": name} for name in specs]}
+    checkpoint_fas = {**base_fas, "surfaces": [{"path": "src/engine.py", "status": "unexamined", "requirement_ids": []}]}
     repo = tmp_path / "repo"
-    return repo, _commit(repo, {".mentat/fas.json": fas, **specs})
+    base = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base_fas), **specs})
+    return repo, base, _commit(repo, {".mentat/fas.json": canonical.json_bytes(checkpoint_fas)})
 
 
 @pytest.mark.parametrize("count, carried", [(31, True), (32, False)])  # with the FAS, 32 files is the limit
 def test_a_carry_takes_at_most_32_files(tmp_path, count, carried):
-    repo, checkpoint = carry_repo(tmp_path, {f"openspec/specs/s{n}/spec.md": b"# S\n" for n in range(count)})
+    repo, base, checkpoint = carry_repo(tmp_path, {f"openspec/specs/s{n}/spec.md": b"# S\n" for n in range(count)})
     path = tmp_path / "audit"
     path.mkdir()
-    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert audit_run._carry(path, repo, base, checkpoint) is carried
     assert (path / "reviewed").is_dir() is carried
 
 
 @pytest.mark.parametrize("size, carried", [(1_000_000, True), (1_000_001, False)])  # gitio's committed-file limit
 def test_a_carried_file_is_at_most_the_committed_file_limit(tmp_path, size, carried):
-    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"x" * size})
+    repo, base, checkpoint = carry_repo(tmp_path, {SPEC: b"x" * size})
     path = tmp_path / "audit"
     path.mkdir()
-    assert audit_run._carry(path, repo, checkpoint) is carried
+    assert audit_run._carry(path, repo, base, checkpoint) is carried
     assert (path / "reviewed").is_dir() is carried
 
 
 def test_a_carry_refuses_a_spec_path_that_is_not_a_safe_relative_path(tmp_path):
-    repo, checkpoint = carry_repo(tmp_path, {"openspec/specs/../spec.md": b"# Engine\n"})
+    repo, base, checkpoint = carry_repo(tmp_path, {"openspec/specs/../spec.md": b"# Engine\n"})
     path = tmp_path / "audit"
     path.mkdir()
-    assert audit_run._carry(path, repo, checkpoint) is False
+    assert audit_run._carry(path, repo, base, checkpoint) is False
     assert list(path.iterdir()) == []
 
 
 def test_a_carry_that_fails_midway_leaves_no_reviewed_directory(tmp_path, monkeypatch):
-    repo, checkpoint = carry_repo(tmp_path, {SPEC: b"# Engine\n"})
+    repo, base, checkpoint = carry_repo(tmp_path, {SPEC: b"# Engine\n"})
     path = tmp_path / "audit"
     path.mkdir()
     write = evidence.write_record
@@ -700,8 +712,67 @@ def test_a_carry_that_fails_midway_leaves_no_reviewed_directory(tmp_path, monkey
         write(target, data, **options)
 
     monkeypatch.setattr(evidence, "write_record", fail_on_manifest)
-    assert audit_run._carry(path, repo, checkpoint) is False
+    assert audit_run._carry(path, repo, base, checkpoint) is False
     assert list(path.iterdir()) == []  # no reviewed/ and no reviewed.partial
+
+
+def test_a_carry_keeps_only_the_checkpoint_mappings_to_base_requirements_and_validates(tmp_path):
+    areas = ["product", "functional", "nonfunctional", "architecture", "data-api", "acceptance"]
+    ids = [str(uuid.UUID(int=n)) for n in range(1, 8)]  # six base requirements and one the checkpoint adds
+    requirements = [{"id": rid, "area": area, "origin": "intended", "statement": f"{area} statement", "spec_path": SPEC}
+                    for rid, area in zip(ids[:6], areas, strict=True)]
+    spec = "# Engine\n" + "".join(f"<!-- {rid} -->\n" for rid in ids[:6])
+    base = {"schema_version": 1, "requirements": requirements[:6], "claims": [], "surfaces": []}
+    revised = {**requirements[0], "statement": "a revised statement"}  # a checkpoint revision is not carried
+    checkpoint = {"schema_version": 1, "requirements": [revised, *requirements[1:]],
+                  "claims": [{"id": str(uuid.UUID(int=99)), "requirement_ids": [ids[1]], "statement": "a claim",
+                              "assumptions": []}],
+                  "surfaces": [
+                      {"path": "src/a.py", "status": "mapped", "requirement_ids": [ids[0], ids[6]], "note": "seen"},
+                      {"path": "src/b.py", "status": "mapped", "requirement_ids": [ids[6]]},
+                      {"path": "src/c.py", "status": "gap", "requirement_ids": [], "note": "contradicts"},
+                      {"path": "src/d.py", "status": "mapped", "requirement_ids": []},
+                      {"path": "src/e.py", "status": "unsupported", "requirement_ids": [ids[1]]},
+                  ]}
+    repo = tmp_path / "repo"
+    base_rev = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base), SPEC: spec.encode()})
+    checkpoint_rev = _commit(repo, {".mentat/fas.json": canonical.json_bytes(checkpoint),
+                                    SPEC: (spec + "<!-- an observation made at the checkpoint -->\n").encode()})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, base_rev, checkpoint_rev) is True
+    manifest = json.loads((path / "reviewed" / "manifest.json").read_text())
+    assert manifest["version"] == 2 and manifest["checkpoint"] == checkpoint_rev
+    fas = next(item["sha256"] for item in manifest["files"] if item["path"] == ".mentat/fas.json")
+    carried = json.loads((path / "reviewed" / fas).read_bytes())
+    assert (path / "reviewed" / next(item["sha256"] for item in manifest["files"] if item["path"] == SPEC)).read_bytes() \
+        == spec.encode()  # the base spec, not the checkpoint's
+    assert carried == {"schema_version": 1, "requirements": requirements[:6], "claims": [], "surfaces": [
+        {"path": "src/a.py", "status": "mapped", "requirement_ids": [ids[0]]},
+        {"path": "src/b.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/c.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/d.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/e.py", "status": "unexamined", "requirement_ids": []},
+    ]}
+    check = tmp_path / "check"  # the carried files, laid out as the repository they name
+    (check / ".mentat").mkdir(parents=True)
+    (check / ".mentat" / "fas.json").write_bytes((path / "reviewed" / fas).read_bytes())
+    (check / SPEC).parent.mkdir(parents=True)
+    (check / SPEC).write_bytes(spec.encode())
+    assert validate_specification(check, tracked=[row["path"] for row in carried["surfaces"]])["requirements"] == requirements[:6]
+
+
+def test_a_carry_refuses_a_base_requirement_whose_spec_is_the_fas_itself(tmp_path):
+    base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
+                "requirements": [{"id": REQUIREMENT, "spec_path": ".mentat/fas.json"}]}
+    repo = tmp_path / "repo"
+    base = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base_fas)})
+    checkpoint = _commit(repo, {".mentat/fas.json": canonical.json_bytes(
+        {**base_fas, "surfaces": [{"path": "src/engine.py", "status": "unexamined", "requirement_ids": []}]})})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, base, checkpoint) is False
+    assert list(path.iterdir()) == []
 
 
 def test_list_returns_summaries_and_never_reads_progress(tmp_path):

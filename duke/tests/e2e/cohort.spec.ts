@@ -62,7 +62,7 @@ test('an imported cohort names its deviation and requirements, and an API key ba
   await page.goto(cohortRoute);
   await expect(heading(page, 'Cohort Imported')).toBeVisible();
   await expect(page.getByText('Each case runs the approved scope with its source revision set to the case’s commit. This is recorded as a deviation.')).toBeVisible();
-  await expect(page.getByText('Requirements from the Reviewed Run 1f6c3b8e5')).toBeVisible();
+  await expect(page.getByText('File Mappings from the Reviewed Run 1f6c3b8e5')).toBeVisible();
   await expect(page.getByRole('radio', { name: 'Codex (ChatGPT Plan)', exact: true })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'OpenAI API Key', exact: true })).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Set the Key in Setup' })).toHaveAttribute('href', '/setup');
