@@ -150,9 +150,6 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     assert reads == [run_id]
     assert result["kind"] == "acceptance" and result["actor"] == "duke_local_operator"
     assert bridge.call("runs.get", {"runId": run_id, "revision": revision})["assurance"]["accepted"]
-    reads.clear()
-    assert bridge.call("evidence.compare", {"before": run_id, "after": run_id})["status"] == "pass"
-    assert reads == [run_id, run_id]
     record = loaded["record"]
     ref = {"runId": run_id, "base": scope["base"], "revision": revision,
            "contractDigest": record["contract_digest"]}
@@ -170,20 +167,22 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     with pytest.raises(ValueError, match="pinned"):
         bridge.call("evidence.inspect", {"repo": str(foreign), **ref})
     reads.clear()
-    comparison = bridge.call("evidence.compareScoped", {"repo": str(repo), "before": ref, "after": ref})
+    comparison = bridge.call("evidence.compare", {"repo": str(repo), "before": ref, "after": ref})
     assert reads == [run_id, run_id]
     assert comparison["mode"] == "same-scope" and comparison["scopeDifferences"] == []
     assert str(state) not in json.dumps(comparison)
     assert "detail" not in json.dumps(comparison)
-    history = bridge.call("evidence.compareScoped", {"repo": str(repo), "before": ref,
-                          "after": ref, "acrossContracts": True})
+    history = bridge.call("evidence.compare", {"repo": str(repo), "before": ref,
+                                               "after": ref, "acrossContracts": True})
     assert history["mode"] == "across-contracts"
     assert set(history["inputChanges"].values()) <= {"changed", "unchanged", "unavailable"}
     with pytest.raises(ValueError, match="pinned"):
-        bridge.call("evidence.compareScoped", {"repo": str(repo), "before": ref,
-                    "after": {**ref, "revision": scope["base"]}})
+        bridge.call("evidence.compare", {"repo": str(repo), "before": ref,
+                                         "after": {**ref, "revision": scope["base"]}})
     out = tmp_path / "export"
-    assert bridge.call("evidence.export", {"runId": run_id, "out": str(out)})["path"] == str(out)
+    exported = bridge.call("evidence.export", {"runId": run_id, "out": str(out)})
+    assert (exported["path"], exported["kind"], exported["id"]) == (str(out), "run", run_id)
+    assert exported["manifestDigest"] == evidence.digest((out / "manifest.json").read_bytes())
     assert (out / "manifest.json").exists()
     manifest = state / "runs" / run_id / "manifest.json"
     assert json.loads(manifest.read_bytes())["bundle_format"] == 2
@@ -204,7 +203,7 @@ def test_real_run_integrity_acceptance_export_and_compare(quickstart, tmp_path, 
     assert bridge.call("runs.get", {"runId": run_id})["record"]["artifacts"]
     artifact.write_bytes(b"tampered")
     with pytest.raises(ValueError, match="integrity"):
-        bridge.call("evidence.compareScoped", {"repo": str(repo), "before": ref, "after": ref})
+        bridge.call("evidence.compare", {"repo": str(repo), "before": ref, "after": ref})
     with pytest.raises(ValueError, match="integrity"):
         prepare(bridge, "acceptance", params)
     assert bridge.call("decision.list", {"kind": "acceptance"})["entries"][0]["subject"]["runId"] == run_id
@@ -747,8 +746,8 @@ def test_evidence_projection_historical_scope_and_legacy_bundle(quickstart):
     assert "assurance" not in old_claim
     params = {"repo": str(repo), "before": before, "after": after}
     with pytest.raises(ValueError, match="matching scope"):
-        bridge.call("evidence.compareScoped", params)
-    result = bridge.call("evidence.compareScoped", {**params, "acrossContracts": True})
+        bridge.call("evidence.compare", params)
+    result = bridge.call("evidence.compare", {**params, "acrossContracts": True})
     assert result["scopeDifferences"] == ["base", "contract_digest"]
     assert result["claims"][0]["definition"] == "unchanged"
     assert set(result["inputChanges"].values()) == {"unchanged"}
@@ -1039,10 +1038,10 @@ def test_scoped_compare_rechecks_manifests_after_both_snapshots(quickstart, monk
     monkeypatch.setattr(evidence, "read_run_snapshot", race_read)
     params = {"repo": str(repo), "before": refs[0], "after": refs[1]}
     if change == "none":
-        assert Bridge(state).call("evidence.compareScoped", params)["status"] == "pass"
+        assert Bridge(state).call("evidence.compare", params)["status"] == "pass"
     else:
         with pytest.raises((ValueError, OSError)):
-            Bridge(state).call("evidence.compareScoped", params)
+            Bridge(state).call("evidence.compare", params)
     assert reads == list(ids)
     assert len(artifact_reads) == 2
 

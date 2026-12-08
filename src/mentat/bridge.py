@@ -4,7 +4,6 @@ import fcntl
 import os
 import re
 import secrets
-import stat
 import subprocess
 import sys
 import threading
@@ -46,17 +45,16 @@ _TARGET_KEYS = {"workspaceId", "auditId", "obligationId"}
 _ALLOWED = {
     "initialize": {"protocol"},
     "system.status": set(),
-    "project.inspect": _SCOPE, "specification.get": _SCOPE,
+    "project.inspect": _SCOPE, "spec.check": _SCOPE | {"against"}, "spec.importOpenspec": _SCOPE,
     "verification.start": _CANDIDATE | {"operationId"},
     "verification.cancel": {"operationId"}, "operation.get": {"operationId"},
     "runner.start": {"operationId", "recreate"}, "runner.stop": set(),
     "runner.image.build": {"operationId", "repo", "revision"},
     "runs.list": _SCOPE, "runs.get": _SCOPE | {"runId", "revision"},
-    "evidence.export": _SCOPE | {"runId", "out", "campaignId", "cohortId"},
+    "evidence.export": {"runId", "out", "campaignId", "cohortId"},
     "evidence.verify": {"path"},
-    "evidence.compare": _SCOPE | {"before", "after"},
+    "evidence.compare": {"repo", "before", "after", "acrossContracts"},
     "evidence.inspect": _SCOPE | {"runId", "revision", "contractDigest"},
-    "evidence.compareScoped": {"repo", "before", "after", "acrossContracts"},
     "decision.prepare": _CANDIDATE | {"kind", "runId", "action", "reason", "requestId", "questionId"} | _TARGET_KEYS,
     "decision.commit": {"token", "requestId"},
     "decision.get": {"requestId"},
@@ -113,32 +111,6 @@ def _sync_cancel(directory):
     finally:
         os.close(fd)
     evidence.sync_directory(directory)
-
-
-def _export(bundle, record, manifest, out):
-    # Open files relative to the verified directory without following replacement symlinks.
-    directory = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    files = {}
-    remaining = 32 * 1024 * 1024
-    try:
-        for name, expected in {"manifest.json": manifest, **record["artifacts"]}.items():
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ValueError("Export contains a non-regular file")
-                data = stream.read(remaining + 1)
-            if len(data) > remaining:
-                raise ValueError("Evidence export exceeds size limit")
-            remaining -= len(data)
-            if evidence.digest(data) != expected:
-                raise ValueError("Evidence changed during export")
-            files[name] = data
-    finally:
-        os.close(directory)
-    out.mkdir(mode=0o700)
-    for name, data in files.items():
-        with (out / name).open("xb") as stream:
-            stream.write(data)
 
 
 _RUNNER_KINDS = ("runner.start", "runner.image.build", "workspace.create", "scope.draft", "scope.dryRun")
@@ -233,23 +205,28 @@ class Bridge:
         return state, bundle, record, manifest
 
     def evidence_export(self, params):
-        """One of three disjoint shapes: {runId, out, repo?, base?}, {campaignId, out} or {cohortId, out}."""
+        """One of three disjoint shapes: {runId, out}, {campaignId, out} or {cohortId, out}."""
         sources = [key for key in ("runId", "campaignId", "cohortId") if key in params]
-        if len(sources) != 1 or (sources[0] != "runId" and {"repo", "base"} & set(params)):
+        if len(sources) != 1:
             raise ValueError("Unexpected method parameters")
-        if sources[0] == "runId":
-            state, bundle, record, manifest = self.saved(params)
-            out = _path(params, "out")
-            _export(bundle, record, manifest, out)
-            return {"path": str(out.resolve()), "runId": record["run_id"]}
         out = _path(params, "out")
         state = self.state_directory()
+        if sources[0] == "runId":
+            run_id = _string(params, "runId", maximum=32)
+            return service.evidence_export(state, run_id=run_id, out=out)
         if sources[0] == "campaignId":
             return service.evidence_export(state, campaign_id=_string(params, "campaignId", maximum=64), out=out)
         return service.evidence_export(state, cohort_id=_string(params, "cohortId", maximum=64), out=out)
 
+    def pinned_state(self, params):
+        """The state for a call that names a repository: the state lies outside that repository."""
+        root = evidence_projection.repo_root(_string(params, "repo"))
+        return evidence.state_directory(self.state, candidate_root=root)
+
     def decision_prepare(self, params):
         kind = _string(params, "kind", maximum=32)
+        if kind.startswith("polaris."):
+            raise ValueError("Polaris decisions are made in the terminal")
         if kind in _TARGET_DECISION_KEYS:
             keys = _TARGET_DECISION_KEYS[kind]
             if set(params) - keys or keys - {"reason"} - set(params):
@@ -792,8 +769,12 @@ class Bridge:
             except (ValueError, OSError) as exc:
                 return {"status": "unconfigured" if str(exc) == "base has no .mentat/contract.json" else "error", "claims": [],
                         "detail": str(exc)[:1000]}
-        if method == "specification.get":
-            return service.specification(self.project(params))
+        if method == "spec.check":
+            project = self.project(params)
+            against = _string(params, "against", maximum=64) if "against" in params else None
+            return service.spec_check(self.state_directory(project), project, against)
+        if method == "spec.importOpenspec":
+            return service.spec_import_openspec(_path(params, "repo"), _string(params, "base", maximum=64))
         if method == "runs.list":
             state = self.state_directory()
             runs = []
@@ -848,17 +829,19 @@ class Bridge:
         if method == "cohort.list":
             return service.cohort_list(self.state_directory(), _string(params, "workspaceId", maximum=64))
         if method == "evidence.inspect":
+            repo = _string(params, "repo")
             ref = {key: params.get(key) for key in evidence_projection.REF_KEYS}
-            return evidence_projection.inspect(self.state_directory(), _string(params, "repo"), ref)
-        if method == "evidence.compareScoped":
-            return evidence_projection.compare(self.state_directory(), _string(params, "repo"),
-                                               params.get("before"), params.get("after"),
-                                               params.get("acrossContracts", False))
+            return service.evidence_inspect(self.pinned_state(params), ref["runId"],
+                                            pin={"repo": repo, "ref": ref})
         if method == "evidence.compare":
-            before, after = _string(params, "before", maximum=32), _string(params, "after", maximum=32)
-            _, before_path, before_record, _ = self.saved({**params, "runId": before})
-            _, after_path, after_record, _ = self.saved({**params, "runId": after})
-            return evidence.compare_saved_runs(before_path, before_record, after_path, after_record)
+            repo, before, after = _string(params, "repo"), params.get("before"), params.get("after")
+            if not isinstance(before, dict) or not isinstance(after, dict):
+                raise ValueError("Invalid run reference")
+            across = params.get("acrossContracts", False)
+            comparison = service.evidence_compare(
+                self.pinned_state(params), _string(before, "runId", maximum=32), _string(after, "runId", maximum=32),
+                across_contracts=across, pins={"repo": repo, "before": before, "after": after})
+            return evidence_projection.compare_view(comparison, across)
         raise NotImplementedError("Unsupported method")
 
 
