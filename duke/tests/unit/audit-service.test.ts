@@ -14,11 +14,15 @@ const workspaceId = '5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId = '9c1e4f7a2
 const imageId = `sha256:${sha('c')}`;
 const manifest = { version: 1, notes_path: 'openspec/specs/exchange/spec.md', components: [{ id: 'engine', paths: ['src/engine.rs'] }], obligations: [] };
 const workspaceRecord = { version: 1, workspaceId, sourceRepo: '/project', sourceHead: rev, copy: `/copies/${workspaceId}`, branch: 'mentat-coverage', template: 'rust', createdAt: '2026-12-07T09:00:00+00:00', configCommit: rev, pinCommit: rev, imageId, dockerfileSha256: sha('5') };
-const snapshot = (params: any = {}) => ({ auditId, workspaceId, status: 'queued', createdAt: '2026-12-07T09:30:00+00:00', seconds: params.seconds ?? 1800, backend: params.backend ?? 'codex', costCap: params.costCap ?? null, phase: 'waiting_for_runner', jobs: [], usage: null, approval: { requestId: 'scope-approval-1', entryDigest: sha('6'), subjectDigest: sha('7') } });
+const campaignId = sha('8');
+const snapshot = (params: any = {}) => ({ auditId, workspaceId, status: 'queued', createdAt: '2026-12-07T09:30:00+00:00', seconds: params.seconds ?? 1800, backend: params.backend ?? 'codex', costCap: params.costCap ?? null, phase: 'waiting_for_runner', jobs: [], usage: null, approval: { requestId: 'scope-approval-1', entryDigest: sha('6'), subjectDigest: sha('7') }, campaignId, run: params.againOf ? 2 : 1, againOf: params.againOf ?? null });
 const scopeSubject = (workspace: string) => ({ workspaceId: workspace, copy: `/copies/${workspace}`, revision: rev, scopeDigest: sha('1'), fasDigest: sha('2'), workspaceDigest: sha('3'), imageId });
 const ruleSubject = (params: any) => ({ auditId: params.auditId, obligationId: params.obligationId, compositionDigest: sha('4') });
+const answerSubject = (params: any) => ({ auditId: params.auditId, questionId: params.questionId, reportDigest: sha('5') });
 const scopeInput = (workspace = workspaceId) => ({ kind: 'scope.approval', workspaceId: workspace });
 const ruleInput = (obligationId = 'XCHG-002') => ({ kind: 'rule.decision', auditId, obligationId, action: 'suggest', reason: 'Add a case where a cancel races a fill.' });
+const questionId = 'Q-0123456789';
+const answerInput = (question = questionId) => ({ kind: 'intent.answers', auditId, questionId: question, reason: 'Orders settle at the maker price.' });
 
 // A stand-in bridge that keeps a journal, so a lost commit reply can still have written its entry.
 class Bridge extends EventEmitter {
@@ -29,9 +33,10 @@ class Bridge extends EventEmitter {
     if (method === 'project.inspect') return { status: 'approved', digest: sha('d'), claims: [] };
     if (method === this.notFound) throw new MentatError(`${method} target was not found`, 'not_found');
     if (method === 'decision.prepare') {
-      const subject = params.kind === 'scope.approval' ? scopeSubject(params.workspaceId) : ruleSubject(params);
-      const choice = params.kind === 'scope.approval' ? 'approve' : params.action;
-      this.prepared.set(params.requestId, { kind: params.kind, subject, subjectDigest: sha('f'), choice, ...(params.kind === 'rule.decision' ? { reason: params.reason ?? '' } : {}) });
+      if (params.kind === 'intent.answers' && params.questionId !== questionId) throw new MentatError('Question is not in this run\'s report.', 'invalid_request');
+      const subject = params.kind === 'scope.approval' ? scopeSubject(params.workspaceId) : params.kind === 'intent.answers' ? answerSubject(params) : ruleSubject(params);
+      const choice = params.kind === 'scope.approval' ? 'approve' : params.kind === 'intent.answers' ? 'answer' : params.action;
+      this.prepared.set(params.requestId, { kind: params.kind, subject, subjectDigest: sha('f'), choice, ...(params.kind === 'rule.decision' || params.kind === 'intent.answers' ? { reason: params.reason ?? '' } : {}) });
       const token = `token-${params.requestId}-0123`; this.tokens.set(token, { requestId: params.requestId, used: false });
       return { token, kind: params.kind, subject, subjectDigest: sha('f'), choice, detail: 'Review this exact subject.', expiresAt: '2099-01-01T00:00:00Z', ...(params.kind === 'scope.approval' ? { artifacts: this.artifacts } : {}) };
     }
@@ -62,9 +67,10 @@ class Bridge extends EventEmitter {
     if (method === 'settings.setApiKey') return { set: true, last4: params.key.slice(-4) };
     if (method === 'settings.clearApiKey') return { set: false, last4: null };
     if (method === 'audit.start') return snapshot(params);
+    if (method === 'campaign.get') return { campaignId: params.campaignId, workspaceId, cap: 3, runs: [], stop: null, again: { allowed: false, from: null } };
     if (method === 'audit.get' || method === 'audit.cancel') return snapshot();
     if (method === 'audit.list') { const { phase: _p, jobs: _j, usage: _u, ...summary } = snapshot(); return { audits: [summary] }; }
-    if (method === 'audit.result') return { auditId, compositionDigest: sha('4'), scopeDigest: sha('1'), sourceRevision: rev, checkpoint: rev, exitCode: 0, rules: [{ obligationId: 'XCHG-002', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', statement: 'Each order balances.', source: 'docs/contract.md', components: ['engine'], status: 'violation', gaps: [], checks: [], decision: { status: 'none' } }] };
+    if (method === 'audit.result') return { auditId, compositionDigest: sha('4'), scopeDigest: sha('1'), sourceRevision: rev, checkpoint: rev, exitCode: 0, rules: [{ obligationId: 'XCHG-002', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', statement: 'Each order balances.', source: 'docs/contract.md', components: ['engine'], status: 'violation', gaps: [], checks: [], decision: { status: 'none' } }], campaignId, run: 1, reportDigest: sha('5'), questions: [{ questionId, question: 'Does a partial fill settle at the maker price?', source: 'uncertain_requirement', requirementId: '82abed55-c424-4fd7-a0d2-3962cdb773df', answer: { status: 'none' } }] };
     throw new Error(`Unexpected bridge call ${method}`);
   }
   close() {}
@@ -274,5 +280,59 @@ describe('H2 run hardening', () => {
     await expect(s.clearApiKey()).resolves.toEqual({ set: false, last4: null });
     expect(bridge.calls.filter(call => call.method === 'settings.setApiKey')).toEqual([{ method: 'settings.setApiKey', params: { key } }]);
     expect(JSON.stringify(s.db.prepare('SELECT value FROM records').all())).not.toContain(key.slice(3));
+  });
+});
+
+describe('H3 results: intent answers, Run Again and campaigns', () => {
+  it('answers a question through the durable path and reconciles a lost commit reply', async () => {
+    const { s, bridge } = await setup(); bridge.lost = true;
+    const prepared = await s.prepareDecision(answerInput() as any);
+    expect(prepared).toMatchObject({ kind: 'intent.answers', choice: 'answer', reason: 'Orders settle at the maker price.', requestId: expect.any(String) });
+    await expect(s.commitDecision(prepared.requestId, prepared.token)).rejects.toThrow('reply lost');
+    expect(s.get<any>('decision', prepared.requestId)).toMatchObject({ outcome: 'unknown' });
+    await expect(s.prepareDecision(answerInput() as any)).rejects.toThrow(/unknown outcome/);
+    bridge.lost = false;
+    const { entry } = await s.reconcileDecision(prepared.requestId);
+    expect(entry).toMatchObject({ kind: 'intent.answers', choice: 'answer', reason: 'Orders settle at the maker price.', requestId: prepared.requestId });
+    expect(bridge.calls.filter(call => call.method === 'decision.commit')).toHaveLength(1);
+    expect(bridge.calls.map(call => call.method).filter(method => method === 'audit.get' || method === 'audit.result')).toEqual([]);
+  });
+
+  it('forwards the exact intent.answers prepare params and refuses an unknown question as a 409', async () => {
+    const { s, bridge } = await setup();
+    await s.prepareDecision(answerInput() as any);
+    expect(bridge.calls.filter(call => call.method === 'decision.prepare').map(call => call.params)).toEqual([
+      { kind: 'intent.answers', auditId, questionId, reason: 'Orders settle at the maker price.', requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) },
+    ]);
+    await expect(s.prepareDecision(answerInput('Q-ffffffffff') as any)).rejects.toMatchObject({ status: 409, message: "Question is not in this run's report." });
+  });
+
+  it('carries the questions of an audit result with the answer state and an unknown answer', async () => {
+    const { s, bridge } = await setup();
+    const result = await s.getAuditResult(auditId);
+    expect(result).toMatchObject({ campaignId: sha('8'), run: 1, reportDigest: sha('5'), questions: [{ questionId, source: 'uncertain_requirement', answer: { status: 'none' } }] });
+    expect(result.questions[0]).not.toHaveProperty('unknownDecision');
+    const answer = await s.prepareDecision(answerInput() as any);
+    bridge.lost = true;
+    await expect(s.commitDecision(answer.requestId, answer.token)).rejects.toThrow('reply lost');
+    bridge.lost = false;
+    expect((await s.getAuditResult(auditId)).questions[0]).toMatchObject({ questionId, unknownDecision: { requestId: answer.requestId } });
+    await s.reconcileDecision(answer.requestId);
+    expect((await s.getAuditResult(auditId)).questions[0]).not.toHaveProperty('unknownDecision');
+  });
+
+  it('runs again in the parent run workspace with the browser-named audit and againOf', async () => {
+    const { s, bridge } = await setup();
+    const next = '0a1b2c3d4e5f60718293a4b5c6d7e8f9';
+    const started = await s.runAgain(auditId, { auditId: next, seconds: 900 });
+    expect(started).toMatchObject({ run: 2, againOf: auditId });
+    expect(bridge.calls.map(call => call.method)).toEqual(['audit.get', 'audit.start']);
+    expect(bridge.calls[1].params).toEqual({ auditId: next, workspaceId, againOf: auditId, seconds: 900 });
+  });
+
+  it('reads a campaign through campaign.get with its ID only', async () => {
+    const { s, bridge } = await setup();
+    await expect(s.getCampaign(campaignId)).resolves.toMatchObject({ campaignId, cap: 3, stop: null });
+    expect(bridge.calls).toEqual([{ method: 'campaign.get', params: { campaignId } }]);
   });
 });

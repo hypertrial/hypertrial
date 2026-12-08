@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
-import { auditIdParamsSchema, auditStartParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
+import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
@@ -29,6 +29,8 @@ export function createApp(config: Config) {
  const service=new DukeService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
  const sessions=new Map<string,{csrf:string;expires:number}>(), downloads=new Map<string,string>();
  const eventStreams=new Set<()=>void>(); let closed=false;
+ // Run Again's body is the new audit ID and optional seconds; the parent run supplies the workspace.
+ const runAgainSchema=auditStartParamsSchema.options[1].omit({workspaceId:true,againOf:true});
  app.use('*',async(c,next)=>{
   c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer');
   c.header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -134,7 +136,9 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.delete('/api/v1/settings/api-key',async c=>c.json(await service.clearApiKey()));
  app.get('/api/v1/audits/:id',async c=>c.json(await service.getAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
+ app.post('/api/v1/audits/:id/again',async c=>c.json(await service.runAgain(auditParam(c),await body<Parameters<typeof service.runAgain>[1]>(c,runAgainSchema)),202));
  app.get('/api/v1/audits/:id/result',async c=>c.json(await service.getAuditResult(auditParam(c))));
+ app.get('/api/v1/campaigns/:id',async c=>{const campaignId=c.req.param('id');if(!campaignGetParamsSchema.safeParse({campaignId}).success)throw new ServiceError('Provide a campaign ID.');return c.json(await service.getCampaign(campaignId));});
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=config.webDist ?? fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{

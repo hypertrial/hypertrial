@@ -183,7 +183,7 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 | Route | Bridge | Notes |
 | --- | --- | --- |
 | `GET /api/v1/campaigns/:id` | `campaign.get` | `:id` is validated as 64 hex. Duke calls it with the workspace's approval `subjectDigest` |
-| `POST /api/v1/audits/:id/again {seconds?}` | `audit.get` for the parent, then `audit.start{auditId, workspaceId: parent.workspaceId, againOf: id, seconds?}` | 202 `{auditId}`. A Mentat `conflict` is 409 with its message |
+| `POST /api/v1/audits/:id/again {auditId, seconds?}` (the browser generates `auditId` per form, so a retry cannot start a second run) | `audit.get` for the parent, then `audit.start{auditId, workspaceId: parent.workspaceId, againOf: id, seconds?}` | 202 `{auditId}`. A Mentat `conflict` is 409 with its message |
 | `POST /api/v1/decisions/prepare {kind:'intent.answers', auditId, questionId, reason}` | `decision.prepare` | Target `aid:questionId`. `decisionCurrent` returns true and `refreshDecided` does nothing, as for `rule.decision` |
 | `GET /api/v1/audits/:id/result` | `audit.result` | Each question also gets `unknownDecision?` with target `aid:questionId` |
 
