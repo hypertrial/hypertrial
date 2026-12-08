@@ -536,6 +536,15 @@ class Store:
         with self._connect() as db:
             return db.execute("SELECT 1 FROM source_correction_fences WHERE session_id=? AND head=?", (session_id, head)).fetchone() is not None
 
+    def source_head_fence_owner(self, session_id: str, head: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute("SELECT cycle_id FROM source_correction_fences WHERE session_id=? AND head=?", (session_id, head)).fetchone()
+            return row[0] if row else None
+
+    def source_cycle_blocked(self, session_id: str, cycle_id: str) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM source_correction_cycles WHERE id=? AND session_id=? AND status='blocked'", (cycle_id, session_id)).fetchone() is not None
+
     def record_source_decision(self, session_id: str, cycle_id: str, decision: dict) -> None:
         """Atomically record a source decision and fence the first revision."""
         encoded = _json(decision)
@@ -1090,6 +1099,11 @@ class Store:
         if fence is None:
             return False
         cycle_id = fence[0]
+        if payload.get("kind") == "audit_configured_checks":
+            # A blocked cycle is terminal, so read-only Audit checks may run on the accepted head it fenced.
+            status = db.execute("SELECT status FROM source_correction_cycles WHERE id=? AND session_id=?", (cycle_id, session_id)).fetchone()
+            if status is not None and status[0] == "blocked":
+                return False
         if payload.get("kind") == "review_final_source" and payload.get("source_cycle_id") == cycle_id:
             if job_id is None:
                 return True
