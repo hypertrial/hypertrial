@@ -1,7 +1,6 @@
 """Keeps unit tests off the Docker engine and gates the real-runner tests.
 
-Loaded as a pytest plugin (`-p docker_isolation` in pyproject.toml). It is not a checker input,
-so it can change without the verify-worker gate.
+Loaded as a pytest plugin (`-p docker_isolation` in pyproject.toml).
 """
 
 import os
