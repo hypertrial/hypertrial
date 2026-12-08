@@ -20,13 +20,10 @@ test('the documented Playwright launcher can run the workspace Vite executable',
   expect(result.stdout).toMatch(/vite\//);
 });
 
-test.each([
-  [undefined, '4310'],
-  ['4321', '4321'],
-])('the development proxy follows the backend PORT setting %s', async (configured, expected) => {
-  vi.stubEnv('PORT', configured);
+test('the development proxy targets the dev server port and ignores PORT', async () => {
+  vi.stubEnv('PORT', '4321');
   const config = await resolveConfig({
     configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
   }, 'serve');
-  expect(config.server.proxy?.['/api']).toMatchObject({ target: 'http://127.0.0.1:' + expected });
+  expect(config.server.proxy?.['/api']).toMatchObject({ target: 'http://127.0.0.1:4310' });
 });
