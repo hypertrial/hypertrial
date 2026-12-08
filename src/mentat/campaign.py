@@ -100,6 +100,17 @@ def admit(state: Path, wid: str, campaign: str, again_of: str | None) -> int:
     return len(completed) + 1
 
 
+def newest_reviewed(state: Path, wid: str, campaign: str) -> dict | None:
+    """The newest member's reviewed FAS as a carried record {fromAudit, checkpoint, files}, or None when no member has one."""
+    for item in reversed(_members(state, wid, campaign)):
+        manifest = Path(state) / "audits" / item["auditId"] / "reviewed" / "manifest.json"
+        if manifest.is_file():
+            body = evidence.read_json(manifest)
+            return {"fromAudit": item["auditId"], "checkpoint": body["checkpoint"],
+                    "files": [{"path": file["path"], "sha256": file["sha256"]} for file in body["files"]]}
+    return None
+
+
 def owner_context(state: Path, campaign: str, again_of: str) -> dict:
     """The owner context for the run that runs again from again_of, without its auditId and run.
 
@@ -125,16 +136,8 @@ def owner_context(state: Path, campaign: str, again_of: str) -> dict:
                     if item["questionId"] == question_id)
         answered.append({"questionId": question_id, "question": text, "answer": entry["reason"],
                          "auditId": aid, "entryDigest": entry["digest"]})
-    carried = None
-    for item in reversed(members):
-        manifest = Path(state) / "audits" / item["auditId"] / "reviewed" / "manifest.json"
-        if manifest.is_file():
-            body = evidence.read_json(manifest)
-            carried = {"fromAudit": item["auditId"], "checkpoint": body["checkpoint"],
-                       "files": [{"path": file["path"], "sha256": file["sha256"]} for file in body["files"]]}
-            break
     return {"version": 1, "campaignId": campaign, "againOf": again_of, "suggestions": suggestions,
-            "answers": answered, "carried": carried}
+            "answers": answered, "carried": newest_reviewed(state, wid, campaign)}
 
 
 def status(state: Path, wid: str, campaign: str) -> dict:

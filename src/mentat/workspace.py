@@ -62,7 +62,7 @@ def _read_record(state: Path, wid: str) -> dict:
     return evidence.read_json(path)
 
 
-def _clone(source: Path, copy: Path) -> None:
+def clone(source: Path, copy: Path) -> None:
     """A local clone without hardlinks. Only the file transport is allowed, because autonomy_runtime.git refuses it."""
     env = {**gitio.git_env(), "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
     code, _, _ = process.run(
@@ -139,7 +139,7 @@ def create(state: Path, repo: Path, template: str) -> dict:
     partial = copies / f".{wid}.partial"
     evidence.durable_directory(copies)
     try:
-        _clone(repo, partial)
+        clone(repo, partial)
         for name in git(partial, "remote").split():
             git(partial, "remote", "remove", name)
         git(partial, "checkout", "--quiet", "-B", BRANCH, source_head)
