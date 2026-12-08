@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { CodexLogin, ImageBuildResult, NextAction, OperationReceipt, Project, RunnerStatus, Snapshot, SystemStatus } from '@hypertrial/contracts';
 import { request } from './api';
+import { ApiKeySection } from './ApiKeySection';
 import { Dialog, ErrorNotice, Status } from './ui';
 
 type Act = <T>(path: string, body?: unknown) => Promise<T | undefined>;
@@ -79,6 +80,7 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
         <p>{guidance(codex.next, codex.ready)}</p>
       </div>
     </section>}
+    {status && <ApiKeySection apiKey={status.apiKey}/>}
     {runner && <section className="settings-section" aria-labelledby="setup-runner">
       <div><h2 id="setup-runner">Runner</h2><p>The Docker VM that runs verification.</p></div>
       <div>

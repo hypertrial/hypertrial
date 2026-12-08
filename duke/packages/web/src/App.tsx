@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useMatch, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { Activity, ChevronRight, FolderGit2, Home, Plus, Search, Settings as SettingsIcon, Wrench } from 'lucide-react';
-import type { Project, ReadinessCheck, Settings, Snapshot } from '@hypertrial/contracts';
-import { bootstrap, getState, patch, post } from './api';
+import type { AuditUpdated, Project, QueueList, ReadinessCheck, Settings, Snapshot } from '@hypertrial/contracts';
+import { bootstrap, getState, patch, post, request } from './api';
 import TaskView from './TaskView';
 import MentatSession from './MentatSession';
 import FlightBoard from './FlightBoard';
 import ProjectPanel, { projectHref } from './ProjectPanel';
 import SetupView from './SetupView';
+import { QueueBadge } from './QueueBadge';
 import { Dialog, Empty, ErrorNotice } from './ui';
 
 type Modal = 'repo' | 'task' | 'command' | null;
@@ -42,6 +43,7 @@ export default function App() {
     return snapshot;
    },
  });
+ const queue = useQuery({ queryKey: ['queue'], enabled: session, queryFn: () => request<QueueList>('/queue') });
  useEffect(() => {
   if (!session) return;
   const events = new EventSource('/api/v1/events');
@@ -49,6 +51,7 @@ export default function App() {
   let synchronizing = false;
   let pendingNotification = false;
   const refresh = () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'mentat-session' && query.queryKey[0] !== 'project-readiness' && !(query.queryKey[0] === 'task-changes' && query.queryKey[2])}, {cancelRefetch: false});
+  const refreshRuns = () => { void client.invalidateQueries({queryKey: ['audit']}); void client.invalidateQueries({queryKey: ['audits']}); void client.invalidateQueries({queryKey: ['queue']}); };
   events.onopen = async () => {
    const attempt = ++opening;
    synchronizing = true;
@@ -58,6 +61,7 @@ export default function App() {
     if (attempt !== opening) return;
     streamSince.current = Date.now();
     await client.fetchQuery({queryKey: ['state'], staleTime: 0, retry: false});
+    refreshRuns();
     if (attempt === opening) setConnected(true);
    } catch {
     if (attempt === opening) setConnected(false);
@@ -70,6 +74,15 @@ export default function App() {
   };
   events.onmessage = () => { if (synchronizing) pendingNotification = true; else void refresh(); };
   events.onerror = () => { opening++; synchronizing = false; streamSince.current = undefined; setConnected(false); };
+  // Named events are not delivered to onmessage. The 15 s safety refetch for active audits is in RunView.
+  events.addEventListener('audit', event => {
+    const update: AuditUpdated = JSON.parse(event.data);
+    client.setQueryData(['audit-log-bytes', update.auditId], update.logBytes);
+    void client.invalidateQueries({queryKey: ['audit', update.auditId]});
+    void client.invalidateQueries({queryKey: ['audits', update.workspaceId]});
+    void client.invalidateQueries({queryKey: ['queue']});
+  });
+  events.addEventListener('queue', () => void client.invalidateQueries({queryKey: ['queue']}));
   return () => { opening++; streamSince.current = undefined; events.close(); };
  }, [session, client]);
  useEffect(() => {
@@ -138,6 +151,7 @@ export default function App() {
       </details>)}
     </div>
     <div className="top-actions">
+     <QueueBadge entries={queue.data?.entries ?? []}/>
      {data.projects.length > 0 && <button className="button ghost" onClick={() => setModal('repo')}><Plus size={15}/> Add Repository</button>}
      <button className="button primary" disabled={!data.projects.length} onClick={() => setModal('task')}><Plus size={15}/> New Task</button>
     </div>
