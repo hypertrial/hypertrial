@@ -125,8 +125,12 @@ def manifest() -> dict:
     }
 
 
+def scope_form(**changes) -> dict:
+    return {"summary": SUMMARY, "plan": PLAN, "manifest": manifest(), "requirements": [], **changes}
+
+
 def save(state: Path, wid: str, form: dict | None = None) -> dict:
-    return scope.save(state, wid, SUMMARY, PLAN, manifest() if form is None else form)
+    return scope.save(state, wid, scope_form(manifest=manifest() if form is None else form))
 
 
 def test_save_seeds_and_commits_a_six_area_fas(tmp_path):
@@ -285,21 +289,21 @@ def test_invalid_scope_writes_nothing(tmp_path, contract, edit):
 
     assert result["status"] == "invalid" and result["errors"]
     assert (git(copy, "rev-parse", "HEAD"), tree_digest(state), tree_digest(copy)) == before
-    assert scope.get(state, wid) == {"status": "empty"}
+    assert scope.get(state, wid)["status"] == "empty"
 
 
 def test_bad_parameters_are_invalid_requests(tmp_path):
     state, wid, copy = make_workspace(tmp_path)
     head = git(copy, "rev-parse", "HEAD")
     refused = [
-        (SUMMARY + "\nsecond line", PLAN, manifest()),
-        (SUMMARY, [], manifest()),
-        (SUMMARY, PLAN, {**manifest(), "source_revision": head}),
-        (SUMMARY, PLAN, {k: v for k, v in manifest().items() if k != "notes_path"}),
+        scope_form(summary=SUMMARY + "\nsecond line"),
+        scope_form(plan=[]),
+        scope_form(manifest={**manifest(), "source_revision": head}),
+        scope_form(manifest={k: v for k, v in manifest().items() if k != "notes_path"}),
     ]
-    for summary, plan, form in refused:
+    for form in refused:
         with pytest.raises(workspace.WorkspaceError) as error:
-            scope.save(state, wid, summary, plan, form)
+            scope.save(state, wid, form)
         assert error.value.code == "invalid_request"
 
 
@@ -342,7 +346,7 @@ def test_subject_changes_when_pin_changes(tmp_path):
 
 def test_get_reports_empty_saved_and_stale(tmp_path):
     state, wid, copy = make_workspace(tmp_path)
-    assert scope.get(state, wid) == {"status": "empty"}
+    assert scope.get(state, wid)["status"] == "empty"
     saved = save(state, wid)
 
     got = scope.get(state, wid)
@@ -404,7 +408,7 @@ def test_concurrent_saves_end_consistent(tmp_path):
     def run(summary):
         barrier.wait()
         try:
-            outcomes.append(scope.save(state, wid, summary, PLAN, manifest())["status"])
+            outcomes.append(scope.save(state, wid, scope_form(summary=summary))["status"])
         except Exception as exc:  # reported by the assertion below
             outcomes.append(exc)
 
