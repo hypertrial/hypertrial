@@ -5,10 +5,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DukeService } from '../../packages/server/src/service';
-import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { Project, Task } from '@hypertrial/contracts';
-import { enterTempHome } from './mentat-home';
+import { enterTempHome, fakeMentat } from './mentat-home';
 
 // Gate A only: Duke starts no model session. The fake codex on PATH answers the runtime probes.
 class NoModelCodex {
@@ -65,8 +64,8 @@ afterEach(() => {
 });
 
 // Needs the Docker runner (Colima) for the baseline verification. Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
-// Runs the in-tree Mentat build unless MENTAT_BIN overrides it; the bridge checks either one against the in-tree identity.
-const bin = process.env.MENTAT_BIN || inTreeMentat;
+// Runs the in-tree Mentat through the fake Keychain and Notion (mentat-home.ts), so MENTAT_BIN is not honored here.
+const bin = fakeMentat;
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1' || !existsSync(bin))('Mentat M10 integration (DUKE_DOCKER_TESTS=1)', () => {
   it('reviews a contract change against the approved base, exports a passing baseline, and reports a flipped byte as a violation', async () => {
     // The bridge child inherits HOME, so the Mentat queue must not land in the real home.

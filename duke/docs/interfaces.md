@@ -301,3 +301,17 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 `GET /api/v1/operations/:id` also allows kinds `proof.image.build`, `proof.prepare` and `proof.check`. `GET /api/v1/system` includes `lean: {version, imageId, next}` from `system.status`.
 
 SQLite stores nothing new. Campaigns are always read from Mentat.
+
+## Claims and Notion (M12)
+
+Every mutation below needs the session and `X-CSRF-Token`. Each route calls the bridge method of the same purpose, whose shape is in `docs/specifications/duke-bridge-v2.md` (M12 amendment). `base` is the project's `baseRevision`, and the browser never sends a path.
+
+| Route | Bridge | Notes |
+| --- | --- | --- |
+| `GET /api/v1/projects/:id/claims` | `claims.render {repo, base: baseRevision}` | Read-only. Returns the render result, with `page: project.claimsPage ?? null` added |
+| `POST /api/v1/projects/:id/claims/check {page}` | `claims.check` | 202 `{operationId}`. After Mentat accepts the start, the server saves `page` as `project.claimsPage`. The page is not secret |
+| `POST /api/v1/projects/:id/claims/publish {page}` | `claims.publish` | 202 `{operationId}`, as check |
+| `PUT /api/v1/settings/notion-token {token}` | `settings.setNotionToken` | Returns `{set, last4}`. The body schema is `z.string().regex(/^(ntn\|secret)_[A-Za-z0-9]{20,200}$/)`. The token is never logged, stored or echoed, including in zod errors |
+| `DELETE /api/v1/settings/notion-token` | `settings.clearNotionToken` | Idempotent. Returns `{set, last4}` |
+
+`GET /api/v1/operations/:id` also allows kinds `claims.check` and `claims.publish`. `GET /api/v1/system` includes `notionToken: {set, last4}` from `system.status`.

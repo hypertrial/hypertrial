@@ -1,5 +1,7 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { base, revision, snapshot, project, task, detail } from '../fixtures/ui';
+import { claimsWith } from '../fixtures/claims';
+import { ex } from '../fixtures/audit';
 
 // Stateful browser contract fixture; this does not represent a real verification run.
 async function fixture(page: Page, theme: 'light' | 'dark') {
@@ -22,6 +24,9 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     if (path === '/tasks/t1/evidence' && request.method() === 'GET') return route.fulfill({ json: { taskId: 't1', runId: candidate.assurance.runId, revision, status: 'unavailable' } });
     if (path === '/queue' && request.method() === 'GET') return route.fulfill({ json: { entries: [] } });
     if (path === '/projects/p1/contract/changes' && request.method() === 'GET') return route.fulfill({ json: { base, contractDigest: 'fixture-digest', delta: null } });
+    // The Contract view's Claims Spec reads the committed spec and the token status in the background.
+    if (path === '/projects/p1/claims' && request.method() === 'GET') return route.fulfill({ json: claimsWith() });
+    if (path === '/system' && request.method() === 'GET') return route.fulfill({ json: { apiKey: { set: true, last4: '0001' }, notionToken: ex.notionTokenCleared, queue: { length: 0 } } });
     const body = request.postDataJSON();
     calls.push({ path, body });
     if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }

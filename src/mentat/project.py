@@ -32,7 +32,8 @@ from .project_formal import LEAN_NAME_PATTERN
 
 CHECKS_PREFIX = "{checks}/"
 # Presentation modules stay out of the verifier digest, and only cli may import them.
-PRESENTATION_MODULES = ("claims_notion",)
+# Empty: bridge claims operations run claims_notion in the verifier process, so it is verifier code.
+PRESENTATION_MODULES = ()
 # Every other module directly under src/mentat must be listed here; tests enforce this.
 VERIFIER_MODULES = (
     "__init__",
@@ -61,6 +62,7 @@ VERIFIER_MODULES = (
     "canonical",
     "check_discovery",
     "claims",
+    "claims_notion",
     "cli",
     "cohort",
     "colima",

@@ -1,0 +1,37 @@
+#!/bin/sh
+# The in-tree Mentat with the Keychain and Notion faked, for Duke's integration test. The bridge child's env is fixed to
+# PATH, HOME, TMPDIR and LANG, so the test passes the fakes through HOME: $HOME/fake-notion.api holds the local Notion
+# base URL. The bridge's stderr goes to $HOME/bridge-stderr.log, so the test can scan it.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/../../../.." && pwd)
+exec 2>>"$HOME/bridge-stderr.log"
+exec "$root/.venv/bin/python" -I -c '
+import os, sys
+root, args = sys.argv[1], sys.argv[2:]
+home = os.environ["HOME"]
+sys.path.insert(0, root)
+from mentat import claims_notion, keychain
+from tests.conftest import FAKE_SECURITY
+notion = os.path.join(home, "fake-notion.api")
+# Without a fake Notion (every test but the claims one), Notion is a closed port, as tests/conftest.py makes it.
+api = open(notion).read().strip() if os.path.exists(notion) else "http://127.0.0.1:9/v1"
+if not api.startswith("http://127.0.0.1:"):
+    raise SystemExit("the fake Notion API must be on 127.0.0.1")
+# The fake security is a Python script behind a shell wrapper, written atomically because concurrent bridges share it.
+script = os.path.join(home, "fake-security.py")
+security = os.path.join(home, "fake-security")
+for path, text in ((script, FAKE_SECURITY), (security, "#!/bin/sh\nexec \"" + sys.executable + "\" \"" + script + "\" \"$@\"\n")):
+    tmp = path + "." + str(os.getpid())
+    with open(tmp, "w") as handle:
+        handle.write(text)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+os.environ["FAKE_SECURITY_STORE"] = os.path.join(home, "keychain.json")
+os.environ["FAKE_SECURITY_LOG"] = os.path.join(home, "keychain.log")
+keychain.SECURITY = security
+claims_notion.API = api
+sys.argv = ["mentat", *args]
+from mentat.cli import app
+sys.exit(app())
+' "$root" "$@"

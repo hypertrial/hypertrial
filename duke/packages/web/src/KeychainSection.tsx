@@ -1,0 +1,70 @@
+import { useId, useState, type FormEvent } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import type { ApiKeyStatus } from '@hypertrial/contracts';
+import { request } from './api';
+import { Dialog, ErrorNotice } from './ui';
+import './run-hardening.css';
+
+// KeychainSection: a secret Mentat keeps in the macOS Keychain. Duke sees only {set, last4}. The typed value is cleared
+// from the field on submit and is never logged or displayed. `field` is the JSON key the route expects.
+export function KeychainSection({ status, title, copy, label, field, route, removeCopy }: {
+  status: ApiKeyStatus; title: string; copy: string; label: string; field: 'key' | 'token'; route: string; removeCopy: string;
+}) {
+  const client = useQueryClient();
+  const titleId = useId();
+  const fieldId = useId();
+  const [secret, setSecret] = useState('');
+  const [replacing, setReplacing] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const refresh = () => client.invalidateQueries({ queryKey: ['system'] });
+  const save = useMutation({
+    mutationFn: (value: string) => request<ApiKeyStatus>(route, { method: 'PUT', body: JSON.stringify({ [field]: value }) }),
+    onSuccess: () => { setReplacing(false); void refresh(); },
+  });
+  const clear = useMutation({
+    mutationFn: () => request<ApiKeyStatus>(route, { method: 'DELETE' }),
+    onSuccess: () => { setConfirmClear(false); void refresh(); },
+  });
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const value = secret;
+    setSecret('');
+    save.mutate(value);
+  };
+  const showForm = !status.error && (!status.set || replacing);
+
+  return <section className="settings-section keychain-section" aria-labelledby={titleId}>
+    <div><h2 id={titleId}>{title}</h2><p>{copy}</p></div>
+    <div>
+      {status.error
+        ? <><span className="status status-error"><span className="status-dot"/>{status.error}</span><p>Unlock your login keychain, then select Check Again.</p></>
+        : status.set
+          ? <span className="status status-ready"><span className="status-dot"/>Set · Ends in {status.last4}</span>
+          : <span className="status status-missing"><span className="status-dot"/>Not Set</span>}
+      <ErrorNotice error={save.error}/>
+      {showForm
+        ? <form className="keychain-form" onSubmit={submit}>
+          <label htmlFor={fieldId}>{label}</label>
+          <input id={fieldId} type="password" autoComplete="off" spellCheck={false} required value={secret} disabled={save.isPending} onChange={event => setSecret(event.target.value)}/>
+          <div className="section-actions">
+            <button className="button primary" type="submit" disabled={save.isPending}>Set</button>
+            {status.set && <button className="button secondary" type="button" onClick={() => setReplacing(false)}>Cancel</button>}
+          </div>
+        </form>
+        : status.error
+          ? <div className="section-actions"><button className="button secondary" onClick={() => void refresh()}>Check Again</button></div>
+          : <div className="section-actions">
+          <button className="button secondary" onClick={() => setReplacing(true)}>Replace</button>
+          <button className="button secondary" onClick={() => setConfirmClear(true)}>Clear</button>
+        </div>}
+    </div>
+    {confirmClear && <Dialog title={`Clear ${title}?`} close={() => setConfirmClear(false)}>
+      <p className="dialog-copy">{removeCopy}</p>
+      <ErrorNotice error={clear.error}/>
+      <div className="dialog-actions">
+        <button className="button secondary" data-autofocus onClick={() => setConfirmClear(false)}>Cancel</button>
+        <button className="button primary" disabled={clear.isPending} onClick={() => clear.mutate()}>Clear</button>
+      </div>
+    </Dialog>}
+  </section>;
+}

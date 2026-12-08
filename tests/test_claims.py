@@ -6,7 +6,7 @@ from helpers import commit
 from markdown_it import MarkdownIt
 from typer.testing import CliRunner
 
-from mentat import cli
+from mentat import claims_notion, cli, keychain
 from mentat.project import load_project
 
 pytest_plugins = ["test_project"]
@@ -149,20 +149,28 @@ def test_notion_is_only_consulted_when_requested(project_repo, monkeypatch):
     assert invoke(repo, "render").exit_code == 0
     base = commit(repo, "add claims")
     calls = []
+    page = "a" * 32
 
-    def check_notion(page, content, revision, *, publish):
-        calls.append((page, content, revision, publish))
+    def check_notion(page, content, revision, *, token, publish):
+        calls.append((page, content, revision, token, publish))
         return True
 
-    monkeypatch.setattr(cli, "notion_claims", check_notion)
+    monkeypatch.setattr(claims_notion, "notion_claims", check_notion)
+    monkeypatch.setattr(keychain, "read", lambda item: "ntn_0123456789abcdefABCDEF0123456789")
     assert invoke(repo, "check").exit_code == 0
     assert invoke(repo, "check", "--base", base).exit_code == 0
     assert calls == []
-    assert invoke(repo, "check", "--notion", "page").exit_code == 2
+    assert invoke(repo, "check", "--notion", page).exit_code == 2
     assert calls == []
-    assert invoke(repo, "check", "--base", base, "--notion", "page").exit_code == 0
+    assert invoke(repo, "check", "--base", base, "--notion", page).exit_code == 0
     assert len(calls) == 1
-    assert calls[0] == ("page", (repo / ".mentat/claims.md").read_bytes(), base, False)
+    assert calls[0] == (
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        (repo / ".mentat/claims.md").read_bytes(),
+        base,
+        "ntn_0123456789abcdefABCDEF0123456789",
+        False,
+    )
 
 
 def test_render_refuses_symlinked_claims_and_contract_directory(project_repo, tmp_path):

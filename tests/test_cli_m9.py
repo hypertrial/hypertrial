@@ -57,7 +57,7 @@ def repo(tmp_path, monkeypatch):
     """A repository on the pinned runner, with the runner and Codex checks passing. Nothing is initialized yet."""
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
-    monkeypatch.setattr(keychain, "key_status", lambda: {"present": True, "source": "keychain", "last4": "0001"})
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": True, "source": "keychain", "last4": "0001"})
     default = autonomy.default_config
     monkeypatch.setattr(autonomy, "default_config", lambda root: pinned(default(root)))
     path = tmp_path / "repo"

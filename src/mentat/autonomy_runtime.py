@@ -171,9 +171,9 @@ def diagnostics(repo: Path, backend: str = "responses") -> dict:
     result: dict[str, Any] = {"backend": backend,
                               "gh": {"available": bool(shutil.which("gh"))}}
     if backend == "responses":
-        from .keychain import key_status
+        from .keychain import OPENAI, status
 
-        result["responses"] = {"model": _MODEL, "reasoning_effort": "high", "api_key": key_status()}
+        result["responses"] = {"model": _MODEL, "reasoning_effort": "high", "api_key": status(OPENAI)}
     else:
         result["codex"] = {"required": CODEX_VERSION, "available": bool(shutil.which("codex")), "model": _MODEL, "reasoning_effort": "high"}
         if result["codex"]["available"]:

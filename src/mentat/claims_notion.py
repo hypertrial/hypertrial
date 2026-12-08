@@ -1,7 +1,6 @@
 """Compare or publish a Claims Spec on a single Notion page."""
 
 import json
-import os
 import re
 from collections.abc import Iterator
 from http.client import HTTPException
@@ -13,6 +12,7 @@ from uuid import UUID
 
 from .claims import code_span, escape_prose
 
+API = "https://api.notion.com/v1"
 _START = "Source: working-tree draft"
 _END = "---"
 _SOURCE = re.compile(r"Source commit: `(?:[0-9a-f]{40}|[0-9a-f]{64})` · ([1-9][0-9]{0,2}) claims?")
@@ -65,7 +65,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _page_id(page: str) -> str:
+def page_id(page: str) -> str:
     if re.fullmatch(_PAGE_ID, page):
         return str(UUID(page))
     url = urlsplit(page)
@@ -87,11 +87,10 @@ def _page_id(page: str) -> str:
     raise ValueError("provide a Notion page URL or page ID")
 
 
-def _request(page_id: str, payload: dict | None = None) -> str:
-    token = os.environ.get("MENTAT_NOTION_TOKEN")
+def _request(page_id: str, payload: dict | None = None, *, token: str) -> str:
     if not token or not token.isascii() or not token.isprintable() or " " in token:
-        raise ValueError("set MENTAT_NOTION_TOKEN to a Notion connection token")
-    url = f"https://api.notion.com/v1/pages/{page_id}/markdown"
+        raise ValueError("The Notion token in the Keychain is malformed; set it again")
+    url = f"{API}/pages/{page_id}/markdown"
     if payload is None:
         url += "?markdown_version=v2"
     request = Request(
@@ -110,9 +109,13 @@ def _request(page_id: str, payload: dict | None = None) -> str:
         with build_opener(_NoRedirect()).open(request, timeout=15) as response:
             raw = response.read(_LIMIT + 1)
     except HTTPError as exc:
-        raise ValueError(
-            f"Notion API returned HTTP {exc.code}; check page access or retry later"
-        ) from None
+        if exc.code == 401:
+            message = "The Notion token was rejected; set it again in Setup"
+        elif exc.code == 429:
+            message = "Notion is rate limiting requests; retry later"
+        else:
+            message = f"Notion API returned HTTP {exc.code}; check page access or retry later"
+        raise ValueError(message) from None
     except (URLError, TimeoutError, OSError, HTTPException):
         raise ValueError("Notion API request failed; check page status before retrying") from None
     if len(raw) > _LIMIT:
@@ -465,11 +468,11 @@ def _has_claims_layout(lines: list[str], count: int) -> bool:
     return True
 
 
-def _matches(section: str | None, claims: bytes) -> bool:
+def _matches(section: str | None, source: str, claims: bytes) -> bool:
     if section is None:
         return False
-    source, *body = _normalized(section.removesuffix(_END))
-    return bool(_SOURCE.fullmatch(source)) and body == _normalized(_body(claims))
+    lines = _normalized(section.removesuffix(_END))
+    return lines == [source, *_normalized(_body(claims))]
 
 
 def _publish_body(body: str) -> str:
@@ -482,14 +485,10 @@ def _publish_body(body: str) -> str:
     return "\n".join(_LEGACY_SELECTOR.sub(selector_as_code, line) for line in body.split("\n"))
 
 
-def notion_claims(page: str, claims: bytes, base: str, *, publish: bool = False) -> bool:
-    page_id = _page_id(page)
-    current = _section(_request(page_id))
-    if _matches(current, claims):
-        return True
-    if not publish:
-        return False
-
+def notion_claims(
+    page: str, claims: bytes, base: str, *, token: str, publish: bool = False
+) -> bool:
+    target = page_id(page)
     body = _publish_body(_body(claims))
     heading = (
         _NUMBERED_HEADING
@@ -498,7 +497,15 @@ def notion_claims(page: str, claims: bytes, base: str, *, publish: bool = False)
     )
     count = sum(bool(heading.fullmatch(line)) for line in _normalized(body))
     label = "claim" if count == 1 else "claims"
-    desired = f"Source commit: `{base}` · {count} {label}\n\n{body}\n\n{_END}"
+    # The provenance line is part of the managed section, so a page at another base is stale.
+    source = f"Source commit: `{base}` · {count} {label}"
+    current = _section(_request(target, token=token))
+    if _matches(current, source, claims):
+        return True
+    if not publish:
+        return False
+
+    desired = f"{source}\n\n{body}\n\n{_END}"
     if current is None:
         raise ValueError(
             "initialize the Notion page with a 'Source: working-tree draft' paragraph "
@@ -511,11 +518,11 @@ def notion_claims(page: str, claims: bytes, base: str, *, publish: bool = False)
         "update_content": {"content_updates": [{"old_str": current, "new_str": desired}]},
     }
     try:
-        _request(page_id, payload)
+        _request(target, payload, token=token)
     except ValueError:
-        if _matches(_section(_request(page_id)), claims):
+        if _matches(_section(_request(target, token=token)), source, claims):
             return True
         raise
-    if not _matches(_section(_request(page_id)), claims):
+    if not _matches(_section(_request(target, token=token)), source, claims):
         raise ValueError("Notion content did not match the Claims Spec after publication")
     return True

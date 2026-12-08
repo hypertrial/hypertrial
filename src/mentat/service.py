@@ -25,6 +25,7 @@ from . import (
     audit_run,
     autonomy_run,
     campaign,
+    claims_notion,
     cohort,
     colima,
     decision,
@@ -54,6 +55,7 @@ from .autonomy_runtime import CODEX_VERSION, CodexAgent, codex_status, git
 from .autonomy_spec_scope import FAS_PATH
 from .autonomy_state import IntegrationCapacityError, Store
 from .canonical import decode_json, digest, json_bytes
+from .claims import checked_claims, render_claims, write_claims
 from .decisions import (
     ACCEPTANCE,
     APPROVAL,
@@ -66,7 +68,7 @@ from .decisions import (
     DecisionError,
 )
 from .gitio import git_env, repo_root, verify_revision
-from .project import Project, load_project, safe_relative_path, snapshot
+from .project import Project, contract_inputs, load_project, safe_relative_path, snapshot
 
 MAX_MESSAGE = 1_000_000
 MAX_REVIEW = 900_000  # the most one spec_check result may be, in bytes of canonical JSON
@@ -952,7 +954,7 @@ def _key_preflight(backend: str) -> None:
     """The responses backend needs the API key in the Keychain. Read outside runner_guard, so a Keychain prompt holds no runner lock."""
     if backend != "responses":
         return
-    key = keychain.key_status()
+    key = keychain.status(keychain.OPENAI)
     if "error" in key:
         raise workspace.WorkspaceError("internal", key["error"])
     if not key["present"]:
@@ -1558,29 +1560,32 @@ def queue_list(state: Path) -> dict:
     return {"entries": [_queue_entry(entry, here) for entry in runqueue.entries()]}
 
 
-def api_key_status() -> dict:
-    """Whether the OpenAI API key is set, its last four characters, and the Keychain error when it could not be read.
-    The key itself is never returned."""
-    status = keychain.key_status()
+_SECRETS = {"openai": keychain.OPENAI, "notion": keychain.NOTION}
+
+
+def secret_status(name: str) -> dict:
+    """Whether a Keychain secret is set, its last four characters, and the Keychain error when it could not be read.
+    The secret itself is never returned."""
+    status = keychain.status(_SECRETS[name])
     value = {"set": status["present"], "last4": status["last4"]}
     if "error" in status:
         value["error"] = status["error"]
     return value
 
 
-def settings_set_api_key(key: str) -> dict:
+def set_secret(name: str, value: str) -> dict:
     try:
-        keychain.set_key(key)
-    except ValueError as exc:  # the format check; its message never echoes the key
+        keychain.store(_SECRETS[name], value)
+    except ValueError as exc:  # the format check; its message never echoes the value
         raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
     except keychain.KeychainError as exc:
         raise workspace.WorkspaceError("internal", str(exc)) from exc
-    return {"set": True, "last4": key[-4:]}
+    return {"set": True, "last4": value[-4:]}
 
 
-def settings_clear_api_key() -> dict:
+def clear_secret(name: str) -> dict:
     try:
-        keychain.clear_key()
+        keychain.delete(_SECRETS[name])
     except keychain.KeychainError as exc:
         raise workspace.WorkspaceError("internal", str(exc)) from exc
     return {"set": False, "last4": None}
@@ -1664,3 +1669,64 @@ def proof_campaign_ids(value: list[str] | None) -> list[str] | None:
             or len(set(value)) != len(value)):
         raise workspace.WorkspaceError("invalid_request", "proofCampaigns must be 1 to 8 distinct campaign IDs")
     return value
+
+
+def notion_token_status() -> dict:
+    """system.status's notionToken: only set and last4. A Keychain error reads as unset, and its text stays out of the strict shape."""
+    status = secret_status("notion")
+    return {"set": status["set"], "last4": status["last4"]}
+
+
+_NOTION_UNSET = "Set the Notion token in Setup or with mentat settings notion-token set"
+_LOCAL_STALE = "missing or stale .mentat/claims.md; run mentat claims render"
+
+
+def claims_render(repo: Path, base: str) -> dict:
+    """The Claims Spec the contract at base renders to, and whether the committed .mentat/claims.md matches it."""
+    _, _, contract, files = contract_inputs(repo, base)
+    markdown = render_claims(contract)
+    return {"base": base, "digest": hashlib.sha256(markdown).hexdigest(), "claims": len(contract.claims),
+            "inSync": files.get("claims.md") == markdown, "markdown": markdown.decode()}
+
+
+def claims_write(repo: Path) -> None:
+    """The working tree's .mentat/claims.md: the only file the Claims Spec writes."""
+    write_claims(repo)
+
+
+def claims_notion_preflight(page: str) -> str:
+    """The page ID a claims start binds. Refused before any Notion request, when the page or the token is missing."""
+    try:
+        target = claims_notion.page_id(page)
+    except ValueError as exc:
+        raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
+    try:
+        present = keychain.present(keychain.NOTION)
+    except keychain.KeychainError as exc:
+        raise workspace.WorkspaceError("internal", str(exc)) from exc
+    if not present:
+        raise workspace.WorkspaceError("invalid_request", _NOTION_UNSET)
+    return target
+
+
+def claims_sync(repo: Path, base: str | None, page: str | None, *, publish: bool) -> dict:
+    """Check the Claims Spec at base (the working tree when None) and, when page is given, its Notion copy.
+    Notion is contacted only when the local copy passes, and the token is read only then, once."""
+    if page is not None and base is None:
+        raise workspace.WorkspaceError(
+            "invalid_request", "Notion Claims Spec operations require --base with a full commit ID")
+    target = None if page is None else claims_notion.page_id(page)
+    content, local = checked_claims(repo, base)
+    if not local:
+        return {"local": "violation", "notion": None, "pageId": target, "detail": _LOCAL_STALE}
+    if base is None or target is None:  # a page always comes with a base, so this is the local-only check
+        return {"local": "pass", "notion": None, "pageId": None, "detail": ".mentat/claims.md is up to date"}
+    try:
+        token = keychain.read(keychain.NOTION)
+    except keychain.KeychainError as exc:
+        raise workspace.WorkspaceError("internal", str(exc)) from exc
+    if token is None:
+        raise workspace.WorkspaceError("invalid_request", _NOTION_UNSET)
+    in_sync = claims_notion.notion_claims(target, content, base, token=token, publish=publish)
+    detail = "Notion Claims Spec is in sync" if in_sync else "Notion Claims Spec is missing or stale"
+    return {"local": "pass", "notion": "pass" if in_sync else "violation", "pageId": target, "detail": detail}

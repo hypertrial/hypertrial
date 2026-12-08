@@ -130,7 +130,7 @@ includes them.
 
 ### Publish to one Notion page
 
-Grant a Notion connection read and update access to the page, and provide its token in `MENTAT_NOTION_TOKEN`. Set `PAGE` to the page URL or ID and `BASE` to the full contract commit ID.
+Grant a Notion connection read and update access to the page, and store its token in Duke Setup or with `mentat settings notion-token set`. Mentat keeps the token in the macOS Keychain. Set `PAGE` to the page URL or ID and `BASE` to the full contract commit ID.
 
 On a new page, add a top-level paragraph reading `Source: working-tree draft` and a divider directly after it. Publish replaces the section from the source line through the divider in one conditional edit, so simultaneous first publications cannot create duplicate sections.
 

@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DukeService } from '../../packages/server/src/service';
-import { inTreeMentat, type MentatError } from '../../packages/server/src/bridge';
+import type { MentatError } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { CohortResult, OperationReceipt, ScopeManifest } from '@hypertrial/contracts';
-import { enterTempHome } from './mentat-home';
+import { enterTempHome, fakeMentat } from './mentat-home';
 
 // No model call may start: the responses backend is refused before any run, and Codex is never reached.
 class NoModelCodex {
@@ -102,8 +102,8 @@ function filesUnder(root: string): Buffer[] {
 }
 
 // Needs the Docker runner (Colima). Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
-// Runs the in-tree Mentat build unless MENTAT_BIN overrides it; the bridge checks either one against the in-tree identity.
-const bin = process.env.MENTAT_BIN || inTreeMentat;
+// Runs the in-tree Mentat through the fake Keychain and Notion (mentat-home.ts), so MENTAT_BIN is not honored here.
+const bin = fakeMentat;
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1' || !existsSync(bin))('Mentat cohort integration (DUKE_DOCKER_TESTS=1)', () => {
   it('imports a cohort, lists and gets it, refuses a responses start without a key, exports and verifies it, and leaks no case ID', async () => {
     // The bridge child inherits HOME, so the Mentat queue must not land in the real home.

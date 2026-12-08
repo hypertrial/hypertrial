@@ -195,7 +195,7 @@ def quiet_status(monkeypatch):
     """Keep system.status off the real Colima, Codex and Keychain."""
     monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
     monkeypatch.setattr("mentat.bridge.codex_status", lambda: {"ready": False, "next": "install_codex"})
-    monkeypatch.setattr(keychain, "key_status", lambda: {"present": False, "source": None, "last4": None})
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": False, "source": None, "last4": None})
 
 
 @pytest.fixture

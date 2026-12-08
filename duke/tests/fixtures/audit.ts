@@ -226,7 +226,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       }
       return route.fulfill({ json: current });
     }
-    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, queue: { length: mock.queue.length } } });
+    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, notionToken: { set: false, last4: null }, queue: { length: mock.queue.length } } });
     if (path === '/queue') return route.fulfill({ json: { entries: mock.queue } });
     // Duke answers with the key's status only, never the key.
     if (path === '/settings/api-key') {

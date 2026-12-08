@@ -4,10 +4,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { DukeService } from '../../packages/server/src/service';
-import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { AuditSnapshot, OperationReceipt, ScopeManifest } from '@hypertrial/contracts';
-import { enterTempHome } from './mentat-home';
+import { enterTempHome, fakeMentat } from './mentat-home';
 
 // Gate A only: any attempt to start a model session fails the test.
 class NoModelCodex {
@@ -130,7 +129,7 @@ async function decideEveryRule(s: DukeService, aid: string) {
 
 // Needs the Docker runner (Colima). Opt in with DUKE_DOCKER_TESTS=1; hosted CI and verify-fast never set it.
 // The first run builds the python template image, which can take several minutes.
-const bin = process.env.MENTAT_BIN || inTreeMentat;
+const bin = fakeMentat;
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration (DUKE_DOCKER_TESTS=1)', () => {
   it('creates a python audit copy, saves its scope, approves it at Gate A and lists the entry', async () => {
     // The bridge child inherits HOME, so the Mentat queue must not land in the real home.

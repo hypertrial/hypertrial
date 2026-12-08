@@ -39,7 +39,7 @@ _KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 
 def _api_key() -> str:
     """Return the Keychain key; the value is never logged."""
-    key = keychain.read_key()
+    key = keychain.read(keychain.OPENAI)
     if key is None:
         raise ValueError("no OpenAI API key: set it in Setup (it is kept in the macOS Keychain)")
     if not re.fullmatch(r"[\x21-\x7e]+", key):

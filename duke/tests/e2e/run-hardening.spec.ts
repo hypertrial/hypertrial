@@ -159,19 +159,19 @@ test('the API key is set, replaced and removed in Setup, and only its last four 
   const mock = await mockAudit(page, { apiKey: { set: false, last4: null } });
   const replacement = 'sk-fixture-not-a-real-key-0002';
   await page.goto('/setup');
-  const section = page.locator('section.api-key-section');
+  const section = page.locator('section.keychain-section').filter({ has: page.getByRole('heading', { name: 'OpenAI API Key' }) });
   const field = page.getByLabel('API Key', { exact: true });
   await expect(section.getByText('Not Set', { exact: true })).toBeVisible();
   await field.fill(ex.apiKeySetRequest.params.key);
-  await button(section, 'Save Key').click();
-  await expect(section.getByText('Key Set · Ends in 0001')).toBeVisible();
+  await button(section, 'Set').click();
+  await expect(section.getByText('Set · Ends in 0001')).toBeVisible();
   await expect(field).toHaveCount(0);
-  await button(section, 'Replace Key').click();
+  await button(section, 'Replace').click();
   await page.getByLabel('API Key', { exact: true }).fill(replacement);
-  await button(section, 'Save Key').click();
-  await expect(section.getByText('Key Set · Ends in 0002')).toBeVisible();
-  await button(section, 'Remove Key').click();
-  await button(page.getByRole('dialog', { name: 'Remove API Key?' }), 'Remove Key').click();
+  await button(section, 'Set').click();
+  await expect(section.getByText('Set · Ends in 0002')).toBeVisible();
+  await button(section, 'Clear').click();
+  await button(page.getByRole('dialog', { name: 'Clear OpenAI API Key?' }), 'Clear').click();
   await expect(section.getByText('Not Set', { exact: true })).toBeVisible();
   await expect(page.getByLabel('API Key', { exact: true })).toBeVisible();
   expect(mock.bodies).toEqual([
@@ -190,7 +190,7 @@ test('an unreadable Keychain shows its error instead of Not Set, and Check Again
   const keychainError = 'Mentat could not read the macOS Keychain.';
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], apiKey: { set: false, last4: null, error: keychainError } });
   await page.goto('/setup');
-  const section = page.locator('section.api-key-section');
+  const section = page.locator('section.keychain-section').filter({ has: page.getByRole('heading', { name: 'OpenAI API Key' }) });
   await expect(section.getByText(keychainError, { exact: true })).toBeVisible();
   await expect(section.getByText('Unlock your login keychain, then select Check Again.')).toBeVisible();
   await expect(section.getByText('Not Set', { exact: true })).toHaveCount(0);
@@ -202,7 +202,7 @@ test('an unreadable Keychain shows its error instead of Not Set, and Check Again
   await expect(section.getByText(keychainError, { exact: true })).toBeVisible();
   mock.apiKey = savedKey;
   await button(section, 'Check Again').click();
-  await expect(section.getByText('Key Set · Ends in 0001')).toBeVisible();
+  await expect(section.getByText('Set · Ends in 0001')).toBeVisible();
   await expect(section.getByText(keychainError)).toHaveCount(0);
 });
 
@@ -270,7 +270,7 @@ test('a keyboard-only pass chooses the API key backend and starts the audit', as
 
 const themeChecks = [
   { view: 'run', path: runRoute, targets: ['.run-log-note', '.run-log-output', '.queue-badge > button'] },
-  { view: 'setup', path: '/setup', targets: ['.api-key-section h2', '.api-key-section .status'] },
+  { view: 'setup', path: '/setup', targets: ['.keychain-section h2', '.keychain-section .status'] },
 ];
 for (const width of [1280, 1440, 1920]) {
   for (const theme of ['light', 'dark'] as const) {

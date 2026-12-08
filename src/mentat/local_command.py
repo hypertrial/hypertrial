@@ -21,7 +21,7 @@ from typing import Protocol
 
 import typer
 
-from . import gitio, local_report, local_retention, pricing
+from . import gitio, keychain, local_report, local_retention, pricing
 from .autonomy import Coordinator
 from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy, private_directory, private_store
@@ -30,7 +30,6 @@ from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import CodexAgent, GitHub, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
-from .keychain import key_status
 from .project import safe_relative_path
 from .worker_docker import DockerWorker, runner_ready
 
@@ -112,7 +111,7 @@ def _toplevel() -> Path:
 
 
 def _auth_line() -> str:
-    status = key_status()
+    status = keychain.status(keychain.OPENAI)
     if not status["present"]:  # the Keychain error (for example a locked login keychain) when there is one
         raise ValueError(status.get("error") or "no OpenAI API key in the macOS Keychain; run `mentat settings api-key set` or add the key in Duke Setup")
     return "Using the OpenAI API key from the macOS Keychain"

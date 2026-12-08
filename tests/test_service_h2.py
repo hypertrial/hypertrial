@@ -37,13 +37,13 @@ def test_backend_and_cost_cap_are_refused_before_anything_is_written(tmp_path, b
 def test_responses_preflight_needs_the_key_and_does_not_ask_codex(tmp_path, monkeypatch):
     state, wid, _, _ = approved(tmp_path)
     monkeypatch.setattr(service, "codex_status", lambda: pytest.fail("codex is not checked for responses"))
-    monkeypatch.setattr(keychain, "key_status", lambda: {"present": False, "source": None, "last4": None})
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": False, "source": None, "last4": None})
     with pytest.raises(workspace.WorkspaceError, match="Set the OpenAI API key in Setup") as missing:
         service.audit_start(state, AID, wid, backend="responses", runner_guard=contextlib.nullcontext)
     assert missing.value.code == "invalid_request"
     assert not (state / "audits").exists()
 
-    monkeypatch.setattr(keychain, "key_status", lambda: {"present": False, "source": None, "last4": None,
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": False, "source": None, "last4": None,
                                                          "error": "unlock your login keychain"})
     with pytest.raises(workspace.WorkspaceError, match="unlock") as locked:
         service.audit_start(state, AID, wid, backend="responses", runner_guard=contextlib.nullcontext)
@@ -52,7 +52,7 @@ def test_responses_preflight_needs_the_key_and_does_not_ask_codex(tmp_path, monk
 
 def test_responses_stores_the_cap_and_a_replay_must_match_backend_and_cap(tmp_path, monkeypatch):
     state, wid, _, _ = approved(tmp_path)
-    monkeypatch.setattr(keychain, "key_status", lambda: {"present": True, "source": "keychain", "last4": "0001"})
+    monkeypatch.setattr(keychain, "status", lambda _item: {"present": True, "source": "keychain", "last4": "0001"})
     scope_digest = scope.approval_subject(state, wid)["scopeDigest"]
     service.audit_start(state, AID, wid, backend="responses", runner_guard=contextlib.nullcontext,
                         child=child(tmp_path, scope_digest))
@@ -144,20 +144,20 @@ def test_api_key_wrappers_return_only_the_status_and_keep_the_key_off_argv(monke
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(keychain, "_run", security)
-    assert service.api_key_status() == {"set": False, "last4": None}
-    assert service.settings_set_api_key(KEY) == {"set": True, "last4": "0001"}
-    assert service.api_key_status() == {"set": True, "last4": "0001"}
-    assert service.settings_clear_api_key() == {"set": False, "last4": None}
-    assert service.api_key_status() == {"set": False, "last4": None}
+    assert service.secret_status("openai") == {"set": False, "last4": None}
+    assert service.set_secret("openai", KEY) == {"set": True, "last4": "0001"}
+    assert service.secret_status("openai") == {"set": True, "last4": "0001"}
+    assert service.clear_secret("openai") == {"set": False, "last4": None}
+    assert service.secret_status("openai") == {"set": False, "last4": None}
 
     with pytest.raises(workspace.WorkspaceError, match="The key must be sk-") as bad:
-        service.settings_set_api_key("sk-short")
+        service.set_secret("openai", "sk-short")
     assert bad.value.code == "invalid_request" and "sk-short" not in str(bad.value)
 
     monkeypatch.setattr(keychain, "_run", lambda args, stdin=None: subprocess.CompletedProcess(args, 1, "", ""))
     with pytest.raises(workspace.WorkspaceError) as failed:
-        service.settings_set_api_key(KEY)
+        service.set_secret("openai", KEY)
     assert failed.value.code == "internal" and KEY not in str(failed.value)
     with pytest.raises(workspace.WorkspaceError) as cleared:
-        service.settings_clear_api_key()
+        service.clear_secret("openai")
     assert cleared.value.code == "internal"

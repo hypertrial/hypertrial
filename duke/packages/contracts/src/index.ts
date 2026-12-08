@@ -7,7 +7,7 @@ export type ContractCheckKind = 'behavior' | 'z3' | 'lean' | 'lean-comparator';
 export interface ContractClaim extends Claim { title?: string; expectedOutcome?: string; plannedChecks?: ContractCheckKind[]; plannedSignals?: { id: string; kind: ContractCheckKind }[] }
 export interface ContractSummary { status: 'unconfigured' | 'needs-approval' | 'approved' | 'error'; digest?: string; claims: ContractClaim[]; detail?: string; approvedSource?: string; files?: string[] }
 export interface ProjectReadiness { status: 'ready' | 'blocked' | 'unknown'; base: string; digest?: string; detail: string }
-export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string; contract: ContractSummary; demo?: boolean; unknownDecision?: { requestId: string } }
+export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string; contract: ContractSummary; demo?: boolean; unknownDecision?: { requestId: string }; claimsPage?: string }
 export interface Assurance { status: AssuranceStatus; runId?: string; revision?: string; base?: string; contractDigest?: string; qualification?: string; eligible: boolean; accepted: boolean; freshness: 'current' | 'historical' | 'unknown'; claims: Claim[]; detail?: string; method?: string; omissions?: string[]; acceptance?: DecisionEntry; review?: { status: 'pending' | 'defer' | 'reject'; entry?: DecisionEntry } }
 export interface Task { id: string; projectId: string; title: string; goal: string; model: string; effort: string; status: TaskStatus; createdAt: string; updatedAt: string; baseRevision: string; candidateRevision?: string; baselineScope?: BaselineScope; worktreePath?: string; branch?: string; threadId?: string; turnId?: string; error?: string; assurance: Assurance; tokens?: number; archived?: boolean; workspaceRemoved?: boolean }
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool' | 'system'; text: string; createdAt: string; toolName?: string }
@@ -39,7 +39,7 @@ export interface Settings { theme: 'system' | 'dark' | 'light'; model: string; e
 export interface RunnerStatus { state: 'missing' | 'stopped' | 'running' | 'drift' | 'error'; mounts: 'unshared' | 'mounted' | 'unknown'; resources?: { cpu: number; memory: number; disk: number }; versions: Record<string, string | null>; detail: string; next: NextAction }
 export type CodexLogin = 'chatgpt' | 'api key' | 'none';
 // operations lists runner, image and Lean image operations still in progress, so a reloaded page can attach to them.
-export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; codex: { required: string; found: string | null; login: CodexLogin; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; apiKey: ApiKeyStatus; queue: { length: number }; lean: LeanStatus; operations?: { runner?: string; image?: { operationId: string; repo: string }; leanImage?: string } }
+export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; codex: { required: string; found: string | null; login: CodexLogin; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; apiKey: ApiKeyStatus; notionToken: NotionTokenStatus; queue: { length: number }; lean: LeanStatus; operations?: { runner?: string; image?: { operationId: string; repo: string }; leanImage?: string } }
 export interface ImageBuildResult { imageId: string; dockerfileSha256: string; revision: string; logTail: string }
 // Runner and image operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string; next?: NextAction; queuePosition?: number }
@@ -485,6 +485,26 @@ export const autonomyFeedbackParamsSchema = z.object({ repo: absolutePathSchema,
 export const autonomyFeedbackResultSchema = z.object({ status: z.literal('recorded'), seq: z.number().int().min(1) }).strict();
 export const autonomyUpdatedSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, sessionId: sessionIdSchema.nullable(), status: auditStatusSchema, progressBytes: z.number().int().min(0), logBytes: z.number().int().min(0) }).strict();
 export const autonomyUpdatedNotificationSchema = z.object({ method: z.literal('autonomy.updated'), params: autonomyUpdatedSchema }).strict();
+// M12 Claims Spec and the Notion token. Params are strict; results are checked as Mentat returns them. The token itself never appears in a schema.
+const notionPageSchema = z.string().min(1).max(2048);
+export const claimsRenderParamsSchema = z.object({ repo: absolutePathSchema, base: revisionSchema }).strict();
+export const claimsRenderResultSchema = z.object({ base: revisionSchema, digest: sha256Schema, claims: z.number().int().min(0), inSync: z.boolean(), markdown: z.string() }).strict();
+// claims.check and claims.publish take the same params; the operation's result is a claimsResultSchema value.
+export const claimsOperationParamsSchema = z.object({ operationId: operationIdSchema, repo: absolutePathSchema, base: revisionSchema, notion: notionPageSchema }).strict();
+const claimsOutcomeSchema = z.enum(['pass', 'violation']);
+// Notion is not contacted when the local check fails, so notion is null exactly then.
+export const claimsResultSchema = z.object({ local: claimsOutcomeSchema, notion: claimsOutcomeSchema.nullable(), pageId: uuidSchema, detail: z.string().min(1) }).strict()
+  .refine(value => (value.local === 'pass') === (value.notion !== null), { message: 'Claims result does not match its local check.' });
+export const setNotionTokenParamsSchema = z.object({ token: z.string().regex(/^(?:ntn|secret)_[A-Za-z0-9]{20,200}$/) }).strict();
+export const notionTokenSetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
+export const notionTokenClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
+export const notionTokenStatusSchema = z.union([notionTokenSetResultSchema, notionTokenClearResultSchema]);
+export type ClaimsRenderParams = z.infer<typeof claimsRenderParamsSchema>;
+export type ClaimsRenderResult = z.infer<typeof claimsRenderResultSchema>;
+export type ClaimsOperationParams = z.infer<typeof claimsOperationParamsSchema>;
+export type ClaimsResult = z.infer<typeof claimsResultSchema>;
+export type SetNotionTokenParams = z.infer<typeof setNotionTokenParamsSchema>;
+export type NotionTokenStatus = z.infer<typeof notionTokenStatusSchema>;
 // The wire types the Duke autonomy view reads.
 export type AutonomySessionStatus = z.infer<typeof autonomySessionStatusSchema>;
 export type AutonomyBlockedReason = z.infer<typeof autonomyBlockedReasonSchema>;
@@ -501,9 +521,12 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'spec.check') return specCheckResultSchema.parse(value);
   if (method === 'spec.importOpenspec') return openspecDraftSchema.parse(value);
   if (method === 'initialize') return z.object({protocol:z.literal(2),instanceId:z.string().regex(/\S/),mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema})}).parse(value);
-  if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,queue:queueStatusSchema,lean:leanStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional(),leanImage:z.string().optional()}).optional()}).parse(value);
+  if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,notionToken:notionTokenStatusSchema,queue:queueStatusSchema,lean:leanStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional(),leanImage:z.string().optional()}).optional()}).parse(value);
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
-  if (method === 'runner.start' || method === 'runner.image.build' || method === 'proof.image.build' || method === 'proof.prepare' || method === 'proof.check' || method === 'workspace.create' || method === 'scope.draft' || method === 'scope.dryRun') return z.object({operationId:z.string().min(1)}).parse(value);
+  if (method === 'runner.start' || method === 'runner.image.build' || method === 'proof.image.build' || method === 'proof.prepare' || method === 'proof.check' || method === 'workspace.create' || method === 'scope.draft' || method === 'scope.dryRun' || method === 'claims.check' || method === 'claims.publish') return z.object({operationId:z.string().min(1)}).parse(value);
+  if (method === 'claims.render') return claimsRenderResultSchema.parse(value);
+  if (method === 'settings.setNotionToken') return notionTokenSetResultSchema.parse(value);
+  if (method === 'settings.clearNotionToken') return notionTokenClearResultSchema.parse(value);
   if (method === 'project.inspect') return z.object({status:z.enum(['unconfigured','needs-approval','approved','error']),claims:z.array(bridgeClaimSchema)}).passthrough().parse(value);
   if (method === 'runs.get') return z.object({assurance:assuranceSchema,record:z.record(z.string(),z.unknown())}).parse(value);
   // An identical committed request returns its entry instead of a new review.

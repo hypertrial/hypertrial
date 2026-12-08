@@ -151,7 +151,7 @@ export async function mockProofs(page: Page, patch: Partial<Omit<ProofsMock, 'au
     const record = () => mock.bodies.push({ method, path, body });
 
     if (path === '/state') return reply({ ...snapshot, projects: [mock.project], tasks: [mock.task], attention: [], settings: { ...snapshot.settings, theme: mock.theme } });
-    if (path === '/system') return reply({ apiKey: { set: false, last4: null }, queue: { length: 0 }, lean: mock.lean, operations: mock.operations });
+    if (path === '/system') return reply({ apiKey: { set: false, last4: null }, notionToken: { set: false, last4: null }, queue: { length: 0 }, lean: mock.lean, operations: mock.operations });
     if (path === `${project}/readiness`) return reply({ status: 'ready', base, digest: mock.project.contract.digest, detail: 'Docker verification is ready.' });
 
     if (path === `${project}/proofs` && method === 'GET') {

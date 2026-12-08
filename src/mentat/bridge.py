@@ -14,6 +14,7 @@ from pathlib import Path
 from . import (
     audit_run,
     autonomy_run,
+    claims_notion,
     colima,
     decision,
     decisions,
@@ -43,6 +44,8 @@ PROTOCOL = 2
 ACTOR = "duke_local_operator"
 _SCOPE = {"repo", "base"}
 _CANDIDATE = _SCOPE | {"revision"}
+_CLAIMS = _SCOPE | {"operationId", "notion"}
+_CLAIMS_KINDS = ("claims.check", "claims.publish")  # they make no runner or queue calls, so runner operations do not block them
 _TARGET_KEYS = {"workspaceId", "auditId", "obligationId"}
 _ALLOWED = {
     "initialize": {"protocol"},
@@ -77,7 +80,9 @@ _ALLOWED = {
     "campaign.get": {"campaignId"},
     "cohort.import": {"cohortId", "workspaceId", "folder"}, "cohort.start": {"cohortId", "backend", "seconds", "costCap"},
     "cohort.get": {"cohortId"}, "cohort.list": {"workspaceId"},
+    "claims.render": _SCOPE, "claims.check": _CLAIMS, "claims.publish": _CLAIMS,
     "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
+    "settings.setNotionToken": {"token"}, "settings.clearNotionToken": set(),
     "autonomy.init": {"repo", "mergePolicy", "trustConfiguredChecks"},
     "autonomy.run": {"runId", "repo", "backend", "seconds", "costCap", "specSurface"},
     "autonomy.resume": {"runId", "repo", "sessionId", "backend", "seconds", "costCap"},
@@ -212,6 +217,7 @@ class Bridge:
         self.defer_notifications = defer_notifications
         self.notification_gates = {}
         self.api_key = None  # system.status's apiKey; None until read, and after a change that failed
+        self.notion_token = None  # system.status's notionToken, cached the same way
 
     def state_directory(self, project=None, *, create=True):
         return evidence.state_directory(self.state, create=create, candidate_root=project.root if project else None)
@@ -429,13 +435,24 @@ class Bridge:
     def api_key_status(self) -> dict:
         """The Keychain is read once, then kept current by api_key_change, so a status poll never runs security."""
         if self.api_key is None:
-            self.api_key = service.api_key_status()
+            self.api_key = service.secret_status("openai")
         return self.api_key
 
     def api_key_change(self, change) -> dict:
         self.api_key = None  # unknown until the change returns; a failed change leaves it to be read again
         self.api_key = change()
         return self.api_key
+
+    def notion_token_status(self) -> dict:
+        """Cached like api_key_status, so a status poll never runs security."""
+        if self.notion_token is None:
+            self.notion_token = service.notion_token_status()
+        return self.notion_token
+
+    def notion_token_change(self, change) -> dict:
+        self.notion_token = None
+        self.notion_token = change()
+        return self.notion_token
 
     def runner_stop(self):
         with self.runner_change():
@@ -460,6 +477,11 @@ class Bridge:
             revision = verify_revision(project.root, _string(params, "revision", maximum=64))
             return project, {**decision.scope(project), "kind": kind, "revision": revision, "state": str(state),
                              "proofCampaigns": service.proof_campaign_ids(params.get("proofCampaigns"))}
+        if kind in _CLAIMS_KINDS:
+            repo = _path(params, "repo")
+            base = verify_revision(repo, _string(params, "base", maximum=64))
+            page = claims_notion.page_id(_string(params, "notion", maximum=2048))
+            return None, {"kind": kind, "state": str(state), "repo": str(repo), "base": base, "pageId": page}
         if kind == "runner.start":
             if type(params.get("recreate", False)) is not bool:
                 raise ValueError("recreate must be boolean")
@@ -500,10 +522,12 @@ class Bridge:
     def operation_start(self, params, kind):
         operation_id, state, directory = self.operation_path(params)
         project, binding = self.operation_scope(kind, params, state)
+        if kind in _CLAIMS_KINDS and not directory.exists():  # a replay returns its receipt without the token
+            service.claims_notion_preflight(binding["pageId"])
         evidence.durable_directory(directory.parent)
         with (directory.parent / ".reservation.lock").open("a+b") as reservation:
             fcntl.flock(reservation, fcntl.LOCK_EX)
-            if not directory.exists():
+            if not directory.exists() and kind not in _CLAIMS_KINDS:
                 self.ensure_no_runner_operation(state)
                 if kind in _RUNNER_KINDS:
                     self.ensure_no_verification(state)
@@ -594,6 +618,10 @@ class Bridge:
             elif scope["kind"] == "scope.dryRun":
                 result = service.scope_dry_run(state, scope["workspaceId"], receipt["operationId"],
                                                subject_digest=scope["subjectDigest"])
+                outcome = {"status": "completed", "result": result}
+            elif scope["kind"] in _CLAIMS_KINDS:
+                result = service.claims_sync(Path(scope["repo"]), scope["base"], scope["pageId"],
+                                             publish=scope["kind"] == "claims.publish")
                 outcome = {"status": "completed", "result": result}
             elif scope["kind"] == "proof.image.build":
                 outcome = {"status": "completed", "result": service.lean_image_build()}
@@ -725,18 +753,26 @@ class Bridge:
             return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
                     "lean": service.lean_status(),
                     "operations": self.runner_operations(state), "apiKey": self.api_key_status(),
+                    "notionToken": self.notion_token_status(),
                     "queue": {"length": len(service.queue_list(state)["entries"])}}
         if method == "runner.stop":
             return self.runner_stop()
         if method in ("verification.start", "runner.start", "runner.image.build", "workspace.create",
-                      "scope.draft", "scope.dryRun", "proof.image.build", "proof.prepare", "proof.check"):
+                      "scope.draft", "scope.dryRun", "proof.image.build", "proof.prepare", "proof.check",
+                      "claims.check", "claims.publish"):
             return self.operation_start(params, {"verification.start": "verification"}.get(method, method))
         if method == "queue.list":
             return service.queue_list(self.state_directory())
         if method == "settings.setApiKey":
-            return self.api_key_change(lambda: service.settings_set_api_key(_string(params, "key", maximum=4096)))
+            return self.api_key_change(lambda: service.set_secret("openai", _string(params, "key", maximum=4096)))
         if method == "settings.clearApiKey":
-            return self.api_key_change(service.settings_clear_api_key)
+            return self.api_key_change(lambda: service.clear_secret("openai"))
+        if method == "settings.setNotionToken":
+            return self.notion_token_change(lambda: service.set_secret("notion", _string(params, "token", maximum=4096)))
+        if method == "settings.clearNotionToken":
+            return self.notion_token_change(lambda: service.clear_secret("notion"))
+        if method == "claims.render":
+            return service.claims_render(_path(params, "repo"), _string(params, "base", maximum=64))
         if method == "workspace.get":
             return service.workspace_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
         if method == "workspace.list":
