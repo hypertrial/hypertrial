@@ -133,6 +133,17 @@ def running(state, operation_id: str, params: dict):
     return owner
 
 
+class PassingWorker:
+    """Every dry-run check passes on the copy's HEAD. No container runs."""
+
+    def __init__(self, profile=None):
+        pass
+
+    def run(self, repo, rev, argv, *, timeout_seconds=600):
+        return {"status": "succeeded", "returncode": 0, "stdout": "", "stderr": "", "revision": rev,
+                "tools": {"fake": True}}
+
+
 @pytest.fixture(autouse=True)
 def fakes(monkeypatch):
     """Fake the image build, and make the runner and Codex checks pass. The runner itself must never be changed."""
@@ -148,6 +159,7 @@ def fakes(monkeypatch):
     monkeypatch.setattr(image, "build", fake_build)
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(worker_docker, "runner_unshared", lambda: None)
+    monkeypatch.setattr(worker_docker, "DockerWorker", PassingWorker)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
     monkeypatch.setattr(colima, "start", no_runner_change)
     monkeypatch.setattr(colima, "stop", no_runner_change)
@@ -202,12 +214,22 @@ def create_workspace(api, repo, operation_id="ws-1") -> str:
 
 
 def save_scope(api, wid: str) -> dict:
-    return api.call("scope.save", {"workspaceId": wid, "summary": SUMMARY, "plan": PLAN, "manifest": manifest()})
+    return api.call("scope.save", {"workspaceId": wid, "summary": SUMMARY, "plan": PLAN, "manifest": manifest(),
+                                   "requirements": []})
+
+
+def dry_run(api, wid: str) -> dict:
+    operation_id = f"dry-{wid}"
+    assert api.call("scope.dryRun", {"operationId": operation_id, "workspaceId": wid}) == {"operationId": operation_id}
+    snapshot = wait_operation(api, operation_id)
+    assert snapshot["status"] == "completed", snapshot
+    return snapshot["result"]
 
 
 def approved_workspace(state, api, repo) -> str:
     wid = create_workspace(api, repo)
     assert save_scope(api, wid)["status"] == "saved"
+    dry_run(api, wid)
     decide(state, {"kind": "scope.approval", "workspaceId": wid}, "gate-a")
     return wid
 
@@ -221,7 +243,7 @@ def test_fixture_methods_equal_the_bridge_methods():
     ("workspace.list", {"workspaceId": UNKNOWN}),
     ("workspace.create", {"operationId": "ws-1", "repo": "/repo", "template": "rust", "revision": "a" * 40}),
     ("scope.save", {"workspaceId": UNKNOWN, "summary": SUMMARY, "plan": PLAN, "manifest": manifest(),
-                    "requestId": "x"}),
+                    "requirements": [], "requestId": "x"}),
     ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN, "limit": 1}),
     ("audit.events", {"auditId": AID, "seconds": 60}),
     ("audit.list", {"workspaceId": UNKNOWN, "repo": "/repo"}),
@@ -247,7 +269,8 @@ def test_decision_params_are_strict_per_kind(state, params):
     ("workspace.get", {"workspaceId": UNKNOWN}, "not_found"),
     ("workspace.get", {"workspaceId": "not-a-uuid"}, "not_found"),
     ("scope.get", {"workspaceId": UNKNOWN}, "not_found"),
-    ("scope.save", {"workspaceId": UNKNOWN, "summary": SUMMARY, "plan": PLAN, "manifest": manifest()}, "not_found"),
+    ("scope.save", {"workspaceId": UNKNOWN, "summary": SUMMARY, "plan": PLAN, "manifest": manifest(),
+                    "requirements": []}, "not_found"),
     ("audit.list", {"workspaceId": UNKNOWN}, "not_found"),
     ("audit.get", {"auditId": AID}, "not_found"),
     ("audit.events", {"auditId": AID}, "not_found"),
@@ -356,12 +379,14 @@ def test_scope_save_get_and_the_gate_a_decision_over_the_wire(state, repo, api):
 
     bad = manifest()
     bad["obligations"][0]["statement"] = "Matching is not stated anywhere in the contract."
-    invalid = api.call("scope.save", {"workspaceId": wid, "summary": SUMMARY, "plan": PLAN, "manifest": bad})
+    invalid = api.call("scope.save", {"workspaceId": wid, "summary": SUMMARY, "plan": PLAN, "manifest": bad,
+                                      "requirements": []})
     assert invalid["status"] == "invalid" and same_shape(invalid, EXAMPLES["scopeInvalid"])
     assert api.call("scope.get", {"workspaceId": wid})["scopeDigest"] == saved["scopeDigest"]
 
     got = api.call("scope.get", {"workspaceId": wid})
     assert same_shape(got, EXAMPLES["scopeGet"]) and got["approval"]["status"] == "needs-approval"
+    dry_run(api, wid)
 
     review, entry = decide(state, {"kind": "scope.approval", "workspaceId": wid}, "gate-a")
     assert same_shape(review, EXAMPLES["scopeApprovalReview"]) and review["files"] == []
@@ -379,7 +404,7 @@ def test_scope_save_refuses_a_dirty_copy(state, repo, api):
     wid = create_workspace(api, repo)
     (Path(api.call("workspace.get", {"workspaceId": wid})["copy"]) / "stray.txt").write_text("uncommitted\n")
     assert refused(state, "scope.save", {"workspaceId": wid, "summary": SUMMARY, "plan": PLAN,
-                                         "manifest": manifest()})["code"] == "invalid_request"
+                                         "manifest": manifest(), "requirements": []})["code"] == "invalid_request"
 
 
 def test_audit_runs_to_completion_and_its_result_takes_a_decision(state, repo, api, child):
@@ -464,6 +489,7 @@ def test_audit_start_preflight_refusals_write_nothing(state, repo, api, monkeypa
     assert save_scope(api, wid)["status"] == "saved"
     refusal = refused(state, "audit.start", {"auditId": AID, "workspaceId": wid})
     assert refusal == {"code": "invalid_request", "message": "Approve the current scope at Gate A"}
+    dry_run(api, wid)
     decide(state, {"kind": "scope.approval", "workspaceId": wid}, "gate-a")
 
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": False, "detail": "codex missing",

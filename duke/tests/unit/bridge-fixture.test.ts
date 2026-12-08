@@ -58,7 +58,7 @@ describe('S1 bridge fixture', () => {
 describe('S1 scope.get shapes Mentat returns', () => {
   // Found in the live acceptance run: an unsaved scope reports why approval is unavailable.
   it('accepts an unavailable approval with its detail', () => {
-    const empty = { status: 'empty', approval: { status: 'unavailable', detail: 'Save the scope before approving it' } };
+    const empty = { status: 'empty', approval: { status: 'unavailable', detail: 'Save the scope before approving it' }, dryRun: { status: 'none' }, changes: { draft: null, approved: null }, running: {} };
     expect(validateBridgeResult('scope.get', empty)).toEqual(empty);
   });
 });

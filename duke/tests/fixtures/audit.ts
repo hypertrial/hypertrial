@@ -13,11 +13,24 @@ export const operationId: string = ex.workspaceCreateCompleted.params.operationI
 export const scopeDigest: string = ex.scopeSaved.scopeDigest;
 export const manifest: Json = ex.scopeSaveRequest.params.manifest;
 
-// Scope snapshots as GET /workspaces/:id/scope returns them.
-export const scopeWith = (approval: Json, status = 'saved'): Json => ({ ...ex.scopeGet, status, approval });
-export const needsApproval = () => scopeWith(ex.scopeGet.approval);
+// The H1 review's artifacts: the dry run and the FAS are read from them, so the Gate A mock reads the real shapes.
+const reviewArtifact = (path: string): string => ex.scopeApprovalReviewH1.artifacts.find((item: Json) => item.path === path).content;
+export const dryRunRecord: Json = JSON.parse(reviewArtifact('dry-run.json'));
+export const fasRecord: Json = JSON.parse(reviewArtifact('.mentat/fas.json'));
+const dryRunDone: Json = { status: 'done', record: dryRunRecord };
+
+// A FAILED check: Mentat stores the first FAILED line in checks[].reason, and its output tail holds the same line.
+export const failedDryRun: Json = {
+  ...dryRunRecord,
+  checks: [dryRunRecord.checks[0], { ...dryRunRecord.checks[1], status: 'failed', exitCode: 1, stdoutTail: 'x002: 96 passed, 1 failed\nFAILED XCHG-002 accepted quantity\n', reason: 'FAILED XCHG-002 accepted quantity' }],
+  obligations: [{ id: 'XCHG-002', checks: [{ command: dryRunRecord.checks[1].command, predicted: 'violation' }] }],
+};
+
+// Scope snapshots as GET /workspaces/:id/scope returns them. The dry run is the one for the approval subject unless a test passes another.
+export const scopeWith = (approval: Json, status = 'saved', dryRun: Json = dryRunDone): Json => ({ ...ex.scopeGet, status, approval, dryRun });
+export const needsApproval = (dryRun: Json = dryRunDone) => scopeWith(ex.scopeGet.approval, 'saved', dryRun);
 export const approvedScope = () => scopeWith({ ...ex.scopeGet.approval, status: 'approved', entry: ex.scopeApprovalEntry });
-export const emptyScope = (): Json => ({ status: 'empty', approval: { status: 'unavailable' } });
+export const emptyScope = (): Json => ({ status: 'empty', approval: { status: 'unavailable' }, dryRun: { status: 'none' }, changes: { draft: null, approved: null }, running: {} });
 
 // Audit snapshots by status. All share one auditId, so tests that need two audits set their own IDs.
 export const audits = {
@@ -34,8 +47,11 @@ export const rule = (fields: Json = {}): Json => ({ ...ex.auditResult.rules[0], 
 export const resultWith = (rules: Json[]): Json => ({ ...ex.auditResult, rules });
 
 // Pending decisions are keyed by token and consumed by commit, as the server journal does.
-function scopeReview(expiresAt: string): Json {
-  return { ...ex.scopeApprovalReview, requestId: ex.scopeApprovalRequest.params.requestId, expiresAt };
+// The Gate A review carries dry-run.json and .mentat/fas.json, which the dialog reads by path.
+function scopeReview(mock: AuditMock): Json {
+  const content: Record<string, Json> = { 'dry-run.json': mock.review.dryRun, '.mentat/fas.json': mock.review.fas };
+  const artifacts = ex.scopeApprovalReviewH1.artifacts.map((item: Json) => content[item.path] ? { ...item, content: JSON.stringify(content[item.path], null, 2) } : item);
+  return { ...ex.scopeApprovalReviewH1, requestId: ex.scopeApprovalRequest.params.requestId, expiresAt: mock.reviewExpiresAt, artifacts };
 }
 function ruleReview(body: Json): Json {
   return {
@@ -60,6 +76,7 @@ export interface AuditMock {
   scopeSaved: Json;
   saveError?: string;
   reviewExpiresAt: string;
+  review: { dryRun: Json; fas: Json };
   startAs: Json;
   audits: Json[];
   result: Json;
@@ -71,7 +88,7 @@ export interface AuditMock {
 export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Promise<AuditMock> {
   const mock: AuditMock = {
     theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
-    reviewExpiresAt: '2099-01-01T00:00:00+00:00', startAs: ex.auditQueued, audits: [], result: ex.auditResult, pending: {}, bodies: [],
+    reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueued, audits: [], result: ex.auditResult, pending: {}, bodies: [],
     ...patch,
   };
   await page.route('**/api/v1/**', async route => {
@@ -119,7 +136,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       return route.fulfill({ json: current });
     }
     if (path === '/decisions/prepare') {
-      const prepared = body.kind === 'scope.approval' ? scopeReview(mock.reviewExpiresAt) : ruleReview(body);
+      const prepared = body.kind === 'scope.approval' ? scopeReview(mock) : ruleReview(body);
       mock.pending[prepared.token] = prepared;
       return route.fulfill({ json: prepared });
     }

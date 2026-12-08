@@ -5,8 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { imageBuildResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
-import type { BaselineScope, ScopeManifest, WorkspaceTemplate } from '@hypertrial/contracts';
+import { imageBuildResultSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import type { BaselineScope, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
@@ -171,7 +171,7 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
-  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'workspace.create', params: { operationId: string } & Record<string, unknown>) {
+  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'workspace.create' | 'scope.draft' | 'scope.dryRun', params: { operationId: string } & Record<string, unknown>) {
     this.systemCache = undefined;
     try {
       const started = validateBridgeResult(method, await this.bridge.call(method, params));
@@ -179,7 +179,8 @@ export class DukeService {
       this.followOperation(params.operationId); return started;
     } catch (error) {
       // Mentat refuses a second runner or image operation and names the one in progress, so Duke attaches to it.
-      if (error instanceof MentatError && error.code === 'conflict' && error.operationId) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
+      // A refused scope draft or dry run names some other operation, so it is surfaced as a 409 instead.
+      if (error instanceof MentatError && error.code === 'conflict' && error.operationId && !method.startsWith('scope.')) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
       throw error;
     }
   }
@@ -204,9 +205,12 @@ export class DukeService {
   async getWorkspaceScope(workspaceId: string) {
     return this.withUnknown(validateBridgeResult('scope.get', await this.bridge.call('scope.get', { workspaceId })), workspaceId);
   }
-  async saveScope(workspaceId: string, form: { summary: string; plan: string[][]; manifest: ScopeManifest }) {
+  async saveScope(workspaceId: string, form: ScopeForm) {
     return validateBridgeResult('scope.save', await this.bridge.call('scope.save', { workspaceId, ...form }));
   }
+  // Draft and dry run are runner-kind operations: Mentat refuses them while an audit or runner change is in progress.
+  scopeDraft(workspaceId: string) { return this.startOperation('scope.draft', { operationId: randomUUID(), workspaceId }); }
+  scopeDryRun(workspaceId: string) { return this.startOperation('scope.dryRun', { operationId: randomUUID(), workspaceId }); }
   async listAudits(workspaceId: string) {
     return validateBridgeResult('audit.list', await this.bridge.call('audit.list', { workspaceId }));
   }
@@ -238,6 +242,8 @@ export class DukeService {
       receipt = validateBridgeResult('operation.get', raw) as OperationReceipt;
       if (receipt.kind === 'runner.image.build' && receipt.status === 'completed') receipt.result = imageBuildResultSchema.parse(receipt.result);
       if (receipt.kind === 'workspace.create' && receipt.status === 'completed') receipt.result = workspaceCreateResultSchema.parse(receipt.result);
+      if (receipt.kind === 'scope.draft' && receipt.status === 'completed') receipt.result = scopeDraftResultSchema.parse(receipt.result);
+      if (receipt.kind === 'scope.dryRun' && receipt.status === 'completed') receipt.result = scopeDryRunResultSchema.parse(receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
       return { operationId, kind, status: 'incomplete', error: `Mentat returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
@@ -245,11 +251,12 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Only runner, image and workspace operations are answered: those in progress, or receipts of those kinds.
+  // Only runner, image, workspace and scope operations are answered: those in progress, or receipts of those kinds.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
     const inProgress = this.systemLast?.operations?.runner === operationId || this.systemLast?.operations?.image?.operationId === operationId;
-    if (!inProgress && !receipt.kind?.startsWith('runner.') && receipt.kind !== 'workspace.create') throw new ServiceError('Operation not found.', 404);
+    const scopeKind = receipt.kind === 'scope.draft' || receipt.kind === 'scope.dryRun';
+    if (!inProgress && !receipt.kind?.startsWith('runner.') && receipt.kind !== 'workspace.create' && !scopeKind) throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.

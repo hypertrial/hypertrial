@@ -452,3 +452,77 @@ Job events come from `Progress.attach(store, meter)`, which reads store events e
 **Notifications.** The only notification is still `operation.updated`. Audits are polled, and no new notification is added.
 
 **Verification.** The S1 examples in `tests/fixtures/duke-bridge-v2.json` are valid requests and responses. Their digests are real: `subjectDigest` is the sha256 of the canonical JSON of `subject`, and `digest` is `mentat.decisions.digest_of(entry)`. The fixture's method list must equal `METHODS`.
+
+## H1 amendment: scope hardening
+
+This amendment adds the scope draft, dry run, owner requirements and diff to the scope surface for milestone H1. It is normative. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in S1, so an unknown key is `invalid_request`. Duke's routes are documented in `duke/docs/interfaces.md`.
+
+**Scope form.** A scope form is `{summary, plan, manifest, requirements}`. `summary`, `plan` and `manifest` are as in S1. `requirements` is required and may be `[]`. It holds at most 64 owner requirements, each `{id?, area, statement, origin, source?}` with strict keys. Its manifest holds at most 64 components and 500 obligations; a larger manifest is `invalid_request`.
+- `area` is one of the six FAS areas, and `origin` is one of `intended`, `observed`, `inferred` or `uncertain`. A bad value is an `invalid` result.
+- `statement` is 1 to 1000 characters and not blank.
+- `source`, when given, is a tracked regular file at HEAD, and the statement must occur in it exactly once at `sourceHead`, as for obligations.
+- A missing `id` is `uuid5(UUID(workspaceId), "requirement:" + statement)`. IDs are distinct from each other and from every obligation `requirement_id`.
+
+The stored form is normalised: every obligation `requirement_id` and requirement `id` is filled in. Seeding adds one FAS record per requirement after the obligation records and before the area placeholders. Its `citations` is `[]` when `source` is absent.
+
+**Draft record.** `scope.get` returns the stored draft as `draft`: `{version:1, operationId, workspaceId, createdAt, revision, status: valid|invalid, form, errors:[string], agent:{backend, model, tokens, seconds}}`. `revision` is the copy HEAD that was drafted. `form` is normalised whenever it parses, and `errors` are the errors that scope validation reports for it, at most 200; when there are more, the last one reads `... and N more errors`. A draft is never applied to the copy or approved. One draft is kept per workspace, and the next draft replaces it.
+
+**Dry-run record.** `scope.get` returns the record for the current subject as `dryRun.record`: `{version:1, workspaceId, subjectDigest, revision, imageId, scopeDigest, startedAt, finishedAt, checks:[{command, status: passed|failed|incomplete, exitCode: int|null, stdoutTail, reason?}], obligations:[{id, checks:[{command, predicted: pass|violation|incomplete}]}]}`.
+- Each distinct plan command runs once, in plan order, with a 600-second timeout, sequentially at the copy HEAD.
+- `stdoutTail` is the last 4096 characters of stdout.
+- `predicted` is the verdict that the audit's native check rule gives the obligation's check on the full stdout: `pass` for exit 0, `violation` when the exit code and the stdout line match the obligation's witness, and `incomplete` otherwise.
+
+**Change.** A diff entry is `{path, before, after}`, where `before` or `after` is `null` for an added or removed item. Paths are `summary`, `plan/<i>`, `notes_path`, `components/<id>`, `obligations/<id>`, `obligations/<id>/<field>`, `requirements/<id>` and `requirements/<id>/<field>`. Lists keyed by `id` are matched by `id`, and a change list is sorted by path. `against: draft` compares the saved form (`before`) with the draft form (`after`). `against: approved` compares the approved form (`before`) with the saved form (`after`). A side with no form is empty, so every item of the other side is an addition.
+
+**Runner-kind operations.** `scope.draft` and `scope.dryRun` are operations: they use receipts, `operation.get` and `operation.updated`, and they are runner-kind operations.
+- Each is refused with `conflict` while an audit or another runner-kind operation is active.
+- While either is in progress, `audit.start`, `runner.start`, `runner.stop`, `runner.image.build` and `workspace.create` are refused with `conflict`, and `scope.draft` and `scope.dryRun` refuse each other the same way.
+- They cannot be cancelled: `verification.cancel` refuses them with `invalid_request`.
+- `system.status` does not report them.
+- There are no new notifications.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `scope.draft` | `operationId`, `workspaceId` | `{operationId}`. Operation result: `{workspaceId, status: valid\|invalid, errors, revision, tokens}` |
+| `scope.dryRun` | `operationId`, `workspaceId` | `{operationId}`. Operation result: `{workspaceId, subjectDigest, passed, failed, incomplete}` |
+| `scope.save` (amended) | `workspaceId`, `summary`, `plan`, `manifest`, `requirements` | as S1 |
+| `scope.get` (amended) | `workspaceId` | S1 fields, plus `requirements?`, `draft?`, `approved?`, `dryRun`, `changes` and `running` |
+| `scope.diff` | `workspaceId`, `against`: `draft` or `approved` | `{changes: Change[]}` |
+| `decision.prepare` `scope.approval` | unchanged | the review adds artifact `dry-run.json` |
+
+**`scope.draft`**
+- A replayed `operationId` returns its snapshot. A different binding is `invalid_request`. The binding is `{kind, state, workspaceId, revision: HEAD}`.
+- Refused before an operation exists, with `invalid_request` and nothing written, when the copy is dirty.
+- The operation is uncancellable and runs at most 900 seconds. It fails with `error` and `next` (`install_codex` or `sign_in_codex`) when Codex is not ready.
+- The agent answer must be exactly one `write` change to `.mentat/scope-draft.json`, whose content decodes to a JSON object with exactly the four form keys. Otherwise the operation fails with "The agent returned no usable draft" and the previous draft is kept.
+- A draft that is stored with validation errors completes with `status: invalid`. It is not a failed operation.
+- `scope.get` returns `draft` after completion, and `running.draft` while the operation is in progress.
+
+**`scope.dryRun`**
+- A replayed `operationId` returns its snapshot. The binding is `{kind, state, workspaceId, subjectDigest}`.
+- `invalid_request` when the scope is unsaved, stale (dirty, or not at HEAD) or unpinned (`approval_subject` refuses). Nothing is written.
+- `conflict` when the subject already has a `scope.approval` entry. An approved subject's dry run is final.
+- Before approval, a new run replaces the record for that subject. A run whose subject changes before it ends fails with "The scope changed during the dry run; run it again" and writes nothing.
+- The operation fails with `error` and `next` when the runner is not ready. The result counts the distinct plan commands as `passed`, `failed` and `incomplete`.
+
+**`scope.save` (H1)**
+- `requirements` is required. Unknown keys inside a requirement, and a non-array value, are `invalid_request`. Requirement semantics (area, origin, duplicate IDs, the `source` rule) are `{status:"invalid", errors}`, and nothing is written.
+- Otherwise the result is as in S1.
+
+**`scope.get` (H1)**
+- `requirements` is the stored form's requirements, when a scope is saved.
+- `draft` is the stored draft record, when one exists.
+- `approved` is `{subjectDigest, requestId, form}` from the newest `scope.approval` entry for the workspace, with `form` as saved at approval. It is present exactly when there is an approval, that is, when `changes.approved` is not null. Every approval has a saved form, written at save before approval, so an approval without one is `internal`.
+- `dryRun` is `{status:"none"}`, or `{status:"done", record}` when a record exists for the current subject. After an edit it is `none`.
+- `changes` is `{draft, approved}`. Each is a `Change[]`, or `null` when that side does not exist (no draft, or no approval).
+- `running` holds the operation IDs of in-progress `draft` and `dryRun` operations, and is `{}` when neither runs.
+
+**`scope.diff`** returns `{changes}`, computed by Mentat. It is `invalid_request` when that side does not exist.
+
+**`decision.prepare` `scope.approval` (H1)**
+- The subject is unchanged from S1.
+- It is refused with `invalid_request` ("Run the dry run before approving this scope") when there is no dry-run record for the current subject.
+- The artifacts are the four S1 artifacts, then `dry-run.json` (the pretty record).
+- The pending `revalidate` holds the sha256 of the record bytes, so a record replaced between prepare and commit is `stale`.
+
+Each H1 example in the fixture is a real wire value. Digests come from `mentat.canonical`, and `scopeGetH1` is the H1 `scope.get` result, while `scopeGet` remains the S1 result.

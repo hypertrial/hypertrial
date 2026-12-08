@@ -94,16 +94,34 @@ def source_repo(path: Path) -> Path:
     return path
 
 
+class PassingWorker:
+    """Every check exits 0 at the revision asked for, so each obligation is predicted to pass."""
+
+    def __init__(self, stdout: str = "ok\n"):
+        self.stdout = stdout
+
+    def run(self, repo, rev, argv, *, timeout_seconds):
+        return {"status": "succeeded", "returncode": 0, "stdout": self.stdout, "stderr": "",
+                "revision": rev, "tools": {"runner": "fake"}}
+
+
+def dry_run(state: Path, wid: str) -> dict:
+    """Run the dry run for the saved scope, so Gate A can be prepared."""
+    return service.scope_dry_run(state, wid, "dry-run", worker=PassingWorker())
+
+
 def saved(tmp_path: Path) -> tuple[Path, str, Path]:
     """A workspace whose scope is saved and committed at HEAD, not yet approved."""
     state = tmp_path / "state"
     wid = workspace.create(state, source_repo(tmp_path / "src"), "rust")["workspaceId"]
     copy = Path(workspace.get(state, wid)["copy"])
-    assert scope.save(state, wid, SUMMARY, PLAN, manifest())["status"] == "saved"
+    form = {"summary": SUMMARY, "plan": PLAN, "manifest": manifest(), "requirements": []}
+    assert scope.save(state, wid, form)["status"] == "saved"
     return state, wid, copy
 
 
 def approve(state: Path, wid: str, request_id: str = "gate-a") -> dict:
+    dry_run(state, wid)
     review = service.prepare(state, None, SCOPE_APPROVAL, request_id=request_id, target={"workspaceId": wid})
     return service.commit(state, review["token"], request_id, actor=ACTOR)["entry"]
 
@@ -158,12 +176,13 @@ def completed(tmp_path):
 
 def test_scope_approval_prepare_and_commit(tmp_path):
     state, wid, _ = saved(tmp_path)
+    dry_run(state, wid)
 
     review = service.prepare(state, None, SCOPE_APPROVAL, request_id="gate-a", target={"workspaceId": wid})
 
     assert review["choice"] == "approve" and review["files"] == []
     assert [item["path"] for item in review["artifacts"]] == [
-        "audit-scope.json", ".mentat/fas.json", ".mentat/workspace.json", NOTES]
+        "audit-scope.json", ".mentat/fas.json", ".mentat/workspace.json", NOTES, "dry-run.json"]
     assert review["subject"] == scope.approval_subject(state, wid)
     assert review["subjectDigest"] == digest(json_bytes(review["subject"]))
     stored = service.commit(state, review["token"], "gate-a", actor=ACTOR)["entry"]
@@ -176,6 +195,7 @@ def test_scope_approval_prepare_and_commit(tmp_path):
 
 def test_scope_is_approved_once_per_subject(tmp_path):
     state, wid, _ = saved(tmp_path)
+    dry_run(state, wid)
     first = service.prepare(state, None, SCOPE_APPROVAL, request_id="gate-a", target={"workspaceId": wid})
     second = service.prepare(state, None, SCOPE_APPROVAL, request_id="gate-b", target={"workspaceId": wid})
     service.commit(state, first["token"], "gate-a", actor=ACTOR)
@@ -189,6 +209,7 @@ def test_scope_is_approved_once_per_subject(tmp_path):
 
 def test_scope_approval_is_stale_after_the_copy_moves(tmp_path):
     state, wid, copy = saved(tmp_path)
+    dry_run(state, wid)
     review = service.prepare(state, None, SCOPE_APPROVAL, request_id="gate-a", target={"workspaceId": wid})
     git(copy, "commit", "--allow-empty", "-qm", "Move HEAD")
 
@@ -411,6 +432,7 @@ def test_a_crashed_audit_no_longer_blocks_a_new_one(tmp_path):
 
 def test_commit_returns_the_token_after_an_unexpected_revalidation_failure(tmp_path, monkeypatch):
     state, wid, _ = saved(tmp_path)
+    dry_run(state, wid)
     review = service.prepare(state, None, SCOPE_APPROVAL, request_id="gate-a", target={"workspaceId": wid})
     real = scope.approval_subject
 
