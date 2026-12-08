@@ -281,10 +281,12 @@ def active(state: Path) -> list[str]:
 
 
 def list(state: Path, wid: str) -> list[dict]:
-    """The workspace's audit summaries, newest first, at most 100. Summaries are the receipt fields; get adds progress."""
+    """The workspace's campaign audit summaries, newest first, at most 100. Cohort audits are never listed. Summaries are
+    the receipt fields; get adds progress."""
     if not workspace.record_path(state, wid).is_file():  # record_path refuses a malformed workspace ID
         raise workspace.WorkspaceError("not_found", "Workspace not found")
-    found = sorted((receipt for receipt in _reconciled(state) if receipt["workspaceId"] == wid),
+    found = sorted((receipt for receipt in _reconciled(state)
+                    if receipt["workspaceId"] == wid and receipt.get("cohortId") is None),
                    key=lambda receipt: receipt["createdAt"], reverse=True)
     return [_summary(receipt) for receipt in found[:100]]
 
@@ -472,9 +474,35 @@ def _carried(name: str) -> bool:
     return _CARRIED.fullmatch(name) is not None
 
 
+def _cohort_owner_context(state: Path, path: Path, receipt: dict) -> local_command.OwnerContext | None:
+    """A cohort audit's owner context: its config and applied files, read by digest from cohorts/<cid>/files. None when the
+    owner context or any of those bytes does not have the digest it is named by."""
+    files = state / "cohorts" / receipt["cohortId"] / "files"
+
+    def named(digest: str) -> bytes:
+        if _SHA256.fullmatch(digest) is None:
+            raise ValueError(digest)
+        content = (files / digest).read_bytes()
+        if canonical.digest(content) != digest:
+            raise ValueError(digest)
+        return content
+
+    try:
+        raw = (path / "owner-context.json").read_bytes()
+        if canonical.digest(raw) != receipt["ownerContextDigest"]:
+            return None
+        applied = canonical.decode_json(raw, limit=None)["applied"]
+        overlay = {item["path"]: named(item["sha256"]) for item in applied["files"]}
+        return local_command.OwnerContext(feedback={}, answers=(), overlay=overlay, config=named(applied["config"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.OwnerContext | None:
     """The owner context the service wrote before the spawn, with the carried files it names. None when the file or any
     carried file does not have the digest it is named by, so the run is refused before any model call."""
+    if receipt.get("cohortId") is not None:
+        return _cohort_owner_context(state, path, receipt)
     try:
         raw = (path / "owner-context.json").read_bytes()
         if canonical.digest(raw) != receipt["ownerContextDigest"]:
@@ -530,12 +558,35 @@ def _carry(path: Path, repo: Path, checkpoint: str) -> bool:
     return True
 
 
+def _approved_scope(state: Path, receipt: dict) -> Path:
+    """The scope a run is given: the workspace's approved scope, or a cohort case's own scope.json."""
+    if receipt.get("cohortId") is None:
+        return state / "workspaces" / receipt["workspaceId"] / "scope.json"
+    return state / "cohorts" / receipt["cohortId"] / "cases" / receipt["slot"] / "scope.json"
+
+
+def _control_passed(state: Path, aid: str) -> bool:
+    """Whether a cohort's control completed with every rule of its result passing. A control that is missing or unreadable
+    has not passed."""
+    try:
+        receipt = _receipt(_directory(state, aid))
+        return receipt["status"] == "completed" and all(rule["status"] == "pass"
+                                                        for rule in result(state, aid)["rules"])
+    except (OSError, KeyError, TypeError, ValueError, workspace.WorkspaceError):
+        return False
+
+
 def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
     """Check the approved scope and the owner context, run the audit and return its outcome as (status, exit code,
     receipt fields)."""
     try:
-        current = scope.approval_subject(state, receipt["workspaceId"])
-    except ValueError:
+        if receipt.get("cohortId") is None:
+            current = scope.approval_subject(state, receipt["workspaceId"])
+        else:
+            from . import cohort  # cohort imports this module, so it is imported here
+
+            current = cohort.case_subject(state, receipt["cohortId"], receipt["slot"])
+    except (ValueError, workspace.WorkspaceError):
         current = None
     if current != receipt["subject"]:
         return "failed", 2, {"error": SCOPE_CHANGED}
@@ -545,8 +596,7 @@ def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple
     aid = receipt["auditId"]
     code = local_command.run(
         state, cost_cap=receipt["costCap"], seconds=receipt["seconds"], backend=receipt["backend"],
-        audit_scope=state / "workspaces" / receipt["workspaceId"] / "scope.json", run_id=f"audit-{aid}",
-        progress=progress, owner=owner,
+        audit_scope=_approved_scope(state, receipt), run_id=f"audit-{aid}", progress=progress, owner=owner,
     )
     run = run_directory(state, receipt["copy"], aid)
     if code == 130:
@@ -593,6 +643,13 @@ def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner
         return "canceled", 130, {}
     if _update(path, _start)["status"] != "running":
         return "canceled", 130, {}
+    if receipt.get("cohortId") is not None:
+        from . import cohort  # cohort imports this module, so it is imported here
+
+        # The control has the lower seq, so its receipt is final by now. A case makes no model call unless it passed.
+        control = cohort.audit_id(receipt["cohortId"], cohort.CONTROL)
+        if receipt["slot"] != cohort.CONTROL and not _control_passed(state, control):
+            return "canceled", 130, {"error": cohort.CONTROL_STOPPED}
     return _audit(state, path, receipt, progress)
 
 
