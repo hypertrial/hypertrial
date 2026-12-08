@@ -32,7 +32,7 @@ export interface TaskLogPage { messages: Message[]; nextBefore: string | null }
 export interface TaskChanges { diff: string; revision?: string }
 export interface TaskDetail { task: Task; messages: Message[]; diff: string; requests: ApprovalRequest[]; controlTarget?: ControlTarget; controlReceipts?: ControlReceipt[]; runHistory?: TaskRunHistory[]; decisionAttempts?: DecisionAttempt[] }
 // Mentat names the next Setup action; Duke keys guidance on it, never on message text.
-export type NextAction = 'install_colima' | 'start_runner' | 'recreate_runner' | 'build_image' | 'install_codex' | 'sign_in_codex' | 'none';
+export type NextAction = 'install_colima' | 'start_runner' | 'recreate_runner' | 'build_image' | 'build_lean_image' | 'install_codex' | 'sign_in_codex' | 'none';
 export interface ReadinessCheck { id: string; label: string; status: 'ready' | 'missing' | 'error' | 'unknown'; detail: string; next?: NextAction }
 export interface Model { id: string; name: string; efforts: string[]; defaultEffort: string }
 export interface Settings { theme: 'system' | 'dark' | 'light'; model: string; effort: string; concurrency: number }
@@ -183,7 +183,7 @@ const projectedCheck = z.object({id:z.string(),method:z.string(),status:z.string
 const comparedCheck = z.object({id:z.string(),kind:z.string().optional(),before:z.object({status:z.string()}).optional(),after:z.object({status:z.string()}).optional()});
 const comparedSide = z.object({checks:z.array(z.object({id:z.string(),kind:z.string(),status:z.string()}))}).nullable().optional();
 const codexVersionSchema = z.string().regex(/^\d+\.\d+\.\d+$/);
-const nextActionSchema = z.enum(['install_colima','start_runner','recreate_runner','build_image','install_codex','sign_in_codex','none']);
+const nextActionSchema = z.enum(['install_colima','start_runner','recreate_runner','build_image','build_lean_image','install_codex','sign_in_codex','none']);
 const runnerStatusSchema = z.object({next:nextActionSchema,state:z.enum(['missing','stopped','running','drift','error']),mounts:z.enum(['unshared','mounted','unknown']),resources:z.object({cpu:z.number().int(),memory:z.number().int(),disk:z.number().int()}).optional(),versions:z.record(z.string(),z.string().nullable()),detail:z.string()});
 // Image builds are checked as they arrive, so the Setup view only renders a complete receipt.
 export const imageBuildResultSchema = z.object({imageId:z.string().regex(/^sha256:[a-f0-9]{64}$/),dockerfileSha256:sha256Schema,revision:revisionSchema,logTail:z.string().max(65536)});
