@@ -4,6 +4,7 @@ import { Link, NavLink, useNavigate, useParams, useSearchParams } from 'react-ro
 import { Activity, ArrowRight, Bell, Bot, ClipboardCheck, FileCheck, FolderGit2, GitCompare, Grid3x3, History, ListChecks, ListTree, Play, Table2 } from 'lucide-react';
 import type { AuditList, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
+import ClaimsSpec from './ClaimsSpec';
 import ContractClaims from './ContractClaims';
 import ContractChanges from './ContractChanges';
 import OpenSpecDraft from './OpenSpecDraft';
@@ -303,6 +304,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
    evidence: projectHref(project.id, 'assurance', selectedTask, fixture),
    scope: '#project-exact-scope',
   }}/>
+  {dockerScope && <ClaimsSpec project={project} readOnly={readOnly}/>}
   <details className="console-disclosure" id="project-exact-scope">
    <summary>Exact Scope</summary>
    <dl className="review-scope">

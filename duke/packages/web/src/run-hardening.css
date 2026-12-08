@@ -2,13 +2,13 @@
 .run-log{display:grid;gap:8px;min-width:0}
 .run-log-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px}
 .run-log-head h2{font-size:var(--type-heading);margin:0}
-.run-log .button,.queue-badge .button,.api-key-section .button{margin:0}
+.run-log .button,.queue-badge .button,.keychain-section .button{margin:0}
 .run-log-note{margin:0;color:var(--muted);font-size:var(--type-caption)}
 .run-log-output{margin:0;max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:6px;font-family:ui-monospace,monospace;font-size:var(--type-caption);line-height:1.5}
 .run-log-output:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 .queue-badge{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
 .queue-position{color:var(--muted);font-size:var(--type-small)}
 .queue-dialog{width:min(48rem,calc(100vw - 24px))}
-.api-key-form{display:grid;gap:8px;max-width:28rem;margin-top:14px}
-.api-key-form input{width:100%;min-height:2.375rem;padding:.375rem .625rem;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:var(--type-control)}
-.api-key-form .section-actions{margin-top:4px}
+.keychain-form{display:grid;gap:8px;max-width:28rem;margin-top:14px}
+.keychain-form input{width:100%;min-height:2.375rem;padding:.375rem .625rem;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:var(--type-control)}
+.keychain-form .section-actions{margin-top:4px}
