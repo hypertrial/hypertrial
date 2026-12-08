@@ -77,7 +77,7 @@ def test_the_ticket_exists_before_the_spawn_and_is_pruned_when_the_spawn_fails(t
     seen = []
     real_spawn = service._spawn
 
-    def spawn(state, aid, copy, owner, argv):
+    def spawn(state, aid, copy, owner, argv, env_keys):
         seen.append(runqueue.entries())
         real_spawn(state, aid, copy, owner, argv)
 
