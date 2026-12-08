@@ -1,34 +1,28 @@
-import { serve } from '@hono/node-server';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
-import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
-import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
+import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
 import { auditIdParamsSchema, auditStartParamsSchema, scopeSaveParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { MentatSessionMonitor, MENTAT_SNAPSHOT_RESET } from './mentat-session.js';
 import type { MentatResource } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
-import { MentatError, MentatNotSent, inTreeMentat } from './bridge.js';
+import { MentatError, MentatNotSent } from './bridge.js';
+import { Sessions, secretEqual } from './auth.js';
 const exec = promisify(execFile);
-const secret = () => randomBytes(32).toString('base64url');
-const equal = (a: string, b: string) => { const x=Buffer.from(a), y=Buffer.from(b); return x.length===y.length && timingSafeEqual(x,y); };
-export interface Config extends ServiceOptions { origin:string; host:string; launchToken?:string; webDist?:string; mentatSessionFile?:string }
-export function configFromEnv(): Config {
- const port=Number(process.env.PORT || 4310); if(!Number.isInteger(port)||port<1||port>65535) throw new Error('Invalid PORT');
- const origin=process.env.DUKE_ORIGIN || `http://127.0.0.1:${port}`, parsed=new URL(origin);
- if(parsed.protocol!=='http:'||parsed.hostname!=='127.0.0.1'||parsed.origin!==origin) throw new Error('DUKE_ORIGIN must be an exact loopback HTTP origin.');
- return {dataDir:resolve(process.env.DUKE_DATA_DIR || join(homedir(),'Library/Application Support/Hypertrial Duke')),origin,host:`127.0.0.1:${port}`,mentatBin:process.env.MENTAT_BIN || inTreeMentat,mentatSessionFile:process.env.DUKE_MENTAT_SESSION_FILE,webDist:process.env.DUKE_WEB_DIST};
-}
+// The cookie's Max-Age matches the 12 h idle window in auth.ts.
+const COOKIE = { httpOnly: true, sameSite: 'Strict', path: '/', maxAge: 43200 } as const;
+export interface Config extends ServiceOptions { origin:string; host:string; mentatSessionFile?:string }
 export function createApp(config: Config) {
- const service=new DukeService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(); let launchToken=config.launchToken || secret(); const expires=Date.now()+120000;
- const sessions=new Map<string,{csrf:string;expires:number}>(), downloads=new Map<string,string>();
+ const service=new DukeService(config), monitor=new MentatSessionMonitor(config.mentatSessionFile), app=new Hono(), sessions=new Sessions();
+ const downloads=new Map<string,string>();
  const eventStreams=new Set<()=>void>(); let closed=false;
+ // Slides the idle expiry and re-sets the cookie when auth.ts asks, at most once a minute.
+ const authenticate=(c:Context)=>{const id=getCookie(c,'duke_session'), touched=id?sessions.touch(id):undefined; if(touched?.renewCookie) setCookie(c,'duke_session',id!,COOKIE); return touched;};
  app.use('*',async(c,next)=>{
   c.header('X-Content-Type-Options','nosniff'); c.header('Referrer-Policy','no-referrer');
   c.header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -38,10 +32,10 @@ export function createApp(config: Config) {
   if(origin && origin!==config.origin) return c.json({error:'Cross-origin requests are forbidden.'},403);
   if(mutation && origin!==config.origin) return c.json({error:'An exact same-origin request is required.'},403);
   if(Number(c.req.header('content-length') || 0)>65536) return c.json({error:'Request exceeds 64 KiB.'},413);
-  if(c.req.path.startsWith('/api/') && c.req.path!=='/api/v1/session') {
-   const id=getCookie(c,'duke_session'), s=id?sessions.get(id):undefined;
-   if(!s||s.expires<Date.now()) return c.json({error:'Open Duke from the local launch link to authenticate.'},401);
-   if(mutation&&!equal(c.req.header('x-csrf-token') || '',s.csrf)) return c.json({error:'Invalid CSRF token.'},403);
+  if(c.req.path.startsWith('/api/') && c.req.path!=='/api/v1/session' && c.req.path!=='/api/v1/launch') {
+   const s=authenticate(c);
+   if(!s) return c.json({error:'Not signed in.'},401);
+   if(mutation&&!secretEqual(s.csrf,c.req.header('x-csrf-token'))) return c.json({error:'Invalid CSRF token.'},403);
    c.header('Cache-Control','no-store');
   }
   await next();
@@ -56,8 +50,9 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
   let value; try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
   const result=schema.safeParse(value); if(!result.success) throw new ServiceError(result.error.issues.map((i:any)=>`${i.path.join('.') || 'input'}: ${i.message}`).join('; ')); return result.data;
  }
- app.post('/api/v1/session',async c=>{const {token}=await body<{token:string}>(c,decisionSchema);if(!launchToken||Date.now()>expires||!equal(token,launchToken))return c.json({error:'Launch link expired or consumed. Restart Duke for a new link.'},401);launchToken='';const id=secret(),csrf=secret();sessions.set(id,{csrf,expires:Date.now()+86400000});setCookie(c,'duke_session',id,{httpOnly:true,sameSite:'Strict',path:'/',maxAge:86400});return c.json({csrfToken:csrf});});
- app.get('/api/v1/session',c=>{const id=getCookie(c,'duke_session'),s=id?sessions.get(id):undefined;return s&&s.expires>Date.now()?c.json({csrfToken:s.csrf}):c.json({error:'Open the local launch link to connect.'},401);});
+ // The nonce comes from the launch socket and is single use; a malformed body is simply an unknown nonce.
+ app.post('/api/v1/launch',async c=>{const value=await c.req.json().catch(()=>null), session=sessions.exchange(typeof value?.nonce==='string'?value.nonce:'');if(!session)return c.json({error:'This sign-in link expired. Click Duke in the Dock again.'},401);setCookie(c,'duke_session',session.id,COOKIE);return c.json({csrfToken:session.csrf});});
+ app.get('/api/v1/session',c=>{const s=authenticate(c);return s?c.json({csrfToken:s.csrf}):c.json({error:'Not signed in.'},401);});
  app.get('/api/v1/state',async c=>c.json({...await service.snapshot({projectId:c.req.query('projectId'),taskId:c.req.query('taskId')}),...(config.mentatSessionFile?{mentatSessionMonitoring:true as const}:{})}));
  app.get('/api/v1/mentat-session',async c=>c.json(await monitor.snapshot()));
  app.get('/api/v1/mentat-session/:resource',async c=>{const resource=c.req.param('resource'), snapshot=c.req.query('snapshot'), rawOffset=c.req.query('offset') ?? '0';if(!['jobs','findings','evidence'].includes(resource) || !snapshot || !/^(0|[1-9][0-9]*)$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) return c.json({error:'Invalid Mentat page request.'},400);const page=await monitor.page(resource as MentatResource,snapshot,Number(rawOffset));return page==='unavailable'?c.json({error:'Mentat session monitoring is unavailable.'},503):page?c.json(page):c.json({error:MENTAT_SNAPSHOT_RESET},409);});
@@ -127,30 +122,11 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
  app.get('/api/v1/audits/:id/result',async c=>c.json(await service.getAuditResult(auditParam(c))));
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
- const dist=config.webDist ?? fileURLToPath(new URL('../../web/dist',import.meta.url));
+ const dist=fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{
   let file=resolve(dist,'.'+c.req.path);if(!file.startsWith(resolve(dist)+sep)&&file!==resolve(dist))return c.text('Not found',404);
   try{if(!(await stat(file)).isFile())throw new Error('Not file');}catch{if(extname(c.req.path)&&!c.req.header('accept')?.includes('text/html'))return c.text('Not found',404);file=join(dist,'index.html');}
   try{const actual=await realpath(file);if(!actual.startsWith((await realpath(dist))+sep))return c.text('Not found',404);const mime:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.png':'image/png','.svg':'image/svg+xml','.woff2':'font/woff2','.ico':'image/x-icon'};return new Response(await readFile(actual),{headers:{'Content-Type':mime[extname(actual)] ?? 'application/octet-stream'}});}catch{return c.text('Build the browser app with pnpm build, then restart Duke.',503);}
  });
- return {app,service,launchToken,close:()=>{if(closed)return;closed=true;for(const closeStream of eventStreams)closeStream();service.close();}};
-}
-if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- void (async()=>{
-  const config=configFromEnv(),instance=createApp(config); let server: ReturnType<typeof serve> | undefined, stopped=false;
-  const stop=()=>{if(stopped)return;stopped=true;instance.close();server?.close();};process.on('SIGINT',stop);process.on('SIGTERM',stop);
-  try {
-   const repo=process.env.DUKE_OPEN_REPO;
-   if(repo && !repo.startsWith('/')) throw new Error('DUKE_OPEN_REPO must be an absolute path.');
-   const project=repo?await instance.service.addProject(repo):undefined;
-   if(stopped) return;
-   const url=`${config.origin}${project?`/projects/${encodeURIComponent(project.id)}?view=contract`: '/'}#token=${instance.launchToken}`;
-   server=serve({fetch:instance.app.fetch,hostname:'127.0.0.1',port:Number(process.env.PORT || 4310)},()=>{
-    if(stopped) return;
-    if(!project) { console.log(`Duke launch: ${url}`); return; }
-    void exec('/usr/bin/open',[url],{timeout:10000}).catch(()=>console.log(`Duke launch: ${url}`));
-   });
-   server.on('error',error=>{stop();console.error(`Duke startup failed: ${error.message}`);process.exitCode=1;});
-  } catch(error) { stop();console.error(`Duke startup failed: ${(error as Error).message}`);process.exitCode=1; }
- })();
+ return {app,service,sessions,close:()=>{if(closed)return;closed=true;for(const closeStream of eventStreams)closeStream();service.close();}};
 }

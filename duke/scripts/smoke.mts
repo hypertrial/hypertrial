@@ -11,7 +11,7 @@ const dataDir = resumeIndex>=0 ? await realpath(process.argv[resumeIndex+1]) : a
 const origin = 'http://127.0.0.1:4310';
 // The in-tree Mentat build; the bridge refuses MENTAT_BIN unless it reports the in-tree identity.
 const mentatBin = process.env.MENTAT_BIN || inTreeMentat;
-const instance = createApp({ dataDir, origin, host: '127.0.0.1:4310', mentatBin, launchToken: 'local-smoke-bootstrap-token' });
+const instance = createApp({ dataDir, origin, host: '127.0.0.1:4310', mentatBin });
 let cookie = '', csrf = '';
 async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const result = await instance.app.request('/api/v1' + path, { method, headers: { host: '127.0.0.1:4310', origin, cookie, 'x-csrf-token': csrf, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -21,7 +21,7 @@ async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T>
   return value;
 }
 try {
-  csrf = (await call<{ csrfToken: string }>('/session', 'POST', { token: 'local-smoke-bootstrap-token' })).csrfToken;
+  csrf = (await call<{ csrfToken: string }>('/launch', 'POST', { nonce: instance.sessions.issueNonce() })).csrfToken;
   const previous = resumeIndex>=0 ? await call<Snapshot>('/state') : undefined;
   const project = previous?.projects.find(project=>project.demo) ?? await call<Project>('/demo', 'POST');
   const approval = await call<PreparedDecision>('/decisions/prepare', 'POST', { kind: 'contract.approval', projectId: project.id });
