@@ -55,7 +55,7 @@ class Bridge extends EventEmitter {
     if (method === 'workspace.create') return { operationId: params.operationId };
     if (method === 'workspace.list') return { workspaces: [workspaceRecord], creating: [] };
     if (method === 'operation.get') return this.receipt;
-    if (method === 'scope.get') return { status: 'empty', approval: { status: 'needs-approval' } };
+    if (method === 'scope.get') return { status: 'empty', approval: { status: 'needs-approval' }, dryRun: { status: 'none' }, changes: { draft: null, approved: null }, running: {} };
     if (method === 'scope.save') return { status: 'saved', scopeDigest: sha('1'), revision: rev, committed: true, fas: { records: 6, areas: 6 }, subjectDigest: sha('2') };
     if (method === 'audit.start') return snapshot(params);
     if (method === 'audit.get' || method === 'audit.cancel') return snapshot();
@@ -176,14 +176,14 @@ describe('S1 bridge methods', () => {
     const { s, bridge, project } = await setup();
     await s.createWorkspace(project.id, 'rust');
     await s.listWorkspaces(project.id);
-    await s.saveScope(workspaceId, { summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest: manifest as any });
+    await s.saveScope(workspaceId, { summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest: manifest as any, requirements: [] });
     await s.startAudit({ workspaceId, seconds: 600 });
     await s.startAudit({ workspaceId });
     await s.getAudit(auditId); await s.cancelAudit(auditId); await s.getAuditResult(auditId); await s.listAudits(workspaceId);
     const params = (method: string) => bridge.calls.filter(call => call.method === method).map(call => call.params);
     expect(params('workspace.create')).toEqual([{ operationId: expect.stringMatching(/^[0-9a-f-]{36}$/), repo: project.path, template: 'rust' }]);
     expect(params('workspace.list')).toEqual([{ repo: project.path }]);
-    expect(params('scope.save')).toEqual([{ workspaceId, summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest }]);
+    expect(params('scope.save')).toEqual([{ workspaceId, summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest, requirements: [] }]);
     expect(params('audit.start')).toEqual([{ auditId: expect.stringMatching(/^[a-f0-9]{32}$/), workspaceId, seconds: 600 }, { auditId: expect.stringMatching(/^[a-f0-9]{32}$/), workspaceId }]);
     expect(Object.keys(params('audit.start')[1])).toEqual(['auditId', 'workspaceId']);
     expect(params('audit.get')).toEqual([{ auditId }]);

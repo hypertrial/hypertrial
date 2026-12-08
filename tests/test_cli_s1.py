@@ -15,6 +15,7 @@ from test_service_s1 import (
     SUMMARY,
     approve,
     child,
+    dry_run,
     manifest,
     source_repo,
     wait_terminal,
@@ -72,7 +73,7 @@ def saved(tmp_path):
     """A workspace whose scope is saved at HEAD and not yet approved: (state, wid)."""
     state = tmp_path / "state"
     wid = workspace.create(state, source_repo(tmp_path / "src"), "rust")["workspaceId"]
-    assert scope.save(state, wid, SUMMARY, PLAN, manifest())["status"] == "saved"
+    assert scope.save(state, wid, scope_form())["status"] == "saved"
     return state, wid
 
 
@@ -85,6 +86,10 @@ def completed(saved, stub_child):
     result = invoke(state, "audit", "start", wid, "--wait")
     assert result.exit_code == 0, result.output
     return state, wid, service.audit_list(state, wid)[0]["auditId"]
+
+
+def scope_form(**changes) -> dict:
+    return {"summary": SUMMARY, "plan": PLAN, "manifest": manifest(), "requirements": [], **changes}
 
 
 def invoke(state: Path, *args: str):
@@ -115,10 +120,10 @@ def test_workspace_show_reports_an_unknown_workspace(tmp_path):
 
 def test_scope_save_and_show(saved, tmp_path):
     state, wid = saved
-    form = tmp_path / "form.json"
-    form.write_text(json.dumps({"summary": SUMMARY, "plan": PLAN, "manifest": manifest()}))
+    path = tmp_path / "form.json"
+    path.write_text(json.dumps(scope_form()))
 
-    saved_result = invoke(state, "scope", "save", wid, str(form), "--json")
+    saved_result = invoke(state, "scope", "save", wid, str(path), "--json")
     assert saved_result.exit_code == 0, saved_result.output
     assert json.loads(saved_result.output)["status"] == "saved"
     shown = json.loads(invoke(state, "scope", "show", wid, "--json").output)
@@ -129,18 +134,18 @@ def test_scope_save_reports_an_invalid_scope_with_exit_1(saved, tmp_path):
     state, wid = saved
     broken = manifest()
     broken["components"][0]["paths"] = ["src/missing.rs"]
-    form = tmp_path / "form.json"
-    form.write_text(json.dumps({"summary": SUMMARY, "plan": PLAN, "manifest": broken}))
+    path = tmp_path / "form.json"
+    path.write_text(json.dumps(scope_form(manifest=broken)))
 
-    result = invoke(state, "scope", "save", wid, str(form), "--json")
+    result = invoke(state, "scope", "save", wid, str(path), "--json")
 
     assert result.exit_code == 1, result.output
     assert json.loads(result.output)["status"] == "invalid"
 
 
 @pytest.mark.parametrize("form, detail", [
-    ({"summary": "", "plan": PLAN, "manifest": manifest()}, "summary must be one line"),
-    ({"summary": SUMMARY}, "FORM must be a JSON object"),
+    (scope_form(summary=""), "summary must be one line"),
+    ({"summary": SUMMARY, "plan": PLAN, "manifest": manifest()}, "FORM must be a JSON object"),
 ])
 def test_scope_save_refuses_a_bad_form(saved, tmp_path, form, detail):
     state, wid = saved
@@ -164,11 +169,13 @@ def test_scope_approve_needs_a_terminal_and_records_nothing(saved):
 
 def test_scope_approve_prints_the_review_and_records_the_terminal_actor(saved, operator):
     state, wid = saved
+    dry_run(state, wid)
 
     result = invoke(state, "scope", "approve", wid)
 
     assert result.exit_code == 0, result.output
-    assert "--- audit-scope.json" in result.output and "Scope approved" in result.output
+    assert "--- audit-scope.json" in result.output and "--- dry-run.json" in result.output
+    assert "Scope approved" in result.output
     [entry] = decisions.read(state)
     assert entry["kind"] == decisions.SCOPE_APPROVAL and entry["actor"] == "cli_tty"
     assert json.loads(invoke(state, "scope", "show", wid, "--json").output)["approval"]["status"] == "approved"

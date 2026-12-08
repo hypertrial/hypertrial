@@ -84,9 +84,18 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration
     expect(await s.getWorkspaceScope(created.workspaceId)).toMatchObject({ status: 'empty' });
     expect(await s.listAudits(created.workspaceId)).toEqual({ audits: [] });
 
-    const saved = await s.saveScope(created.workspaceId, { summary: SUMMARY, plan: PLAN, manifest: MANIFEST });
+    const saved = await s.saveScope(created.workspaceId, { summary: SUMMARY, plan: PLAN, manifest: MANIFEST, requirements: [] });
     expect(saved, JSON.stringify(saved)).toMatchObject({ status: 'saved', committed: true, fas: { records: 6, areas: 6 } });
     expect(saved.revision).not.toBe(created.head);
+
+    // Gate A refuses a scope without a dry run of its saved form, so the plan runs once here with the real runner.
+    const dry = await s.scopeDryRun(created.workspaceId);
+    let dryReceipt: OperationReceipt | undefined;
+    await vi.waitFor(async () => {
+      dryReceipt = await s.operation(dry.operationId);
+      expect(['running', 'cancel_requested']).not.toContain(dryReceipt.status);
+    }, { timeout: 780000, interval: 2000 });
+    expect(dryReceipt, dryReceipt?.error).toMatchObject({ kind: 'scope.dryRun', status: 'completed', result: { workspaceId: created.workspaceId, passed: 1, failed: 0, incomplete: 0 } });
 
     const prepared = await s.prepareDecision({ kind: 'scope.approval', workspaceId: created.workspaceId });
     expect(prepared).toMatchObject({ kind: 'scope.approval', choice: 'approve' });

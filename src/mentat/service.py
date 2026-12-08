@@ -32,8 +32,10 @@ from . import (
     worker_docker,
     workspace,
 )
+from . import scope_draft as draft_job
+from . import scope_dry_run as dry_run_job
 from .autonomy_config import validate_config
-from .autonomy_runtime import CODEX_VERSION, codex_status
+from .autonomy_runtime import CODEX_VERSION, CodexAgent, codex_status
 from .autonomy_spec_scope import FAS_PATH
 from .canonical import decode_json, digest, json_bytes
 from .decisions import ACCEPTANCE, APPROVAL, REVIEW, RULE_DECISION, SCOPE_APPROVAL, DecisionError
@@ -185,15 +187,18 @@ def _text(path: str, data: bytes) -> dict:
 
 
 def _scope_artifacts(state: Path, subject: dict) -> list[dict]:
-    """The Gate A review: the approved manifest, then the committed FAS, workspace config and spec file."""
+    """The Gate A review: the approved manifest, the committed FAS, workspace config and spec file, then the dry run."""
     copy, revision = Path(subject["copy"]), subject["revision"]
     manifest = scope.get(state, subject["workspaceId"])["manifest"]
     notes = manifest["notes_path"]
+    record = scope.dry_run(state, subject["workspaceId"], digest(json_bytes(subject)))
     return [
         _text("audit-scope.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode()),
         _text(FAS_PATH, gitio.read_file(copy, revision, FAS_PATH)),
         _text(workspace.CONFIG, gitio.read_file(copy, revision, workspace.CONFIG)),
         _text(notes, gitio.read_file(copy, revision, notes)),
+        # ensure_ascii escapes the control characters of stdoutTail, so _text accepts the record.
+        _text("dry-run.json", json.dumps(record, indent=2).encode()),
     ]
 
 
@@ -221,7 +226,11 @@ def _build(state: Path, project: Project | None, kind: str, entries: list[dict],
     """Derive the subject a decision reviews from the committed state, and what to recheck at commit."""
     if target is not None:
         if kind == SCOPE_APPROVAL:
-            return {"subject": scope.approval_subject(state, target["workspaceId"]), "revalidate": {}}
+            subject = scope.approval_subject(state, target["workspaceId"])
+            record = scope.dry_run(state, target["workspaceId"], digest(json_bytes(subject)))
+            if record is None:
+                raise workspace.WorkspaceError("invalid_request", "Run the dry run before approving this scope")
+            return {"subject": subject, "revalidate": {"dryRun": digest(json_bytes(record))}}
         return {"subject": _rule_subject(state, target), "revalidate": {}}
     project = _require_project(project)
     revalidate = {"head": _head(project.root), "base": project.base,
@@ -266,6 +275,12 @@ def _replayed(prior: dict, wanted: tuple) -> dict:
 def _scope_entry(entries: list[dict], subject_digest: str) -> dict | None:
     return next((entry for entry in entries
                  if entry["kind"] == SCOPE_APPROVAL and entry["subjectDigest"] == subject_digest), None)
+
+
+def _approved_entry(entries: list[dict], wid: str) -> dict | None:
+    """The newest scope.approval for one workspace, whichever subject it approved."""
+    return next((entry for entry in reversed(entries) if entry["kind"] == SCOPE_APPROVAL
+                 and entry["subject"]["workspaceId"] == wid), None)
 
 
 def _rule_entry(entries: list[dict], subject: dict) -> dict | None:
@@ -553,23 +568,59 @@ def workspace_list(state: Path, repo: Path | None = None) -> list[dict]:
     return workspace.list(state, repo)
 
 
-def scope_save(state: Path, wid: str, summary: str, plan: list, manifest: dict) -> dict:
-    return scope.save(state, wid, summary, plan, manifest)
+def scope_save(state: Path, wid: str, form: dict) -> dict:
+    return scope.save(state, wid, form)
+
+
+def scope_draft(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = None) -> dict:
+    return draft_job.run(state, wid, operation_id, agent=agent)
+
+
+def scope_dry_run(state: Path, wid: str, operation_id: str, *, subject_digest: str | None = None,
+                  worker: worker_docker.DockerWorker | None = None) -> dict:
+    return dry_run_job.run(state, wid, operation_id, subject_digest=subject_digest, worker=worker)
+
+
+def scope_diff(state: Path, wid: str, against: str) -> dict:
+    """The changes from the saved form to the draft, or from the approved form to the saved form."""
+    if against not in ("draft", "approved"):
+        raise workspace.WorkspaceError("invalid_request", "against must be draft or approved")
+    workspace.get(state, wid)  # not_found for an unknown workspace
+    saved = scope.current_form(state, wid)
+    if against == "draft":
+        stored = scope.draft(state, wid)
+        if stored is None:
+            raise workspace.WorkspaceError("invalid_request", "There is no draft to compare")
+        return {"changes": scope.diff(saved, stored["form"])}
+    latest = _approved_entry(decisions.read(state), wid)
+    if latest is None:
+        raise workspace.WorkspaceError("invalid_request", "The scope is not approved")
+    return {"changes": scope.diff(scope.saved_form(state, wid, latest["subjectDigest"]), saved)}
 
 
 def scope_get(state: Path, wid: str) -> dict:
-    """The saved scope, with its Gate A status. A refusal of the approval is reported as unavailable with its detail."""
+    """The saved scope, with its Gate A status and approved form. A refusal of the approval is reported as unavailable with its detail."""
     result = scope.get(state, wid)
     result.pop("subject", None)  # the approval carries the subject
     result.pop("subjectDigest", None)
     if result["status"] != "stale":
         result.pop("detail", None)
+    entries = decisions.read(state)
+    latest = _approved_entry(entries, wid)
+    if latest is None:
+        result["changes"]["approved"] = None
+    else:
+        form = scope.saved_form(state, wid, latest["subjectDigest"])
+        if form is None:  # every approval has a saved form, written before Gate A, so this is corrupt state
+            raise workspace.WorkspaceError("internal", "The approved scope has no saved form")
+        result["approved"] = {"subjectDigest": latest["subjectDigest"], "requestId": latest["requestId"], "form": form}
+        result["changes"]["approved"] = scope.diff(form, scope.current_form(state, wid))
     try:
         subject = scope.approval_subject(state, wid)
     except workspace.WorkspaceError as exc:
         return {**result, "approval": {"status": "unavailable", "detail": str(exc)}}
     subject_digest = digest(json_bytes(subject))
-    entry = _scope_entry(decisions.read(state), subject_digest)
+    entry = _scope_entry(entries, subject_digest)
     status = {"status": "approved", "entry": entry} if entry is not None else {"status": "needs-approval"}
     return {**result, "approval": {**status, "subject": subject, "subjectDigest": subject_digest}}
 

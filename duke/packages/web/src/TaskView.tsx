@@ -178,8 +178,8 @@ type Json = Record<string, unknown>;
 const isJson = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
 const values = (value: unknown): unknown[] | undefined => Array.isArray(value) ? value : undefined;
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === 'string');
-const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const sourceLines = /^lines (\d+-\d+), blob ([0-9a-f]+)$/;
+const areaLabels: Record<string, string> = { product: 'Product', functional: 'Functional', nonfunctional: 'Nonfunctional', architecture: 'Architecture', 'data-api': 'Data API', acceptance: 'Acceptance' };
 
 // Gate A tables come from the attached inputs, found by path. A missing, truncated or unparseable input gets a note and keeps its disclosure.
 function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['artifacts']> }) {
@@ -196,25 +196,29 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
     return value;
   };
   const manifest = read('audit-scope.json'), fas = read('.mentat/fas.json'), workspace = read('.mentat/workspace.json');
+  const dryRun = readable(read('dry-run.json'), 'dry run');
+  const dryChecks = values(dryRun?.checks)?.filter(isJson);
+  const predictions = new Map((values(dryRun?.obligations)?.filter(isJson) ?? []).map((item): [string, string[]] => [String(item.id ?? ''), (values(item.checks) ?? []).filter(isJson).map(check => String(check.predicted))]));
   const obligationItems = readable(values(manifest?.obligations)?.filter(isJson), 'obligations');
   const requirements = readable(values(fas?.requirements)?.filter(isJson), 'seeded requirements');
   const plan = readable(values(workspace?.worker_checks)?.map(strings), 'check plan');
   const obligations = obligationItems?.map(item => {
     const citation = values(requirements?.find(record => record.id === item.requirement_id)?.citations)?.[0];
+    const verdicts = predictions.get(String(item.id ?? '')) ?? [];
     return {
       id: String(item.id ?? ''), statement: String(item.statement ?? ''), components: strings(item.components),
       source: isJson(citation) ? sourceLines.exec(String(citation.source ?? '')) : null,
       checks: values(item.checks)?.map(strings) ?? [], witness: isJson(item.witness) ? item.witness : undefined,
+      predicted: verdicts.includes('violation') ? 'violation' : verdicts.includes('incomplete') ? 'incomplete' : verdicts.length ? 'pass' : undefined,
     };
   });
-  const areas = requirements && [...new Set(requirements.map(item => String(item.area)))];
   return <>
     {notes.map(note => <p className="notice" key={note}>{note}</p>)}
     {obligations && <section>
       <h3>Obligations</h3>
       <div className="audit-scroll">
         <table className="audit-table" aria-label="Obligations">
-          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Witness</th></tr></thead>
+          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Witness</th><th scope="col">Dry Run</th></tr></thead>
           <tbody>{obligations.map(item => <tr key={item.id}>
             <td><code>{item.id}</code></td>
             <td>{item.statement}</td>
@@ -222,6 +226,7 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
             <td>{item.components.join(', ') || 'None'}</td>
             <td>{item.checks.length ? <ul className="audit-list">{item.checks.map((argv, index) => <li key={index}><code>{argv.join(' ')}</code></li>)}</ul> : 'None'}</td>
             <td>{item.witness ? <><code>{strings(item.witness.command).join(' ')}</code><br/>Exit {String(item.witness.exit_code)}, line <code>{String(item.witness.stdout_line)}</code></> : 'None'}</td>
+            <td>{item.predicted ? <><Status value={item.predicted}/><br/><small>Healthy: Pass</small></> : 'Not reported'}</td>
           </tr>)}</tbody>
         </table>
       </div>
@@ -230,9 +235,41 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
       <h3>Check Plan</h3>
       {plan.length ? <ul className="audit-list">{plan.map((argv, index) => <li key={index}><code>{argv.join(' ')}</code></li>)}</ul> : <p>No checks are planned.</p>}
     </section>}
-    {requirements && areas && <section>
-      <h3>Seeded Requirements</h3>
-      <p>{plural(requirements.length, 'requirement')} across {plural(areas.length, 'area')}: {areas.join(', ')}</p>
+    {dryRun && dryChecks && <section>
+      <h3>Dry Run</h3>
+      <p>{dryChecks.filter(check => check.status === 'passed').length} of {dryChecks.length} checks pass on <code>{short(String(dryRun.revision ?? ''))}</code>. Healthy code should pass every check.</p>
+      <div className="audit-scroll">
+        <table className="audit-table" aria-label="Dry Run Checks">
+          <thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Exit</th><th scope="col">FAILED Line</th><th scope="col">Output</th></tr></thead>
+          <tbody>{dryChecks.map((check, index) => {
+            const output = String(check.stdoutTail ?? '');
+            // Mentat stores the first FAILED line of the whole output as the reason; the tail may have cut it off.
+            const reason = typeof check.reason === 'string' ? check.reason : undefined;
+            const failed = reason?.startsWith('FAILED') ? reason : undefined;
+            return <tr key={index}>
+              <td><code>{strings(check.command).join(' ')}</code></td>
+              <td><Status value={String(check.status)}/>{reason && !failed && <><br/><small>{reason}</small></>}</td>
+              <td>{String(check.exitCode ?? 'None')}</td>
+              <td>{failed ? <code>{failed}</code> : 'None'}</td>
+              <td><details><summary>Output</summary><pre>{output}</pre></details></td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+    </section>}
+    {requirements && <section>
+      <h3>Requirements</h3>
+      <div className="audit-scroll">
+        <table className="audit-table" aria-label="Requirements">
+          <thead><tr><th scope="col">ID</th><th scope="col">Area</th><th scope="col">Origin</th><th scope="col">Statement</th></tr></thead>
+          <tbody>{requirements.map(item => <tr key={String(item.id)}>
+            <td><code>{String(item.id ?? '')}</code></td>
+            <td>{areaLabels[String(item.area)] ?? String(item.area)}</td>
+            <td><Status value={item.origin === 'uncertain' ? 'unknown' : String(item.origin)}/></td>
+            <td>{String(item.statement ?? '')}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
     </section>}
   </>;
 }

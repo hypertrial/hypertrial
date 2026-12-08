@@ -20,6 +20,7 @@ from . import (
     evidence,
     evidence_projection,
     image,
+    scope_dry_run,
     service,
     verification,
     worker_docker,
@@ -58,7 +59,10 @@ _ALLOWED = {
     "decision.list": {"kind", "subjectDigest", "limit"},
     "workspace.create": {"operationId", "repo", "template"},
     "workspace.get": {"workspaceId"}, "workspace.list": {"repo"},
-    "scope.get": {"workspaceId"}, "scope.save": {"workspaceId", "summary", "plan", "manifest"},
+    "scope.get": {"workspaceId"},
+    "scope.save": {"workspaceId", "summary", "plan", "manifest", "requirements"},
+    "scope.draft": {"operationId", "workspaceId"}, "scope.dryRun": {"operationId", "workspaceId"},
+    "scope.diff": {"workspaceId", "against"},
     "audit.start": {"auditId", "workspaceId", "seconds"}, "audit.get": {"auditId"},
     "audit.events": {"auditId", "after", "limit"}, "audit.cancel": {"auditId"},
     "audit.result": {"auditId"}, "audit.list": {"workspaceId"},
@@ -120,7 +124,7 @@ def _export(bundle, record, manifest, out):
             stream.write(data)
 
 
-_RUNNER_KINDS = ("runner.start", "runner.image.build", "workspace.create")
+_RUNNER_KINDS = ("runner.start", "runner.image.build", "workspace.create", "scope.draft", "scope.dryRun")
 
 
 class AuditActive(ValueError):
@@ -307,13 +311,19 @@ class Bridge:
         """Runner and image operations still in progress, for system.status."""
         found = {}
         for receipt in self.active_operations(state):
-            if receipt.get("kind") not in _RUNNER_KINDS:
+            if receipt.get("kind") not in _RUNNER_KINDS or receipt["kind"].startswith("scope."):
                 continue
             if receipt["kind"] == "runner.start":
                 found["runner"] = receipt["operationId"]
             else:
                 found["image"] = {"operationId": receipt["operationId"], "repo": receipt["scope"]["repo"]}
         return found
+
+    def scope_running(self, state, wid):
+        """The operation IDs of the draft and dry run in progress for one workspace, as scope.get reports them."""
+        names = {"scope.draft": "draft", "scope.dryRun": "dryRun"}
+        return {names[receipt["kind"]]: receipt["operationId"] for receipt in self.active_operations(state)
+                if receipt.get("kind") in names and receipt["scope"]["workspaceId"] == wid}
 
     def ensure_no_runner_operation(self, state):
         """Refuse while a runner or image operation runs or its receipt is unreadable; the message names it."""
@@ -392,6 +402,14 @@ class Bridge:
         if kind == "workspace.create":
             repo, template = _workspace_source(params, state)
             return None, {"kind": kind, "state": str(state), "repo": str(repo), "template": template}
+        if kind == "scope.draft":
+            wid = _string(params, "workspaceId", maximum=64)
+            return None, {"kind": kind, "state": str(state), "workspaceId": wid,
+                          "revision": workspace.get(state, wid)["head"]}
+        if kind == "scope.dryRun":
+            wid = _string(params, "workspaceId", maximum=64)
+            _, subject_digest = scope_dry_run.dry_run_subject(state, wid)
+            return None, {"kind": kind, "state": str(state), "workspaceId": wid, "subjectDigest": subject_digest}
         repo = _path(params, "repo")
         revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
         return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
@@ -479,6 +497,13 @@ class Bridge:
             elif scope["kind"] == "workspace.create":
                 worker_docker.runner_unshared()
                 result = service.workspace_create(state, Path(scope["repo"]), scope["template"])
+                outcome = {"status": "completed", "result": result}
+            elif scope["kind"] == "scope.draft":
+                result = service.scope_draft(state, scope["workspaceId"], receipt["operationId"])
+                outcome = {"status": "completed", "result": result}
+            elif scope["kind"] == "scope.dryRun":
+                result = service.scope_dry_run(state, scope["workspaceId"], receipt["operationId"],
+                                               subject_digest=scope["subjectDigest"])
                 outcome = {"status": "completed", "result": result}
             else:
                 record = verification.verify(
@@ -581,7 +606,8 @@ class Bridge:
                     "operations": self.runner_operations(self.state_directory())}
         if method == "runner.stop":
             return self.runner_stop()
-        if method in ("verification.start", "runner.start", "runner.image.build", "workspace.create"):
+        if method in ("verification.start", "runner.start", "runner.image.build", "workspace.create",
+                      "scope.draft", "scope.dryRun"):
             return self.operation_start(params, {"verification.start": "verification"}.get(method, method))
         if method == "workspace.get":
             return service.workspace_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
@@ -594,10 +620,15 @@ class Bridge:
                         and (repo is None or receipt["scope"]["repo"] == str(repo.resolve()))]
             return {"workspaces": service.workspace_list(state, repo), "creating": creating}
         if method == "scope.get":
-            return service.scope_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
+            state = self.state_directory()
+            wid = _string(params, "workspaceId", maximum=64)
+            return {**service.scope_get(state, wid), "running": self.scope_running(state, wid)}
         if method == "scope.save":
-            return service.scope_save(self.state_directory(), _string(params, "workspaceId", maximum=64),
-                                      params.get("summary"), params.get("plan"), params.get("manifest"))
+            form = {key: params.get(key) for key in ("summary", "plan", "manifest", "requirements")}
+            return service.scope_save(self.state_directory(), _string(params, "workspaceId", maximum=64), form)
+        if method == "scope.diff":
+            return service.scope_diff(self.state_directory(), _string(params, "workspaceId", maximum=64),
+                                      _string(params, "against", maximum=16))
         if method == "audit.start":
             return service.audit_start(self.state_directory(), _string(params, "auditId", maximum=64),
                                        _string(params, "workspaceId", maximum=64), params.get("seconds", 1800),

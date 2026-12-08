@@ -1,5 +1,6 @@
 """Verify a Git commit against a separately approved project contract."""
 
+import json
 import math
 import os
 import shutil
@@ -174,7 +175,10 @@ def _prepare(state: Path, project: Project, kind: str, **params) -> tuple[str, d
 
 
 def _error(exc: Exception, output_json: bool) -> None:
-    finish({"schema_version": 2, "status": "incomplete", "detail": str(exc)}, output_json)
+    result = {"schema_version": 2, "status": "incomplete", "detail": str(exc)}
+    if isinstance(exc, colima.RunnerError):  # its next names the operator's next action
+        result["next_action"] = exc.next
+    finish(result, output_json)
 
 
 def _summary(project: Project, against: str | None = None) -> dict:
@@ -757,20 +761,79 @@ def workspace_list(
         typer.echo(f"{record['workspaceId']}  {record['createdAt']}  {record['sourceRepo']}")
 
 
+@scope_app.command("draft")
+def scope_draft(ctx: typer.Context, wid: str, output_json: JsonOutput = False) -> None:
+    """Ask Codex for a scope draft and store it beside the saved scope. Exits 1 when the draft is invalid."""
+    from .bridge import Bridge
+
+    try:
+        with Bridge(ctx.obj["state"]).runner_change():
+            result = service.scope_draft(_mentat_state(ctx), wid, uuid4().hex)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    _report(result, output_json)
+    if result["status"] != "valid":
+        raise typer.Exit(1)
+
+
+@scope_app.command("dry-run")
+def scope_dry_run(ctx: typer.Context, wid: str, output_json: JsonOutput = False) -> None:
+    """Run each plan command once in the runner at the saved scope's HEAD and predict each obligation's verdict."""
+    from .bridge import Bridge
+
+    state = _mentat_state(ctx)
+    try:
+        with Bridge(ctx.obj["state"]).runner_change():
+            counts = service.scope_dry_run(state, wid, uuid4().hex)
+        dry_run = service.scope_get(state, wid)["dryRun"]
+        if dry_run["status"] == "none":  # the scope moved after the run stored its record
+            raise ValueError("The scope changed after the dry run; run it again")
+        record = dry_run["record"]
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    verdicts = {check["predicted"] for obligation in record["obligations"] for check in obligation["checks"]}
+    status = "incomplete" if "incomplete" in verdicts else "violation" if "violation" in verdicts else "pass"
+    exit_code = {"pass": 0, "violation": 1, "incomplete": 2}[status]
+    if output_json:
+        _print({**counts, "status": status, "obligations": record["obligations"]})
+    else:
+        typer.echo(f"Check  {status}")
+        typer.echo(f"Result  passed {counts['passed']}, failed {counts['failed']}, incomplete {counts['incomplete']}")
+        typer.echo(f"Exit  {exit_code}")
+        for obligation in record["obligations"]:
+            for check in obligation["checks"]:
+                typer.echo(f"{obligation['id']}  {' '.join(check['command'])}  {check['predicted']}")
+    if exit_code:
+        raise typer.Exit(exit_code)
+
+
+@scope_app.command("diff")
+def scope_diff(
+    ctx: typer.Context,
+    wid: str,
+    against: Annotated[Literal["draft", "approved"], typer.Option(help="The form to compare with the saved scope.")] = "draft",
+    output_json: JsonOutput = False,
+) -> None:
+    """List the changes from the saved scope to the draft, or from the approved scope to the saved one."""
+    _show(output_json, lambda: service.scope_diff(_mentat_state(ctx), wid, against))
+
+
 @scope_app.command("save")
 def scope_save(
     ctx: typer.Context,
     wid: str,
     form: Annotated[Path, typer.Argument(exists=True, dir_okay=False,
-                                         help="JSON object with summary, plan and manifest.")],
+                                         help="JSON object with summary, plan, manifest and requirements.")],
     output_json: JsonOutput = False,
 ) -> None:
     """Validate and save a workspace's audit scope. It is committed to the copy when anything changed."""
     try:
         values = decode_json(form.read_bytes())
-        if not isinstance(values, dict) or set(values) != {"summary", "plan", "manifest"}:
-            raise ValueError("FORM must be a JSON object with summary, plan and manifest")
-        result = service.scope_save(_mentat_state(ctx), wid, values["summary"], values["plan"], values["manifest"])
+        if not isinstance(values, dict) or set(values) != {"summary", "plan", "manifest", "requirements"}:
+            raise ValueError("FORM must be a JSON object with summary, plan, manifest and requirements")
+        result = service.scope_save(_mentat_state(ctx), wid, values)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
@@ -779,15 +842,44 @@ def scope_save(
         raise typer.Exit(1)
 
 
+def _form(result: dict, which: str) -> dict:
+    """One form of a scope.get result, in the shape scope save takes."""
+    if which == "saved":
+        if result["status"] == "empty":
+            raise ValueError("No scope is saved for this workspace")
+        if result["status"] == "stale" or "requirements" not in result:
+            raise ValueError("The saved scope is not current; save the scope again")
+        return {key: result[key] for key in ("summary", "plan", "manifest", "requirements")}
+    if which == "draft" and "draft" in result:
+        return result["draft"]["form"]
+    if which == "approved" and "approved" in result:
+        return result["approved"]["form"]
+    raise ValueError(f"There is no {which} scope")
+
+
 @scope_app.command("show")
-def scope_show(ctx: typer.Context, wid: str, output_json: JsonOutput = False) -> None:
+def scope_show(
+    ctx: typer.Context,
+    wid: str,
+    form: Annotated[Literal["saved", "draft", "approved"] | None,
+                    typer.Option(help="Print only this form as JSON, ready to edit and pass to save.")] = None,
+    output_json: JsonOutput = False,
+) -> None:
     """Show a workspace's saved scope and its approval state."""
-    _show(output_json, lambda: service.scope_get(_mentat_state(ctx), wid))
+    if form is None:
+        _show(output_json, lambda: service.scope_get(_mentat_state(ctx), wid))
+        return
+    try:
+        shaped = _form(service.scope_get(_mentat_state(ctx), wid), form)
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    typer.echo(json.dumps(shaped, indent=2, ensure_ascii=False))
 
 
 @scope_app.command("approve")
 def scope_approve(ctx: typer.Context, wid: str) -> None:
-    """Approve a workspace's saved scope at Gate A, after its reviewed files are printed. Needs a terminal."""
+    """Approve a workspace's saved scope at Gate A, after its reviewed files and dry-run.json are printed. Needs a terminal and a dry run."""
     try:
         _require_terminal()
         state = _mentat_state(ctx)

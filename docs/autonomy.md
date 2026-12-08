@@ -110,13 +110,18 @@ Known limitations of the Codex backend:
 ## Module-scoped local Audit
 
 Module-scoped Audit runs on a workspace: a copy of a repository, made by
-`mentat workspace create`, with its runner image pinned. Save the scope as a
-JSON object with `summary`, `plan` and `manifest`, approve it in a terminal,
-then start the audit and read its result:
+`mentat workspace create`, with its runner image pinned. An agent can draft the
+scope; edit the form it prints and save it as a JSON object with exactly
+`summary`, `plan`, `manifest` and `requirements`. Run every planned check once
+with `scope dry-run`, then approve the scope in a terminal, start the audit and
+read its result:
 
 ```sh
 uv run --locked mentat workspace create /absolute/path/to/application --template rust
+uv run --locked mentat scope draft WID
+uv run --locked mentat scope show WID --form draft > FORM.json
 uv run --locked mentat scope save WID FORM.json
+uv run --locked mentat scope dry-run WID
 uv run --locked mentat scope approve WID
 uv run --locked mentat audit start WID --wait
 uv run --locked mentat audit result AID

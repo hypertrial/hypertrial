@@ -88,6 +88,8 @@ VERIFIER_MODULES = (
     "report_html",
     "runner",
     "scope",
+    "scope_draft",
+    "scope_dry_run",
     "worker_docker",
     "workspace",
     "service",

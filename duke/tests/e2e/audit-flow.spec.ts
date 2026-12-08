@@ -1,10 +1,10 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { approvedScope, audits, auditId, contrast, emptyScope, ex, finishCopy, manifest, mockAudit, needsApproval, operationId, resultWith, rule, scopeDigest, tabTo, workspaceId } from '../fixtures/audit';
+import { approvedScope, audits, auditId, contrast, dryRunRecord, emptyScope, ex, failedDryRun, fasRecord, finishCopy, manifest, mockAudit, needsApproval, operationId, resultWith, rule, scopeDigest, tabTo, workspaceId } from '../fixtures/audit';
 
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
 const nav = (page: Page, name: string) => page.getByRole('navigation', { name: 'Project Views' }).getByRole('link', { name, exact: true });
 const planText = ex.scopeSaveRequest.params.plan.map((argv: string[]) => JSON.stringify(argv)).join('\n');
-const saveBody = { summary: ex.scopeSaveRequest.params.summary, plan: ex.scopeSaveRequest.params.plan, manifest };
+const saveBody = { summary: ex.scopeSaveRequest.params.summary, plan: ex.scopeSaveRequest.params.plan, manifest, requirements: [] };
 const scopeSavePath = `/workspaces/${workspaceId}/scope`;
 
 async function openScopeReview(page: Page) {
@@ -422,12 +422,71 @@ test('the Gate A dialog lists each obligation in a table', async ({ page }) => {
   await expect(dialog.getByRole('table', { name: 'Obligations' })).toContainText('XCHG-002');
 });
 
-// §1.6: the check plan and the seeded FAS count and areas. The fixture's fas.json artifact holds one record.
-test('the Gate A dialog shows the check plan and the seeded requirements', async ({ page }) => {
+// The Gate A dialog's sections are found by their headings, since the same commands also appear in the Dry Run table.
+const gateSection = (dialog: Locator, heading: string) => dialog.getByRole('heading', { name: heading, exact: true }).locator('xpath=..');
+const dryRunSentence = (record: Record<string, any>) => `${record.checks.filter((check: Record<string, any>) => check.status === 'passed').length} of ${record.checks.length} checks pass on ${record.revision.slice(0, 9)}. Healthy code should pass every check.`;
+
+// §1.6: the check plan comes from workspace.json, and the Requirements table lists every FAS record from fas.json.
+test('the Gate A dialog shows the check plan and the Requirements table', async ({ page }) => {
   await mockAudit(page);
   const dialog = await openScopeReview(page);
-  await expect(dialog.getByText('Check Plan', { exact: true })).toBeVisible();
-  await expect(dialog.getByText('1 requirement across 1 area', { exact: false })).toBeVisible();
+  await expect(gateSection(dialog, 'Check Plan').getByRole('listitem')).toHaveText(['sh scripts/run-suite.sh x001 --locked', 'sh scripts/run-suite.sh x002 --locked']);
+  const requirements = gateSection(dialog, 'Requirements').getByRole('table', { name: 'Requirements' });
+  await expect(requirements.getByRole('columnheader')).toHaveText(['ID', 'Area', 'Origin', 'Statement']);
+  const row = requirements.getByRole('row').nth(1);
+  await expect(row).toContainText(fasRecord.requirements[0].id);
+  await expect(row).toContainText('Functional');
+  await expect(row).toContainText(/intended/i);
+  await expect(row).toContainText(fasRecord.requirements[0].statement);
+});
+
+test('an uncertain requirement is labelled Unknown in the Requirements table', async ({ page }) => {
+  const uncertain = { ...fasRecord.requirements[0], id: '3f1c0a52-7d1e-4b9a-8c2e-5a6d9e0f1b23', area: 'data-api', origin: 'uncertain', statement: 'Orders are never lost on restart.' };
+  await mockAudit(page, { review: { dryRun: dryRunRecord, fas: { ...fasRecord, requirements: [...fasRecord.requirements, uncertain] } } });
+  const dialog = await openScopeReview(page);
+  const row = gateSection(dialog, 'Requirements').getByRole('row', { name: new RegExp(uncertain.id) });
+  await expect(row).toContainText(/unknown/i);
+  await expect(row).toContainText('Data API');
+});
+
+// The Dry Run column and section come from dry-run.json in the review.
+test('the Gate A dialog predicts each obligation and lists each dry-run check', async ({ page }) => {
+  await mockAudit(page);
+  const dialog = await openScopeReview(page);
+  const obligation = dialog.getByRole('table', { name: 'Obligations' }).getByRole('row', { name: /XCHG-002/ });
+  await expect(obligation.getByRole('cell').last()).toContainText(/pass/i);
+  await expect(obligation.getByRole('cell').last()).toContainText('Healthy: Pass');
+  const dryRun = gateSection(dialog, 'Dry Run');
+  await expect(dryRun.getByText(dryRunSentence(dryRunRecord), { exact: true })).toBeVisible();
+  const checks = dryRun.getByRole('table', { name: 'Dry Run Checks' });
+  await expect(checks.getByRole('columnheader')).toHaveText(['Check', 'Result', 'Exit', 'FAILED Line', 'Output']);
+  const first = checks.getByRole('row').nth(1);
+  await expect(first.getByRole('cell').nth(2)).toHaveText('0');
+  await expect(first.getByRole('cell').nth(3)).toHaveText('None');
+  await expect(first.locator('pre')).toContainText('x001: 214 passed');
+});
+
+// Mentat stores the first FAILED line in checks[].reason; it is shown once, in the FAILED Line column.
+test('a failed check shows the FAILED line Mentat recorded', async ({ page }) => {
+  await mockAudit(page, { review: { dryRun: failedDryRun, fas: fasRecord } });
+  const dialog = await openScopeReview(page);
+  const dryRun = gateSection(dialog, 'Dry Run');
+  await expect(dryRun.getByText(dryRunSentence(failedDryRun), { exact: true })).toBeVisible();
+  const row = dryRun.getByRole('table', { name: 'Dry Run Checks' }).getByRole('row').nth(2);
+  await expect(row.getByRole('cell').nth(1)).toContainText('failed');
+  await expect(row.getByRole('cell').nth(1)).not.toContainText('FAILED XCHG-002');
+  await expect(row.getByRole('cell').nth(2)).toHaveText('1');
+  await expect(row.getByRole('cell').nth(3)).toContainText('FAILED XCHG-002 accepted quantity');
+  await expect(row.locator('pre')).toContainText('FAILED XCHG-002 accepted quantity');
+  await expect(dialog.getByRole('table', { name: 'Obligations' }).getByRole('row', { name: /XCHG-002/ }).getByRole('cell').last()).toContainText(/violation/i);
+});
+
+test('the FAILED Line column names the stored reason when the output tail cuts the FAILED line off', async ({ page }) => {
+  const cut = { ...failedDryRun, checks: [dryRunRecord.checks[0], { ...failedDryRun.checks[1], stdoutTail: '.\n'.repeat(2000) }] };
+  await mockAudit(page, { review: { dryRun: cut, fas: fasRecord } });
+  const dialog = await openScopeReview(page);
+  const row = gateSection(dialog, 'Dry Run').getByRole('table', { name: 'Dry Run Checks' }).getByRole('row').nth(2);
+  await expect(row.getByRole('cell').nth(3)).toContainText('FAILED XCHG-002 accepted quantity');
 });
 
 // Keyboard
