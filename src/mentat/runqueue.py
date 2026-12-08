@@ -139,6 +139,8 @@ def turn(seq: int, cancelled: Callable[[], bool]) -> Iterator[None]:
 
 def entries() -> list[dict]:
     """The live tickets in order, with 1-based positions. Dead tickets are unlinked on the way."""
+    if not (Path.home() / "Library" / "Application Support" / "Hypertrial" / "queue").is_dir():
+        return []  # a read never creates the queue; only enqueue does
     with _locked() as root:
         live = _live(root)
     return [{"seq": ticket["seq"], "position": position, "kind": ticket["kind"], "ref": ticket["ref"],

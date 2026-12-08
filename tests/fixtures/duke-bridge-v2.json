@@ -665,7 +665,7 @@
       "id": 25,
       "error": {
         "code": "conflict",
-        "message": "An audit is active; cancel it or wait for it to finish before changing the runner"
+        "message": "The runner queue is not empty; wait for queued work to finish before changing the runner"
       }
     },
     "scopeDraftRequest": {
@@ -722,7 +722,7 @@
       "id": 27,
       "error": {
         "code": "conflict",
-        "message": "An audit is active; cancel it or wait for it to finish before drafting a scope"
+        "message": "The runner queue is not empty; wait for queued work to finish before changing the runner"
       }
     },
     "scopeDryRunRequest": {
