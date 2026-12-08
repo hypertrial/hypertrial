@@ -66,7 +66,14 @@ export interface ScopeObligation { id: string; requirement_id: string; statement
 export interface ScopeManifest { version: 1; notes_path: string; components: ScopeComponent[]; obligations: ScopeObligation[] }
 export interface ScopeFas { records: number; areas: number }
 export interface ScopeApprovalState { status: 'approved' | 'needs-approval' | 'unavailable'; subject?: ScopeApprovalSubject; subjectDigest?: string; entry?: DecisionEntry; detail?: string }
-export interface ScopeSnapshot { status: 'empty' | 'saved' | 'stale'; summary?: string; plan?: string[][]; manifest?: ScopeManifest; scopeDigest?: string; revision?: string; fas?: ScopeFas; approval: ScopeApprovalState; detail?: string }
+export interface ScopeRequirement { id?: string; area: 'product' | 'functional' | 'nonfunctional' | 'architecture' | 'data-api' | 'acceptance'; statement: string; origin: 'intended' | 'observed' | 'inferred' | 'uncertain'; source?: string }
+export interface ScopeForm { summary: string; plan: string[][]; manifest: ScopeManifest; requirements: ScopeRequirement[] }
+export interface ScopeChange { path: string; before: unknown; after: unknown }
+export interface ScopeDraft { version: 1; operationId: string; workspaceId: string; createdAt: string; revision: string; status: 'valid' | 'invalid'; form: ScopeForm; errors: string[]; agent: { backend: string; model: string; tokens: number; seconds: number } }
+export interface DryRunRecord { version: 1; workspaceId: string; subjectDigest: string; revision: string; imageId: string; scopeDigest: string; startedAt: string; finishedAt: string; checks: { command: string[]; status: 'passed' | 'failed' | 'incomplete'; exitCode: number | null; stdoutTail: string; reason?: string }[]; obligations: { id: string; checks: { command: string[]; predicted: 'pass' | 'violation' | 'incomplete' }[] }[] }
+export interface ScopeDraftResult { workspaceId: string; status: 'valid' | 'invalid'; errors: string[]; revision: string; tokens: number }
+export interface ScopeDryRunResult { workspaceId: string; subjectDigest: string; passed: number; failed: number; incomplete: number }
+export interface ScopeSnapshot { status: 'empty' | 'saved' | 'stale'; summary?: string; plan?: string[][]; manifest?: ScopeManifest; requirements?: ScopeRequirement[]; scopeDigest?: string; revision?: string; fas?: ScopeFas; approval: ScopeApprovalState; approved?: { subjectDigest: string; requestId: string; form: ScopeForm }; draft?: ScopeDraft; dryRun: { status: 'none' } | { status: 'done'; record: DryRunRecord }; changes: { draft: ScopeChange[] | null; approved: ScopeChange[] | null }; running: { draft?: string; dryRun?: string }; detail?: string }
 export type ScopeSaveResult = { status: 'saved'; scopeDigest: string; revision: string; committed: boolean; fas: ScopeFas; subjectDigest: string } | { status: 'invalid'; errors: string[] };
 export type AuditStatus = 'queued' | 'running' | 'cancel_requested' | 'completed' | 'failed' | 'canceled' | 'interrupted';
 export type AuditPhase = 'waiting_for_runner' | 'preflight' | 'snapshot' | 'session' | 'report' | 'finished';
@@ -178,10 +185,29 @@ const scopeObligationSchema = z.object({ id: labelSchema, requirement_id: uuidSc
 // The manifest without source_revision; requirement_id is optional on input and always present in scope.get.
 export const scopeManifestSchema = z.object({ version: z.literal(1), notes_path: z.string().regex(/^openspec\/specs\/[^/]+\/spec\.md$/), components: z.array(z.object({ id: labelSchema, paths: z.array(z.string().min(1)).min(1) }).strict()), obligations: z.array(scopeObligationSchema) }).strict();
 const scopeFasSchema = z.object({ records: z.number().int().min(0), areas: z.number().int().min(0).max(6) }).strict();
-export const scopeSaveParamsSchema = z.object({ workspaceId: uuidSchema, summary: oneLineSchema, plan: z.array(argvSchema).min(1).max(32), manifest: scopeManifestSchema }).strict();
+const operationIdSchema = z.string().min(1).max(256);
+const scopeRequirementSchema = z.object({ id: uuidSchema.optional(), area: z.enum(['product', 'functional', 'nonfunctional', 'architecture', 'data-api', 'acceptance']), statement: z.string().min(1).max(1000).refine(value => value.trim().length > 0 && !value.includes('\0')), origin: z.enum(['intended', 'observed', 'inferred', 'uncertain']), source: z.string().min(1).max(4096).optional() }).strict();
+// A scope form is what scope.save takes, what a draft proposes and what approval records.
+const scopeFormSchema = z.object({ summary: oneLineSchema, plan: z.array(argvSchema).min(1).max(32), manifest: scopeManifestSchema, requirements: z.array(scopeRequirementSchema).max(64) }).strict();
+export const scopeSaveParamsSchema = scopeFormSchema.extend({ workspaceId: uuidSchema }).strict();
+const scopeChangesSchema = z.array(z.object({ path: z.string().min(1).max(512), before: z.unknown(), after: z.unknown() }).strict()).max(1000);
+// A draft is valid exactly when it has no errors.
+const scopeDraftStatusMatchesErrors = (value: { status: string; errors: string[] }) => value.status === 'valid' ? value.errors.length === 0 : value.errors.length > 0;
+const scopeDraftErrorsSchema = z.array(z.string().min(1).max(2000)).max(200);
+export const scopeDraftParamsSchema = z.object({ operationId: operationIdSchema, workspaceId: uuidSchema }).strict();
+export const scopeDryRunParamsSchema = z.object({ operationId: operationIdSchema, workspaceId: uuidSchema }).strict();
+export const scopeDiffParamsSchema = z.object({ workspaceId: uuidSchema, against: z.enum(['draft', 'approved']) }).strict();
+const scopeDraftSchema = z.object({ version: z.literal(1), operationId: operationIdSchema, workspaceId: uuidSchema, createdAt: datetimeSchema, revision: revisionSchema, status: z.enum(['valid', 'invalid']), form: scopeFormSchema, errors: scopeDraftErrorsSchema, agent: z.object({ backend: z.string().min(1).max(64), model: z.string().min(1).max(200), tokens: z.number().int().min(0), seconds: z.number().min(0) }).strict() }).strict()
+  .refine(scopeDraftStatusMatchesErrors, { message: 'Draft status does not match its errors.' });
+// The operation.updated result of scope.draft.
+export const scopeDraftResultSchema = z.object({ workspaceId: uuidSchema, status: z.enum(['valid', 'invalid']), errors: scopeDraftErrorsSchema, revision: revisionSchema, tokens: z.number().int().min(0) }).strict()
+  .refine(scopeDraftStatusMatchesErrors, { message: 'Draft status does not match its errors.' });
+const dryRunRecordSchema = z.object({ version: z.literal(1), workspaceId: uuidSchema, subjectDigest: sha256Schema, revision: revisionSchema, imageId: imageIdSchema, scopeDigest: sha256Schema, startedAt: datetimeSchema, finishedAt: datetimeSchema, checks: z.array(z.object({ command: argvSchema, status: z.enum(['passed', 'failed', 'incomplete']), exitCode: z.number().int().nullable(), stdoutTail: z.string().max(4096), reason: z.string().max(2000).optional() }).strict()).max(32), obligations: z.array(z.object({ id: labelSchema, checks: z.array(z.object({ command: argvSchema, predicted: z.enum(['pass', 'violation', 'incomplete']) }).strict()).max(32) }).strict()).max(500) }).strict();
+// The operation.updated result of scope.dryRun.
+export const scopeDryRunResultSchema = z.object({ workspaceId: uuidSchema, subjectDigest: sha256Schema, passed: z.number().int().min(0), failed: z.number().int().min(0), incomplete: z.number().int().min(0) }).strict();
 const scopeApprovalStateSchema = z.object({ status: z.enum(['approved', 'needs-approval', 'unavailable']), subject: scopeApprovalSubjectSchema.optional(), subjectDigest: sha256Schema.optional(), entry: decisionEntrySchema.optional(), detail: z.string().max(2000).optional() }).strict()
   .refine(value => value.status === 'approved' ? !!value.entry : !value.entry, { message: 'Scope approval state is inconsistent.' });
-const scopeGetSchema = z.object({ status: z.enum(['empty', 'saved', 'stale']), summary: oneLineSchema.optional(), plan: z.array(argvSchema).min(1).max(32).optional(), manifest: scopeManifestSchema.optional(), scopeDigest: sha256Schema.optional(), revision: revisionSchema.optional(), fas: scopeFasSchema.optional(), approval: scopeApprovalStateSchema, detail: z.string().optional() }).strict();
+const scopeGetSchema = z.object({ status: z.enum(['empty', 'saved', 'stale']), summary: oneLineSchema.optional(), plan: z.array(argvSchema).min(1).max(32).optional(), manifest: scopeManifestSchema.optional(), scopeDigest: sha256Schema.optional(), revision: revisionSchema.optional(), fas: scopeFasSchema.optional(), approval: scopeApprovalStateSchema, detail: z.string().optional(), requirements: z.array(scopeRequirementSchema).max(64).optional(), approved: z.object({ subjectDigest: sha256Schema, requestId: reviewRequestIdSchema, form: scopeFormSchema }).strict().optional(), draft: scopeDraftSchema.optional(), dryRun: z.union([z.object({ status: z.literal('none') }).strict(), z.object({ status: z.literal('done'), record: dryRunRecordSchema }).strict()]).optional(), changes: z.object({ draft: scopeChangesSchema.nullable(), approved: scopeChangesSchema.nullable() }).strict().optional(), running: z.object({ draft: operationIdSchema.optional(), dryRun: operationIdSchema.optional() }).strict().optional() }).strict();
 const scopeSaveResultSchema = z.union([
   z.object({ status: z.literal('saved'), scopeDigest: sha256Schema, revision: revisionSchema, committed: z.boolean(), fas: scopeFasSchema, subjectDigest: sha256Schema }).strict(),
   z.object({ status: z.literal('invalid'), errors: z.array(z.string().min(1)).min(1) }).strict(),
@@ -222,7 +248,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'initialize') return z.object({protocol:z.literal(2),instanceId:z.string().regex(/\S/),mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema})}).parse(value);
   if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional()}).optional()}).parse(value);
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
-  if (method === 'runner.start' || method === 'runner.image.build' || method === 'workspace.create') return z.object({operationId:z.string().min(1)}).parse(value);
+  if (method === 'runner.start' || method === 'runner.image.build' || method === 'workspace.create' || method === 'scope.draft' || method === 'scope.dryRun') return z.object({operationId:z.string().min(1)}).parse(value);
   if (method === 'project.inspect') return z.object({status:z.enum(['unconfigured','needs-approval','approved','error']),claims:z.array(bridgeClaimSchema)}).passthrough().parse(value);
   if (method === 'runs.get') return z.object({assurance:assuranceSchema,record:z.record(z.string(),z.unknown())}).parse(value);
   // An identical committed request returns its entry instead of a new review.
@@ -236,6 +262,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'workspace.list') return z.object({ workspaces: z.array(workspaceRecordSchema), creating: z.array(z.object({ operationId: z.string().min(1), repo: absolutePathSchema }).strict()) }).strict().parse(value);
   if (method === 'scope.get') return scopeGetSchema.parse(value);
   if (method === 'scope.save') return scopeSaveResultSchema.parse(value);
+  if (method === 'scope.diff') return z.object({ changes: scopeChangesSchema }).strict().parse(value);
   if (method === 'audit.start' || method === 'audit.get' || method === 'audit.cancel') return auditSnapshotSchema.parse(value);
   if (method === 'audit.events') return auditEventsSchema.parse(value);
   if (method === 'audit.result') return auditResultSchema.parse(value);
