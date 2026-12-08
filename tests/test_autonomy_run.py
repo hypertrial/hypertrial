@@ -1,0 +1,256 @@
+"""The autonomy child and its reads: outcomes per stub mode, the timer, cancel, a moved HEAD, a SIGKILL, paging and the
+journal's bytes. The child is tests/autonomy_child_stub.py, which runs autonomy_run.main with the Coordinator, Docker,
+GitHub, the runner check and the session ledger replaced, so no test calls a model, Docker, Codex or GitHub. The parent
+side that the service owns (reserve, enqueue, lock, spawn) is written here in small form. HOME is a temporary directory,
+so the per-user queue is private to each test, and docker on PATH is a fake that records its arguments.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from audit_child_stub import _commit
+from audit_events import assert_ordered
+
+from mentat import autonomy_run, canonical, evidence, runqueue, workspace
+from mentat.autonomy_run import HEAD_MOVED, UNEXPECTED
+
+STUB = Path(__file__).with_name("autonomy_child_stub.py")
+RID = "7d2f9a4c1e8b4f3a9c6d5e4f3a2b1c0d"
+OTHER = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+SESSION = "3c9e7a1b5d2f4e6a8b0c1d2e3f4a5b6c"
+REFUSAL = "commit or preserve working-tree changes before running autonomous work"
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in *" ps "*) echo abc123 ;; esac
+"""
+
+
+class Runs:
+    """The parent side: reserved runs (queued receipt, owner.lock held, queue ticket) and their spawned stub children."""
+
+    def __init__(self, state: Path, repo: Path, bin_dir: Path) -> None:
+        self.state, self.repo, self.bin_dir, self.procs = state, repo, bin_dir, []
+        self.head = _commit(repo, {"README.md": b"autonomy\n"})
+
+    def reserve(self, rid: str, *, mode: str = "run", session: str | None = None, seconds: int = 60,
+                backend: str = "codex", cost_cap: float | None = None) -> int:
+        path = self.state / "autonomy" / "runs" / rid
+        path.mkdir(parents=True)
+        owner_path = path / "owner.lock"
+        owner = os.open(owner_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        seq = runqueue.enqueue("autonomy", rid, self.state, str(self.repo), owner_path)
+        receipt = {"version": 1, "runId": rid, "repo": str(self.repo), "mode": mode, "sessionId": session,
+                   "specSurface": None, "seconds": seconds, "backend": backend, "costCap": cost_cap,
+                   "head": self.head, "createdAt": "2026-12-08T09:00:00Z", "queueSeq": seq, "status": "queued"}
+        evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+        return owner
+
+    def create(self, rid: str, stub: str, **fields) -> subprocess.Popen:
+        """Reserve the run and spawn its child in the stub mode, which keeps owner.lock."""
+        owner = self.reserve(rid, **fields)
+        env = {"PATH": f"{self.bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": os.environ["HOME"],
+               "MENTAT_STUB_MODE": stub, "MENTAT_STUB_GRANDCHILD": str(self.state / f"{rid}.grandchild")}
+        with (self.state / "autonomy" / "runs" / rid / "run.log").open("ab") as log:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(STUB), "--state", str(self.state), "--owner-fd", str(owner), rid],
+                cwd=self.repo, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, pass_fds=(owner,), env=env,
+            )
+        os.close(owner)  # the child keeps the lock: a flock belongs to the open file description
+        self.procs.append(proc)
+        return proc
+
+
+@pytest.fixture
+def runs(tmp_path):
+    state, repo, bin_dir = tmp_path / "state", tmp_path / "repo", tmp_path / "bin"
+    for directory in (state, repo, bin_dir):
+        directory.mkdir()
+    (bin_dir / "docker").write_text(FAKE_DOCKER.format(log=tmp_path / "docker.log"))
+    (bin_dir / "docker").chmod(0o755)
+    harness = Runs(state, repo, bin_dir)
+    yield harness
+    for proc in harness.procs:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def wait_for(check, timeout: float = 60):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = check()
+        if value:
+            return value
+        assert time.monotonic() < deadline, "timed out waiting for the run"
+        time.sleep(0.05)
+
+
+def terminal(state: Path, rid: str):
+    value = autonomy_run.get(state, rid)
+    return value if value["status"] in autonomy_run.TERMINAL else None
+
+
+def grandchild(runs_: Runs, rid: str) -> int:
+    return int((runs_.state / f"{rid}.grandchild").read_text())
+
+
+def gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def events(state: Path, rid: str) -> list[dict]:
+    return autonomy_run.events(state, rid, 0, 1000)["events"]
+
+
+def exit_event(state: Path, rid: str) -> dict:
+    return next(event for event in events(state, rid) if event["type"] == "exit")
+
+
+@pytest.mark.parametrize("mode, status, code, session_status", [
+    ("complete", "completed", 0, "completed"),
+    ("blocked", "completed", 1, "blocked"),
+])
+def test_session_outcome_and_event_order(runs, mode, status, code, session_status):
+    runs.create(RID, mode)
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["exitCode"], final["sessionStatus"], final["stop"]) == (status, code, session_status, None)
+    assert final["sessionId"] == SESSION  # amended once, when the Coordinator created the session
+    listed = events(runs.state, RID)
+    assert_ordered(listed)
+    phases = [event["name"] for event in listed if event["type"] == "phase"]
+    assert phases == ["waiting_for_runner", "preflight", "session", "finished"]
+    assert any(event["type"] == "job" and event["status"] == "succeeded" for event in listed)
+    exit_ = exit_event(runs.state, RID)
+    assert {key: exit_[key] for key in ("code", "status", "stop", "sessionStatus")} == {
+        "code": code, "status": status, "stop": None, "sessionStatus": session_status}
+
+
+@pytest.mark.parametrize("mode, error", [("refuse", REFUSAL), ("fail", UNEXPECTED)])
+def test_refusal_and_unexpected_failure_keep_their_message(runs, mode, error):
+    runs.create(RID, mode)
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["exitCode"], final["error"]) == ("failed", 2, error)
+    assert final["sessionId"] is None and final["sessionStatus"] is None
+    assert_ordered(events(runs.state, RID))
+
+
+def test_moved_head_fails_before_any_session(runs):
+    runs.create(RID, "head_moved")
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["exitCode"], final["error"]) == ("failed", 2, HEAD_MOVED)
+    assert final["sessionId"] is None
+    assert "session" not in [e["name"] for e in events(runs.state, RID) if e["type"] == "phase"]
+
+
+def test_cancel_while_running_pauses_the_session(runs):
+    runs.create(RID, "hang", seconds=60)
+    wait_for(lambda: autonomy_run.get(runs.state, RID)["status"] == "running" and (runs.state / f"{RID}.grandchild").exists())
+    requested = autonomy_run.cancel(runs.state, RID)
+    assert requested["status"] in ("cancel_requested", "canceled")
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["exitCode"], final["stop"], final["sessionStatus"]) == (
+        "canceled", 130, "interrupted", "paused")
+    assert final["sessionId"] == SESSION
+    assert exit_event(runs.state, RID)["code"] == 130
+    assert_ordered(events(runs.state, RID))
+    wait_for(lambda: gone(grandchild(runs, RID)))  # the group that the session started is ended
+
+
+def test_timer_stops_the_session_at_its_limit(runs):
+    runs.create(RID, "hang", seconds=1)
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["exitCode"], final["stop"], final["sessionStatus"]) == (
+        "completed", 3, "time limit", "paused")
+    assert_ordered(events(runs.state, RID))
+
+
+def test_cancel_of_a_queued_run_settles_without_a_session(runs):
+    blocker = runs.state / "blocker.lock"
+    owner = os.open(blocker, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(owner, fcntl.LOCK_EX)
+    runqueue.enqueue("verification", "blocker", runs.state, "/elsewhere", blocker)
+    try:
+        runs.create(RID, "complete")
+        wait_for(lambda: autonomy_run.get(runs.state, RID)["status"] == "queued")
+        autonomy_run.cancel(runs.state, RID)
+        final = wait_for(lambda: terminal(runs.state, RID))
+    finally:
+        os.close(owner)
+    assert (final["status"], final["exitCode"], final["stop"], final["sessionStatus"]) == (
+        "canceled", 130, "interrupted", None)
+    assert final["sessionId"] is None
+    assert "session" not in [e["name"] for e in events(runs.state, RID) if e["type"] == "phase"]
+
+
+def test_resume_keeps_the_reserved_session(runs):
+    runs.create(RID, "complete", mode="resume", session=SESSION)
+    final = wait_for(lambda: terminal(runs.state, RID))
+    assert (final["status"], final["sessionId"]) == ("completed", SESSION)
+
+
+def test_sigkill_leaves_the_run_interrupted_and_no_grandchild(runs):
+    proc = runs.create(RID, "hang", seconds=60)
+    wait_for(lambda: autonomy_run.get(runs.state, RID)["status"] == "running" and (runs.state / f"{RID}.grandchild").exists())
+    pid = grandchild(runs, RID)
+    os.killpg(proc.pid, signal.SIGKILL)  # the child leads its own group, which holds the session's grandchild
+    proc.wait()
+    wait_for(lambda: gone(pid))  # the reaper ends what the dead child started
+    stopped = autonomy_run.get(runs.state, RID)
+    assert stopped["status"] == "interrupted"
+    assert stopped["error"] == "Mentat stopped before the run finished; resume the session"
+
+
+@pytest.mark.parametrize("mode", ["complete", "blocked", "hang", "fail", "refuse", "head_moved"])
+def test_the_decision_journal_is_never_written(runs, mode):
+    journal = runs.state / "decisions" / "journal.jsonl"
+    journal.parent.mkdir()
+    journal.write_bytes(b'{"seq": 1, "kind": "decision"}\n')
+    before = hashlib.sha256(journal.read_bytes()).hexdigest()
+    runs.create(RID, mode, seconds=1 if mode == "hang" else 60)
+    wait_for(lambda: terminal(runs.state, RID))
+    assert hashlib.sha256(journal.read_bytes()).hexdigest() == before
+
+
+def test_reads_page_filter_and_reject(runs):
+    runs.create(RID, "complete")
+    wait_for(lambda: terminal(runs.state, RID))
+    summary = autonomy_run.runs(runs.state, str(runs.repo))
+    assert [item["runId"] for item in summary] == [RID]
+    assert not {"version", "pid", "pgid", "queueSeq"} & set(summary[0])
+    assert autonomy_run.runs(runs.state, "/elsewhere") == []
+    assert autonomy_run.active(runs.state) == []
+    assert set(autonomy_run.status(runs.state, RID)) == {"runId", "repo", "sessionId", "status", "progressBytes", "logBytes"}
+    page = autonomy_run.events(runs.state, RID, 0, 2)
+    assert len(page["events"]) == 2 and not page["done"]
+    assert autonomy_run.events(runs.state, RID, page["next"], 1000)["done"]
+    assert "phase preflight" in autonomy_run.log(runs.state, RID)["text"]
+    with pytest.raises(workspace.WorkspaceError) as missing:
+        autonomy_run.get(runs.state, OTHER)
+    assert missing.value.code == "not_found"
+    with pytest.raises(workspace.WorkspaceError) as malformed:
+        autonomy_run.get(runs.state, "NOT-HEX")
+    assert malformed.value.code == "invalid_request"
+
+
+def test_active_lists_a_running_run(runs):
+    runs.create(RID, "hang", seconds=60)
+    wait_for(lambda: autonomy_run.get(runs.state, RID)["status"] == "running" and (runs.state / f"{RID}.grandchild").exists())
+    assert autonomy_run.active(runs.state) == [RID]
+    autonomy_run.cancel(runs.state, RID)
+    wait_for(lambda: terminal(runs.state, RID))
+    assert autonomy_run.active(runs.state) == []

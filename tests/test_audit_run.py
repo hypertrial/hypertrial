@@ -370,6 +370,15 @@ def test_a_killed_child_is_reconciled_to_interrupted(audits):
     assert receipt_file(audits.state, AID)["status"] == "interrupted"
 
 
+def test_reconcile_gives_an_orphaned_run_the_message_its_caller_passes(audits):
+    owner = audits.reserve(AID)
+    os.close(owner)  # no child holds owner.lock, so the queued run is orphaned
+    message = "Mentat stopped before the run finished; resume the session"
+    stopped = audit_run.snapshot(audits.state / "audits" / AID, interrupted=message)
+    assert stopped["status"] == "interrupted" and stopped["error"] == message
+    assert receipt_file(audits.state, AID)["error"] == message
+
+
 def test_sigkill_of_the_child_ends_its_grandchild_and_its_containers_through_the_reaper(audits):
     proc = audits.create(AID, "hang")
     wait_for(lambda: snap(audits.state, AID)["status"] == "running")

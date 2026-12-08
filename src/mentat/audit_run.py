@@ -79,7 +79,7 @@ def _locked(path: Path):
         os.close(fd)
 
 
-def _update(path: Path, change) -> dict:
+def update(path: Path, change) -> dict:
     """Apply change to the receipt under receipt.lock and write it back atomically. change returns False to write nothing."""
     with _locked(path / "receipt.lock"):
         receipt = _receipt(path)
@@ -103,16 +103,19 @@ def _owner_gone(path: Path) -> bool:
         os.close(fd)
 
 
-def _interrupt(receipt: dict):
-    if receipt["status"] not in ACTIVE:
-        return False
-    receipt.update(status="interrupted", finishedAt=evidence.now(), error=INTERRUPTED)
+def _interrupt(message: str):
+    def change(receipt: dict):
+        if receipt["status"] not in ACTIVE:
+            return False
+        receipt.update(status="interrupted", finishedAt=evidence.now(), error=message)
+
+    return change
 
 
-def _reconcile(path: Path) -> dict:
+def _reconcile(path: Path, interrupted: str = INTERRUPTED) -> dict:
     receipt = _receipt(path)
     if receipt["status"] in ACTIVE and _owner_gone(path):
-        receipt = _update(path, _interrupt)
+        receipt = update(path, _interrupt(interrupted))
     return receipt
 
 
@@ -175,9 +178,10 @@ def _snapshot(path: Path, receipt: dict) -> dict:
     return snapshot
 
 
-def snapshot(path: Path) -> dict:
-    """The run snapshot at path. Reconciles first: an active run whose owner.lock is free is interrupted."""
-    receipt = _reconcile(path)
+def snapshot(path: Path, *, interrupted: str = INTERRUPTED) -> dict:
+    """The run snapshot at path. Reconciles first: an active run whose owner.lock is free is interrupted with the message
+    given."""
+    receipt = _reconcile(path, interrupted)
     snapshot = _snapshot(path, receipt)
     position = runqueue.position(receipt["queueSeq"]) if receipt["status"] == "queued" else None
     if position is not None:
@@ -185,10 +189,10 @@ def snapshot(path: Path) -> dict:
     return snapshot
 
 
-def watch_status(path: Path, *fields: str) -> dict:
+def watch_status(path: Path, *fields: str, interrupted: str = INTERRUPTED) -> dict:
     """What a watcher compares on each tick: the receipt fields named, the reconciled status and the sizes of progress.jsonl
     and run.log."""
-    receipt = _reconcile(path)
+    receipt = _reconcile(path, interrupted)
     return {**{field: receipt[field] for field in fields}, "status": receipt["status"],
             "progressBytes": _size(path / "progress.jsonl"), "logBytes": _size(path / "run.log")}
 
@@ -210,10 +214,10 @@ def _check_events(after, limit) -> None:
         raise workspace.WorkspaceError("invalid_request", "limit must be between 1 and 1000")
 
 
-def read_events(path: Path, after: int = 0, limit: int = 1000) -> dict:
+def read_events(path: Path, after: int = 0, limit: int = 1000, *, interrupted: str = INTERRUPTED) -> dict:
     """Events with seq above after, at most limit. done is true once the run is terminal and no event follows next."""
     _check_events(after, limit)
-    status = _reconcile(path)["status"]
+    status = _reconcile(path, interrupted)["status"]
     page, more = [], False
     for event in _records(path):
         if event["seq"] <= after:
@@ -239,11 +243,11 @@ def _check_log(after, limit) -> None:
         raise workspace.WorkspaceError("invalid_request", "limit must be between 1 and 65536")
 
 
-def read_log(path: Path, after: int | None = None, limit: int = _LOG_BYTES) -> dict:
+def read_log(path: Path, after: int | None = None, limit: int = _LOG_BYTES, *, interrupted: str = INTERRUPTED) -> dict:
     """A page of run.log: the last limit bytes, or the bytes from offset after. Until the run is terminal, a page ends
     at a newline, so a line is never split. The status is read before the file, so a terminal log is whole."""
     _check_log(after, limit)
-    done = _reconcile(path)["status"] in TERMINAL
+    done = _reconcile(path, interrupted)["status"] in TERMINAL
     file, size = path / "run.log", _size(path / "run.log")
     if after is not None and after > size:
         raise workspace.WorkspaceError("invalid_request", "after is past the end of the log")
@@ -267,9 +271,9 @@ def log(state: Path, aid: str, after: int | None = None, limit: int = _LOG_BYTES
     return read_log(_directory(state, aid), after, limit)
 
 
-def request_cancel(path: Path) -> None:
+def request_cancel(path: Path, *, interrupted: str = INTERRUPTED) -> None:
     """Request the cancel once. A running run gets one SIGINT to its process group; a queued one is stopped by its own poll."""
-    _reconcile(path)
+    _reconcile(path, interrupted)
     signalled = None
 
     def request(receipt: dict):
@@ -280,7 +284,7 @@ def request_cancel(path: Path) -> None:
             signalled = receipt["pgid"]
         receipt.update(status="cancel_requested", cancelRequestedAt=evidence.now())
 
-    _update(path, request)
+    update(path, request)
     if signalled is not None:
         try:
             os.killpg(signalled, signal.SIGINT)
@@ -676,13 +680,13 @@ def _waiting(path: Path, seq: int, progress: Progress):
 
 def _execute(state: Path, path: Path, receipt: dict, progress: Progress, runner: ExitStack) -> tuple[str, int, dict]:
     progress.phase("waiting_for_runner")
-    _update(path, _queue)  # records the pid and group; a cancel that came first is seen by the wait below
+    update(path, _queue)  # records the pid and group; a cancel that came first is seen by the wait below
     seq = receipt["queueSeq"]
     try:
         runner.enter_context(runqueue.turn(seq, _waiting(path, seq, progress)))
     except runqueue.Canceled:
         return "canceled", 130, {}
-    if _update(path, _start)["status"] != "running":
+    if update(path, _start)["status"] != "running":
         return "canceled", 130, {}
     if receipt.get("cohortId") is not None:
         from . import cohort  # cohort imports this module, so it is imported here
@@ -755,7 +759,7 @@ def main(argv=None) -> int:
         progress.phase("finished")
         stop = stop_reason(code, status, cost_reason(run))
         journal.emit("exit", code=code, status=status, stop=stop)
-        _update(path, settle(status, code, {**fields, "stop": stop}))
+        update(path, settle(status, code, {**fields, "stop": stop}))
     guard.finish()  # a clean exit: the reaper kills nothing and removes no containers
     os.close(args.owner_fd)
     return code
