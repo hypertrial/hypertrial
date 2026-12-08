@@ -321,7 +321,10 @@ def composition_report(
             checks.append({"command": command, "status": status, "exitCode": exit_code, "failedLine": failed_line})
         if any(check["status"] == "incomplete" for check in checks):
             gaps.append({"reason": "required native check evidence is absent, stale, or inconclusive"})
-        status = "incomplete" if gaps else canonical.status(checks)
+        # A fired witness outranks an unmapped path only; any other gap still blocks the verdict.
+        fired = any(check["status"] == "violation" for check in checks)
+        status = ("violation" if fired and all(set(gap) == {"unmapped_paths"} for gap in gaps)
+                  else "incomplete" if gaps else canonical.status(checks))
         results[item.id] = status
         obligations.append({"id": item.id, "requirement_id": item.requirement_id, "source": item.source,
                             "components": item.components,

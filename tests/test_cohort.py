@@ -164,7 +164,7 @@ def test_the_applied_fas_is_the_newest_reviewed_one_with_its_files(world):
     path = state / "audits" / aid
     (path / "reviewed").mkdir(parents=True)
     (path / "reviewed" / digest).write_bytes(reviewed)
-    body = {"version": 1, "checkpoint": "c" * 40, "files": [{"path": scope.FAS_PATH, "sha256": digest,
+    body = {"version": 2, "checkpoint": "c" * 40, "files": [{"path": scope.FAS_PATH, "sha256": digest,
                                                               "bytes": len(reviewed)}]}
     (path / "reviewed" / "manifest.json").write_bytes(canonical.json_bytes(body))
     receipt = {"version": 1, "auditId": aid, "workspaceId": wid, "campaignId": entry["subjectDigest"], "run": 1,
@@ -178,6 +178,22 @@ def test_the_applied_fas_is_the_newest_reviewed_one_with_its_files(world):
     assert record["applied"]["files"] == [{"path": scope.FAS_PATH, "sha256": digest}]
     assert (state / "cohorts" / COHORT / "files" / digest).read_bytes() == reviewed
     assert cohort.case_subject(state, COHORT, SLOT_A)["fasDigest"] == digest
+
+
+def test_a_version_1_reviewed_manifest_is_not_applied_so_the_approved_fas_is(world):
+    state, wid, entry, folder = world
+    aid = "b" * 32
+    path = state / "audits" / aid
+    (path / "reviewed").mkdir(parents=True)
+    body = {"version": 1, "checkpoint": "c" * 40, "files": []}
+    (path / "reviewed" / "manifest.json").write_bytes(canonical.json_bytes(body))
+    receipt = {"version": 1, "auditId": aid, "workspaceId": wid, "campaignId": entry["subjectDigest"], "run": 1,
+               "status": "completed", "createdAt": evidence.now(), "copy": "/unused"}
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+
+    imported(state, wid, entry, folder)
+
+    assert record_of(state)["applied"]["fas"] == {"origin": "approved", "fromAudit": None, "checkpoint": None}
 
 
 def test_import_needs_the_current_approved_scope_with_a_saved_form(world):

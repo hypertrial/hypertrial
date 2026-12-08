@@ -174,6 +174,50 @@ def test_native_failure_needs_the_registered_witness(ledger, tmp_path, line, exp
                                        "failedLine": failed_line}
 
 
+def _fired_witness_with_source_unmapped_for_boundary(ledger, monkeypatch):
+    """The boundary's witness fires, and its source is unmapped for its requirement: a carried mapping that is too narrow."""
+    _, snapshot = ledger
+    row = snapshot["evidence"][0]["checks"][2]
+    row.update(status="failed", returncode=19)
+    row["worker_result"].update(status="failed", returncode=19, stdout=WITNESS)
+    fas = {"requirements": REQUIREMENTS, "surfaces": [
+        {"path": FILES[0], "status": "mapped", "requirement_ids": [REQUIREMENTS[0]["id"]]},
+        {"path": FILES[1], "status": "mapped", "requirement_ids": [REQUIREMENTS[1]["id"]]},
+        {"path": FILES[2], "status": "mapped", "requirement_ids": [REQUIREMENTS[1]["id"]]},
+    ]}
+    monkeypatch.setattr(audit_scope.gitio, "read_file", lambda *_: canonical.json_bytes(fas))
+
+
+def test_a_fired_witness_beside_only_an_unmapped_path_is_a_violation(ledger, tmp_path, monkeypatch):
+    _fired_witness_with_source_unmapped_for_boundary(ledger, monkeypatch)
+    obligation = report(ledger, tmp_path)["obligations"][2]
+    assert obligation["gaps"] == [{"unmapped_paths": [FILES[2]]}]
+    assert (obligation["status"], obligation["checks"][0]["status"]) == ("violation", "violation")
+
+
+def test_a_fired_witness_beside_a_changed_contract_stays_incomplete(ledger, tmp_path, monkeypatch):
+    _, snapshot = ledger
+    row = snapshot["evidence"][0]["checks"][2]
+    row.update(status="failed", returncode=19)
+    row["worker_result"].update(status="failed", returncode=19, stdout=WITNESS)
+    monkeypatch.setattr(audit_scope.gitio, "read_files",
+                        lambda _repo, revision, paths: ((path, b"old" if revision == BASE else b"new") for path in paths))
+    obligation = report(ledger, tmp_path)["obligations"][2]
+    assert obligation["checks"][0]["status"] == "violation"
+    assert {"unestablished_requirement": REQUIREMENTS[2]["id"]} in obligation["gaps"]  # the changed contract
+    assert obligation["status"] == "incomplete"
+
+
+def test_a_fired_witness_beside_another_gap_stays_incomplete(ledger, tmp_path, monkeypatch):
+    _, snapshot = ledger
+    _fired_witness_with_source_unmapped_for_boundary(ledger, monkeypatch)
+    snapshot["evidence"][0]["checks"][0].update(status="failed", returncode=1)  # opt is not established
+    snapshot["evidence"][0]["checks"][0]["worker_result"].update(status="failed", returncode=1)
+    obligation = report(ledger, tmp_path)["obligations"][2]
+    assert obligation["gaps"] == [{"unmapped_paths": [FILES[2]]}, {"unestablished_dependencies": ["opt"]}]
+    assert obligation["checks"][0]["status"] == "violation" and obligation["status"] == "incomplete"
+
+
 def test_a_check_for_another_head_has_no_exit_code_or_line(ledger, tmp_path):
     _, snapshot = ledger
     snapshot["evidence"] = [_record(OTHER_HEAD)]

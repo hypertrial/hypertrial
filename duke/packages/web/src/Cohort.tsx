@@ -136,7 +136,7 @@ function CohortStart({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
   return <div className="audit-start-form cohort-start">
     <h3>Cohort Imported</h3>
     <p className="notice">Each case runs the approved scope with its source revision set to the case&rsquo;s commit. This is recorded as a deviation.</p>
-    <p>{cohort.fas.origin === 'reviewed' ? <>Requirements from the Reviewed Run <code>{short(cohort.fas.fromAudit ?? undefined)}</code></> : 'Approved Requirements (No Reviewed Run Yet)'}</p>
+    <p>{cohort.fas.origin === 'reviewed' ? <>File Mappings from the Reviewed Run <code>{short(cohort.fas.fromAudit ?? undefined)}</code></> : 'Approved Requirements (No Reviewed Mappings Yet)'}</p>
     <ErrorNotice error={start.error}/>
     <div className="audit-start">
       <fieldset className="audit-backend">
