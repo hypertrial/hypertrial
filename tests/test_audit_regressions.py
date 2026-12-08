@@ -1,4 +1,4 @@
-"""Regression tests for trusted execution identity and host-wide proof exclusion."""
+"""Regression tests for trusted execution identity."""
 
 import os
 import shutil
@@ -45,50 +45,3 @@ else:
     _python(drift, package_root=tmp_path)
     assert _python(identity, package_root=tmp_path) != before
 
-
-def test_host_lock_is_shared_across_temporary_directories(tmp_path):
-    package_root = Path(mentat.__file__).parent.parent
-    first, second = tmp_path / "temp-one", tmp_path / "temp-two"
-    first.mkdir()
-    second.mkdir()
-    path_code = "from mentat.proof import _host_lock_path; print(_host_lock_path())"
-    default = _python(path_code, package_root=package_root, env={"TMPDIR": None})
-    assert _python(path_code, package_root=package_root, env={"TMPDIR": str(first)}) == default
-    assert _python(path_code, package_root=package_root, env={"TMPDIR": str(second)}) == default
-
-    # Preserve the complete computed lock path under a private root, avoiding the real host lock.
-    lock_code = '''\
-import sys
-from pathlib import Path
-from mentat import proof
-original = proof._host_lock_path
-root = Path(sys.argv[1])
-def isolated_path():
-    path = root / str(original()).lstrip("/")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
-proof._host_lock_path = isolated_path
-try:
-    with proof._host_lock():
-        print("acquired", flush=True)
-        sys.stdin.readline()
-except ValueError as exc:
-    print(str(exc), flush=True)
-'''
-    env = {**os.environ, "PYTHONPATH": str(package_root), "PYTHONDONTWRITEBYTECODE": "1"}
-    with subprocess.Popen(
-        [sys.executable, "-c", lock_code, str(tmp_path / "locks")],
-        cwd=package_root, env={**env, "TMPDIR": str(first)},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    ) as holder:
-        try:
-            assert holder.stdout.readline().strip() == "acquired"
-            contender = subprocess.run(
-                [sys.executable, "-c", lock_code, str(tmp_path / "locks")],
-                cwd=package_root, env={**env, "TMPDIR": str(second)}, input="\n",
-                capture_output=True, text=True, timeout=20, check=True,
-            )
-            assert "Another protected proof check is running" in contender.stdout
-        finally:
-            holder.stdin.close()
-        assert holder.wait(timeout=20) == 0

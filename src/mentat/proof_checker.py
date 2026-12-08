@@ -139,6 +139,9 @@ def _step(image_id, argv, inputs, outputs, deadline):
             if not _removed(context, name):
                 raise ValueError(_CLEANUP) from exc
             raise ValueError(_TIMED_OUT if time.monotonic() >= deadline else _INCOMPLETE) from exc
+        except BaseException:
+            _removed(context, name)  # a cancel (SIGINT) must not leave the container running
+            raise
     if code:
         raise ValueError(_INCOMPLETE)
     files = _unpack(stream, outputs)

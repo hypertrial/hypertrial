@@ -9,6 +9,10 @@ The oracle imports _regular, _source, _directory, _hash and _json from the live 
 module, and they are not copied. WORK-59 does not change them, but a change to any of them moves
 both the oracle and the code under test. The constants _LIMIT, _ID and _SAVED_CHECKER_VERSIONS
 are copied, and RUN_ID and LEAN_NAME_PATTERN come from their public modules.
+
+M11 is the one intended behaviour change: manifests require task_directory, and a saved proof's
+environment requires image_id, archive_sha256 and policy_sha256 (toolchain_sha256 and bwrap_sha256
+are gone).
 """
 
 import re
@@ -30,7 +34,8 @@ def _manifest_shape(manifest):
     types = {
         "repo": str, "base": str, "runner": str, "revision": str, "contract_digest": str,
         "verifier_digest": str, "snapshot_digest": str, "approval": dict,
-        "checker_identity": dict, "targets": list, "all_targets": list, "obligations": list,
+        "checker_identity": dict, "task_directory": str, "targets": list, "all_targets": list,
+        "obligations": list,
     }
     return (
         isinstance(manifest, dict)
@@ -174,9 +179,13 @@ def proof_evidence(record: dict) -> None:
         version = environment.get("version") if isinstance(environment, dict) else None
         if not isinstance(version, str) or version not in _SAVED_CHECKER_VERSIONS:
             raise ValueError("Invalid saved proof environment")
-        for key in ("toolchain_sha256", "bwrap_sha256", "policy_sha256"):
+        for key, pattern in (
+            ("image_id", r"sha256:[0-9a-f]{64}"),
+            ("archive_sha256", r"[0-9a-f]{64}"),
+            ("policy_sha256", r"[0-9a-f]{64}"),
+        ):
             value = environment.get(key)
-            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
                 raise ValueError("Invalid saved proof environment hash")
         if environments and environment != environments[0]:
             raise ValueError("Saved proofs have conflicting checker environments")
