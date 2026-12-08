@@ -27,6 +27,7 @@ theorem second (n : Nat) : n = n := by sorry
 end Proof
 `;
 const VALID = APPROVED.replace('theorem first (n : Nat) : relay n = relay n := by sorry', 'theorem first (n : Nat) : relay n = relay n := by rfl');
+const VALID_SECOND = APPROVED.replace('theorem second (n : Nat) : n = n := by sorry', 'theorem second (n : Nat) : n = n := by rfl');
 const target = (name: string) => ({ id: name, claim: 'claim', engine: 'lean-comparator', source: 'proof.lean', theorem: `Proof.${name}`, allowed_imports: ['Init'], permitted_axioms: [] });
 const CONTRACT = {
   version: 1,
@@ -107,21 +108,23 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1' || !existsSync(bin))('Ment
     expect(await s.operation(image.operationId)).toMatchObject({ kind: 'proof.image.build', status: 'completed' });
 
     // 2. Prepare: the approved targets become a campaign and a task folder.
-    const prepare = await s.prepareProof(project.id, { revision: base, targets: ['first'] });
+    // Verify is fail-closed: every declared lean-comparator target needs a checked campaign.
+    const prepare = await s.prepareProof(project.id, { revision: base, targets: ['first', 'second'] });
     expect(await settled(prepare.operationId)).toMatchObject({ status: 'completed' });
     const prepared = (await s.operation(prepare.operationId)).result as { campaign_id: string; targets: string[]; task_directory: string };
-    expect(prepared).toMatchObject({ targets: ['first'] });
+    expect(prepared).toMatchObject({ targets: ['first', 'second'] });
     const campaignId = prepared.campaign_id;
     expect(await s.listProofs(project.id)).toMatchObject({ campaigns: [expect.objectContaining({ campaignId, status: 'open' })] });
 
-    // 3. Check: a valid submission for the selected target is accepted, and the campaign records the attempt.
+    // 3. Check: a valid submission for each target is accepted, and the campaign records the attempt.
     const submission = join(dir, 'submission');
     mkdirSync(join(submission, 'first'), { recursive: true });
     writeFileSync(join(submission, 'first', 'Solution.lean'), VALID);
+    mkdirSync(join(submission, 'second'), { recursive: true });
+    writeFileSync(join(submission, 'second', 'Solution.lean'), VALID_SECOND);
     const check = await s.checkProof(campaignId, { submission });
-    // Fails until the comparator step runs in the image: `lake comparator` needs bwrap, which the image lacks.
     expect(await settled(check.operationId)).toMatchObject({ status: 'completed' });
-    expect((await s.operation(check.operationId)).result).toMatchObject({ status: 'pass', targets: [expect.objectContaining({ id: 'first', status: 'accepted' })] });
+    expect((await s.operation(check.operationId)).result).toMatchObject({ status: 'pass', targets: [expect.objectContaining({ id: 'first', status: 'accepted' }), expect.objectContaining({ id: 'second', status: 'accepted' })] });
     expect(await s.getProof(campaignId)).toMatchObject({ campaignId, checker: { current: true, imageId: status.lean.imageId } });
 
     // 4. Verify with the campaign: a baseline task on the base commit runs the approved checks and reads the campaign's proof.
