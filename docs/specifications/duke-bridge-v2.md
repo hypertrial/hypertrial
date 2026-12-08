@@ -632,3 +632,154 @@ This amendment adds the runner queue, reattach, the `responses` backend, the Key
 | **Deleted:** bare `mentat` and `mentat check`, and their root options `--cost-cap`, `--time`, `--no-open`, `--keep-snapshot` and `--agent-backend` | replaced by `workspace` → `scope` → `audit start` |
 
 Each H2 example in `tests/fixtures/duke-bridge-v2.json` is a wire value under this amendment. The S1 examples `auditStartRequest`, `auditQueued`, `auditRunning`, `auditCompleted` and `auditInterrupted` predate `backend` and `costCap`. They are superseded by the H2 examples. The implementation removes them, and updates the tests that assert their key sets, in the same change.
+
+## H3 amendment: results hardening
+
+This amendment adds intent answers, Run Again campaigns, the owner context, carried reviewed requirements and audit questions for milestone H3. It is normative. It supersedes the S1 `audit.result` result, and the H2 `audit.start` params and replay identity for Run Again, as stated below. The wire format, the notification rule and the error codes are unchanged. Every method is strict, as in H2. Duke's routes are in `duke/docs/interfaces.md` (H3 section).
+
+**Identifiers.** A `campaignId` is 64 lowercase hex characters, `[a-f0-9]{64}`. A `questionId` is `Q-[a-f0-9]{10}`. `auditId` and `requestId` are as before.
+
+**Campaigns.** A campaign is the set of audits of one approved scope. Its `campaignId` is the `subjectDigest` of that scope's `scope.approval` entry. The chain allows one such entry per subject digest, so each approved scope has one campaign. Editing the scope and approving it again starts a new campaign, and nothing carries over. Membership is read from each audit receipt's `campaignId`. A receipt without one is not a member.
+
+State, added to the S1 layout:
+```
+STATE/campaigns/<campaignId>/campaign.json    0600, written once, with the first audit of the campaign (evidence.write_record)
+STATE/audits/<aid>/owner-context.json         0600, written by the parent in the reservation, before spawn; immutable
+STATE/audits/<aid>/reviewed/manifest.json     0600, written by the child after a completed run whose composition has a checkpoint
+STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha256
+```
+`campaign.json` is `{version:1, campaignId, workspaceId, approval:{requestId, entryDigest, subjectDigest}, cap:3, createdAt}`. Membership is never stored; it is derived from receipts.
+
+**Receipt fields.** The audit receipt gains `campaignId`, `run`, `againOf` (null for run 1) and `ownerContextDigest` (the sha256 of the `owner-context.json` bytes). It gains `reviewed` (boolean) when the completed run has a checkpoint. The snapshot and the `audit.list` summary carry `campaignId`, `run` and `againOf`.
+
+**Run number and cap.** `run` is the number of completed members created before the audit, plus 1. Only completed members count toward the cap. A failed, canceled or interrupted run is retried from the same `againOf` and keeps its run number.
+
+**Stop rules.** These are evaluated over the completed members in `createdAt` order, and the first rule that matches applies.
+
+| Reason | Condition | `detail` |
+| --- | --- | --- |
+| `all_pass` | every rule of the latest completed run has status `pass` | Every rule passes. |
+| `run_cap` | three completed runs | Three runs reached. |
+| `two_cutoffs` | the last two completed runs both have `exitCode` 3 | Two runs in a row stopped at the time limit. |
+
+**Run Again** is allowed when there is a latest completed run L, no stop rule applies, no member is active, and every rule of L has a `rule.decision`. `unresolved` counts as decided.
+
+### Decision kind `intent.answers`
+
+| Kind | Subject params | Choices | Notes |
+| --- | --- | --- | --- |
+| `intent.answers` | `auditId`, `questionId`, `reportDigest` | `answer` | An Owner's answer to one question of a completed run. The `reason` carries the answer. |
+
+- `reportDigest` is the sha256 of the run's `report.json` bytes.
+- The `reason` is required. It must be non-blank, at most 2000 characters, and free of NUL.
+- The chain allows at most one entry per `(auditId, questionId)`. A second one is `conflict` ("Question already answered for this run").
+- `decision.prepare` is refused with `not_found` for an unknown audit. It is refused with `invalid_request` when the audit is not `completed`, when `questionId` is not among that run's `report.json` questions, or when the reason is not valid.
+- `decision.commit` rebuilds the subject. A different `reportDigest` is `stale`.
+- Request identity is `(kind, {auditId, questionId}, None, "answer", reason)`, as for `rule.decision`.
+- `decisions.REASON_KINDS` is public and covers `intent.answers`. `decision_store.append` uses it.
+- `standing()` still folds only `review` and `acceptance`.
+
+### Campaign start, Run Again and the owner context
+
+**`audit.start` with `againOf`.** The H2 preflight runs first and is unchanged. Under the audit reservation lock (`STATE/audits/.lock`), `campaign.admit` runs these checks in order. Each refusal writes nothing.
+
+| Condition | Code | Message |
+| --- | --- | --- |
+| `againOf` is unknown | `not_found` | Audit not found |
+| `againOf` belongs to another workspace | `invalid_request` | That audit belongs to another workspace |
+| `againOf`'s approval `subjectDigest` is not the current one | `conflict` | The scope changed after that run. Start a new audit. |
+| a member is active | `conflict` | An audit is already active for this copy |
+| no `againOf`, but a completed member exists | `conflict` | This scope already has results. Use Run Again. |
+| `againOf` is not the latest completed member | `conflict` | Run Again starts from the latest completed run (run N). |
+| a stop rule applies | `conflict` | Campaign finished: `<detail>` |
+| a rule of `againOf` has no decision | `conflict` | Decide every rule of run N before running again. |
+
+- Run Again takes its `backend` and `costCap` from the parent. With `againOf`, the params are `{auditId, workspaceId, againOf, seconds?}`, and `backend` or `costCap` is `invalid_request`.
+- `seconds` defaults to the parent's value on Run Again, and to 1800 otherwise. It is still 60 to 3600.
+- The replay identity is `{workspaceId, seconds, backend, costCap, againOf}`, using the stored values. This supersedes S1's `{workspaceId, seconds}` and H2's identity without `againOf`.
+- Once admitted, the service writes `campaign.json` if it is absent. It writes `owner-context.json` inside the reservation, before the spawn, and puts `campaignId`, `run`, `againOf` and `ownerContextDigest` in the queued receipt.
+
+**Owner context.** `owner-context.json` is:
+```
+{version:1, auditId, campaignId, run, againOf,
+ suggestions:[{obligationId, feedback, entryDigest}],
+ answers:[{questionId, question, answer, auditId, entryDigest}],
+ carried: null | {fromAudit, checkpoint, files:[{path, sha256}]}}
+```
+- `suggestions` holds the latest `rule.decision` of `againOf` for each rule, where its choice is `suggest`. `feedback` is its reason.
+- `answers` holds the latest `intent.answers` entry for each `questionId` over all completed members of the campaign. `auditId` names the run it was given on.
+- `carried` comes from the newest member with `reviewed/manifest.json`, and is null when there is none. Run 1 has empty lists and `carried: null`.
+- The parent builds the file from Mentat's journal. The audit child never reads the journal.
+
+**Reviewed FAS carry-forward.** When a run completes and its composition has a checkpoint, the child copies the checkpoint's requirements into `reviewed/`. The copy is `reviewed/manifest.json`, which is `{version:1, checkpoint, files:[{path, sha256, bytes}]}`, plus one file per path, named by its sha256.
+- The paths are `.mentat/fas.json` and every distinct `spec_path` of that FAS's requirements and claims. Each `spec_path` matches `openspec/specs/[^/]+/spec\.md`, the `notes_path` grammar.
+- At most 32 files, and each at most 1 MiB.
+- On any refusal, nothing is written, the receipt gets `reviewed: false`, and the run's status does not change.
+- The carried files are never committed to the copy. Commit gates depend on the copy's revision, so an overlay is used instead.
+
+**Child.** `audit_run` does the following.
+1. It reads `owner-context.json`. It fails the run with "Owner context does not match its receipt" when the sha256 is not `ownerContextDigest`, or when a carried file is missing or its sha256 differs.
+2. It builds `OwnerContext(feedback, answers, overlay)` and passes it as `local_command.run(owner=...)`.
+3. On `completed` with a non-null checkpoint, it extracts `reviewed/` from `runDir/repo` at `composition.checkpoint`.
+
+**`local_command.run(owner=...)`.** The owner path is used by audits only.
+- `intent.md` is not read. Answers, messages and retained questions come from the owner context. Messages carry the origin "from Mentat's decision journal".
+- The overlay is written into the private snapshot after the copy. Overlay paths must match the manifest grammar above, and `.mentat/workspace.json` is refused. The copy is never changed. The source check still applies, so an overlay cannot change an approved obligation source.
+- The Coordinator receives `owner_feedback`. Each text is 1 to 2000 characters, and each key must be an obligation ID in the scope. Each obligation with feedback gets an `owner_feedback` field in its source context, and the prompt says the feedback does not change approved statements.
+- The child records an `owner_context` event in its run's state event store, with `feedback` and the answered question IDs. This is internal and is not a `progress.jsonl` event.
+- Without `owner`, behaviour is unchanged. Bare `mentat` still reads `intent.md`.
+
+### Methods (H3)
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `audit.start` (amended) | `auditId`, `workspaceId`, `backend`, `seconds?`, `costCap?`; or with `againOf`, `auditId`, `workspaceId`, `againOf`, `seconds?` | audit snapshot | The H2 preflight, and the `againOf` table above. A reused `auditId` with other content is `conflict`. |
+| `audit.get` and `audit.list` (amended) | unchanged | the snapshot and summary gain `campaignId`, `run` and `againOf` | unchanged |
+| `audit.result` (amended) | unchanged | adds `campaignId`, `run`, `reportDigest` and `questions` (below) | unchanged; `invalid_request` ("No results yet") when there is no composition |
+| `campaign.get` (new) | `campaignId` | `{campaignId, workspaceId, cap: 3, runs, stop, again}` (below) | `invalid_request` for a malformed `campaignId`; `not_found` ("Campaign not found") when no `scope.approval` entry has that subject digest |
+| `decision.prepare` (amended) | adds `intent.answers`: `{kind, auditId, questionId, reason, requestId}`, strict, with `reason` required | `DecisionReview`, or `{entry}` on replay | the `intent.answers` rules above |
+
+**`audit.result` questions.** Each rule is as in S1. The result also has:
+- `campaignId` and `run`.
+- `reportDigest`, the sha256 of `report.json`.
+- `questions`: `[{questionId, question, source, requirementId, answer}]`, from `report.json`. `source` is `uncertain_requirement`, `deferral` or `agent`. `requirementId` is `null` when the question has none. `questions` is `[]` when the report has no questions.
+- `answer` is `{status: "none"}`, or `{status: "answered", entry, auditId}`. `entry` is the campaign's latest `intent.answers` entry for that `questionId`, and `auditId` names the run it was given on. An answer therefore stands across runs when a later run has the same question ID.
+
+**`campaign.get` result.**
+```
+{campaignId, workspaceId, cap: 3,
+ runs: [{auditId, run, againOf, status, exitCode?, passed, rules: [{obligationId, status, decision}]}],
+ stop: null | {reason, detail},
+ again: {allowed, from, detail?, carries?: {suggestions, answers, fasFrom}}}
+```
+- `runs` holds every member in creation order, and is `[]` when nothing has run. `status` is the receipt's status, and `exitCode` is present once the run has one.
+- `passed` is true only for a completed run in which every rule has status `pass`. `rules` is `[]` unless the run is completed.
+- Each rule's `status` is `pass`, `violation` or `incomplete`. Its `decision` is `none` when it has no `rule.decision`, and otherwise the latest choice: `approve`, `suggest` or `unresolved`.
+- `stop` is the first stop rule that applies, or null.
+- `again.from` is the `auditId` of the latest completed run, or null when there is none. `again.allowed` follows the Run Again rule above.
+- `again.detail` is present when Run Again is not allowed and a completed run exists. It is the message of the first failing condition in the `audit.start` table.
+- `again.carries` is present only when allowed. `suggestions` and `answers` are the counts in the owner context. `fasFrom` is the `auditId` of the newest member with `reviewed/`, or null.
+
+### CLI parity (H3)
+
+All of these call `mentat.service`, so the cap is enforced in the service for both shells.
+
+| Command | Service |
+| --- | --- |
+| `mentat audit again AID [--time N] [--wait] [--json]` | `audit.start{againOf: AID}` with a new `auditId` in the workspace of AID. A refusal prints the detail and exits non-zero. `--wait` works as in `audit start`. |
+| `mentat campaign show WID [--json]` | `campaign.get` for the subject digest of the workspace's approval |
+| `mentat intent answer AID QUESTION_ID --answer TEXT` | `intent.answers`. Without a TTY it refuses before anything is written, so `pending/` stays empty. With a TTY it prints the question and asks for confirmation. |
+| `mentat audit result AID [--json]` | unchanged command; the output includes `questions` |
+
+### Supersedes
+
+- The S1 `audit.result` shape is extended as above. The S1 example `auditResult` is kept unchanged, and it is a subset of the H3 result. `auditResultWithQuestions` is the complete H3 result.
+- The H2 `audit.start` params and replay identity are extended for `againOf`.
+- The audit path no longer reads `.mentat/intent.md`. Answers come from `intent.answers`.
+
+### Verification
+
+- Every H3 example is a wire value. `subjectDigest` is the sha256 of the canonical JSON of `subject`, and `digest` is `decisions.digest_of(entry)`.
+- `reportDigest` is the sha256 of `json.dumps(report, indent=2, sort_keys=True) + "\n"`, which is the `report.json` format of `local_report`. The example report is the `auditReportExample` entry, which holds only the `questions` field.
+- The fixture's method list equals `METHODS`, and includes `campaign.get`.
+- The examples are `campaignGetRequest`, `campaignEmpty`, `campaignOpen`, `campaignStopped`, `campaignAgainBlocked`, `auditAgainRequest`, `auditAgainQueued`, `auditAgainCapConflict`, `auditList`, `intentAnswerRequest`, `intentAnswerReview`, `intentAnswerEntry` and `auditResultWithQuestions`. The three H2 snapshots `auditQueuedPosition`, `auditRunningResponses` and `auditCompletedCostCap` gain `campaignId`, `run` and `againOf`.

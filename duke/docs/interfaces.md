@@ -35,7 +35,7 @@ GET `/projects/:id/requirements?base=...` projects the committed `.mentat/fas.js
 
 GET `/tasks/:id/evidence` projects the current task's exact validated Mentat run. It exposes bounded provenance such as artifact names and recorded tool versions. Per-method details absent from the producer remain unreported. The browser can inspect the recorded export separately. `TaskDetail.runHistory` records runs Duke observed, preserving exact revision and historical acceptance independently of current eligibility. Errors are `{error:string}` with meaningful HTTP status.
 
-Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `queue.list`, `settings.setApiKey` and `settings.clearApiKey`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
+Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `campaign.get`, `queue.list`, `settings.setApiKey` and `settings.clearApiKey`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
 
 The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
 
@@ -71,20 +71,21 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | scope.draft | `{operationId,workspaceId}` | `{operationId}`; the operation result is `{workspaceId,status,errors,revision,tokens}` |
 | scope.dryRun | `{operationId,workspaceId}` | `{operationId}`; the operation result is `{workspaceId,subjectDigest,passed,failed,incomplete}` |
 | scope.diff | `{workspaceId,against}`, where `against` is `draft` or `approved` | `{changes}` |
-| audit.start | `{auditId,workspaceId,backend,seconds?,costCap?}` | audit snapshot |
+| audit.start | `{auditId,workspaceId,backend,seconds?,costCap?}`, or `{auditId,workspaceId,againOf,seconds?}` for Run Again (H3) | audit snapshot |
 | audit.get | `{auditId}` | audit snapshot, with `backend`, `costCap` and `queuePosition` while queued |
 | audit.events | `{auditId,after?,limit?}` | `{events,next,done}` |
 | audit.cancel | `{auditId}` | audit snapshot |
-| audit.result | `{auditId}` | rules with verdicts, gaps, checks and decision standing |
+| audit.result | `{auditId}` | rules with verdicts, gaps, checks and decision standing, plus campaign fields, report digest and questions (H3) |
 | audit.list | `{workspaceId}` | `{audits}`, newest first |
 | audit.log | `{auditId,after?,limit?}` | `{text,next,size,done}` |
+| campaign.get | `{campaignId}` | `{campaignId,workspaceId,cap,runs,stop,again}` (H3) |
 | queue.list | none | `{entries}` |
 | settings.setApiKey | `{key}` | `{set,last4}` |
 | settings.clearApiKey | none | `{set:false,last4:null}` |
 
-The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1 and H1 amendments.
+The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1, H1, H2 and H3 amendments.
 
-Decision kinds: `contract.approval` takes repository scope and chooses `approve`; `acceptance` takes candidate scope and `runId` and chooses `accept`; `review` takes candidate scope, `runId`, `action` and `reason`, and chooses `reject`, `defer` or `resume`. Reject and defer need a nonblank reason of at most 2000 characters. Mentat's decision journal is the authority for approval, acceptance and review status.
+Decision kinds: `contract.approval` takes repository scope and chooses `approve`; `acceptance` takes candidate scope and `runId` and chooses `accept`; `review` takes candidate scope, `runId`, `action` and `reason`, and chooses `reject`, `defer` or `resume`. Reject and defer need a nonblank reason of at most 2000 characters. Mentat's decision journal is the authority for approval, acceptance and review status. The H3 kind `intent.answers` takes `auditId`, `questionId` and `reason`, and chooses `answer`.
 
 `POST /api/v1/decisions/prepare` accepts the kind fields only.
 
@@ -174,3 +175,34 @@ No route returns the key. `GET /api/v1/system` includes `apiKey: {set, last4}` a
 - It calls `queue.list` when it is constructed, and again 1 s after any `disconnected` event, with backoff up to 30 s, until it is closed.
 
 **Browser:** `App.tsx` listens for the `audit` and `queue` named events. Each one invalidates `['audit', id]`, `['audits', workspaceId]` or `['queue']`, and appends to the log for that audit. `onopen` refetches everything, which covers reattach after a Duke restart. While an audit is active, the browser refetches every 15 s as a safety net.
+
+## Results and campaigns (H3)
+
+Every mutation below needs the session and `X-CSRF-Token`. Each route calls the bridge method of the same purpose, whose shape is in `docs/specifications/duke-bridge-v2.md` (H3 amendment).
+
+| Route | Bridge | Notes |
+| --- | --- | --- |
+| `GET /api/v1/campaigns/:id` | `campaign.get` | `:id` is validated as 64 hex. Duke calls it with the workspace's approval `subjectDigest` |
+| `POST /api/v1/audits/:id/again {seconds?}` | `audit.get` for the parent, then `audit.start{auditId, workspaceId: parent.workspaceId, againOf: id, seconds?}` | 202 `{auditId}`. A Mentat `conflict` is 409 with its message |
+| `POST /api/v1/decisions/prepare {kind:'intent.answers', auditId, questionId, reason}` | `decision.prepare` | Target `aid:questionId`. `decisionCurrent` returns true and `refreshDecided` does nothing, as for `rule.decision` |
+| `GET /api/v1/audits/:id/result` | `audit.result` | Each question also gets `unknownDecision?` with target `aid:questionId` |
+
+`POST /api/v1/audits` is unchanged. A plain start is refused with "Use Run Again" once the scope has results.
+
+**Views.** `AuditResults.tsx` holds the Results view, and `AuditRun.tsx` holds Run.
+
+| View | State | Copy and action |
+| --- | --- | --- |
+| Results | header | "Run N of 3". A **Run** select appears when the campaign has more than one completed run. The latest run is the default. |
+| Results | questions | A table with Question, Requirement, Answer and Action columns. The action is **Answer Question**, then "Recorded", or **Check Decision** when the outcome is unknown. With no questions: "No questions in this run." |
+| Answer dialog | choose | A textarea (required, at most 2000 characters), then **Review Answer** |
+| Answer dialog | review | `DecisionDialog` shows the audit ID, question ID, report digest and answer, with **Record Answer** |
+| Results | Run Again allowed | "Run Again starts run N+1 of 3 with a fresh state. It carries X suggestions, Y answers and the reviewed requirements from run K." A time limit select, then **Run Again**. On success, the view navigates to Run. |
+| Results | rules undecided | "Decide every rule above to run again." **Run Again** is disabled. |
+| Results | stopped | "Campaign Finished: Every Rule Passes", "…: Three Runs" or "…: Two Time-Limit Stops in a Row", followed by "Edit and approve the scope to start a new campaign." |
+| Results | older run selected | "Run Again is available from the latest run." |
+| Results | member active | "Run N+1 is in progress. Follow it in Run." |
+| Run | terminal, and the campaign has a completed run | **Start Audit** is replaced by "Next: Review Results, Then Run Again", with a link to Results |
+| Run | running | The meter adds "Run N of 3" |
+
+`ProjectPanel` fetches `/campaigns/<approval.subjectDigest>` and passes `hasResults` to `RunView`. Its `auditReview` state serves both `rule.decision` and `intent.answers`. Both commit the same way and invalidate `['audits', wid]`, `['audit', aid]`, `['audit-result', aid]` and `['campaign', cid]`.
