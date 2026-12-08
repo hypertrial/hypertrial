@@ -361,7 +361,7 @@ describe('sign-in routes',()=>{
     } finally {server.close();}
   });
 });
-const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus,apiKey:{set:false,last4:null},queue:{length:0}};
+const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus,apiKey:{set:false,last4:null},notionToken:{set:false,last4:null},queue:{length:0}};
 describe('Setup routes',()=>{
   it('serves system status behind the session and probes the bridge at most once per five seconds',async()=>{
     const {server,req}=setup(); try {
@@ -1045,5 +1045,77 @@ describe('M9 autonomy routes',()=>{
       expect(text.split('event: autonomy').length-1).toBe(1);
       expect(text).not.toContain('"repo"');
     } finally {await reader?.cancel();server.close();}
+  });
+});
+describe('M12 claims and Notion routes',()=>{
+  const origin='http://127.0.0.1:4310', base='a'.repeat(40);
+  const page='https://www.notion.so/Claims-Spec-4f2d9b1e7c3a4e5f8a6b9c0d1e2f3a4b', token='ntn_a1B2c3D4e5F6g7H8i9J0';
+  const pass={local:'pass',notion:'pass',pageId:'4f2d9b1e-7c3a-4e5f-8a6b-9c0d1e2f3a4b',detail:'Notion Claims Spec is in sync'};
+  it('renders the claims on the project base, starts check with a server-made ID, and saves the page after Mentat accepts it',async()=>{
+    const {server,req}=setup(); try {
+      const path=temp(), render={base,digest:'c'.repeat(64),claims:2,inSync:true,markdown:'# Claims\n'};
+      server.service.put('project','p',{id:'p',path,branch:'main',baseRevision:base,createdAt:'2026-12-08T09:00:00+00:00',contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='claims.render')return render;
+        if(method==='claims.check')return {operationId:params.operationId};
+        if(method==='operation.get')return {operationId:params.operationId,kind:'claims.check',status:'completed',result:pass};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      expect(await (await req('/api/v1/projects/p/claims',{headers:{cookie}})).json()).toEqual({...render,page:null});
+      expect(call).toHaveBeenCalledWith('claims.render',{repo:path,base});
+      expect((await req('/api/v1/projects/p/claims/check',{method:'POST',headers,body:JSON.stringify({page:'x'.repeat(2049)})})).status).toBe(400);
+      expect(call.mock.calls.some(([method])=>method==='claims.check')).toBe(false);
+      const check=await req('/api/v1/projects/p/claims/check',{method:'POST',headers,body:JSON.stringify({page})});
+      expect(check.status).toBe(202);
+      const started=await check.json() as {operationId:string};
+      expect(started.operationId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(call).toHaveBeenCalledWith('claims.check',{operationId:started.operationId,repo:path,base,notion:page});
+      expect(server.service.get<{claimsPage?:string}>('project','p')?.claimsPage).toBe(page);
+      expect(await (await req(`/api/v1/operations/${started.operationId}`,{headers:{cookie}})).json()).toMatchObject({status:'completed',kind:'claims.check',result:pass});
+      expect(await (await req('/api/v1/projects/p/claims',{headers:{cookie}})).json()).toMatchObject({page});
+    } finally {server.close();}
+  });
+  it('starts publish with the same binding and keeps the saved page when Mentat refuses the start',async()=>{
+    const {server,req}=setup(); try {
+      const path=temp();
+      server.service.put('project','p',{id:'p',path,branch:'main',baseRevision:base,createdAt:'2026-12-08T09:00:00+00:00',contract:{status:'approved',digest:'b'.repeat(64),claims:[]}});
+      const call=bridgeAnswers(server.service,(method,params)=>{
+        if(method==='claims.publish')return {operationId:params.operationId};
+        if(method==='operation.get')return {operationId:params.operationId,kind:'claims.publish',status:'running'};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      expect((await req('/api/v1/projects/p/claims/publish',{method:'POST',headers,body:JSON.stringify({page})})).status).toBe(202);
+      expect(call).toHaveBeenCalledWith('claims.publish',expect.objectContaining({repo:path,base,notion:page}));
+      call.mockImplementation(async()=>{throw new MentatError('Set the Notion token in Setup.','invalid_request');});
+      const refused=await req('/api/v1/projects/p/claims/publish',{method:'POST',headers,body:JSON.stringify({page:'https://www.notion.so/other'})});
+      expect(refused.status).toBe(409);
+      expect(server.service.get<{claimsPage?:string}>('project','p')?.claimsPage).toBe(page);
+    } finally {server.close();}
+  });
+  it('sets and clears the Notion token without echoing it, and refuses a malformed token before Mentat',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,(method)=>{
+        if(method==='settings.setNotionToken')return {set:true,last4:'i9J0'};
+        if(method==='settings.clearNotionToken')return {set:false,last4:null};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      const headers={cookie,origin,'x-csrf-token':csrf,'content-type':'application/json'};
+      expect((await req('/api/v1/settings/notion-token',{method:'PUT',headers:{...headers,origin:'http://evil.example'},body:JSON.stringify({token})})).status).toBe(403);
+      const set=await req('/api/v1/settings/notion-token',{method:'PUT',headers,body:JSON.stringify({token})});
+      expect(set.status).toBe(200);
+      expect(await set.json()).toEqual({set:true,last4:'i9J0'});
+      expect(call).toHaveBeenCalledWith('settings.setNotionToken',{token});
+      const bad='ntn_short';
+      const rejected=await req('/api/v1/settings/notion-token',{method:'PUT',headers,body:JSON.stringify({token:bad})});
+      expect(rejected.status).toBe(400);
+      expect(await rejected.text()).not.toContain(bad);
+      expect((await req('/api/v1/settings/notion-token',{method:'PUT',headers,body:JSON.stringify({token,extra:1})})).status).toBe(400);
+      const cleared=await req('/api/v1/settings/notion-token',{method:'DELETE',headers:{cookie,origin,'x-csrf-token':csrf}});
+      expect(await cleared.json()).toEqual({set:false,last4:null});
+      expect(call.mock.calls.filter(([method])=>method==='settings.setNotionToken')).toHaveLength(1);
+      expect(JSON.stringify(server.service.db.prepare('SELECT value FROM records').all())).not.toContain(token);
+    } finally {server.close();}
   });
 });

@@ -7,7 +7,7 @@ import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DecisionPrepareInput } from '@hypertrial/contracts';
 import { createProjectSchema, baselineScopeSchema, createTaskSchema, interruptSchema, decisionPrepareSchema, decisionCommitSchema, decisionReconcileSchema, messageSchema, requestDecisionSchema, runnerStartSchema, settingsSchema } from '@hypertrial/contracts';
-import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, cohortIdParamsSchema, cohortImportParamsSchema, cohortStartParamsSchema, evidenceExportParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
+import { auditIdParamsSchema, auditStartParamsSchema, campaignGetParamsSchema, cohortIdParamsSchema, cohortImportParamsSchema, cohortStartParamsSchema, evidenceExportParamsSchema, scopeSaveParamsSchema, setApiKeyParamsSchema, setNotionTokenParamsSchema, workspaceCreateParamsSchema, workspaceIdParamsSchema } from '@hypertrial/contracts';
 import { autonomyFeedbackParamsSchema, autonomyInitParamsSchema, autonomyResumeParamsSchema, autonomyRunIdParamsSchema, autonomyRunParamsSchema } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
 import { MentatError, MentatNotSent } from './bridge.js';
@@ -33,6 +33,8 @@ export function createApp(config: Config) {
  const exportSourceSchema={safeParse:(value:unknown)=>{const campaign=campaignExportSchema.omit({out:true}).safeParse(value);return campaign.success?campaign:cohortExportSchema.omit({out:true}).safeParse(value);}};
  // The browser names a run or a resume, never the repository (the service adds the project's path) or a spec surface, which Duke does not offer (D8). Run and resume params are refined, so they cannot be omitted; the placeholder repository passes the contract check and the service replaces it.
  const autonomyStartBody={safeParse:(value:unknown)=>{const fields={...(value as object)} as Record<string,unknown>;if('specSurface' in fields)return {success:false,error:{issues:[{path:['specSurface'],message:'is not accepted by Duke.'}]}};return ('sessionId' in fields?autonomyResumeParamsSchema:autonomyRunParamsSchema).safeParse({...fields,repo:'/'});}};
+ // The Notion page is a URL or ID that Mentat parses. Duke bounds it, because it is saved on the project.
+ const claimsPageSchema={safeParse:(value:unknown)=>{const page=typeof value==='object'&&value!==null&&Object.keys(value).length===1?(value as {page?:unknown}).page:undefined;return typeof page==='string'&&page.length>0&&page.length<=2048?{success:true,data:{page}}:{success:false,error:{issues:[{path:['page'],message:'must be a Notion page URL or ID of at most 2048 characters.'}]}};}};
  // Duke shows six records tabs. Decisions stay out of Duke, so they are not confused with journal decisions (D10).
  const autonomyTabs=['requirements','claims','jobs','findings','evidence','inventory'];
  // An export is tarred once into dataDir/exports and served from downloads.
@@ -134,6 +136,10 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/projects/:id/workspace',async c=>c.json(await service.listWorkspaces(c.req.param('id'))));
  app.get('/api/v1/workspaces/:id/scope',async c=>c.json(await service.getWorkspaceScope(workspaceParam(c))));
  app.post('/api/v1/workspaces/:id/scope',async c=>c.json(await service.saveScope(workspaceParam(c),await body<Parameters<typeof service.saveScope>[1]>(c,scopeSaveParamsSchema.omit({workspaceId:true})))));
+ // M12 Claims Spec. Render is read-only on the committed base; check and publish start a claims operation and return 202.
+ app.get('/api/v1/projects/:id/claims',async c=>c.json(await service.claimsRender(c.req.param('id'))));
+ app.post('/api/v1/projects/:id/claims/check',async c=>c.json(await service.startClaims('claims.check',c.req.param('id'),(await body<{page:string}>(c,claimsPageSchema)).page),202));
+ app.post('/api/v1/projects/:id/claims/publish',async c=>c.json(await service.startClaims('claims.publish',c.req.param('id'),(await body<{page:string}>(c,claimsPageSchema)).page),202));
  app.post('/api/v1/workspaces/:id/scope/draft',async c=>c.json(await service.scopeDraft(workspaceParam(c)),202));
  app.post('/api/v1/workspaces/:id/scope/dry-run',async c=>c.json(await service.scopeDryRun(workspaceParam(c)),202));
  app.get('/api/v1/workspaces/:id/audits',async c=>c.json(await service.listAudits(workspaceParam(c))));
@@ -143,6 +149,8 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/queue',async c=>c.json(await service.listQueue()));
  app.put('/api/v1/settings/api-key',async c=>c.json(await service.setApiKey((await body<{key:string}>(c,setApiKeyParamsSchema)).key)));
  app.delete('/api/v1/settings/api-key',async c=>c.json(await service.clearApiKey()));
+ app.put('/api/v1/settings/notion-token',async c=>c.json(await service.setNotionToken((await body<{token:string}>(c,setNotionTokenParamsSchema)).token)));
+ app.delete('/api/v1/settings/notion-token',async c=>c.json(await service.clearNotionToken()));
  app.get('/api/v1/audits/:id',async c=>c.json(await service.getAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/again',async c=>c.json(await service.runAgain(auditParam(c),await body<Parameters<typeof service.runAgain>[1]>(c,runAgainSchema)),202));

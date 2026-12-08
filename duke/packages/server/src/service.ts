@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
-import { auditUpdatedSchema, autonomyUpdatedSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
+import { auditUpdatedSchema, autonomyUpdatedSchema, claimsResultSchema, imageBuildResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
@@ -45,6 +45,8 @@ const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Decis
 type VerificationIntent = { queueId?: string; priorStatus?: Task['status'] };
 const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running','waiting','capturing','verifying'].includes(task.status) || quarantined;
 const execReadiness = promisify(execFile);
+// The Claims Spec page the Owner last checked or published. It is not secret.
+type ClaimsProject = Project & { claimsPage?: string };
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; codex?: typeof CodexClient; bridge?: MentatBridge }
 // The autonomy notification with its repository replaced by the project it belongs to.
@@ -199,7 +201,7 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
-  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'workspace.create' | 'scope.draft' | 'scope.dryRun', params: { operationId: string } & Record<string, unknown>) {
+  private async startOperation(method: 'runner.start' | 'runner.image.build' | 'workspace.create' | 'scope.draft' | 'scope.dryRun' | 'claims.check' | 'claims.publish', params: { operationId: string } & Record<string, unknown>) {
     this.systemCache = undefined;
     try {
       const started = validateBridgeResult(method, await this.bridge.call(method, params));
@@ -239,6 +241,19 @@ export class DukeService {
   // Draft and dry run are runner-kind operations: Mentat refuses them while an audit or runner change is in progress.
   scopeDraft(workspaceId: string) { return this.startOperation('scope.draft', { operationId: randomUUID(), workspaceId }); }
   scopeDryRun(workspaceId: string) { return this.startOperation('scope.dryRun', { operationId: randomUUID(), workspaceId }); }
+  // Claims kinds are not runner operations, so Mentat does not exclude them. The page is saved only after Mentat accepts the start.
+  async claimsRender(projectId: string) {
+    const project = this.project(projectId) as ClaimsProject;
+    const result = validateBridgeResult('claims.render', await this.bridge.call('claims.render', { repo: project.path, base: project.baseRevision }));
+    return { ...result, page: project.claimsPage ?? null };
+  }
+  async startClaims(method: 'claims.check' | 'claims.publish', projectId: string, page: string) {
+    const project = this.project(projectId);
+    const started = await this.startOperation(method, { operationId: randomUUID(), repo: project.path, base: project.baseRevision, notion: page });
+    const current = this.project(projectId);
+    this.put('project', current.id, { ...current, claimsPage: page }); this.changed();
+    return started;
+  }
   async listAudits(workspaceId: string) {
     return validateBridgeResult('audit.list', await this.bridge.call('audit.list', { workspaceId }));
   }
@@ -316,6 +331,17 @@ export class DukeService {
     this.systemCache = undefined;
     return result;
   }
+  // The token goes to Mentat only, which stores it in the Keychain. Duke keeps just the {set, last4} answer.
+  async setNotionToken(token: string) {
+    const result = validateBridgeResult('settings.setNotionToken', await this.bridge.call('settings.setNotionToken', { token }));
+    this.systemCache = undefined;
+    return result;
+  }
+  async clearNotionToken() {
+    const result = validateBridgeResult('settings.clearNotionToken', await this.bridge.call('settings.clearNotionToken'));
+    this.systemCache = undefined;
+    return result;
+  }
   async getAudit(auditId: string) {
     return validateBridgeResult('audit.get', await this.bridge.call('audit.get', { auditId }));
   }
@@ -345,6 +371,7 @@ export class DukeService {
       if (receipt.kind === 'workspace.create' && receipt.status === 'completed') receipt.result = workspaceCreateResultSchema.parse(receipt.result);
       if (receipt.kind === 'scope.draft' && receipt.status === 'completed') receipt.result = scopeDraftResultSchema.parse(receipt.result);
       if (receipt.kind === 'scope.dryRun' && receipt.status === 'completed') receipt.result = scopeDryRunResultSchema.parse(receipt.result);
+      if ((receipt.kind === 'claims.check' || receipt.kind === 'claims.publish') && receipt.status === 'completed') receipt.result = claimsResultSchema.parse(receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
       return { operationId, kind, status: 'incomplete', error: `Mentat returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
@@ -352,12 +379,13 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Only runner, image, workspace and scope operations are answered: those in progress, or receipts of those kinds.
+  // Only runner, image, workspace, scope and claims operations are answered: those in progress, or receipts of those kinds.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
     const inProgress = this.systemLast?.operations?.runner === operationId || this.systemLast?.operations?.image?.operationId === operationId;
     const scopeKind = receipt.kind === 'scope.draft' || receipt.kind === 'scope.dryRun';
-    if (!inProgress && !receipt.kind?.startsWith('runner.') && receipt.kind !== 'workspace.create' && !scopeKind) throw new ServiceError('Operation not found.', 404);
+    const claimsKind = receipt.kind === 'claims.check' || receipt.kind === 'claims.publish';
+    if (!inProgress && !receipt.kind?.startsWith('runner.') && receipt.kind !== 'workspace.create' && !scopeKind && !claimsKind) throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.
