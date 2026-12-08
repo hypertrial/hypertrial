@@ -15,13 +15,14 @@ export interface ApprovalRequest { id: string; taskId: string; title: string; de
 export interface ControlTarget { identity: string; status: TaskStatus; threadId?: string; turnId?: string; operationId?: string }
 export interface ControlReceipt { requestId: string; taskId: string; actor: 'local-operator'; source: 'duke'; requestedAt: string; target: ControlTarget; outcome: 'requested' | 'confirmed' | 'unknown'; detail: string }
 export interface TaskRunHistory { runId: string; revision: string; base: string; contractDigest?: string; status: AssuranceStatus; observedAt: string; accepted: boolean; acceptance?: DecisionEntry }
-export type DecisionKind = 'contract.approval' | 'acceptance' | 'review' | 'scope.approval' | 'rule.decision';
-export type DecisionChoice = 'approve' | 'accept' | 'reject' | 'defer' | 'resume' | 'suggest' | 'unresolved';
+export type DecisionKind = 'contract.approval' | 'acceptance' | 'review' | 'scope.approval' | 'rule.decision' | 'intent.answers';
+export type DecisionChoice = 'approve' | 'accept' | 'reject' | 'defer' | 'resume' | 'suggest' | 'unresolved' | 'answer';
 export interface DecisionScope { repo: string; base: string; contract_digest: string }
 export interface DecisionEvaluation { runId: string; manifest: string; revision: string; scope: DecisionScope; approval: DecisionScope & { approved_at: string; decision_source?: unknown } }
 export interface ScopeApprovalSubject { workspaceId: string; copy: string; revision: string; scopeDigest: string; fasDigest: string; workspaceDigest: string; imageId: string }
 export interface RuleDecisionSubject { auditId: string; obligationId: string; compositionDigest: string }
-export type DecisionSubject = DecisionScope | DecisionEvaluation | ScopeApprovalSubject | RuleDecisionSubject;
+export interface IntentAnswersSubject { auditId: string; questionId: string; reportDigest: string }
+export type DecisionSubject = DecisionScope | DecisionEvaluation | ScopeApprovalSubject | RuleDecisionSubject | IntentAnswersSubject;
 export interface DecisionEntry { seq: number; prev: string; digest: string; at: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; reason?: string; requestId: string; actor: 'cli_tty' | 'duke_local_operator' }
 export interface DecisionReview { token: string; kind: DecisionKind; subject: DecisionSubject; subjectDigest: string; choice: DecisionChoice; detail: string; artifacts?: { path: string; content: string; truncated?: boolean }[]; files?: string[]; expiresAt: string }
 export type PreparedDecision = DecisionReview & { requestId: string; reason?: string; presentation?: (ContractClaim & { id: string })[] };
@@ -86,10 +87,12 @@ export interface AuditExit { code: number; status: AuditStatus; stop: AuditStop 
 export type AuditEvent = { seq: number; at: string } & ({ type: 'phase'; name: AuditPhase } | ({ type: 'job' } & AuditJob) | ({ type: 'usage' } & AuditUsage) | ({ type: 'exit' } & AuditExit) | { type: 'queue'; position: number } | { type: 'truncated' });
 export interface AuditEvents { events: AuditEvent[]; next: number; done: boolean }
 export interface AuditApproval { requestId: string; entryDigest: string; subjectDigest: string }
-export interface AuditSnapshot { auditId: string; workspaceId: string; status: AuditStatus; createdAt: string; startedAt?: string; finishedAt?: string; seconds: number; backend: AuditBackend; costCap: number | null; queuePosition?: number; phase: AuditPhase | null; jobs: AuditJob[]; usage: AuditUsage | null; exit?: AuditExit; exitCode?: number; compositionDigest?: string; error?: string; logTail?: string; approval: AuditApproval }
+export interface AuditSnapshot { auditId: string; workspaceId: string; status: AuditStatus; createdAt: string; startedAt?: string; finishedAt?: string; seconds: number; backend: AuditBackend; costCap: number | null; queuePosition?: number; phase: AuditPhase | null; jobs: AuditJob[]; usage: AuditUsage | null; exit?: AuditExit; exitCode?: number; compositionDigest?: string; error?: string; logTail?: string; approval: AuditApproval; campaignId: string; run: number; againOf: string | null }
 export interface AuditRuleDecision { status: 'none' | 'approve' | 'suggest' | 'unresolved'; entry?: DecisionEntry }
 export interface AuditRule { obligationId: string; requirementId: string; statement: string; source: string; components: string[]; status: 'pass' | 'violation' | 'incomplete'; gaps: Record<string, unknown>[]; checks: { command: string[]; status: string }[]; decision: AuditRuleDecision; unknownDecision?: { requestId: string } }
-export interface AuditResult { auditId: string; compositionDigest: string; scopeDigest: string; sourceRevision: string; checkpoint: string; exitCode: number; rules: AuditRule[] }
+export interface AuditQuestion { questionId: string; question: string; source: 'uncertain_requirement' | 'deferral' | 'agent'; requirementId: string | null; answer: { status: 'none' } | { status: 'answered'; entry: DecisionEntry; auditId: string } }
+// campaignId, run, reportDigest and questions are H3 fields; the S1 result omits them all.
+export interface AuditResult { auditId: string; compositionDigest: string; scopeDigest: string; sourceRevision: string; checkpoint: string; exitCode: number; rules: AuditRule[]; campaignId?: string; run?: number; reportDigest?: string; questions?: AuditQuestion[] }
 export type AuditSummary = Omit<AuditSnapshot, 'phase' | 'jobs' | 'usage' | 'exit' | 'logTail'>;
 export interface AuditList { audits: AuditSummary[] }
 export interface AuditLogPage { text: string; next: number; size: number; done: boolean }
@@ -113,6 +116,8 @@ const revisionSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const uuidSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 const auditIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
+const campaignIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const questionIdSchema = z.string().regex(/^Q-[a-f0-9]{10}$/);
 const imageIdSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 // Mentat's audit-scope identifier grammar.
 const labelSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/);
@@ -124,18 +129,21 @@ const reviewReasonSchema = z.string().max(2000).refine(value => !value.includes(
 const approvalSubjectSchema = z.object({ repo: z.string().min(1), base: revisionSchema, contract_digest: sha256Schema }).passthrough();
 const scopeApprovalSubjectSchema = z.object({ workspaceId: uuidSchema, copy: absolutePathSchema, revision: revisionSchema, scopeDigest: sha256Schema, fasDigest: sha256Schema, workspaceDigest: sha256Schema, imageId: imageIdSchema }).strict();
 const ruleDecisionSubjectSchema = z.object({ auditId: auditIdSchema, obligationId: labelSchema, compositionDigest: sha256Schema }).strict();
-const decisionSubjectSchema = z.union([approvalSubjectSchema, reviewEvaluationSchema, scopeApprovalSubjectSchema, ruleDecisionSubjectSchema]);
-const decisionKindSchema = z.enum(['contract.approval', 'acceptance', 'review', 'scope.approval', 'rule.decision']);
-const decisionChoiceSchema = z.enum(['approve', 'accept', 'reject', 'defer', 'resume', 'suggest', 'unresolved']);
-// The subject's shape decides which kind and choices are valid: a candidate evaluation (runId), a scope (workspaceId), a rule (auditId), or a contract.
+const intentAnswersSubjectSchema = z.object({ auditId: auditIdSchema, questionId: questionIdSchema, reportDigest: sha256Schema }).strict();
+const decisionSubjectSchema = z.union([approvalSubjectSchema, reviewEvaluationSchema, scopeApprovalSubjectSchema, ruleDecisionSubjectSchema, intentAnswersSubjectSchema]);
+const decisionKindSchema = z.enum(['contract.approval', 'acceptance', 'review', 'scope.approval', 'rule.decision', 'intent.answers']);
+const decisionChoiceSchema = z.enum(['approve', 'accept', 'reject', 'defer', 'resume', 'suggest', 'unresolved', 'answer']);
+// The subject's shape decides which kind and choices are valid: a candidate evaluation (runId), a scope (workspaceId), a question (questionId), a rule (auditId), or a contract.
 const decisionShape = (kind: string, choice: string, subject: object) => 'runId' in subject
   ? kind === 'acceptance' ? choice === 'accept' : kind === 'review' && ['reject', 'defer', 'resume'].includes(choice)
   : 'workspaceId' in subject ? kind === 'scope.approval' && choice === 'approve'
+  : 'questionId' in subject ? kind === 'intent.answers' && choice === 'answer'
   : 'auditId' in subject ? kind === 'rule.decision' && ['approve', 'suggest', 'unresolved'].includes(choice)
   : kind === 'contract.approval' && choice === 'approve';
-// Reviews and rule decisions carry a reason (suggest needs a non-blank one); scope approvals are stored without one.
+// Reviews and rule decisions carry a reason (suggest needs a non-blank one); answers need a non-blank one; scope approvals are stored without one.
 const decisionReasonShape = (kind: string, choice: string, reason?: string) => kind === 'review' ? choice === 'resume' || !!reason?.trim()
   : kind === 'rule.decision' ? reason !== undefined && (choice !== 'suggest' || !!reason.trim())
+  : kind === 'intent.answers' ? !!reason?.trim()
   : kind !== 'scope.approval' || reason === undefined;
 export const decisionEntrySchema = z.object({ seq: z.number().int().min(1), prev: sha256Schema, digest: sha256Schema, at: z.string().datetime({ offset: true }), kind: decisionKindSchema, subject: decisionSubjectSchema, subjectDigest: sha256Schema, choice: decisionChoiceSchema, reason: reviewReasonSchema.optional(), requestId: reviewRequestIdSchema, actor: z.enum(['cli_tty', 'duke_local_operator']) }).strict()
   .refine(e => decisionShape(e.kind, e.choice, e.subject) && decisionReasonShape(e.kind, e.choice, e.reason), { message: 'Decision entry is inconsistent.' });
@@ -148,6 +156,9 @@ const scopeApprovalPrepareSchema = z.object({ kind: z.literal('scope.approval'),
 const ruleDecisionPrepareBaseSchema = z.object({ kind: z.literal('rule.decision'), auditId: auditIdSchema, obligationId: labelSchema, action: z.enum(['approve', 'suggest', 'unresolved']), reason: reviewReasonSchema.optional() }).strict();
 const ruleDecisionReasonRequired = (value: { action: string; reason?: string }) => value.action !== 'suggest' || !!value.reason?.trim();
 const ruleDecisionPrepareSchema = ruleDecisionPrepareBaseSchema.refine(ruleDecisionReasonRequired, { message: 'A reason is required.' });
+const intentAnswerPrepareBaseSchema = z.object({ kind: z.literal('intent.answers'), auditId: auditIdSchema, questionId: questionIdSchema, reason: reviewReasonSchema }).strict();
+const intentAnswerReasonRequired = (value: { reason: string }) => !!value.reason.trim();
+const intentAnswerPrepareSchema = intentAnswerPrepareBaseSchema.refine(intentAnswerReasonRequired, { message: 'A reason is required.' });
 export type DecisionPrepareInput = z.infer<typeof decisionPrepareSchema>;
 export const decisionPrepareSchema = z.union([
   z.object({ kind: z.literal('contract.approval'), projectId: z.string().min(1) }).strict(),
@@ -156,6 +167,7 @@ export const decisionPrepareSchema = z.union([
     .refine(value => value.action === 'resume' || !!value.reason?.trim(), { message: 'A reason is required.' }),
   scopeApprovalPrepareSchema,
   ruleDecisionPrepareSchema,
+  intentAnswerPrepareSchema,
 ]);
 export const decisionCommitSchema = z.object({ requestId: reviewRequestIdSchema, token: z.string().min(16).max(256) }).strict();
 export const decisionReconcileSchema = z.object({ requestId: reviewRequestIdSchema }).strict();
@@ -221,8 +233,13 @@ const scopeSaveResultSchema = z.union([
 ]);
 const auditBackendSchema = z.enum(['codex', 'responses']);
 const costCapSchema = z.number().min(0.5).max(50);
-export const auditStartParamsSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, backend: auditBackendSchema, seconds: z.number().int().min(60).max(3600).optional(), costCap: costCapSchema.optional() }).strict()
-  .refine(value => value.backend === 'responses' || value.costCap === undefined, { message: 'costCap is only valid with the responses backend.' });
+const auditStartBaseSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, seconds: z.number().int().min(60).max(3600).optional() });
+// Run Again inherits backend and costCap from its parent, so it takes neither.
+export const auditStartParamsSchema = z.union([
+  auditStartBaseSchema.extend({ backend: auditBackendSchema, costCap: costCapSchema.optional() }).strict()
+    .refine(value => value.backend === 'responses' || value.costCap === undefined, { message: 'costCap is only valid with the responses backend.' }),
+  auditStartBaseSchema.extend({ againOf: auditIdSchema }).strict(),
+]);
 export const auditLogParamsSchema = z.object({ auditId: auditIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(65536).optional() }).strict();
 export const auditIdParamsSchema = z.object({ auditId: auditIdSchema }).strict();
 export const auditEventsParamsSchema = z.object({ auditId: auditIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(1000).optional() }).strict();
@@ -231,7 +248,7 @@ const auditPhaseSchema = z.enum(['waiting_for_runner', 'preflight', 'snapshot', 
 const auditJobSchema = z.object({ jobId: z.string().min(1), kind: z.string().min(1), role: z.string().min(1), loop: z.string().min(1), item: z.string().min(1), status: z.enum(['queued', 'running', 'succeeded', 'failed', 'retrying', 'stale']), attempt: z.number().int().min(0) }).strict();
 const auditUsageSchema = z.object({ tokens: z.number().int().min(0).nullable(), calls: z.number().int().min(0), failed: z.number().int().min(0), elapsedSeconds: z.number().min(0), limitSeconds: z.number().min(0), spent: z.number().nullable(), cap: z.number().nullable() }).strict();
 const auditExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: z.enum(['time limit', 'plan limit', 'cost cap', 'interrupted', 'failed']).nullable() }).strict();
-const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), backend: auditBackendSchema, costCap: costCapSchema.nullable(), queuePosition: z.number().int().min(1).optional(), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict() }).strict();
+const auditSnapshotSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), seconds: z.number().int().min(60).max(3600), backend: auditBackendSchema, costCap: costCapSchema.nullable(), queuePosition: z.number().int().min(1).optional(), phase: auditPhaseSchema.nullable(), jobs: z.array(auditJobSchema).max(500), usage: auditUsageSchema.nullable(), exit: auditExitSchema.optional(), exitCode: z.number().int().optional(), compositionDigest: sha256Schema.optional(), error: z.string().optional(), logTail: z.string().optional(), approval: z.object({ requestId: reviewRequestIdSchema, entryDigest: sha256Schema, subjectDigest: sha256Schema }).strict(), campaignId: campaignIdSchema, run: z.number().int().min(1), againOf: auditIdSchema.nullable() }).strict();
 const auditSummarySchema = auditSnapshotSchema.omit({ phase: true, jobs: true, usage: true, exit: true, logTail: true });
 const auditEventBase = { seq: z.number().int().min(1), at: datetimeSchema };
 const auditEventSchema = z.discriminatedUnion('type', [
@@ -246,10 +263,35 @@ const auditEventsSchema = z.object({ events: z.array(auditEventSchema).max(1000)
 const auditRuleDecisionSchema = z.object({ status: z.enum(['none', 'approve', 'suggest', 'unresolved']), entry: decisionEntrySchema.optional() }).strict()
   .refine(value => value.entry ? value.entry.kind === 'rule.decision' && value.entry.choice === value.status : value.status === 'none', { message: 'Rule decision status does not match its entry.' });
 const auditRuleSchema = z.object({ obligationId: labelSchema, requirementId: uuidSchema, statement: z.string().min(1), source: z.string().min(1), components: z.array(labelSchema), status: z.enum(['pass', 'violation', 'incomplete']), gaps: z.array(z.record(z.string(), z.unknown())), checks: z.array(z.object({ command: argvSchema, status: z.string().min(1) }).strict()), decision: auditRuleDecisionSchema }).strict();
-const auditResultSchema = z.object({ auditId: auditIdSchema, compositionDigest: sha256Schema, scopeDigest: sha256Schema, sourceRevision: revisionSchema, checkpoint: revisionSchema, exitCode: z.number().int(), rules: z.array(auditRuleSchema) }).strict();
+// An answer names the run it was given on; its entry is the campaign's latest answer to that question.
+const auditAnswerSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('none') }).strict(),
+  z.object({ status: z.literal('answered'), auditId: auditIdSchema, entry: decisionEntrySchema }).strict(),
+]);
+const auditQuestionSchema = z.object({ questionId: questionIdSchema, question: z.string().min(1), source: z.enum(['uncertain_requirement', 'deferral', 'agent']), requirementId: uuidSchema.nullable(), answer: auditAnswerSchema }).strict()
+  .refine(value => value.answer.status === 'none' || (value.answer.entry.kind === 'intent.answers' && value.answer.entry.choice === 'answer'
+    && 'questionId' in value.answer.entry.subject && value.answer.entry.subject.questionId === value.questionId && value.answer.entry.subject.auditId === value.answer.auditId), { message: 'Audit answer does not match its question.' });
+// The H3 fields arrive together or not at all, so the S1 result stays a valid subset.
+const auditResultSchema = z.object({ auditId: auditIdSchema, compositionDigest: sha256Schema, scopeDigest: sha256Schema, sourceRevision: revisionSchema, checkpoint: revisionSchema, exitCode: z.number().int(), rules: z.array(auditRuleSchema), campaignId: campaignIdSchema.optional(), run: z.number().int().min(1).optional(), reportDigest: sha256Schema.optional(), questions: z.array(auditQuestionSchema).optional() }).strict()
+  .refine(value => [value.campaignId, value.run, value.reportDigest, value.questions].every(field => field === undefined) || [value.campaignId, value.run, value.reportDigest, value.questions].every(field => field !== undefined), { message: 'Audit result is missing H3 fields.' });
 export const auditLogPageSchema = z.object({ text: z.string(), next: z.number().int().min(0), size: z.number().int().min(0), done: z.boolean() }).strict().refine(value => value.next <= value.size, { message: 'Log page ends past its size.' });
 export const auditUpdatedSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, status: auditStatusSchema, progressBytes: z.number().int().min(0), logBytes: z.number().int().min(0) }).strict();
 export const auditUpdatedNotificationSchema = z.object({ method: z.literal('audit.updated'), params: auditUpdatedSchema }).strict();
+export const campaignGetParamsSchema = z.object({ campaignId: campaignIdSchema }).strict();
+const campaignRuleSchema = z.object({ obligationId: labelSchema, status: z.enum(['pass', 'violation', 'incomplete']), decision: z.enum(['none', 'approve', 'suggest', 'unresolved']) }).strict();
+// Rules and passed are only set on a completed run; a passed run has only passing rules.
+const campaignRunSchema = z.object({ auditId: auditIdSchema, run: z.number().int().min(1), againOf: auditIdSchema.nullable(), status: auditStatusSchema, exitCode: z.number().int().optional(), passed: z.boolean(), rules: z.array(campaignRuleSchema) }).strict()
+  .refine(run => run.status === 'completed' ? !run.passed || run.rules.every(rule => rule.status === 'pass') : !run.passed && run.rules.length === 0, { message: 'Campaign run does not match its status.' });
+const campaignStopSchema = z.discriminatedUnion('reason', [
+  z.object({ reason: z.literal('all_pass'), detail: z.literal('Every rule passes.') }).strict(),
+  z.object({ reason: z.literal('run_cap'), detail: z.literal('Three runs reached.') }).strict(),
+  z.object({ reason: z.literal('two_cutoffs'), detail: z.literal('Two runs in a row stopped at the time limit.') }).strict(),
+]);
+const campaignAgainSchema = z.object({ allowed: z.boolean(), from: auditIdSchema.nullable(), detail: z.string().min(1).optional(), carries: z.object({ suggestions: z.number().int().min(0), answers: z.number().int().min(0), fasFrom: auditIdSchema.nullable() }).strict().optional() }).strict()
+  .refine(value => value.allowed ? value.from !== null && value.detail === undefined && value.carries !== undefined : value.carries === undefined && (value.detail !== undefined) === (value.from !== null), { message: 'Run Again state is inconsistent.' });
+export const campaignGetResultSchema = z.object({ campaignId: campaignIdSchema, workspaceId: uuidSchema, cap: z.literal(3), runs: z.array(campaignRunSchema), stop: campaignStopSchema.nullable(), again: campaignAgainSchema }).strict()
+  .refine(value => value.stop === null || !value.again.allowed, { message: 'A finished campaign cannot run again.' });
+export type CampaignGetResult = z.infer<typeof campaignGetResultSchema>;
 const queueKindSchema = z.enum(['audit', 'verification', 'autonomy']);
 // A foreign entry (another STATE) shows only its kind, position and running state.
 const queueEntrySchema = z.discriminatedUnion('local', [
@@ -262,6 +304,9 @@ export const queueUpdatedNotificationSchema = z.object({ method: z.literal('queu
 export const bridgeErrorSchema = z.object({ code: z.enum(['invalid_request', 'unsupported', 'not_found', 'conflict', 'stale', 'internal']), message: z.string().min(1), operationId: z.string().min(1).optional(), next: nextActionSchema.optional() }).strict();
 // The runner guard while queued work is live. The error has no operationId.
 export const queueBusyErrorSchema = bridgeErrorSchema.omit({ operationId: true }).extend({ code: z.literal('conflict'), message: z.literal('The runner queue is not empty; wait for queued work to finish before changing the runner') });
+// Run Again refusals: the latest run has an undecided rule, or the campaign has stopped (its message is the stop detail).
+export const againBlockedErrorSchema = bridgeErrorSchema.omit({ operationId: true }).extend({ code: z.literal('conflict'), message: z.string().regex(/^Decide every rule of run [1-9][0-9]* before running again\.$/) });
+export const campaignCapConflictErrorSchema = bridgeErrorSchema.omit({ operationId: true }).extend({ code: z.literal('conflict'), message: z.enum(['Campaign finished: Every rule passes.', 'Campaign finished: Three runs reached.', 'Campaign finished: Two runs in a row stopped at the time limit.']) });
 export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-[A-Za-z0-9_-]{20,200}$/) }).strict();
 const apiKeyLast4Schema = z.string().regex(/^[A-Za-z0-9_-]{4}$/);
 export const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
@@ -272,6 +317,7 @@ export const queueStatusSchema = z.object({ length: z.number().int().min(0) }).s
 export const s1DecisionPrepareParamsSchema = z.union([
   scopeApprovalPrepareSchema.extend({ requestId: reviewRequestIdSchema }),
   ruleDecisionPrepareBaseSchema.extend({ requestId: reviewRequestIdSchema }).refine(ruleDecisionReasonRequired, { message: 'A reason is required.' }),
+  intentAnswerPrepareBaseSchema.extend({ requestId: reviewRequestIdSchema }).refine(intentAnswerReasonRequired, { message: 'A reason is required.' }),
 ]);
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'evidence.inspect') return z.object({run:projectedRun,claims:z.array(z.object({id:z.string(),statement:z.string(),assumptions:z.array(z.string()),locations:z.array(citation).optional(),assurance:projectedAssurance.optional(),checks:z.array(projectedCheck)})),environment:z.object({runner:z.string(),tools:z.record(z.string(),z.string()),platform:z.string().optional(),image:z.string().optional(),image_id:z.string().optional()}),omissions:z.array(z.string())}).parse(value);
@@ -298,6 +344,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'audit.events') return auditEventsSchema.parse(value);
   if (method === 'audit.result') return auditResultSchema.parse(value);
   if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema).max(100) }).strict().parse(value);
+  if (method === 'campaign.get') return campaignGetResultSchema.parse(value);
   if (method === 'audit.log') return auditLogPageSchema.parse(value);
   if (method === 'queue.list') return queueListSchema.parse(value);
   if (method === 'settings.setApiKey') return apiKeySetResultSchema.parse(value);
