@@ -498,12 +498,57 @@ def test_snapshot_copies_listed_files_and_leaves_the_user_repository_untouched(p
     assert result["gaps"] == ["submodule not copied: vendor"]
     assert result["base"] == git(target, "rev-parse", "HEAD").strip()
     assert git(target, "status", "--porcelain") == ""
-    assert git(target, "log", "--format=%an <%ae>") == "Mentat <mentat@localhost>\n"
+    assert git(target, "log", "-1", "--format=%an <%ae>") == "Mentat <mentat@localhost>\n"
     after = (
         git(project, "status", "--porcelain"), git(project, "count-objects", "-v"),
         (project / ".git" / "index").read_bytes(),
     )
     assert after == before
+
+
+def _git_dir_bytes(repo):
+    return {p.relative_to(repo / ".git"): p.read_bytes() for p in (repo / ".git").rglob("*") if p.is_file()}
+
+
+def test_snapshot_commit_is_a_child_of_the_source_head(project, tmp_path):
+    source_head = git(project, "rev-parse", "HEAD").strip()
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(project, target, 1800)
+    assert git(target, "rev-list", "--parents", "-n", "1", "HEAD").split() == [result["base"], source_head]
+
+
+def test_cited_ancestor_of_the_source_head_resolves_in_the_snapshot(project, tmp_path):
+    cited = git(project, "rev-parse", "HEAD").strip()
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    git(target, "cat-file", "-e", f"{cited}:app.py")
+    assert git(target, "show", f"{cited}:app.py") == "print('hi')\n"
+    git(target, "merge-base", "--is-ancestor", cited, "HEAD")
+
+
+def test_checkout_without_commits_still_snapshots_as_a_root_commit(tmp_path):
+    empty = new_repo(tmp_path / "empty")
+    (empty / "app.py").write_text("x = 1\n")
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    result = local_command._snapshot(empty, target, 1800)
+    assert git(target, "rev-list", "--parents", "-n", "1", "HEAD").split() == [result["base"]]
+    assert "app.py" in git(target, "ls-files").split()
+
+
+def test_snapshot_never_writes_to_the_source_repository(project, tmp_path):
+    (project / "app.py").write_text("print('bye')\n")
+    git(project, "commit", "-qam", "second")
+    (project / "new.txt").write_text("untracked\n")
+    before = _git_dir_bytes(project)
+    target = tmp_path.resolve() / "snap"
+    target.mkdir(mode=0o700)
+    local_command._snapshot(project, target, 1800)
+    assert _git_dir_bytes(project) == before
 
 
 def test_paths_reached_through_a_symlinked_directory_are_not_read(project, tmp_path):

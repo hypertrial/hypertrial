@@ -165,8 +165,10 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
             tracked[os.fsdecode(raw)] = None
             if meta.startswith(b"160000 "):
                 gitlinks.add(os.fsdecode(raw))
-    committed = {os.fsdecode(raw) for raw in
-                 _git(source, "ls-tree", "-r", "-z", "--name-only", "HEAD", env=env).split(b"\0") if raw}
+    committed: set[str] = set()
+    if _head(source):
+        committed = {os.fsdecode(raw) for raw in
+                     _git(source, "ls-tree", "-r", "-z", "--name-only", "HEAD", env=env).split(b"\0") if raw}
     untracked = [os.fsdecode(raw) for raw in
                  _git(source, "ls-files", "-z", "--others", "--exclude-standard", env=env).split(b"\0") if raw]
     if len(tracked) + len(untracked) > _MAX_CAPTURE_ENTRIES:
@@ -239,11 +241,19 @@ def _identity(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _head(source: Path) -> bytes:
+    """HEAD's commit id, or b"" when the checkout has no commits yet."""
+    try:
+        return _git(source, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", env=gitio.git_env())
+    except ValueError:  # HEAD names no commit yet
+        return b""
+
+
 def _checkout_identity(source: Path) -> tuple:
     env = gitio.git_env()
-    commands = (("rev-parse", "HEAD"), ("status", "--porcelain", "-z", "--untracked-files=all"),
+    commands = (("status", "--porcelain", "-z", "--untracked-files=all"),
                 ("ls-files", "-z", "-s"), ("ls-files", "-z", "--others", "--exclude-standard"))
-    return tuple(_git(source, *command, env=env) for command in commands)
+    return (_head(source), *(_git(source, *command, env=env) for command in commands))
 
 
 def _file_identities(source: Path, listing: tuple) -> dict:
@@ -265,7 +275,7 @@ def _file_identities(source: Path, listing: tuple) -> dict:
 
 
 def _snapshot(source: Path, target: Path, seconds: int) -> dict:
-    """Commit a private copy of the working tree in target and return its base and check plan."""
+    """Commit a private copy of the working tree in target, parented on the checkout's HEAD; return its base and check plan."""
     before = _checkout_identity(source)
     identities = _file_identities(source, before)
     gaps, files, size = _copy_listed(source, target)
@@ -276,6 +286,11 @@ def _snapshot(source: Path, target: Path, seconds: int) -> dict:
     if mentat.is_symlink() or (mentat.exists() and not mentat.is_dir()):
         raise ValueError(".mentat must be a real directory in the repository, not a link or a file")
     _git(target, "-c", "init.templateDir=", "init", "-q", env=_snapshot_env())
+    head = before[0].decode().strip()
+    if head:  # objects are copied, never shared, so the source is never written and cited ancestors resolve here
+        _git(target, *_SNAPSHOT_FLAGS, "fetch", "--no-tags", "--quiet", str(source), head,
+             env={**_snapshot_env(), "GIT_ALLOW_PROTOCOL": "file"})
+        _git(target, "update-ref", "HEAD", head, env=_snapshot_env())
     path = target / _CONFIG
     if os.path.lexists(path):
         if path.is_symlink() or not path.is_file():
