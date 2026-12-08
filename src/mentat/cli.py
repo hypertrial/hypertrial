@@ -37,7 +37,7 @@ from .command import emit, finish, operator_confirm, visible_text
 from .decision import approval as _approval
 from .decision import saved_run as _saved_run
 from .decision import scope as _scope
-from .project import Project, load_project, snapshot
+from .project import Project, load_project
 from .project_formal import run_formal, tool_info
 from .runner import run_behavior, runner_info
 from .showcases.polaris.cli import app as polaris_app
@@ -428,6 +428,18 @@ def approve_spec(
         _error(exc, False)
 
 
+@proof_app.command("build-image")
+def build_proof_image(ctx: typer.Context, output_json: JsonOutput = False) -> None:
+    """Build the Mentat Lean image. Network is used only by this build."""
+    from .bridge import Bridge
+
+    def build() -> dict:
+        with Bridge(ctx.obj["state"]).runner_change():
+            return service.lean_image_build()
+
+    _show(output_json, build)
+
+
 @proof_app.command("prepare")
 def prepare_proof(
     ctx: typer.Context,
@@ -442,19 +454,9 @@ def prepare_proof(
     output_json: JsonOutput = False,
 ) -> None:
     """Freeze approved targets and create separate editable source tasks."""
-    from . import proof
-
     try:
-        project = load_project(repo, base)
-        state = _state(ctx, project)
-        result = proof.prepare(
-            state,
-            project,
-            snapshot(project.root, rev),
-            _approval(state, project),
-            output,
-            targets=target,
-        )
+        with queue_turn("proof", "mentat proof prepare", evidence.resolve_state(ctx.obj["state"]), str(repo.resolve())):
+            result = service.proof_prepare(ctx.obj["state"], repo, base, rev, str(output.resolve()), targets=target)
         finish(result, output_json)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
@@ -468,13 +470,30 @@ def check_proof(
     output_json: JsonOutput = False,
 ) -> None:
     """Snapshot source submissions and record an independently checked attempt."""
-    from . import proof
-
     try:
-        state = evidence.state_directory(ctx.obj["state"], create=False)
-        finish(proof.check(state, campaign_id, submission), output_json)
+        with queue_turn("proof", "mentat proof check", evidence.resolve_state(ctx.obj["state"]), str(submission.resolve())):
+            result = service.proof_check(ctx.obj["state"], campaign_id, str(submission.resolve()))
+        finish(result, output_json)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
+
+
+@proof_app.command("get")
+def get_proof(ctx: typer.Context, campaign_id: str, output_json: JsonOutput = False) -> None:
+    """Show a proof campaign: its targets, latest attempts, usage and checker."""
+    _show(output_json, lambda: service.proof_get(ctx.obj["state"], campaign_id))
+
+
+@proof_app.command("list")
+def list_proofs(
+    ctx: typer.Context,
+    repo: Repo,
+    base: Annotated[str | None, typer.Option(help="Full commit ID containing the approved contract.")] = None,
+    rev: Annotated[str | None, typer.Option(help="Full candidate commit ID.")] = None,
+    output_json: JsonOutput = False,
+) -> None:
+    """List the proof campaigns of a repository, optionally narrowed to a base or candidate."""
+    _show(output_json, lambda: service.proof_list(ctx.obj["state"], repo, base, rev))
 
 
 @app.command()

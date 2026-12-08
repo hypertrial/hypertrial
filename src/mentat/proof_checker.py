@@ -14,6 +14,8 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 
 from . import colima
@@ -36,6 +38,18 @@ _INCOMPLETE = "Protected proof checker could not complete"
 _CLEANUP = "Protected proof checker cleanup did not complete"
 # Runs as sh -c _STEP mentat-step <argv>; each declared output is appended as a file name. Only the returned tar is read.
 _STEP = 'tar -x -o -f - -C /work || exit 125; "$@" >out 2>err; echo $? >code; tar -cf - code out err'
+OPERATION_LABEL = "org.hypertrial.mentat.proof_operation"  # names the proof operation whose step containers these are
+# The proof operation running on this thread: its ID labels each step container, and its checkpoint is run before each step.
+_OPERATION = ContextVar("proof_operation", default=None)
+
+
+@contextmanager
+def operation_scope(operation_id, checkpoint):
+    token = _OPERATION.set((operation_id, checkpoint))
+    try:
+        yield
+    finally:
+        _OPERATION.reset(token)
 
 
 class _Rejected(Exception):
@@ -115,6 +129,11 @@ def _step(image_id, argv, inputs, outputs, deadline):
     `outputs` maps each file the step may return to its size cap. A timeout, a cancel or a refused reply
     removes the container by name before the step is reported incomplete.
     """
+    labels = {LABEL: uuid4().hex, OWNER_LABEL: str(os.getpid())}
+    current = _OPERATION.get()
+    if current is not None:
+        current[1]()  # raises once the operation is cancelled, before any container starts
+        labels[OPERATION_LABEL] = current[0]
     context = local_context()
     name = "mentat-proof-" + uuid4().hex
     remaining = deadline - time.monotonic()
@@ -127,7 +146,7 @@ def _step(image_id, argv, inputs, outputs, deadline):
         try:
             code, stream, _ = docker(
                 context, "run", "--rm", "-i", "--name", name,
-                *isolation_flags(_LIMITS, {LABEL: uuid4().hex, OWNER_LABEL: str(os.getpid())}),
+                *isolation_flags(_LIMITS, labels),
                 "--read-only",
                 "--tmpfs", "/work:rw,exec,nosuid,nodev,size=384m,mode=1777",
                 "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
