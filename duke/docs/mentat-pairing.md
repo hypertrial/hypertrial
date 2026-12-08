@@ -2,13 +2,11 @@
 
 ## Current pin
 
-Duke and Mentat are one repository, so they always pair with the same commit. Development runs the in-tree Mentat build, `.venv/bin/mentat` at the repository root, created by `uv sync --locked`. Duke expects the identity that build reports from `mentat --version --json`: `{version, packageDigest, codex}`. Nothing is committed to record the pair, and nothing is re-pinned. A change to `src/mentat` changes the expected identity with the code.
+Duke and Mentat are one repository, so they always pair with the same commit. Duke runs the in-tree Mentat build: `.venv/bin/mentat` at the repository root, created by `uv sync --locked`, in development, and `<root>/env/<pairSha>/src/.venv/bin/mentat` when installed by `scripts/install` (`<root>` is `~/Library/Application Support/Hypertrial`). Duke expects the identity that build reports from `mentat --version --json`: `{version, packageDigest, codex}`. Nothing is committed to record the pair, and nothing is re-pinned. A change to `src/mentat` changes the expected identity with the code.
 
-Duke compares the expected identity with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The readiness probe checks `MENTAT_BIN`'s own identity before it runs `doctor`. `MENTAT_BIN` may name another executable, but it must report the same identity. If the in-tree build is missing, Duke stops and asks for `uv sync --locked` at the repository root.
+Duke compares the expected identity with the bridge's `initialize` response on every connect and calls no operational method on a mismatch. The readiness probe checks the in-tree executable's identity before it runs `doctor`. If the in-tree build is missing, Duke stops and asks for `uv sync --locked` at the repository root.
 
-In a source checkout the in-tree build always wins. A release identity is used only where no in-tree build exists, and the two must agree where both exist. The Docker integration test runs only with `DUKE_DOCKER_TESTS=1`, as root `scripts/verify-docker` sets it.
-
-A release gets its identity from the release manifest. `scripts/release-pair.mjs` reads it from the Mentat wheel built from the same commit and requires it to equal the in-tree build of that checkout. `scripts/duke-local.mjs` passes it to the server as `DUKE_MENTAT_IDENTITY`, and the server refuses any bridge that reports another build. `pnpm smoke` runs the in-tree build with no further setup. The Mentat integration test runs only with `DUKE_DOCKER_TESTS=1`, as root `scripts/verify-docker` sets it.
+The installed pair is `<root>/env/<pairSha>/src`, an in-tree build from `git archive` of that commit, so the identity check needs no separate artifact. `pnpm smoke` runs the in-tree build with no further setup. The Mentat integration test runs only with `DUKE_DOCKER_TESTS=1`, as root `scripts/verify-docker` sets it.
 
 > Historical record. The Codex CLI 0.153.4 entries below were the runtime for this pair. The Codex version is now the one the Mentat build reports (see the [README](../README.md#source-setup)). The records below are unchanged.
 

@@ -33,7 +33,7 @@ describe('Mentat identity', () => {
   it('names the next step when the in-tree build is missing', () => {
     expect(() => expectedMentatPin(absent)).toThrow(/uv sync --locked/);
   });
-  it.skipIf(!hasTree)('expects the in-tree build when no release identity is set', () => {
+  it.skipIf(!hasTree)('expects the in-tree build', () => {
     expect(expectedMentatPin()).toEqual(mentatIdentity(inTreeMentat));
   });
   it.skipIf(!hasTree)('checks a Mentat executable against the expected build before Duke runs it', () => {
