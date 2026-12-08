@@ -726,7 +726,7 @@ STATE/audits/<aid>/reviewed/<sha256>          carried bytes, named by their sha2
 - `intent.md` is not read. Answers, messages and retained questions come from the owner context. Messages carry the origin "from Mentat's decision journal".
 - The overlay is written into the private snapshot after the copy. Overlay paths must match the manifest grammar above, and `.mentat/workspace.json` is refused. The copy is never changed. The source check still applies, so an overlay cannot change an approved obligation source.
 - The Coordinator receives `owner_feedback`. Each text is 1 to 2000 characters, and each key must be an obligation ID in the scope. Each obligation with feedback gets an `owner_feedback` field in its source context, and the prompt says the feedback does not change approved statements.
-- The child records an `owner_context` event in its run's state event store, with `feedback` and the answered question IDs. This is internal and is not a `progress.jsonl` event.
+- The Coordinator records an `owner_context` event in its run's state event store, with `feedback`. This is internal and is not a `progress.jsonl` event. The answers the run saw are recorded in `owner-context.json`, which the receipt binds through `ownerContextDigest`.
 - Without `owner`, behaviour is unchanged. Bare `mentat` still reads `intent.md`.
 
 ### Methods (H3)

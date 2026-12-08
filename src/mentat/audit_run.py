@@ -20,7 +20,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import canonical, evidence, local_command, reaper, runqueue, scope, workspace
+from . import canonical, evidence, gitio, local_command, reaper, runqueue, scope, workspace
 from .autonomy_runtime import Cancellable
 
 AUDIT_ID = re.compile(r"[a-f0-9]{32}")
@@ -34,9 +34,14 @@ _FINAL = frozenset({"usage", "exit"})
 _LOGGED = frozenset({"phase", "job", "queue"})  # the events that also get a run.log line
 _LOG_BYTES = 65536
 _SUMMARY = ("auditId", "workspaceId", "status", "createdAt", "startedAt", "finishedAt", "seconds", "exitCode",
-            "compositionDigest", "error", "approval", "backend", "costCap")
+            "compositionDigest", "error", "approval", "backend", "costCap", "campaignId", "run", "againOf")
 _JOB_STATUS = {"job_claimed": "running", "job_retry_limit": "failed", "source_epoch_stale": "stale"}
 _TAIL_BYTES = 4096
+OWNER_MISMATCH = "Owner context does not match its receipt"
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+# A carried reviewed file: the FAS and the capability specs it cites (the notes_path grammar). local_command checks the overlay too.
+_CARRIED = re.compile(r"\.mentat/fas\.json|openspec/specs/[^/]+/spec\.md")
+_CARRY_FILES, _CARRY_BYTES = 32, 1 << 20
 
 
 def run_directory(state: Path, copy: str | Path, aid: str) -> Path:
@@ -292,10 +297,16 @@ def result(state: Path, aid: str) -> dict:
     if canonical.digest(scope_raw) != report["scope_digest"]:
         raise workspace.WorkspaceError("internal", "The run's approved scope does not match its composition")
     statements = {item["id"]: item["statement"] for item in canonical.decode_json(scope_raw, limit=None)["obligations"]}
+    questions = canonical.decode_json((run / "report.json").read_bytes(), limit=None)
     return {
-        "auditId": aid, "compositionDigest": canonical.digest(raw), "scopeDigest": report["scope_digest"],
+        "auditId": aid, "campaignId": receipt["campaignId"], "run": receipt["run"],
+        "compositionDigest": canonical.digest(raw), "scopeDigest": report["scope_digest"],
         "sourceRevision": report["source_revision"], "checkpoint": report["checkpoint"],
         "exitCode": receipt.get("exitCode"),
+        "reportDigest": canonical.digest((json.dumps(questions, indent=2, sort_keys=True) + "\n").encode()),
+        # The service adds each question's answer from the campaign's intent.answers, as it adds each rule's decision.
+        "questions": [{"questionId": item["id"], "question": item["question"], "source": item["source"],
+                       "requirementId": item["requirement_id"]} for item in questions["questions"]],
         "rules": [{"obligationId": item["id"], "requirementId": item["requirement_id"],
                    "statement": statements[item["id"]], "source": item["source"], "components": item["components"],
                    "status": item["status"], "gaps": item["gaps"], "checks": item["checks"]}
@@ -438,27 +449,91 @@ def _start(receipt: dict):
     receipt.update(status="running", startedAt=evidence.now())
 
 
-def _audit(state: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
-    """Check the approved scope, run the audit and return its outcome as (status, exit code, receipt fields)."""
+def _owner_context(state: Path, path: Path, receipt: dict) -> local_command.OwnerContext | None:
+    """The owner context the service wrote before the spawn, with the carried files it names. None when the file or any
+    carried file does not have the digest it is named by, so the run is refused before any model call."""
+    try:
+        raw = (path / "owner-context.json").read_bytes()
+        if canonical.digest(raw) != receipt["ownerContextDigest"]:
+            return None
+        context = canonical.decode_json(raw, limit=None)
+        overlay = {}
+        if context["carried"] is not None:
+            source = _directory(state, context["carried"]["fromAudit"]) / "reviewed"
+            for item in context["carried"]["files"]:
+                if _CARRIED.fullmatch(item["path"]) is None or _SHA256.fullmatch(item["sha256"]) is None:
+                    return None
+                content = (source / item["sha256"]).read_bytes()
+                if canonical.digest(content) != item["sha256"]:
+                    return None
+                overlay[item["path"]] = content
+        return local_command.OwnerContext(
+            feedback={item["obligationId"]: (item["feedback"],) for item in context["suggestions"]},
+            answers=[{"questionId": item["questionId"], "question": item["question"], "answer": item["answer"]}
+                     for item in context["answers"]],
+            overlay=overlay,
+        )
+    except (OSError, KeyError, TypeError, ValueError, workspace.WorkspaceError):
+        return None
+
+
+def _carry(path: Path, repo: Path, checkpoint: str) -> bool:
+    """Copy the checkpoint's FAS and the specs it cites into reviewed/, each named by its sha256, then the manifest. A
+    refusal writes nothing and returns False; the run's status does not change."""
+    try:
+        fas = canonical.decode_json(gitio.read_file(repo, checkpoint, ".mentat/fas.json"))
+        names = {".mentat/fas.json", *(item["spec_path"] for item in [*fas["requirements"], *fas["claims"]]
+                                       if "spec_path" in item)}
+        if len(names) > _CARRY_FILES or any(_CARRIED.fullmatch(name) is None for name in names):
+            return False
+        files = {name: gitio.read_file(repo, checkpoint, name) for name in sorted(names)}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return False
+    if any(len(content) > _CARRY_BYTES for content in files.values()):
+        return False
+    entries = [{"path": name, "sha256": canonical.digest(content), "bytes": len(content)}
+               for name, content in files.items()]
+    directory = path / "reviewed"
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        for entry in entries:
+            evidence.write_record(directory / entry["sha256"], files[entry["path"]])
+        evidence.write_record(directory / "manifest.json",
+                              canonical.json_bytes({"version": 1, "checkpoint": checkpoint, "files": entries}))
+    except OSError:
+        return False
+    return True
+
+
+def _audit(state: Path, path: Path, receipt: dict, progress: _Progress) -> tuple[str, int, dict]:
+    """Check the approved scope and the owner context, run the audit and return its outcome as (status, exit code,
+    receipt fields)."""
     try:
         current = scope.approval_subject(state, receipt["workspaceId"])
     except ValueError:
         current = None
     if current != receipt["subject"]:
         return "failed", 2, {"error": SCOPE_CHANGED}
+    owner = _owner_context(state, path, receipt)
+    if owner is None:
+        return "failed", 2, {"error": OWNER_MISMATCH}
     aid = receipt["auditId"]
     code = local_command.run(
         state, cost_cap=receipt["costCap"], seconds=receipt["seconds"], backend=receipt["backend"],
         audit_scope=state / "workspaces" / receipt["workspaceId"] / "scope.json", run_id=f"audit-{aid}",
-        progress=progress,
+        progress=progress, owner=owner,
     )
     run = run_directory(state, receipt["copy"], aid)
     if code == 130:
         return "canceled", 130, {}
     if code in (0, 3) and (run / "composition.json").is_file():
         raw = (run / "composition.json").read_bytes()
-        if canonical.decode_json(raw, limit=None)["scope_digest"] == receipt["subject"]["scopeDigest"]:
-            return "completed", code, {"compositionDigest": canonical.digest(raw), "runDir": str(run)}
+        composition = canonical.decode_json(raw, limit=None)
+        if composition["scope_digest"] == receipt["subject"]["scopeDigest"]:
+            fields = {"compositionDigest": canonical.digest(raw), "runDir": str(run)}
+            if composition["checkpoint"] is not None:  # carried now, before pruning can remove the run's repository
+                fields["reviewed"] = _carry(path, run / "repo", composition["checkpoint"])
+            return "completed", code, fields
         return "failed", 2, {"error": "Composition does not match the approved scope"}
     return "failed", 2, {"error": "The audit did not complete; see the run log"}
 
@@ -491,7 +566,7 @@ def _execute(state: Path, path: Path, receipt: dict, progress: _Progress, runner
         return "canceled", 130, {}
     if _update(path, _start)["status"] != "running":
         return "canceled", 130, {}
-    return _audit(state, receipt, progress)
+    return _audit(state, path, receipt, progress)
 
 
 def _settle(status: str, code: int, fields: dict):

@@ -1,18 +1,22 @@
 """A stand-in audit child for tests: audit_run.main with the model run and the scope check replaced.
 
 Run as `python -I tests/audit_child_stub.py --state STATE --owner-fd N auditId`, with MENTAT_STUB_MODE set to:
-complete (exit 0 and a composition), plan (exit 3, the ChatGPT plan-limit reason), cap (exit 3, the cost-cap reason),
-time (exit 3 with no reason, the time limit), fail (exit 2), hang (wait until SIGINT, then exit 130) or late (complete,
-with a SIGINT sent during the final writes, which the child must ignore). Late also records in state/settle-free whether
-the queue's runner.lock was free when the final receipt was written; it must not be.
+complete (exit 0 and a composition, with a checkpoint whose FAS cites a committed spec), plan (exit 3, the ChatGPT
+plan-limit reason), cap (exit 3, the cost-cap reason), time (exit 3 with no reason, the time limit), fail (exit 2),
+hang (wait until SIGINT, then exit 130), late (complete, with a SIGINT sent during the final writes, which the child must
+ignore), unreviewed (complete, but the FAS cites a spec the checkpoint does not have), badpath (complete, but the FAS cites
+a path that is not an OpenSpec capability spec) or nocheckpoint (complete, with a null checkpoint). Late also records in
+state/settle-free whether the queue's runner.lock was free when the final receipt was written; it must not be.
 hang also starts a grandchild process group and records its pid in STATE/<auditId>.grandchild. A SIGINT kills it; a
 SIGKILL leaves it for the reaper.
+Every run records the owner context local_command received in STATE/<auditId>.owner.
 MENTAT_STUB_EDITED makes the scope check report a changed subject. MENTAT_STUB_SIGNALS names a file that gets a line per
 SIGINT.
 Nothing here calls a model, Docker or Codex; the job events come from a scripted store.
 """
 
 import fcntl
+import json
 import os
 import signal
 import subprocess
@@ -24,10 +28,13 @@ from mentat import audit_run, autonomy_runtime, canonical, local_command, runque
 
 REQUIREMENT = "82abed55-c424-4fd7-a0d2-3962cdb773df"
 STATEMENT = "Each order's accepted quantity equals its filled, cancelled and remaining quantity."
+SPEC = "openspec/specs/engine/spec.md"
 # The approved manifest bytes the run writes as audit-scope.json; the composition's scope_digest is their digest.
 SCOPE = canonical.json_bytes({"obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT,
                                               "statement": STATEMENT}]})
 SCOPE_DIGEST = canonical.digest(SCOPE)
+REPORT = json.loads(Path(__file__).with_name("fixtures").joinpath("duke-bridge-v2.json").read_text())["examples"][
+    "auditReportExample"]
 PLAN_LIMIT = "ChatGPT plan usage or rate limit reached"
 REASONS = {"plan": PLAN_LIMIT, "cap": "cost cap reached"}
 JOB_EVENTS = [
@@ -69,11 +76,35 @@ class _Meter:
         return {"cap": self._cap, "spent": 0.25, "tokens": None, **counts}
 
 
-def _composition(state: Path, aid: str, approved: bytes) -> Path:
+def _commit(repo: Path, files: dict[str, bytes]) -> str:
+    """A repository with one commit holding files; returns the commit."""
+    for name, content in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_bytes(content)
+    git = ["git", "-C", str(repo), "-c", "user.name=Mentat", "-c", "user.email=mentat@localhost"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A", "-f"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "checkpoint"], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _checkpoint(run: Path, mode: str) -> str:
+    """The run's snapshot repository, committed with the FAS at the checkpoint and the spec it cites (unless the mode
+    leaves that spec out, or cites a path outside the grammar)."""
+    spec = "src/engine.py" if mode == "badpath" else SPEC
+    fas = {"schema_version": 1, "requirements": [{"id": REQUIREMENT, "spec_path": spec}], "claims": [], "surfaces": []}
+    files = {".mentat/fas.json": canonical.json_bytes(fas)}
+    if mode not in ("unreviewed", "badpath"):
+        files[SPEC] = b"# Engine\n"
+    return _commit(run / "repo", files)
+
+
+def _composition(state: Path, aid: str, approved: bytes, mode: str) -> Path:
     run = audit_run.run_directory(state, Path.cwd(), aid)
     run.mkdir(parents=True, exist_ok=True)
     (run / "audit-scope.json").write_bytes(approved)
-    report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": "e" * 40, "checkpoint": "a" * 40,
+    checkpoint = None if mode == "nocheckpoint" else _checkpoint(run, mode)
+    report = {"version": 1, "source_revision": "a" * 40, "snapshot_revision": "e" * 40, "checkpoint": checkpoint,
               "scope_digest": canonical.digest(approved), "check_plan_digest": "f" * 64, "selection": "scoped",
               "obligations": [{"id": "XCHG-002", "requirement_id": REQUIREMENT, "source": "docs/contract.md",
                                "components": ["engine"], "depends_on": [], "assumptions": [],
@@ -81,6 +112,7 @@ def _composition(state: Path, aid: str, approved: bytes) -> Path:
                                            "status": "violation"}],
                                "evidence_id": None, "status": "violation", "gaps": []}]}
     (run / "composition.json").write_bytes(canonical.json_bytes(report))
+    (run / "report.json").write_bytes((json.dumps(REPORT, indent=2, sort_keys=True) + "\n").encode())
     return run
 
 
@@ -97,7 +129,7 @@ def _hang(state: Path, aid: str) -> None:
         autonomy_runtime.Cancellable.tracker(f"-{grandchild.pid}")
 
 
-def _run(state, *, run_id, progress, audit_scope=None, backend="codex", cost_cap=None, **_):
+def _run(state, *, run_id, progress, audit_scope=None, backend="codex", cost_cap=None, owner=None, **_):
     """local_command.run's contract: preflight, snapshot, session, attach, report, and exit 130 on an interrupt."""
     aid = run_id.removeprefix("audit-")
     mode = os.environ.get("MENTAT_STUB_MODE", "complete")
@@ -106,6 +138,11 @@ def _run(state, *, run_id, progress, audit_scope=None, backend="codex", cost_cap
     progress.phase("preflight")
     progress.phase("snapshot")
     progress.phase("session")
+    if owner is not None:  # what local_command was handed, for the tests
+        recorded = {"feedback": {key: list(value) for key, value in owner.feedback.items()},
+                    "answers": list(owner.answers),
+                    "overlay": {name: canonical.digest(content) for name, content in owner.overlay.items()}}
+        (state / f"{aid}.owner").write_bytes(canonical.json_bytes(recorded))
     meter = _Meter(backend, cost_cap, REASONS.get(mode))
     progress.attach(_Store(), meter)
     try:
@@ -117,7 +154,8 @@ def _run(state, *, run_id, progress, audit_scope=None, backend="codex", cost_cap
         return 2
     progress.phase("report")
     # Like local_command, the run keeps the exact approved scope bytes it was given.
-    run = _composition(state, aid, Path(audit_scope).read_bytes() if audit_scope and Path(audit_scope).exists() else SCOPE)
+    run = _composition(state, aid, Path(audit_scope).read_bytes() if audit_scope and Path(audit_scope).exists() else SCOPE,
+                       mode)
     (run / "cost.json").write_bytes(canonical.json_bytes(meter.report()))
     return 3 if mode in ("plan", "cap", "time") else 0
 
