@@ -21,6 +21,7 @@ from . import (
     evidence,
     evidence_projection,
     image,
+    proof,
     proof_checker,
     reaper,
     runqueue,
@@ -133,6 +134,7 @@ def _sync_cancel(directory):
 _RUNNER_KINDS = ("runner.start", "runner.image.build", "proof.image.build", "workspace.create", "scope.draft", "scope.dryRun")
 _QUEUED_KINDS = ("verification", "proof.prepare", "proof.check")  # these take a runner queue turn
 _PROOF_KINDS = ("proof.prepare", "proof.check")  # their Lean step containers carry the operation label
+_LABELLED_KINDS = (*_PROOF_KINDS, "verification")  # a verification's rechecks run Lean steps under the same label
 
 
 class BridgeConflict(ValueError):
@@ -408,6 +410,14 @@ class Bridge:
             yield
 
     @contextmanager
+    def proof_reservation(self):
+        """Held while a CLI proof ticket is enqueued, as a bridge proof start holds it: refuses while a runner operation runs."""
+        state = self.state_directory()
+        with _reserved(state):
+            self.ensure_no_runner_operation(state)
+            yield
+
+    @contextmanager
     def audit_guard(self):
         """Entered by audit.start for its preflight and reservation: refuses while a runner-kind operation runs.
 
@@ -496,12 +506,15 @@ class Bridge:
             if out.exists():
                 raise ValueError("out must not exist")
             decision.approval(prepared_state, project)  # refused before any operation exists
+            targets = _targets(params)
+            proof.prepare_refusals(prepared_state, project, out, targets)
             return None, {"kind": kind, "state": str(prepared_state), "repo": str(project.root), "base": project.base,
                           "revision": verify_revision(project.root, _string(params, "revision", maximum=64)),
-                          "out": str(out), "targets": _targets(params)}
+                          "out": str(out), "targets": targets}
         if kind == "proof.check":
-            return None, {"kind": kind, "state": str(state), "campaignId": _string(params, "campaignId", maximum=64),
-                          "submission": str(_path(params, "submission"))}
+            campaign_id, submission = _string(params, "campaignId", maximum=64), _path(params, "submission")
+            service.proof_check_refusals(state, campaign_id, str(submission))  # refused before any operation exists
+            return None, {"kind": kind, "state": str(state), "campaignId": campaign_id, "submission": str(submission)}
         repo = _path(params, "repo")
         revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
         return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
@@ -572,7 +585,7 @@ class Bridge:
 
         def checkpoint():
             if (directory / "cancel").exists():
-                raise InterruptedError("Verification cancellation requested")
+                raise proof_checker.Cancelled("Verification cancellation requested")
 
         def approval(current_state, project):
             checkpoint()
@@ -627,13 +640,14 @@ class Bridge:
                     guard = reaper.start(os.getpid())  # if the bridge dies, the reaper ends this verification's grandchildren
                     Cancellable.tracker = guard.track
                     try:
-                        record = verification.verify(
-                            Path(scope["repo"]), scope["base"], scope["revision"], scope["proofCampaigns"],
-                            state_root=state, read_approval=approval,
-                            scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
-                            runner_info=checked(runner_info), run_behavior=checked(run_behavior),
-                            checkpoint=checkpoint,
-                        )
+                        with proof_checker.operation_scope(receipt["operationId"], checkpoint):
+                            record = verification.verify(
+                                Path(scope["repo"]), scope["base"], scope["revision"], scope["proofCampaigns"],
+                                state_root=state, read_approval=approval,
+                                scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
+                                runner_info=checked(runner_info), run_behavior=checked(run_behavior),
+                                checkpoint=checkpoint,
+                            )
                     finally:
                         Cancellable.tracker = None
                         guard.finish()  # a clean exit, as audit_run: the reaper kills nothing and removes no containers
@@ -644,7 +658,7 @@ class Bridge:
                 outcome = {"status": "completed", "runId": run_id}
         except runqueue.Canceled as exc:  # cancelled before it ran: nothing started, so nothing is left running
             outcome = {"status": "canceled", "error": str(exc)}
-        except Exception as exc:
+        except (Exception, proof_checker.Cancelled) as exc:  # a cancel is a failure whose receipt reads incomplete
             outcome = {"status": "failed", "error": (str(exc) or "Operation failed")[:1000]}
             next_action = getattr(exc, "next", None)
             if next_action in colima.NEXT_ACTIONS:
@@ -690,7 +704,7 @@ class Bridge:
                     else:
                         os.close(fd)
                     _sync_cancel(directory)
-                    if snapshot.get("kind") in _PROOF_KINDS:
+                    if snapshot.get("kind") in _LABELLED_KINDS:
                         _kill_proof_steps(operation_id)
                     snapshot["status"] = "cancel_requested"
                     if not self.closing:

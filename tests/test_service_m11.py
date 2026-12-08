@@ -233,6 +233,43 @@ def test_list_refuses_a_directory_that_is_not_a_repository(approved):
     assert refused.value.code == "invalid_request"
 
 
+def test_list_of_a_state_without_campaigns_is_empty(approved):
+    assert service.proof_list(approved.tmp / "fresh-state", approved.repo) == {"campaigns": []}
+
+
+def test_a_cancel_during_an_attempt_charges_its_120_seconds_and_starts_no_other_target(approved, monkeypatch):  # noqa: F811
+    campaign = _prepare(approved, approved.tmp / "task")["campaign_id"]
+    seen = []
+
+    def cancelled_during_the_step(approved_source, solution, **kwargs):
+        seen.append(kwargs["theorem"])
+        raise proof_checker.Cancelled("Verification cancellation requested")
+
+    monkeypatch.setattr(proof_checker, "check_submission", cancelled_during_the_step)
+    with pytest.raises(proof_checker.Cancelled):
+        service.proof_check(approved.state, campaign, str(_submission(approved.tmp, *TARGETS)))
+    assert len(seen) == 1
+    summary = service.proof_get(approved.state, campaign)
+    assert summary["usage"]["seconds"] == 120
+    assert [item["latest"]["status"] for item in summary["targets"] if item["latest"]] == ["incomplete"]
+
+
+def test_a_cancel_between_targets_starts_no_further_target(approved, monkeypatch):  # noqa: F811
+    campaign = _prepare(approved, approved.tmp / "task")["campaign_id"]
+    checkpoints = []
+
+    def cancelled_after_the_first_target():
+        checkpoints.append(None)
+        if len(checkpoints) > 1:
+            raise proof_checker.Cancelled("Verification cancellation requested")
+
+    with proof_checker.operation_scope("check-1", cancelled_after_the_first_target):
+        with pytest.raises(proof_checker.Cancelled):
+            service.proof_check(approved.state, campaign, str(_submission(approved.tmp, *TARGETS)))
+    summary = service.proof_get(approved.state, campaign)
+    assert sum(item["rounds"] for item in summary["targets"]) == 1
+
+
 def test_proof_campaign_ids_are_one_to_eight_distinct_campaigns():
     eight = [f"{number:032x}" for number in range(8)]
     assert service.proof_campaign_ids(None) is None

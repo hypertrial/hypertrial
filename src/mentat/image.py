@@ -122,8 +122,8 @@ def resolve_revision(repo: Path, revision: str | None = None) -> str:
     return gitio.verify_revision(repo, git(repo, "rev-parse", "--verify", (revision or "HEAD") + "^{commit}"))
 
 
-def _docker_build(context_tar: bytes, dockerfile: str, digest: str, tag: str | None) -> tuple[str, str, str]:
-    """Build a USTAR context with the flags every Mentat image shares; return the Docker context, image ID and log tail."""
+def _docker_build(context_tar: bytes, dockerfile: str, digest: str) -> tuple[str, str, str]:
+    """Build an untagged image from a USTAR context with the flags every Mentat image shares; return the Docker context, image ID and log tail."""
     docker_context = local_context()
     with tempfile.TemporaryDirectory(prefix="mentat-image-") as temp:
         iidfile = Path(temp) / "image-id"
@@ -141,7 +141,6 @@ def _docker_build(context_tar: bytes, dockerfile: str, digest: str, tag: str | N
                 "-f", dockerfile,
                 "--label", f"{DOCKERFILE_LABEL}={digest}",
                 "--iidfile", str(iidfile),
-                *(["-t", tag] if tag else []),
                 "-",
                 input_file=stdin,
                 timeout=BUILD_TIMEOUT,
@@ -162,7 +161,7 @@ def build(repo: Path, rev: str) -> dict:
     """Build the committed Dockerfile with the committed tree as context; probe it; return its ID."""
     dockerfile = committed_dockerfile(repo, rev)
     digest = hashlib.sha256(dockerfile).hexdigest()
-    docker_context, image_id, log = _docker_build(source_archive(source_tree(repo, rev)), DOCKERFILE, digest, None)
+    docker_context, image_id, log = _docker_build(source_archive(source_tree(repo, rev)), DOCKERFILE, digest)
     code, out, _ = docker(
         docker_context,
         # Labelled like worker containers so stop, cancel and the orphan sweep remove it if the probe times out.
@@ -178,10 +177,10 @@ def build(repo: Path, rev: str) -> dict:
 
 
 def build_lean() -> dict:
-    """Build the packaged Lean Dockerfile, which fetches only during the build; probe it with no network."""
+    """Build the packaged Lean Dockerfile, which fetches only during the build; probe the image ID with no network, then tag it."""
     text = LEAN.encode()
     digest = hashlib.sha256(text).hexdigest()
-    docker_context, image_id, _ = _docker_build(source_archive({"Dockerfile": (0o644, text)}), "Dockerfile", digest, LEAN_TAG)
+    docker_context, image_id, _ = _docker_build(source_archive({"Dockerfile": (0o644, text)}), "Dockerfile", digest)
     code, out, _ = docker(
         docker_context,
         "run", "--rm", *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
@@ -192,6 +191,10 @@ def build_lean() -> dict:
     lines = out.decode("utf-8", "replace").splitlines()
     if code or len(lines) < 2 or lines[0] != "65534" or not lines[1].startswith(f"Lean (version {LEAN_VERSION},"):
         raise ValueError(f"Lean image must run Lean {LEAN_VERSION} as user 65534")
+    # Tagged only after the probe, so a failed build never moves the tag that lean_image() reads.
+    code, _, _ = docker(docker_context, "tag", image_id, LEAN_TAG, timeout=20)
+    if code:
+        raise ValueError("Lean image could not be tagged")
     return {"imageId": image_id, "version": LEAN_VERSION, "archiveSha256": LEAN_ARCHIVE_SHA256, "dockerfileSha256": digest}
 
 

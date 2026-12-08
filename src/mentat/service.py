@@ -1630,13 +1630,19 @@ def proof_prepare(state: Path, repo: Path, base: str, revision: str, out: str, t
     return {**result, "task_directory": str(Path(out))}  # the manifest's form of out
 
 
-def proof_check(state: Path, campaign_id: str, submission: str) -> dict:
-    """Check one submission directory against a campaign. The caller holds the runner queue turn."""
+def proof_check_refusals(state: Path, campaign_id: str, submission: str) -> None:
+    """The refusals of proof_check that need no runner, so the bridge makes them before its operation exists."""
     state = evidence.state_directory(state, create=False)
     _proof_campaign(state, campaign_id)
     if not isinstance(submission, str) or not Path(submission).is_absolute():
         raise workspace.WorkspaceError("invalid_request", "submission must be an absolute directory")
-    return proof.check(state, campaign_id, Path(submission))
+    proof.check_refusals(state, campaign_id, Path(submission))
+
+
+def proof_check(state: Path, campaign_id: str, submission: str) -> dict:
+    """Check one submission directory against a campaign. The caller holds the runner queue turn."""
+    proof_check_refusals(state, campaign_id, submission)
+    return proof.check(evidence.state_directory(state, create=False), campaign_id, Path(submission))
 
 
 def proof_get(state: Path, campaign_id: str) -> dict:

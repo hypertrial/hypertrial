@@ -73,15 +73,30 @@ def test_no_toolchain_manager_or_home_resolution_appears():
         assert forbidden not in LEAN
 
 
-def test_build_argv_has_the_shared_flags_and_the_lean_tag(engine):
+def test_build_argv_has_the_shared_flags_and_no_tag(engine):
     calls, _ = engine
     image.build_lean()
     (build,) = [args for args in calls if args[0] == "build"]
     for flag in SHARED_BUILD_FLAGS:
         assert flag in build
-    assert build[build.index("-t") + 1] == "mentat-lean:4.35.0"
+    assert "-t" not in build
     assert f"org.hypertrial.mentat.dockerfile_sha256={hashlib.sha256(LEAN.encode()).hexdigest()}" in build
     assert "--network" not in build
+
+
+def test_the_lean_tag_is_set_after_the_probe_passes(engine):
+    calls, _ = engine
+    image.build_lean()
+    assert [args[0] for args in calls] == ["build", "run", "tag"]
+    assert calls[2] == ("tag", IMAGE_ID, LEAN_TAG)
+
+
+def test_a_failed_probe_leaves_the_lean_tag_where_it_was(engine):
+    calls, state = engine
+    state["probe"] = b"0\n"
+    with pytest.raises(ValueError, match="must run Lean 4.35.0 as user 65534"):
+        image.build_lean()
+    assert not any(args[0] == "tag" for args in calls)
 
 
 def test_repository_build_uses_the_same_shared_flags_and_no_tag(engine, tmp_path):
