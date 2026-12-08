@@ -1,19 +1,19 @@
-"""Opt-in tests of the real pinned Linux checker; no checker functions are mocked."""
+"""Unit tests of the Lean proof checker with Docker doubled: argv, container inputs, the returned tar, cleanup and identity.
 
-import ast
-import fcntl
+APPROVED, VALID and POLICY are shared with tests/test_proof_docker.py, which runs the real Lean image.
+"""
+
 import hashlib
-import math
-import os
-import re
-import sys
-import tempfile
+import io
+import json
+import tarfile
+import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from mentat import evidence, project_formal, proof_checker
+from mentat import colima, evidence, project_formal, proof_checker
+from mentat.image_templates import LEAN, LEAN_TAG
 
 APPROVED = b'''import Init
 namespace Proof
@@ -28,285 +28,315 @@ VALID = APPROVED.replace(
 )
 POLICY = {"theorem": "Proof.first", "allowed_imports": ["Init"], "permitted_axioms": []}
 
+IMAGE_ID = "sha256:" + "a" * 64
+ACCEPTED = b'{"status":"accepted","detail":"ok"}'
+REJECTED = b'{"status":"rejected","detail":"no"}'
+DEFAULT_ANSWERS = {
+    "parse": (0, ACCEPTED, {}),
+    "compile": (0, b"", {}),
+    "export": (0, b"", {}),
+    "kernel": (0, b"", {}),
+    "audit": (0, ACCEPTED, {}),
+    "comparator": (0, b"", {}),
+}
+# The step kinds in the order a submission check runs them.
+SUBMISSION_KINDS = ["parse", "parse", "compile", "export", "kernel", "compile", "export", "kernel", "audit", "comparator"]
 
 
-@pytest.fixture(autouse=True)
-def one_real_check_at_a_time():
-    # Each real check starts a protected service, and parallel test workers may run these
-    # tests at the same time. Wait for a turn instead.
-    path = Path(tempfile.gettempdir()) / f"mentat-test-proof-checker-{os.getuid()}.lock"
-    with open(path, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+def _kind(argv):
+    if argv[:3] == ["lean", "--run", "Parser.lean"]:
+        return "parse"
+    if argv[:3] == ["lean", "--run", "Audit.lean"]:
+        return "audit"
+    if argv[0] == "lean":
+        return "compile"
+    if argv[0] == "sh":
+        return "export"
+    if argv[0] == "leanchecker":
+        return "kernel"
+    return "comparator"
 
 
-@pytest.fixture(scope="module")
-def checker_identity():
-    required = os.environ.get("MENTAT_REQUIRE_PROOF_CHECKER") == "1"
-    if sys.platform != "linux" and not required:
-        pytest.skip("Real proof checker requires the dedicated Linux environment")
-    try:
-        identity = proof_checker.checker_identity()
-    except (ValueError, OSError) as exc:
-        if required:
-            pytest.fail(f"Required real proof checker prerequisites unavailable: {exc}")
-        pytest.skip(f"Optional real proof checker prerequisites unavailable: {exc}")
-    assert identity["version"] == "4.35.0"
-    return identity
+def _archive(*members):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for info, data in members:
+            tar.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buffer.getvalue()
 
 
-def assert_result(result, expected, approved, source, identity, theorem="Proof.first"):
-    logs = result.get("logs")
-    checker_log = logs.get("checker.txt", b"") if isinstance(logs, dict) else b""
-    excerpt = checker_log[:8192].decode("utf-8", errors="replace") if isinstance(checker_log, bytes) else ""
-    assert result["status"] == expected, f"{result.get('detail')}\nchecker.txt (first 8192 bytes):\n{excerpt}"
-    assert result["approved_sha256"] == hashlib.sha256(approved).hexdigest()
-    assert result["source_sha256"] == hashlib.sha256(source).hexdigest()
-    assert result["theorem"] == theorem
-    assert result["identity"] == identity
-    assert isinstance(result["detail"], str)
-    assert isinstance(result["duration_seconds"], (int, float))
-    assert math.isfinite(result["duration_seconds"]) and result["duration_seconds"] >= 0
-    assert isinstance(result["logs"], dict)
-    assert all(isinstance(name, str) and isinstance(data, bytes) and len(data) <= 1_000_000
-               for name, data in result["logs"].items())
-    assert sum(map(len, result["logs"].values())) <= 1_000_000
+def _file(name, data=b""):
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    return info, data
 
 
-
-def _driver_helpers():
-    # Executes the real staging and build helpers from the driver source; no Linux service runs.
-    tree = ast.parse(proof_checker._DRIVER)
-    names = {"Incomplete", "stage_olean", "build", "LEAN", "ENV", "WORK", "INPUT"}
-
-    def wanted(node):
-        if isinstance(node, ast.Assign):
-            return any(isinstance(name, ast.Name) and name.id in names
-                       for target in node.targets for name in ast.walk(target))
-        return isinstance(node, (ast.Import, ast.ImportFrom)) or getattr(node, "name", "") in names
-    # The driver's own imports are executed too, so a name the helpers need but the driver
-    # does not import fails here instead of only inside the Linux service.
-    body = [node for node in tree.body if wanted(node)]
-    namespace = {}
-    exec(compile(ast.Module(body=body, type_ignores=[]), "<driver>", "exec"), namespace)
-    return namespace
+def _link(name, kind):
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.linkname = "/etc/passwd"
+    return info, None
 
 
-def test_driver_stages_only_the_compiled_module_into_a_fresh_folder(tmp_path):
-    build = tmp_path / ".lake"
-    (build / "LeanExport").mkdir(parents=True)
-    (build / "LeanExport" / "Basic.olean").write_bytes(b"planted exporter")
-    (build / "Solution.olean").write_bytes(b"compiled module")
-    folder = tmp_path / "Solution-export"
-    _driver_helpers()["stage_olean"](str(build / "Solution.olean"), str(folder))
-    assert sorted(path.name for path in folder.iterdir()) == ["Solution.olean"]
-    assert (folder / "Solution.olean").read_bytes() == b"compiled module"
+class Engine:
+    """Stands in for the Docker helper. Each run answers its step from `answers` and records what it was given."""
+
+    def __init__(self):
+        self.image_id = IMAGE_ID
+        self.label = hashlib.sha256(LEAN.encode()).hexdigest()
+        self.tag_missing = False
+        self.calls = []
+        self.runs = []
+        self.answers = {}
+        self.on_run = None
+        self.sleep = False
+        self.stubborn = False
+
+    def docker(self, context, *args, timeout=30, input_file=None, output_limit=0):
+        self.calls.append(args)
+        if args[0] == "run":
+            return self._run(args, timeout, input_file)
+        if args[:2] == ("image", "inspect"):
+            labels = {} if self.label is None else {"org.hypertrial.mentat.dockerfile_sha256": self.label}
+            return 0, json.dumps(labels).encode(), b""
+        if args[0] == "rm":
+            return 0, b"", b""
+        if args[0] == "ps":
+            names = [self.runs[-1]["name"]] if self.stubborn and self.runs else []
+            return 0, "".join(f"{name}\n" for name in names).encode(), b""
+        raise AssertionError(f"unexpected docker call {args}")
+
+    def _run(self, args, timeout, input_file):
+        name = args[args.index("--name") + 1]
+        argv = list(args[args.index("mentat-step") + 1:])
+        outputs = args[args.index("-c") + 1][len(proof_checker._STEP):].split()
+        input_file.seek(0)
+        with tarfile.open(fileobj=input_file) as tar:
+            inputs = {member.name: tar.extractfile(member).read() for member in tar}
+        kind = _kind(argv)
+        self.runs.append({"kind": kind, "args": args, "inputs": inputs, "outputs": outputs, "name": name})
+        if self.sleep:
+            time.sleep(timeout)
+            raise ValueError("Docker command failed: execution timed out")
+        if self.on_run:
+            self.on_run()
+        answer = self.answers.get(kind, DEFAULT_ANSWERS[kind])
+        if callable(answer):
+            answer = answer(outputs)
+        if isinstance(answer, bytes):
+            return 0, answer, b""
+        code, out, extra = answer
+        files = {"code": f"{code}\n".encode(), "out": out, "err": b"",
+                 **{output: b"data" for output in outputs}, **extra}
+        return 0, _archive(*(_file(name, data) for name, data in files.items())), b""
 
 
-def test_driver_build_exports_only_the_staged_module(tmp_path):
-    helpers = _driver_helpers()
-    work, inputs = tmp_path / "work", tmp_path / "input"
-    work.mkdir()
-    inputs.mkdir()
-    (inputs / "Solution.lean").write_text("import Init\n")
-    calls = []
-
-    def sandbox(args, project, *, writable=False, env=None, export=None):
-        calls.append((args, env))
-        if writable:
-            # The compile step writes its module and a planted exporter library into .lake.
-            (Path(project) / ".lake" / "LeanExport").mkdir(parents=True)
-            (Path(project) / ".lake" / "Solution.olean").write_bytes(b"compiled module")
-            (Path(project) / ".lake" / "LeanExport" / "Basic.olean").write_bytes(b"planted exporter")
-        return 0, b""
-
-    helpers.update(WORK=str(work), INPUT=str(inputs), sandbox=sandbox)
-    helpers["build"]("Solution")
-    assert len(calls) == 3
-    exporter_args, exporter_env = calls[1]
-    assert exporter_args[1] == "--run"
-    folder = work / "Solution-export"
-    assert exporter_env["LEAN_PATH"] == str(folder)
-    assert sorted(path.name for path in folder.iterdir()) == ["Solution.olean"]
-    assert (folder / "Solution.olean").read_bytes() == b"compiled module"
-    assert all(".lake" not in value for _, env in calls[1:] for value in (env or {}).values())
+@pytest.fixture
+def engine(monkeypatch):
+    double = Engine()
+    monkeypatch.setattr(proof_checker, "docker", double.docker)
+    monkeypatch.setattr(proof_checker, "local_context", lambda: colima.CONTEXT)
+    monkeypatch.setattr(proof_checker, "inspect_image", lambda context, reference: (
+        {"image_id": double.image_id} if not double.tag_missing else _missing(reference)))
+    monkeypatch.setattr(proof_checker, "engine_info", lambda context: {"platform": "linux/arm64", "engine_version": "29.0.0"})
+    return double
 
 
-@pytest.mark.parametrize("case", ["symlink", "missing", "oversized", "directory", "fifo"])
-def test_driver_refuses_unsafe_compiled_module_before_creating_export_folder(tmp_path, case):
-    helpers = _driver_helpers()
-    source = tmp_path / "Solution.olean"
-    if case == "symlink":
-        (tmp_path / "real.olean").write_bytes(b"compiled module")
-        source.symlink_to(tmp_path / "real.olean")
-    elif case == "oversized":
-        source.write_bytes(b"x" * 9)
-    elif case == "directory":
-        source.mkdir()
-    elif case == "fifo":
-        os.mkfifo(source)
-    folder = tmp_path / "Solution-export"
-    with pytest.raises(helpers["Incomplete"]) as refused:
-        helpers["stage_olean"](str(source), str(folder), limit=8)
-    assert str(refused.value) == "Lean source compilation did not complete"
-    assert not folder.exists()
+def _missing(reference):
+    raise ValueError(f"Docker image is unavailable: {reference}")
 
 
-def test_checker_failure_diagnostic_is_bounded_and_decodes_invalid_bytes():
-    result = {"status": "incomplete", "detail": "synthetic failure", "logs": {
-        "checker.txt": b"diagnostic \xff" + b"x" * 8190 + b"outside-limit",
-    }}
-    with pytest.raises(AssertionError) as failure:
-        assert_result(result, "accepted", APPROVED, VALID, {})
-    message = str(failure.value)
-    assert "synthetic failure" in message
-    assert "diagnostic \ufffd" in message
-    assert "outside-limit" not in message
+def _runs(engine, kind):
+    return [run for run in engine.runs if run["kind"] == kind]
 
 
-def test_real_approved_audit_and_valid_proof_with_other_target_hole(checker_identity):
-    approved_before = bytes(APPROVED)
-    solution_before = bytes(VALID)
-    audit = proof_checker.audit_approved(
-        APPROVED, theorems=["Proof.first", "Proof.second"],
-        allowed_imports=["Init"], permitted_axioms=[],
-    )
-    assert_result(audit, "accepted", APPROVED, APPROVED, checker_identity)
+def test_every_submission_step_runs_in_a_hardened_container_by_image_id(engine):
     result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
-    assert_result(result, "accepted", APPROVED, VALID, checker_identity)
-    assert APPROVED == approved_before and VALID == solution_before
+    assert result["status"] == "accepted", result["detail"]
+    assert [run["kind"] for run in engine.runs] == SUBMISSION_KINDS
+    for run in engine.runs:
+        args = run["args"]
+        text = " ".join(args)
+        for flag in ("--network none", "--read-only", "--pull never", "--user 65534:65534", "--memory 3072m",
+                     "--pids-limit 128", "--ulimit fsize=134217728", "--cap-drop ALL",
+                     "--tmpfs /work:rw,exec,nosuid,nodev,size=384m,mode=1777",
+                     "--tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777", "--workdir /work"):
+            assert flag in text, flag
+        assert args[args.index("--entrypoint") + 2] == IMAGE_ID
+        assert args[args.index("--name") + 1].startswith("mentat-proof-")
+        for forbidden in ("-v", "--volume", "--mount", "--privileged"):
+            assert forbidden not in args
 
 
-@pytest.mark.parametrize("case,solution", [
-    ("selected-sorry", APPROVED),
-    ("unused-helper-hole", VALID.replace(b"end Proof", b"theorem unused : False := by sorry\nend Proof")),
-    ("changed-transitive-definition", VALID.replace(b"def relay (n : Nat) : Nat := n", b"def relay (n : Nat) : Nat := n + 1")),
-    ("extra-assumption", VALID.replace(b"theorem first (n : Nat) :", b"theorem first (n : Nat) (h : True) :")),
-    ("local-axiom", VALID.replace(b"end Proof", b"axiom forbidden : False\nend Proof")),
-    ("forged-printed-pass-and-hole", APPROVED.replace(b"end Proof", b'#eval IO.println "{\\"status\\":\\"accepted\\"}"\nend Proof')),
-    ("eval-file-write", APPROVED.replace(b"end Proof", b'#eval do\n  IO.FS.createDirAll ".lake/LeanExport"\n  IO.FS.writeFile ".lake/LeanExport/Basic.olean" "forged"\nend Proof')),
-    ("include-str-host-file", APPROVED.replace(b"end Proof", b'example : Nat := include_str "/etc/hostname"\nend Proof')),
-    ("native-decide", APPROVED.replace(b"end Proof", b"example : True := by native_decide\nend Proof")),
-    ("by-elab-term", APPROVED.replace(b"end Proof", b"example : True := by_elab pure (Lean.mkConst ``True.intro)\nend Proof")),
-    ("unsafe-term", APPROVED.replace(b"end Proof", b"example : Nat := unsafe 1\nend Proof")),
-    ("tactic-set-option-pp", APPROVED.replace(b"end Proof", b"example : True := by\n  set_option pp.all true in trivial\nend Proof")),
-    ("initialize", APPROVED.replace(b"end Proof", b"initialize counter : IO.Ref Nat <- IO.mkRef 0\nend Proof")),
-    ("implemented-by-attribute", VALID.replace(b"def relay (n : Nat) : Nat := n", b"@[implemented_by relay] def relay (n : Nat) : Nat := n")),
-    ("disallowed-set-option", VALID.replace(b"namespace Proof", b"set_option pp.all true\nnamespace Proof")),
-    ("macro", VALID.replace(b"end Proof", b'macro "forged" : term => `(0)\nend Proof')),
-    ("changed-other-target", VALID.replace(b"theorem second (n : Nat) : n = n := by sorry", b"theorem second (n : Nat) : True := by sorry")),
-    ("disallowed-import", VALID.replace(b"import Init", b"import Lean")),
+def test_approved_audit_runs_one_export_and_no_comparator(engine):
+    result = proof_checker.audit_approved(APPROVED, theorems=["Proof.first", "Proof.second"],
+                                          allowed_imports=["Init"], permitted_axioms=[])
+    assert result["status"] == "accepted", result["detail"]
+    assert [run["kind"] for run in engine.runs] == ["parse", "parse", "compile", "export", "kernel", "audit"]
+    audit = _runs(engine, "audit")[0]
+    assert audit["args"][-1] == "approved"
+    assert set(audit["inputs"]) == {"Audit.lean", "policy.json", "Challenge.ndjson"}
+
+
+def test_each_step_receives_exactly_its_declared_inputs(engine):
+    engine.answers["compile"] = lambda outputs: (0, b"", {outputs[0]: b"compiled " + outputs[0].encode()})
+    proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    parses = _runs(engine, "parse")
+    assert [set(run["inputs"]) for run in parses] == [
+        {"Parser.lean", "Challenge.lean", "policy.json"},
+        {"Parser.lean", "Solution.lean", "policy.json"},
+    ]
+    compiles = _runs(engine, "compile")
+    assert [set(run["inputs"]) for run in compiles] == [{"Challenge.lean"}, {"Solution.lean"}]
+    exports = _runs(engine, "export")
+    assert set(exports[0]["inputs"]) == {"Exporter.lean", "stage/Challenge.olean"}
+    assert exports[0]["inputs"]["stage/Challenge.olean"] == b"compiled Challenge.olean"
+    assert set(exports[1]["inputs"]) == {"Exporter.lean", "stage/Solution.olean"}
+    assert exports[1]["inputs"]["stage/Solution.olean"] == b"compiled Solution.olean"
+    assert [set(run["inputs"]) for run in _runs(engine, "kernel")] == [{"Challenge.ndjson"}, {"Solution.ndjson"}]
+    assert set(_runs(engine, "audit")[0]["inputs"]) == {"Audit.lean", "policy.json", "Challenge.ndjson", "Solution.ndjson"}
+    assert set(_runs(engine, "comparator")[0]["inputs"]) == {
+        "Challenge.ndjson", "Solution.ndjson", "lakefile.toml", "lake-manifest.json", "comparator.json"}
+
+
+@pytest.mark.parametrize("members,outputs,accepted", [
+    (lambda: [_file("code", b"0\n"), _file("out", b"{}"), _file("err"), _file("M.olean", b"x")], {"M.olean": 10}, True),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _file("M.olean", b"x" * 11)], {"M.olean": 10}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err")], {"M.olean": 10}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _file("result.json", b"{}")], {}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _file("out", b"again")], {}, False),
+    (lambda: [_file("code", b"0\n"), _file("out", b"x" * 600_000), _file("err", b"y" * 600_000)], {}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _link("code", tarfile.SYMTYPE)], {}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _link("code", tarfile.LNKTYPE)], {}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _file("../code", b"0")], {}, False),
+    (lambda: [_file("code", b"0\n"), _file("out"), _file("err"), _link("M.olean", tarfile.SYMTYPE)], {"M.olean": 10}, False),
 ])
-def test_real_checker_rejects_invalid_solution(checker_identity, case, solution):
-    before = bytes(solution)
-    result = proof_checker.check_submission(APPROVED, solution, **POLICY)
-    assert_result(result, "rejected", APPROVED, solution, checker_identity)
-    assert solution == before, case
-
-
-def test_real_checker_rejects_tactic_metaprogramming_under_lean_import(checker_identity):
-    approved = b'''import Lean
-namespace Proof
-def relay (n : Nat) : Nat := n
-theorem first (n : Nat) : relay n = relay n := by sorry
-theorem second (n : Nat) : n = n := by sorry
-end Proof
-'''
-    solution = approved.replace(b"by sorry\ntheorem second", b"by run_tac pure ()\ntheorem second")
-    policy = {"theorem": "Proof.first", "allowed_imports": ["Lean"], "permitted_axioms": []}
-    audit = proof_checker.audit_approved(
-        approved, theorems=["Proof.first", "Proof.second"],
-        allowed_imports=["Lean"], permitted_axioms=[],
-    )
-    assert_result(audit, "accepted", approved, approved, checker_identity)
-    result = proof_checker.check_submission(approved, solution, **policy)
-    assert_result(result, "rejected", approved, solution, checker_identity)
-
-
-def test_real_checker_accepts_helper_lemma_section_and_scoped_commands(checker_identity):
-    solution = b'''import Init
-namespace Proof
-def relay (n : Nat) : Nat := n
-@[simp] theorem relay_eq (n : Nat) : relay n = n := rfl
-section
-theorem first (n : Nat) : relay n = relay n := by rw [relay_eq]
-end
-open Nat in
-set_option maxHeartbeats 400000 in
-theorem second (n : Nat) : n = n := by sorry
-end Proof
-'''
-    result = proof_checker.check_submission(APPROVED, solution, **POLICY)
-    assert_result(result, "accepted", APPROVED, solution, checker_identity)
-
-
-def test_real_approved_audit_rejects_definition_hole(checker_identity):
-    source = APPROVED.replace(b"def relay (n : Nat) : Nat := n", b"def relay (n : Nat) : Nat := by sorry")
-    result = proof_checker.audit_approved(
-        source, theorems=["Proof.first", "Proof.second"],
-        allowed_imports=["Init"], permitted_axioms=[],
-    )
-    assert_result(result, "rejected", source, source, checker_identity)
-
-
-def test_real_checker_rejects_axiom_solution_to_false_approved_target(checker_identity):
-    approved = b'''import Init
-namespace Proof
-theorem first : False := by sorry
-theorem second : True := by sorry
-end Proof
-'''
-    solution = approved.replace(b"theorem first : False := by sorry", b"axiom fabricated : False\ntheorem first : False := by exact fabricated")
-    audit = proof_checker.audit_approved(
-        approved, theorems=["Proof.first", "Proof.second"],
-        allowed_imports=["Init"], permitted_axioms=[],
-    )
-    assert_result(audit, "accepted", approved, approved, checker_identity)
-    result = proof_checker.check_submission(approved, solution, **POLICY)
-    assert_result(result, "rejected", approved, solution, checker_identity)
-
-
-def test_real_checker_timeout_is_incomplete(checker_identity):
-    result = proof_checker.check_submission(APPROVED, VALID, **POLICY, timeout_seconds=1)
-    assert_result(result, "incomplete", APPROVED, VALID, checker_identity)
-
-
-@pytest.mark.parametrize("machine,digest,accepted", [
-    ("x86_64", "pinned", True),
-    ("aarch64", "pinned", True),
-    ("x86_64", "f" * 64, False),
-    ("aarch64", proof_checker.TOOLCHAIN_SHA256["x86_64"], False),
-    ("riscv64", proof_checker.TOOLCHAIN_SHA256["x86_64"], False),
-])
-def test_only_the_pinned_toolchain_for_this_architecture_is_accepted(
-    monkeypatch, machine, digest, accepted
-):
-    digest = proof_checker.TOOLCHAIN_SHA256[machine] if digest == "pinned" else digest
-    monkeypatch.setattr(proof_checker.platform, "machine", lambda: machine)
-    monkeypatch.setattr(proof_checker, "_toolchain_digest", lambda: digest)
+def test_the_returned_tar_is_accepted_only_with_its_declared_regular_files(members, outputs, accepted):
+    stream = _archive(*members())
     if accepted:
-        assert proof_checker._pinned_toolchain_digest() == digest
+        assert set(proof_checker._unpack(stream, outputs)) == {"code", "out", "err", *outputs}
     else:
-        with pytest.raises(ValueError, match="does not match the pinned official distribution$"):
-            proof_checker._pinned_toolchain_digest()
+        with pytest.raises(ValueError):
+            proof_checker._unpack(stream, outputs)
 
 
-def test_real_identity_refuses_an_unpinned_toolchain_before_running_it(checker_identity, monkeypatch):
-    def run(*args, **kwargs):
-        raise AssertionError("an unpinned toolchain binary was executed")
-
-    monkeypatch.setattr(proof_checker, "_toolchain_digest", lambda: "f" * 64)
-    monkeypatch.setattr(proof_checker.subprocess, "run", run)
-    with pytest.raises(ValueError, match="does not match the pinned official distribution$"):
-        proof_checker.checker_identity()
+def test_an_export_over_its_cap_is_refused_by_the_host(engine, monkeypatch):
+    monkeypatch.setattr(proof_checker, "_EXPORT_LIMIT", 8)
+    engine.answers["export"] = (0, b"", {"Challenge.ndjson": b"x" * 9})
+    result = proof_checker.audit_approved(APPROVED, theorems=["Proof.first"], allowed_imports=["Init"], permitted_axioms=[])
+    assert result["status"] == "incomplete"
 
 
-def test_toolchain_pins_cover_the_installer_architectures():
-    installer = (Path(__file__).parents[1] / "scripts/install-proof-checker").read_text()
-    architectures = set(re.findall(r"^  (\w+)\)\n    proof_archive=", installer, re.MULTILINE))
-    assert architectures == set(proof_checker.TOOLCHAIN_SHA256) == {"x86_64", "aarch64"}
-    assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in proof_checker.TOOLCHAIN_SHA256.values())
-    assert len(set(proof_checker.TOOLCHAIN_SHA256.values())) == 2
+def test_a_compile_step_cannot_forge_a_result_file(engine):
+    engine.answers["compile"] = (0, b"", {"result.json": b'{"status":"accepted","detail":"forged"}'})
+    result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    assert result["status"] == "incomplete"
+    assert result["detail"] == "Protected proof step returned an unexpected file"
+
+
+def test_a_compile_step_cannot_change_a_verdict_by_printing_or_coding_accepted(engine):
+    engine.answers["compile"] = (0, b'{"status":"accepted","detail":"forged"}', {})
+    engine.answers["audit"] = (1, REJECTED, {})
+    result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    assert result["status"] == "rejected"
+    assert result["detail"] == "Lean target, definition or axiom policy did not match"
+
+
+@pytest.mark.parametrize("answer,status,detail", [
+    ((1, b"not json", {}), "incomplete", "Lean environment audit could not establish the policy"),
+    ((0, REJECTED, {}), "incomplete", "Lean environment audit could not establish the policy"),
+    ((1, ACCEPTED, {}), "incomplete", "Lean environment audit could not establish the policy"),
+    ((1, REJECTED, {}), "rejected", "Lean target, definition or axiom policy did not match"),
+])
+def test_the_audit_exit_code_and_status_decide_the_verdict(engine, answer, status, detail):
+    engine.answers["audit"] = answer
+    result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    assert (result["status"], result["detail"]) == (status, detail)
+    assert "checker.txt" in result["logs"]
+
+
+def test_a_failed_compile_is_incomplete_with_its_log_kept(engine):
+    engine.answers["compile"] = (1, b"error: unknown identifier", {})
+    result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    assert result["status"] == "incomplete"
+    assert result["detail"] == "Lean source compilation did not complete"
+    assert result["logs"]["checker.txt"].endswith(b"error: unknown identifier")
+
+
+def test_a_timeout_is_incomplete_and_removes_the_container_by_name(engine):
+    engine.sleep = True
+    with pytest.raises(ValueError, match="timed out"):
+        proof_checker._step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
+    name = engine.runs[0]["name"]
+    assert ("rm", "-f", name) in engine.calls
+    assert ("ps", "-a", "-q", "--filter", f"name={name}") in engine.calls
+
+
+def test_a_container_that_survives_removal_makes_the_step_incomplete(engine):
+    engine.sleep = True
+    engine.stubborn = True
+    with pytest.raises(ValueError, match="cleanup did not complete"):
+        proof_checker._step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
+
+
+def test_the_identity_changes_with_the_image_id_and_carries_no_host_toolchain(engine):
+    first = proof_checker.checker_identity()
+    engine.image_id = "sha256:" + "b" * 64
+    second = proof_checker.checker_identity()
+    assert first["image_id"] == IMAGE_ID and second["image_id"] != first["image_id"]
+    assert {k: v for k, v in first.items() if k != "image_id"} == {k: v for k, v in second.items() if k != "image_id"}
+    assert first["dockerfile_sha256"] == hashlib.sha256(LEAN.encode()).hexdigest()
+    assert first["network"] == "none"
+    assert not {"bwrap_sha256", "toolchain_sha256", "systemd_run_sha256", "kernel", "apparmor_profile_sha256"} & first.keys()
+
+
+def test_a_rebuild_during_the_check_is_reported_as_an_environment_change(engine):
+    def rebuild():
+        engine.image_id = "sha256:" + "d" * 64
+    engine.on_run = rebuild
+    result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    assert result["status"] == "incomplete"
+    assert result["detail"] == "Proof checker environment changed during checking"
+    assert result["identity"]["image_id"] == IMAGE_ID
+
+
+@pytest.mark.parametrize("label", [None, "f" * 64])
+def test_a_missing_or_foreign_label_asks_for_the_lean_image_build(engine, label):
+    engine.label = label
+    with pytest.raises(proof_checker.colima.RunnerError) as refused:
+        proof_checker.lean_image()
+    assert refused.value.next == "build_lean_image"
+    assert str(refused.value) == "Build the Lean image: mentat proof build-image"
+
+
+def test_a_missing_tag_asks_for_the_lean_image_build(engine):
+    engine.tag_missing = True
+    with pytest.raises(proof_checker.colima.RunnerError) as refused:
+        proof_checker.lean_image()
+    assert refused.value.next == "build_lean_image"
+    assert LEAN_TAG == "mentat-lean:4.35.0"
+
+
+def test_a_stopped_runner_is_reported_with_its_own_next_action(monkeypatch):
+    def stopped():
+        raise colima.RunnerError("Runner VM is stopped", "start_runner")
+
+    monkeypatch.setattr(proof_checker, "local_context", stopped)
+    with pytest.raises(colima.RunnerError) as refused:
+        proof_checker.lean_image()
+    assert refused.value.next == "start_runner"
+
+
+def test_invalid_sources_and_timeouts_are_refused_before_any_container_starts(engine):
+    assert proof_checker.check_submission(APPROVED, VALID, **POLICY, timeout_seconds=0)["status"] == "incomplete"
+    assert proof_checker.check_submission(APPROVED, b"\xff", **POLICY)["status"] == "incomplete"
+    assert engine.runs == []
+
+
+def test_the_bwrap_systemd_and_host_lean_paths_are_gone():
+    source = Path(proof_checker.__file__).read_text().lower()
+    for word in ("bwrap", "systemd", "apparmor", "sudo", "/opt/lean", "cgroup"):
+        assert word not in source, word
 
 
 def test_pinned_lean_versions_are_explicit():
@@ -317,64 +347,3 @@ def test_pinned_lean_versions_are_explicit():
 
 def test_saved_proof_checker_versions_include_the_current_checker():
     assert proof_checker.LEAN_VERSION in evidence._SAVED_CHECKER_VERSIONS
-
-
-def test_driver_sandbox_paths_use_the_pinned_lean_version():
-    paths = re.findall(r"/opt/lean-([^/'\"\s]+)", proof_checker._DRIVER)
-    assert paths and set(paths) == {proof_checker.LEAN_VERSION}
-
-
-@pytest.mark.parametrize(
-    "stop_code, procs, expected",
-    [
-        (0, "", None),
-        (1, "", "Protected checker cleanup did not complete"),
-        (0, "42\n", "Protected checker descendants did not stop"),
-    ],
-)
-def test_service_reads_result_only_after_stop_and_empty_control_group(
-    tmp_path, monkeypatch, stop_code, procs, expected
-):
-    # Stubs the privileged systemd calls; only the stop and the result read are recorded.
-    events = []
-    root = tmp_path / "check"
-    root.mkdir()
-    cgroup = tmp_path / "cgroup" / "mentat.slice"
-    cgroup.mkdir(parents=True)
-    (cgroup / "cgroup.procs").write_text(procs)
-    real_path = proof_checker.Path
-    monkeypatch.setattr(
-        proof_checker, "Path",
-        lambda value, *args: tmp_path / "cgroup" if value == "/sys/fs/cgroup" else real_path(value, *args),
-    )
-    monkeypatch.setattr(proof_checker.tempfile, "mkdtemp", lambda prefix: str(root))
-
-    def privileged(args, **kwargs):
-        if args[:2] == ["/usr/bin/systemctl", "stop"]:
-            events.append("stop")
-            return SimpleNamespace(returncode=stop_code, stdout=b"")
-        return SimpleNamespace(returncode=0, stdout=b"")
-
-    monkeypatch.setattr(proof_checker, "_privileged", privileged)
-    monkeypatch.setattr(proof_checker, "_unit_properties", lambda unit: {
-        "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0", "SubState": "exited",
-        "ControlGroup": "/mentat.slice"})
-
-    reads = []
-
-    def read_result(path):
-        events.append("read")
-        reads.append(path)
-        # Extra keys must not reach the caller, where they would override the evidence fields.
-        return {"status": "accepted", "detail": "ok", "logs": {}, "identity": {"forged": True},
-                "source_sha256": "forged", "theorem": "forged"}
-
-    monkeypatch.setattr(proof_checker, "_read_result", read_result)
-    result = proof_checker._service({"Solution.lean": b""}, 1)
-    if expected is None:
-        assert result == {"status": "accepted", "detail": "ok", "logs": {}}
-        assert events == ["stop", "read", "stop"]
-        assert reads == [root / "result" / "result.json"]
-    else:
-        assert result == {"status": "incomplete", "detail": expected, "logs": {}}
-        assert events == ["stop", "stop"] and reads == []

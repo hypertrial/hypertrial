@@ -20,7 +20,7 @@ MAX_DOCKERFILE = 64 * 1024
 BUILD_TIMEOUT = 1800
 _LOG_TAIL = 64 * 1024
 _OUTPUT_LIMIT = 16 * 1024 * 1024
-_DOCKERFILE_LABEL = "org.hypertrial.mentat.dockerfile_sha256"
+DOCKERFILE_LABEL = "org.hypertrial.mentat.dockerfile_sha256"
 _PROBE_LIMITS = {"cpus": 1, "memory_mib": 512, "pids": 64}
 # The worker runs these in every container: python3 with the stdlib REPRODUCE imports, sh for the entry, tar for staging.
 _PROBE = ('for c in python3 sh tar; do command -v "$c" >/dev/null || exit 3; done; '
@@ -139,7 +139,7 @@ def _docker_build(context_tar: bytes, dockerfile: str, digest: str, tag: str | N
                 # Without attestations the image ID is the image manifest itself, so it stays stable while the config and layers are unchanged.
                 "--provenance=false", "--sbom=false",
                 "-f", dockerfile,
-                "--label", f"{_DOCKERFILE_LABEL}={digest}",
+                "--label", f"{DOCKERFILE_LABEL}={digest}",
                 "--iidfile", str(iidfile),
                 *(["-t", tag] if tag else []),
                 "-",
