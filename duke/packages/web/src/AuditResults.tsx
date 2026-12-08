@@ -143,7 +143,7 @@ function RunAgain({ campaign, latest, selected, current, runAgain, setLimit }: {
   const active = campaign.runs.find(run => run.status === 'queued' || run.status === 'running' || run.status === 'cancel_requested');
   const note: ReactNode = active ? `Run ${active.run} is in progress. Follow it in Run.`
     : campaign.stop ? <><strong>Campaign Finished: {stopTitles[campaign.stop.reason]}</strong> Edit and approve the scope to start a new campaign.</>
-    : selected !== latest ? 'Select the latest run to run again.'
+    : selected !== latest ? 'Run Again is available from the latest run.'
     : !carries ? 'Decide every rule above to run again.'
     : `Run Again starts run ${latest.run + 1} of ${campaignCap} with a fresh state. It carries ${count(carries.suggestions, 'suggestion')}, ${count(carries.answers, 'answer')}${carriedFrom ? ` and the reviewed requirements from run ${carriedFrom}` : ''}.`;
   return <div className="audit-again">
