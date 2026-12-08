@@ -26,10 +26,11 @@ from .autonomy_cli import private_directory, private_store
 from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy
 from .autonomy_projection import project
-from .autonomy_responses import ResponsesAgent, key_file, key_status
+from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import CodexAgent, GitHub, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
+from .keychain import key_status
 from .worker_docker import DockerWorker, runner_ready
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -92,18 +93,11 @@ def _toplevel() -> Path:
     return Path(top).resolve()
 
 
-def _display(path: Path) -> str:
-    home = Path.home()
-    return f"~/{path.relative_to(home)}" if path.is_relative_to(home) else str(path)
-
-
 def _auth_line() -> str:
     status = key_status()
-    if not status["present"]:
-        raise ValueError(status["error"])
-    if status["source"] == "env":
-        return "Using OPENAI_API_KEY from environment"
-    return f"Using OPENAI_API_KEY from {_display(key_file())}"
+    if not status["present"]:  # the Keychain error (for example a locked login keychain) when there is one
+        raise ValueError(status.get("error") or "no OpenAI API key in the macOS Keychain; run `mentat settings api-key set` or add the key in Duke Setup")
+    return "Using the OpenAI API key from the macOS Keychain"
 
 
 def _secret_like(name: str) -> bool:
@@ -112,13 +106,6 @@ def _secret_like(name: str) -> bool:
     if path.parent.name.lower() == ".aws" and base.startswith("credentials"):
         return True
     return not _SECRET_EXEMPT.search(base) and any(fnmatch.fnmatchcase(base, pattern) for pattern in _SECRET_NAMES)
-
-
-def _same_file(path: Path, other: Path) -> bool:
-    try:
-        return os.path.samefile(path, other)
-    except OSError:
-        return False
 
 
 def _symlinked_parent(source: Path, name: str) -> bool:
@@ -174,15 +161,11 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
                  _git(source, "ls-files", "-z", "--others", "--exclude-standard", env=env).split(b"\0") if raw]
     if len(tracked) + len(untracked) > _MAX_CAPTURE_ENTRIES:
         raise ValueError("snapshot entry limit exceeded")
-    key = key_file()
     gaps, files, size = [], 0, 0
     for name in [*tracked, *untracked]:
         path = source / name
         if ".git" in Path(name).parts:
             gaps.append(f"not copied: {name} (Git metadata)")
-            continue
-        if _same_file(path, key):
-            gaps.append(f"OpenAI key file not sent: {name}")
             continue
         if name not in committed and _secret_like(name):
             gaps.append(f"untracked secret-like file not sent: {name}")
@@ -492,7 +475,7 @@ class _CostCap:
                       "failed": self.failed, "in_flight": self.in_flight, "capped": self.capped, "reason": self.reason}
             if self._codex:
                 return {"cap": None, "tokens": self._spent_units, **counts}
-            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), **counts}
+            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "tokens": None, **counts}
 
 
 def _tokens(result: dict) -> int:
@@ -512,6 +495,16 @@ def _billed(result: dict) -> int:
     if result.get("usage") is not None:  # a billed response whose call failed afterwards
         usages.append(result["usage"])
     return sum(pricing.units(usage) for usage in usages)
+
+
+def exit_stop(reason: str | None) -> str | None:
+    """The audit exit.stop value for a cost.json reason; None when the meter stopped nothing. Exit 130 is always an
+    interrupt, and exit 3 with no reason is the time limit."""
+    if reason is None:
+        return None
+    if reason == _PLAN_LIMIT:
+        return "plan limit"
+    return "cost cap" if reason == "cost cap reached" else "failed"
 
 
 def _partial_line(meter: _CostCap) -> str | None:
@@ -712,13 +705,12 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
                                   mapping_share_spent=meter.mapping_share_spent, audit_scope=scope)
         if progress is not None:
+            progress.phase("session")
             progress.attach(store, meter)
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()
         feedback = _deliver(coordinator, messages, done) if messages else None
-        if progress is not None:
-            progress.phase("session")
         try:
             result = coordinator.run()
             finished = coordinator.clock()  # the time limit is judged when the run ended, not after the drain

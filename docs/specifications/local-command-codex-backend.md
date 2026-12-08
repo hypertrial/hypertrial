@@ -50,13 +50,19 @@ Decision: [`local-runs-may-use-codex.md`](../decisions/local-runs-may-use-codex.
   cancelled, not failed.
 - Output: the terminal summary and `report.html` show tokens used instead of
   "Spent $X of $Y cap". `report.json` gains top-level `backend` and `model` on
-  both backends; on Codex its cost block has `cap: null` and `tokens`.
+  both backends; on Codex its cost block has `cap: null` and `tokens`, and on
+  Responses `tokens` is `null`.
+- `cost.json` keeps the exact stop `reason` ("cost cap reached", the plan limit
+  words, or a failure reason). `exit_stop` maps it to the audit `exit.stop`
+  values `cost cap`, `plan limit` or `failed`. Exit 130 is always an interrupt;
+  exit 3 with no reason is the time limit.
 - Mapping share: with no cap, only the session-time share limits mapping.
 
 ## Invariants
 
 - Without the option, terminal output and exit codes are unchanged;
-  `report.json` gains only `backend` and `model`.
+  `report.json` gains only `backend` and `model`, and its cost block gains
+  `tokens` (null on Responses).
 - No fallback between backends.
 - An unmetered call ends the run with exit 2.
 - Keys are never printed; `OPENAI_API_KEY` and `CODEX_API_KEY` stay stripped

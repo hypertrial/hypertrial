@@ -48,17 +48,13 @@ Transient `429` and `503` responses and connection resets are retried within the
 timeout. Billing and quota errors (any code or type containing `quota`, or a
 spend/usage limit) and other `4xx` responses are not retried.
 
-The API key is read from, in order:
+The API key is read only from the macOS Keychain: a generic password, service
+`org.hypertrial.mentat.openai`, account `api-key`, read through `/usr/bin/security`. `mentat settings api-key set`
+or Duke Setup stores it. `OPENAI_API_KEY` in the environment and key files are not read.
 
-1. `OPENAI_API_KEY` in the environment.
-2. The file named by `MENTAT_OPENAI_ENV_FILE`, or `~/.config/mentat/openai.env` by default.
-   It must contain a line `OPENAI_API_KEY=...` (optionally quoted). The file must be a
-   regular file owned by you with no group or other permissions (`chmod 600`); otherwise
-   it is refused.
-
-When no key is found, the job fails and names both sources. Mentat never falls back to
+When no key is found, the job fails and points to `mentat settings api-key set` or Duke Setup. Mentat never falls back to
 Codex or another credential. Keys are never printed or written to artifacts, and
-`mentat doctor` reports only whether a key is present and its source.
+`mentat doctor` reports only whether a key is present.
 
 The Codex backend (`--agent-backend codex`, or `MENTAT_AGENT_BACKEND=codex`) is optional
 and uses only the ChatGPT sign-in of the Codex CLI (`codex login`). Mentat removes
@@ -94,7 +90,8 @@ usage or rate limit, and the exit code is 3. An unmetered call (exit 2) takes pr
 Codex failure text is redacted before it is shown in the terminal, written to the report or returned to the coordinator (keys, bearer tokens, JWTs and the values of JSON fields named as tokens, secrets or passwords; the private `codex-events.jsonl` still holds the raw event stream) and cut to 300 characters. The stop reason is "ChatGPT plan usage or rate limit reached".
 The terminal summary and `report.html` show tokens used instead of the spend.
 `report.json` records `backend` and `model`; Codex runs record `gpt-6.1-terra`, because local Codex calls
-pass `--model gpt-6.1-terra` at high reasoning effort, as hosted Codex calls do.
+pass `--model gpt-6.1-terra` at high reasoning effort, as hosted Codex calls do. On Responses the cost block has `tokens: null`.
+`cost.json` keeps the exact stop reason in `reason` (for example `cost cap reached`); an audit maps it to its `exit.stop` value.
 
 Known limitations of the Codex backend:
 
