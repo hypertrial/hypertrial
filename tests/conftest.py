@@ -7,7 +7,8 @@ import pytest
 from mentat import canonical, evidence, evidence_report, project_formal, records
 
 # Tool homes that real runs read from the operator's home. Read at import, before any test moves HOME.
-_REAL_TOOL_HOMES = {"ELAN_HOME": Path.home() / ".elan", "DOCKER_CONFIG": Path.home() / ".docker"}
+_REAL_TOOL_HOMES = {"ELAN_HOME": Path.home() / ".elan", "DOCKER_CONFIG": Path.home() / ".docker",
+                    "COLIMA_HOME": Path.home() / ".colima"}
 
 
 @pytest.fixture(scope="session")
