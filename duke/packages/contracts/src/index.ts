@@ -50,7 +50,7 @@ export interface ProjectRequirements { projectId: string; base: string; status: 
 export interface TaskEvidence { taskId: string; runId?: string; revision?: string; status: 'available' | 'unavailable' | 'invalid'; assurance?: Assurance; record?: { recordedAt?: string; status: string; behaviorSkipped?: boolean; runner?: string; artifactNames: string[]; toolVersions: { name: string; version: string }[]; omissions: string[] } }
 export interface EvidenceRunRef { runId: string; base: string; revision: string; runner: string; contractDigest: string }
 export interface EvidenceProjection { run: EvidenceRunRef & { manifestDigest: string; status: string; qualificationStatus?: string }; claims: { id: string; statement: string; assumptions: string[]; locations?: {commit:string;blob:string;path:string;start_line:number;end_line:number}[]; assurance?: {implementation_checks?:{check_id:string;case_ids?:string[]}[];witness_checks?:{check_id:string;case_ids?:string[]}[];bounds?:{id:string;statement:string;kind:string;assumption?:string;checks?:{check_id:string;case_ids?:string[]}[]}[];exclusions?:{scenario:string;reason:string;effect:string;affected_claims:string[]}[];deviations?:{citation:{commit:string;blob:string;path:string;start_line:number;end_line:number};rationale:string;effect:string}[]}; checks: {id:string;method:string;status:string;engine?:string;artifacts:Record<string,{name:string;sha256:string}>;artifactOmissions:string[];logOmissions:string[];outcome?:string;qualified?:boolean;requiredCases?:string[];caseResults?:Record<string,string>}[] }[]; environment: {runner:string;tools:Record<string,string>;platform?:string;image?:string;image_id?:string}; omissions:string[] }
-export interface ScopedComparison { mode: string; status: string; before: EvidenceProjection['run']; after: EvidenceProjection['run']; scopeDifferences:string[]; environmentChanged:boolean; inputChanges?:Record<string,string>; claims: {id:string;definition?:string;checks?:{id:string;kind?:string;before?:{status:string};after?:{status:string}}[];before?:{checks:{id:string;kind:string;status:string}[]}|null;after?:{checks:{id:string;kind:string;status:string}[]}|null}[]; omissions:string[] }
+export interface ScopedComparison { mode: string; status: string; before: EvidenceProjection['run']; after: EvidenceProjection['run']; scopeDifferences:string[]; environmentChanged:boolean; inputChanges?:Record<string,string>; claims: {id:string;statement?:string;definition?:string;checks?:{id:string;kind?:string;before?:{status:string};after?:{status:string}}[];before?:{checks:{id:string;kind:string;status:string}[]}|null;after?:{checks:{id:string;kind:string;status:string}[]}|null}[]; omissions:string[] }
 export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number }
 // S1 exchange slice: bridge results for workspaces, scope, audit runs and rule decisions (bridge S1 amendment).
 export type WorkspaceTemplate = 'rust' | 'python' | 'node';
@@ -175,7 +175,7 @@ export const mentatPinSchema = z.object({ version: z.string().min(1).max(64), pa
 export type MentatPin = z.infer<typeof mentatPinSchema>;
 const bridgeClaimSchema = z.object({ id: z.string(), statement: z.string(), assumptions: z.array(z.string()), checks: z.array(z.object({ id: z.string(), kind: z.string(), status: z.string(), detail: z.string() })).optional() }).passthrough();
 const assuranceSchema = z.object({ status: z.enum(['unconfigured','pending','running','pass','fail','incomplete']), eligible: z.boolean(), accepted: z.boolean(), freshness: z.enum(['current','historical','unknown']), claims: z.array(bridgeClaimSchema), runId: z.string().optional(), revision: z.string().optional(), review: reviewSummarySchema.optional(), acceptance: decisionEntrySchema.optional() }).passthrough();
-const projectedRun = z.object({runId:z.string(),base:z.string(),revision:z.string(),runner:z.string(),contractDigest:z.string(),manifestDigest:z.string(),status:z.string(),qualificationStatus:z.string().optional()});
+const projectedRun = z.object({runId:z.string(),base:z.string(),revision:z.string(),contractDigest:z.string(),manifestDigest:z.string(),status:z.string(),qualificationStatus:z.string().optional()});
 const citation = z.object({commit:z.string(),blob:z.string(),path:z.string(),start_line:z.number(),end_line:z.number()});
 const evidenceRef = z.object({check_id:z.string(),case_ids:z.array(z.string()).optional()});
 const projectedAssurance = z.object({implementation_checks:z.array(evidenceRef).optional(),witness_checks:z.array(evidenceRef).optional(),bounds:z.array(z.object({id:z.string(),statement:z.string(),kind:z.string(),checks:z.array(evidenceRef).optional(),assumption:z.string().optional()})).optional(),exclusions:z.array(z.object({scenario:z.string(),reason:z.string(),effect:z.string(),affected_claims:z.array(z.string())})).optional(),deviations:z.array(z.object({citation,rationale:z.string(),effect:z.string()})).optional()});
@@ -348,23 +348,28 @@ export const cohortResultSchema = z.object({ cohortId: cohortIdSchema, workspace
   .refine(value => (value.status === 'imported') === (value.start === null), { message: 'Cohort status does not match its start.' })
   .refine(value => (value.status === 'stopped') === (value.stop !== null), { message: 'Cohort status does not match its stop.' });
 export const cohortListResultSchema = z.object({ cohorts: z.array(z.object({ cohortId: cohortIdSchema, createdAt: datetimeSchema, status: cohortStatusSchema, cases: z.number().int().min(1) }).strict()) }).strict();
+// M10: one export shape for every kind. Run bundles carry no repo or base; the run is named by its ID alone.
 export const evidenceExportParamsSchema = z.union([
-  z.object({ runId: runIdSchema, out: absolutePathSchema, repo: z.string().min(1).optional(), base: revisionSchema.optional() }).strict(),
+  z.object({ runId: runIdSchema, out: absolutePathSchema }).strict(),
   z.object({ campaignId: campaignIdSchema, out: absolutePathSchema }).strict(),
   z.object({ cohortId: cohortIdSchema, out: absolutePathSchema }).strict(),
 ]);
-const evidenceExportBundleSchema = z.discriminatedUnion('kind', [
+export const evidenceExportResultSchema = z.discriminatedUnion('kind', [
+  z.object({ path: absolutePathSchema, kind: z.literal('run'), id: runIdSchema, manifestDigest: sha256Schema, files: z.number().int().min(0) }).strict(),
   z.object({ path: absolutePathSchema, kind: z.literal('campaign'), id: campaignIdSchema, manifestDigest: sha256Schema, files: z.number().int().min(0) }).strict(),
   z.object({ path: absolutePathSchema, kind: z.literal('cohort'), id: cohortIdSchema, manifestDigest: sha256Schema, files: z.number().int().min(0) }).strict(),
 ]);
-export const evidenceExportResultSchema = z.union([z.object({ path: absolutePathSchema, runId: runIdSchema }).strict(), evidenceExportBundleSchema]);
 export const evidenceVerifyParamsSchema = z.object({ path: absolutePathSchema }).strict();
-const evidenceVerifyCheckSchema = z.object({ name: z.enum(['files', 'journal', 'approved_scope', 'gate_b', 'inputs', 'deviations']), status: z.enum(['pass', 'violation']), detail: z.string().min(1) }).strict();
-const evidenceVerifyBase = { status: z.enum(['pass', 'violation']), checks: z.array(evidenceVerifyCheckSchema).length(6), counts: z.object({ audits: z.number().int().min(0), entries: z.number().int().min(0), files: z.number().int().min(0) }).strict() };
+// Each kind names its checks in order; a run bundle has its own five.
+const evidenceVerifyCheckList = (names: readonly [string, ...string[]]) => z.array(z.object({ name: z.enum(names), status: z.enum(['pass', 'violation']), detail: z.string().min(1) }).strict()).length(names.length);
+const bundleVerifyChecks = ['files', 'journal', 'approved_scope', 'gate_b', 'inputs', 'deviations'] as const;
+const runVerifyChecks = ['files', 'journal', 'run', 'approved_contract', 'decisions'] as const;
+const evidenceVerifyBase = { status: z.enum(['pass', 'violation']), counts: z.object({ audits: z.number().int().min(0), entries: z.number().int().min(0), files: z.number().int().min(0) }).strict() };
 // A bundle passes exactly when every check passes; deviations always passes.
 export const evidenceVerifyResultSchema = z.discriminatedUnion('kind', [
-  z.object({ ...evidenceVerifyBase, kind: z.literal('campaign'), id: campaignIdSchema }).strict(),
-  z.object({ ...evidenceVerifyBase, kind: z.literal('cohort'), id: cohortIdSchema }).strict(),
+  z.object({ ...evidenceVerifyBase, kind: z.literal('campaign'), id: campaignIdSchema, checks: evidenceVerifyCheckList(bundleVerifyChecks) }).strict(),
+  z.object({ ...evidenceVerifyBase, kind: z.literal('cohort'), id: cohortIdSchema, checks: evidenceVerifyCheckList(bundleVerifyChecks) }).strict(),
+  z.object({ ...evidenceVerifyBase, kind: z.literal('run'), id: runIdSchema, checks: evidenceVerifyCheckList(runVerifyChecks) }).strict(),
 ]).refine(value => value.status === 'pass' ? value.checks.every(check => check.status === 'pass') : value.checks.some(check => check.status === 'violation'), { message: 'Evidence status does not match its checks.' });
 export type CohortResult = z.infer<typeof cohortResultSchema>;
 export type CohortCase = z.infer<typeof cohortCaseSchema>;
@@ -372,6 +377,20 @@ export type CohortStop = z.infer<typeof cohortStopSchema>;
 export type CohortList = z.infer<typeof cohortListResultSchema>;
 export type CohortImportParams = z.infer<typeof cohortImportParamsSchema>;
 export type CohortStartParams = z.infer<typeof cohortStartParamsSchema>;
+// M10 contract review, OpenSpec drafts and evidence compare. Results are checked as Mentat returns them.
+const specCheckChangeSchema = z.object({ before: z.unknown(), after: z.unknown() }).strict();
+const specCheckDeltaSchema = z.object({ against: revisionSchema, against_digest: sha256Schema, base: revisionSchema, contract_digest: sha256Schema, claims: z.record(z.string(), specCheckChangeSchema), formal: z.record(z.string(), specCheckChangeSchema), behavior: z.record(z.string(), specCheckChangeSchema), order: z.record(z.string(), specCheckChangeSchema), settings: z.record(z.string(), specCheckChangeSchema), approved_files: z.record(z.string(), specCheckChangeSchema), base_files: z.record(z.string(), specCheckChangeSchema), git_diff: z.string().min(1) }).strict();
+const specCheckContractSchema = z.object({ version: z.literal(1), claims: z.array(z.object({ id: z.string(), statement: z.string() }).passthrough()), formal: z.array(z.object({ id: z.string() }).passthrough()), behavior: z.array(z.object({ id: z.string() }).passthrough()) }).passthrough();
+// `delta` is null until there is an earlier approval to compare with (or `against` names one).
+export const specCheckResultSchema = z.object({ repo: absolutePathSchema, base: revisionSchema, contract_digest: sha256Schema, contract: specCheckContractSchema, lean_runs_on_host: z.boolean(), approved_files: z.record(z.string(), sha256Schema), base_files: z.record(z.string(), z.object({ staged: z.string(), sha256: sha256Schema }).strict()), review: z.array(z.object({ id: z.string(), statement: z.string(), formal: z.array(z.object({ id: z.string() }).passthrough()), behavior: z.array(z.object({ id: z.string() }).passthrough()) }).passthrough()), delta: specCheckDeltaSchema.nullable() }).strict();
+const openspecClaimSchema = z.object({ claim: z.object({ id: z.string().regex(/^openspec\.[a-f0-9]{64}$/), title: z.string(), statement: z.string(), provenance: z.object({ origin: z.literal('declared'), citations: z.array(citation) }).strict() }).strict(), requires_behavior_check: z.literal(true) }).strict();
+// Diagnostics make a draft incomplete; a draft with none is complete, even when it has no claims.
+export const openspecDraftSchema = z.object({ schema_version: z.literal(1), status: z.enum(['pass', 'incomplete']), revision: revisionSchema, claims: z.array(openspecClaimSchema), diagnostics: z.array(z.object({ path: z.string().min(1), line: z.number().int().min(1), detail: z.string().min(1) }).strict()) }).strict()
+  .refine(value => (value.status === 'incomplete') === (value.diagnostics.length > 0), { message: 'OpenSpec status does not match its diagnostics.' });
+// Pinned refs name a run as it was when the caller read it; the service refuses a pin that no longer matches.
+const evidencePinSchema = z.object({ runId: runIdSchema, base: revisionSchema, revision: revisionSchema, contractDigest: sha256Schema }).strict();
+export const evidenceCompareParamsSchema = z.object({ repo: absolutePathSchema, before: evidencePinSchema, after: evidencePinSchema, acrossContracts: z.boolean().optional() }).strict();
+export const evidenceCompareResultSchema = z.object({ mode: z.string(), status: z.string(), before: projectedRun, after: projectedRun, scopeDifferences: z.array(z.string()), environmentChanged: z.boolean(), inputChanges: z.record(z.string(), z.string()).optional(), claims: z.array(z.object({ id: z.string(), statement: z.string().optional(), definition: z.string().optional(), checks: z.array(comparedCheck).optional(), before: comparedSide, after: comparedSide })), omissions: z.array(z.string()) });
 // M9 autonomy runs and sessions. Params are strict; results and the notification are checked as Mentat returns them.
 const utf8 = new TextEncoder();
 const bytesAtMost = (limit: number) => (value: string) => utf8.encode(value).byteLength <= limit;
@@ -435,7 +454,9 @@ export const autonomyUpdatedSchema = z.object({ runId: runIdSchema, repo: absolu
 export const autonomyUpdatedNotificationSchema = z.object({ method: z.literal('autonomy.updated'), params: autonomyUpdatedSchema }).strict();
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'evidence.inspect') return z.object({run:projectedRun,claims:z.array(z.object({id:z.string(),statement:z.string(),assumptions:z.array(z.string()),locations:z.array(citation).optional(),assurance:projectedAssurance.optional(),checks:z.array(projectedCheck)})),environment:z.object({runner:z.string(),tools:z.record(z.string(),z.string()),platform:z.string().optional(),image:z.string().optional(),image_id:z.string().optional()}),omissions:z.array(z.string())}).parse(value);
-  if (method === 'evidence.compareScoped') return z.object({mode:z.string(),status:z.string(),before:projectedRun,after:projectedRun,scopeDifferences:z.array(z.string()),environmentChanged:z.boolean(),inputChanges:z.record(z.string(),z.string()).optional(),claims:z.array(z.object({id:z.string(),definition:z.string().optional(),checks:z.array(comparedCheck).optional(),before:comparedSide,after:comparedSide})),omissions:z.array(z.string())}).parse(value);
+  if (method === 'evidence.compare') return evidenceCompareResultSchema.parse(value);
+  if (method === 'spec.check') return specCheckResultSchema.parse(value);
+  if (method === 'spec.importOpenspec') return openspecDraftSchema.parse(value);
   if (method === 'initialize') return z.object({protocol:z.literal(2),instanceId:z.string().regex(/\S/),mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema})}).parse(value);
   if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,queue:queueStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional()}).optional()}).parse(value);
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
