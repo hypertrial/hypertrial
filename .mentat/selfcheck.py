@@ -791,7 +791,7 @@ def provenance(root):
 def review_sync(root):
     from unittest.mock import patch
 
-    from mentat import claims_notion
+    from mentat import claims_notion, keychain
 
     f = Fixture(root)
     path = f.repo / ".mentat/contract.json"
@@ -825,7 +825,7 @@ def review_sync(root):
     text = "Before\n\n" + claims_notion._START + "\n\n---\n\nAfter"
     calls = []
 
-    def request(page_id, payload=None):
+    def request(page_id, payload=None, **_):
         nonlocal text
         calls.append((page_id, payload))
         if payload:
@@ -837,7 +837,10 @@ def review_sync(root):
             text = text.replace(update[0]["old_str"], published)
         return text
 
-    with patch.object(claims_notion, "_request", side_effect=request):
+    with (
+        patch.object(claims_notion, "_request", side_effect=request),
+        patch.object(keychain, "read", return_value="ntn_0123456789abcdefABCDEF0123456789"),
+    ):
         result = f.invoke(
             "claims", "publish", "--repo", str(f.repo), "--base", base, "--notion", page
         )

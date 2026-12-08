@@ -146,7 +146,7 @@ def test_watcher_skips_a_bad_audit_receipt_and_still_pushes_the_others(state, mo
 def test_system_status_reads_the_keychain_once_and_settings_keep_it_current(state, quiet, fake_security, monkeypatch):
     reads = []
     real_status = keychain.status
-    monkeypatch.setattr(keychain, "status", lambda item: reads.append(1) or real_status(item))
+    monkeypatch.setattr(keychain, "status", lambda item: (item is keychain.OPENAI and reads.append(1)) or real_status(item))
     bridge = Bridge(state)
     assert bridge.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
     assert bridge.call("settings.setApiKey", {"key": KEY}) == {"set": True, "last4": "0001"}

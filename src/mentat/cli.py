@@ -31,8 +31,7 @@ from . import (
 )
 from .autonomy_runtime import Cancellable, codex_status
 from .canonical import decode_json, json_bytes
-from .claims import checked_claims, provenance_lines, write_claims
-from .claims_notion import notion_claims
+from .claims import provenance_lines
 from .command import emit, finish, operator_confirm, visible_text
 from .decision import approval as _approval
 from .decision import saved_run as _saved_run
@@ -74,6 +73,7 @@ intent_app = typer.Typer(no_args_is_help=True)
 campaign_app = typer.Typer(no_args_is_help=True)
 settings_app = typer.Typer(no_args_is_help=True)
 api_key_app = typer.Typer(no_args_is_help=True)
+notion_token_app = typer.Typer(no_args_is_help=True)
 app.add_typer(workspace_app, name="workspace", help="Create and inspect workspaces.")
 app.add_typer(scope_app, name="scope", help="Save and approve the audit scope of a workspace.")
 app.add_typer(audit_app, name="audit", help="Start, inspect and cancel module-scoped audits.")
@@ -84,6 +84,7 @@ app.add_typer(intent_app, name="intent", help="Answer one question of a complete
 app.add_typer(campaign_app, name="campaign", help="Show the Run Again campaign of an approved scope.")
 app.add_typer(settings_app, name="settings", help="Set the OpenAI API key and other local settings.")
 settings_app.add_typer(api_key_app, name="api-key", help="Keep the OpenAI API key in the macOS Keychain.")
+settings_app.add_typer(notion_token_app, name="notion-token", help="Keep the Notion token in the macOS Keychain.")
 showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris configuration bug.")
 
 Repo = Annotated[Path, typer.Option(exists=True, file_okay=False, help="Local Git repository.")]
@@ -257,10 +258,17 @@ def _error(exc: Exception, output_json: bool) -> None:
 
 
 @claims_app.command("render")
-def render_claims(repo: Repo, output_json: JsonOutput = False) -> None:
-    """Regenerate working-tree .mentat/claims.md from the contract."""
+def render_claims(
+    repo: Repo,
+    base: Annotated[str | None, typer.Option(help="Full commit ID whose contract to render. Prints the Claims Spec and writes nothing.")] = None,
+    output_json: JsonOutput = False,
+) -> None:
+    """Regenerate working-tree .mentat/claims.md from the contract, or with --base print the Claims Spec at that commit."""
     try:
-        write_claims(repo)
+        if base is not None:
+            _print(service.claims_render(repo, base))
+            return
+        service.claims_write(repo)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
@@ -271,24 +279,12 @@ def _review_claims(
     repo: Path, base: str | None, notion: str | None, output_json: bool, *, publish: bool
 ) -> None:
     try:
-        if notion is not None and base is None:
-            raise ValueError("Notion Claims Spec operations require --base with a full commit ID")
-        content, local_matches = checked_claims(repo, base)
-        matches = local_matches
-        detail = ".mentat/claims.md is up to date"
-        if not local_matches:
-            detail = "missing or stale .mentat/claims.md; run mentat claims render"
-        elif notion is not None and base is not None:
-            matches = notion_claims(notion, content, base, publish=publish)
-            detail = (
-                "Notion Claims Spec is in sync"
-                if matches
-                else "Notion Claims Spec is missing or stale"
-            )
+        result = service.claims_sync(repo, base, notion, publish=publish)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
-    finish({"status": "pass" if matches else "violation", "detail": detail}, output_json)
+    passed = result["local"] == "pass" and result["notion"] != "violation"
+    finish({"status": "pass" if passed else "violation", "detail": result["detail"]}, output_json)
 
 
 @claims_app.command("check")
@@ -1472,29 +1468,31 @@ def queue_entries(ctx: typer.Context, output_json: JsonOutput = False) -> None:
         typer.echo(f"{entry['position']}  {entry['kind']}  {entry.get('label', 'Another Mentat State')}  {status}")
 
 
-@api_key_app.command("set")
-def api_key_set() -> None:
-    """Store the OpenAI API key in the Keychain. Reads one line from stdin; a terminal is prompted without echo."""
-    try:
-        key = getpass.getpass("OpenAI API key: ") if sys.stdin.isatty() else sys.stdin.readline()
-        _print(service.set_secret("openai", key.strip()))
-    except _USER_ERRORS as exc:
-        _error(exc, True)
+def _secret_commands(group: typer.Typer, name: str, label: str, prompt: str) -> None:
+    """The set, clear and status commands of one Keychain secret. The value comes from stdin or a hidden prompt, never argv."""
+
+    @group.command("set", help=f"Store the {label} in the Keychain. Reads one line from stdin; a terminal is prompted without echo.")
+    def secret_set() -> None:
+        try:
+            value = getpass.getpass(prompt) if sys.stdin.isatty() else sys.stdin.readline()
+            _print(service.set_secret(name, value.strip()))
+        except _USER_ERRORS as exc:
+            _error(exc, True)
+
+    @group.command("clear", help=f"Remove the {label} from the Keychain. Clearing an unset {label} is harmless.")
+    def secret_clear() -> None:
+        try:
+            _print(service.clear_secret(name))
+        except _USER_ERRORS as exc:
+            _error(exc, True)
+
+    @group.command("status", help=f"Show whether the {label} is set and its last four characters. It is never shown.")
+    def secret_status() -> None:
+        try:
+            _print(service.secret_status(name))
+        except _USER_ERRORS as exc:
+            _error(exc, True)
 
 
-@api_key_app.command("clear")
-def api_key_clear() -> None:
-    """Remove the OpenAI API key from the Keychain. Clearing an unset key is harmless."""
-    try:
-        _print(service.clear_secret("openai"))
-    except _USER_ERRORS as exc:
-        _error(exc, True)
-
-
-@api_key_app.command("status")
-def api_key_status() -> None:
-    """Show whether the OpenAI API key is set and its last four characters. The key is never shown."""
-    try:
-        _print(service.secret_status("openai"))
-    except _USER_ERRORS as exc:
-        _error(exc, True)
+_secret_commands(api_key_app, "openai", "OpenAI API key", "OpenAI API key: ")
+_secret_commands(notion_token_app, "notion", "Notion token", "Notion token: ")
