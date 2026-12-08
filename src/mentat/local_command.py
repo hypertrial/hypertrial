@@ -383,7 +383,7 @@ class _CostCap:
         self._cap_units = None if self._codex else Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
         self._spent_units = 0  # billing units on Responses; total tokens on Codex
-        self._reserve_units = 0 if self._codex else min(_CALL_RESERVE_UNITS, self._cap_units)  # held per in-flight call
+        self._reserve_units = 0 if self._cap_units is None else min(_CALL_RESERVE_UNITS, self._cap_units)  # held per in-flight call
         self._reserved_units = 0  # the reservations of in-flight calls, released when they settle
         self.calls = 0
         self.succeeded = 0
