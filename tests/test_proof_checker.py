@@ -178,6 +178,13 @@ def test_approved_audit_runs_one_export_and_no_comparator(engine):
     assert set(audit["inputs"]) == {"Audit.lean", "policy.json", "Challenge.ndjson"}
 
 
+def test_the_comparator_runs_lake_with_the_container_as_its_sandbox(engine):
+    proof_checker.check_submission(APPROVED, VALID, **POLICY)
+    (comparator,) = _runs(engine, "comparator")
+    argv = list(comparator["args"][comparator["args"].index("mentat-step") + 1:])
+    assert argv[:3] == ["lake", "comparator", "--inadvisably-no-sandbox"]
+
+
 def test_each_step_receives_exactly_its_declared_inputs(engine):
     engine.answers["compile"] = lambda outputs: (0, b"", {outputs[0]: b"compiled " + outputs[0].encode()})
     proof_checker.check_submission(APPROVED, VALID, **POLICY)

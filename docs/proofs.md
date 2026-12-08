@@ -12,11 +12,14 @@ must be running (`mentat runner start`). Lean 4.35.0 exists only inside the Ment
 Lean image, `mentat-lean:4.35.0`. Build it once with `mentat proof build-image`. The
 image's Dockerfile is part of Mentat. It downloads the official Lean 4.35.0 release
 archive from `github.com/leanprover/lean4/releases`, checks the archive's sha256 before
-unpacking it, and runs as user 65534. Network is available only during that build.
-Nothing is installed into your home directory, `PATH` or Homebrew.
+unpacking it, and runs as user 65534. The build also installs Debian's `git` package
+from deb.debian.org, which the comparator needs. Network is available only during that
+build. Nothing is installed into your home directory, `PATH` or Homebrew.
 
 Each Lean step runs in its own fresh container with no network, a read-only root
-filesystem, no host mounts and no environment beyond the image's. A step sees only
+filesystem, no host mounts and no environment beyond the image's. The comparator runs
+with `lake comparator --inadvisably-no-sandbox` because that container is already the
+sandbox. A step sees only
 the files it declares. Limits are 120 seconds per attempt, 2 CPUs, 3 GiB of memory,
 128 processes, a 384 MiB `/work` tmpfs and a 128 MiB `/tmp` tmpfs. The host driver
 reads only the exit codes of the steps that decide the verdict. Other step output is

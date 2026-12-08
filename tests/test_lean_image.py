@@ -59,6 +59,15 @@ def test_the_only_download_is_the_official_lean_release_with_its_pinned_sha256()
     assert LEAN_TAG == "mentat-lean:4.35.0"
 
 
+def test_the_runtime_stage_installs_only_git_from_debian_during_the_build():
+    runtime = LEAN.split("\nFROM ")[1]
+    installs = [line for line in runtime.splitlines() if "apt-get install" in line]
+    assert len(installs) == 1
+    assert installs[0].endswith("--no-install-recommends git \\")
+    assert runtime.index("apt-get update") < runtime.index("apt-get install")
+    assert runtime.index("apt-get install") < runtime.index("COPY --from=fetch")
+
+
 def test_no_toolchain_manager_or_home_resolution_appears():
     for forbidden in ("elan", "$HOME", "brew"):
         assert forbidden not in LEAN

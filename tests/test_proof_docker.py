@@ -137,7 +137,6 @@ def test_the_identity_names_the_image_and_the_approved_audit_accepts_the_source(
 
 
 def test_the_real_checker_accepts_the_valid_proof(lean_image):
-    # Fails until the comparator step runs in the image: `lake comparator` needs bwrap, which the image lacks.
     result = proof_checker.check_submission(APPROVED, VALID, **POLICY)
     _assert_checked(result, proof_checker.checker_identity(), APPROVED, VALID, "accepted")
 
@@ -312,7 +311,6 @@ def campaign_repo(tmp_path):
 
 
 def test_a_submission_is_checked_and_verified_with_its_campaign(lean_image, campaign_repo, tmp_path):
-    # Fails until the comparator step runs in the image, as the valid-proof check above does.
     repo, base, state = campaign_repo.repo, campaign_repo.base, campaign_repo.state
     out = tmp_path / "task"
     prepared = service.proof_prepare(state, repo, base, base, str(out), targets=["first"])

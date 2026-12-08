@@ -82,6 +82,9 @@ RUN set -eu; cd /tmp; f=lean-$LEAN_VERSION-linux_aarch64; \
     echo "$LEAN_SHA256  $f.tar.zst" | sha256sum -c -; tar --zstd -xf $f.tar.zst; mv $f /opt/lean; \
     /opt/lean/bin/lean --version | grep -q "^Lean (version $LEAN_VERSION,"; test -x /opt/lean/bin/leanchecker
 FROM {_DEBIAN}
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /opt/lean /opt/lean
 RUN chmod -R a+rX,go-w /opt/lean
 ENV PATH=/opt/lean/bin:/usr/bin:/bin HOME=/tmp LANG=C.UTF-8

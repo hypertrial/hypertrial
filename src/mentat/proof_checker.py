@@ -252,8 +252,9 @@ def _judge(image_id, approved, solution, policy, deadline):
                 "Lean environment audit could not establish the policy")
         if mode == "approved":
             return "accepted", "Approved Lean declarations and theorem holes passed the environment audit", bytes(logs)
+        # Safe because the step container is the sandbox: no network, read-only root, no host mounts.
         code, _ = step(
-            ["lake", "comparator", "--challenge-from-export", "Challenge.ndjson", "--solution-from-export", "Solution.ndjson"],
+            ["lake", "comparator", "--inadvisably-no-sandbox", "--challenge-from-export", "Challenge.ndjson", "--solution-from-export", "Solution.ndjson"],
             {**exports, **_comparator_project(policy)},
         )
         if code:
