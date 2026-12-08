@@ -50,6 +50,10 @@ export const pausedAtTimeLimit = (): { runs: Json[]; session: Json } => ({
   session: sessionAt('paused'),
 });
 
+// A queued run whose cancel is requested before its runner started, and a queued run canceled after its session was paused.
+export const cancelingQueued = (): { runs: Json[]; session: null } => ({ runs: [runWith(ex.autonomyQueued, { status: 'cancel_requested' })], session: null });
+export const canceledQueuedAfterPause = (): { runs: Json[]; session: Json } => ({ runs: [runWith(ex.autonomyQueued, { status: 'canceled' })], session: sessionAt('paused') });
+
 // Numbered records, for the tabs whose contents the example does not give.
 export const numbered = (label: string, total: number): Json[] => Array.from({ length: total }, (_, index) => ({ id: String(index + 1).padStart(32, '0'), statement: `${label} ${index + 1}`, status: 'current' }));
 const defaultRecords = (): Record<Resource, Json[]> => ({
