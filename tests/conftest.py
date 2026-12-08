@@ -6,7 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from mentat import canonical, evidence, evidence_report, keychain, project_formal, records
+from mentat import (
+    canonical,
+    claims_notion,
+    evidence,
+    evidence_report,
+    keychain,
+    project_formal,
+    records,
+)
 
 # Tool homes that real runs read from the operator's home. Read at import, before any test moves HOME.
 _REAL_TOOL_HOMES = {"ELAN_HOME": Path.home() / ".elan", "DOCKER_CONFIG": Path.home() / ".docker",
@@ -132,8 +140,9 @@ else:
 
 @pytest.fixture(autouse=True)
 def keychain_guard(tmp_path, monkeypatch):
-    """No test reaches the real Keychain: with no fake, security is a missing binary and fails as a KeychainError."""
+    """No test reaches the real Keychain or Notion: with no fake, security is a missing binary and Notion is a closed port."""
     monkeypatch.setattr(keychain, "SECURITY", str(tmp_path / "absent-security"))
+    monkeypatch.setattr(claims_notion, "API", "http://127.0.0.1:9/v1")
 
 
 @pytest.fixture
