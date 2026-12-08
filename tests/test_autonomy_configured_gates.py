@@ -61,7 +61,7 @@ def test_explicit_init_pins_generic_checks_and_enforces_policy(repo, tmp_path):
                                                 ["ruff", "check", "."]]
     assert policy["mandatory_worker_checks"] == [["python", "-m", "pytest", "tests"]]
     assert policy["mandatory_source_checks"] == config["source_checks"]
-    assert policy["schema_version"] == 2
+    assert policy["schema_version"] == 4
     assert json.loads(_policy_path(repo, state).read_text()) == policy
     for field in ("local_checks", "worker_checks", "source_checks"):
         changed = copy.deepcopy(config)

@@ -35,7 +35,7 @@ GET `/projects/:id/requirements?base=...` projects the committed `.mentat/fas.js
 
 GET `/tasks/:id/evidence` projects the current task's exact validated Mentat run. It exposes bounded provenance such as artifact names and recorded tool versions. Per-method details absent from the producer remain unreported. The browser can inspect the recorded export separately. `TaskDetail.runHistory` records runs Duke observed, preserving exact revision and historical acceptance independently of current eligibility. Errors are `{error:string}` with meaningful HTTP status.
 
-Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result` and `audit.list`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
+Mentat's `mentat bridge --stdio` uses bridge protocol 2: newline JSON requests `{id,method,params}` and responses `{id,result}` or `{id,error:{code,message}}`; notifications are `{method,params}`. Error codes are `invalid_request`, `unsupported`, `not_found`, `conflict`, `stale` and `internal`; `stale` means the reviewed subject changed between prepare and commit, or a token is expired, used or unknown. `internal` means the write outcome is uncertain, so Duke treats it as unknown and reconciles it with `decision.get`. Methods: `initialize`, `project.inspect`, `specification.get`, `verification.start`, `verification.cancel`, `operation.get`, `runs.list`, `runs.get`, `evidence.export`, `evidence.compare`, `evidence.inspect`, `evidence.compareScoped`, `decision.prepare`, `decision.commit`, `decision.get`, `decision.list`, `workspace.create`, `workspace.get`, `workspace.list`, `scope.get`, `scope.save`, `scope.draft`, `scope.dryRun`, `scope.diff`, `audit.start`, `audit.get`, `audit.events`, `audit.cancel`, `audit.result`, `audit.list`, `audit.log`, `queue.list`, `settings.setApiKey` and `settings.clearApiKey`. Scope params use `repo`, `base`, `revision` and `runner`; op identity is `operationId`. `verification.start` acknowledges `{operationId}` and notifies `operation.updated`; `operation.get` reconciles. Fixed operation IDs are idempotent; never replay unknown side effects.
 
 The browser is not evidence authority. The server never reads private Mentat stores. Coding completion, check verdict, source qualification, eligibility and human acceptance remain separate.
 
@@ -85,12 +85,16 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | scope.draft | `{operationId,workspaceId}` | `{operationId}`; the operation result is `{workspaceId,status,errors,revision,tokens}` |
 | scope.dryRun | `{operationId,workspaceId}` | `{operationId}`; the operation result is `{workspaceId,subjectDigest,passed,failed,incomplete}` |
 | scope.diff | `{workspaceId,against}`, where `against` is `draft` or `approved` | `{changes}` |
-| audit.start | `{auditId,workspaceId,seconds?}` | audit snapshot |
-| audit.get | `{auditId}` | audit snapshot |
+| audit.start | `{auditId,workspaceId,backend,seconds?,costCap?}` | audit snapshot |
+| audit.get | `{auditId}` | audit snapshot, with `backend`, `costCap` and `queuePosition` while queued |
 | audit.events | `{auditId,after?,limit?}` | `{events,next,done}` |
 | audit.cancel | `{auditId}` | audit snapshot |
 | audit.result | `{auditId}` | rules with verdicts, gaps, checks and decision standing |
 | audit.list | `{workspaceId}` | `{audits}`, newest first |
+| audit.log | `{auditId,after?,limit?}` | `{text,next,size,done}` |
+| queue.list | none | `{entries}` |
+| settings.setApiKey | `{key}` | `{set,last4}` |
+| settings.clearApiKey | none | `{set:false,last4:null}` |
 
 The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1 and H1 amendments.
 
@@ -143,11 +147,11 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 
 `GET /api/v1/workspaces/:id/scope` calls `scope.get` and adds `unknownDecision?` from Duke's decision records whose target is the workspace ID. `POST /api/v1/workspaces/:id/scope` takes `{summary, plan, manifest, requirements}` and calls `scope.save`.
 
-`GET /api/v1/workspaces/:id/audits` calls `audit.list`. `POST /api/v1/audits {workspaceId, seconds?}` calls `audit.start`. Duke generates the `auditId` as a random UUID without dashes, and returns 202. `GET /api/v1/audits/:id` calls `audit.get`, and `POST /api/v1/audits/:id/cancel` calls `audit.cancel`. `GET /api/v1/audits/:id/result` calls `audit.result`, and each rule gets `unknownDecision?` with target `aid:obligationId`.
+`GET /api/v1/workspaces/:id/audits` calls `audit.list`. `POST /api/v1/audits` calls `audit.start`; its body is amended in the H2 section below. `GET /api/v1/audits/:id` calls `audit.get`, and `POST /api/v1/audits/:id/cancel` calls `audit.cancel`. `GET /api/v1/audits/:id/result` calls `audit.result`, and each rule gets `unknownDecision?` with target `aid:obligationId`.
 
 `POST /api/v1/decisions/prepare` also accepts `{kind:'scope.approval', workspaceId}` and `{kind:'rule.decision', auditId, obligationId, action, reason?}`. Their targets are the workspace ID and `aid:obligationId`. `commit` and `reconcile` are unchanged. A `MentatError` with code `not_found` maps to HTTP 404.
 
-The browser polls `/audits/:id` every 1 s while the audit is `queued`, `running` or `cancel_requested`, and polls the workspace operation every 2 s. Audit progress has no server-sent events in S1.
+The browser polls the workspace operation every 2 s. Audit progress is pushed in H2 (see below), and its S1 1 s polling is removed.
 
 ## Scope hardening (H1)
 
@@ -163,3 +167,24 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 `GET /api/v1/workspaces/:id/scope` is unchanged. The diff comes from `scope.get` `changes`, so Duke has no diff route and does not call `scope.diff`.
 
 `POST /api/v1/decisions/prepare` with `{kind:'scope.approval', workspaceId}` is refused with Mentat's `invalid_request` when no dry run exists for the current scope. The review's artifacts include `dry-run.json`.
+
+## Run hardening (H2)
+
+Every mutation below needs the session and `X-CSRF-Token`. Each route calls the bridge method of the same purpose, whose shape is in `docs/specifications/duke-bridge-v2.md` (H2 amendment).
+
+| Route | Bridge | Notes |
+| --- | --- | --- |
+| `POST /api/v1/audits {auditId, workspaceId, backend, seconds?, costCap?}` | `audit.start` | The browser sends `auditId`, so a retried request keeps its identity. 202 `{auditId}` |
+| `GET /api/v1/audits/:id/log?after=` | `audit.log` | `after` must match `^(0\|[1-9][0-9]{0,15})$`. Without `after`, the tail of the log is returned |
+| `GET /api/v1/queue` | `queue.list` | — |
+| `PUT /api/v1/settings/api-key {key}` | `settings.setApiKey` | Returns `{set, last4}`. The body schema is `z.string().regex(/^sk-[A-Za-z0-9_-]{20,200}$/)`. The key is never logged, stored in SQLite or put in an error |
+| `DELETE /api/v1/settings/api-key` | `settings.clearApiKey` | Idempotent. Returns `{set, last4}` |
+| `GET /api/v1/events` (amended) | — | Besides `{revision}` data frames, sends `event: audit` (the `audit.updated` params) and `event: queue` (the `queue.updated` params) |
+
+No route returns the key. `GET /api/v1/system` includes `apiKey: {set, last4}` and `queue: {length}` from `system.status`.
+
+**Service:**
+- `DukeService` subscribes to `audit.updated` and `queue.updated` on the bridge and fans them out through `subscribeRun(listener)`.
+- It calls `queue.list` when it is constructed, and again 1 s after any `disconnected` event, with backoff up to 30 s, until it is closed.
+
+**Browser:** `App.tsx` listens for the `audit` and `queue` named events. Each one invalidates `['audit', id]`, `['audits', workspaceId]` or `['queue']`, and appends to the log for that audit. `onopen` refetches everything, which covers reattach after a Duke restart. While an audit is active, the browser refetches every 15 s as a safety net.

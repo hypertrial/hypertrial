@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ const workspaceId = '5f0c6a4e-2b7d-4c8e-9a1f-3d6b8e2c4a70', auditId = '9c1e4f7a2
 const imageId = `sha256:${sha('c')}`;
 const manifest = { version: 1, notes_path: 'openspec/specs/exchange/spec.md', components: [{ id: 'engine', paths: ['src/engine.rs'] }], obligations: [] };
 const workspaceRecord = { version: 1, workspaceId, sourceRepo: '/project', sourceHead: rev, copy: `/copies/${workspaceId}`, branch: 'mentat-coverage', template: 'rust', createdAt: '2026-12-07T09:00:00+00:00', configCommit: rev, pinCommit: rev, imageId, dockerfileSha256: sha('5') };
-const snapshot = (params: any = {}) => ({ auditId, workspaceId, status: 'queued', createdAt: '2026-12-07T09:30:00+00:00', seconds: params.seconds ?? 1800, phase: 'waiting_for_runner', jobs: [], usage: null, approval: { requestId: 'scope-approval-1', entryDigest: sha('6'), subjectDigest: sha('7') } });
+const snapshot = (params: any = {}) => ({ auditId, workspaceId, status: 'queued', createdAt: '2026-12-07T09:30:00+00:00', seconds: params.seconds ?? 1800, backend: params.backend ?? 'codex', costCap: params.costCap ?? null, phase: 'waiting_for_runner', jobs: [], usage: null, approval: { requestId: 'scope-approval-1', entryDigest: sha('6'), subjectDigest: sha('7') } });
 const scopeSubject = (workspace: string) => ({ workspaceId: workspace, copy: `/copies/${workspace}`, revision: rev, scopeDigest: sha('1'), fasDigest: sha('2'), workspaceDigest: sha('3'), imageId });
 const ruleSubject = (params: any) => ({ auditId: params.auditId, obligationId: params.obligationId, compositionDigest: sha('4') });
 const scopeInput = (workspace = workspaceId) => ({ kind: 'scope.approval', workspaceId: workspace });
@@ -23,7 +23,7 @@ const ruleInput = (obligationId = 'XCHG-002') => ({ kind: 'rule.decision', audit
 // A stand-in bridge that keeps a journal, so a lost commit reply can still have written its entry.
 class Bridge extends EventEmitter {
   calls: { method: string; params: any }[] = []; journal: any[] = []; prepared = new Map<string, any>(); tokens = new Map<string, { requestId: string; used: boolean }>();
-  lost = false; notSent = false; artifacts: any[] = [{ path: '.mentat/fas.json', content: '{}' }]; notFound?: string; receipt: any;
+  lost = false; notSent = false; failQueue = false; artifacts: any[] = [{ path: '.mentat/fas.json', content: '{}' }]; notFound?: string; receipt: any;
   async call(method: string, params: any = {}) {
     this.calls.push({ method, params });
     if (method === 'project.inspect') return { status: 'approved', digest: sha('d'), claims: [] };
@@ -57,6 +57,10 @@ class Bridge extends EventEmitter {
     if (method === 'operation.get') return this.receipt;
     if (method === 'scope.get') return { status: 'empty', approval: { status: 'needs-approval' }, dryRun: { status: 'none' }, changes: { draft: null, approved: null }, running: {} };
     if (method === 'scope.save') return { status: 'saved', scopeDigest: sha('1'), revision: rev, committed: true, fas: { records: 6, areas: 6 }, subjectDigest: sha('2') };
+    if (method === 'queue.list') { if (this.failQueue) throw new MentatNotSent('Mentat bridge is disconnected.'); return { entries: [] }; }
+    if (method === 'audit.log') return { text: '', next: 0, size: 0, done: false };
+    if (method === 'settings.setApiKey') return { set: true, last4: params.key.slice(-4) };
+    if (method === 'settings.clearApiKey') return { set: false, last4: null };
     if (method === 'audit.start') return snapshot(params);
     if (method === 'audit.get' || method === 'audit.cancel') return snapshot();
     if (method === 'audit.list') { const { phase: _p, jobs: _j, usage: _u, ...summary } = snapshot(); return { audits: [summary] }; }
@@ -177,19 +181,22 @@ describe('S1 bridge methods', () => {
     await s.createWorkspace(project.id, 'rust');
     await s.listWorkspaces(project.id);
     await s.saveScope(workspaceId, { summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest: manifest as any, requirements: [] });
-    await s.startAudit({ workspaceId, seconds: 600 });
-    await s.startAudit({ workspaceId });
+    await s.startAudit({ auditId, workspaceId, backend: 'codex', seconds: 600 });
+    await s.startAudit({ auditId, workspaceId, backend: 'responses', costCap: 2 });
     await s.getAudit(auditId); await s.cancelAudit(auditId); await s.getAuditResult(auditId); await s.listAudits(workspaceId);
+    await s.auditLog(auditId, 1210); await s.auditLog(auditId); await s.listQueue();
     const params = (method: string) => bridge.calls.filter(call => call.method === method).map(call => call.params);
     expect(params('workspace.create')).toEqual([{ operationId: expect.stringMatching(/^[0-9a-f-]{36}$/), repo: project.path, template: 'rust' }]);
     expect(params('workspace.list')).toEqual([{ repo: project.path }]);
     expect(params('scope.save')).toEqual([{ workspaceId, summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest, requirements: [] }]);
-    expect(params('audit.start')).toEqual([{ auditId: expect.stringMatching(/^[a-f0-9]{32}$/), workspaceId, seconds: 600 }, { auditId: expect.stringMatching(/^[a-f0-9]{32}$/), workspaceId }]);
-    expect(Object.keys(params('audit.start')[1])).toEqual(['auditId', 'workspaceId']);
+    expect(params('audit.start')).toEqual([{ auditId, workspaceId, backend: 'codex', seconds: 600 }, { auditId, workspaceId, backend: 'responses', costCap: 2 }]);
+    expect(Object.keys(params('audit.start')[0])).toEqual(['auditId', 'workspaceId', 'backend', 'seconds']);
     expect(params('audit.get')).toEqual([{ auditId }]);
     expect(params('audit.cancel')).toEqual([{ auditId }]);
     expect(params('audit.result')).toEqual([{ auditId }]);
     expect(params('audit.list')).toEqual([{ workspaceId }]);
+    expect(params('audit.log')).toEqual([{ auditId, after: 1210 }, { auditId }]);
+    expect(params('queue.list')).toEqual([{}]);
   });
 
   it('answers the workspace listing with the newest record and no creation in progress', async () => {
@@ -218,5 +225,54 @@ describe('S1 bridge methods', () => {
     bridge.notFound = 'audit.get';
     await expect(s.getAudit(auditId)).rejects.toMatchObject({ code: 'not_found' });
     await expect(s.getAudit(auditId)).rejects.toBeInstanceOf(MentatError);
+  });
+});
+
+describe('H2 run hardening', () => {
+  const service = (bridge: Bridge) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-audit-'))); dirs.push(dir); const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
+  const queueCalls = (bridge: Bridge) => bridge.calls.filter(call => call.method === 'queue.list').length;
+
+  it('reads the queue at construction, then again after a disconnect with backoff capped at 30 s', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = new Bridge(); bridge.failQueue = true;
+      service(bridge);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queueCalls(bridge)).toBe(1);
+      await vi.advanceTimersByTimeAsync(1999); expect(queueCalls(bridge)).toBe(1);
+      await vi.advanceTimersByTimeAsync(1); expect(queueCalls(bridge)).toBe(2);
+      await vi.advanceTimersByTimeAsync(4000); expect(queueCalls(bridge)).toBe(3);
+      for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(30000);
+      const before = queueCalls(bridge);
+      bridge.failQueue = false;
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(queueCalls(bridge)).toBe(before + 1);
+      bridge.emit('disconnected', 'Mentat bridge disconnected.');
+      await vi.advanceTimersByTimeAsync(999); expect(queueCalls(bridge)).toBe(before + 1);
+      await vi.advanceTimersByTimeAsync(1); expect(queueCalls(bridge)).toBe(before + 2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('sends audit and queue notifications to run subscribers and drops malformed ones', async () => {
+    const bridge = new Bridge(); const s = service(bridge);
+    const seen: [string, unknown][] = [];
+    const stop = s.subscribeRun((name, params) => seen.push([name, params]));
+    const update = { auditId, workspaceId, status: 'running', progressBytes: 12, logBytes: 34 };
+    bridge.emit('audit.updated', update);
+    bridge.emit('audit.updated', { auditId, status: 'running' });
+    bridge.emit('queue.updated', { entries: [] });
+    bridge.emit('queue.updated', { entries: [{ position: 1, kind: 'audit', running: true, local: true }] });
+    stop();
+    bridge.emit('queue.updated', { entries: [] });
+    expect(seen).toEqual([['audit', update], ['queue', { entries: [] }]]);
+  });
+
+  it('forwards the API key to Mentat and keeps it out of Duke storage', async () => {
+    const bridge = new Bridge(); const s = service(bridge);
+    const key = 'sk-fixture-not-a-real-key-0001';
+    await expect(s.setApiKey(key)).resolves.toEqual({ set: true, last4: '0001' });
+    await expect(s.clearApiKey()).resolves.toEqual({ set: false, last4: null });
+    expect(bridge.calls.filter(call => call.method === 'settings.setApiKey')).toEqual([{ method: 'settings.setApiKey', params: { key } }]);
+    expect(JSON.stringify(s.db.prepare('SELECT value FROM records').all())).not.toContain(key.slice(3));
   });
 });

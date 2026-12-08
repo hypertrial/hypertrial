@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from mentat import autonomy_runtime, bridge, cli, colima
+from mentat import autonomy_runtime, bridge, cli, colima, service
 from mentat.bridge import Bridge, serve
 
 RUNNER_SCOPE = {"kind": "runner.start", "recreate": False}
@@ -27,6 +27,7 @@ def quiet_status(monkeypatch):
     """Keep system.status off the real Colima and Codex installations."""
     monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
     monkeypatch.setattr(bridge, "codex_status", lambda: {"ready": False, "next": "install_codex"})
+    monkeypatch.setattr(service, "api_key_status", lambda: {"set": False, "last4": None})
 
 
 def running(state, operation_id, scope):

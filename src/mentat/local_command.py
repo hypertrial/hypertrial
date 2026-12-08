@@ -26,10 +26,11 @@ from .autonomy_cli import private_directory, private_store
 from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy
 from .autonomy_projection import project
-from .autonomy_responses import ResponsesAgent, key_file, key_status
+from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import CodexAgent, GitHub, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
+from .keychain import key_status
 from .worker_docker import DockerWorker, runner_ready
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -92,18 +93,11 @@ def _toplevel() -> Path:
     return Path(top).resolve()
 
 
-def _display(path: Path) -> str:
-    home = Path.home()
-    return f"~/{path.relative_to(home)}" if path.is_relative_to(home) else str(path)
-
-
 def _auth_line() -> str:
     status = key_status()
-    if not status["present"]:
-        raise ValueError(status["error"])
-    if status["source"] == "env":
-        return "Using OPENAI_API_KEY from environment"
-    return f"Using OPENAI_API_KEY from {_display(key_file())}"
+    if not status["present"]:  # the Keychain error (for example a locked login keychain) when there is one
+        raise ValueError(status.get("error") or "no OpenAI API key in the macOS Keychain; run `mentat settings api-key set` or add the key in Duke Setup")
+    return "Using the OpenAI API key from the macOS Keychain"
 
 
 def _secret_like(name: str) -> bool:
@@ -112,13 +106,6 @@ def _secret_like(name: str) -> bool:
     if path.parent.name.lower() == ".aws" and base.startswith("credentials"):
         return True
     return not _SECRET_EXEMPT.search(base) and any(fnmatch.fnmatchcase(base, pattern) for pattern in _SECRET_NAMES)
-
-
-def _same_file(path: Path, other: Path) -> bool:
-    try:
-        return os.path.samefile(path, other)
-    except OSError:
-        return False
 
 
 def _symlinked_parent(source: Path, name: str) -> bool:
@@ -174,15 +161,11 @@ def _copy_listed(source: Path, target: Path) -> tuple[list[str], int, int]:
                  _git(source, "ls-files", "-z", "--others", "--exclude-standard", env=env).split(b"\0") if raw]
     if len(tracked) + len(untracked) > _MAX_CAPTURE_ENTRIES:
         raise ValueError("snapshot entry limit exceeded")
-    key = key_file()
     gaps, files, size = [], 0, 0
     for name in [*tracked, *untracked]:
         path = source / name
         if ".git" in Path(name).parts:
             gaps.append(f"not copied: {name} (Git metadata)")
-            continue
-        if _same_file(path, key):
-            gaps.append(f"OpenAI key file not sent: {name}")
             continue
         if name not in committed and _secret_like(name):
             gaps.append(f"untracked secret-like file not sent: {name}")
@@ -382,9 +365,15 @@ def _scope_inputs(source: Path, checkout: Path, snapshot: dict) -> tuple[list[st
     return paths, commands
 
 
+# shortcut: the Responses request sets no max_output_tokens, so no call has a bound here and a call costing more than
+# this overshoots the cap; upgrade by bounding the output in autonomy_responses and deriving this from that bound.
+_CALL_RESERVE_UNITS = pricing.UNITS_PER_DOLLAR // 2  # $0.50: the worst case each call holds while it is in flight
+
+
 class _CostCap:
     """Meters each agent call against the dollar cap on Responses, or counts its tokens on Codex, which has no cap.
-    Any stop is reported by its reason."""
+    An in-flight call holds a reservation, so settled spend plus reservations never exceeds the cap. Any stop is
+    reported by its reason."""
 
     def __init__(self, agent: ResponsesAgent | CodexAgent, cap: float | None, stop: Callable[[], object],
                  stopping: Callable[[], bool], backend: str = "responses") -> None:
@@ -394,6 +383,8 @@ class _CostCap:
         self._cap_units = None if self._codex else Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
         self._spent_units = 0  # billing units on Responses; total tokens on Codex
+        self._reserve_units = 0 if self._cap_units is None else min(_CALL_RESERVE_UNITS, self._cap_units)  # held per in-flight call
+        self._reserved_units = 0  # the reservations of in-flight calls, released when they settle
         self.calls = 0
         self.succeeded = 0
         self.failed = 0
@@ -414,12 +405,26 @@ class _CostCap:
         return {"status": "failed", "error": error, "events": [], "session_id": None,
                 "model": MODEL, "backend": self.backend}
 
+    def _fits(self) -> bool:
+        """Whether a call's reservation fits under the cap beside settled spend and the other in-flight reservations."""
+        return self._cap_units is None or self._spent_units + self._reserved_units + self._reserve_units <= self._cap_units
+
     def run(self, repo: Path, job: dict, output_dir: Path, *, timeout_seconds: int) -> dict:
         with self._idle:
-            if self.reason is not None or self._exhausted():
-                return self._refused(self.reason or "cost cap reached")
-            self.calls += 1
-            self.in_flight += 1
+            # A call starts only when its reservation fits. Waiting for in-flight calls to settle can make room for it.
+            self._idle.wait_for(lambda: self.reason is not None or self._fits() or self.in_flight == 0)
+            halted = self.reason is None and not self._fits()  # nothing in flight can free room: the cap stops the session
+            if halted:
+                self.reason, self.capped = "cost cap reached", True
+            refusal = self.reason
+            if refusal is None:
+                self.calls += 1
+                self.in_flight += 1
+                self._reserved_units += self._reserve_units
+        if halted:
+            self._stop()
+        if refusal is not None:
+            return self._refused(refusal)
         try:
             result = self._agent.run(repo, job, output_dir, timeout_seconds=timeout_seconds)
         except Exception:
@@ -442,6 +447,7 @@ class _CostCap:
     def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
         with self._idle:
             self.in_flight -= 1
+            self._reserved_units -= self._reserve_units
             self._spent_units += cost
             cancelled = (reason is None and result is not None and result.get("cancelled") is True
                          and self._stopping())
@@ -492,7 +498,7 @@ class _CostCap:
                       "failed": self.failed, "in_flight": self.in_flight, "capped": self.capped, "reason": self.reason}
             if self._codex:
                 return {"cap": None, "tokens": self._spent_units, **counts}
-            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), **counts}
+            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "tokens": None, **counts}
 
 
 def _tokens(result: dict) -> int:
@@ -512,6 +518,16 @@ def _billed(result: dict) -> int:
     if result.get("usage") is not None:  # a billed response whose call failed afterwards
         usages.append(result["usage"])
     return sum(pricing.units(usage) for usage in usages)
+
+
+def exit_stop(reason: str | None) -> str | None:
+    """The audit exit.stop value for a cost.json reason; None when the meter stopped nothing. Exit 130 is always an
+    interrupt, and exit 3 with no reason is the time limit."""
+    if reason is None:
+        return None
+    if reason == _PLAN_LIMIT:
+        return "plan limit"
+    return "cost cap" if reason == "cost cap reached" else "failed"
 
 
 def _partial_line(meter: _CostCap) -> str | None:
@@ -712,13 +728,12 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), local_trial=identity,
                                   mapping_share_spent=meter.mapping_share_spent, audit_scope=scope)
         if progress is not None:
+            progress.phase("session")
             progress.attach(store, meter)
         timer = threading.Timer(seconds, expire)
         previous = signal.signal(signal.SIGINT, interrupt)
         timer.start()
         feedback = _deliver(coordinator, messages, done) if messages else None
-        if progress is not None:
-            progress.phase("session")
         try:
             result = coordinator.run()
             finished = coordinator.clock()  # the time limit is judged when the run ended, not after the drain

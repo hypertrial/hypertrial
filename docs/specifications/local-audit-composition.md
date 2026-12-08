@@ -68,8 +68,8 @@ matched whole-repo and scoped results separately from token savings.
 
 Run the arms in separate clean workspaces of the same revision, with the same
 manifest. The scoped arm is `mentat audit start WID --wait` on a workspace whose
-scope is approved. The whole-repository arm has no CLI command in S1, so compare
-against retained run directories from an earlier build. Keep the Mentat build,
+scope is approved. The whole-repository arm is an unscoped `mentat` run, so compare
+against its retained run directory. Keep the Mentat build,
 backend, model, check plan, and time limit matched.
 
 Use the comparator on the retained private run directories. Supply

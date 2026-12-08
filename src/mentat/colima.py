@@ -5,6 +5,7 @@ which reports `mounts: null` even when Colima was started with `--mount none`.
 """
 
 import json
+import os
 import subprocess
 
 from . import process
@@ -100,7 +101,7 @@ def status() -> dict:
     resources = {"cpu": detail.get("cpu"), "memory": _gib(detail.get("memory")), "disk": _gib(detail.get("disk"))}
     endpoint = _endpoint()
     mounts = _mounts()
-    if endpoint is None or endpoint != detail.get("docker_socket"):
+    if endpoint is None or _socket(endpoint) != _socket(detail.get("docker_socket")):
         return _state("Docker context does not match the runner VM: mentat runner start --recreate",
                       "drift", mounts, versions, resources, next_action="recreate_runner")
     if resources != RESOURCES or mounts == "mounted":
@@ -121,6 +122,13 @@ def _endpoint() -> str | None:
                           '{{(index .Endpoints "docker").Host}}'], 10)
     value = out.decode("utf-8", "replace").strip()
     return value if code == 0 and value.startswith("unix:///") else None
+
+
+def _socket(endpoint: object) -> str | None:
+    """A unix endpoint's socket path with symlinks resolved, so a home reached through a link names the same socket."""
+    if not isinstance(endpoint, str) or not endpoint.startswith("unix:///"):
+        return None
+    return os.path.realpath(endpoint.removeprefix("unix://"))
 
 
 def start(*, recreate: bool = False) -> dict:

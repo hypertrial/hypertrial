@@ -32,7 +32,6 @@ from mentat.autonomy_state import Store
 from mentat.cli import app
 
 KEY = "sk-local-fixture-0123456789"
-FILE_KEY = "sk-file-fixture-9876543210"
 SMALL = {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 100}  # $0.0015
 LARGE = {"input_tokens": 100_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 10_000}  # $0.15
 runner = CliRunner()
@@ -84,8 +83,7 @@ def home(tmp_path, monkeypatch):
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(path / "openai.env"))
-    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    monkeypatch.setattr(local_command, "key_status", lambda: {"present": True, "source": "keychain", "last4": KEY[-4:]})
     monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
     monkeypatch.setattr(local_command, "DockerWorker", FakeWorker)
     monkeypatch.setattr(local_command, "runner_ready", lambda config: None)
@@ -308,7 +306,6 @@ def test_codex_failure_text_is_redacted_and_bounded_before_it_is_shown():
 # Codex end to end, with the CLI preflight and agent faked
 
 def test_codex_run_meters_tokens_and_prints_them_instead_of_dollars(project, home, tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("OPENAI_API_KEY")  # the Codex backend needs no API key
     agent = use_codex(monkeypatch, lambda: codex_succeeded(CODEX_USAGE))
     state = tmp_path.resolve() / "state"
 
@@ -325,7 +322,6 @@ def test_codex_run_meters_tokens_and_prints_them_instead_of_dollars(project, hom
 
 
 def test_codex_local_run_calls_the_pinned_model_at_high_effort_and_cannot_omit_it(project, home, tmp_path, monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY")
     calls = []
 
     def execute(self, argv, **kwargs):
@@ -367,7 +363,6 @@ def test_codex_plan_limit_run_exits_three_with_a_partial_report_and_a_gap(projec
 def test_codex_preflight_never_reads_the_api_key(project, home, tmp_path, monkeypatch, capsys):
     def forbidden(*args, **kwargs):
         raise AssertionError("the Codex backend must not read the API key")
-    monkeypatch.setenv("OPENAI_API_KEY", KEY)  # present, yet the Codex path must not look at it
     monkeypatch.setattr(local_command, "_auth_line", forbidden)
     monkeypatch.setattr(local_command, "key_status", forbidden)
     monkeypatch.setattr("mentat.autonomy_responses._api_key", forbidden)
@@ -391,6 +386,7 @@ def test_responses_report_names_its_backend_and_model(project, home, tmp_path, m
     assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == 0
     report = json.loads((project / ".mentat" / "report.json").read_text())
     assert (report["backend"], report["model"], report["cost"]["cap"]) == ("responses", MODEL, 2.0)
+    assert report["cost"]["tokens"] is None
     assert "Spent $0.00 of $2.00 cap" in capsys.readouterr().out
 
 
@@ -410,30 +406,35 @@ def test_codex_preflight_failure_is_one_line_before_any_snapshot(project, home, 
 
 # Authentication source lines and key handling
 
-def test_environment_key_is_named_as_the_source(home):
-    assert local_command._auth_line() == "Using OPENAI_API_KEY from environment"
+def test_keychain_key_is_named_as_the_source(home):
+    assert local_command._auth_line() == "Using the OpenAI API key from the macOS Keychain"
 
 
-def test_key_file_source_line_shows_home_relative_path_and_hides_value(home, monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY")
-    path = home / "keys" / "openai.env"
-    path.parent.mkdir()
-    path.write_text(f"OPENAI_API_KEY={FILE_KEY}\n")
-    path.chmod(0o600)
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(path))
-    line = local_command._auth_line()
-    assert line == "Using OPENAI_API_KEY from ~/keys/openai.env"
-    assert FILE_KEY not in line
-
-
-def test_missing_key_names_both_sources_without_a_value(project, home, monkeypatch, capsys):
-    monkeypatch.delenv("OPENAI_API_KEY")
+@pytest.mark.parametrize("status, text", [
+    ({"present": False, "source": None, "last4": None},
+     "no OpenAI API key in the macOS Keychain; run `mentat settings api-key set` or add the key in Duke Setup"),
+    ({"present": False, "source": None, "last4": None, "error": "unlock your login keychain"},
+     "unlock your login keychain"),
+])
+def test_missing_key_points_to_the_keychain_setting_without_a_value(project, home, monkeypatch, capsys, status, text):
+    monkeypatch.setattr(local_command, "key_status", lambda: status)
     assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
     out, err = capsys.readouterr()
     assert out == ""
-    assert err.count("\n") == 1 and err.startswith("mentat: no OpenAI API key")
-    assert "OPENAI_API_KEY" in err and str(home / "openai.env") in err
+    assert err == f"mentat: {text}\n"
     assert "sk-" not in err
+
+
+@pytest.mark.parametrize("reason, stop", [
+    (None, None),
+    ("cost cap reached", "cost cap"),
+    ("ChatGPT plan usage or rate limit reached", "plan limit"),
+    ("usage not reported", "failed"),
+    ("usage unknown", "failed"),
+    ("agent call raised", "failed"),
+])
+def test_cost_reason_maps_to_the_exit_stop_enum(reason, stop):
+    assert local_command.exit_stop(reason) == stop
 
 
 # Repository errors
@@ -704,7 +705,7 @@ def test_cost_sums_succeeded_and_failed_billed_calls():
     assert call(meter)["status"] == "succeeded"
     assert call(meter)["status"] == "failed"
     report = meter.report()
-    assert report == {"cap": 10, "spent": 0.003, "calls": 2, "unmetered": 0, "cancelled": 0, "failed": 1,
+    assert report == {"cap": 10, "spent": 0.003, "tokens": None, "calls": 2, "unmetered": 0, "cancelled": 0, "failed": 1,
                       "in_flight": 0, "capped": False, "reason": None}
     assert stops == []
 
@@ -724,7 +725,7 @@ def test_cap_refuses_later_calls_and_stops_the_session():
     assert refused == {"status": "failed", "error": "cost cap reached", "events": [], "session_id": None,
                        "model": MODEL, "backend": "responses"}
     assert agent.calls == 1
-    assert meter.report() == {"cap": 0.10, "spent": 0.15, "calls": 1, "unmetered": 0, "cancelled": 0,
+    assert meter.report() == {"cap": 0.10, "spent": 0.15, "tokens": None, "calls": 1, "unmetered": 0, "cancelled": 0,
                               "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
 
 
@@ -889,7 +890,7 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
 
     out, err = capsys.readouterr()
     assert code == 3, out + err
-    assert "Using OPENAI_API_KEY from environment" in out
+    assert "Using the OpenAI API key from the macOS Keychain" in out
     assert "Session " in out and "Spent $0.15 of $0.10 cap" in out
     assert "Stopped: cost cap reached" in out
     assert "Checks: make check (Makefile)" in out
@@ -899,8 +900,8 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
     for directory in (state, run, run / "repo", run / "state"):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert json.loads((run / "cost.json").read_text()) == {
-        "cap": 0.10, "spent": pytest.approx(0.15), "calls": 1, "unmetered": 0, "cancelled": 0, "failed": 0, "in_flight": 0,
-        "capped": True,
+        "cap": 0.10, "spent": pytest.approx(0.15), "tokens": None, "calls": 1, "unmetered": 0, "cancelled": 0,
+        "failed": 0, "in_flight": 0, "capped": True,
         "reason": "cost cap reached"}
     assert str(run) in out
     assert (git(project, "status", "--porcelain"), git(project, "count-objects", "-v")) == before
@@ -979,6 +980,32 @@ def test_drain_waits_for_in_flight_calls_and_reports_the_rest():
     worker.join(5)
     meter.drain(5)
     assert meter.report()["in_flight"] == 0 and meter.report()["spent"] == pytest.approx(0.0015)
+
+
+def test_in_flight_reservations_keep_concurrent_spend_within_the_cap():
+    # Each call costs $0.40 and holds the $0.50 reservation while it runs, so a $1.00 cap admits two calls, not three.
+    forty_cents = {"input_tokens": 400_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0}
+    started, gate = threading.Semaphore(0), threading.Event()
+
+    def slow():
+        started.release()
+        gate.wait(5)
+        return succeeded(forty_cents)
+
+    meter, agent, stops = meter_with(slow, cap=1.0)
+    results = []
+    workers = [threading.Thread(target=lambda: results.append(call(meter))) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    assert started.acquire(timeout=5) and started.acquire(timeout=5)
+    assert not started.acquire(timeout=0.2)  # the third call waits for room under the cap
+    gate.set()
+    for worker in workers:
+        worker.join(5)
+    assert sorted(result["status"] for result in results) == ["failed", "succeeded", "succeeded"]
+    assert agent.calls == 2 and stops == [True]
+    assert meter.report() == {"cap": 1.0, "spent": 0.8, "tokens": None, "calls": 2, "unmetered": 0, "cancelled": 0,
+                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
 
 
 def test_time_limit_stops_the_session_with_exit_three(project, home, tmp_path, monkeypatch, capsys):
@@ -1179,18 +1206,6 @@ def test_staged_but_uncommitted_secret_is_blocked(project, tmp_path):
     result = local_command._snapshot(project, target, 1800)
     assert "untracked secret-like file not sent: .env" in result["gaps"]
     assert ".env" not in git(target, "ls-files").split()
-
-
-def test_key_file_inside_the_repository_is_not_sent(project, home, monkeypatch, tmp_path):
-    key = project / "openai.env"
-    key.write_text("OPENAI_API_KEY=sk-file-fixture-9876543210\n")
-    key.chmod(0o600)
-    monkeypatch.setenv("MENTAT_OPENAI_ENV_FILE", str(key))
-    target = tmp_path.resolve() / "snap"
-    target.mkdir(mode=0o700)
-    gaps, _, _ = local_command._copy_listed(project, target)
-    assert "OpenAI key file not sent: openai.env" in gaps
-    assert not (target / "openai.env").exists()
 
 
 def test_case_varied_state_inside_the_repository_is_refused(project, home, capsys):
@@ -2310,14 +2325,14 @@ def test_audits_that_hit_the_time_limit_release_their_reservations(project, home
 
 
 def test_exact_cost_cap_refuses_the_next_call():
+    # A call starts only when its $0.50 reservation fits: 61 calls of $0.025 start (the last at $1.50 spent), not 80.
     usage = {"input_tokens": 25_000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0}
     meter, agent, stops = meter_with(lambda: succeeded(usage), cap=2.0)
-    for _ in range(79):
+    for _ in range(61):
         assert call(meter)["status"] == "succeeded"
     assert stops == []
-    assert call(meter)["status"] == "succeeded"
     assert call(meter)["error"] == "cost cap reached"
-    assert agent.calls == 80
+    assert agent.calls == 61
     assert stops == [True]
     assert meter.report()["capped"] is True
 
@@ -2501,7 +2516,7 @@ def test_progress_reports_phases_in_order_and_attaches_once(project, home, tmp_p
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     progress = RecordingProgress()
     local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, progress=progress)
-    assert progress.events == ["preflight", "snapshot", "attach", "session", "report"]
+    assert progress.events == ["preflight", "snapshot", "session", "attach", "report"]
     ((store, meter),) = progress.attached
     assert isinstance(store, Store)
     assert isinstance(meter, local_command._CostCap)

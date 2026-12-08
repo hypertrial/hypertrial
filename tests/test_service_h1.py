@@ -65,7 +65,7 @@ def test_audit_start_refuses_an_edit_made_after_approval(tmp_path):
                                                "origin": "intended"}]))
 
     with pytest.raises(workspace.WorkspaceError, match="Approve the current scope at Gate A") as refused:
-        service.audit_start(state, AID, wid, runner_guard=contextlib.nullcontext, child=["/nonexistent"])
+        service.audit_start(state, AID, wid, backend="codex", runner_guard=contextlib.nullcontext, child=["/nonexistent"])
     assert refused.value.code == "invalid_request"
     assert not (state / "audits").exists()
 

@@ -117,13 +117,15 @@ def pin_policy(repo: Path, state_root: Path, config: dict, *, merge_policy: str 
                 if argv not in gates:
                     gates.append(copy.deepcopy(argv))
     policy = {
-        "schema_version": 2, "repo": str(repo.resolve()),
+        "schema_version": 4, "repo": str(repo.resolve()),
         "mandatory_local_checks": local,
         "mandatory_worker_checks": worker,
         "mandatory_source_checks": copy.deepcopy(config["source_checks"]),
         "model": "gpt-6.1-terra", "reasoning_effort": "high",
         "auto_merge": bool(local or worker) and config["auto_merge"],
         "session_seconds": 7200, "concurrency": 3, "max_attempts": 3,
+        # Ordinary runs take their review rounds from the config's max_attempts, as before.
+        "review_rounds": config["max_attempts"],
         "trust": "local controller, local records and authenticated GitHub account",
         "worker_profile": worker_profile(config),
     }
@@ -132,7 +134,6 @@ def pin_policy(repo: Path, state_root: Path, config: dict, *, merge_policy: str 
         def api(route: str) -> object:
             return json.loads(gh(repo, "api", "--hostname", "github.com", route))
         policy["merge_policy"] = autonomy_private_merge.pin_repository(repo, name, git, api)
-        policy["schema_version"] = 3
     minimum = minimum_source_checks(repo)
     for item in minimum:
         required_cases = item["counterexample_cases"]
@@ -163,31 +164,30 @@ def load_policy_path(store_path: Path) -> dict:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
         raise ValueError("initialize a trusted local workspace policy before autonomous work")
     value = json.loads(path.read_text())
-    if not isinstance(value, dict) or value.get("schema_version") not in (1, 2, 3):
-        raise ValueError("unsupported local policy")
+    if not isinstance(value, dict) or value.get("schema_version") != 4:
+        raise ValueError("unsupported local policy; use a new --state")
+    if type(value.get("review_rounds")) is not int or not 1 <= value["review_rounds"] <= 5:
+        raise ValueError("invalid review rounds")
     _commands(value.get("mandatory_local_checks"))
     _commands(value.get("mandatory_worker_checks"))
     merge_authority(value)
-    if value["schema_version"] in (2, 3):
-        from .autonomy import validate_source_checks
-        validate_source_checks(value.get("mandatory_source_checks"))
+    from .autonomy import validate_source_checks
+    validate_source_checks(value.get("mandatory_source_checks"))
     return copy.deepcopy(value)
 
 
 def merge_authority(policy: dict) -> dict | None:
-    version = policy.get("schema_version")
-    if version in (1, 2):
-        if "merge_policy" in policy:
-            raise ValueError("legacy policy cannot grant private merge authority")
+    if "merge_policy" not in policy:
         return None
-    if version == 3:
-        value = autonomy_private_merge.validate_policy(policy.get("merge_policy"))
-        if value is not None:
-            return value
-    raise ValueError("unsupported local merge authority")
+    value = autonomy_private_merge.validate_policy(policy["merge_policy"])
+    if value is None:
+        raise ValueError("unsupported local merge authority")
+    return value
 
 
 def check_policy(config: dict, policy: dict) -> None:
+    if policy.get("schema_version") != 4:
+        raise ValueError("unsupported local policy; use a new --state")
     merge_authority(policy)
     profile = policy.get("worker_profile")
     if (not isinstance(profile, dict) or set(profile) != {"runner", "context", "image_id", "limits"}
@@ -195,18 +195,14 @@ def check_policy(config: dict, policy: dict) -> None:
         raise ValueError("stored runner profile is not the Docker runner; start a new session")
     if profile != worker_profile(config):
         raise ValueError("runner changed; start a new session")
-    version = policy.get("schema_version")
-    if version == 1 and any(check.get("counterexample_cases") for check in config["source_checks"]):
-        raise ValueError("counterexample cases require a new --state, policy and session")
-    if version in (2, 3):
-        descriptors = [json.dumps(check, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                       for check in config["source_checks"]]
-        if len(descriptors) != len(set(descriptors)):
-            raise ValueError("duplicate source check")
-        required = policy["mandatory_source_checks"]
-        proposed = iter(config["source_checks"])
-        if any(not any(item == candidate for candidate in proposed) for item in required):
-            raise ValueError("repository configuration removes or reorders a required source check")
+    descriptors = [json.dumps(check, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                   for check in config["source_checks"]]
+    if len(descriptors) != len(set(descriptors)):
+        raise ValueError("duplicate source check")
+    required = policy["mandatory_source_checks"]
+    proposed = iter(config["source_checks"])
+    if any(not any(item == candidate for candidate in proposed) for item in required):
+        raise ValueError("repository configuration removes or reorders a required source check")
     for field in ("model", "reasoning_effort"):
         if config[field] != policy[field]:
             raise ValueError("repository configuration expands pinned agent authority")
@@ -252,13 +248,12 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
 
     if str(repo) != git(repo, "rev-parse", "--show-toplevel") or head != trial["base"]:
         raise ValueError("trial requires the exact clean repository base")
-    if policy.get("schema_version") != 2 or policy.get("local_trial") != trial or policy.get("auto_merge") is not False:
+    if policy.get("schema_version") != 4 or policy.get("local_trial") != trial or policy.get("auto_merge") is not False:
         raise ValueError("local trial authority does not match the request")
     for key, maximum in (("session_seconds", 3600), ("max_attempts", 3)):
         if type(policy.get(key)) is not int or not 1 <= policy[key] <= maximum:
             raise ValueError("invalid trial resource limits")
-    # Optional: policies pinned before review_rounds existed keep max_attempts review rounds.
-    if "review_rounds" in policy and (type(policy["review_rounds"]) is not int or not 1 <= policy["review_rounds"] <= 5):
+    if type(policy["review_rounds"]) is not int or not 1 <= policy["review_rounds"] <= 5:
         raise ValueError("invalid trial resource limits")
     config = local_trial_config(repo, head)
     if any(config[key] != policy.get(f"mandatory_{key}")
@@ -267,8 +262,7 @@ def prepare_local_trial_config(repo: Path, head: str, trial: dict, policy: dict)
     config["auto_merge"] = False
     for key in ("session_seconds", "max_attempts"):
         config[key] = min(config[key], policy[key])
-    if "review_rounds" in policy:
-        config["review_rounds"] = policy["review_rounds"]
+    config["review_rounds"] = policy["review_rounds"]
     return config
 
 
@@ -295,7 +289,7 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
     if any(item not in config["source_checks"] for item in minimum):
         raise ValueError("repository configuration removes a required source check")
     policy = {
-        "schema_version": 2, "repo": str(repo), "mandatory_local_checks": local,
+        "schema_version": 4, "repo": str(repo), "mandatory_local_checks": local,
         "mandatory_worker_checks": worker,
         "mandatory_source_checks": copy.deepcopy(config["source_checks"]),
         "model": "gpt-6.1-terra", "reasoning_effort": "high", "auto_merge": False,
@@ -321,9 +315,6 @@ def pin_local_trial_policy(store, repo: Path, local_trial: dict, *, trust_config
         finally:
             os.unlink(temporary)
     existing = load_policy_path(store.path)
-    if "review_rounds" not in existing:
-        # Legacy pins keep max_attempts review rounds; the file is never rewritten to add the key.
-        policy.pop("review_rounds")
     if existing != policy:
         raise ValueError("existing local trial policy differs from request")
     return existing

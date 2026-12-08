@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from mentat import audit_run, colima, image, scope, service, worker_docker, workspace
-from mentat.bridge import METHODS, AuditActive, Bridge, BridgeConflict, serve
+from mentat import audit_run, colima, image, keychain, scope, service, worker_docker, workspace
+from mentat.bridge import METHODS, Bridge, BridgeConflict, serve
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
 EXAMPLES = FIXTURE["examples"]
@@ -30,7 +30,7 @@ CONTRACT = "# Exchange contract\n\n" + "".join(f"| {rule} | {text} |\n" for rule
 PLAN = [["sh", "scripts/run-suite.sh", "x001"], ["sh", "scripts/run-suite.sh", "x002"]]
 SUMMARY = "Exchange coverage audit"
 IMAGE = "sha256:" + "a" * 64
-ACTIVE = "An audit is active; cancel it or wait for it to finish before changing the runner"
+ACTIVE = "The runner queue is not empty; wait for queued work to finish before changing the runner"
 
 
 def git(repo, *args):
@@ -145,6 +145,12 @@ class PassingWorker:
 
 
 @pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """The per-user runner queue lives under HOME, so each test has its own."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+@pytest.fixture(autouse=True)
 def fakes(monkeypatch):
     """Fake the image build, and make the runner and Codex checks pass. The runner itself must never be changed."""
     builds = []
@@ -161,6 +167,7 @@ def fakes(monkeypatch):
     monkeypatch.setattr(worker_docker, "runner_unshared", lambda: None)
     monkeypatch.setattr(worker_docker, "DockerWorker", PassingWorker)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(keychain, "key_status", lambda: {"present": False, "source": None, "last4": None})
     monkeypatch.setattr(colima, "start", no_runner_change)
     monkeypatch.setattr(colima, "stop", no_runner_change)
     return builds
@@ -280,9 +287,9 @@ def test_decision_params_are_strict_per_kind(state, params):
                           "action": "approve", "requestId": "r"}, "not_found"),
     ("audit.get", {"auditId": "not-hex"}, "invalid_request"),
     ("audit.events", {"auditId": AID, "after": -1}, "invalid_request"),
-    ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN}, "not_found"),
-    ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN, "seconds": True}, "invalid_request"),
-    ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN, "seconds": 30}, "invalid_request"),
+    ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN, "backend": "codex"}, "not_found"),
+    ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN, "backend": "codex", "seconds": True}, "invalid_request"),
+    ("audit.start", {"auditId": AID, "workspaceId": UNKNOWN, "backend": "codex", "seconds": 30}, "invalid_request"),
     ("workspace.create", {"operationId": "ws-1", "repo": "/repo", "template": "go"}, "invalid_request"),
 ])
 def test_unknown_and_malformed_targets_map_to_their_codes(state, method, params, code):
@@ -410,13 +417,14 @@ def test_scope_save_refuses_a_dirty_copy(state, repo, api):
 def test_audit_runs_to_completion_and_its_result_takes_a_decision(state, repo, api, child):
     wid = approved_workspace(state, api, repo)
 
-    queued = api.call("audit.start", {"auditId": AID, "workspaceId": wid})
-    assert same_shape(queued, EXAMPLES["auditQueued"]) and queued["approval"]["requestId"] == "gate-a"
+    queued = api.call("audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"})
+    assert queued["backend"] == "codex" and queued["costCap"] is None
+    assert queued["approval"]["requestId"] == "gate-a"
     done = wait_audit(api)
     assert done["status"] == "completed" and done["exitCode"] == 0
-    assert same_shape(done, EXAMPLES["auditCompleted"])
-    assert api.call("audit.start", {"auditId": AID, "workspaceId": wid}) == done
-    assert refused(state, "audit.start", {"auditId": AID, "workspaceId": wid, "seconds": 60})["code"] == "conflict"
+    assert same_shape(done, EXAMPLES["auditCompletedCostCap"])
+    assert api.call("audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"}) == done
+    assert refused(state, "audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex", "seconds": 60})["code"] == "conflict"
 
     events = api.call("audit.events", {"auditId": AID})
     assert same_shape(events, EXAMPLES["auditEvents"]) and events["done"] is True
@@ -446,7 +454,7 @@ def test_audit_runs_to_completion_and_its_result_takes_a_decision(state, repo, a
 def test_an_active_audit_refuses_runner_changes_until_it_is_over(state, repo, api, child, monkeypatch):
     wid = approved_workspace(state, api, repo)
     child["mode"] = "hang"
-    api.call("audit.start", {"auditId": AID, "workspaceId": wid})
+    api.call("audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"})
     wait_until(lambda: api.call("audit.get", {"auditId": AID})["status"] == "running")
 
     assert refused(state, "audit.result", {"auditId": AID}) == {"code": "invalid_request", "message": "No results yet"}
@@ -458,8 +466,9 @@ def test_an_active_audit_refuses_runner_changes_until_it_is_over(state, repo, ap
     ]
     for method, params in changes:
         assert refused(state, method, params) == {"code": "conflict", "message": ACTIVE}
-    with pytest.raises(AuditActive):
+    with pytest.raises(workspace.WorkspaceError, match=ACTIVE) as queued:
         api.call("runner.stop", {})
+    assert queued.value.code == "conflict"
 
     api.call("audit.cancel", {"auditId": AID})
     assert wait_audit(api)["status"] == "canceled"
@@ -477,7 +486,7 @@ def test_a_runner_operation_refuses_audit_start_and_names_it(state, repo, api, s
     owner = running(state, "op-1", scope_params)
     try:
         with pytest.raises(BridgeConflict, match="Wait for the runner operation to finish") as caught:
-            api.call("audit.start", {"auditId": AID, "workspaceId": wid})
+            api.call("audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"})
     finally:
         owner.close()
     assert caught.value.operation_id == "op-1" and caught.value.code == "conflict"
@@ -487,12 +496,12 @@ def test_a_runner_operation_refuses_audit_start_and_names_it(state, repo, api, s
 def test_audit_start_preflight_refusals_write_nothing(state, repo, api, monkeypatch):
     wid = create_workspace(api, repo)
     assert save_scope(api, wid)["status"] == "saved"
-    refusal = refused(state, "audit.start", {"auditId": AID, "workspaceId": wid})
+    refusal = refused(state, "audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"})
     assert refusal == {"code": "invalid_request", "message": "Approve the current scope at Gate A"}
     dry_run(api, wid)
     decide(state, {"kind": "scope.approval", "workspaceId": wid}, "gate-a")
 
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": False, "detail": "codex missing",
                                                           "next": "install_codex"})
-    assert refused(state, "audit.start", {"auditId": AID, "workspaceId": wid})["next"] == "install_codex"
+    assert refused(state, "audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex"})["next"] == "install_codex"
     assert not (state / "audits").exists()

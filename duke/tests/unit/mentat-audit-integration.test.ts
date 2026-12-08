@@ -7,6 +7,7 @@ import { DukeService } from '../../packages/server/src/service';
 import { inTreeMentat } from '../../packages/server/src/bridge';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { OperationReceipt, ScopeManifest } from '@hypertrial/contracts';
+import { enterTempHome } from './mentat-home';
 
 // Gate A only: any attempt to start a model session fails the test.
 class NoModelCodex {
@@ -14,11 +15,12 @@ class NoModelCodex {
   constructor() { throw new Error('This test makes no model calls.'); }
 }
 
-let service: DukeService | undefined, dir: string | undefined, source: string | undefined;
+let service: DukeService | undefined, dir: string | undefined, source: string | undefined, leaveHome: (() => void) | undefined;
 afterEach(() => {
   service?.close(); service = undefined;
   for (const path of [dir, source]) if (path) rmSync(path, { recursive: true, force: true });
   dir = undefined; source = undefined;
+  leaveHome?.(); leaveHome = undefined;
 });
 
 const git = (cwd: string, ...args: string[]) =>
@@ -56,6 +58,8 @@ function makePythonRepo(root: string) {
 const bin = process.env.MENTAT_BIN || inTreeMentat;
 describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration (DUKE_DOCKER_TESTS=1)', () => {
   it('creates a python audit copy, saves its scope, approves it at Gate A and lists the entry', async () => {
+    // The bridge child inherits HOME, so the Mentat queue must not land in the real home.
+    leaveHome = enterTempHome();
     source = realpathSync(mkdtempSync(join(tmpdir(), 'duke-audit-src-')));
     makePythonRepo(source);
     const sourceHead = git(source, 'rev-parse', 'HEAD');

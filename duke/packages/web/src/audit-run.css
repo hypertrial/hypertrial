@@ -6,6 +6,12 @@
 .audit-meter{margin:0}
 .audit-start{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .audit-start label{margin:0;color:var(--muted)}
+.audit-start-form{display:grid;gap:8px;min-width:0}
+.audit-backend{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:0;padding:0;border:0;min-width:0}
+.audit-backend legend{padding:0;margin-right:4px;color:var(--muted);font-weight:600}
+.audit-backend .audit-radio{margin:0;color:var(--text)}
+.audit-backend .audit-radio:has(input:disabled){color:var(--muted);cursor:default}
+.audit-hint{flex-basis:100%;margin:0;color:var(--muted);font-size:var(--type-small)}
 .audit-start select{min-height:2.375rem;padding:.375rem .625rem;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:var(--type-control)}
 .audit-scroll{overflow:auto;max-width:100%}
 .audit-scroll:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
@@ -17,7 +23,6 @@
 .audit-table td:first-child code{white-space:nowrap;overflow-wrap:normal}
 .audit-list{margin:0;padding-left:18px}
 .audit-list li+li{margin-top:6px}
-.audit-log{max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0;padding:14px;background:var(--surface);border:1px solid var(--line);border-radius:6px;font-size:var(--type-caption)}
 .audit-choice{border:0;padding:0;margin:0 0 16px;min-width:0}
 .audit-choice legend{padding:0;margin-bottom:8px;color:var(--muted);font-weight:600}
 .audit-radio{display:flex;align-items:center;gap:10px;margin:0 0 10px;color:var(--text);font-weight:400;cursor:pointer}

@@ -27,6 +27,8 @@ from . import (
     decisions,
     evidence,
     gitio,
+    keychain,
+    runqueue,
     scope,
     spec_review,
     worker_docker,
@@ -661,23 +663,26 @@ def _locked(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _replays(state: Path, aid: str, wid: str, seconds: int) -> bool:
-    """True when aid is already reserved for this workspace and time limit. A different reservation is a conflict."""
+def _replays(state: Path, aid: str, wid: str, seconds: int, backend: str, cost_cap: float | None) -> bool:
+    """True when aid is already reserved with the same workspace, limits and backend. A different reservation is a conflict."""
     path = state / "audits" / aid / "receipt.json"
     if not path.is_file():
         return False
     receipt = evidence.read_json(path)
-    if receipt["workspaceId"] != wid or receipt["seconds"] != seconds:
+    if (receipt["workspaceId"], receipt["seconds"], receipt["backend"], receipt["costCap"]) != (
+            wid, seconds, backend, cost_cap):
         raise workspace.WorkspaceError("conflict", "Audit ID is already used for another audit")
     return True
 
 
-def _reserve(path: Path, receipt: dict) -> int:
-    """Create the audit's directory, lock its owner.lock and write the queued receipt. Returns the locked descriptor."""
+def _reserve(path: Path, receipt: dict, enqueue: Callable[[Path], int]) -> int:
+    """Create the audit's directory, lock its owner.lock, take its queue ticket and write the queued receipt. Returns the locked descriptor."""
     path.mkdir(mode=0o700, exist_ok=True)
     owner = os.open(path / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(owner, fcntl.LOCK_EX)  # taken before the receipt exists, so a reconcile never sees it unowned
+        # Locked before the ticket and the receipt exist: a ticket is live only while its owner lock is held.
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        receipt["queueSeq"] = enqueue(path / "owner.lock")
         evidence.write_record(path / "receipt.json", json_bytes(receipt))
     except BaseException:
         os.close(owner)
@@ -716,9 +721,41 @@ def _spawn(state: Path, aid: str, copy: str, owner: int, child) -> None:
     _amend(path, lambda receipt: receipt.update(pid=proc.pid, pgid=proc.pid))
 
 
-def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *,
-                runner_guard: Callable[[], AbstractContextManager], child=CHILD) -> dict:
-    """Preflight, reserve and spawn one audit, and return its snapshot. A refusal writes nothing.
+def _cost_cap(backend: str, cost_cap) -> float | None:
+    """The stored cap in dollars: null on codex, which takes none; 2.00 on responses when omitted."""
+    if backend == "codex":
+        if cost_cap is not None:
+            raise workspace.WorkspaceError("invalid_request", "costCap is only for the responses backend")
+        return None
+    if cost_cap is None:
+        return 2.0
+    if isinstance(cost_cap, bool) or not isinstance(cost_cap, int | float) or not 0.5 <= cost_cap <= 50:
+        raise workspace.WorkspaceError("invalid_request", "costCap must be from 0.50 to 50 dollars")
+    return float(cost_cap)
+
+
+def _backend_preflight(backend: str) -> None:
+    """Codex must be ready. The responses key is checked by _key_preflight, outside the runner guard."""
+    if backend == "codex":
+        status = codex_status()
+        if not status["ready"]:
+            raise colima.RunnerError(status["detail"], status["next"])
+
+
+def _key_preflight(backend: str) -> None:
+    """The responses backend needs the API key in the Keychain. Read outside runner_guard, so a Keychain prompt holds no runner lock."""
+    if backend != "responses":
+        return
+    key = keychain.key_status()
+    if "error" in key:
+        raise workspace.WorkspaceError("internal", key["error"])
+    if not key["present"]:
+        raise workspace.WorkspaceError("invalid_request", "Set the OpenAI API key in Setup")
+
+
+def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *, backend: str,
+                cost_cap: float | None = None, runner_guard: Callable[[], AbstractContextManager], child=CHILD) -> dict:
+    """Preflight, reserve, queue and spawn one audit, and return its snapshot. A refusal writes nothing.
 
     runner_guard() is entered for the preflight and the reservation. The bridge passes the context that refuses
     while a runner-kind operation runs. child is the argv that runs mentat.audit_run.
@@ -728,9 +765,13 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *,
         raise workspace.WorkspaceError("invalid_request", "auditId must be 32 lowercase hexadecimal characters")
     if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= 3600:
         raise workspace.WorkspaceError("invalid_request", "seconds must be an integer from 60 to 3600")
-    if _replays(state, aid, wid, seconds):
+    if backend not in ("codex", "responses"):
+        raise workspace.WorkspaceError("invalid_request", "backend must be codex or responses")
+    cost_cap = _cost_cap(backend, cost_cap)
+    if _replays(state, aid, wid, seconds, backend, cost_cap):
         return audit_run.get(state, aid)
     info = workspace.get(state, wid)
+    _key_preflight(backend)
     with runner_guard():
         subject = scope.approval_subject(state, wid)
         subject_digest = digest(json_bytes(subject))
@@ -739,26 +780,76 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int = 1800, *,
             raise workspace.WorkspaceError("invalid_request", "Approve the current scope at Gate A")
         config = validate_config(decode_json(gitio.read_file(Path(info["copy"]), info["head"], workspace.CONFIG)))
         worker_docker.runner_ready(config)
-        status = codex_status()
-        if not status["ready"]:
-            raise colima.RunnerError(status["detail"], status["next"])
+        _backend_preflight(backend)
         audits = state / "audits"
         audits.mkdir(parents=True, exist_ok=True)
         with _locked(audits / ".lock"):
-            if _replays(state, aid, wid, seconds):
+            if _replays(state, aid, wid, seconds, backend, cost_cap):
                 return audit_run.get(state, aid)
             # A retry under a new auditId, after a timeout or error, must not start a second audit for this copy.
             if any(audit["status"] in audit_run.ACTIVE for audit in audit_run.list(state, wid)):
                 raise workspace.WorkspaceError("conflict", "An audit is already active for this copy")
             owner = _reserve(audits / aid, {
                 "version": 1, "auditId": aid, "workspaceId": wid, "copy": info["copy"], "seconds": seconds,
-                "backend": "codex", "createdAt": evidence.now(),
+                "backend": backend, "costCap": cost_cap, "createdAt": evidence.now(),
                 "approval": {"requestId": entry["requestId"], "entryDigest": entry["digest"],
                              "subjectDigest": subject_digest},
                 "subject": subject, "status": "queued",
-            })
+            }, lambda owner_lock: runqueue.enqueue("audit", aid, state, info["copy"], owner_lock))
         try:
             _spawn(state, aid, info["copy"], owner, child)
         finally:
             os.close(owner)
     return audit_run.get(state, aid)
+
+
+def audit_log(state: Path, aid: str, after: int | None = None, limit: int = 65536) -> dict:
+    return audit_run.log(state, aid, after, limit)
+
+
+def ensure_queue_empty() -> None:
+    """Refuse a runner change while any queued or running ticket exists, in any STATE."""
+    if runqueue.entries():
+        raise workspace.WorkspaceError(
+            "conflict", "The runner queue is not empty; wait for queued work to finish before changing the runner")
+
+
+def _queue_entry(entry: dict, here: str) -> dict:
+    """Another STATE's ticket shows only its kind, position and running state."""
+    if entry["state"] != here:
+        return {"position": entry["position"], "kind": entry["kind"], "running": entry["running"], "local": False}
+    return {"position": entry["position"], "kind": entry["kind"], "ref": entry["ref"], "label": entry["label"],
+            "local": True, "running": entry["running"], "createdAt": entry["createdAt"]}
+
+
+def queue_list(state: Path) -> dict:
+    here = str(Path(state).expanduser().resolve())
+    return {"entries": [_queue_entry(entry, here) for entry in runqueue.entries()]}
+
+
+def api_key_status() -> dict:
+    """Whether the OpenAI API key is set, its last four characters, and the Keychain error when it could not be read.
+    The key itself is never returned."""
+    status = keychain.key_status()
+    value = {"set": status["present"], "last4": status["last4"]}
+    if "error" in status:
+        value["error"] = status["error"]
+    return value
+
+
+def settings_set_api_key(key: str) -> dict:
+    try:
+        keychain.set_key(key)
+    except ValueError as exc:  # the format check; its message never echoes the key
+        raise workspace.WorkspaceError("invalid_request", str(exc)) from exc
+    except keychain.KeychainError as exc:
+        raise workspace.WorkspaceError("internal", str(exc)) from exc
+    return {"set": True, "last4": key[-4:]}
+
+
+def settings_clear_api_key() -> dict:
+    try:
+        keychain.clear_key()
+    except keychain.KeychainError as exc:
+        raise workspace.WorkspaceError("internal", str(exc)) from exc
+    return {"set": False, "last4": None}

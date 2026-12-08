@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stand-in for the Codex CLI in the real-bridge test. It answers Mentat's preflight probes, and any run (`exec`, after
+# the global flags) sleeps 60 seconds, so an audit stays in flight until the test cancels it. Nothing reaches a model.
+case "$1" in
+  --version) echo "codex-cli 0.174.0" ;;
+  login) echo "Logged in using ChatGPT" ;;
+  features) for f in shell_tool unified_exec apps browser_use computer_use multi_agent code_mode code_mode_host; do echo "$f stable true"; done ;;
+  exec) if [ "$2" = "--help" ]; then echo "--ignore-user-config --disable"; fi ;;
+  *) sleep 60 ;;
+esac

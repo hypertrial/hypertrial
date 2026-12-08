@@ -526,3 +526,110 @@ The stored form is normalised: every obligation `requirement_id` and requirement
 - The pending `revalidate` holds the sha256 of the record bytes, so a record replaced between prepare and commit is `stale`.
 
 Each H1 example in the fixture is a real wire value. Digests come from `mentat.canonical`, and `scopeGetH1` is the H1 `scope.get` result, while `scopeGet` remains the S1 result.
+
+## H2 amendment: run hardening
+
+This amendment adds the runner queue, reattach, the `responses` backend, the Keychain API key, caps, the streaming audit log and audit notifications for milestone H2. It is normative. It supersedes the S1 statements that audits are polled, that `operation.updated` is the only notification, that `audit.start` takes no backend, and the S1 `exit.stop` values. Every method is strict: an unknown key, or a missing required key, is `invalid_request`. Error codes are unchanged. Duke's routes are in `duke/docs/interfaces.md` (H2 section).
+
+**Queue and tickets.** The queue is per user, because the runner VM is per user. It is not per STATE.
+- Root `Q = ~/Library/Application Support/Hypertrial/queue`, taken from `Path.home()`.
+- `Q/.lock` is a flock that serialises ticket allocation and listing. `Q/next` holds the last allocated sequence number in decimal.
+- `Q/<seq:010d>.json` is a 0600 ticket `{version:1, seq, kind: audit|verification|autonomy, ref, state, label, owner, createdAt, startedAt?}`.
+- `Q/runner.lock` is held by the running ticket. It replaces `STATE/runner.lock`.
+- `Q/owners/<seq>.lock` is the owner lock of a CLI ticket (`verify`, autonomy). Audits and bridge verifications use their own `owner.lock`.
+- A ticket is live while its owner lock is flock-held. Listing unlinks dead tickets.
+- The head is the live ticket with the lowest `seq`. Only the head takes `runner.lock`. Order is FIFO by reservation, with no priority.
+- `ref` is an `auditId`, an `operationId` or a CLI label. `label` is the copy path or repo path. `state` is the absolute STATE path.
+- Queued work: audits, verifications (bridge and `mentat verify`) and autonomy runs. Build-flow Codex tasks never queue, because they run on the host only; their verifications do queue.
+- Lock order extends S1: `bridge-operations/.reservation.lock` → `audits/.lock` → `Q/.lock` → `receipt.lock`.
+
+**Keychain.** The API key is a generic password, service `org.hypertrial.mentat.openai`, account `api-key`. It is the only key source. The environment and dotfile sources are removed, but Codex's own environment scrub stays.
+- Every access goes through `/usr/bin/security`. The secret enters only on stdin. Set runs `security -i` with `add-generic-password -U -s … -a … -w <key>`. Read runs `find-generic-password -s … -a … -w`. Clear runs `delete-generic-password -s … -a …`.
+- The accepted format is `sk-[A-Za-z0-9_-]{20,200}`. The key never appears in argv, in an error, in a log or in SQLite.
+- A set reads the key back and requires it to equal the new key. A clear requires the key to be absent. Any `security:` diagnostic on stderr is a failure, even when the exit code is 0. A failure other than "not found" is `internal`.
+
+**Backends and caps.**
+- `backend` is required and is `codex` or `responses`.
+- Both backends: `seconds` is 60–3600, default 1800.
+- `responses` only: `costCap` is in dollars, 0.50–50, default 2.00. On `codex`, `costCap` is refused with `invalid_request`.
+- Preflight: on `codex`, `codex_status().ready` must be true. On `responses`, a key must be set; otherwise `invalid_request` with "Set the OpenAI API key in Setup". The key check runs before the runner guard, so a Keychain read never holds the runner.
+- Each in-flight call on `responses` holds a reservation of $0.50 (a shortcut, see `local_command`), and a call starts only when its reservation fits under the cap beside settled spend and the other reservations. Spend therefore stays within the cap when each call costs no more than its reservation.
+- Usage: on `responses`, `tokens` is null and `spent` and `cap` are numbers. On `codex`, `spent` and `cap` are null.
+
+**Process model.**
+- `runqueue.py` (no journal imports) provides `enqueue(kind, ref, state, label, owner) -> seq`, `turn(seq, cancelled)`, `entries()` and `position(seq)`.
+- `turn` is a context manager. It polls every 0.2 s, takes `runner.lock` only at the head, writes `startedAt` into the ticket and, on exit, unlinks the ticket and then releases the lock. It raises `Canceled` when `cancelled()` is true. A verification cancelled before its turn settles `canceled`.
+- `position` is the 1-based index of a ticket among live tickets in `seq` order. The head is position 1, whether it runs or is about to start.
+- `audit.start`, after its reservation under `audits/.lock`, enqueues the audit with `owner = audits/<aid>/owner.lock` and stores `queueSeq` in the receipt before the spawn. A spawn failure prunes the ticket.
+- The child first starts a reaper, `python -I -m mentat.reaper --owner-pid <pid>`, with `start_new_session=True` and a stdin pipe the child keeps open. Every spawn writes `+<pgid>` to the reaper and every reap writes `-<pgid>`.
+- The reaper, on EOF (the child exited, including by SIGKILL), sends SIGKILL to each registered group still live, then runs `docker --context colima-mentat-runner rm -f -v` for containers labelled with the owner pid. It exits 0 and never reads STATE.
+- The child emits `phase waiting_for_runner`, and `queue {position}` whenever its position changes, then waits in `turn`. A cancel while queued settles `canceled` without running.
+- Reconcile to `interrupted` is unchanged. It also prunes the ticket.
+- Verification: `operation_start(kind=verification)` enqueues under the reservation lock with `owner = <op>/owner.lock`. `operation_run` wraps the verification in `turn`, with `cancelled` = the cancel file exists. While waiting, the snapshot carries `queuePosition`.
+- `mentat verify` and `mentat autonomy run|resume` hold a CLI ticket for the whole command.
+- Runner guard: while any live ticket exists, in any STATE, `runner.start`, `runner.stop`, `runner.image.build`, `workspace.create`, `scope.draft` and `scope.dryRun` are refused with `conflict`: "The runner queue is not empty; wait for queued work to finish before changing the runner". The error has no `operationId`. This replaces the S1 audit guard.
+- `audit.start` is not refused by the queue. While a `scope.draft` or `scope.dryRun` operation runs, it keeps the H1 refusal.
+
+**Audit receipt.** Adds `backend: codex|responses`, `costCap: number|null` (dollars; null on `codex`) and `queueSeq: int`. Replay identity is `{workspaceId, seconds, backend, costCap}`, where `costCap` is the stored value (2 on `responses` when omitted). The audit directory gains `reaper.pid`, which is informational. Receipt states are unchanged.
+
+**Policy.** `policy.json` has exactly one schema, `schema_version: 4`. It has the fields of v2, a required `review_rounds` (1–5), an optional `merge_policy` (whose presence means controller-private merge), and `audit: {base, request_id}` in audit mode, which replaces `local_trial`. Any other version is refused with "unsupported local policy; use a new --state".
+
+**Events (`progress.jsonl`).**
+- New `queue {position}`.
+- `usage.tokens` is `int|null`. `spent` and `cap` are as in the Usage rule above.
+- `exit.stop` is `time limit | plan limit | cost cap | interrupted | failed | null`, taken from the `reason` that `cost.json` records. `time limit` is a timeout, `plan limit` is the ChatGPT plan limit, and `cost cap` is a capped run. The exit code mapping is unchanged from S1. Exit 3 with `composition.json` is `completed`.
+- Ordering invariants, checked by `tests/audit_events.py::assert_ordered` and mirrored in TypeScript:
+  1. `seq` starts at 1 and increases by 1.
+  2. The first event is `phase waiting_for_runner`.
+  3. Phases never repeat and follow `waiting_for_runner < preflight < snapshot < session < report < finished`. Any phase may be missing on an early failure.
+  4. `queue` events occur only before `preflight`.
+  5. `job` events occur only after `phase session`, and `session` precedes `attach`.
+  6. There is exactly one `exit`, and it is the last line. The line before it is `phase finished`, and the line before that is the final `usage`.
+  7. Across a queue, B's `preflight.at` is at or after A's `exit.at` when `B.queueSeq > A.queueSeq`, and B's `startedAt` is at or after A's `finishedAt`.
+- `run.log` also gets one line per `phase`, `job` and `queue` event: `HH:MM:SSZ phase <name>`, `HH:MM:SSZ job <item> <kind> <status> (attempt <n>)` or `HH:MM:SSZ queue <position>`.
+
+**Notifications.** The bridge sends these only from `serve()`, and they are the only notifications besides `operation.updated`.
+- `audit.updated {auditId, workspaceId, status, progressBytes, logBytes}`. An `AuditWatcher` thread polls every 0.5 s. It sends the notification for each audit of this STATE that is queued, running, `cancel_requested` or was active on the previous tick, whenever `(status, progressBytes, logBytes)` changes. `progressBytes` and `logBytes` are the sizes of `progress.jsonl` and `run.log`. The first tick after the bridge starts sends every active audit, which is how a restarted bridge reattaches.
+- `queue.updated {entries}` whenever the `queue.list` entries change.
+- `operation.updated` is unchanged, except that `operation_get` inside `operation_run` is wrapped in `try`. On failure the bridge sends `{operationId, kind, status:"failed", error}` built from the raw receipt.
+
+**Bridge methods.** Strict params as stated.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `audit.start` (amended) | `auditId`, `workspaceId`, `backend`, `seconds?`, `costCap?` | audit snapshot |
+| `audit.get` (amended) | `auditId` | snapshot, with `backend`, `costCap` (null on `codex`) and `queuePosition` (int, only while queued) |
+| `audit.log` | `auditId`, `after?`, `limit?` | `{text, next, size, done}` |
+| `queue.list` | none | `{entries}` |
+| `settings.setApiKey` | `key` | `{set:true, last4}` |
+| `settings.clearApiKey` | none | `{set:false, last4:null}` |
+| `system.status` (amended) | none | adds `apiKey: {set, last4, error?}` (`last4` null when unset; `error` only when the Keychain could not be read, with its message and never the key) and `queue: {length}` |
+| `operation.get` (amended) | `operationId` | verification snapshots add `queuePosition` while waiting |
+
+- **`audit.start`**: `backend` must be `codex` or `responses`. `costCap` is valid only on `responses`, and a missing `costCap` is stored as 2.00. The `seconds` and `costCap` rules are in Backends and caps. Preflight writes nothing on failure. A reused `auditId` with another `{workspaceId, seconds, backend, costCap}` is `conflict`.
+- **`audit.log`**: `after` is a byte offset, an integer from 0 to `size`; a larger value is `invalid_request`. `limit` is 1–65536, default 65536. `size` is the length of `run.log` and `done` is true when the audit is terminal and `next == size`. The status is read before the file, so a terminal audit's log is complete.
+  - With `after`, `text` is the bytes from `after` up to `limit`. When the audit is not terminal and the window holds a `\n`, `text` is cut back to its last `\n`. `next` is `after + len(text)`. With no `\n` in the window, `text` is the whole window and `next` advances past it, so a terminal unterminated tail is never dropped.
+  - Without `after`, the window is the last `limit` bytes. If the window does not start at offset 0 and the byte before it is not `\n`, `text` starts after the window's first `\n`, and the same cut applies. With no `\n` in the window, `text` is the whole window.
+  - `text` is decoded as UTF-8 with `replace`. `not_found` for an unknown audit.
+- **`queue.list`**: `entries` is ordered by `position` and holds `{position, kind, ref, label, local, running, createdAt}`. `local` is true when the ticket's `state` is this bridge's STATE. A foreign entry shows only `kind`, `position`, `running` and `local: false`.
+- **`settings.setApiKey`**: the key must match `sk-[A-Za-z0-9_-]{20,200}`, or the result is `invalid_request` with "The key must be sk- followed by 20 to 200 letters, digits, - or _". The error never echoes the key. Keychain failure is `internal`.
+- **`settings.clearApiKey`** is idempotent.
+- **`system.status`**: `apiKey` is read from the Keychain on first use and then kept current by `settings.setApiKey` and `settings.clearApiKey`, so a status poll never runs `security`. `queue` comes from the queue.
+- **`operation.get`**: a verification waiting in the queue has `status: running` and `queuePosition`.
+- Methods with no params (`queue.list`, `settings.clearApiKey`, `system.status`) refuse any key with `invalid_request`.
+- Each error code is as in the table at the top. `conflict` is used for the runner guard and for a reused `auditId`. No new codes are added.
+
+**CLI parity.**
+
+| Command | Service |
+| --- | --- |
+| `mentat audit start WID [--backend codex\|responses] [--time N] [--cost-cap USD] [--wait] [--json]` | `audit.start`. `--cost-cap` is refused with Codex. |
+| `mentat audit log AID [--follow]` | `audit.log`. `--follow` pages until `done`. Ctrl-C stops following without cancelling. |
+| `mentat queue [--json]` | `queue.list` |
+| `mentat settings api-key set` | `settings.setApiKey`. Reads the key with `getpass` on a TTY, or one line from stdin when there is no TTY. It never takes the key in argv. |
+| `mentat settings api-key clear\|status` | `settings.clearApiKey`, or the `system.status` `apiKey` field |
+| `mentat workspace create`, `runner start`, `image build` | operation receipts through `Bridge.operation_start`, polled with `operation_get` every 1 s. Ctrl-C ends the CLI, and the receipt reconciles to `interrupted`. |
+| `mentat verify`, `mentat autonomy run\|resume` | hold a queue ticket |
+| **Deleted:** bare `mentat` and `mentat check`, and their root options `--cost-cap`, `--time`, `--no-open`, `--keep-snapshot` and `--agent-backend` | replaced by `workspace` → `scope` → `audit start` |
+
+Each H2 example in `tests/fixtures/duke-bridge-v2.json` is a wire value under this amendment. The S1 examples `auditStartRequest`, `auditQueued`, `auditRunning`, `auditCompleted` and `auditInterrupted` predate `backend` and `costCap`. They are superseded by the H2 examples. The implementation removes them, and updates the tests that assert their key sets, in the same change.

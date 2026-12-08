@@ -20,13 +20,15 @@ from . import (
     evidence,
     evidence_projection,
     image,
+    reaper,
+    runqueue,
     scope_dry_run,
     service,
     verification,
     worker_docker,
     workspace,
 )
-from .autonomy_runtime import codex_status
+from .autonomy_runtime import Cancellable, codex_status
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
 from .image_templates import TEMPLATES
@@ -63,9 +65,10 @@ _ALLOWED = {
     "scope.save": {"workspaceId", "summary", "plan", "manifest", "requirements"},
     "scope.draft": {"operationId", "workspaceId"}, "scope.dryRun": {"operationId", "workspaceId"},
     "scope.diff": {"workspaceId", "against"},
-    "audit.start": {"auditId", "workspaceId", "seconds"}, "audit.get": {"auditId"},
-    "audit.events": {"auditId", "after", "limit"}, "audit.cancel": {"auditId"},
-    "audit.result": {"auditId"}, "audit.list": {"workspaceId"},
+    "audit.start": {"auditId", "workspaceId", "backend", "seconds", "costCap"}, "audit.get": {"auditId"},
+    "audit.events": {"auditId", "after", "limit"}, "audit.log": {"auditId", "after", "limit"},
+    "audit.cancel": {"auditId"}, "audit.result": {"auditId"}, "audit.list": {"workspaceId"},
+    "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
 }
 # The keys of each S1 decision kind. reason is the only optional key.
 _S1_DECISION_KEYS = {
@@ -127,15 +130,6 @@ def _export(bundle, record, manifest, out):
 _RUNNER_KINDS = ("runner.start", "runner.image.build", "workspace.create", "scope.draft", "scope.dryRun")
 
 
-class AuditActive(ValueError):
-    """A runner change refused while an audit is queued, running or cancel_requested. No operation is named."""
-
-    code = "conflict"
-
-    def __init__(self) -> None:
-        super().__init__("An audit is active; cancel it or wait for it to finish before changing the runner")
-
-
 class BridgeConflict(ValueError):
     """A runner change refused while another runner or image operation runs; `operation_id` names it."""
 
@@ -181,6 +175,12 @@ def _workspace_source(params, state):
     return workspace.check_source(state, _path(params, "repo")), template
 
 
+def _queued_position(seq):
+    """The 1-based queue position of a ticket that has not started yet, or None once it runs or is gone."""
+    waiting = [entry for entry in runqueue.entries() if entry["seq"] == seq and not entry["running"]]
+    return waiting[0]["position"] if waiting else None
+
+
 class Bridge:
     def __init__(self, state, *, notify=None, defer_notifications=False):
         self.state = Path(state)
@@ -191,6 +191,7 @@ class Bridge:
         self.closing = False
         self.defer_notifications = defer_notifications
         self.notification_gates = {}
+        self.api_key = None  # system.status's apiKey; None until read, and after a change that failed
 
     def state_directory(self, project=None):
         return evidence.state_directory(self.state, candidate_root=project.root if project else None)
@@ -269,6 +270,10 @@ class Bridge:
             evidence.sync_directory(directory.parent)
             evidence.sync_directory(directory)
         snapshot = {key: receipt[key] for key in ("operationId", "kind", "status", "runId", "error", "next", "result") if key in receipt}
+        if receipt.get("status") == "running" and "queueSeq" in receipt:
+            position = _queued_position(receipt["queueSeq"])
+            if position is not None:
+                snapshot["queuePosition"] = position
         if receipt.get("status") == "completed" and "runId" in receipt:
             # Errors propagate: a completed operation never reports as complete without its assurance.
             scope = receipt["scope"]
@@ -343,11 +348,6 @@ class Bridge:
                 raise BridgeConflict(f"Verification {receipt['operationId']} is in progress; "
                                      "cancel it or wait before changing the runner", receipt["operationId"])
 
-    def ensure_no_audit(self, state):
-        """Refuse a runner change while an audit is queued, running or cancel_requested (reconciled first)."""
-        if audit_run.active(state):
-            raise AuditActive()
-
     @contextmanager
     def runner_change(self):
         """The one guard for every runner change, from the bridge and the CLI: holds the reservation while it runs."""
@@ -355,7 +355,7 @@ class Bridge:
         with _reserved(state):
             self.ensure_no_runner_operation(state)
             self.ensure_no_verification(state)
-            self.ensure_no_audit(state)
+            service.ensure_queue_empty()
             yield
 
     @contextmanager
@@ -372,6 +372,17 @@ class Bridge:
                 if receipt["kind"] in _RUNNER_KINDS:
                     raise BridgeConflict("Wait for the runner operation to finish", receipt["operationId"])
             yield
+
+    def api_key_status(self) -> dict:
+        """The Keychain is read once, then kept current by api_key_change, so a status poll never runs security."""
+        if self.api_key is None:
+            self.api_key = service.api_key_status()
+        return self.api_key
+
+    def api_key_change(self, change) -> dict:
+        self.api_key = None  # unknown until the change returns; a failed change leaves it to be read again
+        self.api_key = change()
+        return self.api_key
 
     def runner_stop(self):
         with self.runner_change():
@@ -424,7 +435,7 @@ class Bridge:
                 self.ensure_no_runner_operation(state)
                 if kind in _RUNNER_KINDS:
                     self.ensure_no_verification(state)
-                    self.ensure_no_audit(state)
+                    service.ensure_queue_empty()
             try:
                 directory.mkdir(mode=0o700)
                 evidence.sync_directory(directory.parent)
@@ -447,6 +458,9 @@ class Bridge:
                 try:
                     approved = decision.approval(state, project) if project is not None else None
                     receipt = {"operationId": operation_id, "kind": kind, "scope": binding, "status": "running"}
+                    if kind == "verification":
+                        receipt["queueSeq"] = runqueue.enqueue(kind, operation_id, state, binding["repo"],
+                                                               directory / "owner.lock")
                     evidence.write_record(path, json_bytes(receipt))
                     gate = threading.Event()
                     if not self.defer_notifications:
@@ -506,18 +520,27 @@ class Bridge:
                                                subject_digest=scope["subjectDigest"])
                 outcome = {"status": "completed", "result": result}
             else:
-                record = verification.verify(
-                    Path(scope["repo"]), scope["base"], scope["revision"], None,
-                    state_root=state, read_approval=approval,
-                    scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
-                    runner_info=checked(runner_info), run_behavior=checked(run_behavior),
-                    checkpoint=checkpoint,
-                )
+                with runqueue.turn(receipt["queueSeq"], cancelled=lambda: (directory / "cancel").exists()):
+                    guard = reaper.start(os.getpid())  # if the bridge dies, the reaper ends this verification's grandchildren
+                    Cancellable.tracker = guard.track
+                    try:
+                        record = verification.verify(
+                            Path(scope["repo"]), scope["base"], scope["revision"], None,
+                            state_root=state, read_approval=approval,
+                            scope=decision.scope, tool_info=checked(tool_info), run_formal=checked(run_formal),
+                            runner_info=checked(runner_info), run_behavior=checked(run_behavior),
+                            checkpoint=checkpoint,
+                        )
+                    finally:
+                        Cancellable.tracker = None
+                        guard.finish()  # a clean exit, as audit_run: the reaper kills nothing and removes no containers
                 run_id = record["run_id"]
                 _, verified, _ = decision.saved_run_snapshot(state, run_id)
                 if verified.get("kind") != "project-verification":
                     raise ValueError("Unsupported saved verification record")
                 outcome = {"status": "completed", "runId": run_id}
+        except runqueue.Canceled as exc:  # cancelled before it ran: nothing started, so nothing is left running
+            outcome = {"status": "canceled", "error": str(exc)}
         except Exception as exc:
             outcome = {"status": "failed", "error": (str(exc) or "Operation failed")[:1000]}
             next_action = getattr(exc, "next", None)
@@ -528,7 +551,7 @@ class Bridge:
                 current = evidence.read_json(directory / "receipt.json")
                 if current.get("status") in ("interrupted", "incomplete"):
                     return
-                if outcome["status"] != "completed" and (directory / "cancel").exists():
+                if outcome["status"] not in ("completed", "canceled") and (directory / "cancel").exists():
                     outcome = {"status": "incomplete", "error": "Cancellation requested; check termination is not established"}
                 current.update(outcome)
                 evidence.write_record(directory / "receipt.json", json_bytes(current))
@@ -536,7 +559,12 @@ class Bridge:
             if should_notify:
                 self.notification_gates[(str(state), receipt["operationId"])].wait()
                 if not self.closing:
-                    self.notify(self.operation_get({"operationId": receipt["operationId"]}))
+                    try:
+                        snapshot = self.operation_get({"operationId": receipt["operationId"]})
+                    except Exception as exc:  # the caller must still learn that the operation ended
+                        snapshot = {"operationId": receipt["operationId"], "kind": receipt["kind"],
+                                    "status": "failed", "error": (str(exc) or "Operation snapshot failed")[:1000]}
+                    self.notify(snapshot)
         finally:
             owner.close()
             with self.worker_lock:
@@ -602,13 +630,21 @@ class Bridge:
                 raise ValueError("Unsupported protocol version")
             return {"protocol": PROTOCOL, "instanceId": self.instance, "mentat": service.identity()}
         if method == "system.status":
+            state = self.state_directory()
             return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
-                    "operations": self.runner_operations(self.state_directory())}
+                    "operations": self.runner_operations(state), "apiKey": self.api_key_status(),
+                    "queue": {"length": len(service.queue_list(state)["entries"])}}
         if method == "runner.stop":
             return self.runner_stop()
         if method in ("verification.start", "runner.start", "runner.image.build", "workspace.create",
                       "scope.draft", "scope.dryRun"):
             return self.operation_start(params, {"verification.start": "verification"}.get(method, method))
+        if method == "queue.list":
+            return service.queue_list(self.state_directory())
+        if method == "settings.setApiKey":
+            return self.api_key_change(lambda: service.settings_set_api_key(_string(params, "key", maximum=4096)))
+        if method == "settings.clearApiKey":
+            return self.api_key_change(service.settings_clear_api_key)
         if method == "workspace.get":
             return service.workspace_get(self.state_directory(), _string(params, "workspaceId", maximum=64))
         if method == "workspace.list":
@@ -632,6 +668,7 @@ class Bridge:
         if method == "audit.start":
             return service.audit_start(self.state_directory(), _string(params, "auditId", maximum=64),
                                        _string(params, "workspaceId", maximum=64), params.get("seconds", 1800),
+                                       backend=params.get("backend"), cost_cap=params.get("costCap"),
                                        runner_guard=self.audit_guard)
         if method == "audit.list":
             return {"audits": service.audit_list(self.state_directory(), _string(params, "workspaceId", maximum=64))}
@@ -640,6 +677,9 @@ class Bridge:
         if method == "audit.events":
             return service.audit_events(self.state_directory(), _string(params, "auditId", maximum=64),
                                         params.get("after", 0), params.get("limit", 1000))
+        if method == "audit.log":
+            return service.audit_log(self.state_directory(), _string(params, "auditId", maximum=64),
+                                     params.get("after"), params.get("limit", 65536))
         if method == "audit.cancel":
             return service.audit_cancel(self.state_directory(), _string(params, "auditId", maximum=64))
         if method == "audit.result":
@@ -725,6 +765,54 @@ class Bridge:
         raise NotImplementedError("Unsupported method")
 
 
+class AuditWatcher:
+    """Pushes audit.updated and queue.updated from stat polls. Only serve() runs one; Bridge itself never pushes these."""
+
+    def __init__(self, bridge, push, interval=0.5):
+        self.bridge = bridge
+        self.push = push
+        self.interval = interval
+        self.sent = {}  # auditId -> (status, progressBytes, logBytes) of the last push
+        self.active = set()  # the audits active on the previous tick
+        self.queue = {"entries": []}  # the queue as an empty bridge starts, so an empty queue is not pushed
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def tick(self):
+        state = self.bridge.state_directory()
+        try:
+            active = set(audit_run.active(state))
+        except Exception:  # a bad receipt among the audits: keep the last set and list again on the next tick
+            active = self.active
+        # The first tick pushes every active audit, which is how a restarted bridge reattaches.
+        for aid in sorted(active | self.active):
+            try:
+                snapshot = audit_run.status(state, aid)
+                key = (snapshot["status"], snapshot["progressBytes"], snapshot["logBytes"])
+                if self.sent.get(aid) != key:
+                    self.sent[aid] = key
+                    self.push({"method": "audit.updated", "params": snapshot})
+            except Exception:  # one bad receipt is skipped; it is polled again on the next tick
+                continue
+        self.active = active
+        try:
+            queue = service.queue_list(state)
+            if queue != self.queue:
+                self.queue = queue
+                self.push({"method": "queue.updated", "params": queue})
+        except Exception:  # the queue push is retried on the next tick
+            pass
+
+    def run(self):
+        while True:
+            try:
+                self.tick()
+            except Exception:  # the watcher thread must outlive any one tick
+                pass
+            if self.stopping.wait(self.interval):
+                return
+
+
 def serve(state, stdin=None, stdout=None):
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
@@ -738,13 +826,18 @@ def serve(state, stdin=None, stdout=None):
             stdout.write(encoded)
             stdout.flush()
 
-    def notify(snapshot):
+    def push(message):
         try:
-            send({"method": "operation.updated", "params": snapshot})
+            send(message)
         except (OSError, ValueError):
             pass
 
+    def notify(snapshot):
+        push({"method": "operation.updated", "params": snapshot})
+
     bridge = Bridge(state, notify=notify, defer_notifications=True)
+    watcher = AuditWatcher(bridge, push)
+    watcher.thread.start()
     try:
         while True:
             line = stdin.readline(MAX_MESSAGE + 1)
@@ -796,4 +889,6 @@ def serve(state, stdin=None, stdout=None):
                                 gate.set()
             result = None
     finally:
+        watcher.stopping.set()
+        watcher.thread.join()
         bridge.close()

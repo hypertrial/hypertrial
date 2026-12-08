@@ -146,6 +146,7 @@ test('retains immutable evidence while live applicability becomes unknown', asyn
     window.addEventListener('duke-test-disconnect', () => this.onerror?.());
     setTimeout(() => this.onopen?.(), 0);
    }
+   addEventListener() {}
    close() {}
   }
   Object.defineProperty(window,'EventSource',{ value:FixtureEvents });
@@ -191,6 +192,7 @@ test('restores live observation after the first reconnect snapshot fails', async
     window.addEventListener('duke-test-open', () => this.onopen?.());
     window.addEventListener('duke-test-refresh', () => this.onmessage?.());
    }
+   addEventListener() {}
    close() {}
   }
   Object.defineProperty(window, 'EventSource', { value: FixtureEvents });

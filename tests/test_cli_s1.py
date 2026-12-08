@@ -58,9 +58,9 @@ def stub_child(monkeypatch, tmp_path):
     real = service.audit_start
 
     def use(mode):
-        def start(state, aid, wid, seconds=1800, *, runner_guard):
+        def start(state, aid, wid, seconds=1800, *, backend, cost_cap=None, runner_guard):
             scope_digest = scope.approval_subject(state, wid)["scopeDigest"]
-            return real(state, aid, wid, seconds, runner_guard=runner_guard,
+            return real(state, aid, wid, seconds, backend=backend, cost_cap=cost_cap, runner_guard=runner_guard,
                         child=child(tmp_path, scope_digest, mode))
 
         monkeypatch.setattr(service, "audit_start", start)
@@ -227,8 +227,8 @@ def test_audit_start_wait_exits_with_the_child_code(saved, stub_child, mode, cod
 
 def test_ctrl_c_requests_a_cancel_and_keeps_waiting(tmp_path, monkeypatch):
     started, cancelled, polls = [], [], []
-    monkeypatch.setattr(service, "audit_start", lambda state, aid, wid, seconds=1800, *, runner_guard:
-                        started.append(aid) or {"auditId": aid, "status": "running"})
+    monkeypatch.setattr(service, "audit_start", lambda state, aid, wid, seconds=1800, *, backend, cost_cap=None,
+                        runner_guard: started.append(aid) or {"auditId": aid, "status": "running"})
     monkeypatch.setattr(service, "audit_cancel", lambda state, aid: cancelled.append(aid) or {})
     monkeypatch.setattr(service, "audit_get", lambda state, aid: {"auditId": aid, "status": "canceled",
                                                                   "exitCode": 130})
@@ -318,7 +318,7 @@ def test_runner_and_image_commands_print_the_active_audit_refusal(saved, stub_ch
         for args in (("runner", "start"), ("image", "build", "--repo", str(tmp_path / "src"))):
             result = invoke(state, *args)
             assert result.exit_code == 2, result.output
-            assert json.loads(result.output)["detail"].startswith("An audit is active")
+            assert json.loads(result.output)["detail"].startswith("The runner queue is not empty")
             assert "Traceback" not in result.output
     finally:
         invoke(state, "audit", "cancel", aid)

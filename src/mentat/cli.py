@@ -1,5 +1,6 @@
 """Verify a Git commit against a separately approved project contract."""
 
+import getpass
 import json
 import math
 import os
@@ -16,7 +17,7 @@ from uuid import uuid4
 import typer
 
 from . import colima, decisions, evidence, image, local_command, service, spec_review, verification
-from .autonomy_cli import AgentBackend
+from .autonomy_cli import AgentBackend, queue_turn
 from .autonomy_cli import agent_backend as selected_backend
 from .autonomy_cli import register as register_autonomy
 from .autonomy_runtime import codex_status
@@ -58,10 +59,14 @@ workspace_app = typer.Typer(no_args_is_help=True)
 scope_app = typer.Typer(no_args_is_help=True)
 audit_app = typer.Typer(no_args_is_help=True)
 rule_app = typer.Typer(no_args_is_help=True)
+settings_app = typer.Typer(no_args_is_help=True)
+api_key_app = typer.Typer(no_args_is_help=True)
 app.add_typer(workspace_app, name="workspace", help="Create and inspect workspaces.")
 app.add_typer(scope_app, name="scope", help="Save and approve the audit scope of a workspace.")
 app.add_typer(audit_app, name="audit", help="Start, inspect and cancel module-scoped audits.")
 app.add_typer(rule_app, name="rule", help="Decide one rule of a completed audit.")
+app.add_typer(settings_app, name="settings", help="Set the OpenAI API key and other local settings.")
+settings_app.add_typer(api_key_app, name="api-key", help="Keep the OpenAI API key in the macOS Keychain.")
 showcase_app.add_typer(polaris_app, name="polaris", help="Replay a Polaris configuration bug.")
 
 Repo = Annotated[Path, typer.Option(exists=True, file_okay=False, help="Local Git repository.")]
@@ -107,8 +112,9 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
         raise typer.BadParameter(str(exc)) from exc
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
-    return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
-                             open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
+    with queue_turn("audit", "mentat check", evidence.resolve_state(ctx.obj["state"]), os.getcwd()):
+        return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
+                                 open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
 
 
 @app.callback(invoke_without_command=True)
@@ -430,19 +436,20 @@ def verify(
 ) -> None:
     """Run the approved formal and behavior checks for a commit."""
     try:
-        record = verification.verify(
-            repo,
-            base,
-            rev,
-            proof_campaign,
-            state_root=ctx.obj["state"],
-            read_approval=_approval,
-            scope=_scope,
-            tool_info=tool_info,
-            run_formal=run_formal,
-            runner_info=runner_info,
-            run_behavior=run_behavior,
-        )
+        with queue_turn("verification", "mentat verify", evidence.resolve_state(ctx.obj["state"]), str(repo.resolve())):
+            record = verification.verify(
+                repo,
+                base,
+                rev,
+                proof_campaign,
+                state_root=ctx.obj["state"],
+                read_approval=_approval,
+                scope=_scope,
+                tool_info=tool_info,
+                run_formal=run_formal,
+                runner_info=runner_info,
+                run_behavior=run_behavior,
+            )
         finish(record, output_json)
     except _USER_ERRORS as exc:
         _error(exc, output_json)
@@ -645,11 +652,8 @@ def runner_start(
     recreate: Annotated[bool, typer.Option("--recreate", help="Delete the runner VM and all its images first.")] = False,
 ) -> None:
     """Start the runner VM. A drifted VM is refused unless --recreate is given."""
-    from .bridge import Bridge
-
     try:
-        with Bridge(ctx.obj["state"]).runner_change():
-            _print(colima.start(recreate=recreate))
+        _print(_operation(_mentat_state(ctx), "runner.start", {"recreate": recreate}))
     except _USER_ERRORS as exc:
         _error(exc, True)
 
@@ -686,14 +690,12 @@ def image_build(
     pin: Annotated[bool, typer.Option("--pin", help="Write runner.image into .mentat/workspace.json.")] = False,
 ) -> None:
     """Build the committed Dockerfile, verify it runs as user 65534, and print the image ID."""
-    from .bridge import Bridge
-
     try:
         root = repo.resolve()
-        with Bridge(ctx.obj["state"]).runner_change():  # refused while an audit is active, as the bridge refuses it
-            result = image.build(root, image.resolve_revision(root, revision))
-            if pin:
-                result["pinned"] = str(image.pin(root, result["imageId"]))
+        params = {"repo": str(root), **({} if revision is None else {"revision": revision})}
+        result = _operation(_mentat_state(ctx), "runner.image.build", params)
+        if pin:
+            result["pinned"] = str(image.pin(root, result["imageId"]))
         _print({"status": "pass", **result})
     except _USER_ERRORS as exc:
         _error(exc, True)
@@ -701,6 +703,26 @@ def image_build(
 
 def _mentat_state(ctx: typer.Context) -> Path:
     return evidence.state_directory(ctx.obj["state"])
+
+
+def _operation(state: Path, kind: str, params: dict) -> dict:
+    """Run one runner change as a bridge operation receipt, as Duke does, and wait for its result."""
+    from .bridge import Bridge
+
+    bridge = Bridge(state)
+    operation_id = uuid4().hex
+    bridge.operation_start({"operationId": operation_id, **params}, kind)
+    try:
+        snapshot = bridge.operation_get({"operationId": operation_id})
+        while snapshot["status"] in ("running", "cancel_requested"):
+            time.sleep(1)
+            snapshot = bridge.operation_get({"operationId": operation_id})
+    except KeyboardInterrupt:  # the receipt reconciles to interrupted once nothing holds its owner lock
+        typer.echo(f"Stopped waiting; operation {operation_id} is abandoned and will read as interrupted.", err=True)
+        raise typer.Exit(130) from None
+    if snapshot["status"] != "completed":
+        raise colima.RunnerError(snapshot.get("error", f"Operation {snapshot['status']}"), snapshot.get("next", "none"))
+    return snapshot["result"]
 
 
 def _report(result: dict, output_json: bool) -> None:
@@ -729,11 +751,8 @@ def workspace_create(
     output_json: JsonOutput = False,
 ) -> None:
     """Copy a repository into a workspace and pin its runner image. Waits for the image build."""
-    from .bridge import Bridge
-
     try:
-        with Bridge(ctx.obj["state"]).runner_change():
-            result = service.workspace_create(_mentat_state(ctx), repo, template)
+        result = _operation(_mentat_state(ctx), "workspace.create", {"repo": str(repo.resolve()), "template": template})
     except _USER_ERRORS as exc:
         _error(exc, output_json)
         return
@@ -926,17 +945,24 @@ def _wait(state: Path, aid: str, output_json: bool) -> int:
 def audit_start(
     ctx: typer.Context,
     wid: str,
+    backend: Annotated[Literal["codex", "responses"],
+                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
     time_limit: AuditTime = 1800,
+    cost_cap: Annotated[float | None,
+                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the audit's exit code.")] = False,
     output_json: JsonOutput = False,
 ) -> None:
     """Start a module-scoped audit of a workspace whose scope is approved."""
     from .bridge import Bridge
 
+    if backend == "codex" and cost_cap is not None:
+        raise typer.BadParameter("--cost-cap applies to --backend responses; a ChatGPT plan has no dollar cap")
     try:
         state = _mentat_state(ctx)
         aid = uuid4().hex
-        snapshot = service.audit_start(state, aid, wid, time_limit, runner_guard=Bridge(state).audit_guard)
+        snapshot = service.audit_start(state, aid, wid, time_limit, backend=backend, cost_cap=cost_cap,
+                                       runner_guard=Bridge(state).audit_guard)
         if not wait:
             _report(snapshot, output_json)
             return
@@ -945,6 +971,29 @@ def audit_start(
         _error(exc, output_json)
         return
     raise typer.Exit(code)
+
+
+@audit_app.command("log")
+def audit_log(
+    ctx: typer.Context,
+    aid: str,
+    follow: Annotated[bool, typer.Option("--follow", help="Keep printing until the audit ends. Ctrl-C stops following only.")] = False,
+) -> None:
+    """Print an audit's run log: its last 64 KiB, or with --follow, everything as it is written."""
+    cursor = None
+    try:
+        state = _mentat_state(ctx)
+        while True:
+            page = service.audit_log(state, aid, cursor)
+            typer.echo(page["text"], nl=False)
+            cursor = page["next"]
+            if page["done"] or not follow:
+                return
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return
+    except _USER_ERRORS as exc:
+        _error(exc, False)
 
 
 @audit_app.command("status")
@@ -1000,3 +1049,49 @@ def rule_decide(
         _error(exc, False)
         return
     finish({"status": "pass", "detail": f"Rule {obligation} of audit {aid} recorded as {choice}"}, False)
+
+
+@app.command("queue")
+def queue_entries(ctx: typer.Context, output_json: JsonOutput = False) -> None:
+    """List the runner queue in order, across every Mentat state."""
+    try:
+        listed = service.queue_list(_mentat_state(ctx))
+    except _USER_ERRORS as exc:
+        _error(exc, output_json)
+        return
+    if output_json:
+        _print(listed)
+        return
+    if not listed["entries"]:
+        typer.echo("The runner queue is empty.")
+    for entry in listed["entries"]:
+        status = "Running" if entry["running"] else "Waiting"
+        typer.echo(f"{entry['position']}  {entry['kind']}  {entry.get('label', 'Another Mentat State')}  {status}")
+
+
+@api_key_app.command("set")
+def api_key_set() -> None:
+    """Store the OpenAI API key in the Keychain. Reads one line from stdin; a terminal is prompted without echo."""
+    try:
+        key = getpass.getpass("OpenAI API key: ") if sys.stdin.isatty() else sys.stdin.readline()
+        _print(service.settings_set_api_key(key.strip()))
+    except _USER_ERRORS as exc:
+        _error(exc, True)
+
+
+@api_key_app.command("clear")
+def api_key_clear() -> None:
+    """Remove the OpenAI API key from the Keychain. Clearing an unset key is harmless."""
+    try:
+        _print(service.settings_clear_api_key())
+    except _USER_ERRORS as exc:
+        _error(exc, True)
+
+
+@api_key_app.command("status")
+def api_key_status() -> None:
+    """Show whether the OpenAI API key is set and its last four characters. The key is never shown."""
+    try:
+        _print(service.api_key_status())
+    except _USER_ERRORS as exc:
+        _error(exc, True)

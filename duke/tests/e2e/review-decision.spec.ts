@@ -6,7 +6,7 @@ test('requires a reason and displays the exact run before deferring', async ({ p
  const current={...task, assurance:{...task.assurance, revision, runId, contractDigest:digest, freshness:'current', review:{status:'pending'}}};
  const scope={repo:project.path,base,contract_digest:digest};
  let commits=0;
- await page.addInitScript(() => { class Events { onopen?:()=>void; constructor(){setTimeout(()=>this.onopen?.(),0);} close(){} } Object.defineProperty(window,'EventSource',{value:Events}); });
+ await page.addInitScript(() => { class Events { onopen?:()=>void; constructor(){setTimeout(()=>this.onopen?.(),0);} addEventListener(){} close(){} } Object.defineProperty(window,'EventSource',{value:Events}); });
  await page.route('**/api/v1/**', async route => {
   const path=new URL(route.request().url()).pathname;
   if(path.endsWith('/session')) return route.fulfill({json:{csrfToken:'test'}});

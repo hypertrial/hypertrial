@@ -11,13 +11,13 @@ import random
 import re
 import socket
 import ssl
-import stat
 import threading
 import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
+from . import keychain
 from .autonomy import MODEL
 from .autonomy_runtime import (
     AGENT_SCHEMA,
@@ -29,7 +29,6 @@ from .autonomy_runtime import (
 
 _HOST = "api.openai.com"
 _PATH = "/v1/responses"
-_KEY_ENV = "OPENAI_API_KEY"
 _MAX_ATTEMPTS = 4
 _BILLING_CODES = {"insufficient_quota", "credit_balance_exhausted"}
 _QUOTA_SUFFIXES = ("_spend_limit_exceeded", "_usage_limit_exceeded")
@@ -38,53 +37,14 @@ _CONNECT_SECONDS = 30  # bounds the TCP connect and TLS handshake; DNS resolutio
 _KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 
 
-def key_file() -> Path:
-    return Path(os.environ.get("MENTAT_OPENAI_ENV_FILE") or "~/.config/mentat/openai.env").expanduser()
-
-
-def _read_key_file(path: Path) -> str | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO must not block the open
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise ValueError(f"cannot open OpenAI key file {path}: {exc.strerror}") from exc
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError(f"OpenAI key file {path} must be a regular file owned by you with no group or other permissions (chmod 600)")
-        text = stream.read(65536).decode("utf-8", "replace")
-    for line in text.splitlines():
-        match = re.fullmatch(r"OPENAI_API_KEY=(['\"]?)(\S+)\1", line.strip())
-        if match:
-            return match.group(2)
-    return None
-
-
-def _checked_key(key: str, source: str) -> tuple[str, str]:
+def _api_key() -> str:
+    """Return the Keychain key; the value is never logged."""
+    key = keychain.read_key()
+    if key is None:
+        raise ValueError("no OpenAI API key: set it in Setup (it is kept in the macOS Keychain)")
     if not re.fullmatch(r"[\x21-\x7e]+", key):
-        raise ValueError(f"OpenAI API key from {source} contains characters that are not allowed in a request header")
-    return key, source
-
-
-def _api_key() -> tuple[str, str]:
-    """Return the key and its source, `env` or `file`; the value is never logged."""
-    key = os.environ.get(_KEY_ENV, "").strip()
-    if key:
-        return _checked_key(key, "env")
-    path = key_file()
-    key = _read_key_file(path)
-    if key:
-        return _checked_key(key, "file")
-    raise ValueError(f"no OpenAI API key: set {_KEY_ENV} in the environment or add {_KEY_ENV}=... to {path}")
-
-
-def key_status() -> dict:
-    """Report key presence and source for diagnostics without reading the value out."""
-    try:
-        return {"present": True, "source": _api_key()[1]}
-    except (OSError, ValueError) as exc:
-        return {"present": False, "source": None, "error": _redact(str(exc))}
+        raise ValueError("OpenAI API key in the Keychain contains characters that are not allowed in a request header")
+    return key
 
 
 def _redact(text: str, key: str | None = None) -> str:
@@ -194,7 +154,7 @@ class ResponsesAgent:
         key = None
         response: dict = {}
         try:
-            key = _api_key()[0]
+            key = _api_key()
             response, request_id = self._send(key, payload["prompt"], deadline)
             try:
                 model = _checked_model(response)

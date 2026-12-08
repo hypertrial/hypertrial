@@ -4,17 +4,20 @@ import json
 import os
 import stat
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
 
+from . import reaper, runqueue
 from .autonomy import Coordinator, initialize, load_config, state_path
 from .autonomy_integration import create_adapter
 from .autonomy_policy import pin_policy
 from .autonomy_projection import project
 from .autonomy_responses import ResponsesAgent
-from .autonomy_runtime import CodexAgent, GitHub, git
+from .autonomy_runtime import Cancellable, CodexAgent, GitHub, git
 from .autonomy_state import Store
 from .source_verify import verify_source
 from .worker_docker import DockerWorker, runner_ready
@@ -30,6 +33,21 @@ def _emit(value: dict) -> None:
 def _failure(exc: Exception) -> NoReturn:
     _emit({"schema_version": 1, "status": "incomplete", "detail": str(exc)})
     raise typer.Exit(2)
+
+
+@contextmanager
+def queue_turn(kind: str, ref: str, state: Path, label: str) -> Iterator[None]:
+    """Hold a CLI ticket in the per-user runner queue for the whole block, so the command waits behind queued work.
+    A reaper ends this process's grandchildren if it is killed, and a clean exit tells it to kill nothing."""
+    guard = reaper.start(os.getpid())
+    Cancellable.tracker = guard.track
+    try:
+        seq = runqueue.enqueue(kind, ref, state, label, None)
+        with runqueue.turn(seq, cancelled=lambda: False):
+            yield
+    finally:
+        Cancellable.tracker = None
+        guard.finish()
 
 
 AgentBackend = Annotated[str | None, typer.Option("--agent-backend", help="Agent backend: responses (default, API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]
@@ -93,26 +111,28 @@ def register(app: typer.Typer) -> None:
         adapter = None
         try:
             repo = repo.resolve()
-            # Preflight once per operation: refuse before any session state is written.
-            runner_ready(load_config(repo, git(repo, "rev-parse", "HEAD")))
-            store = _store(ctx, repo)
-            agent = _agent(agent_backend(backend))
-            coordinator = Coordinator(repo, store, agent, DockerWorker(), GitHub())
-            if integration_file is not None:
-                adapter = create_adapter(repo=repo.resolve(), store=store, session_id=lambda: coordinator.session_id,
-                                         project=lambda raw, timeout: project(raw, store_path=store.path, timeout=timeout),
-                                         connection_file=integration_file, allowed_origins=allow_origin,
-                                         stop=lambda: coordinator.control("stop", {}),
-                                         is_active=lambda: coordinator.session_id is not None and not coordinator.stop.is_set())
-                adapter.start()
-            elif allow_origin:
-                raise ValueError("--allow-origin requires --integration-file")
-            result = coordinator.run(resume=resume, **({"spec_surface": spec_surface} if spec_surface is not None else {}))
-            session = result["session"]
-            _emit({"schema_version": 1, "status": session["status"],
-                   "session_id": session["id"], "jobs": len(result["jobs"]),
-                   "requirements": len(result["requirements"]), "claims": len(result["claims"]),
-                   "formal_completion": "inspect individual evidence and gaps"})
+            with queue_turn("autonomy", "mentat autonomy resume" if resume else "mentat autonomy run",
+                            Path(ctx.obj["state"]).expanduser().resolve(), str(repo)):
+                # Preflight once per operation: refuse before any session state is written.
+                runner_ready(load_config(repo, git(repo, "rev-parse", "HEAD")))
+                store = _store(ctx, repo)
+                agent = _agent(agent_backend(backend))
+                coordinator = Coordinator(repo, store, agent, DockerWorker(), GitHub())
+                if integration_file is not None:
+                    adapter = create_adapter(repo=repo.resolve(), store=store, session_id=lambda: coordinator.session_id,
+                                             project=lambda raw, timeout: project(raw, store_path=store.path, timeout=timeout),
+                                             connection_file=integration_file, allowed_origins=allow_origin,
+                                             stop=lambda: coordinator.control("stop", {}),
+                                             is_active=lambda: coordinator.session_id is not None and not coordinator.stop.is_set())
+                    adapter.start()
+                elif allow_origin:
+                    raise ValueError("--allow-origin requires --integration-file")
+                result = coordinator.run(resume=resume, **({"spec_surface": spec_surface} if spec_surface is not None else {}))
+                session = result["session"]
+                _emit({"schema_version": 1, "status": session["status"],
+                       "session_id": session["id"], "jobs": len(result["jobs"]),
+                       "requirements": len(result["requirements"]), "claims": len(result["claims"]),
+                       "formal_completion": "inspect individual evidence and gaps"})
         except _ERRORS as exc:
             _failure(exc)
         finally:
