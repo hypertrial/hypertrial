@@ -1,9 +1,9 @@
 import importlib.util
-import subprocess
 from pathlib import Path
 
 import pytest
 
+from mentat import colima
 from mentat.showcases.polaris import formal
 from mentat.showcases.polaris.spec import PACK
 
@@ -51,50 +51,46 @@ def test_missing_prerequisite_fails(monkeypatch, tmp_path, capsys):
     assert "missing required tool: git" in capsys.readouterr().err
 
 
-def test_mismatched_lean_toolchain_fails(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(smoke.sys, "argv", ["smoke_runtime.py", "--repo", str(tmp_path)])
-    tools = {"lean": "/lean-a/bin/lean", "lake": "/lean-b/bin/lake"}
-    monkeypatch.setattr(
-        smoke.shutil, "which", lambda tool: None if tool == "elan" else tools.get(tool, tool)
-    )
-    assert smoke.main() == 1
-    assert "same installed toolchain" in capsys.readouterr().err
-
-
-def test_lean_check_disables_lake_toolchain_override(monkeypatch):
-    monkeypatch.setenv("LAKE_OVERRIDE_LEAN", "true")
-    monkeypatch.setenv("LEAN_SYSROOT", "/alternate")
-
-    def run(args, **kwargs):
-        assert "LAKE_OVERRIDE_LEAN" not in kwargs["env"]
-        if args[-1] == "--version":
-            output = "Lean (version 4.31.0, test)"
-        else:
-            output = "'restore_lookup' does not depend on any axioms"
-        return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
-
-    monkeypatch.setattr(formal.subprocess, "run", run)
-    assert formal.run_lean(PACK / "lean")[0]["status"] == "pass"
-
-
-def test_lean_check_rejects_wrong_lake_compiler_before_build(monkeypatch):
+def test_lean_check_runs_one_step_in_the_lean_image(monkeypatch):
     calls = []
 
-    def run(args, **kwargs):
-        calls.append(args)
-        output = {
-            ("lean", "--version"): "Lean (version 4.31.0, test)",
-            ("lake", "env", "lean", "--version"): "Lean (version 4.30.0, test)",
-            ("lake", "build"): "",
-            ("lake", "env", "lean", "Check.lean"): "'restore_lookup' does not depend on any axioms",
-        }[tuple(args)]
-        return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+    def step(image_id, argv, inputs, outputs, deadline):
+        calls.append((image_id, argv, sorted(inputs)))
+        output = b"'restore_lookup' does not depend on any axioms\n"
+        return 0, {"code": b"0\n", "out": b"Lean (version 4.35.0, test)\n", "err": output}
 
-    monkeypatch.setattr(formal.subprocess, "run", run)
+    monkeypatch.setattr(formal.proof_checker, "lean_image", lambda: "sha256:image")
+    monkeypatch.setattr(formal.proof_checker, "run_step", step)
+    result = formal.run_lean(PACK / "lean")[0]
+    assert result["status"] == "pass"
+    assert result["image_id"] == "sha256:image"
+    assert calls == [
+        (
+            "sha256:image",
+            ["sh", "-c", "lean --version && lake build && lake env lean Check.lean"],
+            sorted(formal._LEAN_FILES),
+        )
+    ]
+
+
+def test_lean_check_reports_missing_lean_image_as_incomplete(monkeypatch):
+    def missing():
+        raise colima.RunnerError(
+            "Build the Lean image: mentat proof build-image", "build_lean_image"
+        )
+
+    monkeypatch.setattr(formal.proof_checker, "lean_image", missing)
     result = formal.run_lean(PACK / "lean")[0]
     assert result["status"] == "incomplete"
-    assert "4.31.0" in result["detail"]
-    assert ["lake", "build"] not in calls
+    assert "mentat proof build-image" in result["detail"]
+
+
+def test_lean_check_rejects_wrong_toolchain_before_the_image(monkeypatch, tmp_path):
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.31.0\n")
+    monkeypatch.setattr(formal.proof_checker, "lean_image", lambda: pytest.fail("image used"))
+    result = formal.run_lean(tmp_path)[0]
+    assert result["status"] == "incomplete"
+    assert "4.35.0" in result["detail"]
 
 
 def test_cleanup_checks_network_after_container_query_error(monkeypatch):

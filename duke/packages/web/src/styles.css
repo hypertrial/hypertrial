@@ -59,7 +59,6 @@ input,select,textarea,.composer{border-color:var(--line)}
 .approval-context,.approval-claims,.approval-runner {margin-bottom:14px}
 .approval-body h3 {font-size:var(--type-heading);margin:0 0 4px}
 .approval-footer p {color:var(--muted);font-size:var(--type-small)}
-.approval-warning {color:var(--warning)}
 .approval-disclosure {border-top:1px solid var(--line)}
 .approval-disclosure:last-child {border-bottom:1px solid var(--line)}
 .approval-disclosure>summary {padding:9px 0;cursor:pointer;font-weight:600}

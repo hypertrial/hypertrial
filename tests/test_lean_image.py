@@ -147,7 +147,7 @@ def test_build_lean_returns_the_image_identity(engine):
     "probe",
     [
         b"0\n" + PROBE_OUTPUT.split(b"\n", 1)[1],
-        b"65534\nLean (version 4.31.0, x86_64-unknown-linux-gnu, commit abc, Release)\n",
+        b"65534\nLean (version 4.36.0, x86_64-unknown-linux-gnu, commit abc, Release)\n",
         b"65534\n",
     ],
 )

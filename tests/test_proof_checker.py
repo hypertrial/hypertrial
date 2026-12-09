@@ -4,6 +4,7 @@ APPROVED, VALID and POLICY are shared with tests/test_proof_docker.py, which run
 """
 
 import hashlib
+import inspect
 import io
 import json
 import tarfile
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from mentat import colima, evidence, project_formal, proof_checker
+from mentat import colima, evidence, proof_checker
 from mentat.image_templates import LEAN, LEAN_TAG
 
 APPROVED = b'''import Init
@@ -273,7 +274,7 @@ def test_a_failed_compile_is_incomplete_with_its_log_kept(engine):
 def test_a_timeout_is_incomplete_and_removes_the_container_by_name(engine):
     engine.sleep = True
     with pytest.raises(ValueError, match="timed out"):
-        proof_checker._step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
+        proof_checker.run_step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
     name = engine.runs[0]["name"]
     assert ("rm", "-f", name) in engine.calls
     assert ("ps", "-a", "-q", "--filter", f"name={name}") in engine.calls
@@ -283,7 +284,7 @@ def test_a_container_that_survives_removal_makes_the_step_incomplete(engine):
     engine.sleep = True
     engine.stubborn = True
     with pytest.raises(ValueError, match="cleanup did not complete"):
-        proof_checker._step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
+        proof_checker.run_step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
 
 
 def test_the_identity_changes_with_the_image_id_and_carries_no_host_toolchain(engine):
@@ -348,9 +349,29 @@ def test_the_bwrap_systemd_and_host_lean_paths_are_gone():
 
 def test_pinned_lean_versions_are_explicit():
     # A version bump must be a reviewed change to these literals.
-    assert project_formal.LEAN_VERSION == "4.31.0"
     assert proof_checker.LEAN_VERSION == "4.35.0"
 
 
 def test_saved_proof_checker_versions_include_the_current_checker():
     assert proof_checker.LEAN_VERSION in evidence._SAVED_CHECKER_VERSIONS
+
+
+def test_policy_hash_changes_with_the_isolation_flags_source(engine, monkeypatch):
+    before = proof_checker.checker_identity()["policy_sha256"]
+    real_getsource = inspect.getsource
+    monkeypatch.setattr(inspect, "getsource", lambda obj: real_getsource(obj) + "# changed\n"
+                        if obj is proof_checker.isolation_flags else real_getsource(obj))
+    assert proof_checker.checker_identity()["policy_sha256"] != before
+
+
+def test_policy_hash_changes_with_the_checker_source_text(engine, monkeypatch, tmp_path):
+    before = proof_checker.checker_identity()["policy_sha256"]
+    changed = tmp_path / "proof_checker.py"
+    changed.write_text(Path(proof_checker.__file__).read_text() + "\n# changed\n")
+    monkeypatch.setattr(proof_checker, "__file__", str(changed))
+    assert proof_checker.checker_identity()["policy_sha256"] != before
+
+
+def test_identity_limits_are_read_from_the_checker_limits(engine):
+    limits = proof_checker.checker_identity()["limits"]
+    assert {key: limits[key] for key in proof_checker._LIMITS} == proof_checker._LIMITS

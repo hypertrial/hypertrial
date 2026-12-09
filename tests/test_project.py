@@ -213,6 +213,7 @@ def test_z3_vacuity_and_expected_result(
         ("def unrelated := 0", "Nat.add_zero", "incomplete"),
     ],
 )
+@pytest.mark.docker
 def test_lean_named_theorem_and_axiom_audit(project_repo, source, theorem, status):
     from dataclasses import replace
 
@@ -234,10 +235,7 @@ def test_lean_named_theorem_and_axiom_audit(project_repo, source, theorem, statu
         contract=project.contract.model_copy(update={"formal": [check]}),
         files={**project.files, "Model.lean": source.encode()},
     )
-    try:
-        tools = tool_info(project)
-    except ValueError as exc:
-        pytest.skip(str(exc))
+    tools = tool_info(project)
     assert run_formal(project, tools)[0]["status"] == status
 
 
@@ -340,7 +338,7 @@ def test_duplicate_paths_in_git_tree_are_rejected(project_repo):
         snapshot(repo, rev)
 
 
-def test_lean_approval_discloses_host_execution_even_for_docker(
+def test_lean_approval_names_only_the_docker_runner(
     project_repo, tmp_path, monkeypatch
 ):
     from typer.testing import CliRunner
@@ -369,14 +367,14 @@ def test_lean_approval_discloses_host_execution_even_for_docker(
     checked = runner.invoke(cli.app, ["spec", "check", *scope, "--json"])
     assert checked.exit_code == 0, checked.output
     summary = json.loads(checked.output)
-    assert summary["lean_runs_on_host"] is True
+    assert "lean_runs_on_host" not in summary
     approved = runner.invoke(
         cli.app, ["--state", str(state), "spec", "approve", summary["contract_digest"], *scope]
     )
     assert approved.exit_code == 0, approved.output
     assert len(decisions) == 1
     assert "docker" in decisions[0].lower()
-    assert "lean" in decisions[0].lower() and "host" in decisions[0].lower()
+    assert "host" not in decisions[0].lower()
 
 
 @pytest.mark.parametrize("excluded", [True, False])

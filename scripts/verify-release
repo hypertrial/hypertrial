@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 : "${MENTAT_NANOID_SOURCE:?Set MENTAT_NANOID_SOURCE to a local Nano ID mirror}"
 : "${MENTAT_ICEBERG_GO_SOURCE:?Set MENTAT_ICEBERG_GO_SOURCE to a local Iceberg Go mirror}"
 [[ -d "$MENTAT_NANOID_SOURCE" && -d "$MENTAT_ICEBERG_GO_SOURCE" ]]
-for tool in lean node go; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }; done
+for tool in node go; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }; done
 uv sync --locked --extra polaris
 uv run --locked --no-sync ruff check .
 uv run --locked --no-sync mentat claims check --repo . --base "$(git rev-parse HEAD)"

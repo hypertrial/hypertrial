@@ -23,11 +23,9 @@ _REAL_TOOL_HOMES = {"ELAN_HOME": Path.home() / ".elan", "DOCKER_CONFIG": Path.ho
 
 @pytest.fixture(scope="session")
 def lean_tools():
+    """The Lean image's tool information; only docker-marked tests use it, so a missing runner fails rather than skips."""
     project = SimpleNamespace(contract=SimpleNamespace(formal=[SimpleNamespace(engine="lean")]))
-    try:
-        return project_formal.tool_info(project)
-    except ValueError as exc:
-        pytest.skip(str(exc))
+    return project_formal.tool_info(project)
 
 
 def pytest_configure(config):

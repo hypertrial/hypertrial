@@ -5,6 +5,7 @@ Only bounded files cross between steps; nothing a step writes can set the status
 """
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from uuid import uuid4
 
 from . import colima
@@ -86,6 +88,15 @@ def lean_image() -> str:
     raise colima.RunnerError(_BUILD_LEAN, "build_lean_image")
 
 
+def _policy_sha256() -> str:
+    # The step commands, the verdict logic and the container flags all decide the outcome, so all of them are hashed.
+    sources = [
+        _STEP, LEAN, PARSER_SOURCE, EXPORTER_SOURCE, AUDIT_SOURCE,
+        Path(__file__).read_text(encoding="utf-8"), inspect.getsource(isolation_flags),
+    ]
+    return _hash(json.dumps(sources).encode())
+
+
 def checker_identity() -> dict:
     return {
         "engine": "lean-comparator",
@@ -93,11 +104,10 @@ def checker_identity() -> dict:
         "image_id": lean_image(),
         "dockerfile_sha256": _hash(LEAN.encode()),
         "archive_sha256": LEAN_ARCHIVE_SHA256,
-        "policy_sha256": _hash((_STEP + LEAN + PARSER_SOURCE + EXPORTER_SOURCE + AUDIT_SOURCE).encode()),
+        "policy_sha256": _policy_sha256(),
         "limits": {
+            **_LIMITS,
             "seconds": 120,
-            "memory_bytes": 3 * 1024**3,
-            "tasks": 128,
             "workspace_bytes": 384 * 1024**2,
             "diagnostic_bytes": _DIAGNOSTIC_LIMIT,
         },
@@ -145,7 +155,7 @@ def _remove_when_cancelled(check, context, name, stop):
             _removed(context, name)
 
 
-def _step(image_id, argv, inputs, outputs, deadline):
+def run_step(image_id, argv, inputs, outputs, deadline):
     """Run argv in one fresh container that sees only `inputs`; return its exit code and the files it returned.
 
     `outputs` maps each file the step may return to its size cap. A timeout, a cancel or a refused reply
@@ -238,7 +248,7 @@ def _judge(image_id, approved, solution, policy, deadline):
     policy_file = json.dumps(policy).encode()
 
     def step(argv, inputs, outputs=None):
-        code, files = _step(image_id, argv, inputs, outputs or {}, deadline)
+        code, files = run_step(image_id, argv, inputs, outputs or {}, deadline)
         logs.extend((files["out"] + files["err"])[: _LOG_LIMIT - len(logs)])
         return code, files
 
