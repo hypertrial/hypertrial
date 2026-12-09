@@ -115,6 +115,7 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
         {Date.now() < signInUntil && !status.claude.signedIn && <p role="status">Finish signing in to Claude in your browser.</p>}
         {!status.claude.signedIn && <div className="section-actions"><button className="button primary" disabled={busy || !status.claude.installed} onClick={() => void claudeSignIn()}>Sign In to Claude</button></div>}
         {claudeSandbox && <dl className="review-scope"><div><dt>New Task Sandbox</dt><dd><Status value={claudeSandbox.status}/> {claudeSandbox.detail}</dd></div></dl>}
+        {claudeSandbox?.status === 'error' && claudeSandbox.detail.includes('could not run') && <div className="section-actions"><button className="button secondary" disabled={busy} onClick={() => void act('/settings/claude-check')}>Check Again</button></div>}
       </div>
     </section>}
     {status && <KeychainSection status={status.apiKey} title="OpenAI API Key" label="API Key" field="key" route="/settings/api-key" copy="Mentat keeps the key in your macOS Keychain. Duke never stores or shows it." removeCopy="Mentat deletes the key from your macOS Keychain. API audits cannot start until you save a key again."/>}

@@ -11,6 +11,7 @@ import { createApp } from '../../packages/server/src/index';
 import type { CodexClient } from '../../packages/server/src/codex';
 import type { ClaudeClient } from '../../packages/server/src/claude';
 import { MentatError, type MentatBridge } from '../../packages/server/src/bridge';
+import { createTaskSchema } from '../../packages/contracts/src/index.js';
 import type { ContractSummary } from '@hypertrial/contracts';
 
 const dirs: string[] = [], services: { close(): void }[] = [];
@@ -52,6 +53,10 @@ class FakeClaude {
   constructor(public options: any) { FakeClaude.instances.push(this); }
   async start() { return { threadId: 'claude-thread' }; }
   close() {} async send() {} async interrupt() {} async respond() {}
+}
+// A probe that never settles: Claude must read as checking, not block the snapshot.
+class StalledClaude extends FakeClaude {
+  static inspect(): Promise<typeof claudeReadiness> { return new Promise(() => undefined); }
 }
 function service() { const bridge = new FakeBridge(); const s = new DukeService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient, bridge: bridge as unknown as MentatBridge }); services.push(s); return { s, bridge }; }
 
@@ -255,6 +260,37 @@ describe('service regression contracts', () => {
       const resumed = new DukeService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
     } finally { release(); worktree.mockRestore(); start.mockRestore(); }
+  });
+  it('reads Claude as checking while its probe runs, without holding up the snapshot or Codex', async () => {
+    const bridge = new FakeBridge();
+    const s = new DukeService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, claude: StalledClaude as unknown as typeof ClaudeClient, bridge: bridge as unknown as MentatBridge });
+    services.push(s);
+    const snapshot = await s.snapshot();
+    expect(snapshot.readiness.find(check => check.id === 'codex')).toMatchObject({ status: 'ready' });
+    expect(snapshot.readiness.find(check => check.id === 'claude')).toMatchObject({ status: 'unknown', detail: 'Checking Claude readiness.' });
+    expect(snapshot.readiness.find(check => check.id === 'claude-sandbox')).toMatchObject({ status: 'unknown' });
+    const r = repo(), p = await s.addProject(r.path);
+    await expect(s.createTask({ projectId: p.id, title: 'Claude', goal: 'Work' })).rejects.toThrow('Checking Claude readiness.');
+  });
+  it('leaves Claude unavailable after its automatic attempts, and runs one more check when Setup asks', async () => {
+    const manual: boolean[] = [];
+    class ExhaustedClaude extends FakeClaude {
+      static async inspect(explicit = false) {
+        manual.push(explicit);
+        return explicit ? claudeReadiness : { ...claudeReadiness, sandboxSupported: false, detail: 'Claude readiness check could not run; use Check Again in Setup' };
+      }
+    }
+    const s = new DukeService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, claude: ExhaustedClaude as unknown as typeof ClaudeClient, bridge: new FakeBridge() as unknown as MentatBridge });
+    services.push(s);
+    await s.snapshot();
+    await expect.poll(async () => (await s.snapshot()).readiness.find(check => check.id === 'claude-sandbox')?.detail).toBe('Claude readiness check could not run; use Check Again in Setup');
+    expect(s.recheckClaude()).toEqual({ started: true });
+    await expect.poll(async () => (await s.snapshot()).readiness.find(check => check.id === 'claude-sandbox')?.status).toBe('ready');
+    expect(manual).toEqual([false, true]);
+  });
+  it('refuses unknown fields when a task is created', () => {
+    expect(createTaskSchema.safeParse({ projectId: 'p', title: 'T', goal: 'G' }).success).toBe(true);
+    expect(createTaskSchema.safeParse({ projectId: 'p', title: 'T', goal: 'G', surprise: true }).success).toBe(false);
   });
   it('defaults a new task to Claude, keeps Codex selectable, and reads records without a backend as Codex', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path);

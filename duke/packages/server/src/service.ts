@@ -11,7 +11,7 @@ import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
-import { ClaudeClient } from './claude.js';
+import { ClaudeClient, claudeChecking, sweepStaleTempDirs } from './claude.js';
 import { createDemo } from './demo.js';
 import { readContractPresentation, withContractPresentation } from './contractPresentation.js';
 import { TaskLog } from './task-log.js';
@@ -45,6 +45,11 @@ const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Decis
 };
 type VerificationIntent = { queueId?: string; priorStatus?: Task['status']; proofCampaigns?: string[] };
 type Inspection = Awaited<ReturnType<typeof CodexClient.inspect>>;
+// A readiness check that throws reads as not ready, with its message.
+async function inspectBackend(client: { inspect(manual?: boolean): Promise<Inspection> }, manual = false): Promise<Inspection> {
+  try { return await client.inspect(manual); }
+  catch (error) { return { models: [], authenticated: false, version: '', sandboxSupported: false, detail: (error as Error).message }; }
+}
 const backendNames: Record<TaskBackend, string> = { claude: 'Claude', codex: 'Codex' };
 // Records written before the backend field ran Codex. Verification-only baseline tasks (model 'Mentat') run no agent.
 const withBackend = (task: Task): Task => task.backend || task.model === 'Mentat' ? task : { ...task, backend: 'codex' };
@@ -75,7 +80,8 @@ export class DukeService {
   private revision = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private polling = new Map<string, ReturnType<typeof setTimeout>>();
-  private readiness?: Record<TaskBackend, Inspection>;
+  private readiness?: Record<TaskBackend, Inspection & { checking?: true }>;
+  private claudeInspection?: Promise<void>;
   private inspectedAt = 0;
   private inspection?: Promise<void>;
   private closed = false;
@@ -93,6 +99,7 @@ export class DukeService {
     this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient; this.claude = options.claude ?? ClaudeClient;
     this.mentatBin = options.mentatBin;
     chmodSync(this.dataDir, 0o700);
+    void sweepStaleTempDirs();
     this.db = new Database(join(this.dataDir, 'duke.sqlite')); chmodSync(join(this.dataDir, 'duke.sqlite'), 0o600);
     this.db.pragma('journal_mode = WAL'); this.db.pragma('busy_timeout = 5000');
     this.db.exec('CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))');
@@ -186,16 +193,31 @@ export class DukeService {
     if (this.inspection) return this.inspection;
     if (this.readiness && Date.now() - this.inspectedAt < 30000) return;
     this.inspection = (async () => {
-      // Each backend reports its own readiness and models through its client's inspect().
-      const inspect = async (client: { inspect(): Promise<Inspection> }): Promise<Inspection> => {
-        try { return await client.inspect(); }
-        catch (error) { return { models: [], authenticated: false, version: '', sandboxSupported: false, detail: (error as Error).message }; }
-      };
-      const [codex, claude] = await Promise.all([inspect(this.codex), inspect(this.claude)]);
-      this.readiness = { codex, claude };
+      const codex = await inspectBackend(this.codex);
+      // Claude's check runs its probe, which can take a while, so it is not awaited: Claude reads as checking until it settles.
+      this.readiness = { codex, claude: this.readiness?.claude ?? claudeChecking() };
       this.inspectedAt = Date.now(); this.changed();
+      void this.inspectClaude();
     })().finally(() => { this.inspection = undefined; });
     return this.inspection;
+  }
+  // Automatic checks share one run; a manual check (Setup's Check Again, or starting a Claude task) always runs.
+  private inspectClaude(manual = false): Promise<void> {
+    if (!manual && this.claudeInspection) return this.claudeInspection;
+    const run = inspectBackend(this.claude, manual).then(claude => {
+      if (this.closed || !this.readiness) return;
+      this.readiness = { ...this.readiness, claude }; this.changed();
+    });
+    if (manual) return run;
+    this.claudeInspection = run.finally(() => { this.claudeInspection = undefined; });
+    return this.claudeInspection;
+  }
+  // Setup's Check Again: one more attempt at Claude readiness. It runs in the background; the snapshot shows it as checking.
+  recheckClaude(): { started: true } {
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    if (this.readiness) { this.readiness = { ...this.readiness, claude: claudeChecking() }; this.changed(); }
+    void this.inspectClaude(true);
+    return { started: true };
   }
   // Cached for five seconds. Runner operations clear the cache when they change the runner.
   system(): Promise<SystemStatus> {
@@ -489,8 +511,8 @@ export class DukeService {
     const state: Snapshot = { observation: { generation: this.owner, observedAt: now() }, version: 1, projects, tasks, attention, settings: this.settings(), models: codex?.models ?? [], claudeModels: claude?.models ?? [], mode: 'live', revision: this.revision, readiness: [
       { id: 'codex', label: 'Codex', status: codex?.authenticated ? 'ready' : 'missing', detail: codex?.authenticated ? `Signed in · pinned ${codex.version.replace(/^codex-cli /, 'Codex ')}` : codex?.detail ?? 'Run codex login in your terminal.', next: this.systemLast?.codex.next },
       { id: 'sandbox', label: 'Bounded Execution', status: codex?.sandboxSupported ? 'ready' : 'error', detail: codex?.detail ?? 'Native sandbox readiness is unknown.' },
-      { id: 'claude', label: 'Claude', status: claude?.authenticated ? 'ready' : 'missing', detail: claude?.authenticated ? `Signed in · ${claude.version}` : claude?.detail ?? 'Sign in with ant (ant auth login) to use Claude.' },
-      { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: claude?.sandboxSupported ? 'ready' : 'error', detail: claude?.detail ?? 'Native sandbox readiness is unknown.' },
+      { id: 'claude', label: 'Claude', status: claude?.authenticated ? 'ready' : claude?.checking ? 'unknown' : 'missing', detail: claude?.authenticated ? `Signed in · ${claude.version}` : claude?.detail ?? 'Sign in with ant (ant auth login) to use Claude.' },
+      { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: claude?.sandboxSupported ? 'ready' : claude?.checking ? 'unknown' : 'error', detail: claude?.detail ?? 'Native sandbox readiness is unknown.' },
       { id: 'mentat', label: 'Mentat Bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
       runner,
     ] };
@@ -694,6 +716,8 @@ export class DukeService {
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const registered = this.project(input.projectId);
     const backend = input.backend ?? 'claude';
+    // Starting a Claude task after its automatic attempts ran out gets one more attempt.
+    if (backend === 'claude' && this.claude.probeExhausted) await this.inspectClaude(true);
     const runtime = this.readiness?.[backend];
     if (!runtime?.authenticated || !runtime.sandboxSupported) throw new ServiceError(runtime?.detail ?? `${backendNames[backend]} is not ready for bounded execution.`, 503);
     const project = await this.refreshProject(registered);
@@ -769,7 +793,8 @@ export class DukeService {
   // A record without a Claude backend is a Codex task, as withBackend reads it.
   private makeClient(task: Task): CodexClient | ClaudeClient {
     const options: ConstructorParameters<typeof CodexClient>[0] = { cwd: task.worktreePath ?? join(this.dataDir, 'workspaces', task.id), threadId: task.threadId, model: task.model, effort: task.effort,
-      onIdentity: identity => { if (this.closed) return; const current = this.task(task.id); current.threadId = identity.threadId; this.saveTask(current); },
+      // Claude sends a turn ID with each turn; Codex sends only the thread ID.
+      onIdentity: (identity: { threadId: string; turnId?: string }) => { if (this.closed) return; const current = this.task(task.id); current.threadId = identity.threadId; current.turnId = identity.turnId ?? current.turnId; this.saveTask(current); },
       onMessage: message => { if (!this.closed) this.appendMessage(task.id, message); },
       onRequest: request => { if (this.closed) return; const current = this.task(task.id); const requests = this.requests.get(task.id) ?? []; requests.push({ ...request, taskId: task.id, status: 'pending' }); this.requests.set(task.id, requests); current.status = 'waiting'; this.saveTask(current); },
       onCompleted: result => { void this.completed(task.id, result); },

@@ -83,7 +83,7 @@ test('new task defaults to Claude and offers Codex as the other backend', async 
   await expect(dialog.getByLabel('Effort')).toHaveValue('high');
 });
 
-test('new task disables Claude with a reason and a Setup link until it is ready', async ({ page }) => {
+test('new task starts on Codex with Claude disabled, its reason linked to the select, until Claude is ready', async ({ page }) => {
   await mock(page, { ...snapshot, readiness: [
     { id: 'claude', label: 'Claude', status: 'missing', detail: 'Sign in with ant to use Claude.' },
     { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Sign in with ant to use Claude.' },
@@ -92,11 +92,14 @@ test('new task disables Claude with a reason and a Setup link until it is ready'
   await page.goto('/');
   await page.getByRole('button', { name: 'New Task', exact: true }).first().click();
   const dialog = page.getByRole('dialog');
+  await expect(dialog.getByLabel('Backend')).toHaveValue('codex');
   await expect(dialog.getByLabel('Backend').locator('option[value="claude"]')).toBeDisabled();
   await expect(dialog.getByText('Claude is not ready: Sign in with ant to use Claude.')).toBeVisible();
+  await expect(dialog.getByLabel('Backend')).toHaveAttribute('aria-describedby', 'new-task-claude-reason');
+  await expect(dialog.getByLabel('Backend')).toHaveAccessibleDescription(/Claude is not ready: Sign in with ant to use Claude\./);
   await dialog.getByLabel('Title').fill('Repair');
   await dialog.getByLabel('What should the agent do?').fill('Repair it');
-  await expect(dialog.getByRole('button', { name: 'Start Task' })).toBeDisabled();
+  await expect(dialog.getByRole('button', { name: 'Start Task' })).toBeEnabled();
   await dialog.getByRole('link', { name: 'Open Setup' }).click();
   await expect(page).toHaveURL(/\/setup$/);
 });
