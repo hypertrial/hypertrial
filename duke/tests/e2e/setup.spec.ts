@@ -150,6 +150,16 @@ test('the runner primary action and recreate confirmation work from the keyboard
   await expect.poll(() => live.bodies).toEqual([{ path: '/api/v1/runner/start', body: { recreate: true } }]);
 });
 
+test('setup shows the New Task sandbox result for Claude beside Codex', async ({ page }) => {
+  await mockSetup(page, { runner: 'running', readiness: [
+    { id: 'sandbox', label: 'Bounded Execution', status: 'ready', detail: 'Codex sandbox passed.' },
+    { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Native sandbox probe failed: secret unreadable.' },
+  ] });
+  await page.goto('/setup');
+  await expect(page.locator('.settings-section', { has: page.locator('#setup-codex') }).getByText('Codex sandbox passed.')).toBeVisible();
+  await expect(page.locator('.settings-section', { has: page.locator('#setup-claude') }).getByText('Native sandbox probe failed: secret unreadable.')).toBeVisible();
+});
+
 test('a Codex version mismatch names the pinned version and the next action', async ({ page }) => {
   await mockSetup(page, { runner: 'running', codex: { found: 'codex-cli 0.173.0', ready: false, detail: 'Unsupported Codex version; expected 0.174.0.' } });
   await page.goto('/setup');

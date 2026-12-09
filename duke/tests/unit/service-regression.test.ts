@@ -9,12 +9,13 @@ import * as gitModule from '../../packages/server/src/git';
 import { readContractPresentation } from '../../packages/server/src/contractPresentation';
 import { createApp } from '../../packages/server/src/index';
 import type { CodexClient } from '../../packages/server/src/codex';
+import type { ClaudeClient } from '../../packages/server/src/claude';
 import { MentatError, type MentatBridge } from '../../packages/server/src/bridge';
 import type { ContractSummary } from '@hypertrial/contracts';
 
 const dirs: string[] = [], services: { close(): void }[] = [];
 const temp = () => { const p = realpathSync(mkdtempSync(join(tmpdir(), 'duke-regression-'))); dirs.push(p); return p; };
-afterEach(() => { for (const service of services.splice(0)) service.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); FakeCodex.instances = []; FakeCodex.fail = false; });
+afterEach(() => { for (const service of services.splice(0)) service.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); FakeCodex.instances = []; FakeCodex.fail = false; FakeClaude.instances = []; });
 const readiness = { models: [{ id: 'codex', name: 'Codex', efforts: ['high'], defaultEffort: 'high' }], authenticated: true, sandboxSupported: true, version: 'test', detail: 'ready' };
 class FakeCodex {
   static instances: FakeCodex[] = []; static fail = false;
@@ -44,7 +45,15 @@ function repo() {
   const path = temp(); const git = (...args: string[]) => execFileSync('git', ['-C', path, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' }).trim();
   git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com'); writeFileSync(join(path, 'file'), 'committed\n'); git('add', 'file'); git('commit', '-qm', 'initial'); return { path, git };
 }
-function service() { const bridge = new FakeBridge(); const s = new DukeService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, bridge: bridge as unknown as MentatBridge }); services.push(s); return { s, bridge }; }
+const claudeReadiness = { models: [{ id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', efforts: ['xhigh'], defaultEffort: 'xhigh' }], authenticated: true, sandboxSupported: true, version: 'claude-agent-sdk test', detail: 'ready' };
+class FakeClaude {
+  static instances: FakeClaude[] = [];
+  static async inspect() { return claudeReadiness; }
+  constructor(public options: any) { FakeClaude.instances.push(this); }
+  async start() { return { threadId: 'claude-thread' }; }
+  close() {} async send() {} async interrupt() {} async respond() {}
+}
+function service() { const bridge = new FakeBridge(); const s = new DukeService({ dataDir: temp(), mentatBin: '/missing', codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient, bridge: bridge as unknown as MentatBridge }); services.push(s); return { s, bridge }; }
 
 describe('service regression contracts', () => {
   it('adds presentation from the pinned contract to the snapshot without changing authoritative claims or scope', async () => {
@@ -161,7 +170,7 @@ describe('service regression contracts', () => {
     expect(starts).toHaveLength(previousStarts + 1);
     expect(starts.at(-1)?.params.base).toBe(originalBase);
     expect(s.get('project', project.id)).toMatchObject({ baseRevision: newBase, contract: { digest: digestOf(newBase) } });
-    const newTask = await s.createTask({ projectId: project.id, title: 'New task', goal: 'Check updated scope' });
+    const newTask = await s.createTask({backend:'codex', projectId: project.id, title: 'New task', goal: 'Check updated scope' });
     expect(newTask.baseRevision).toBe(newBase);
     await vi.waitFor(() => expect(s.get('task', newTask.id)).toMatchObject({ status: 'running' }));
     r.git('reset', '--hard', originalBase);
@@ -171,7 +180,7 @@ describe('service regression contracts', () => {
 
   it('captures a committed candidate in a separate worktree, preserves dirty source, and automatically requests verification', async () => {
     const r = repo(); writeFileSync(join(r.path, 'file'), 'local dirty\n'); writeFileSync(join(r.path, 'untracked'), 'keep\n'); const before = r.git('status', '--porcelain'); const originalHead = r.git('rev-parse', 'HEAD');
-    const { s, bridge } = service(); const p = await s.addProject(r.path); const t = await s.createTask({ projectId: p.id, title: 'Repair', goal: 'Fix' });
+    const { s, bridge } = service(); const p = await s.addProject(r.path); const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Repair', goal: 'Fix' });
     await vi.waitFor(() => expect(s.get<any>('task', t.id)?.status).toBe('running'));
     const client = FakeCodex.instances[0]; writeFileSync(join(client.options.cwd, 'file'), 'candidate\n'); client.options.onCompleted({ status: 'completed' });
     await vi.waitFor(() => expect(bridge.calls.some(c => c.method === 'verification.start')).toBe(true), { timeout: 10000 });
@@ -184,7 +193,7 @@ describe('service regression contracts', () => {
     const r = repo(); writeFileSync(join(r.path, 'file'), 'source dirty\n'); writeFileSync(join(r.path, 'untracked'), 'preserve\n');
     const base = r.git('rev-parse', 'HEAD'), status = r.git('status', '--porcelain');
     const { s, bridge } = service(), p = await s.addProject(r.path);
-    const t = await s.createTask({ projectId: p.id, title: 'Committed work', goal: 'Implement' });
+    const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Committed work', goal: 'Implement' });
     await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('running'));
     const first = FakeCodex.instances[0], workspace = first.options.cwd;
     const commit = (contents: string) => { writeFileSync(join(workspace, 'file'), contents); r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'Codex commit'); return r.git('-C', workspace, 'rev-parse', 'HEAD'); };
@@ -240,19 +249,33 @@ describe('service regression contracts', () => {
     const worktree = vi.spyOn(gitModule, 'createWorktree').mockImplementation(async (...args) => { const result = await original(...args); prepared(); await gate; finished(); return result; });
     const start = vi.spyOn(FakeCodex.prototype, 'start');
     try {
-      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
+      const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
       expect(s.get<any>('task', t.id).status).toBe('starting'); s.close(); services.splice(services.indexOf(s), 1); release(); await done;
       await new Promise(resolve => setImmediate(resolve)); expect(start).not.toHaveBeenCalled();
       const resumed = new DukeService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
     } finally { release(); worktree.mockRestore(); start.mockRestore(); }
   });
+  it('defaults a new task to Claude, keeps Codex selectable, and reads records without a backend as Codex', async () => {
+    const r = repo(), { s } = service(), p = await s.addProject(r.path);
+    const claude = await s.createTask({ projectId: p.id, title: 'Claude', goal: 'Work' });
+    expect(claude).toMatchObject({ backend: 'claude', model: 'claude-haiku-5-5', effort: 'xhigh' });
+    await vi.waitFor(() => expect(FakeClaude.instances).toHaveLength(1));
+    expect(FakeClaude.instances[0].options).toMatchObject({ model: 'claude-haiku-5-5', effort: 'xhigh', dataDir: s.dataDir });
+    expect(FakeCodex.instances).toHaveLength(0);
+    const codex = await s.createTask({ projectId: p.id, title: 'Codex', goal: 'Work', backend: 'codex' });
+    expect(codex).toMatchObject({ backend: 'codex', model: 'codex', effort: 'high' });
+    await vi.waitFor(() => expect(FakeCodex.instances).toHaveLength(1));
+    expect(FakeClaude.instances).toHaveLength(1);
+    s.put('task', 'legacy', { id: 'legacy', projectId: p.id, title: 'Legacy', goal: 'Work', model: 'codex', effort: 'high', status: 'review', baseRevision: p.baseRevision, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
+    expect((s as any).task('legacy').backend).toBe('codex');
+  });
   it('ignores native startup and callbacks arriving after service shutdown', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path); let release!: (identity: {threadId: string; turnId: string}) => void, entered!: () => void;
     const ready = new Promise<void>(resolve => { entered = resolve; });
     const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(() => { entered(); return new Promise(resolve => { release = resolve; }); });
     try {
-      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' }); await ready; const client = FakeCodex.instances[0];
+      const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Race', goal: 'Work' }); await ready; const client = FakeCodex.instances[0];
       s.close(); services.splice(services.indexOf(s), 1);
       const callbacks = client.options as any; callbacks.onMessage({ role: 'assistant', text: 'late' }); callbacks.onRequest({ id: 'late', kind: 'command', title: 'late', detail: 'late' }); callbacks.onCompleted({ status: 'completed' });
       release({ threadId: 'late-thread', turnId: 'late-turn' }); await new Promise(resolve => setImmediate(resolve));
@@ -269,7 +292,7 @@ describe('service regression contracts', () => {
     capture.mockImplementation(async (...args) => { entered(); await gate; return originalCapture(...args); });
     const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(async function(this: FakeCodex) { writeFileSync(join(this.options.cwd, 'file'), 'completed candidate\n'); this.options.onCompleted({ status: 'completed' }); return { threadId: 'native-thread', turnId: 'native-turn' }; });
     try {
-      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
+      const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
       await vi.waitFor(() => expect(s.get<any>('task', t.id).threadId).toBe('native-thread')); release();
       await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('review'), { timeout: 10000 });
       expect(s.get<any>('task', t.id).candidateRevision).toMatch(/^[a-f0-9]{40,64}$/); expect(s.get<any>('task', t.id).threadId).toBe('native-thread');
@@ -287,7 +310,7 @@ describe('service regression contracts', () => {
       (this.options as any).onIdentity({ threadId: 'early-thread' }); writeFileSync(join(this.options.cwd, 'file'), 'early candidate\n'); this.options.onCompleted({ status: 'completed' }); return pending;
     });
     try {
-      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' });
+      const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Race', goal: 'Work' });
       await vi.waitFor(() => expect(closed).toBe(true), { timeout: 10000 });
       expect(s.get<any>('task', t.id)).toMatchObject({ status: 'review', threadId: 'early-thread' });
       expect(s.get<any>('task', t.id).candidateRevision).toMatch(/^[a-f0-9]{40,64}$/);
@@ -299,23 +322,23 @@ describe('service regression contracts', () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path);
     const start = vi.spyOn(FakeCodex.prototype, 'start').mockImplementation(async function(this: FakeCodex) { this.options.onCompleted({ status: nativeStatus as any, error: `Native turn ${nativeStatus}` }); throw new Error('Late start response failed'); });
     try {
-      const t = await s.createTask({ projectId: p.id, title: 'Race', goal: 'Work' });
+      const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Race', goal: 'Work' });
       await vi.waitFor(() => expect(start).toHaveBeenCalled(), { timeout: 10000 }); await new Promise(resolve => setImmediate(resolve));
       expect(s.get<any>('task', t.id)).toMatchObject({ status: nativeStatus, error: `Native turn ${nativeStatus}` });
     } finally { start.mockRestore(); }
   });
   it('rejects unavailable model and effort without creating a task; native start failures become failed tasks', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path);
-    await expect(s.createTask({ projectId: p.id, title: 'x', goal: 'x', model: 'missing' })).rejects.toThrow(/model/i);
-    await expect(s.createTask({ projectId: p.id, title: 'x', goal: 'x', model: 'codex', effort: 'low' })).rejects.toThrow(/effort/i);
+    await expect(s.createTask({backend:'codex', projectId: p.id, title: 'x', goal: 'x', model: 'missing' })).rejects.toThrow(/model/i);
+    await expect(s.createTask({backend:'codex', projectId: p.id, title: 'x', goal: 'x', model: 'codex', effort: 'low' })).rejects.toThrow(/effort/i);
     expect(s.all('task')).toHaveLength(0); FakeCodex.fail = true;
-    const t = await s.createTask({ projectId: p.id, title: 'x', goal: 'x' }); await vi.waitFor(() => expect(s.get<any>('task', t.id)?.status).toBe('failed'));
+    const t = await s.createTask({backend:'codex', projectId: p.id, title: 'x', goal: 'x' }); await vi.waitFor(() => expect(s.get<any>('task', t.id)?.status).toBe('failed'));
     expect(s.get<any>('task', t.id).error).toContain('native launch failed');
   });
   it('keeps a fifth coding task queued while four verification tasks occupy capacity', async () => {
     const r = repo(), { s } = service(), p = await s.addProject(r.path);
     for (let i = 0; i < 4; i++) s.put('task', `v${i}`, { id: `v${i}`, projectId: p.id, status: 'verifying', assurance: { status: 'running', freshness: 'current', eligible: false, accepted: false, claims: [] } });
-    const t = await s.createTask({ projectId: p.id, title: 'queued', goal: 'wait' });
+    const t = await s.createTask({backend:'codex', projectId: p.id, title: 'queued', goal: 'wait' });
     expect(s.get<any>('task', t.id).status).toBe('queued'); expect(FakeCodex.instances).toHaveLength(0);
   });
   it('does not start a fifth baseline verification while four are running', async () => {
@@ -362,7 +385,7 @@ describe('recovery, archive and evidence lifecycle', () => {
     const r = repo(), { s, bridge } = service(), project = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD');
     s.put('task', 'recover', { id: 'recover', projectId: project.id, title: 'work', status: 'verifying', baseRevision: rev, candidateRevision: rev, assurance: { status: 'running', freshness: 'current', eligible: true, accepted: false, claims: [] } });
     const dataDir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
-    const replacementBridge = new FakeBridge(); const restored = new DukeService({ dataDir, mentatBin: '/missing', bridge: replacementBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(restored);
+    const replacementBridge = new FakeBridge(); const restored = new DukeService({ dataDir, mentatBin: '/missing', bridge: replacementBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient }); services.push(restored);
     expect(restored.get<any>('task', 'recover')).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
     expect(restored.get('quarantine', 'recover')).toBe(true);
     await expect(restored.recover('recover', false)).rejects.toThrow(/confirm/i);
@@ -394,7 +417,7 @@ describe('recovery, archive and evidence lifecycle', () => {
 
 describe('runtime ownership and canonical data paths', () => {
   it('rejects a second owner before reconciliation and releases ownership on close', () => {
-    const dataDir = temp(), first = new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(first);
+    const dataDir = temp(), first = new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient }); services.push(first);
     const task = { id: 'active', status: 'running', assurance: { freshness: 'current', eligible: true, accepted: false, claims: [] } }; first.put('task', task.id, task);
     const owner = first.get('runtime', 'owner');
     expect(() => new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge })).toThrow(/already using/i);
@@ -442,7 +465,7 @@ describe('verification intent and capture recovery', () => {
     s.put('task', 'occupied', { ...s.get<any>('task', 'occupied'), status: 'review' });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
     const nextBridge = new FakeBridge();
-    const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: nextBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
+    const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: nextBridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient }); services.push(resumed);
     expect(resumed.get<any>('task', 'queued-verify').status).toBe('interrupted');
     await resumed.recover('queued-verify', true);
     expect(resumed.get('verifyIntent', 'queued-verify')).toBeUndefined();
@@ -458,7 +481,7 @@ describe('verification intent and capture recovery', () => {
     const ready = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
     const capture = vi.spyOn(gitModule, 'captureCandidate').mockImplementation(async () => { entered(); await gate; return undefined; });
     try {
-      const t = await s.createTask({ projectId: p.id, title: 'Work', goal: 'Work' });
+      const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Work', goal: 'Work' });
       await vi.waitFor(() => expect(s.get<any>('task', t.id).status).toBe('running'), { timeout: 10000 });
       const workspace = FakeCodex.instances[0].options.cwd;
       const head = execFileSync('git', ['-C', workspace, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
@@ -582,7 +605,7 @@ describe('verification intent and capture recovery', () => {
     s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', effort: 'high', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
     s.put('captureIntent', id, { head: rev });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
-    const bridge = new FakeBridge(), resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
+    const bridge = new FakeBridge(), resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient }); services.push(resumed);
     const recovered = await resumed.recover(id, true);
     expect(recovered).toMatchObject({ status: 'review', candidateRevision: checkpoint, assurance: { eligible: false, accepted: false } });
     expect(recovered.assurance.runId).toBeUndefined(); expect(recovered.assurance.revision).not.toBe(rev);
@@ -602,7 +625,7 @@ describe('worktree recovery and bridge shutdown races', () => {
     writeFileSync(join(path, 'untracked'), 'preserve');
     s.put('task', 'reused', { id: 'reused', projectId: p.id, title: 'Resume', goal: 'Work', model: 'codex', effort: 'high', status: 'starting', baseRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
-    const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient }); services.push(resumed);
+    const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient }); services.push(resumed);
     expect(resumed.get<any>('task', 'reused')).toMatchObject({ status: 'interrupted', worktreePath: path }); await resumed.recover('reused', true); await resumed.message('reused', 'Continue');
     await vi.waitFor(() => expect(resumed.get<any>('task', 'reused').status).toBe('running'), { timeout: 10000 });
     expect(FakeCodex.instances.at(-1)?.options.cwd).toBe(path); expect(readFileSync(join(path, 'untracked'), 'utf8')).toBe('preserve'); expect(r.git('worktree', 'list', '--porcelain').match(new RegExp(`worktree ${path}`, 'g'))).toHaveLength(1);
@@ -645,7 +668,7 @@ describe('worktree recovery and bridge shutdown races', () => {
 
 describe('local request boundary', () => {
   it('serves the v2 decision routes and refuses the retired ones', async () => {
-    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310' }); services.push(app);
+    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310' }); services.push(app);
     const headers = { host: '127.0.0.1:4310', origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' };
     const login = await app.app.request('/api/v1/launch', { method: 'POST', headers, body: JSON.stringify({ nonce: app.sessions.issueNonce() }) }); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string };
     const post = (path: string, body: unknown) => app.app.request(path, { method: 'POST', headers: { ...headers, cookie, 'x-csrf-token': csrfToken }, body: JSON.stringify(body) });
@@ -656,7 +679,7 @@ describe('local request boundary', () => {
     for (const path of ['/api/v1/tasks/t/accept/prepare', '/api/v1/tasks/t/review-decision/prepare', '/api/v1/projects/p/approval/prepare']) expect((await post(path, {})).status).toBe(404);
   });
   it('requires exact origin and CSRF, and consumes sign-in nonces once', async () => {
-    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310' }); services.push(app);
+    const bridge = new FakeBridge(); const app = createApp({ dataDir: temp(), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient, origin: 'http://127.0.0.1:4310', host: '127.0.0.1:4310' }); services.push(app);
     const request = (path: string, init: RequestInit = {}) => app.app.request(path, { ...init, headers: { host: '127.0.0.1:4310', ...init.headers } });
     const nonce = app.sessions.issueNonce(); const bootstrap = () => request('/api/v1/launch', { method: 'POST', headers: { origin: 'http://127.0.0.1:4310', 'content-type': 'application/json' }, body: JSON.stringify({ nonce }) });
     expect((await request('/api/v1/state')).status).toBe(401); const login = await bootstrap(); expect(login.status).toBe(200); const cookie = login.headers.get('set-cookie')!.split(';')[0], { csrfToken } = await login.json() as { csrfToken: string }; expect((await bootstrap()).status).toBe(401);
@@ -712,7 +735,7 @@ describe('scoped task evidence', () => {
 describe('bounded service views and background evidence', () => {
   it('serves task log views and refuses a diff after its candidate changes', async () => {
     const r = repo(), {s} = service(), p = await s.addProject(r.path);
-    const task = await s.createTask({projectId:p.id, title:'Log', goal:'A visible request'});
+    const task = await s.createTask({backend:'codex', projectId:p.id, title:'Log', goal:'A visible request'});
     expect((await s.detail(task.id, 'summary')).messages).toEqual([]);
     expect((await s.detail(task.id, 'history')).messages).toEqual([]);
     expect((await s.detail(task.id)).messages.map(m => m.text)).toContain('A visible request');

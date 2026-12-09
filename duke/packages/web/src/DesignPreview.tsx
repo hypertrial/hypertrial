@@ -56,7 +56,7 @@ function example(index: number) {
  if (index === 15) attention.push({id:'integrity', projectId:project.id, taskId:task.id, kind:'incomplete', severity:'high', title:'Evidence Integrity Invalid', detail:'The fixture artifact failed its integrity check.', createdAt:stamp});
  const data: Snapshot = {
   version:1, mode:'fixture', revision:index, observation:{generation:'design-fixture', observedAt:stamp},
-  projects:[project], tasks:[task], attention, readiness:[], models:[], settings:{theme:'dark', model:'', effort:'', concurrency:1},
+  projects:[project], tasks:[task], attention, readiness:[], models:[], claudeModels:[], settings:{theme:'dark', model:'', effort:'', concurrency:1},
  };
  const detail: TaskDetail = {
   task, diff:'--- a/archive\n+++ b/archive\n- select newest record\n+ apply the first matching rule',

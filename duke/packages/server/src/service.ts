@@ -4,13 +4,14 @@ import { execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, TaskBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { auditUpdatedSchema, autonomyUpdatedSchema, claimsResultSchema, evidenceCompareParamsSchema, imageBuildResultSchema, leanImageBuildResultSchema, proofCheckResultSchema, proofPrepareResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
 import { advancedBranchBase, candidateDiff, captureCandidate, createWorktree, inspectRepository, recoverCheckpoint, git, readLocalGitBlob } from './git.js';
 import { realpath } from 'node:fs/promises';
 import { CodexClient } from './codex.js';
+import { ClaudeClient } from './claude.js';
 import { createDemo } from './demo.js';
 import { readContractPresentation, withContractPresentation } from './contractPresentation.js';
 import { TaskLog } from './task-log.js';
@@ -43,10 +44,14 @@ const matchesEvaluationEvidence = (result: EvaluationEvidence, evaluation: Decis
   return record?.kind === 'project-verification' && record.run_id === evaluation.runId && record.revision === evaluation.revision && record.repo === scope.repo && record.base === scope.base && record.contract_digest === scope.contract_digest && isDeepStrictEqual(record.approval, evaluation.approval) && assurance?.runId === evaluation.runId && assurance.revision === evaluation.revision && assurance.base === scope.base && assurance.contractDigest === scope.contract_digest;
 };
 type VerificationIntent = { queueId?: string; priorStatus?: Task['status']; proofCampaigns?: string[] };
+type Inspection = Awaited<ReturnType<typeof CodexClient.inspect>>;
+const backendNames: Record<TaskBackend, string> = { claude: 'Claude', codex: 'Codex' };
+// Records written before the backend field ran Codex. Verification-only baseline tasks (model 'Mentat') run no agent.
+const withBackend = (task: Task): Task => task.backend || task.model === 'Mentat' ? task : { ...task, backend: 'codex' };
 const occupiesSlot = (task: Task, quarantined: boolean) => ['starting','running','waiting','capturing','verifying'].includes(task.status) || quarantined;
 const execReadiness = promisify(execFile);
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
-export interface ServiceOptions { dataDir: string; mentatBin: string; codex?: typeof CodexClient; bridge?: MentatBridge }
+export interface ServiceOptions { dataDir: string; mentatBin: string; codex?: typeof CodexClient; claude?: typeof ClaudeClient; bridge?: MentatBridge }
 // The autonomy notification with its repository replaced by the project it belongs to.
 type AutonomyUpdate = Omit<ReturnType<typeof autonomyUpdatedSchema.parse>, 'repo'> & { projectId: string };
 
@@ -56,11 +61,12 @@ export class DukeService {
   readonly dataDir: string;
   private taskLog!: TaskLog;
   private codex: typeof CodexClient;
+  private claude: typeof ClaudeClient;
   private mentatBin: string;
   private systemCache?: { at: number; value: Promise<SystemStatus> };
   private systemLast?: SystemStatus; private systemError?: string;
   private readonly readinessProcesses = new Set<ChildProcess>();
-  private active = new Map<string, CodexClient>();
+  private active = new Map<string, CodexClient | ClaudeClient>();
   private requests = new Map<string, ApprovalRequest[]>();
   private listeners = new Set<(revision: number) => void>();
   private runListeners = new Set<(name: 'audit' | 'queue' | 'autonomy', params: AuditUpdated | QueueList | AutonomyUpdate) => void>();
@@ -69,7 +75,7 @@ export class DukeService {
   private revision = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private polling = new Map<string, ReturnType<typeof setTimeout>>();
-  private readiness?: Awaited<ReturnType<typeof CodexClient.inspect>>;
+  private readiness?: Record<TaskBackend, Inspection>;
   private inspectedAt = 0;
   private inspection?: Promise<void>;
   private closed = false;
@@ -84,7 +90,7 @@ export class DukeService {
   private contractPresentation = new Map<string, { base: string; path: string; read: ReturnType<typeof readContractPresentation> }>();
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
-    this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient;
+    this.dataDir = realpathSync(options.dataDir); this.codex = options.codex ?? CodexClient; this.claude = options.claude ?? ClaudeClient;
     this.mentatBin = options.mentatBin;
     chmodSync(this.dataDir, 0o700);
     this.db = new Database(join(this.dataDir, 'duke.sqlite')); chmodSync(join(this.dataDir, 'duke.sqlite'), 0o600);
@@ -180,8 +186,13 @@ export class DukeService {
     if (this.inspection) return this.inspection;
     if (this.readiness && Date.now() - this.inspectedAt < 30000) return;
     this.inspection = (async () => {
-      try { this.readiness = await this.codex.inspect(); }
-      catch (error) { this.readiness = { models: [], authenticated: false, version: '', sandboxSupported: false, detail: (error as Error).message }; }
+      // Each backend reports its own readiness and models through its client's inspect().
+      const inspect = async (client: { inspect(): Promise<Inspection> }): Promise<Inspection> => {
+        try { return await client.inspect(); }
+        catch (error) { return { models: [], authenticated: false, version: '', sandboxSupported: false, detail: (error as Error).message }; }
+      };
+      const [codex, claude] = await Promise.all([inspect(this.codex), inspect(this.claude)]);
+      this.readiness = { codex, claude };
       this.inspectedAt = Date.now(); this.changed();
     })().finally(() => { this.inspection = undefined; });
     return this.inspection;
@@ -447,7 +458,7 @@ export class DukeService {
       }
     }
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    const projects = this.all<Project>('project'), tasks = this.all<Task>('task'), attention: AttentionItem[] = [];
+    const projects = this.all<Project>('project'), tasks = this.all<Task>('task').map(withBackend), attention: AttentionItem[] = [];
     for (const task of tasks) {
       for (const request of this.requests.get(task.id) ?? []) if (request.status === 'pending') {
         attention.push({ id: `request:${task.id}:${request.id}`, taskId: task.id, projectId: task.projectId, title: request.title, detail: request.detail, kind: 'permission', severity: 'high', createdAt: task.updatedAt });
@@ -474,9 +485,12 @@ export class DukeService {
     const runner: ReadinessCheck = status
       ? { id: 'runner', label: 'Runner', status: runnerReadiness[status.runner.state], detail: status.runner.detail, next: status.runner.next }
       : { id: 'runner', label: 'Runner', status: 'unknown', detail: `Runner status is unavailable. ${this.systemError ?? ''}`.trim() };
-    const state: Snapshot = { observation: { generation: this.owner, observedAt: now() }, version: 1, projects, tasks, attention, settings: this.settings(), models: this.readiness?.models ?? [], mode: 'live', revision: this.revision, readiness: [
-      { id: 'codex', label: 'Codex', status: this.readiness?.authenticated ? 'ready' : 'missing', detail: this.readiness?.authenticated ? `Signed in · pinned ${this.readiness.version.replace(/^codex-cli /, 'Codex ')}` : this.readiness?.detail ?? 'Run codex login in your terminal.', next: this.systemLast?.codex.next },
-      { id: 'sandbox', label: 'Bounded Execution', status: this.readiness?.sandboxSupported ? 'ready' : 'error', detail: this.readiness?.detail ?? 'Native sandbox readiness is unknown.' },
+    const codex = this.readiness?.codex, claude = this.readiness?.claude;
+    const state: Snapshot = { observation: { generation: this.owner, observedAt: now() }, version: 1, projects, tasks, attention, settings: this.settings(), models: codex?.models ?? [], claudeModels: claude?.models ?? [], mode: 'live', revision: this.revision, readiness: [
+      { id: 'codex', label: 'Codex', status: codex?.authenticated ? 'ready' : 'missing', detail: codex?.authenticated ? `Signed in · pinned ${codex.version.replace(/^codex-cli /, 'Codex ')}` : codex?.detail ?? 'Run codex login in your terminal.', next: this.systemLast?.codex.next },
+      { id: 'sandbox', label: 'Bounded Execution', status: codex?.sandboxSupported ? 'ready' : 'error', detail: codex?.detail ?? 'Native sandbox readiness is unknown.' },
+      { id: 'claude', label: 'Claude', status: claude?.authenticated ? 'ready' : 'missing', detail: claude?.authenticated ? `Signed in · ${claude.version}` : claude?.detail ?? 'Sign in with ant (ant auth login) to use Claude.' },
+      { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: claude?.sandboxSupported ? 'ready' : 'error', detail: claude?.detail ?? 'Native sandbox readiness is unknown.' },
       { id: 'mentat', label: 'Mentat Bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
       runner,
     ] };
@@ -599,7 +613,7 @@ export class DukeService {
     this.changed();
   }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
-  private task(id: string) { const result = this.get<Task>('task', id); if (!result) throw new ServiceError('Task not found.', 404); return result; }
+  private task(id: string) { const result = this.get<Task>('task', id); if (!result) throw new ServiceError('Task not found.', 404); return withBackend(result); }
   private scope(project: Project, task?: Task) { return { repo: project.path, base: task?.baseRevision ?? project.baseRevision, revision: task?.candidateRevision }; }
   async addProject(path: string) {
     const info = await inspectRepository(path);
@@ -675,18 +689,22 @@ export class DukeService {
     this.saveTask(task); this.appendMessage(task.id, { role: 'system', text: task.goal });
     await this.verify(task.id); return this.task(task.id);
   }
-  async createTask(input: { projectId: string; title: string; goal: string; model?: string; effort?: string }) {
+  async createTask(input: { projectId: string; title: string; goal: string; backend?: TaskBackend; model?: string; effort?: string }) {
     await this.inspectRuntime();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const registered = this.project(input.projectId);
-    if (!this.readiness?.authenticated || !this.readiness.sandboxSupported) throw new ServiceError(this.readiness?.detail ?? 'Codex is not ready for bounded execution.', 503);
+    const backend = input.backend ?? 'claude';
+    const runtime = this.readiness?.[backend];
+    if (!runtime?.authenticated || !runtime.sandboxSupported) throw new ServiceError(runtime?.detail ?? `${backendNames[backend]} is not ready for bounded execution.`, 503);
     const project = await this.refreshProject(registered);
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    const modelId = input.model || this.settings().model || this.readiness.models[0]?.id;
-    const model = this.readiness.models.find(item => item.id === modelId); if (!model) throw new ServiceError('Choose a model available to the signed-in Codex runtime.');
-    const effort = input.effort || this.settings().effort || model.defaultEffort;
+    // Settings hold the Codex defaults; Claude has one fixed model and effort.
+    const stored = backend === 'codex' ? this.settings() : undefined;
+    const modelId = input.model || stored?.model || runtime.models[0]?.id;
+    const model = runtime.models.find(item => item.id === modelId); if (!model) throw new ServiceError(`Choose a model available to the signed-in ${backendNames[backend]} runtime.`);
+    const effort = input.effort || stored?.effort || model.defaultEffort;
     if (!model.efforts.includes(effort)) throw new ServiceError('The selected effort is not supported by this model.');
-    const task: Task = { id: randomUUID(), projectId: project.id, title: input.title, goal: input.goal, model: model.id, effort, status: 'queued', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, assurance: emptyAssurance() };
+    const task: Task = { id: randomUUID(), projectId: project.id, title: input.title, goal: input.goal, backend, model: model.id, effort, status: 'queued', createdAt: now(), updatedAt: now(), baseRevision: project.baseRevision, assurance: emptyAssurance() };
     this.db.transaction(() => { this.put('codingQueue', task.id, randomUUID()); this.put('task', task.id, task); this.appendMessage(task.id, { role: 'user', text: input.goal }); })(); this.changed(); void this.drain(); return task;
   }
   private appendMessage(id: string, input: Omit<Message, 'id' | 'createdAt'>) {
@@ -748,22 +766,25 @@ export class DukeService {
       void this.launch(task, client);
     }
   }
-  private makeClient(task: Task): CodexClient {
-    return new this.codex({ cwd: task.worktreePath ?? join(this.dataDir, 'workspaces', task.id), threadId: task.threadId, model: task.model, effort: task.effort,
+  // A record without a Claude backend is a Codex task, as withBackend reads it.
+  private makeClient(task: Task): CodexClient | ClaudeClient {
+    const options: ConstructorParameters<typeof CodexClient>[0] = { cwd: task.worktreePath ?? join(this.dataDir, 'workspaces', task.id), threadId: task.threadId, model: task.model, effort: task.effort,
       onIdentity: identity => { if (this.closed) return; const current = this.task(task.id); current.threadId = identity.threadId; this.saveTask(current); },
       onMessage: message => { if (!this.closed) this.appendMessage(task.id, message); },
       onRequest: request => { if (this.closed) return; const current = this.task(task.id); const requests = this.requests.get(task.id) ?? []; requests.push({ ...request, taskId: task.id, status: 'pending' }); this.requests.set(task.id, requests); current.status = 'waiting'; this.saveTask(current); },
       onCompleted: result => { void this.completed(task.id, result); },
-    });
+    };
+    return task.backend === 'claude' ? new this.claude({ ...options, dataDir: this.dataDir }) : new this.codex(options);
   }
-  private async launch(task: Task, client: CodexClient) {
+  private async launch(task: Task, client: CodexClient | ClaudeClient) {
     try {
       task.worktreePath ??= join(this.dataDir, 'workspaces', task.id); this.saveTask(task);
       const worktree = await createWorktree(this.project(task.projectId).path, task.baseRevision, this.dataDir, task.id); if (this.closed) return; task.worktreePath = worktree.path; task.branch = worktree.branch; this.saveTask(task);
       if (this.closed) return;
       task.status = 'running'; this.saveTask(task);
       const prompt = this.get<string>('nextPrompt', task.id) ?? task.goal;
-      const identity = await client.start(prompt); if (this.closed) { client.close(); return; } const current = this.task(task.id); current.threadId = identity.threadId; current.turnId = identity.turnId; this.saveTask(current);
+      // Claude reports no turn ID, so its start result has no turnId.
+      const identity: { threadId: string; turnId?: string } = await client.start(prompt); if (this.closed) { client.close(); return; } const current = this.task(task.id); current.threadId = identity.threadId; current.turnId = identity.turnId; this.saveTask(current);
     } catch (error) { if (this.closed) return; const current = this.task(task.id); if (!['starting','running','waiting'].includes(current.status)) return; current.status = 'failed'; current.error = (error as Error).message; this.saveTask(current); client.close(); this.active.delete(task.id); void this.drain(); }
   }
   private async completed(id: string, result: { status: 'completed' | 'interrupted' | 'failed'; error?: string; tokens?: number }) {
