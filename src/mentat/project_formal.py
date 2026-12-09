@@ -272,6 +272,7 @@ def _run_lean(check, files, tools):
             "source": check.source,
             "source_sha256": hashlib.sha256(source).hexdigest(),
             "theorem": check.theorem,
+            "image_id": tool["image_id"],
         }
         deps_code, deps = step([*lean, "--deps", "Model.lean"], {"Model.lean": source})
         dependencies = deps["out"].decode("utf-8", "replace").splitlines()

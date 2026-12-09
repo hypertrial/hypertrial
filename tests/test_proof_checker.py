@@ -4,7 +4,6 @@ APPROVED, VALID and POLICY are shared with tests/test_proof_docker.py, which run
 """
 
 import hashlib
-import inspect
 import io
 import json
 import tarfile
@@ -356,20 +355,25 @@ def test_saved_proof_checker_versions_include_the_current_checker():
     assert proof_checker.LEAN_VERSION in evidence._SAVED_CHECKER_VERSIONS
 
 
-def test_policy_hash_changes_with_the_isolation_flags_source(engine, monkeypatch):
-    before = proof_checker.checker_identity()["policy_sha256"]
-    real_getsource = inspect.getsource
-    monkeypatch.setattr(inspect, "getsource", lambda obj: real_getsource(obj) + "# changed\n"
-                        if obj is proof_checker.isolation_flags else real_getsource(obj))
-    assert proof_checker.checker_identity()["policy_sha256"] != before
+@pytest.mark.parametrize("index", range(len(proof_checker._CHECKER_MODULES)))
+def test_policy_hash_changes_with_any_loaded_checker_module_digest(monkeypatch, index):
+    before = proof_checker._policy_sha256()
+    digests = list(proof_checker._LOADED_DIGESTS)
+    digests[index] = "0" * 64
+    monkeypatch.setattr(proof_checker, "_LOADED_DIGESTS", digests)
+    assert proof_checker._policy_sha256() != before
 
 
-def test_policy_hash_changes_with_the_checker_source_text(engine, monkeypatch, tmp_path):
-    before = proof_checker.checker_identity()["policy_sha256"]
-    changed = tmp_path / "proof_checker.py"
-    changed.write_text(Path(proof_checker.__file__).read_text() + "\n# changed\n")
-    monkeypatch.setattr(proof_checker, "__file__", str(changed))
-    assert proof_checker.checker_identity()["policy_sha256"] != before
+@pytest.mark.parametrize("name", proof_checker._CHECKER_MODULES)
+def test_a_checker_module_changed_on_disk_needs_a_restart(engine, monkeypatch, tmp_path, name):
+    for module in proof_checker._CHECKER_MODULES:
+        (tmp_path / module).write_bytes(Path(proof_checker.__file__).with_name(module).read_bytes())
+    monkeypatch.setattr(proof_checker, "__file__", str(tmp_path / "proof_checker.py"))
+    assert proof_checker.checker_identity()["policy_sha256"] == proof_checker._POLICY_SHA256
+    changed = tmp_path / name
+    changed.write_bytes(changed.read_bytes() + b"\n# changed\n")
+    with pytest.raises(ValueError, match="trusted proof checker code changed after import; restart required"):
+        proof_checker.checker_identity()
 
 
 def test_identity_limits_are_read_from_the_checker_limits(engine):

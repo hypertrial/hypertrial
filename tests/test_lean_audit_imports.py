@@ -73,6 +73,7 @@ def test_standard_imports_and_qualified_theorems_are_audited(lean_tools, source,
     result = audit(source, theorem, lean_tools)
     assert result["status"] == "pass", result
     assert result["evidence"]["theorem"] == theorem
+    assert result["evidence"]["image_id"] == lean_tools["lean"]["image_id"]
     assert result["evidence"]["axioms"] == []
 
 
@@ -173,6 +174,7 @@ def test_leanchecker_rechecks_model_between_compile_and_audit(steps, fake_tools)
     assert result["status"] == "pass", result
     assert [call["kind"] for call in steps] == ["deps", "compile", "checker", "audit"]
     assert all(call["image_id"] == IMAGE_ID for call in steps)
+    assert result["evidence"]["image_id"] == IMAGE_ID
     checker = steps[2]
     assert checker["argv"] == ["env", "LEAN_PATH=/work", "leanchecker", "Model"]
     assert checker["inputs"] == {"Model.olean": OLEAN}

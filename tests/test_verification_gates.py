@@ -92,7 +92,7 @@ def run_gate(tmp_path, gate, test_body, addopts, *, platform=None, timings=None,
         "done\n"
         "exit 0\n",
     )
-    for name in ("lean", "node", "go", "git"):
+    for name in ("node", "go", "git"):
         executable(bin_dir / name, "#!/bin/sh\nexit 0\n")
     platform = platform or "Darwin"
     executable(bin_dir / "uname", f"#!/bin/sh\necho {platform}\n")
