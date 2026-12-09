@@ -4,7 +4,7 @@ import { snapshot } from '../fixtures/ui';
 const operation = '11111111-1111-4111-8111-111111111111';
 const digest = 'a'.repeat(64);
 const project = snapshot.projects[0];
-const pinned = { mentat: { version: '0.1.3.dev0', packageDigest: digest, codex: '0.174.0' }, codex: { required: '0.174.0', found: 'codex-cli 0.174.0', login: 'chatgpt', ready: true, detail: 'Native sandbox and no-inference thread initialization passed.', next: 'none' }, apiKey: { set: false, last4: null }, notionToken: { set: false, last4: null }, queue: { length: 0 } };
+const pinned = { mentat: { version: '0.1.3.dev0', packageDigest: digest, codex: '0.174.0' }, claude: { installed: true, signedIn: true, model: 'claude-haiku-5-5', detail: 'Signed in with your Anthropic account.' }, codex: { required: '0.174.0', found: 'codex-cli 0.174.0', login: 'chatgpt', ready: true, detail: 'Native sandbox and no-inference thread initialization passed.', next: 'none' }, apiKey: { set: false, last4: null }, notionToken: { set: false, last4: null }, queue: { length: 0 } };
 const runnerStatus = (state: string, detail: string, next: string) => ({ state, mounts: 'unshared', resources: { cpu: 4, memory: 8, disk: 60 }, versions: { colima: '0.10.3', docker: '29.5.2', buildx: '0.36.1' }, detail, next });
 const runners = {
   missing: runnerStatus('missing', 'The runner VM does not exist.', 'start_runner'),
@@ -18,7 +18,7 @@ const completedImage = { operationId: operation, kind: 'runner.image.build', sta
 const failedImage = { operationId: operation, kind: 'runner.image.build', status: 'failed', error: 'Docker build failed with exit status 1.' };
 const runningRunner = { operationId: operation, kind: 'runner.start', status: 'running' };
 
-type Live = { runner: keyof typeof runners; receipt?: Record<string, unknown>; inProgress?: { runner?: string; image?: { operationId: string; repo: string } }; codex?: Record<string, unknown>; readiness?: unknown[]; theme?: string; bodies: { path: string; body: unknown }[] };
+type Live = { runner: keyof typeof runners; receipt?: Record<string, unknown>; inProgress?: { runner?: string; image?: { operationId: string; repo: string } }; codex?: Record<string, unknown>; claude?: Record<string, unknown>; readiness?: unknown[]; theme?: string; bodies: { path: string; body: unknown }[] };
 
 // The mock is live: a test changes its fields, then notifies the page as the SSE revision stream would.
 async function mockSetup(page: Page, initial: Omit<Partial<Live>, 'bodies'> & { runner: Live['runner'] }) {
@@ -38,7 +38,12 @@ async function mockSetup(page: Page, initial: Omit<Partial<Live>, 'bodies'> & { 
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, readiness: live.readiness ?? [], settings: { ...snapshot.settings, theme: live.theme ?? 'light' } } });
-    if (path.endsWith('/system')) return route.fulfill({ json: { ...pinned, codex: { ...pinned.codex, ...live.codex }, runner: runners[live.runner], ...(live.inProgress ? { operations: live.inProgress } : {}) } });
+    if (path.endsWith('/system')) return route.fulfill({ json: { ...pinned, codex: { ...pinned.codex, ...live.codex }, claude: { ...pinned.claude, ...live.claude }, runner: runners[live.runner], ...(live.inProgress ? { operations: live.inProgress } : {}) } });
+    // The browser sign-in is counted as done, so the next status read shows the Claude row signed in.
+    if (path.endsWith('/settings/claude-sign-in')) {
+      live.bodies.push({ path, body: null }); live.claude = { ...live.claude, signedIn: true };
+      return route.fulfill({ status: 202, json: { started: true } });
+    }
     if (path.endsWith('/runner/stop')) {
       live.bodies.push({ path, body: null }); live.runner = 'stopped';
       return route.fulfill({ json: runners.stopped });
@@ -151,6 +156,18 @@ test('a Codex version mismatch names the pinned version and the next action', as
   await expect(page.getByText('Unsupported Codex version; expected 0.174.0.')).toBeVisible();
   await expect(page.getByText('Resolve the detail above, then select Check Again.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Check Again', exact: true })).toBeEnabled();
+});
+
+test('Setup shows Claude not signed in, and Sign In to Claude starts the sign-in and then shows it signed in', async ({ page }) => {
+  const live = await mockSetup(page, { runner: 'running', claude: { signedIn: false, detail: 'Not signed in. Sign in to Claude to use it for audits.' } });
+  await page.goto('/setup');
+  const section = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Claude', exact: true }) });
+  await expect(section.getByText('Not Signed In', { exact: true })).toBeVisible();
+  await expect(section.getByText('Not signed in. Sign in to Claude to use it for audits.')).toBeVisible();
+  await section.getByRole('button', { name: 'Sign In to Claude', exact: true }).click();
+  await expect.poll(() => live.bodies).toEqual([{ path: '/api/v1/settings/claude-sign-in', body: null }]);
+  await expect(section.getByText('Signed In', { exact: true })).toBeVisible();
+  await expect(section.getByRole('button', { name: 'Sign In to Claude', exact: true })).toHaveCount(0);
 });
 
 test('a not-ready readiness indicator with a Setup action links to Setup', async ({ page }) => {

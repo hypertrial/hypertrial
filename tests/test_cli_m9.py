@@ -57,6 +57,7 @@ def repo(tmp_path, monkeypatch):
     """A repository on the pinned runner, with the runner and Codex checks passing. Nothing is initialized yet."""
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(service, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
     monkeypatch.setattr(keychain, "status", lambda _item: {"present": True, "source": "keychain", "last4": "0001"})
     default = autonomy.default_config
     monkeypatch.setattr(autonomy, "default_config", lambda root: pinned(default(root)))
@@ -146,9 +147,9 @@ def test_run_and_resume_are_headless_and_refuse_unknown_options_before_work(stat
     assert not runs_on_disk(state)
 
 
-def test_the_selected_backend_defaults_to_responses_and_rejects_unknown(monkeypatch):
+def test_the_selected_backend_defaults_to_claude_and_rejects_unknown(monkeypatch):
     monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
-    assert selected_backend(None) == "responses"
+    assert selected_backend(None) == "claude"
     monkeypatch.setenv("MENTAT_AGENT_BACKEND", "codex")
     assert selected_backend(None) == "codex" and selected_backend("responses") == "responses"
     with pytest.raises(ValueError, match="unknown agent backend"):
@@ -156,8 +157,9 @@ def test_the_selected_backend_defaults_to_responses_and_rejects_unknown(monkeypa
 
 
 @pytest.mark.parametrize(("args", "backend", "cost_cap"), [
-    ((), "codex", None),
+    ((), "claude", 2.0),
     (("--backend", "codex"), "codex", None),
+    (("--backend", "claude", "--cost-cap", "1.5"), "claude", 1.5),
     (("--backend", "responses"), "responses", 2.0),
     (("--backend", "responses", "--cost-cap", "1.5"), "responses", 1.5),
 ])

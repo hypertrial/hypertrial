@@ -4,6 +4,7 @@ import fcntl
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -31,6 +32,7 @@ from . import (
     worker_docker,
     workspace,
 )
+from .autonomy_claude import claude_status
 from .autonomy_runtime import Cancellable, codex_status
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
@@ -82,7 +84,7 @@ _ALLOWED = {
     "cohort.get": {"cohortId"}, "cohort.list": {"workspaceId"},
     "claims.render": _SCOPE, "claims.check": _CLAIMS, "claims.publish": _CLAIMS,
     "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
-    "settings.setNotionToken": {"token"}, "settings.clearNotionToken": set(),
+    "settings.setNotionToken": {"token"}, "settings.clearNotionToken": set(), "settings.claudeSignIn": set(),
     "autonomy.init": {"repo", "mergePolicy", "trustConfiguredChecks"},
     "autonomy.run": {"runId", "repo", "backend", "seconds", "costCap", "specSurface"},
     "autonomy.resume": {"runId", "repo", "sessionId", "backend", "seconds", "costCap"},
@@ -750,8 +752,8 @@ class Bridge:
             return {"protocol": PROTOCOL, "instanceId": self.instance, "mentat": service.identity()}
         if method == "system.status":
             state = self.state_directory()
-            return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
-                    "lean": service.lean_status(),
+            return {"mentat": service.identity(), "codex": codex_status(), "claude": claude_status(),
+                    "runner": colima.status(), "lean": service.lean_status(),
                     "operations": self.runner_operations(state), "apiKey": self.api_key_status(),
                     "notionToken": self.notion_token_status(),
                     "queue": {"length": len(service.queue_list(state)["entries"])}}
@@ -771,6 +773,8 @@ class Bridge:
             return self.notion_token_change(lambda: service.set_secret("notion", _string(params, "token", maximum=4096)))
         if method == "settings.clearNotionToken":
             return self.notion_token_change(lambda: service.clear_secret("notion"))
+        if method == "settings.claudeSignIn":
+            return claude_sign_in()
         if method == "claims.render":
             return service.claims_render(_path(params, "repo"), _string(params, "base", maximum=64))
         if method == "workspace.get":
@@ -1012,6 +1016,21 @@ class AuditWatcher:
                 pass
             if self.stopping.wait(self.interval):
                 return
+
+
+def claude_sign_in() -> dict:
+    """Start `ant auth login` detached: it opens the browser and finishes there, so nothing here waits for it."""
+    ant = shutil.which("ant")
+    if ant is None:
+        raise ValueError("ant is not installed; install Mentat's tools, then sign in to Claude")
+    env = {name: value for name, value in os.environ.items() if name not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+    try:
+        proc = subprocess.Popen([ant, "auth", "login"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise ValueError("could not start ant auth login") from exc
+    threading.Thread(target=proc.wait, daemon=True).start()  # reaps the child when the login ends, so it is not a zombie
+    return {"started": True}
 
 
 def serve(state, stdin=None, stdout=None):

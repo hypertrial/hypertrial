@@ -19,8 +19,8 @@ KEY = "sk-abcdefghijklmnopqrst0001"
 
 
 @pytest.mark.parametrize("backend, cost_cap, message", [
-    ("nope", None, "backend must be codex or responses"),
-    ("codex", 1.0, "costCap is only for the responses backend"),
+    ("nope", None, "backend must be claude, codex or responses"),
+    ("codex", 1.0, "costCap is only for the claude and responses backends"),
     ("responses", 0.25, "costCap must be from 0.50 to 50 dollars"),
     ("responses", 51, "costCap must be from 0.50 to 50 dollars"),
     ("responses", True, "costCap must be from 0.50 to 50 dollars"),

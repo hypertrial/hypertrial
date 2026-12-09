@@ -185,8 +185,8 @@ def agent(monkeypatch):
             return {"backend": "fake", "model": "fake", "status": "succeeded", "events": [],
                     "result": {"changes": [change]}}
 
-    monkeypatch.setattr(scope_draft, "CodexAgent", Agent)
-    monkeypatch.setattr(scope_draft, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(scope_draft, "ClaudeAgent", Agent)
+    monkeypatch.setattr(scope_draft, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
     return answer
 
 
@@ -195,6 +195,7 @@ def quiet_status(monkeypatch):
     """Keep system.status off the real Colima, Codex and Keychain."""
     monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
     monkeypatch.setattr("mentat.bridge.codex_status", lambda: {"ready": False, "next": "install_codex"})
+    monkeypatch.setattr("mentat.bridge.claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
     monkeypatch.setattr(keychain, "status", lambda _item: {"present": False, "source": None, "last4": None})
 
 
@@ -310,14 +311,13 @@ def test_an_unusable_answer_fails_and_keeps_the_previous_draft(state, repo, api,
     assert api.call("scope.get", {"workspaceId": wid})["draft"]["operationId"] == "draft-1"
 
 
-def test_a_draft_refused_by_codex_fails_with_its_next_action(state, repo, api, agent, monkeypatch):
+def test_a_draft_refused_without_claude_sign_in_fails_with_its_reason(state, repo, api, agent, monkeypatch):
     wid = create_workspace(api, repo)
-    monkeypatch.setattr(scope_draft, "codex_status", lambda: {
-        "ready": False, "detail": "Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)",
-        "next": "sign_in_codex"})
+    monkeypatch.setattr(scope_draft, "claude_status", lambda: {
+        "installed": True, "signedIn": False, "model": "claude-haiku-5-5", "detail": "Not signed in: run Sign In to Claude"})
 
     snapshot = run_operation(api, "scope.draft", "draft-3", wid)
-    assert snapshot["status"] == "failed" and snapshot["next"] == "sign_in_codex"
+    assert snapshot["status"] == "failed" and "next" not in snapshot
     assert same_shape(snapshot, EXAMPLES["scopeDraftFailed"]["params"])
     assert agent["calls"] == 0
 

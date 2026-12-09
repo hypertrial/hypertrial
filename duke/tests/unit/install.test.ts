@@ -46,14 +46,14 @@ function runInstall(repo: string, home: string, args: string[], env: Record<stri
   return spawnSync('/bin/sh', [join(repo, 'scripts/install'), ...args], { encoding: 'utf8', env: { PATH: `${stubs}:/usr/bin:/bin`, HOME: home, ...env } });
 }
 
-test('the lock pins nine tools from official https hosts, and matches the code and package pins', () => {
-  expect(Object.keys(lock.tools).sort()).toEqual(['buildx', 'codex', 'colima', 'docker', 'lima', 'node', 'pnpm', 'python', 'uv']);
+test('the lock pins ten tools from official https hosts, and matches the code and package pins', () => {
+  expect(Object.keys(lock.tools).sort()).toEqual(['ant', 'buildx', 'codex', 'colima', 'docker', 'lima', 'node', 'pnpm', 'python', 'uv']);
   for (const tool of Object.values(lock.tools) as any[]) {
     const url = new URL(tool.url);
     expect(url.protocol).toBe('https:');
     expect(ALLOWED_HOSTS).toContain(url.hostname);
     expect(tool.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(['tar.gz', 'binary']).toContain(tool.archive);
+    expect(['tar.gz', 'zip', 'binary']).toContain(tool.archive);
     expect(Object.keys(tool.bin).length).toBeGreaterThan(0);
   }
   const autonomy = readFileSync(join(repoRoot, 'src/mentat/autonomy_runtime.py'), 'utf8');
@@ -161,6 +161,7 @@ test.skipIf(!onMac)('--fill-mirror warms the caches under its temp HOME and neve
     `  codex) echo "codex-cli ${lock.tools.codex.version}" ;;`,
     `  colima) echo "colima version ${lock.tools.colima.version}" ;;`,
     `  docker) echo "Docker version ${lock.tools.docker.version}" ;;`,
+    `  ant) echo "ant version ${lock.tools.ant.version}" ;;`,
     `  uv) echo "$HOME" >> '${seen}'`,
     `    if [ "$1" = sync ]; then mkdir -p .venv/bin && printf '%s\\n' '#!/bin/sh' "echo '{\\"codex\\":\\"${lock.tools.codex.version}\\"}'" > .venv/bin/mentat && chmod +x .venv/bin/mentat; fi ;;`,
     '  pnpm) if [ "$1" = build ]; then mkdir -p packages/web/dist && : > packages/web/dist/index.html; fi ;;',

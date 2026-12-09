@@ -48,7 +48,8 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const keyError = system.data?.apiKey.error;
   const keySet = !!system.data?.apiKey.set && !keyError;
-  const [settings, setSettings] = useState<RunSettingsValue>({ seconds: 3600, backend: 'codex', costCap: 2 });
+  const claudeSignedIn = !!system.data?.claude.signedIn;
+  const [settings, setSettings] = useState<RunSettingsValue>({ seconds: 3600, backend: 'claude', costCap: 2 });
   // The browser names each run (H2 D15), so a retry after a lost response replays it. A definite refusal (4xx) gets a new ID.
   const [runId, setRunId] = useState(newAuditId);
   // A run started here is followed at once; otherwise the newest run of the repository is shown.
@@ -78,7 +79,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   });
   const logBytes = useQuery<number>({ queryKey: ['autonomy-log-bytes', current], queryFn: () => 0, enabled: false }).data;
   const launch = useMutation({
-    mutationFn: (resumeId?: string) => post<AutonomyRunSnapshot>(`${base}/runs`, { runId, backend: settings.backend, seconds: settings.seconds, ...(settings.backend === 'responses' ? { costCap: settings.costCap } : {}), ...(resumeId ? { sessionId: resumeId } : {}) }),
+    mutationFn: (resumeId?: string) => post<AutonomyRunSnapshot>(`${base}/runs`, { runId, backend: settings.backend, seconds: settings.seconds, ...(settings.backend === 'claude' || settings.backend === 'responses' ? { costCap: settings.costCap } : {}), ...(resumeId ? { sessionId: resumeId } : {}) }),
     onSuccess: result => {
       client.setQueryData(['autonomy-run', result.runId], result);
       setStarted(result.runId);
@@ -116,9 +117,9 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
 
   const sessionData = session.data;
   const stage = stageOf(run, sessionData);
-  const unavailable = settings.backend === 'responses' && !keySet;
+  const unavailable = (settings.backend === 'claude' && !claudeSignedIn) || (settings.backend === 'responses' && !keySet);
   const launchDisabled = readOnly || unavailable || launch.isPending;
-  const settingsFields = <RunSettings value={settings} onChange={setSettings} limits={sessionLimits} keySet={keySet} keyError={keyError} disabled={launch.isPending}/>;
+  const settingsFields = <RunSettings value={settings} onChange={setSettings} limits={sessionLimits} keySet={keySet} keyError={keyError} claudeSignedIn={claudeSignedIn} disabled={launch.isPending}/>;
   const feedback = sessionId && <Feedback projectId={projectId} sessionId={sessionId} disabled={readOnly}/>;
   const resumeNamed = !!sessionId && /\bresume\b/i.test(run?.error ?? '');
   // A run canceled before its runner started has no start time, or still waits for the runner.

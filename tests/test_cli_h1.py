@@ -1,6 +1,6 @@
 """The H1 CLI: scope draft, dry-run, show --form, diff and the approval refusal without a dry run.
 
-No Docker or Codex runs here. The image build and the runner and Codex preflights are faked, the agent is a canned
+No Docker or model runs here. The image build and the runner and Claude preflights are faked, the agent is a canned
 answer and the worker is a fake, as in test_service_s1.py. The fakes come from the S1 service tests.
 """
 
@@ -52,15 +52,16 @@ def saved(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def codex_ready(monkeypatch):
-    monkeypatch.setattr(scope_draft, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+def claude_ready(monkeypatch):
+    monkeypatch.setattr(scope_draft, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5",
+                                                               "detail": "Signed in to Claude"})
 
 
 @pytest.fixture
 def answer(monkeypatch):
     """Set the canned agent answer the draft command gets: the CLI builds the agent itself."""
     def use(changes):
-        monkeypatch.setattr(scope_draft, "CodexAgent", lambda: FakeAgent(succeeded(changes)))
+        monkeypatch.setattr(scope_draft, "ClaudeAgent", lambda: FakeAgent(succeeded(changes)))
 
     return use
 
@@ -104,17 +105,18 @@ def test_scope_draft_exits_1_when_the_draft_is_invalid(saved, answer):
     assert "status  invalid" in result.output and "errors" in result.output
 
 
-def test_scope_draft_refuses_when_codex_is_not_ready_and_names_the_next_action(saved, monkeypatch):
+def test_scope_draft_refuses_when_claude_is_not_signed_in_and_gives_the_reason(saved, monkeypatch):
     state, wid = saved
-    monkeypatch.setattr(scope_draft, "codex_status",
-                        lambda: {"ready": False, "detail": "Codex is not signed in", "next": "sign_in_codex"})
+    monkeypatch.setattr(scope_draft, "claude_status",
+                        lambda: {"installed": True, "signedIn": False, "model": "claude-haiku-5-5",
+                                 "detail": "Not signed in: run Sign In to Claude"})
 
     result = invoke(state, "scope", "draft", wid, "--json")
 
     assert result.exit_code == 2, result.output
     refused = json.loads(result.output)
-    assert refused["status"] == "incomplete" and refused["detail"] == "Codex is not signed in"
-    assert refused["next_action"] == "sign_in_codex"
+    assert refused["status"] == "incomplete" and refused["detail"] == "Not signed in: run Sign In to Claude"
+    assert "next_action" not in refused
 
 
 def test_scope_dry_run_prints_check_result_exit_and_each_predicted_verdict(saved, worker):

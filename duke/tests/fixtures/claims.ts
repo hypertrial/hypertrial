@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { ex } from './audit';
+import { claudeSignedIn, ex } from './audit';
 import { project, snapshot } from './ui';
 
 // Browser contract doubles for the Claims Spec and the Notion token, built from the wire examples (tests/fixtures/duke-bridge-v2.json).
@@ -52,7 +52,7 @@ export async function mockClaims(page: Page, patch: Partial<ClaimsMock> = {}): P
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
     if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
-    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, notionToken: mock.notionToken, queue: { length: 0 } } });
+    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, claude: claudeSignedIn, notionToken: mock.notionToken, queue: { length: 0 } } });
     if (path === `/projects/${project.id}/readiness`) return route.fulfill({ json: { status: 'ready', base: project.baseRevision, digest, detail: 'Mentat is available.' } });
     if (path === `/projects/${project.id}/claims`) return route.fulfill({ json: mock.claims });
     const start = /^\/projects\/p1\/claims\/(check|publish)$/.exec(path);

@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import gitio, report_html
-from .autonomy_config import MODEL
+from .autonomy_claude import MODEL as CLAUDE_MODEL
 
 SCHEMA_VERSION = 1
 # the statuses that block a session (autonomy_final_review.GAP_FINDING_STATUSES), then with the two intermediate ones
@@ -121,7 +121,7 @@ def _deferral_text(text: str) -> str:
 def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: str, uncommitted: bool,
           checkout: Path, snapshot: str, stop: str | None, cost: dict, gaps: list[tuple[str, str]],
           answers: dict[str, tuple[str, str]], messages: dict[str, str], hosts: Iterable[Path],
-          backend: str = "responses", model: str = MODEL) -> dict:
+          backend: str = "claude", model: str = CLAUDE_MODEL) -> dict:
     """Build the report from the stored session (raw), its bounded projection, and the run's facts.
 
     gaps are (source, summary) pairs from the caller. answers maps a question ID to (answer, digest); messages

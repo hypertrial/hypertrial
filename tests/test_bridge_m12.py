@@ -44,6 +44,7 @@ def quiet(monkeypatch):
     monkeypatch.setattr(
         bridge_module, "codex_status", lambda: {"ready": False, "next": "install_codex"}
     )
+    monkeypatch.setattr(bridge_module, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
 
 
 @pytest.fixture

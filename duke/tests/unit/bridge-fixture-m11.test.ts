@@ -9,6 +9,7 @@ const examples = fixture.examples;
 const M11_METHODS = ['proof.image.build', 'proof.prepare', 'proof.check', 'proof.get', 'proof.list'];
 const SYSTEM_STATUS = {
   mentat: { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64), codex: '0.174.0' },
+  claude: { installed: true, signedIn: true, model: 'claude-haiku-5-5', detail: 'Signed in with your Anthropic account.' },
   codex: { required: '0.174.0', found: '0.174.0', login: 'chatgpt', ready: true, detail: 'Codex is ready.', next: 'none' },
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },

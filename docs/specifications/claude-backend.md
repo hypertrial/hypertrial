@@ -1,0 +1,126 @@
+# Claude backend (default)
+
+Status: implemented; live acceptance pending.
+Decision: Owner, 2026-12-09. Claude becomes the default agent backend for
+every Mentat job (local `mentat`/`mentat check`, Duke audits, Run Again,
+cohorts, autonomy sessions, scope drafts). `codex` and `responses` stay selectable;
+scope drafts always use Claude.
+
+## Facts (claude-api skill, read 2026-12-09)
+
+- Model `claude-haiku-5-5`: 1M context, 128K output. Adaptive thinking only,
+  on by default; `output_config.effort` from `low` to `max` (default
+  `medium`). There is no server-side refusal fallback; a refusal returns
+  `stop_reason: "refusal"` with `stop_details.category`.
+- Price per million tokens: $0.10 input / $0.50 output when the prompt is
+  100K tokens or fewer; $0.50 / $2.50 above that. Thinking tokens are billed
+  as output.
+- Structured output: `output_config.format = {"type": "json_schema",
+  "schema": ...}`; the first text block is the JSON. Assistant prefill,
+  `budget_tokens` and non-default sampling parameters return 400.
+- `ant auth login` stores an OAuth profile under `~/.config/anthropic/`.
+  `ant auth print-credentials --access-token` prints a fresh access token
+  (refreshing it if needed). `ant auth status` always exits 0; signed in means
+  a `(active)` row in its Credentials block. A set `ANTHROPIC_API_KEY` or
+  `ANTHROPIC_AUTH_TOKEN` outranks the profile.
+- `ant` 2.18.0 for macOS arm64:
+  `https://github.com/anthropics/anthropic-cli/releases/download/v2.18.0/ant_2.18.0_macos_arm64.zip`,
+  sha256 `8a7edb3e4940b6a1846e2e042572d18b5201a3a1128d1dd09b989094d126988a`
+  (GitHub asset digest).
+
+## Intended behavior
+
+### Selection
+- Backends are `claude` (default), `codex` and `responses` everywhere one is
+  chosen: the CLI `--agent-backend` flag and `MENTAT_AGENT_BACKEND`, the
+  service (`_limits`, `_cost_cap`, preflights), the bridge, hosted autonomy
+  (`autonomy_run.py`), and reports. An unknown value stays a usage error.
+- `claude` takes a cost cap like `responses`: default $2.00, allowed
+  $0.50–$50. Each in-flight Claude call reserves its worst case (1M-token
+  prompt plus 64,000 output tokens at the long-prompt rate, about $0.66);
+  Responses keeps $0.50.
+
+### Credential
+- The only credential is the `ant auth login` profile. No Keychain item, no
+  API key.
+- Per call, Mentat runs `ant auth print-credentials --access-token` (found on
+  PATH, 30 s timeout) with `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`
+  removed from the child environment, and passes the token to the SDK client
+  as `auth_token`. The client never reads either variable from the process
+  environment (send only `Authorization: Bearer`). The token is never
+  written to disk, logs, events or error text.
+- Preflight (before the snapshot on the CLI; outside the runner guard in the
+  service): `ant` exists and `ant auth status` shows an `(active)` row
+  (with the same stripped environment). Otherwise exit 2 / `invalid_request`
+  with "Sign in to Claude in Setup" (CLI: "Sign in to Claude: run
+  `ant auth login`"). The CLI auth line is `Using Claude API with ant sign-in`.
+
+### Request (`src/mentat/autonomy_claude.py`, `ClaudeAgent`)
+- Same contract as `ResponsesAgent`: `run(repo, job, output_dir, *,
+  timeout_seconds) -> dict` and `cancel_all()`; `validate_job`,
+  `prepare_output_dir`, `accept_answer` and 0600 private files are reused.
+- Official `anthropic` Python SDK (new dependency). One streamed
+  `messages.stream(...)` call, final message via `get_final_message()`:
+  model `claude-haiku-5-5`, `max_tokens` 64000, `thinking={"type":
+  "adaptive"}`, `output_config={"effort": "xhigh", "format": {"type":
+  "json_schema", "schema": AGENT_SCHEMA}}`, one user message holding the job
+  prompt, no tools, no system prompt, no `fallbacks`, no betas.
+- Client: `base_url` from the module constant `_BASE_URL`
+  (`https://api.anthropic.com`; tests monkeypatch it, as `claims_notion.API`
+  is patched), `timeout` from the remaining deadline, SDK retries for
+  429/529/5xx/connection errors (`max_retries=3`) bounded by the deadline.
+  Billing and other 4xx errors are not retried.
+- Accept only `stop_reason == "end_turn"` and `message.model ==
+  "claude-haiku-5-5"`. `refusal` fails with the category recorded
+  (`refusal: <category or none>`); `max_tokens` fails as "output limit
+  reached". The answer is the first text block; over `OUTPUT_LIMIT` bytes it
+  fails.
+- Success: `claude-events.jsonl` (one `message.completed` event: message id,
+  model, effort, stop_reason, usage, request id) and `claude-result.json`;
+  returns `{"status": "succeeded", ..., "backend": "claude", "model":
+  "claude-haiku-5-5", "session_id": <message id>}`.
+- Failure keeps the received usage, sets `usage_unknown` when a final message
+  arrived without usable usage, and `cancelled: true` only for a call cut
+  short by `cancel_all` (which closes the open stream). Error text is
+  redacted (bearer tokens, JWT-like strings) and cut to 500 characters.
+
+### Pricing (`src/mentat/pricing.py`)
+- `claude_units(usage)`, in the existing unit (1/20 µ$): prompt =
+  `input_tokens`; ≤ 100,000 → input × 2 + output × 10; above → input × 10 +
+  output × 50. `cache_creation_input_tokens` / `cache_read_input_tokens`
+  must be absent, null or 0 (Mentat sends no `cache_control`); anything else,
+  or malformed usage, raises `ValueError` (fail closed, run stops unmetered).
+- The cost meter in `local_command.py` prices each call by its backend.
+
+### Status and sign-in (bridge)
+- `system.status` gains `claude: {installed, signedIn, model, detail}`.
+- New `settings.claudeSignIn` starts `ant auth login` detached (stripped
+  environment; it opens the browser) and returns `{started: true}`; Duke
+  polls `system.status`.
+
+### Installer
+- `scripts/install.lock.json` pins `ant` 2.18.0 as above; the installer gains
+  `zip` archives (macOS `ditto -x -k`) and checks `ant --version`.
+
+### Duke
+- `AuditBackend = 'claude' | 'codex' | 'responses'`; `costCap` is valid for
+  `claude` and `responses`.
+- Audit, Cohort and Autonomy pickers list "Claude (Haiku 5.5)" first and
+  select it by default; disabled until `claude.signedIn`.
+- Setup shows a Claude row (signed in / not, detail) with **Sign In to
+  Claude**.
+
+## Invariants
+- Tests never touch the real `~/.config/anthropic`, Keychain or network: a
+  fake `ant` on PATH in a temp HOME, and a local fake Messages endpoint.
+- Codex and Responses behavior is unchanged except for the default.
+
+## Verification
+- Unit: success, refusal, `max_tokens`, wrong model, malformed usage, cancel
+  mid-stream, 429/529 retry then success, billing 400 no retry, environment
+  keys present but not sent, token absent from every output file.
+- Pricing: both tiers, the 100,000 boundary, cache tokens fail closed.
+- Service/bridge/CLI: default backend is `claude`; preflight messages.
+- Gates: `scripts/verify`, `scripts/verify-docker`, `pnpm smoke`, CI.
+- Live (Owner signed in): one healthy Exchange audit from Duke on `claude`
+  with a $2 cap; cost meter matches the API usage.

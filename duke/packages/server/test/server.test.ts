@@ -361,7 +361,7 @@ describe('sign-in routes',()=>{
     } finally {server.close();}
   });
 });
-const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus,apiKey:{set:false,last4:null},lean:{version:'4.35.0',imageId:null,next:'build_lean_image'},notionToken:{set:false,last4:null},queue:{length:0}};
+const systemStatus={mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'},claude:{installed:true,signedIn:true,model:'claude-haiku-5-5',detail:'Signed in with your Anthropic account.'},codex:{required:'0.174.0',found:'0.174.0',login:'chatgpt',ready:true,detail:'Codex is ready.',next:'none'},runner:runnerStatus,apiKey:{set:false,last4:null},lean:{version:'4.35.0',imageId:null,next:'build_lean_image'},notionToken:{set:false,last4:null},queue:{length:0}};
 describe('Setup routes',()=>{
   it('serves system status behind the session and probes the bridge at most once per five seconds',async()=>{
     const {server,req}=setup(); try {
@@ -557,6 +557,7 @@ describe('S1 exchange routes',()=>{
       expect((await post('/api/v1/audits',{workspaceId,auditId})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'openai'})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'codex',costCap:2})).status).toBe(400);
+      expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'claude',costCap:60})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'responses',costCap:60})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'codex',seconds:600,extra:true})).status).toBe(400);
       expect((await post('/api/v1/decisions/prepare',{kind:'scope.approval',workspaceId:'not-a-uuid'})).status).toBe(400);
@@ -789,6 +790,19 @@ describe('H2 run routes',()=>{
       expect(await cleared.json()).toEqual({set:false,last4:null});
       expect(call.mock.calls.filter(([method])=>method==='settings.setApiKey')).toHaveLength(1);
       expect(JSON.stringify(server.service.db.prepare('SELECT value FROM records').all())).not.toContain(key.slice(3));
+    } finally {server.close();}
+  });
+  it('starts the Claude sign-in through Mentat and answers started',async()=>{
+    const {server,req}=setup(); try {
+      const call=bridgeAnswers(server.service,(method)=>{
+        if(method==='settings.claudeSignIn')return {started:true};
+        throw new Error(`Unexpected ${method}`);});
+      const {cookie,csrf}=await login(server,req);
+      expect((await req('/api/v1/settings/claude-sign-in',{method:'POST',headers:{cookie,origin:'http://evil.example','x-csrf-token':csrf}})).status).toBe(403);
+      const started=await req('/api/v1/settings/claude-sign-in',{method:'POST',headers:{cookie,origin,'x-csrf-token':csrf}});
+      expect(started.status).toBe(202);
+      expect(await started.json()).toEqual({started:true});
+      expect(call).toHaveBeenCalledWith('settings.claudeSignIn');
     } finally {server.close();}
   });
   it('publishes audit and queue notifications as named events and drops malformed ones',async()=>{

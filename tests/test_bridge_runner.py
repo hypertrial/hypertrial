@@ -27,6 +27,7 @@ def quiet_status(monkeypatch):
     """Keep system.status off the real Colima and Codex installations."""
     monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
     monkeypatch.setattr(bridge, "codex_status", lambda: {"ready": False, "next": "install_codex"})
+    monkeypatch.setattr(bridge, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
     monkeypatch.setattr(service, "secret_status", lambda _name: {"set": False, "last4": None})
 
 

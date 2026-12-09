@@ -42,6 +42,7 @@ VERIFIER_MODULES = (
     "autonomy",
     "autonomy_audit",
     "autonomy_audit_runtime",
+    "autonomy_claude",
     "autonomy_final_review",
     "autonomy_git_transaction",
     "autonomy_review_composition",

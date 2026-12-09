@@ -42,7 +42,7 @@ def _execution_sources() -> tuple[bytes, ...]:
             "audit_scope.py", "autonomy_audit.py", "autonomy_audit_runtime.py",
             "autonomy_state.py", "autonomy_policy.py", "autonomy_run.py", "autonomy_projection.py",
             "autonomy.py", "autonomy_final_review.py",
-            "autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_responses.py",
+            "autonomy_source_corrections.py", "autonomy_review_inputs.py", "autonomy_responses.py", "autonomy_claude.py",
             "autonomy_config.py", "autonomy_snapshot.py", "autonomy_review_composition.py", "local_command.py", "local_report.py", "local_retention.py",
             "report_html.py", "check_discovery.py", "pricing.py",
             "worker_docker.py", "runner.py", "colima.py", "image.py", "image_templates.py",
@@ -601,6 +601,14 @@ def prepare_output_dir(output_dir: Path) -> None:
     if output_dir.is_symlink() or not output_dir.is_dir():
         raise ValueError("agent output directory must be a real directory")
     os.chmod(output_dir, 0o700)
+
+
+def write_private(output_dir: Path, files: dict[str, str]) -> None:
+    for name, data in files.items():
+        fd = os.open(output_dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
 
 
 def accept_answer(payload: dict, answer: str, output_dir: Path) -> tuple[dict, dict]:

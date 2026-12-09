@@ -80,15 +80,15 @@ test('Check Again starts the session once the configuration is committed', async
   await expect(heading(page, 'Start an Autonomy Session')).toBeVisible();
 });
 
-test('Start Session sends a new run ID, Codex and the default hour', async ({ page }) => {
+test('Start Session sends a new run ID, Claude with its cost cap, and the default hour', async ({ page }) => {
   const mock = await mockAutonomy(page, stage('start'));
   await page.goto(view);
   await expect(page.getByLabel('Time Limit', { exact: true })).toHaveValue('3600');
   await expect(page.getByLabel('Time Limit', { exact: true }).locator('option')).toHaveText(['30 Minutes', '60 Minutes', '120 Minutes']);
-  await expect(page.getByLabel('Cost Cap', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('Cost Cap', { exact: true })).toHaveValue('2');
   await button(page, 'Start Session').click();
   await expect(root(page)).toHaveAttribute('data-stage', 'queued');
-  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600 } }]);
+  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2 } }]);
 });
 
 test('the API key backend sends the chosen two-hour limit and cost cap', async ({ page }) => {
@@ -116,7 +116,7 @@ test('a session starts with only Tab and Enter', async ({ page }) => {
   await tabTo(page, button(page, 'Start Session'));
   await page.keyboard.press('Enter');
   await expect(root(page)).toHaveAttribute('data-stage', 'queued');
-  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600 } }]);
+  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2 } }]);
 });
 
 test('Cancel Run stops a queued run', async ({ page }) => {
@@ -142,7 +142,7 @@ test('a run canceled while queued hands its paused session to Resume and the rec
   await expect(records(page).getByLabel('Session Summary')).toContainText(sessionId);
   await button(page, 'Resume Session').click();
   await expect(root(page)).toHaveAttribute('data-stage', 'queued');
-  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600, sessionId } }]);
+  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2, sessionId } }]);
 });
 
 test('Stop Session pauses the run, and Resume Session continues the same session', async ({ page }) => {
@@ -160,7 +160,7 @@ test('Stop Session pauses the run, and Resume Session continues the same session
   await expect(heading(page, 'Session Paused')).toBeVisible();
   await button(page, 'Resume Session').click();
   await expect(root(page)).toHaveAttribute('data-stage', 'queued');
-  expect(mock.bodies.at(-1)).toEqual({ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600, sessionId } });
+  expect(mock.bodies.at(-1)).toEqual({ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2, sessionId } });
 });
 
 test('Resume Session sends the chosen backend, limit and cost cap with the session ID', async ({ page }) => {
@@ -179,7 +179,7 @@ test('Start New Session from a paused session starts a run without the session I
   await page.goto(view);
   await button(page, 'Start New Session').click();
   await expect(root(page)).toHaveAttribute('data-stage', 'queued');
-  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600 } }]);
+  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2 } }]);
 });
 
 test('a session paused at its time limit says so', async ({ page }) => {
@@ -193,7 +193,7 @@ test('an interrupted session resumes the same session', async ({ page }) => {
   const mock = await mockAutonomy(page, stage('interrupted'));
   await page.goto(view);
   await button(page, 'Resume Session').click();
-  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600, sessionId } }]);
+  expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2, sessionId } }]);
 });
 
 for (const { error, action, sent } of [
@@ -209,7 +209,7 @@ for (const { error, action, sent } of [
     await expect(page.getByRole('alert')).toHaveText(error);
     await expect(button(page, action)).toBeVisible();
     await button(page, action).click();
-    expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'codex', seconds: 3600, ...sent } }]);
+    expect(mock.bodies).toEqual([{ method: 'POST', path: launchPath, body: { runId: expect.stringMatching(hex), backend: 'claude', seconds: 3600, costCap: 2, ...sent } }]);
   });
 }
 

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mentat import colima, image, scope, scope_draft, workspace
+from mentat import image, scope, scope_draft, workspace
 
 IMAGE = "sha256:" + "a" * 64
 NOTES = "openspec/specs/exchange/spec.md"
@@ -66,12 +66,14 @@ def builds(monkeypatch):
 @pytest.fixture(autouse=True)
 def ready(monkeypatch):
     monkeypatch.setattr(
-        scope_draft, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"}
+        scope_draft,
+        "claude_status",
+        lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"},
     )
 
 
 class FakeAgent:
-    """Stands in for CodexAgent: returns one canned answer and records each call."""
+    """Stands in for ClaudeAgent: returns one canned answer and records each call."""
 
     def __init__(self, answer: dict) -> None:
         self.answer = answer
@@ -99,11 +101,15 @@ def succeeded(changes: list[dict]) -> dict:
             "changes": changes,
         },
         "events": [
-            {"type": "turn.completed", "usage": {"input_tokens": 1200, "output_tokens": 300}}
+            {
+                "type": "message.completed",
+                "usage": {"input_tokens": 1200, "output_tokens": 300, "cache_creation_input_tokens": 0,
+                          "cache_read_input_tokens": 0},
+            }
         ],
-        "session_id": None,
-        "model": "gpt-6.1-terra",
-        "backend": "codex",
+        "session_id": "msg_1",
+        "model": "claude-haiku-5-5",
+        "backend": "claude",
     }
 
 
@@ -188,11 +194,11 @@ ANSWERS = [
     pytest.param(
         {
             "status": "failed",
-            "error": "codex exited 1",
+            "error": "response stopped without end_turn: max_tokens",
             "events": [],
             "session_id": None,
-            "model": "gpt-6.1-terra",
-            "backend": "codex",
+            "model": "claude-haiku-5-5",
+            "backend": "claude",
         },
         id="agent failed",
     ),
@@ -241,7 +247,8 @@ def test_valid_answer_is_stored_as_valid(tmp_path):
         stored["operationId"] == "op-1" and stored["status"] == "valid" and stored["errors"] == []
     )
     assert stored["revision"] == head
-    assert stored["agent"]["backend"] == "codex" and stored["agent"]["tokens"] == 1500
+    assert stored["agent"]["backend"] == "claude" and stored["agent"]["model"] == "claude-haiku-5-5"
+    assert stored["agent"]["tokens"] == 1500
     assert all("requirement_id" in o for o in stored["form"]["manifest"]["obligations"])
     job = agent.calls[0]
     assert job["job"]["kind"] == "scope_draft" and job["job"]["payload"]["purpose"] == "generator"
@@ -335,23 +342,20 @@ def test_draft_never_writes_the_copy_or_the_scope(tmp_path):
     assert scope.current_form(state, wid) is None
 
 
-def test_codex_not_ready_raises_runner_error_with_next(tmp_path, monkeypatch):
+def test_claude_not_signed_in_is_refused_before_the_agent_runs(tmp_path, monkeypatch):
     state, wid, _ = make_workspace(tmp_path)
     monkeypatch.setattr(
         scope_draft,
-        "codex_status",
-        lambda: {
-            "ready": False,
-            "detail": "Codex 0.174.0 required, found none",
-            "next": "sign_in_codex",
-        },
+        "claude_status",
+        lambda: {"installed": True, "signedIn": False, "model": "claude-haiku-5-5",
+                 "detail": "Not signed in: run Sign In to Claude"},
     )
     agent = FakeAgent(succeeded([write(GOOD)]))
 
-    with pytest.raises(colima.RunnerError) as caught:
+    with pytest.raises(workspace.WorkspaceError, match="Not signed in: run Sign In to Claude") as caught:
         scope_draft.run(state, wid, "op-1", agent=agent)
 
-    assert caught.value.next == "sign_in_codex"
+    assert caught.value.code == "invalid_request"
     assert agent.calls == []
 
 

@@ -167,6 +167,7 @@ def fakes(monkeypatch):
     monkeypatch.setattr(worker_docker, "runner_unshared", lambda: None)
     monkeypatch.setattr(worker_docker, "DockerWorker", PassingWorker)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(service, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
     monkeypatch.setattr(keychain, "status", lambda _item: {"present": False, "source": None, "last4": None})
     monkeypatch.setattr(colima, "start", no_runner_change)
     monkeypatch.setattr(colima, "stop", no_runner_change)

@@ -118,6 +118,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | queue.list | none | `{entries}` |
 | settings.setApiKey | `{key}` | `{set,last4}` |
 | settings.clearApiKey | none | `{set:false,last4:null}` |
+| settings.claudeSignIn | none | `{started:true}`; Mentat starts `ant auth login` detached |
 
 The method shapes are defined in `docs/specifications/duke-bridge-v2.md`, in the S1, H1, H2, H3, M8, M9, M10 and M11 amendments.
 
@@ -174,14 +175,15 @@ Every mutation below needs the session and `X-CSRF-Token`. Each route calls the 
 
 | Route | Bridge | Notes |
 | --- | --- | --- |
-| `POST /api/v1/audits {auditId, workspaceId, backend, seconds?, costCap?}` | `audit.start` | The browser sends `auditId`, so a retried request keeps its identity. 202 `{auditId}` |
+| `POST /api/v1/audits {auditId, workspaceId, backend, seconds?, costCap?}` | `audit.start` | The browser sends `auditId`, so a retried request keeps its identity. 202 `{auditId}`. `backend` is `claude` (default in Duke), `codex` or `responses`; `costCap` is valid only for `claude` and `responses` |
 | `GET /api/v1/audits/:id/log?after=` | `audit.log` | `after` must match `^(0\|[1-9][0-9]{0,15})$`. Without `after`, the tail of the log is returned |
 | `GET /api/v1/queue` | `queue.list` | — |
 | `PUT /api/v1/settings/api-key {key}` | `settings.setApiKey` | Returns `{set, last4}`. The body schema is `z.string().regex(/^sk-[A-Za-z0-9_-]{20,200}$/)`. The key is never logged, stored in SQLite or put in an error |
 | `DELETE /api/v1/settings/api-key` | `settings.clearApiKey` | Idempotent. Returns `{set, last4}` |
+| `POST /api/v1/settings/claude-sign-in` | `settings.claudeSignIn` | 202 `{started: true}`. Setup then reads `GET /api/v1/system` until `claude.signedIn` is true |
 | `GET /api/v1/events` (amended) | — | Besides `{revision}` data frames, sends `event: audit` (the `audit.updated` params) and `event: queue` (the `queue.updated` params) |
 
-No route returns the key. `GET /api/v1/system` includes `apiKey: {set, last4}` and `queue: {length}` from `system.status`.
+No route returns the key. `GET /api/v1/system` includes `apiKey: {set, last4}` and `queue: {length}` from `system.status`. It also includes `claude: {installed, signedIn, model, detail}`, the Claude sign-in state that gates the Claude backend.
 
 **Service:**
 - `DukeService` subscribes to `audit.updated` and `queue.updated` on the bridge and fans them out through `subscribeRun(listener)`.

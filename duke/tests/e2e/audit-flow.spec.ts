@@ -187,7 +187,7 @@ test('an approved scope starts the default 30 minute audit', async ({ page }) =>
   await page.goto('/projects/p1?view=run');
   await expect(page.getByLabel('Time Limit').locator('option')).toHaveText(['30 Minutes', '60 Minutes']);
   await button(page, 'Start Audit').click();
-  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'codex', seconds: 1800 } }]);
+  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'claude', seconds: 1800, costCap: 2 } }]);
   await expect(page.getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
 });
 
@@ -196,7 +196,7 @@ test('a 60 minute limit posts 3600 seconds', async ({ page }) => {
   await page.goto('/projects/p1?view=run');
   await page.getByLabel('Time Limit').selectOption({ label: '60 Minutes' });
   await button(page, 'Start Audit').click();
-  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'codex', seconds: 3600 } }]);
+  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'claude', seconds: 3600, costCap: 2 } }]);
 });
 
 test('a queued audit can be canceled, and then shows that it is stopping', async ({ page }) => {
@@ -522,7 +522,7 @@ test('scope approval, a run and a rule decision complete with only Tab, Enter an
   await expect.poll(() => mock.bodies).toEqual([
     { method: 'POST', path: '/decisions/prepare', body: { kind: 'scope.approval', workspaceId } },
     { method: 'POST', path: '/decisions/commit', body: { requestId: 'scope-approval-1', token: 'example-scope-approval-token' } },
-    { method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'codex', seconds: 1800 } },
+    { method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'claude', seconds: 1800, costCap: 2 } },
     // The audit started here is the completed one, so its ID is the generated one.
     { method: 'POST', path: '/decisions/prepare', body: { kind: 'rule.decision', auditId: expect.stringMatching(/^[0-9a-f]{32}$/), obligationId: 'XCHG-002', action: 'approve' } },
     { method: 'POST', path: '/decisions/commit', body: { requestId: 'rule-decision-1', token: 'rule-decision-token' } },

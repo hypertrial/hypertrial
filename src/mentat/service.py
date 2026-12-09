@@ -48,10 +48,11 @@ from . import (
 from . import scope_draft as draft_job
 from . import scope_dry_run as dry_run_job
 from .autonomy import initialize, load_config, state_path
+from .autonomy_claude import ClaudeAgent, claude_status
 from .autonomy_config import validate_config
 from .autonomy_policy import check_policy, load_policy_path, merge_authority, pin_policy
 from .autonomy_projection import project
-from .autonomy_runtime import CODEX_VERSION, CodexAgent, codex_status, git
+from .autonomy_runtime import CODEX_VERSION, codex_status, git
 from .autonomy_spec_scope import FAS_PATH
 from .autonomy_state import IntegrationCapacityError, Store
 from .canonical import decode_json, digest, json_bytes
@@ -709,7 +710,7 @@ def scope_save(state: Path, wid: str, form: dict) -> dict:
     return scope.save(state, wid, form)
 
 
-def scope_draft(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = None) -> dict:
+def scope_draft(state: Path, wid: str, operation_id: str, *, agent: ClaudeAgent | None = None) -> dict:
     return draft_job.run(state, wid, operation_id, agent=agent)
 
 
@@ -930,10 +931,10 @@ def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child, env_keys
 
 
 def _cost_cap(backend: str, cost_cap) -> float | None:
-    """The stored cap in dollars: null on codex, which takes none; 2.00 on responses when omitted."""
+    """The stored cap in dollars: null on codex, which takes none; 2.00 on claude and responses when omitted."""
     if backend == "codex":
         if cost_cap is not None:
-            raise workspace.WorkspaceError("invalid_request", "costCap is only for the responses backend")
+            raise workspace.WorkspaceError("invalid_request", "costCap is only for the claude and responses backends")
         return None
     if cost_cap is None:
         return 2.0
@@ -961,12 +962,18 @@ def _key_preflight(backend: str) -> None:
         raise workspace.WorkspaceError("invalid_request", "Set the OpenAI API key in Setup")
 
 
+def _claude_preflight(backend: str) -> None:
+    """The claude backend needs an ant sign-in. Read outside runner_guard, as _key_preflight; ant runs with no API key variables."""
+    if backend == "claude" and not claude_status()["signedIn"]:
+        raise workspace.WorkspaceError("invalid_request", "Sign in to Claude in Setup")
+
+
 def _limits(backend: str | None, seconds, cost_cap, maximum: int) -> tuple[str, float | None]:
     """Refuse a seconds or backend that no run may take, and return the backend and the cost cap to store for it."""
     if isinstance(seconds, bool) or type(seconds) is not int or not 60 <= seconds <= maximum:
         raise workspace.WorkspaceError("invalid_request", f"seconds must be an integer from 60 to {maximum}")
-    if backend not in ("codex", "responses"):
-        raise workspace.WorkspaceError("invalid_request", "backend must be codex or responses")
+    if backend not in ("claude", "codex", "responses"):
+        raise workspace.WorkspaceError("invalid_request", "backend must be claude, codex or responses")
     return backend, _cost_cap(backend, cost_cap)
 
 
@@ -995,6 +1002,7 @@ def audit_start(state: Path, aid: str, wid: str, seconds: int | None = None, *, 
         return audit_run.get(state, aid)
     info = workspace.get(state, wid)
     _key_preflight(backend)
+    _claude_preflight(backend)
     with runner_guard():
         subject = scope.approval_subject(state, wid)
         subject_digest = digest(json_bytes(subject))
@@ -1079,6 +1087,7 @@ def cohort_start(state: Path, cid: str, backend: str, seconds: int | None = None
     if not _unreserved(state, cid, record):
         return started
     _key_preflight(backend)
+    _claude_preflight(backend)
     with runner_guard():
         subjects = {case["slot"]: cohort.case_subject(state, cid, case["slot"])
                     for case in _unreserved(state, cid, record)}
@@ -1392,6 +1401,7 @@ def autonomy_start(state: Path, rid: str, repo: Path, *, session: str | None = N
         if status in ("completed", "invalidated"):
             raise workspace.WorkspaceError("invalid_request", f"The session is {status}; start a new session")
     _key_preflight(backend)
+    _claude_preflight(backend)
     with runner_guard():
         worker_docker.runner_ready(config)
         _backend_preflight(backend)

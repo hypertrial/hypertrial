@@ -6,6 +6,9 @@ import { project, snapshot } from './ui';
 // reshapes them into the HTTP responses Duke returns, so the request and response bodies stay real.
 type Json = Record<string, any>;
 export const ex: Record<string, Json> = JSON.parse(readFileSync(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url), 'utf8')).examples;
+// Claude's status in system.status: the default backend is usable only when signed in.
+export const claudeSignedIn: Json = { installed: true, signedIn: true, model: 'claude-haiku-5-5', detail: 'Signed in with your Anthropic account.' };
+export const claudeNotSignedIn: Json = { ...claudeSignedIn, signedIn: false, detail: 'Not signed in. Sign in to Claude to use it for audits.' };
 
 export const workspaceId: string = ex.workspaceRecord.workspaceId;
 export const auditId: string = ex.auditCompletedCostCap.auditId;
@@ -114,6 +117,7 @@ export interface AuditMock {
   pending: Record<string, Json>;
   bodies: { method: string; path: string; body?: Json }[];
   apiKey: Json;
+  claude: Json;
   queue: Json[];
   // The run log by audit ID. Without an entry, a failed or interrupted audit serves its logTail, as Duke does.
   logs: Record<string, string>;
@@ -137,7 +141,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
   const mock: AuditMock = {
     theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
     reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueuedPosition, audits: [], result: ex.auditResult, pending: {}, bodies: [],
-    apiKey: { set: false, last4: null }, queue: [], logs: {}, campaign: ex.campaignEmpty, results: {}, againFailures: [], startUnavailable: false, down: false,
+    apiKey: { set: false, last4: null }, claude: claudeSignedIn, queue: [], logs: {}, campaign: ex.campaignEmpty, results: {}, againFailures: [], startUnavailable: false, down: false,
     emit: async (...frames) => {
       const stream = await held();
       await stream.fulfill({ status: 200, contentType: 'text/event-stream', body: frames.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('') });
@@ -226,12 +230,17 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       }
       return route.fulfill({ json: current });
     }
-    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, notionToken: { set: false, last4: null }, queue: { length: mock.queue.length } } });
+    if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, claude: mock.claude, notionToken: { set: false, last4: null }, queue: { length: mock.queue.length } } });
     if (path === '/queue') return route.fulfill({ json: { entries: mock.queue } });
     // Duke answers with the key's status only, never the key.
     if (path === '/settings/api-key') {
       mock.apiKey = method === 'PUT' ? { set: true, last4: body.key.slice(-4) } : { set: false, last4: null };
       return route.fulfill({ json: mock.apiKey });
+    }
+    // Mentat starts the browser sign-in; the fixture counts it as done, so the next status read shows it.
+    if (path === '/settings/claude-sign-in') {
+      mock.claude = { ...mock.claude, signedIn: true };
+      return route.fulfill({ status: 202, json: { started: true } });
     }
     if (path === '/decisions/prepare') {
       const prepared = body.kind === 'scope.approval' ? scopeReview(mock) : body.kind === 'intent.answers' ? intentReview(body) : ruleReview(body);

@@ -95,6 +95,7 @@ def ready(tmp_path, monkeypatch):
     """A repository on the pinned runner, with the runner and Codex preflights passing. Nothing is initialized yet."""
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(service, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
     default = autonomy.default_config
     monkeypatch.setattr(autonomy, "default_config", lambda repo: pinned(default(repo)))
     state, repo = tmp_path / "state", tmp_path / "repo"

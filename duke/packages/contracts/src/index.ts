@@ -39,7 +39,7 @@ export interface Settings { theme: 'system' | 'dark' | 'light'; model: string; e
 export interface RunnerStatus { state: 'missing' | 'stopped' | 'running' | 'drift' | 'error'; mounts: 'unshared' | 'mounted' | 'unknown'; resources?: { cpu: number; memory: number; disk: number }; versions: Record<string, string | null>; detail: string; next: NextAction }
 export type CodexLogin = 'chatgpt' | 'api key' | 'none';
 // operations lists runner, image and Lean image operations still in progress, so a reloaded page can attach to them.
-export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; codex: { required: string; found: string | null; login: CodexLogin; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; apiKey: ApiKeyStatus; notionToken: NotionTokenStatus; queue: { length: number }; lean: LeanStatus; operations?: { runner?: string; image?: { operationId: string; repo: string }; leanImage?: string } }
+export interface SystemStatus { mentat: { version: string; packageDigest: string; codex: string }; claude: { installed: boolean; signedIn: boolean; model: string; detail: string }; codex: { required: string; found: string | null; login: CodexLogin; ready: boolean; detail: string; next: NextAction }; runner: RunnerStatus; apiKey: ApiKeyStatus; notionToken: NotionTokenStatus; queue: { length: number }; lean: LeanStatus; operations?: { runner?: string; image?: { operationId: string; repo: string }; leanImage?: string } }
 export interface ImageBuildResult { imageId: string; dockerfileSha256: string; revision: string; logTail: string }
 // Runner and image operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string; next?: NextAction; queuePosition?: number }
@@ -77,7 +77,7 @@ export type AuditStatus = 'queued' | 'running' | 'cancel_requested' | 'completed
 export type AuditPhase = 'waiting_for_runner' | 'preflight' | 'snapshot' | 'session' | 'report' | 'finished';
 export type AuditJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'retrying' | 'stale';
 export interface AuditJob { jobId: string; kind: string; role: string; loop: string; item: string; status: AuditJobStatus; attempt: number }
-export type AuditBackend = 'codex' | 'responses';
+export type AuditBackend = 'claude' | 'codex' | 'responses';
 export interface AuditUsage { tokens: number | null; calls: number; failed: number; elapsedSeconds: number; limitSeconds: number; spent: number | null; cap: number | null }
 export type AuditStop = 'time limit' | 'plan limit' | 'cost cap' | 'interrupted' | 'failed';
 export interface AuditExit { code: number; status: AuditStatus; stop: AuditStop | null }
@@ -234,13 +234,16 @@ const scopeSaveResultSchema = z.union([
   z.object({ status: z.literal('saved'), scopeDigest: sha256Schema, revision: revisionSchema, committed: z.boolean(), fas: scopeFasSchema, subjectDigest: sha256Schema }).strict(),
   z.object({ status: z.literal('invalid'), errors: z.array(z.string().min(1)).min(1) }).strict(),
 ]);
-const auditBackendSchema = z.enum(['codex', 'responses']);
+const auditBackendSchema = z.enum(['claude', 'codex', 'responses']);
 const costCapSchema = z.number().min(0.5).max(50);
+// claude and responses take a cost cap; codex does not.
+const costCapBackend = (backend: string) => backend === 'claude' || backend === 'responses';
+const costCapMessage = { message: 'costCap is only valid with the claude and responses backends.' };
 const auditStartBaseSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, seconds: z.number().int().min(60).max(3600).optional() });
 // Run Again inherits backend and costCap from its parent, so it takes neither.
 export const auditStartParamsSchema = z.union([
   auditStartBaseSchema.extend({ backend: auditBackendSchema, costCap: costCapSchema.optional() }).strict()
-    .refine(value => value.backend === 'responses' || value.costCap === undefined, { message: 'costCap is only valid with the responses backend.' }),
+    .refine(value => costCapBackend(value.backend) || value.costCap === undefined, costCapMessage),
   auditStartBaseSchema.extend({ againOf: auditIdSchema }).strict(),
 ]);
 export const auditLogParamsSchema = z.object({ auditId: auditIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(65536).optional() }).strict();
@@ -317,6 +320,8 @@ export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-[A-Za
 const apiKeyLast4Schema = z.string().regex(/^[A-Za-z0-9_-]{4}$/);
 export const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
 export const apiKeyClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
+// Mentat starts `ant auth login` detached; Duke polls system status until it reports the sign-in.
+export const claudeSignInResultSchema = z.object({ started: z.literal(true) }).strict();
 // error is set when the Keychain could not be read (for example, it is locked); the key state is then unknown.
 export const apiKeyStatusSchema = z.union([apiKeySetResultSchema.extend({ error: z.string().min(1).optional() }), apiKeyClearResultSchema.extend({ error: z.string().min(1).optional() })]);
 export const queueStatusSchema = z.object({ length: z.number().int().min(0) }).strict();
@@ -329,7 +334,7 @@ export const s1DecisionPrepareParamsSchema = z.union([
 // M8 cohort runs and evidence bundles. Params are strict, and results are checked as Duke returns them.
 export const cohortImportParamsSchema = z.object({ cohortId: cohortIdSchema, workspaceId: uuidSchema, folder: absolutePathSchema }).strict();
 export const cohortStartParamsSchema = z.object({ cohortId: cohortIdSchema, backend: auditBackendSchema, seconds: z.number().int().min(60).max(3600).optional(), costCap: costCapSchema.optional() }).strict()
-  .refine(value => value.backend === 'responses' || value.costCap === undefined, { message: 'costCap is only valid with the responses backend.' });
+  .refine(value => costCapBackend(value.backend) || value.costCap === undefined, costCapMessage);
 export const cohortIdParamsSchema = z.object({ cohortId: cohortIdSchema }).strict();
 export const cohortListParamsSchema = z.object({ workspaceId: uuidSchema }).strict();
 const cohortStatusSchema = z.enum(['imported', 'running', 'stopped', 'finished']);
@@ -435,8 +440,7 @@ const autonomySessionStatusSchema = z.enum(['queued', 'running', 'paused', 'comp
 const autonomySessionEndSchema = z.enum(['paused', 'blocked', 'completed', 'invalidated']);
 const autonomyPhaseSchema = z.enum(['waiting_for_runner', 'preflight', 'session', 'finished']);
 const autonomyResourceSchema = z.enum(['requirements', 'claims', 'jobs', 'findings', 'decisions', 'evidence', 'inventory']);
-const autonomyCostCapRule = (value: { backend: string; costCap?: number }) => value.backend === 'responses' || value.costCap === undefined;
-const autonomyCostCapMessage = { message: 'costCap is only valid with the responses backend.' };
+const autonomyCostCapRule = (value: { backend: string; costCap?: number }) => costCapBackend(value.backend) || value.costCap === undefined;
 const autonomyText = z.string().max(4096);
 const autonomyRunFields = { runId: runIdSchema, repo: absolutePathSchema, mode: autonomyModeSchema, sessionId: sessionIdSchema.nullable(), specSurface: specSurfaceSchema.nullable(), seconds: autonomySecondsSchema, backend: auditBackendSchema, costCap: costCapSchema.nullable(), head: revisionSchema, createdAt: datetimeSchema, startedAt: datetimeSchema.optional(), finishedAt: datetimeSchema.optional(), status: auditStatusSchema, exitCode: z.number().int().nullable().optional(), stop: auditStopSchema.nullable().optional(), sessionStatus: autonomySessionEndSchema.nullable().optional(), error: z.string().min(1).optional(), next: nextActionSchema.optional() };
 const autonomyExitSchema = z.object({ code: z.number().int(), status: auditStatusSchema, stop: auditStopSchema.nullable(), sessionStatus: autonomySessionEndSchema.nullable() }).strict();
@@ -459,9 +463,9 @@ export const autonomyEventsSchema = z.object({ events: z.array(autonomyEventSche
 export const autonomyInitParamsSchema = z.object({ repo: absolutePathSchema, mergePolicy: z.enum(['github-protected', 'controller-private']).optional(), trustConfiguredChecks: z.boolean().optional() }).strict();
 export const autonomyInitResultSchema = z.object({ repo: absolutePathSchema, configCommitted: z.boolean(), policy: z.object({ mergePolicy: z.enum(['github-protected', 'controller-private']), autoMerge: z.boolean(), sessionSeconds: z.number().int().min(1), concurrency: z.number().int().min(1), maxAttempts: z.number().int().min(1), reviewRounds: z.number().int().min(0), localChecks: z.array(argvSchema), workerChecks: z.array(argvSchema), sourceChecks: z.array(argvSchema), imageId: imageIdSchema }).strict() }).strict();
 export const autonomyRunParamsSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, backend: auditBackendSchema, seconds: autonomySecondsSchema.optional(), costCap: costCapSchema.optional(), specSurface: specSurfaceSchema.optional() }).strict()
-  .refine(autonomyCostCapRule, autonomyCostCapMessage);
+  .refine(autonomyCostCapRule, costCapMessage);
 export const autonomyResumeParamsSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, sessionId: sessionIdSchema, backend: auditBackendSchema, seconds: autonomySecondsSchema.optional(), costCap: costCapSchema.optional() }).strict()
-  .refine(autonomyCostCapRule, autonomyCostCapMessage);
+  .refine(autonomyCostCapRule, costCapMessage);
 export const autonomyRunIdParamsSchema = z.object({ runId: runIdSchema }).strict();
 export const autonomyEventsParamsSchema = z.object({ runId: runIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(1000).optional() }).strict();
 export const autonomyLogParamsSchema = z.object({ runId: runIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(65536).optional() }).strict();
@@ -521,7 +525,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'spec.check') return specCheckResultSchema.parse(value);
   if (method === 'spec.importOpenspec') return openspecDraftSchema.parse(value);
   if (method === 'initialize') return z.object({protocol:z.literal(2),instanceId:z.string().regex(/\S/),mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema})}).parse(value);
-  if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,notionToken:notionTokenStatusSchema,queue:queueStatusSchema,lean:leanStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional(),leanImage:z.string().optional()}).optional()}).parse(value);
+  if (method === 'system.status') return z.object({mentat:z.object({version:z.string().min(1),packageDigest:sha256Schema,codex:codexVersionSchema}).passthrough(),claude:z.object({installed:z.boolean(),signedIn:z.boolean(),model:z.string(),detail:z.string()}).strict(),codex:z.object({required:codexVersionSchema,found:z.string().nullable(),login:z.enum(['chatgpt','api key','none']),ready:z.boolean(),detail:z.string(),next:nextActionSchema}),runner:runnerStatusSchema,apiKey:apiKeyStatusSchema,notionToken:notionTokenStatusSchema,queue:queueStatusSchema,lean:leanStatusSchema,operations:z.object({runner:z.string().optional(),image:z.object({operationId:z.string(),repo:z.string()}).optional(),leanImage:z.string().optional()}).optional()}).parse(value);
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
   if (method === 'runner.start' || method === 'runner.image.build' || method === 'proof.image.build' || method === 'proof.prepare' || method === 'proof.check' || method === 'workspace.create' || method === 'scope.draft' || method === 'scope.dryRun' || method === 'claims.check' || method === 'claims.publish') return z.object({operationId:z.string().min(1)}).parse(value);
   if (method === 'claims.render') return claimsRenderResultSchema.parse(value);
@@ -555,6 +559,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'queue.list') return queueListSchema.parse(value);
   if (method === 'settings.setApiKey') return apiKeySetResultSchema.parse(value);
   if (method === 'settings.clearApiKey') return apiKeyClearResultSchema.parse(value);
+  if (method === 'settings.claudeSignIn') return claudeSignInResultSchema.parse(value);
   if (method === 'autonomy.init') return autonomyInitResultSchema.parse(value);
   if (method === 'autonomy.run' || method === 'autonomy.resume' || method === 'autonomy.get' || method === 'autonomy.cancel') return autonomyRunSnapshotSchema.parse(value);
   if (method === 'autonomy.events') return autonomyEventsSchema.parse(value);

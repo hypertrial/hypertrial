@@ -76,6 +76,7 @@ def fakes(monkeypatch):
     monkeypatch.setattr(image, "build", fake_build)
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(service, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
 
 
 @pytest.fixture
@@ -184,17 +185,17 @@ def test_audit_start_passes_the_backend_time_and_cost_cap(tmp_path, started):
     assert started == [{"seconds": 600, "backend": "responses", "cost_cap": 1.0}]
 
 
-def test_audit_start_uses_codex_when_no_backend_is_given(tmp_path, started):
+def test_audit_start_uses_claude_when_no_backend_is_given(tmp_path, started):
     result = invoke(tmp_path / "state", "audit", "start", "w1", "--json")
 
     assert result.exit_code == 0, result.output
-    assert started == [{"seconds": 1800, "backend": "codex", "cost_cap": None}]
+    assert started == [{"seconds": 1800, "backend": "claude", "cost_cap": None}]
 
 
 def test_cost_cap_is_refused_with_codex(tmp_path, started):
     result = invoke(tmp_path / "state", "audit", "start", "w1", "--backend", "codex", "--cost-cap", "1")
 
-    assert result.exit_code == 2 and "--cost-cap applies to --backend responses" in result.output
+    assert result.exit_code == 2 and "--cost-cap applies to --backend claude or responses" in result.output
     assert started == []
 
 

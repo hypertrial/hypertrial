@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from mentat import autonomy_final_review, local_command, local_report, report_html
+from mentat.autonomy_claude import MODEL as CLAUDE_MODEL
 from mentat.autonomy_config import MODEL
 from mentat.check_discovery import NO_CHECKS
 
@@ -893,8 +894,8 @@ def test_identical_answers_under_different_ids_get_messages_that_name_their_own_
 
 
 def test_report_names_its_backend_and_model_on_both_backends(checkout):
-    assert build_for(checkout)["backend"] == "responses"
-    assert build_for(checkout)["model"] == MODEL
+    assert build_for(checkout)["backend"] == "claude"
+    assert build_for(checkout)["model"] == CLAUDE_MODEL
     codex = local_report.build(None, None, toplevel=checkout[0], head="f" * 40, uncommitted=False,
                                checkout=checkout[0], snapshot=checkout[1], stop=None,
                                cost={"cap": None, "tokens": 0, "calls": 0, "unmetered": 0, "cancelled": 0,

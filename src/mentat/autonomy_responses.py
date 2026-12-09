@@ -6,7 +6,6 @@ offered. Mentat validates the returned structure and applies any changes itself.
 
 import http.client
 import json
-import os
 import random
 import re
 import socket
@@ -25,6 +24,7 @@ from .autonomy_runtime import (
     accept_answer,
     prepare_output_dir,
     validate_job,
+    write_private,
 )
 
 _HOST = "api.openai.com"
@@ -112,14 +112,6 @@ def _user_agent() -> str:
         return "mentat"
 
 
-def _write_private(output_dir: Path, files: dict[str, str]) -> None:
-    for name, data in files.items():
-        fd = os.open(output_dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(data)
-
-
 class _Cancelled(RuntimeError):
     """The call was cut short by cancel_all, not by an error of its own."""
 
@@ -170,7 +162,7 @@ class ResponsesAgent:
                      "usage": response.get("usage"), "request_id": request_id}
             if self._cancelled.is_set():
                 raise _Cancelled("operation cancelled")
-            _write_private(output_dir, {"responses-events.jsonl": json.dumps(event, sort_keys=True) + "\n",
+            write_private(output_dir, {"responses-events.jsonl": json.dumps(event, sort_keys=True) + "\n",
                                         "responses-result.json": json.dumps(result, sort_keys=True)})
             return {"status": "succeeded", "result": result, "events": [event], "session_id": session_id,
                     "model": model, "backend": "responses", **audit}

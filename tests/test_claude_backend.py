@@ -1,0 +1,176 @@
+"""The claude backend's selection, sign-in preflights, sign-in start and cost meter. A fake `ant` on PATH only; no network."""
+
+import os
+import subprocess
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_local_command import FakeAgent
+
+from mentat import bridge as bridge_module
+from mentat import cli, colima, local_command, service, workspace
+from mentat.bridge import Bridge
+
+SIGNED_IN = {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"}
+AID = "a" * 32
+USAGE = {"input_tokens": 1000, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+
+
+@pytest.fixture
+def state(tmp_path):
+    return tmp_path / "state"
+
+
+@pytest.fixture
+def quiet(monkeypatch):
+    """system.status without the real Colima, Codex, ant or Keychain."""
+    monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
+    monkeypatch.setattr(bridge_module, "codex_status", lambda: {"ready": False, "next": "install_codex"})
+    monkeypatch.setattr(bridge_module, "claude_status", lambda: SIGNED_IN)
+    monkeypatch.setattr(service, "secret_status", lambda _name: {"set": False, "last4": None})
+
+
+@pytest.fixture
+def fake_ant_on_path(tmp_path, monkeypatch):
+    """An `ant` that records its argv and environment in a file, so no real sign-in is touched."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ant = bin_dir / "ant"
+    ant.write_text("#!/bin/sh\nexit 0\n")
+    ant.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return ant
+
+
+def test_system_status_reports_the_claude_sign_in(state, quiet):
+    status = Bridge(state).call("system.status", {})
+    assert status["claude"] == SIGNED_IN
+
+
+def test_claude_sign_in_starts_ant_login_detached_without_the_api_key_variables(state, fake_ant_on_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-fixture")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "fixture-token")
+    bridge = Bridge(state)
+    spawned = []
+
+    reaped = threading.Event()
+
+    class FakePopen:
+        def __init__(self, args, **kwargs):
+            spawned.append((args, kwargs))
+
+        def wait(self):
+            reaped.set()
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+
+    assert bridge.call("settings.claudeSignIn", {}) == {"started": True}
+    assert reaped.wait(5)  # the child is waited for in the background
+    [(args, kwargs)] = spawned
+    assert args == [str(fake_ant_on_path), "auth", "login"]
+    assert kwargs["start_new_session"] is True
+    assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+    assert "ANTHROPIC_API_KEY" not in kwargs["env"] and "ANTHROPIC_AUTH_TOKEN" not in kwargs["env"]
+
+
+def test_claude_sign_in_without_ant_is_a_clear_bridge_error(state, tmp_path, monkeypatch):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("ant is missing: nothing may start"))
+
+    with pytest.raises(ValueError, match="ant is not installed"):
+        Bridge(state).call("settings.claudeSignIn", {})
+
+
+def test_claude_sign_in_takes_no_parameters(state):
+    with pytest.raises(ValueError, match="Unexpected method parameters"):
+        Bridge(state).call("settings.claudeSignIn", {"started": True})
+
+
+def test_the_agent_backend_defaults_to_claude_and_names_the_choices(monkeypatch):
+    monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
+    assert cli.selected_backend(None) == "claude"
+    monkeypatch.setenv("MENTAT_AGENT_BACKEND", "responses")
+    assert cli.selected_backend(None) == "responses"
+    assert cli.selected_backend("codex") == "codex"
+    with pytest.raises(ValueError, match="unknown agent backend: gpt; use claude, responses or codex"):
+        cli.selected_backend("gpt")
+
+
+def test_claude_takes_a_cost_cap_like_responses_with_a_two_dollar_default(monkeypatch):
+    assert service._limits("claude", 1800, None, 3600) == ("claude", 2.0)
+    assert service._limits("claude", 1800, 0.5, 3600) == ("claude", 0.5)
+    assert service._limits("claude", 1800, 50, 3600) == ("claude", 50.0)
+    assert service._limits("responses", 1800, None, 3600) == ("responses", 2.0)
+
+
+@pytest.mark.parametrize("backend, cost_cap, message", [
+    ("claude", 0.49, "costCap must be from 0.50 to 50 dollars"),
+    ("claude", 50.01, "costCap must be from 0.50 to 50 dollars"),
+    ("codex", 2.0, "costCap is only for the claude and responses backends"),
+    ("gpt", None, "backend must be claude, codex or responses"),
+])
+def test_claude_limits_refuse_what_no_run_may_take(backend, cost_cap, message):
+    with pytest.raises(workspace.WorkspaceError, match=message) as caught:
+        service._limits(backend, 1800, cost_cap, 3600)
+    assert caught.value.code == "invalid_request"
+
+
+def test_claude_preflight_refuses_without_a_sign_in_and_reads_nothing_for_other_backends(monkeypatch):
+    monkeypatch.setattr(service, "claude_status", lambda: {**SIGNED_IN, "signedIn": False})
+    with pytest.raises(workspace.WorkspaceError, match="Sign in to Claude in Setup") as caught:
+        service._claude_preflight("claude")
+    assert caught.value.code == "invalid_request"
+
+    monkeypatch.setattr(service, "claude_status", lambda: SIGNED_IN)
+    service._claude_preflight("claude")
+
+    monkeypatch.setattr(service, "claude_status", lambda: pytest.fail("only the claude backend reads the sign-in"))
+    service._claude_preflight("codex")
+    service._claude_preflight("responses")
+
+
+def test_audit_start_refuses_a_claude_sign_out_before_the_runner_guard(state, monkeypatch):
+    monkeypatch.setattr(service, "claude_status", lambda: {**SIGNED_IN, "signedIn": False})
+    monkeypatch.setattr(service.workspace, "get", lambda _state, _wid: {})
+    entered = []
+
+    @contextmanager
+    def guard():
+        entered.append(True)
+        yield
+
+    with pytest.raises(workspace.WorkspaceError, match="Sign in to Claude in Setup"):
+        service.audit_start(state, AID, "ws-1", 1800, backend="claude", runner_guard=guard)
+    assert entered == []
+
+
+def claude_meter(usage):
+    """A meter on the claude backend whose one call succeeds with the given usage."""
+    result = {"status": "succeeded", "result": {}, "session_id": "msg_1", "backend": "claude",
+              "events": [{"type": "message.completed", "usage": usage}]}
+    agent: Any = FakeAgent(lambda: result)
+    return local_command.CostCap(agent, 2.0, lambda: None, lambda: False, backend="claude")
+
+
+@pytest.mark.parametrize("usage, dollars", [
+    (USAGE, 0.00015),
+    ({**USAGE, "input_tokens": 100_000, "output_tokens": 10_000}, 0.015),
+    ({**USAGE, "input_tokens": 200_000, "output_tokens": 10_000}, 0.125),
+])
+def test_claude_usage_is_priced_at_the_claude_rates_in_the_cost_meter(usage, dollars):
+    meter = claude_meter(usage)
+    meter.run(Path("."), {}, Path("."), timeout_seconds=5)
+    assert meter.report()["spent"] == pytest.approx(dollars, abs=1e-9)
+
+
+def test_claude_usage_with_cache_tokens_fails_closed_in_the_cost_meter():
+    meter = claude_meter({**USAGE, "cache_read_input_tokens": 5})
+    result = meter.run(Path("."), {}, Path("."), timeout_seconds=5)
+    assert result["status"] == "failed"
+    assert meter.report()["unmetered"] == 1 and meter.report()["spent"] == 0

@@ -115,7 +115,7 @@ def call(meter):
 def meter_with(behave, cap):
     agent = FakeAgent(behave)
     stops = []
-    meter = local_command.CostCap(agent, cap, lambda: stops.append(True), lambda: False)
+    meter = local_command.CostCap(agent, cap, lambda: stops.append(True), lambda: False, backend="responses")
     return meter, agent, stops
 
 
@@ -382,7 +382,7 @@ def test_codex_succeeded_call_without_usage_ends_the_run_with_exit_two(project, 
 
 def test_responses_report_names_its_backend_and_model(project, home, tmp_path, monkeypatch, capsys):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
-    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == 0
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses") == 0
     report = json.loads((project / ".mentat" / "report.json").read_text())
     assert (report["backend"], report["model"], report["cost"]["cap"]) == ("responses", MODEL, 2.0)
     assert report["cost"]["tokens"] is None
@@ -403,6 +403,37 @@ def test_codex_preflight_failure_is_one_line_before_any_snapshot(project, home, 
     assert not (state / "local").exists()
 
 
+CLAUDE_SIGNED_IN = {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"}
+
+
+def test_claude_preflight_failure_is_one_line_before_any_snapshot(project, home, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(local_command, "claude_status", lambda: {**CLAUDE_SIGNED_IN, "signedIn": False})
+    state = tmp_path.resolve() / "state"
+
+    code = local_command.run(state, cost_cap=2.0, seconds=1800, backend="claude")
+
+    out, err = capsys.readouterr()
+    assert code == 2 and out == ""
+    assert err.strip() == "mentat: Sign in to Claude: run `ant auth login`"
+    assert not state.exists()
+
+
+def test_claude_report_names_its_backend_model_and_cap(project, home, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(local_command, "claude_status", lambda: CLAUDE_SIGNED_IN)
+    usage = {"input_tokens": 1000, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    agent = FakeAgent(lambda: {**succeeded(usage), "backend": "claude", "model": "claude-haiku-5-5",
+                               "events": [{"type": "message.completed", "usage": usage}]})
+    monkeypatch.setattr(local_command, "ClaudeAgent", lambda: agent)
+
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="claude") == 0
+
+    report = json.loads((project / ".mentat" / "report.json").read_text())
+    assert (report["backend"], report["model"], report["cost"]["cap"]) == ("claude", "claude-haiku-5-5", 2.0)
+    out = capsys.readouterr().out
+    assert "Using Claude API with ant sign-in" in out
+    assert "Spent $0.00 of $2.00 cap" in out
+
+
 # Authentication source lines and key handling
 
 def test_keychain_key_is_named_as_the_source(home):
@@ -417,7 +448,7 @@ def test_keychain_key_is_named_as_the_source(home):
 ])
 def test_missing_key_points_to_the_keychain_setting_without_a_value(project, home, monkeypatch, capsys, status, text):
     monkeypatch.setattr(keychain, "status", lambda _item: status)
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, backend="responses") == 2
     out, err = capsys.readouterr()
     assert out == ""
     assert err == f"mentat: {text}\n"
@@ -442,7 +473,7 @@ def test_outside_a_repository_is_a_one_line_error(home, tmp_path, monkeypatch, c
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.chdir(outside)
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, backend="responses") == 2
     err = capsys.readouterr().err
     assert err.startswith("mentat: not inside a Git repository") and err.count("\n") == 1
 
@@ -450,7 +481,7 @@ def test_outside_a_repository_is_a_one_line_error(home, tmp_path, monkeypatch, c
 def test_repository_without_commits_is_a_one_line_error(home, tmp_path, monkeypatch, capsys):
     empty = new_repo(tmp_path / "empty")
     monkeypatch.chdir(empty)
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, backend="responses") == 2
     assert "no commits yet" in capsys.readouterr().err
 
 
@@ -458,7 +489,7 @@ def test_missing_git_is_a_one_line_error(home, tmp_path, monkeypatch, capsys):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     monkeypatch.setenv("PATH", str(bin_dir))
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, backend="responses") == 2
     assert capsys.readouterr().err.startswith("mentat: git is not installed")
 
 
@@ -795,7 +826,7 @@ def test_the_report_opens_once_on_a_terminal_and_is_named_in_the_output(project,
                                                                          capsys, launches):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True, backend="responses")
 
     out, err = capsys.readouterr()
     assert "Report: .mentat/report.json" in out and "Report: .mentat/report.html" in out
@@ -807,9 +838,9 @@ def test_the_report_opens_once_on_a_terminal_and_is_named_in_the_output(project,
 def test_no_open_or_no_terminal_never_launches_the_opener(project, home, tmp_path, monkeypatch, capsys, launches):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=False)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=False, backend="responses")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True, backend="responses")
 
     assert launches.launched == []
 
@@ -833,7 +864,7 @@ def test_a_browser_opens_on_a_terminal_only_with_a_desktop_opener(project, home,
         monkeypatch.setenv(name, value)
     launches.xdg = xdg
 
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, open_report=True, backend="responses")
 
     if opener is None:
         assert launches.launched == []
@@ -852,7 +883,7 @@ def test_a_failed_page_keeps_the_json_and_removes_the_old_page_with_one_warning(
         raise KeyError("/Users/example/secret")
 
     monkeypatch.setattr(report_html, "render", broken)
-    result = runner.invoke(app, ["--state", str(tmp_path / "state"), "check"])
+    result = runner.invoke(app, ["--state", str(tmp_path / "state"), "check", "--agent-backend", "responses"])
 
     assert result.exit_code == 0, result.output
     assert "Report: .mentat/report.json" in result.stdout
@@ -869,11 +900,11 @@ def test_an_opener_error_warns_once_on_stderr_and_keeps_the_exit_code(project, h
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     state = tmp_path.resolve() / "state"
-    expected = local_command.run(state, cost_cap=2.0, seconds=1800, open_report=False)
+    expected = local_command.run(state, cost_cap=2.0, seconds=1800, open_report=False, backend="responses")
     capsys.readouterr()
     launches.error = error
 
-    code = local_command.run(state, cost_cap=2.0, seconds=1800, open_report=True)
+    code = local_command.run(state, cost_cap=2.0, seconds=1800, open_report=True, backend="responses")
 
     _, err = capsys.readouterr()
     assert code == expected == 0
@@ -885,7 +916,7 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
     before = (git(project, "status", "--porcelain"), git(project, "count-objects", "-v"))
     state = tmp_path.resolve() / "state"
 
-    code = local_command.run(state, cost_cap=0.10, seconds=1800)
+    code = local_command.run(state, cost_cap=0.10, seconds=1800, backend="responses")
 
     out, err = capsys.readouterr()
     assert code == 3, out + err
@@ -908,7 +939,7 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
 
 def test_failing_agent_exits_two_with_the_first_error(project, home, tmp_path, monkeypatch, capsys):
     agent = use_agent(monkeypatch, lambda: failed(SMALL))
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
     out, err = capsys.readouterr()
     assert code == 2, out + err
     assert "Session blocked" in out and "Spent $0.00" in out
@@ -932,7 +963,7 @@ def test_failing_agent_exits_two_with_the_first_error(project, home, tmp_path, m
                  "reason": "usage not reported"}, False, 2),
 ])
 def test_exit_code_reflects_success_stop_reason_and_precedence(session, state, timed_out, expected):
-    meter = local_command.CostCap(FakeAgent(lambda: failed()), 1.0, lambda: None, lambda: False)
+    meter = local_command.CostCap(FakeAgent(lambda: failed()), 1.0, lambda: None, lambda: False, backend="responses")
     for name, value in state.items():
         setattr(meter, name, value)
     assert local_command._verdict(session, meter, interrupted=False, timed_out=timed_out)[0] == expected
@@ -1007,6 +1038,35 @@ def test_in_flight_reservations_keep_concurrent_spend_within_the_cap():
                               "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
 
 
+@pytest.mark.parametrize("backend, usage, admitted", [
+    ("responses", SMALL, 2),  # holds $0.50 per call: two fit under $1.10
+    ("claude", {"input_tokens": 1000, "output_tokens": 100}, 1),  # holds the $0.66 worst case: one fits
+])
+def test_call_reserve_is_the_backend_worst_case_cost(backend, usage, admitted):
+    started, gate = threading.Semaphore(0), threading.Event()
+
+    def slow():
+        started.release()
+        gate.wait(5)
+        return {"status": "succeeded", "result": {}, "session_id": "resp_1", "model": MODEL, "backend": backend,
+                "events": [{"type": "message.completed", "usage": usage}]}
+
+    agent = FakeAgent(slow)
+    meter = local_command.CostCap(agent, 1.1, lambda: None, lambda: False, backend=backend)
+    results = []
+    workers = [threading.Thread(target=lambda: results.append(call(meter))) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for _ in range(admitted):
+        assert started.acquire(timeout=5)
+    assert not started.acquire(timeout=0.2)  # the next call waits for room under the cap
+    gate.set()
+    for worker in workers:
+        worker.join(5)
+    assert [result["status"] for result in results] == ["succeeded"] * 3
+    assert agent.calls == 3
+
+
 def test_time_limit_stops_the_session_with_exit_three(project, home, tmp_path, monkeypatch, capsys):
     custom = {**pinned(default_config(project)), "session_seconds": 3600}
     (project / ".mentat").mkdir()
@@ -1019,7 +1079,7 @@ def test_time_limit_stops_the_session_with_exit_three(project, home, tmp_path, m
         return succeeded(SMALL)
 
     use_agent(monkeypatch, slow)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1, backend="responses")
     out = capsys.readouterr().out
     assert code == 3, out
     assert "Session timed out" in out
@@ -1031,14 +1091,14 @@ def test_ctrl_c_stops_the_session_and_exits_130(project, home, tmp_path, monkeyp
         return failed(SMALL)
 
     use_agent(monkeypatch, interrupt)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
     out = capsys.readouterr().out
     assert code == 130, out
     assert "Session interrupted" in out
 
 
 def test_state_inside_the_repository_is_refused_before_anything_is_created(project, home, capsys):
-    code = local_command.run(project / "state", cost_cap=2.0, seconds=1800)
+    code = local_command.run(project / "state", cost_cap=2.0, seconds=1800, backend="responses")
     err = capsys.readouterr().err
     assert code == 2
     assert err.startswith("mentat: --state must be outside the repository") and err.count("\n") == 1
@@ -1051,7 +1111,7 @@ def test_generated_config_time_limit_exits_three(project, home, tmp_path, monkey
         return succeeded(SMALL)
 
     use_agent(monkeypatch, slow)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1, backend="responses")
     out = capsys.readouterr().out
     assert code == 3, out
     assert "Session timed out" in out
@@ -1077,7 +1137,7 @@ def test_second_ctrl_c_aborts_and_restores_the_previous_handler(project, home, t
     try:
         monkeypatch.setattr(signal, "signal", spy)
         use_agent(monkeypatch, lambda: succeeded(SMALL))
-        local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+        local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
         assert signal.getsignal(signal.SIGINT) is previous
         handler = installed[0]  # the handler the run installed
         assert handler is not previous
@@ -1113,7 +1173,7 @@ def test_local_run_never_calls_gh_or_the_gh_based_diagnostics(project, home, tmp
     monkeypatch.setattr(process, "run", guard(process.run))
     monkeypatch.setattr(subprocess, "run", guard(subprocess.run))
     use_agent(monkeypatch, lambda: succeeded(LARGE))
-    assert local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800) == 3
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800, backend="responses") == 3
     assert attempted == []
     assert "Analyzing " in capsys.readouterr().out
 
@@ -1125,7 +1185,7 @@ def test_secret_like_untracked_files_are_not_sent_and_are_reported(project, home
     (project / "certs" / "server.pem").write_text("pem\n")
     (project / "credentials-prod.json").write_text("{}\n")
     use_agent(monkeypatch, lambda: failed(SMALL))
-    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == 2
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses") == 2
     out = capsys.readouterr().out
     assert "Gap: untracked secret-like file not sent: .env\n" in out
     assert "Gap: untracked secret-like file not sent: certs/server.pem" in out
@@ -1192,7 +1252,7 @@ def test_symlinked_mentat_directory_is_refused_and_the_outside_file_is_untouched
     git(project, "add", ".mentat")
     git(project, "commit", "-qm", "linked config dir")
     use_agent(monkeypatch, lambda: succeeded(SMALL))
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
     assert code == 2 and "must be a real directory" in capsys.readouterr().err
     assert (config.read_bytes(), config.stat().st_mtime_ns) == before
 
@@ -1211,7 +1271,7 @@ def test_case_varied_state_inside_the_repository_is_refused(project, home, capsy
     alias = Path(str(project).swapcase())
     if not alias.exists():
         pytest.skip("case-sensitive file system: no case-varied alias to test")
-    code = local_command.run(alias / "state", cost_cap=2.0, seconds=1800)
+    code = local_command.run(alias / "state", cost_cap=2.0, seconds=1800, backend="responses")
     err = capsys.readouterr().err
     assert code == 2 and "--state must be outside the repository" in err
     assert not (project / "state").exists()
@@ -1242,7 +1302,7 @@ def test_unexpected_errors_print_only_the_exception_type(home, tmp_path, monkeyp
         raise ZeroDivisionError("/private/secret path")
 
     monkeypatch.setattr(local_command, "_analyze", boom)
-    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60) == 2
+    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60, backend="responses") == 2
     assert capsys.readouterr().err == "mentat: unexpected error (ZeroDivisionError)\n"
 
 
@@ -1259,7 +1319,7 @@ def test_partial_failures_print_one_line_and_the_run_still_exits_by_session(caps
 
 def test_genuine_400_after_a_stop_still_counts_as_a_failure():
     error = "OpenAI request failed (400, request req_1): invalid_request_error bad input"
-    meter = local_command.CostCap(FakeAgent(lambda: {**failed(), "error": error}), 10, lambda: None, lambda: True)
+    meter = local_command.CostCap(FakeAgent(lambda: {**failed(), "error": error}), 10, lambda: None, lambda: True, backend="responses")
     call(meter)
     assert meter.failed == 1 and meter.cancelled == 0
     code, message = local_command._verdict("blocked", meter, interrupted=False, timed_out=True)
@@ -1272,7 +1332,7 @@ def test_call_cut_by_the_time_limit_is_not_reported_as_a_model_failure(project, 
         return {**failed(), "error": "operation cancelled", "cancelled": True}
 
     use_agent(monkeypatch, cut_short)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1, backend="responses")
     out, err = capsys.readouterr()
     assert code == 3, out + err
     assert "Session timed out" in out
@@ -1294,7 +1354,7 @@ def test_run_end_clock_decides_the_time_limit_not_the_drain_that_follows(project
     monkeypatch.setattr(local_command, "Coordinator", Recorder)
     monkeypatch.setattr(local_command.CostCap, "drain", late_drain)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=60)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=60, backend="responses")
     out, err = capsys.readouterr()
     assert "Session timed out" not in out, out + err
     assert code == 0, out + err
@@ -1321,7 +1381,7 @@ def test_coordinator_cancel_at_the_session_deadline_is_a_time_limit_not_a_failur
         return {**failed(), "error": "operation cancelled", "cancelled": True}
 
     holder["agent"] = use_agent(monkeypatch, wait_for_cancel)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1, backend="responses")
     out, err = capsys.readouterr()
     assert code == 3, out + err
     assert "Session timed out" in out
@@ -1346,7 +1406,7 @@ def test_session_deadline_without_the_timer_is_a_time_limit_exit(project, home, 
         return succeeded(SMALL)
 
     use_agent(monkeypatch, slow)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1, backend="responses")
     out, err = capsys.readouterr()
     assert code == 3, out + err
     assert "Session timed out" in out
@@ -1359,7 +1419,7 @@ def test_cost_report_is_written_even_when_the_drain_is_interrupted(project, home
     monkeypatch.setattr(local_command.CostCap, "drain", interrupted_drain)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path.resolve() / "state"
-    assert local_command.run(state, cost_cap=2.0, seconds=1800) == 130
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses") == 130
     (run,) = (state / "local").glob("*/runs/*")
     assert "unmetered" in json.loads((run / "cost.json").read_text())
 
@@ -1425,13 +1485,13 @@ def recorded(monkeypatch):
 def test_bare_mentat_runs_the_analysis_with_defaults(home, recorded):
     result = runner.invoke(app, [])
     assert result.exit_code == 0, result.output
-    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, True, "responses")]
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, True, "claude")]
 
 
 def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
     result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "0.5", "--time", "600"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(tmp_path, 0.5, 600, True, "responses")]
+    assert recorded == [(tmp_path, 0.5, 600, True, "claude")]
 
 
 def test_whole_repo_selection_is_removed_from_local_analysis():
@@ -1456,7 +1516,7 @@ def test_scope_inputs_use_captured_regular_committed_files_and_effective_checks(
 def test_scoped_audit_rejects_dirty_checkout_before_agent_calls(project, home, tmp_path, monkeypatch, capsys):
     (project / "app.py").write_text("print('changed')\n")
     monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=tmp_path / "scope.json")
+    code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=tmp_path / "scope.json", backend="responses")
     assert code == 2
     assert "clean committed source checkout" in capsys.readouterr().err
 
@@ -1474,7 +1534,7 @@ def test_scoped_audit_rejects_wrong_source_before_agent_calls(project, home, tmp
         }],
     }))
     monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file)
+    code = local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, backend="responses")
     assert code == 2
     assert "source revision does not match" in capsys.readouterr().err
 
@@ -1496,7 +1556,7 @@ def test_contract_notes_collision_is_rejected_before_agent_calls(project, home, 
         }],
     }))
     monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, backend="responses") == 2
     assert "notes" in capsys.readouterr().err.lower()
 
 
@@ -1529,7 +1589,7 @@ def test_unusable_notes_destination_is_rejected_before_agent_calls(project, home
         }],
     }))
     monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, backend="responses") == 2
     assert "notes_path" in capsys.readouterr().err
 
 
@@ -1553,7 +1613,7 @@ def test_scoped_audit_rejects_contract_changed_by_checkout_filter(project, home,
         }],
     }))
     monkeypatch.setattr(local_command, "ResponsesAgent", lambda: pytest.fail("model initialized"))
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, backend="responses") == 2
     assert "differs from the pinned Git revision" in capsys.readouterr().err
 
 
@@ -1583,7 +1643,7 @@ def test_scoped_audit_writes_incomplete_composition_when_controller_fails(projec
     monkeypatch.setattr(local_command, "Coordinator", FailedCoordinator)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = home / "state"
-    assert local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=scope_file) == 2
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=scope_file, backend="responses") == 2
     assert scopes[0].source == git(project, "rev-parse", "HEAD").strip()
     artifacts = list(state.rglob("composition.json"))
     assert len(artifacts) == 1
@@ -1610,7 +1670,7 @@ def test_scoped_audit_passes_validated_scope_into_real_local_coordinator(project
     }))
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = home / "state"
-    local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=scope_file)
+    local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=scope_file, backend="responses")
     artifacts = list(state.rglob("composition.json"))
     assert len(artifacts) == 1
     result = json.loads(artifacts[0].read_text())
@@ -1623,14 +1683,14 @@ def test_scoped_audit_passes_validated_scope_into_real_local_coordinator(project
 def test_root_flags_apply_to_bare_mentat(home, recorded):
     result = runner.invoke(app, ["--cost-cap", "3", "--time", "120"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120, True, "responses")]
+    assert recorded == [(home / ".local" / "state" / "mentat", 3.0, 120, True, "claude")]
 
 
 def test_no_open_turns_the_browser_off_for_bare_mentat_and_check(home, recorded, tmp_path):
     assert runner.invoke(app, ["--no-open"]).exit_code == 0
     assert runner.invoke(app, ["--state", str(tmp_path), "check", "--no-open"]).exit_code == 0
-    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, False, "responses"),
-                        (tmp_path, 2.0, 1800, False, "responses")]
+    assert recorded == [(home / ".local" / "state" / "mentat", 2.0, 1800, False, "claude"),
+                        (tmp_path, 2.0, 1800, False, "claude")]
 
 
 def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
@@ -1670,7 +1730,7 @@ def test_codex_refuses_an_explicit_cost_cap_before_any_analysis(home, recorded, 
     (["check", "--agent-backend", "codex", "--time", "300"], None, ("codex", None)),
     ([], "codex", ("codex", None)),
     (["--agent-backend", "responses"], "codex", ("responses", 2.0)),
-    (["check"], None, ("responses", 2.0)),
+    (["check"], None, ("claude", 2.0)),
 ])
 def test_agent_backend_selects_the_run_backend(home, recorded, monkeypatch, args, env, expected):
     monkeypatch.delenv("MENTAT_AGENT_BACKEND", raising=False)
@@ -1752,7 +1812,7 @@ def test_capped_run_writes_a_partial_report_without_host_paths(project, home, tm
     use_agent(monkeypatch, lambda: succeeded(LARGE))
     state = tmp_path.resolve() / "state"
 
-    code = local_command.run(state, cost_cap=0.10, seconds=1800)
+    code = local_command.run(state, cost_cap=0.10, seconds=1800, backend="responses")
 
     out, err = capsys.readouterr()
     assert code == 3, out + err
@@ -1780,7 +1840,7 @@ def test_report_is_written_on_interrupt_and_on_unexpected_errors(project, home, 
                                                                  error, code, stop):
     crashing(monkeypatch, error)
 
-    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800) == code
+    assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses") == code
 
     report = report_of(project)
     assert (report["status"], report["stop"]) == ("partial", stop)
@@ -1794,7 +1854,7 @@ def test_projection_failure_leaves_a_partial_report(project, home, tmp_path, mon
         raise ValueError("projection unavailable")
 
     monkeypatch.setattr(local_command, "project", unavailable)
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
 
     report = report_of(project)
     assert (report["status"], report["stop"]) == ("partial", "projection unavailable")
@@ -1807,7 +1867,7 @@ def test_report_write_failure_never_changes_the_exit_code(project, home, tmp_pat
         raise PermissionError(13, "Permission denied", "/Users/example/secret")
 
     monkeypatch.setattr(local_report, "write", denied)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800, backend="responses")
 
     out, err = capsys.readouterr()
     assert code == 3, out + err
@@ -1820,7 +1880,7 @@ def test_intent_answer_to_an_unknown_question_is_a_gap(project, home, tmp_path, 
     (project / ".mentat" / "intent.md").write_text("## Q-0123456789\nYes.\n")
     use_agent(monkeypatch, lambda: succeeded(SMALL))
 
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
 
     report = report_of(project)
     assert {"source": "unknown_answer", "summary": "answer to unknown question Q-0123456789"} in report["gaps"]
@@ -1857,7 +1917,7 @@ def test_a_report_build_error_is_one_warning_and_keeps_the_exit_code(project, ho
         raise ValueError("boom")
 
     monkeypatch.setattr(local_report, "build", broken)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=0.10, seconds=1800, backend="responses")
 
     out, err = capsys.readouterr()
     assert code == 3, out + err
@@ -1876,7 +1936,7 @@ def test_an_owner_answer_is_delivered_consumed_and_recorded_as_sent(project, hom
         return succeeded(SMALL)
 
     use_agent(monkeypatch, behave)
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
 
     report = report_of(project)
     answer_digest = hashlib.sha256(b"yes, email only.").hexdigest()
@@ -1894,7 +1954,7 @@ def test_an_owner_answer_is_a_gap_when_the_session_never_starts(project, home, t
     qid = owner_answer(project, state)
     crashing(monkeypatch, RuntimeError("boom"))
 
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
 
     report = report_of(project)
     assert report["answers_sent"] == []
@@ -1906,7 +1966,7 @@ def test_a_failure_while_reading_owner_answers_still_leaves_a_report(project, ho
         raise RuntimeError("unreadable")
 
     monkeypatch.setattr(local_report, "owner_answers", unreadable)
-    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
 
     assert code == 2
     report = report_of(project)
@@ -1919,14 +1979,14 @@ def test_timeouts_and_os_errors_print_their_class_and_errno_text_never_argv_or_p
         raise subprocess.TimeoutExpired(["git", "-C", "/secret/argv", "status"], 120)
 
     monkeypatch.setattr(local_command, "_analyze", timed_out)
-    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60) == 2
+    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60, backend="responses") == 2
     assert capsys.readouterr().err == "mentat: TimeoutExpired\n"
 
     def denied(*args, **kwargs):
         raise OSError(errno.EACCES, "Permission denied", "/secret/path")
 
     monkeypatch.setattr(local_command, "_analyze", denied)
-    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60) == 2
+    assert local_command.run(tmp_path, cost_cap=2.0, seconds=60, backend="responses") == 2
     assert capsys.readouterr().err == "mentat: PermissionError: Permission denied\n"
 
 
@@ -1948,13 +2008,13 @@ def test_owner_answers_are_sent_again_in_every_run_and_each_run_records_its_own_
     answer_digest = hashlib.sha256(b"yes, email only.").hexdigest()
 
     use_agent(monkeypatch, delivering(state, set()))
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
     first = report_of(project)
     assert first["answers_sent"] == [{"id": qid, "digest": answer_digest}]
     first_dbs = set(state.rglob("state.db"))
 
     use_agent(monkeypatch, delivering(state, first_dbs))
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
 
     second = report_of(project)
     assert second["answers_sent"] == [{"id": qid, "digest": answer_digest}]
@@ -1997,11 +2057,11 @@ def test_a_run_that_never_starts_a_session_keeps_the_questions_so_the_next_run_s
     monkeypatch.setattr(local_command, "project", lambda *args, **kwargs: projection)
     real_coordinator = local_command.Coordinator
     use_agent(monkeypatch, lambda: succeeded(SMALL))
-    local_command.run(state, cost_cap=2.0, seconds=1800)  # run 1 asks the question
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")  # run 1 asks the question
     assert [question["id"] for question in report_of(project)["questions"]] == [qid]
 
     crashing(monkeypatch, RuntimeError("boom"))  # run 2 fails before any session
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
     assert report_of(project)["questions"] == []
     (last,) = state.rglob("last-report.json")
     assert [question["id"] for question in json.loads(last.read_text())["questions"]] == [qid]
@@ -2010,7 +2070,7 @@ def test_a_run_that_never_starts_a_session_keeps_the_questions_so_the_next_run_s
     monkeypatch.setattr(local_command, "Coordinator", real_coordinator)
     before = set(state.rglob("state.db"))
     use_agent(monkeypatch, delivering(state, before))
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
 
     third = report_of(project)
     assert third["answers_sent"] == [{"id": qid, "digest": hashlib.sha256(b"yes, email only.").hexdigest()}]
@@ -2072,7 +2132,7 @@ def test_failed_snapshot_write_preserves_previous_report(project, tmp_path, monk
         return original_write(path, data)
 
     monkeypatch.setattr(Path, "write_bytes", partial_write)
-    assert local_command.run(state, cost_cap=0.1, seconds=60) == 2
+    assert local_command.run(state, cost_cap=0.1, seconds=60, backend="responses") == 2
     assert "No space left on device" in capsys.readouterr().err
     assert agent.calls == 0
     assert report.read_text() == "previous report"
@@ -2143,7 +2203,7 @@ def test_snapshot_report_uses_capture_identity(project, home, tmp_path, monkeypa
         return result
 
     monkeypatch.setattr(local_command, "_snapshot", edit_after_capture)
-    local_command.run(tmp_path / "state", cost_cap=0.1, seconds=60)
+    local_command.run(tmp_path / "state", cost_cap=0.1, seconds=60, backend="responses")
     report = json.loads((project / ".mentat" / "report.json").read_text())
     assert agent.calls
     assert report["repo"]["head"] == head
@@ -2189,7 +2249,7 @@ def test_capture_refusal_preserves_previous_report(project, home, tmp_path, monk
     agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
     monkeypatch.setattr(local_command, "_MAX_CAPTURE_BYTES", 1)
     state = tmp_path / "state"
-    assert local_command.run(state, cost_cap=0.1, seconds=60) == 2
+    assert local_command.run(state, cost_cap=0.1, seconds=60, backend="responses") == 2
     assert report.read_text() == "previous report"
     assert agent.calls == 0
     assert list(state.glob("local/*/runs/*")) == []
@@ -2251,11 +2311,11 @@ def test_unresolved_snapshot_remains_protected_after_new_report(project, home, t
     monkeypatch.setattr(local_command, "Coordinator", UnresolvedFirst)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path / "state"
-    assert local_command.run(state, cost_cap=2, seconds=60) == 0
+    assert local_command.run(state, cost_cap=2, seconds=60, backend="responses") == 0
     cache = next((state / "local").iterdir())
     first = next((cache / "runs").iterdir())
     assert local_retention._metadata(first)["status"] == "active"
-    assert local_command.run(state, cost_cap=2, seconds=60) == 0
+    assert local_command.run(state, cost_cap=2, seconds=60, backend="responses") == 0
     assert local_retention._metadata(first)["status"] == "active"
     assert (first / "repo").is_dir()
     # The first snapshot remains reserved even after it is no longer the latest report.
@@ -2281,7 +2341,7 @@ def test_timed_out_snapshot_remains_reserved(project, home, tmp_path, monkeypatc
     monkeypatch.setattr(local_command.threading, "Timer", ExpiredTimer)
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path / "state"
-    assert local_command.run(state, cost_cap=2, seconds=60) == 3
+    assert local_command.run(state, cost_cap=2, seconds=60, backend="responses") == 3
     run = next(state.glob("local/*/runs/*"))
     assert local_retention._metadata(run)["status"] == "active"
     assert (run / "repo").is_dir()
@@ -2315,7 +2375,7 @@ def test_audits_that_hit_the_time_limit_release_their_reservations(project, home
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path / "state"
     for _ in range(3):  # three reservations fill the 2 GiB budget unless audits settle
-        assert local_command.run(state, cost_cap=2, seconds=60, audit_scope=scope_file) == 3
+        assert local_command.run(state, cost_cap=2, seconds=60, audit_scope=scope_file, backend="responses") == 3
     cache = next((state / "local").iterdir())
     with local_retention.locked(cache):
         fourth = local_retention.admit(cache, "fourth", keep=False, toplevel=project)
@@ -2430,12 +2490,12 @@ def test_omitted_question_remains_recognized_across_fresh_sessions(
     digest = hashlib.sha256(b'yes, email only.').hexdigest()
     if first_delivered:
         use_agent(monkeypatch, delivering(state, set()))
-        local_command.run(state, cost_cap=2.0, seconds=1800)
+        local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
     else:
         with monkeypatch.context() as patched:
             patched.setattr(local_command.Coordinator, '_consume_feedback', lambda self: None)
             use_agent(patched, lambda: succeeded(SMALL))
-            local_command.run(state, cost_cap=2.0, seconds=1800)
+            local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
     first = report_of(project)
     assert first['questions'] == []
     assert bool(replaced) == replace_cache
@@ -2447,7 +2507,7 @@ def test_omitted_question_remains_recognized_across_fresh_sessions(
     before = set(state.rglob('state.db'))
     assert before
     use_agent(monkeypatch, delivering(state, before))
-    local_command.run(state, cost_cap=2.0, seconds=1800)
+    local_command.run(state, cost_cap=2.0, seconds=1800, backend="responses")
     second = report_of(project)
     assert second['questions'] == []
     assert second['answers_sent'] == [{'id': qid, 'digest': digest}]
@@ -2475,14 +2535,14 @@ class RecordingProgress:
 def test_run_id_names_the_run_directory(project, home, tmp_path, monkeypatch):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path.resolve() / "state"
-    local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID)
+    local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID, backend="responses")
     assert [run.name for run in (state / "local").glob("*/runs/*")] == [AUDIT_RUN_ID]
 
 
 def test_without_progress_the_run_id_is_generated_as_before(project, home, tmp_path, monkeypatch):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path.resolve() / "state"
-    local_command.run(state, cost_cap=2.0, seconds=1800, progress=None)
+    local_command.run(state, cost_cap=2.0, seconds=1800, progress=None, backend="responses")
     (run,) = (state / "local").glob("*/runs/*")
     assert re.fullmatch(r"local-\d{8}T\d{6}Z-[0-9a-f]{6}", run.name)
 
@@ -2491,7 +2551,7 @@ def test_without_progress_the_run_id_is_generated_as_before(project, home, tmp_p
 def test_unsafe_run_id_is_refused_before_anything_is_created(project, home, tmp_path, monkeypatch, capsys, run_id):
     agent = use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path.resolve() / "state"
-    code = local_command.run(state, cost_cap=2.0, seconds=1800, run_id=run_id)
+    code = local_command.run(state, cost_cap=2.0, seconds=1800, run_id=run_id, backend="responses")
     assert code == 2
     assert "run_id must be" in capsys.readouterr().err
     assert agent.calls == 0
@@ -2501,11 +2561,11 @@ def test_unsafe_run_id_is_refused_before_anything_is_created(project, home, tmp_
 def test_existing_run_directory_is_refused_and_never_removed(project, home, tmp_path, monkeypatch, capsys):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     state = tmp_path.resolve() / "state"
-    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID) in (0, 3)
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID, backend="responses") in (0, 3)
     (run,) = (state / "local").glob("*/runs/*")
     (run / "marker").write_text("evidence")
     capsys.readouterr()
-    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID) == 2
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, run_id=AUDIT_RUN_ID, backend="responses") == 2
     assert "a run directory with this run_id already exists" in capsys.readouterr().err
     assert (run / "marker").read_text() == "evidence"
 
@@ -2513,7 +2573,7 @@ def test_existing_run_directory_is_refused_and_never_removed(project, home, tmp_
 def test_progress_reports_phases_in_order_and_attaches_once(project, home, tmp_path, monkeypatch):
     use_agent(monkeypatch, lambda: succeeded(SMALL))
     progress = RecordingProgress()
-    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, progress=progress)
+    local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, progress=progress, backend="responses")
     assert progress.events == ["preflight", "snapshot", "session", "attach", "report"]
     ((store, meter),) = progress.attached
     assert isinstance(store, Store)
@@ -2590,7 +2650,7 @@ def test_owner_config_is_the_preflight_and_snapshot_config(project, home, tmp_pa
     state = tmp_path.resolve() / "state"
     owner = local_command.OwnerContext(feedback={}, answers=(), overlay={}, config=json.dumps(custom).encode())
 
-    assert local_command.run(state, cost_cap=2.0, seconds=1800, owner=owner) == 2
+    assert local_command.run(state, cost_cap=2.0, seconds=1800, owner=owner, backend="responses") == 2
     assert preflight == [custom]
     (copy,) = state.rglob("workspace.json")
     assert json.loads(copy.read_text()) == {**custom, "session_seconds": 1800}
@@ -2615,7 +2675,7 @@ def test_an_overlay_that_changes_an_approved_source_fails_the_source_check(proje
     owner = local_command.OwnerContext(feedback={}, answers=(),
                                        overlay={"openspec/specs/cap/spec.md": b"# Changed\n"})
 
-    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, owner=owner) == 2
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=scope_file, owner=owner, backend="responses") == 2
     assert "differs from the pinned Git revision" in capsys.readouterr().err
 
 
@@ -2639,7 +2699,7 @@ def test_owner_feedback_reaches_the_coordinator_as_owner_feedback(project, home,
     owner = local_command.OwnerContext(feedback={"behavior": ("Map app.py to this rule.",)}, answers=(), overlay={})
 
     assert local_command.run(home / "state", cost_cap=2.0, seconds=1800,
-                             audit_scope=approved_scope(project, tmp_path), owner=owner) == 2
+                             audit_scope=approved_scope(project, tmp_path), owner=owner, backend="responses") == 2
     assert captured[0]["owner_feedback"] == {"behavior": ("Map app.py to this rule.",)}
 
 
@@ -2655,7 +2715,7 @@ def test_an_audit_answers_come_from_the_journal_and_intent_md_is_never_read(proj
     owner = local_command.OwnerContext(feedback={}, answers=(entry,), overlay={})
     use_agent(monkeypatch, delivering(state, set()))
 
-    local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=approved_scope(project, tmp_path), owner=owner)
+    local_command.run(state, cost_cap=2.0, seconds=1800, audit_scope=approved_scope(project, tmp_path), owner=owner, backend="responses")
 
     (db,) = state.rglob("state.db")
     with closing(sqlite3.connect(db)) as link:
