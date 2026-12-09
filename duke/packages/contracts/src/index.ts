@@ -239,11 +239,15 @@ const costCapSchema = z.number().min(0.5).max(50);
 // claude and responses take a cost cap; codex does not.
 const costCapBackend = (backend: string) => backend === 'claude' || backend === 'responses';
 const costCapMessage = { message: 'costCap is only valid with the claude and responses backends.' };
+// claude takes at least $1: one call reserves $0.66, its worst case. responses keeps $0.50.
+const claudeCostCapFloor = (value: { backend: string; costCap?: number }) => value.backend !== 'claude' || value.costCap === undefined || value.costCap >= 1;
+const claudeCostCapFloorMessage = { message: 'costCap must be at least 1 for the claude backend.' };
 const auditStartBaseSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, seconds: z.number().int().min(60).max(3600).optional() });
 // Run Again inherits backend and costCap from its parent, so it takes neither.
 export const auditStartParamsSchema = z.union([
   auditStartBaseSchema.extend({ backend: auditBackendSchema, costCap: costCapSchema.optional() }).strict()
-    .refine(value => costCapBackend(value.backend) || value.costCap === undefined, costCapMessage),
+    .refine(value => costCapBackend(value.backend) || value.costCap === undefined, costCapMessage)
+    .refine(claudeCostCapFloor, claudeCostCapFloorMessage),
   auditStartBaseSchema.extend({ againOf: auditIdSchema }).strict(),
 ]);
 export const auditLogParamsSchema = z.object({ auditId: auditIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(65536).optional() }).strict();
@@ -334,7 +338,8 @@ export const s1DecisionPrepareParamsSchema = z.union([
 // M8 cohort runs and evidence bundles. Params are strict, and results are checked as Duke returns them.
 export const cohortImportParamsSchema = z.object({ cohortId: cohortIdSchema, workspaceId: uuidSchema, folder: absolutePathSchema }).strict();
 export const cohortStartParamsSchema = z.object({ cohortId: cohortIdSchema, backend: auditBackendSchema, seconds: z.number().int().min(60).max(3600).optional(), costCap: costCapSchema.optional() }).strict()
-  .refine(value => costCapBackend(value.backend) || value.costCap === undefined, costCapMessage);
+  .refine(value => costCapBackend(value.backend) || value.costCap === undefined, costCapMessage)
+  .refine(claudeCostCapFloor, claudeCostCapFloorMessage);
 export const cohortIdParamsSchema = z.object({ cohortId: cohortIdSchema }).strict();
 export const cohortListParamsSchema = z.object({ workspaceId: uuidSchema }).strict();
 const cohortStatusSchema = z.enum(['imported', 'running', 'stopped', 'finished']);
@@ -463,9 +468,9 @@ export const autonomyEventsSchema = z.object({ events: z.array(autonomyEventSche
 export const autonomyInitParamsSchema = z.object({ repo: absolutePathSchema, mergePolicy: z.enum(['github-protected', 'controller-private']).optional(), trustConfiguredChecks: z.boolean().optional() }).strict();
 export const autonomyInitResultSchema = z.object({ repo: absolutePathSchema, configCommitted: z.boolean(), policy: z.object({ mergePolicy: z.enum(['github-protected', 'controller-private']), autoMerge: z.boolean(), sessionSeconds: z.number().int().min(1), concurrency: z.number().int().min(1), maxAttempts: z.number().int().min(1), reviewRounds: z.number().int().min(0), localChecks: z.array(argvSchema), workerChecks: z.array(argvSchema), sourceChecks: z.array(argvSchema), imageId: imageIdSchema }).strict() }).strict();
 export const autonomyRunParamsSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, backend: auditBackendSchema, seconds: autonomySecondsSchema.optional(), costCap: costCapSchema.optional(), specSurface: specSurfaceSchema.optional() }).strict()
-  .refine(autonomyCostCapRule, costCapMessage);
+  .refine(autonomyCostCapRule, costCapMessage).refine(claudeCostCapFloor, claudeCostCapFloorMessage);
 export const autonomyResumeParamsSchema = z.object({ runId: runIdSchema, repo: absolutePathSchema, sessionId: sessionIdSchema, backend: auditBackendSchema, seconds: autonomySecondsSchema.optional(), costCap: costCapSchema.optional() }).strict()
-  .refine(autonomyCostCapRule, costCapMessage);
+  .refine(autonomyCostCapRule, costCapMessage).refine(claudeCostCapFloor, claudeCostCapFloorMessage);
 export const autonomyRunIdParamsSchema = z.object({ runId: runIdSchema }).strict();
 export const autonomyEventsParamsSchema = z.object({ runId: runIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(1000).optional() }).strict();
 export const autonomyLogParamsSchema = z.object({ runId: runIdSchema, after: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(65536).optional() }).strict();

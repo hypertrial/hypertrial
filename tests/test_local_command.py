@@ -1150,14 +1150,14 @@ def test_second_ctrl_c_aborts_and_restores_the_previous_handler(project, home, t
         real_signal(signal.SIGINT, original)
 
 
-def test_local_run_never_calls_gh_or_the_gh_based_diagnostics(project, home, tmp_path, monkeypatch, capsys):
+def test_local_run_never_calls_gh(project, home, tmp_path, monkeypatch, capsys):
     from mentat import autonomy_runtime, process
 
     attempted = []
 
     def forbidden(*args, **kwargs):
         attempted.append("runtime helper")
-        raise AssertionError("gh-based diagnostics must not run on the local path")
+        raise AssertionError("gh must not run on the local path")
 
     def guard(real):
         def check(argv, *args, **kwargs):
@@ -1169,7 +1169,6 @@ def test_local_run_never_calls_gh_or_the_gh_based_diagnostics(project, home, tmp
 
     monkeypatch.setattr(autonomy_runtime, "gh", forbidden)
     monkeypatch.setattr(autonomy_runtime, "_gh", forbidden)
-    monkeypatch.setattr(autonomy_runtime, "diagnostics", forbidden)
     monkeypatch.setattr(process, "run", guard(process.run))
     monkeypatch.setattr(subprocess, "run", guard(subprocess.run))
     use_agent(monkeypatch, lambda: succeeded(LARGE))
@@ -1489,9 +1488,9 @@ def test_bare_mentat_runs_the_analysis_with_defaults(home, recorded):
 
 
 def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
-    result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "0.5", "--time", "600"])
+    result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "1.5", "--time", "600"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(tmp_path, 0.5, 600, True, "claude")]
+    assert recorded == [(tmp_path, 1.5, 600, True, "claude")]
 
 
 def test_whole_repo_selection_is_removed_from_local_analysis():

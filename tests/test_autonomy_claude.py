@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -109,6 +110,7 @@ def clean_env(monkeypatch, tmp_path):
                  "ANTHROPIC_PROFILE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(autonomy_claude, "_status_cache", None)
 
 
 @pytest.fixture
@@ -276,11 +278,12 @@ def test_stream_ending_before_message_delta_is_flagged_usage_unknown(fake_messag
     assert artifacts(tmp_path) == []
 
 
-def test_stream_ending_before_message_start_fails_without_a_message(fake_messages, fake_ant, tmp_path):
+def test_stream_ending_before_message_start_fails_billed_unknown_without_a_message(fake_messages, fake_ant, tmp_path):
     fake_messages.reply(b"")
     result = run(tmp_path)
     assert result["status"] == "failed" and result["error"] == "stream ended before message_start"
-    assert "usage_unknown" not in result and "cancelled" not in result and artifacts(tmp_path) == []
+    assert result["usage_unknown"] is True and result["usage"] is None
+    assert "cancelled" not in result and artifacts(tmp_path) == []
 
 
 def test_answer_over_output_limit_fails(fake_messages, fake_ant, tmp_path):
@@ -303,6 +306,7 @@ def test_billing_error_is_not_retried(fake_messages, fake_ant, tmp_path):
     result = run(tmp_path)
     assert result["status"] == "failed" and "credit balance is too low" in result["error"]
     assert len(fake_messages.requests) == 1
+    assert "usage_unknown" not in result  # a 400 at the request start is not billed
 
 
 def test_error_text_is_redacted_and_cut_to_500_characters(fake_messages, fake_ant, tmp_path):
@@ -328,8 +332,9 @@ def test_cancel_mid_stream_closes_the_open_stream(fake_messages, fake_ant, tmp_p
     worker.join(15)
     assert not worker.is_alive()
     assert outcome["status"] == "failed" and outcome.get("cancelled") is True, outcome
-    # Billed (usage kept, flagged unknown) exactly when message_start arrived before the cut.
-    assert bool(outcome.get("usage_unknown")) == (outcome.get("usage") is not None)
+    # The request was sent, so the call is billed unknown. Usage is kept only if the client read message_start before the cut.
+    assert outcome["usage_unknown"] is True
+    assert outcome["usage"] is None or outcome["usage"]["input_tokens"] == 3
     assert artifacts(tmp_path) == []
 
 
@@ -419,10 +424,33 @@ def test_failure_after_message_start_is_billed_unknown_with_partial_usage(fake_m
     assert len(fake_messages.requests) == 1 and artifacts(tmp_path) == []
 
 
-def test_failure_before_message_start_is_not_billed_unknown(fake_messages, fake_ant, tmp_path):
+def test_failure_after_the_request_was_sent_is_billed_unknown_even_before_message_start(fake_messages, fake_ant, tmp_path):
     fake_messages.reply(b"event: content_block_start\ndata: {not json\n\n")
     result = run(tmp_path)
-    assert result["status"] == "failed" and "usage_unknown" not in result and result["usage"] is None
+    assert result["status"] == "failed" and result["usage_unknown"] is True and result["usage"] is None
+
+
+def test_a_later_attempt_that_is_sent_and_fails_is_billed_unknown(fake_messages, fake_ant, tmp_path):
+    fake_messages.reply(error_body("overloaded_error", "busy"), 529, {"retry-after": "0.01"})
+    fake_messages.reply(b"event: content_block_start\ndata: {not json\n\n")
+    result = run(tmp_path)
+    assert result["status"] == "failed" and result["usage_unknown"] is True
+    assert len(fake_messages.requests) == 2 and artifacts(tmp_path) == []
+
+
+def test_the_ant_call_waits_no_longer_than_the_remaining_deadline(fake_messages, fake_ant, tmp_path, monkeypatch):
+    waits = []
+    real_run = subprocess.run
+
+    def spy(argv, **kwargs):
+        if "print-credentials" in argv:
+            waits.append(kwargs["timeout"])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(autonomy_claude.subprocess, "run", spy)
+    fake_messages.reply(message_stream())
+    assert run(tmp_path, timeout=5)["status"] == "succeeded"
+    assert waits and all(0 < wait <= 5 for wait in waits)
 
 
 def test_signed_in_when_credentials_block_has_an_active_row(fake_ant, ant_status):
@@ -465,5 +493,33 @@ def test_claude_status_never_raises(fake_ant, monkeypatch):
 def test_status_child_environment_has_no_api_keys(fake_ant, ant_status, monkeypatch):
     # The fake ant exits 3 and prints nothing when a credential variable reaches it.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-reach-ant")
+    ant_status("Credentials\n  (active) * Profile (user_oauth)\n")
+    assert autonomy_claude.claude_status()["signedIn"] is True
+
+
+def test_custom_headers_in_the_environment_replace_the_authorization_header_as_documented(fake_messages, fake_ant, tmp_path,
+                                                                                         monkeypatch):
+    # Documented in _send: the SDK merges ANTHROPIC_CUSTOM_HEADERS over the bearer token. The token is still sent only
+    # in this one header to the configured host.
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Authorization: x")
+    fake_messages.reply(message_stream())
+    run(tmp_path)
+    headers = fake_messages.requests[0]["headers"]
+    assert headers["authorization"] == "x"
+    assert not any(ANT_TOKEN in value for value in headers.values())
+
+
+def test_status_is_cached_for_a_minute_until_forgotten(fake_ant, ant_status):
+    ant_status("Credentials\n  (profile \"default\" not configured, run ant auth login)\n")
+    assert autonomy_claude.claude_status()["signedIn"] is False
+    ant_status("Credentials\n  (active) * Profile (user_oauth)\n")
+    assert autonomy_claude.claude_status()["signedIn"] is False  # served from the cache
+    autonomy_claude.forget_claude_status()
+    assert autonomy_claude.claude_status()["signedIn"] is True
+
+
+def test_status_is_checked_again_after_a_minute(fake_ant, ant_status, monkeypatch):
+    stale = {"installed": True, "signedIn": False, "model": MODEL, "detail": "old"}
+    monkeypatch.setattr(autonomy_claude, "_status_cache", (time.monotonic() - 61, stale))
     ant_status("Credentials\n  (active) * Profile (user_oauth)\n")
     assert autonomy_claude.claude_status()["signedIn"] is True

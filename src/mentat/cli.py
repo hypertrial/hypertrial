@@ -185,6 +185,8 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
         raise typer.BadParameter(str(exc)) from exc
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
+    if backend == "claude" and cost_cap < 1:
+        raise typer.BadParameter("--cost-cap must be at least 1 for --agent-backend claude; one call reserves up to $0.66")
     with queue_turn("audit", "mentat check", evidence.resolve_state(ctx.obj["state"]), os.getcwd()):
         return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
                                  open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
@@ -1074,7 +1076,7 @@ def audit_start(
                        typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: AuditTime = 1800,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend claude or responses.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the audit's exit code.")] = False,
     output_json: JsonOutput = False,
 ) -> None:
@@ -1254,7 +1256,7 @@ def autonomy_run(
                        typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: Annotated[int, typer.Option("--time", help="Time limit in seconds, 60 to 7200.")] = 3600,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend claude or responses.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     spec_surface: Annotated[str | None,
                             typer.Option(help="Repo-relative tracked path of a spec surface to review without agent file edits.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the run's exit code.")] = False,
@@ -1274,7 +1276,7 @@ def autonomy_resume(
                        typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: Annotated[int, typer.Option("--time", help="Time limit in seconds, 60 to 7200.")] = 3600,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend claude or responses.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the run's exit code.")] = False,
     output_json: JsonOutput = False,
 ) -> None:
@@ -1373,7 +1375,7 @@ def cohort_start(
                        typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: AuditTime = 1800,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend claude or responses.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Follow each case in order. Exit 0 when finished, 1 when stopped, 2 on error.")] = False,
     output_json: JsonOutput = False,
 ) -> None:

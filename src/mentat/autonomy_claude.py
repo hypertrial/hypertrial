@@ -65,11 +65,11 @@ def _ant_env() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if name not in _CREDENTIAL_ENV}
 
 
-def _access_token() -> str:
-    """Return a fresh sign-in access token from `ant`."""
+def _access_token(timeout: float) -> str:
+    """Return a fresh sign-in access token from `ant`, waiting at most timeout seconds."""
     try:
         proc = subprocess.run(["ant", "auth", "print-credentials", "--access-token"], env=_ant_env(), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=_ANT_TIMEOUT_SECONDS, check=False)
+                              capture_output=True, text=True, timeout=timeout, check=False)
     except FileNotFoundError as exc:
         raise ValueError("Claude sign-in: the ant CLI was not found on PATH") from exc
     except subprocess.TimeoutExpired as exc:
@@ -95,7 +95,26 @@ def _signed_in(status_output: str) -> bool:
     return False
 
 
+_STATUS_SECONDS = 60.0  # system.status is polled, and each check runs ant twice
+_status_cache: tuple[float, dict] | None = None
+
+
 def claude_status() -> dict:
+    """Report whether Claude is ready, from a check at most _STATUS_SECONDS old."""
+    global _status_cache
+    now = time.monotonic()
+    if _status_cache is None or now - _status_cache[0] >= _STATUS_SECONDS:
+        _status_cache = (now, _check_status())
+    return _status_cache[1]
+
+
+def forget_claude_status() -> None:
+    """Drop the cached check, so the next claude_status() asks ant again."""
+    global _status_cache
+    _status_cache = None
+
+
+def _check_status() -> dict:
     """Report whether `ant` is installed and signed in for the Claude backend; never raises."""
     status = {"installed": False, "signedIn": False, "model": MODEL, "detail": "ant is not installed"}
     try:
@@ -198,7 +217,10 @@ class ClaudeAgent:
         try:
             if self._cancelled.is_set():
                 raise _Cancelled("operation cancelled")
-            token = _access_token()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Claude request timed out")
+            token = _access_token(min(_ANT_TIMEOUT_SECONDS, remaining))
             message, request_id = self._send(token, payload["prompt"], deadline, state)
             usage = message.usage.model_dump(mode="json")
             try:  # billed, but not at the pinned model or with a usage that can be priced: never price it as Haiku 5.5
@@ -231,9 +253,10 @@ class ClaudeAgent:
             # A final message received before the failure is billed; its usage is kept for metering.
             failure = {"status": "failed", "error": _redact(str(exc), token), "events": [], "session_id": None,
                        "model": MODEL, "backend": "claude", "usage": usage}
-            if usage is None and state.get("started"):  # message_start arrived: billed, with no final message to price
-                failure["usage"] = _partial_usage(state["stream"])
+            if usage is None and state.get("sent"):  # the request was sent: billed unless proven otherwise, with no final message to price
                 failure["usage_unknown"] = True
+                if state.get("started"):  # message_start arrived: its partial usage is billed
+                    failure["usage"] = _partial_usage(state["stream"])
             if cancelled:
                 failure["cancelled"] = True
             if isinstance(exc, _Unmetered):
@@ -241,7 +264,7 @@ class ClaudeAgent:
             return failure
 
     def _send(self, token: str, prompt: str, deadline: float, state: dict[str, Any]) -> tuple[anthropic.types.Message, str | None]:
-        # shortcut: the SDK still reads ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_LOG and ANTHROPIC_WEBHOOK_SIGNING_KEY from the environment, upgrade if untrusted values can reach it.
+        # shortcut: the SDK still reads ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_LOG and ANTHROPIC_WEBHOOK_SIGNING_KEY from the environment; an Authorization line in ANTHROPIC_CUSTOM_HEADERS replaces the bearer token, so the API rejects the call (the token stays in that one header, sent only to the configured host). Upgrade by passing extra_headers per request if that variable can come from untrusted input.
         # Explicit auth_token and base_url stop the SDK reading ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL.
         # max_retries=0: the SDK would sleep through an uncapped retry-after outside cancel_all, so _send retries itself.
         with anthropic.Anthropic(auth_token=token, base_url=_BASE_URL, max_retries=0) as client:
@@ -269,7 +292,7 @@ class ClaudeAgent:
             thinking={"type": "adaptive"},
             output_config={"effort": _EFFORT, "format": {"type": "json_schema", "schema": _API_SCHEMA}},
         ) as stream:
-            state["stream"] = stream
+            state.update(stream=stream, sent=True)  # entering the stream sent the request
             with self._lock:
                 self._streams.add(stream)
             try:

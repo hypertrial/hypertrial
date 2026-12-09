@@ -431,8 +431,12 @@ class CostCap:
         self._cap_units = None if self._codex else Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
         self._spent_units = 0  # billing units on Responses; total tokens on Codex
-        reserve = _CLAUDE_CALL_RESERVE_UNITS if backend == "claude" else _RESPONSES_CALL_RESERVE_UNITS
-        self._reserve_units = 0 if self._cap_units is None else min(reserve, self._cap_units)  # held per in-flight call
+        if self._cap_units is None:
+            self._reserve_units = 0  # held per in-flight call: none on Codex
+        elif backend == "claude":  # never clamped: the claude cap floor admits the worst case
+            self._reserve_units = _CLAUDE_CALL_RESERVE_UNITS
+        else:
+            self._reserve_units = min(_RESPONSES_CALL_RESERVE_UNITS, self._cap_units)
         self._reserved_units = 0  # the reservations of in-flight calls, released when they settle
         self.calls = 0
         self.succeeded = 0
@@ -452,7 +456,7 @@ class CostCap:
 
     def _refused(self, error: str) -> dict:
         return {"status": "failed", "error": error, "events": [], "session_id": None,
-                "model": MODEL, "backend": self.backend}
+                "model": CLAUDE_MODEL if self.backend == "claude" else MODEL, "backend": self.backend}
 
     def _fits(self) -> bool:
         """Whether a call's reservation fits under the cap beside settled spend and the other in-flight reservations."""
@@ -479,8 +483,11 @@ class CostCap:
         except Exception:
             self._settle(0, "agent call raised", None)
             raise
-        if result.get("usage_unknown"):
-            cost, reason = 0, "usage unknown"
+        if result.get("usage_unknown"):  # billed but unreadable: settles at the worst case, so the cap still holds
+            cost = self._reserve_units
+            # A call cut short by our own stop ends the run as that stop; it is not an unmetered call.
+            cancelled = result.get("cancelled") is True and self._stopping()
+            reason = None if cancelled else "usage unknown"
         else:
             try:
                 cost, reason = (_tokens(result) if self._codex else _billed(result, self.backend)), None
@@ -493,7 +500,7 @@ class CostCap:
             return {**result, "error": _shown(result.get("error", ""))}
         return result
 
-    def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
+    def _settle(self, cost: int | Fraction, reason: str | None, result: dict | None) -> None:
         with self._idle:
             self.in_flight -= 1
             self._reserved_units -= self._reserve_units
@@ -562,7 +569,6 @@ def _tokens(result: dict) -> int:
 
 def _billed(result: dict, backend: str) -> int:
     """Cost in billing units, priced at the backend's rates; a succeeded call without usage raises ValueError."""
-    # shortcut: a request sent and cancelled before any response is metered at $0; flagging it would turn every normal cap or timeout stop into exit 2, so upgrade only if the API reports billed cancelled requests.
     price = pricing.claude_units if backend == "claude" else pricing.units
     usages = [event.get("usage") for event in result.get("events", [])]
     if result.get("usage") is not None:  # a billed response whose call failed afterwards
