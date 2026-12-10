@@ -1542,7 +1542,7 @@ class Coordinator:
                 for surface in fas["surfaces"]:
                     if (surface["path"] not in allowed_paths and surface["status"] == "mapped"
                             and old_surfaces.get(surface["path"]) != surface):
-                        raise ValueError("scoped Audit cannot map an undeclared source surface")
+                        raise ValueError(f"scoped Audit cannot map an undeclared source surface: {surface['path']}")
             old_requirements = {item["id"]: item for item in (prior or {}).get("requirements", [])}
             new_requirements = {item["id"]: item for item in fas["requirements"]}
 
@@ -2652,6 +2652,11 @@ class Coordinator:
             if self.audit_scope is not None:
                 common += ("The obligation source paths in SOURCE_CONTEXT_JSON.audit_scope are read-only. "
                            "Record new observations in a separate editable OpenSpec document.\n")
+                if self.audit_selection == "scoped":  # the boundary the validator enforces at the commit check
+                    common += ("Map a surface (status mapped) only for a path listed in "
+                               "SOURCE_CONTEXT_JSON.audit_scope.components[].paths. Leave every other path, including "
+                               f"the OpenSpec notes document, {CONFIG_PATH} and {FAS_PATH}, unmapped; the controller "
+                               "records unmapped files as unexamined.\n")
                 if getattr(self.audit_scope, "notes_path", None) is not None:
                     common += (f"Write all OpenSpec observations only to {self.audit_scope.notes_path}. "
                                "Keep other OpenSpec documents unchanged. On successful mapping batches, "

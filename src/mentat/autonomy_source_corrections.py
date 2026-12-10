@@ -14,8 +14,9 @@ def validate_result(result: dict, scope: dict, inventory_paths: set[str]) -> dic
     summary, findings = result.get("summary"), result.get("findings")
     if not isinstance(summary, str) or not isinstance(findings, list):
         raise ValueError("invalid final source findings")
-    if len(json.dumps({"summary": summary, "findings": findings}, ensure_ascii=True).encode()) > 4096:
-        raise ValueError("final source findings exceed 4096 bytes")
+    size = len(json.dumps({"summary": summary, "findings": findings}, ensure_ascii=True).encode())
+    if size > 4096:
+        raise ValueError(f"final source findings exceed 4096 bytes ({size})")
     def unique(pairs: list[tuple[str, object]]) -> dict:
         result = {}
         for key, value in pairs:

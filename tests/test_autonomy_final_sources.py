@@ -293,40 +293,6 @@ def test_plan_citation_prefers_actual_filename_over_line_anchor():
     assert [row['path'] for row in plan['obligations']] == ['literal.py#L1']
 
 
-@pytest.mark.parametrize('fault', ['oversized', 'dependency', 'invalid_summary', 'missing_findings'])
-def test_final_source_findings_fail_closed(fault):
-    from mentat.autonomy_final_review import validate_findings
-
-    summary = {'findings': 'The implementation matches the cited scope.',
-               'unresolved_dependencies': []}
-    result = {'decision': 'accept', 'summary': json.dumps(summary),
-              'findings': [{'summary': 'Scope and assumptions reviewed.'}],
-              'requirements': [], 'claims': [], 'verification_requests': [], 'defects': [], 'changes': []}
-    if fault == 'oversized':
-        result['findings'][0]['summary'] = 'x' * 4097
-    elif fault == 'dependency':
-        summary['unresolved_dependencies'] = ['Inspect external caller before acceptance']
-        result['summary'] = json.dumps(summary)
-    elif fault == 'invalid_summary':
-        result['summary'] = 'unstructured acceptance'
-    else:
-        del result['findings']
-    with pytest.raises(ValueError):
-        validate_findings(result)
-
-
-def test_final_source_findings_remain_complete():
-    from mentat.autonomy_final_review import validate_findings
-
-    summary = {'findings': 'Inspected both caller and declared precondition.',
-               'unresolved_dependencies': []}
-    findings = [{'summary': 'Exact caller scope', 'detail': 'Concrete source evidence'}]
-    result = {'decision': 'accept', 'summary': json.dumps(summary), 'findings': findings,
-              'requirements': [], 'claims': [], 'verification_requests': [], 'defects': [], 'changes': []}
-    assert validate_findings(result) == summary
-    assert result['findings'] == findings
-
-
 def test_controller_module_stays_within_required_source_limit():
     # The controller refuses required source files above 240000 bytes, so autonomy.py itself must stay under it.
     import mentat.autonomy as autonomy
@@ -522,19 +488,19 @@ def test_private_manifest_rejects_changed_binding(private_input, field):
 @pytest.mark.parametrize('field', ['requirements', 'claims', 'verification_requests', 'defects', 'changes'])
 @pytest.mark.parametrize('fault', ['missing', 'wrong_type', 'nonempty'])
 def test_accepted_source_result_requires_empty_unsupported_fields(field, fault):
-    from mentat.autonomy_final_review import validate_findings
+    from test_autonomy_source_corrections import _review_result, _source_review_scope
 
-    result = {'decision': 'accept', 'summary': json.dumps({
-        'findings': 'Reviewed source scope.', 'unresolved_dependencies': []}), 'findings': [],
-        'requirements': [], 'claims': [], 'verification_requests': [], 'defects': [], 'changes': []}
+    from mentat.autonomy_source_corrections import validate_result
+
+    result = _review_result(decision='accept', corrections=[])
     if fault == 'missing':
         del result[field]
     elif fault == 'wrong_type':
         result[field] = None
     else:
         result[field] = [{'summary': 'Unprocessed concern'}]
-    with pytest.raises(ValueError):
-        validate_findings(result)
+    with pytest.raises(ValueError, match='unsupported output fields'):
+        validate_result(result, _source_review_scope(), {'src.py'})
 
 
 def test_accepted_source_defect_never_reaches_aggregate_or_publication(tmp_path):

@@ -736,7 +736,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         raise
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
-    agent = CodexAgent() if backend == "codex" else ClaudeAgent() if backend == "claude" else ResponsesAgent()
+    agent = CodexAgent() if backend == "codex" else ClaudeAgent("high") if backend == "claude" else ResponsesAgent()
     meter = CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
     timed_out = threading.Event()
     interrupted = threading.Event()
