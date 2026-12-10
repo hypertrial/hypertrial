@@ -94,7 +94,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
  const step: AuditStep | undefined = needs?.audit[project.id];
  const active = tasks.filter(item => !item.archived);
  const archived = tasks.filter(item => item.archived);
- const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small><span className="console-task-links"><Link to={pageHref('assurance', item.id)}>Checks</Link><Link to={pageHref('changes', item.id)}>Changes</Link></span></li>;
+ const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small><span className="console-task-links"><Link to={pageHref('assurance', item.id)} aria-label={`Checks: ${item.title}`}>Checks</Link><Link to={pageHref('changes', item.id)} aria-label={`Changes: ${item.title}`}>Changes</Link></span></li>;
 
  return <div className="project-console" ref={scroller} onScroll={event => savedScroll.current.set(scrollKey, event.currentTarget.scrollTop)}>
   <header className="console-header">
@@ -106,7 +106,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
     <h1>{project.name}</h1>
     {needsFailed && <p className="project-status" role="status">Couldn’t load what needs you. <button className="button ghost" onClick={retryNeeds}>Retry</button></p>}
     {needing ? <p className="project-status">{needing.title}<Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId)} aria-label={`${needing.action}: ${needing.title}`}>{needing.action}</Link></p>
-     : needs && !needsFailed && <p className="project-status">{unavailable ? 'Some of this project’s state could not be read.' : 'Nothing needs you here.'}</p>}
+     : needs && !needsFailed && <p className="project-status">{unavailable ? 'Some of this project’s state could not be read.' : step ? 'Nothing needs you here.' : 'Checking…'}</p>}
     <details className="console-disclosure">
      <summary>Details</summary>
      <dl className="review-scope">

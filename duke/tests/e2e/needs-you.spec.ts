@@ -88,7 +88,7 @@ test('a failed read on the project page says what could not be read, and Retry r
   let reads = 0;
   await page.route('**/api/v1/needs', route => {
     reads++;
-    return reads <= 2 ? route.fulfill({ status: 500, json: { error: 'Needs unavailable' } }) : route.fulfill({ json: { items: [], audit: {}, unavailable: [] } });
+    return reads <= 2 ? route.fulfill({ status: 500, json: { error: 'Needs unavailable' } }) : route.fulfill({ json: { items: [], audit: { p1: 'copy' }, unavailable: [] } });
   });
   await page.goto('/projects/p1');
   await expect(page.locator('.project-status')).toContainText('Couldn’t load what needs you.');
@@ -132,6 +132,6 @@ test('the project page names its first item and action, marks the audit step in 
   await expect(steps.getByRole('link', { name: 'Run Audit', exact: true })).toHaveAttribute('aria-current', 'step');
   await expect(steps.locator('[aria-current="step"]')).toHaveCount(1);
   await expect(page.getByRole('link', { name: 'Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=operations&task=t1');
-  await expect(page.getByRole('link', { name: 'Checks', exact: true })).toHaveAttribute('href', '/projects/p1?view=assurance&task=t1');
-  await expect(page.getByRole('link', { name: 'Changes', exact: true })).toHaveAttribute('href', '/projects/p1?view=changes&task=t1');
+  await expect(page.getByRole('link', { name: 'Checks: Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=assurance&task=t1');
+  await expect(page.getByRole('link', { name: 'Changes: Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=changes&task=t1');
 });

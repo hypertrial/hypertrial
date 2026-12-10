@@ -72,7 +72,7 @@ function example(index: number) {
  };
  // Same wording as the server's needs.ts for the items these scenarios raise.
  const needs: NeedsList = {items: [], audit: {archive: 'approve'}, unavailable: []};
- if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before candidates are verified.', action:'Review', view:'contract'});
+ if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before changes are verified.', action:'Review', view:'contract'});
  if (canReviewAcceptance(task)) needs.items.push({id:'accept-change:'+task.id, kind:'accept-change', projectId:project.id, taskId:task.id, title:task.title+' is ready to accept', detail:'Independent checks are complete. Review what they cover before accepting.', action:'Review', view:'assurance'});
  if (index === 4) needs.items.push({id:'checks-failed:'+task.id, kind:'checks-failed', projectId:project.id, taskId:task.id, title:task.title+' has failed checks', detail:'At least one check reports a violation.', action:'Inspect', view:'assurance'});
  return {data, connected:!disconnected, needs, fixture:{detail, requirements, evidence}};

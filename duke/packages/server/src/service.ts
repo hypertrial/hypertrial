@@ -71,7 +71,7 @@ export class DukeService {
   private claude: typeof ClaudeClient;
   private mentatBin: string;
   private systemCache?: { at: number; value: Promise<SystemStatus> };
-  private needsRead?: { at: number; result: Promise<NeedsList> };
+  private needsRead?: Promise<NeedsList>;
   private systemLast?: SystemStatus; private systemError?: string;
   private readonly readinessProcesses = new Set<ChildProcess>();
   private active = new Map<string, CodexClient | ClaudeClient>();
@@ -175,7 +175,7 @@ export class DukeService {
       .all(kind, prefix + ':%') as {value: string}[];
     return rows.map(row => JSON.parse(row.value) as T);
   }
-  private changed() { if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
+  private changed() { this.needsRead = undefined; if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
   subscribe(listener: (revision: number) => void) { this.listeners.add(listener); listener(this.revision); return () => this.listeners.delete(listener); }
   subscribeRun(listener: (name: 'audit' | 'queue' | 'autonomy', params: AuditUpdated | QueueList | AutonomyUpdate) => void) { this.runListeners.add(listener); return () => this.runListeners.delete(listener); }
   private publishRun(name: 'audit' | 'queue' | 'autonomy', params: AuditUpdated | QueueList | AutonomyUpdate) { if (!this.closed) for (const listener of this.runListeners) listener(name, params); }
@@ -517,14 +517,11 @@ export class DukeService {
     catch (error) { return { ready: false, detail: (error as Error).message }; }
   }
   // Needs you: Duke reads each project's state and Mentat's records, then names who is next. Duke decides nothing here.
-  // Concurrent and immediately repeated reads share one gathering, so the queries and the SSE resync cost one read.
+  // Concurrent reads share one gathering. A finished one is never reused, and a change drops it, so a handled item does not linger.
   needs(): Promise<NeedsList> {
-    if (this.needsRead && Date.now() - this.needsRead.at < 2000) return this.needsRead.result;
-    const result = this.gatherNeeds();
-    this.needsRead = { at: Date.now(), result };
-    // A failed gathering is not reused, so the next read tries again.
-    result.catch(() => { if (this.needsRead?.result === result) this.needsRead = undefined; });
-    return result;
+    if (this.needsRead) return this.needsRead;
+    const read: Promise<NeedsList> = this.gatherNeeds().finally(() => { if (this.needsRead === read) this.needsRead = undefined; });
+    return this.needsRead = read;
   }
   private async gatherNeeds(): Promise<NeedsList> {
     await this.inspectRuntime();
@@ -533,7 +530,9 @@ export class DukeService {
     const projects = this.all<Project>('project'), tasks = this.all<Task>('task').map(withBackend);
     // Maps each workspace and audit to its project, so decisions on them can name the project.
     const owner = new Map<string, string>();
-    const reads = Object.fromEntries(await Promise.all(projects.map(async project => [project.id, await this.projectNeeds(project, owner)] as const)));
+    // One project at a time: the bridge answers serially, so reading in parallel would let one slow project time out all the others.
+    const reads: Record<string, ProjectReads> = {};
+    for (const project of projects) reads[project.id] = await this.projectNeeds(project, owner);
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const taskProject = new Map(tasks.map(task => [task.id, task.projectId] as const));
     const unknownDecisions = this.all<DecisionAttempt>('decision').filter(attempt => attempt.outcome === 'unknown' && !this.committing.has(attempt.requestId)).map(attempt => {
