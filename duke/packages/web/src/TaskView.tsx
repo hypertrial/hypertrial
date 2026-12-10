@@ -406,4 +406,3 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     </>}
   </Dialog>;
 }
-
