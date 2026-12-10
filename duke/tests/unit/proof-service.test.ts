@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
@@ -39,7 +40,7 @@ class Bridge extends EventEmitter {
 function setup() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-proof-'))); dirs.push(dir);
   const bridge = new Bridge();
-  const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge });
+  const s = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge });
   services.push(s);
   s.put('project', projectId, { id: projectId, name: 'application', path: repo, branch: 'main', baseRevision: base, createdAt: '2026-12-08T09:00:00+00:00', contract: { status: 'approved', digest, claims: [] } });
   return { s, bridge, dir };
