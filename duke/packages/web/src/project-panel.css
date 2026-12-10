@@ -235,7 +235,6 @@
   .app-shell .sidebar .main-nav { margin: 0 0 8px; }
   .app-shell .sidebar .side-section { margin: 0; padding-top: 8px; }
   .app-shell .topbar { gap: 2px 8px; padding-block: 4px; min-height: 0; }
-  .app-shell .topbar .panel-readiness { gap: 2px 8px; flex-wrap: wrap; }
   .console-nav a { min-height: 35px; }
   .console-nav svg { display: none; }
   .project-console:has(.console-baseline) :is(.console-candidate, .console-provenance, .console-action) { display: none; }
@@ -258,14 +257,6 @@
 }
 @media (max-width: 450px) {
   .autonomy-summary { grid-template-columns: minmax(0, 1fr); }
-}
-@media (max-width: 720px), (max-height: 600px) {
-  .flight-inspector { overflow: auto; }
-  .flight-inspector .task-page { min-height: auto; }
-  .flight-inspector .task-header { flex: none; }
-  .flight-inspector .task-header h1, .flight-inspector .task-header .subtle { overflow-wrap: anywhere; }
-  .flight-inspector .tabs { flex-wrap: wrap; gap: 0 10px; }
-  .flight-inspector .detail-scroll { flex: none; overflow: visible; }
 }
 @container contract-signals (width < 41rem) {
   .contract-matrix { grid-template-columns: minmax(0, 1fr); }

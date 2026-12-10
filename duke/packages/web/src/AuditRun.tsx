@@ -162,8 +162,8 @@ export function RunSettings({ value, onChange, limits, keySet, keyError, claudeS
         {choice.label}
       </label>)}
     </fieldset>
-    {!claudeSignedIn && <p className="audit-hint">The Claude backend needs a sign-in. <Link to="/setup">Sign In to Claude in Setup</Link></p>}
-    {!keySet && <p className="audit-hint">{keyError ? 'The OpenAI API Key backend cannot read its key. Unlock your login keychain, then select Check Again.' : 'The OpenAI API Key backend needs a saved key.'} <Link to="/setup">Set the Key in Setup</Link></p>}
+    {!claudeSignedIn && <p className="audit-hint">The Claude backend needs a sign-in. <Link to="/settings">Sign In to Claude in Setup</Link></p>}
+    {!keySet && <p className="audit-hint">{keyError ? 'The OpenAI API Key backend cannot read its key. Unlock your login keychain, then select Check Again.' : 'The OpenAI API Key backend needs a saved key.'} <Link to="/settings">Set the Key in Setup</Link></p>}
     <label htmlFor={id}>Time Limit</label>
     <select id={id} value={value.seconds} disabled={disabled} onChange={event => onChange({ ...value, seconds: Number(event.target.value) })}>
       {limits.map(limit => <option key={limit.seconds} value={limit.seconds}>{limit.label}</option>)}

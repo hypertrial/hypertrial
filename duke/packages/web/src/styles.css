@@ -140,3 +140,111 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 
 .navigation-trigger { display: none; }
 .status-missing{color:#ad782d}.status-missing .status-dot{background:#dfa854}.status-stopped{color:var(--muted)}.status-drift{color:#b75c55;font-weight:700}.status-drift .status-dot{background:#d97970}
+
+/* Inspector parts reused by TaskView in the project panel. */
+.inspector-controls {
+  padding: 18px 22px 24px;
+}
+
+.inspector-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.inspector-facts > div {
+  min-width: 0;
+  padding: 11px 12px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.inspector-facts dt {
+  font-size: var(--type-small);
+  color: var(--muted);
+}
+
+.inspector-facts dd {
+  margin: 4px 0 0;
+  font-weight: 550;
+}
+
+.inspector-facts dd small {
+  display: block;
+  color: var(--muted);
+  font-size: var(--type-small);
+  font-weight: 400;
+}
+
+.inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.inspector-requests {
+  margin-bottom: 16px;
+}
+
+.inspector-request-title {
+  font-size: var(--type-heading);
+}
+
+.inspector-requests .request {
+  margin: 6px 0;
+  padding: 12px;
+}
+
+.inspector-details {
+  border-top: 1px solid var(--line);
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+
+.inspector-details summary {
+  cursor: pointer;
+  font-size: var(--type-control);
+  font-weight: 600;
+}
+
+.inspector-details dt {
+  color: var(--muted);
+}
+
+.inspector-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.inspector-composer {
+  margin: 0 0 14px;
+}
+
+.inspector-composer label {
+  position: static;
+  clip: auto;
+  margin: 0;
+  padding: 10px 14px 0;
+}
+
+.inspector-composer .composer-footer {
+  margin-top: 8px;
+  justify-content: flex-end;
+}
+
+.inspector-composer textarea {
+  min-height: 4rem;
+}
+.connection-banner .text-button {
+  display: inline-flex;
+}
+.sidebar-bottom{margin-top:auto}
+.main-nav .count,.main-nav .readiness-dot,.project-link .readiness-dot{margin:0 0 0 auto}
+.this-mac{margin-top:45px}

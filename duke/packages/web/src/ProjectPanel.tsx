@@ -123,8 +123,7 @@ export default function ProjectPanel({data, act, busy, error, connected, newTask
  return <div className="project-console" ref={scroller} onScroll={event => savedScroll.current.set(scrollKey, event.currentTarget.scrollTop)}>
   <header className="console-header">
    <div className="console-topline">
-    {!fixture && <><Link className="back-link" to="/" state={{board: true}}>‹ Back to Board</Link>
-    <Link className="button secondary" to={'/?' + new URLSearchParams({project: project.id})}>View Project Tasks</Link></>}
+    {!fixture && <Link className="back-link" to="/">‹ Needs you</Link>}
    </div>
    <h1>{project.name}</h1>
    <dl className="console-identity">
@@ -443,7 +442,7 @@ function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
    {task.assurance.accepted && !data?.runHistory?.some(run => run.runId === task.assurance.runId) && <li><strong>Acceptance Recorded</strong><p><code>{task.assurance.revision ?? 'Revision unavailable'}</code></p>{task.assurance.acceptance && <small>{task.assurance.acceptance.actor}</small>}</li>}
    {data?.runHistory?.map(run => <li key={run.runId}>
     <strong>{run.accepted ? 'Acceptance Recorded' : `Verification · ${assuranceLabel[run.status]}`}</strong>
-    <p>Run <code>{run.runId}</code> · <Link to={`/tasks/${encodeURIComponent(task.id)}?tab=evidence&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
+    <p>Run <code>{run.runId}</code> · <Link to={`${projectHref(task.projectId, 'assurance', task.id)}&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
     <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptance && ` · ${run.acceptance.actor}`}</small>
    </li>)}
    {data?.decisionAttempts?.filter(item => item.outcome !== 'confirmed' || item.kind !== 'acceptance').map(item => <li key={`decision:${item.requestId}`}>

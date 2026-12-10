@@ -85,9 +85,7 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
     {runner.state === 'running' && <button className="button secondary" disabled={busy || runnerBusy} onClick={() => void act('/runner/stop')}>Stop Runner</button>}
     {runner.state !== 'missing' && runner.next !== 'recreate_runner' && recreateButton('secondary')}
   </>;
-  return <div className="page settings-page">
-    <div className="eyebrow"><span className="eyebrow-line"/> Workspace</div>
-    <h1>Setup</h1>
+  return <>
     <p className="page-description">Check Codex, the Docker runner and each project image.</p>
     <div className="section-actions"><button className="button secondary" disabled={busy || system.isFetching} onClick={() => void system.refetch()}>Check Again</button></div>
     {!confirmRecreate && <ErrorNotice error={error}/>}
@@ -162,7 +160,7 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
       <ErrorNotice error={error}/>
       <div className="dialog-actions"><button className="button secondary" data-autofocus onClick={() => setConfirmRecreate(false)}>Cancel</button><button className="button primary" disabled={busy} onClick={() => void startRunner(true)}>Recreate Runner</button></div>
     </Dialog>}
-  </div>;
+  </>;
 }
 
 function ProjectImage({ project, act, busy, runnerState, runnerBusy, image }: { project: Project; act: Act; busy: boolean; runnerState?: RunnerStatus['state']; runnerBusy: boolean; image?: { operationId: string; repo: string } }) {

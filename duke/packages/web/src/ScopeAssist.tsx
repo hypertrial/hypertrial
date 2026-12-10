@@ -29,7 +29,7 @@ function Failure({ error, next }: { error: unknown; next?: NextAction }) {
   if (!error) return null;
   return <>
     <ErrorNotice error={error}/>
-    {next && next !== 'none' && <p><Link className="text-button" to="/setup">Open Setup</Link></p>}
+    {next && next !== 'none' && <p><Link className="text-button" to="/settings">Open Setup</Link></p>}
     <p className="scope-hint">Fix the reported error, then try again.</p>
   </>;
 }

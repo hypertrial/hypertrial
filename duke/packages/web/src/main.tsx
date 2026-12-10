@@ -5,7 +5,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
 import { setLaunchNonce } from './api';
 import './styles.css';
-import './flight-panel.css';
 import './project-panel.css';
 
 // Keep the nonce out of the router and history: it is read once, then the URL is cleared before render.

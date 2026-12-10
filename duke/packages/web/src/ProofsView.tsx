@@ -78,7 +78,7 @@ export default function ProofsView({ project, readOnly }: { project: Project; re
 
   return <div className="proofs">
     <ErrorNotice error={system.error || campaigns.error || prepare.error || check.error || cancel.error}/>
-    {lean && !lean.imageId && <div className="notice"><strong>Lean Image Not Built</strong><p>Build the Lean image in <Link className="text-button" to="/setup">Setup</Link>.</p></div>}
+    {lean && !lean.imageId && <div className="notice"><strong>Lean Image Not Built</strong><p>Build the Lean image in <Link className="text-button" to="/settings">Setup</Link>.</p></div>}
     {!approved && <div className="notice"><strong>Contract Not Approved</strong><p>Approve the contract before preparing proofs. <Link className="text-button" to={`/projects/${enc(project.id)}?view=contract`}>Review Contract</Link></p></div>}
     {running && <div className="notice" role="status">
       <strong>Running in the Docker runner…</strong>
