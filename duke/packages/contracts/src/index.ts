@@ -579,3 +579,12 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
   return value;
 }
+
+// "Needs you": every moment where a person is the next actor, across all loops. Duke's server derives it from recorded state and decides nothing.
+export type NeedKind = 'agent-question' | 'accept-change' | 'checks-failed' | 'task-interrupted' | 'approve-rules' | 'approve-scope' | 'review-results' | 'audit-stopped' | 'autonomy-blocked' | 'blind-test-stopped' | 'decision-unconfirmed' | 'setup';
+// Where a project's audit stands. 'running' covers a queued or active audit.
+export type AuditStep = 'copy' | 'rules' | 'trial-run' | 'approve' | 'run' | 'running' | 'results' | 'done';
+// `view` is the project view that handles the item (omitted for setup, which opens Settings). `action` is the button label.
+export interface NeedItem { id: string; kind: NeedKind; projectId?: string; taskId?: string; title: string; detail: string; action: string; view?: string; since?: string }
+// `items` are ordered most consequential first. `audit` is keyed by project ID; a project whose audit state could not be read is absent.
+export interface NeedsList { items: NeedItem[]; audit: Record<string, AuditStep> }
