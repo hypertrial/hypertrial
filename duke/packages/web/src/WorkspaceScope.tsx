@@ -8,7 +8,7 @@ import type { DryRunRecord, NextAction, OperationReceipt, Project, ScopeComponen
 import { post, request } from './api';
 import { ChangeList, ChangeTable, DraftPanel, Failure, TrialDetails, Verdict, type Tone } from './ScopeAssist';
 import { RequirementsEditor } from './RequirementsEditor';
-import { Empty, ErrorNotice, short } from './ui';
+import { Dialog, Empty, ErrorNotice, short } from './ui';
 import './workspace-scope.css';
 
 type ProjectWorkspace = { workspace: WorkspaceRecord | null; creating: { operationId: string } | null };
@@ -267,6 +267,8 @@ function ScopeSections({ projectId, workspaceId, scope, onReviewScope }: { proje
   useEffect(() => {
     if (draftDone || dryRunDone) void client.invalidateQueries({ queryKey: ['workspace-scope', workspaceId] });
   }, [client, workspaceId, draftDone, dryRunDone]);
+  // Drafting spends model credit, so it asks first.
+  const [confirmDraft, setConfirmDraft] = useState(false);
   const start = async (kind: 'draft' | 'dryRun', path: string) => {
     setStartFailure(current => ({ ...current, [kind]: undefined }));
     try {
@@ -335,7 +337,7 @@ function ScopeSections({ projectId, workspaceId, scope, onReviewScope }: { proje
     // The proposal below shows the draft in progress.
   } else if (scope.status === 'empty') {
     message = 'No rules yet. Draft them from the Private Copy, or write them in Edit Rules.';
-    action = <button className="button primary" onClick={() => void start('draft', 'draft')}>Draft Rules</button>;
+    action = <button className="button primary" onClick={() => setConfirmDraft(true)}>Draft Rules</button>;
   }
   else if (scope.status === 'stale') message = 'The copy changed since these rules were saved. Save the rules again in Edit Rules.';
   else if (approved) {
@@ -374,7 +376,14 @@ function ScopeSections({ projectId, workspaceId, scope, onReviewScope }: { proje
       {action && <div className="section-actions">{action}</div>}
     </div>}
     {(scope.status !== 'empty' || scope.draft || draftRun.running || !!draftFailure) && <DraftPanel draft={scope.draft} changes={scope.changes.draft} running={draftRun.running} failure={draftFailure} next={draftRun.next}
-      onDraft={() => void start('draft', 'draft')} onLoad={loadDraft}/>}
+      onDraft={() => setConfirmDraft(true)} onLoad={loadDraft}/>}
+    {confirmDraft && <Dialog title="Draft Rules?" close={() => setConfirmDraft(false)}>
+      <p className="dialog-copy">Mentat’s agent reads the private copy and proposes rules. This spends model credit and usually takes a few minutes. Nothing is saved or approved until you do it.</p>
+      <div className="dialog-actions">
+        <button className="button secondary" onClick={() => setConfirmDraft(false)}>Cancel</button>
+        <button className="button primary" data-autofocus onClick={() => { setConfirmDraft(false); void start('draft', 'draft'); }}>Draft Rules</button>
+      </div>
+    </Dialog>}
     {rules.length > 0 && <section aria-labelledby="rules-list-title">
       <h2 id="rules-list-title">Rules</h2>
       <div className="task-list">{rules.map(rule => {
