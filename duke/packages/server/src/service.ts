@@ -4,7 +4,7 @@ import { execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, TaskBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ApprovalRequest, AuditBackend, AuditResult, AuditSummary, CampaignGetResult, IntentAnswersSubject, NeedsList, RuleDecisionSubject, TaskBackend, AuditUpdated, OperationReceipt, ContractSummary, DecisionAttempt, DecisionChoice, DecisionEntry, DecisionEvaluation, DecisionKind, DecisionPrepareInput, DecisionReview, DecisionSubject, Message, Model, PreparedDecision, Project, QueueList, ReadinessCheck, RunnerStatus, Settings, Snapshot, SystemStatus, Task, TaskDetail, ProjectRequirements, ProjectReadiness, TaskEvidence, ControlTarget, ControlReceipt, TaskRunHistory } from '@hypertrial/contracts';
 import { auditUpdatedSchema, autonomyUpdatedSchema, claimsResultSchema, evidenceCompareParamsSchema, imageBuildResultSchema, leanImageBuildResultSchema, proofCheckResultSchema, proofPrepareResultSchema, queueListSchema, scopeDraftResultSchema, scopeDryRunResultSchema, validateBridgeResult, workspaceCreateResultSchema } from '@hypertrial/contracts';
 import type { BaselineScope, CohortImportParams, CohortStartParams, ScopeForm, WorkspaceTemplate } from '@hypertrial/contracts';
 import { MentatBridge, MentatError, MentatNotSent, assertPairedMentat } from './bridge.js';
@@ -15,6 +15,7 @@ import { ClaudeClient, claudeChecking, sweepStaleTempDirs } from './claude.js';
 import { createDemo } from './demo.js';
 import { readContractPresentation, withContractPresentation } from './contractPresentation.js';
 import { TaskLog } from './task-log.js';
+import { deriveNeeds, type AuditReads, type ProjectReads, type ScopeRead } from './needs.js';
 
 const now = () => new Date().toISOString();
 const emptyAssurance = (): Assurance => ({ status: 'unconfigured', eligible: false, accepted: false, freshness: 'unknown', claims: [], detail: 'No independently verified candidate.' });
@@ -472,12 +473,10 @@ export class DukeService {
   async snapshot(priority: {projectId?: string; taskId?: string} = {}): Promise<Snapshot> {
     await this.inspectRuntime();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    let mentatReady = false, mentatDetail = 'Bridge-enabled Mentat is not available.';
-    try { await this.bridge.call('initialize'); mentatReady = true; mentatDetail = 'Paired Mentat bridge connected.'; this.scheduleEvidence(priority); } catch (error) {
-      mentatDetail = (error as Error).message;
-      if (!this.closed) for (const task of this.all<Task>('task')) if (task.assurance.runId && (task.assurance.freshness === 'current' || task.assurance.eligible)) {
-        task.assurance = {...task.assurance, freshness:task.assurance.freshness === 'historical' ? 'historical' : 'unknown', eligible:false}; this.put('task', task.id, task); this.changed();
-      }
+    const mentat = await this.mentatBridge();
+    if (mentat.ready) this.scheduleEvidence(priority);
+    else if (!this.closed) for (const task of this.all<Task>('task')) if (task.assurance.runId && (task.assurance.freshness === 'current' || task.assurance.eligible)) {
+      task.assurance = {...task.assurance, freshness:task.assurance.freshness === 'historical' ? 'historical' : 'unknown', eligible:false}; this.put('task', task.id, task); this.changed();
     }
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const projects = this.all<Project>('project'), tasks = this.all<Task>('task').map(withBackend), attention: AttentionItem[] = [];
@@ -501,21 +500,8 @@ export class DukeService {
       }
     }
     for (const project of projects) if (project.contract.status !== 'approved') attention.push({ id: `contract:${project.id}`, projectId: project.id, title: `${project.name}: assurance ${project.contract.status === 'needs-approval' ? 'needs adoption' : 'not configured'}`, detail: project.contract.detail ?? 'Connect an approved contract to independently verify candidates.', kind: 'unconfigured', severity: 'low', createdAt: project.createdAt });
-    // The snapshot serves the last known runner status and refreshes it in the background; a first read waits briefly at most.
-    const pending = this.system().catch(() => undefined);
-    const status = this.systemLast ?? await Promise.race([pending, new Promise<undefined>(resolve => setTimeout(resolve, 500))]);
-    const runner: ReadinessCheck = status
-      ? { id: 'runner', label: 'Runner', status: runnerReadiness[status.runner.state], detail: status.runner.detail, next: status.runner.next }
-      : { id: 'runner', label: 'Runner', status: 'unknown', detail: `Runner status is unavailable. ${this.systemError ?? ''}`.trim() };
     const codex = this.readiness?.codex, claude = this.readiness?.claude;
-    const state: Snapshot = { observation: { generation: this.owner, observedAt: now() }, version: 1, projects, tasks, attention, settings: this.settings(), models: codex?.models ?? [], claudeModels: claude?.models ?? [], mode: 'live', revision: this.revision, readiness: [
-      { id: 'codex', label: 'Codex', status: codex?.authenticated ? 'ready' : 'missing', detail: codex?.authenticated ? `Signed in · pinned ${codex.version.replace(/^codex-cli /, 'Codex ')}` : codex?.detail ?? 'Run codex login in your terminal.', next: this.systemLast?.codex.next },
-      { id: 'sandbox', label: 'Bounded Execution', status: codex?.sandboxSupported ? 'ready' : 'error', detail: codex?.detail ?? 'Native sandbox readiness is unknown.' },
-      { id: 'claude', label: 'Claude', status: claude?.authenticated ? 'ready' : claude?.checking ? 'unknown' : 'missing', detail: claude?.authenticated ? `Signed in · ${claude.version}` : claude?.detail ?? 'Sign in with ant (ant auth login) to use Claude.' },
-      { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: claude?.sandboxSupported ? 'ready' : claude?.checking ? 'unknown' : 'error', detail: claude?.detail ?? 'Native sandbox readiness is unknown.' },
-      { id: 'mentat', label: 'Mentat Bridge', status: mentatReady ? 'ready' : 'missing', detail: mentatDetail },
-      runner,
-    ] };
+    const state: Snapshot = { observation: { generation: this.owner, observedAt: now() }, version: 1, projects, tasks, attention, settings: this.settings(), models: codex?.models ?? [], claudeModels: claude?.models ?? [], mode: 'live', revision: this.revision, readiness: await this.readinessChecks(mentat) };
     // An unknown approval has no task to carry it, so the project snapshot names it until reconciled.
     const unknownApprovals = new Map(this.all<DecisionAttempt>('decision').filter(attempt => attempt.kind === 'contract.approval' && attempt.outcome === 'unknown' && !this.committing.has(attempt.requestId)).map(attempt => [attempt.target, attempt.requestId] as const));
     state.projects = await Promise.all(projects.map(async project => {
@@ -525,6 +511,74 @@ export class DukeService {
     }));
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     return state;
+  }
+  // Setup's checks. The runner reads its last known status and refreshes it in the background; a first read waits briefly at most.
+  private async readinessChecks(mentat: { ready: boolean; detail: string }): Promise<ReadinessCheck[]> {
+    const pending = this.system().catch(() => undefined);
+    const status = this.systemLast ?? await Promise.race([pending, new Promise<undefined>(resolve => setTimeout(resolve, 500))]);
+    const runner: ReadinessCheck = status
+      ? { id: 'runner', label: 'Runner', status: runnerReadiness[status.runner.state], detail: status.runner.detail, next: status.runner.next }
+      : { id: 'runner', label: 'Runner', status: 'unknown', detail: `Runner status is unavailable. ${this.systemError ?? ''}`.trim() };
+    const codex = this.readiness?.codex, claude = this.readiness?.claude;
+    return [
+      { id: 'codex', label: 'Codex', status: codex?.authenticated ? 'ready' : 'missing', detail: codex?.authenticated ? `Signed in · pinned ${codex.version.replace(/^codex-cli /, 'Codex ')}` : codex?.detail ?? 'Run codex login in your terminal.', next: this.systemLast?.codex.next },
+      { id: 'sandbox', label: 'Bounded Execution', status: codex?.sandboxSupported ? 'ready' : 'error', detail: codex?.detail ?? 'Native sandbox readiness is unknown.' },
+      { id: 'claude', label: 'Claude', status: claude?.authenticated ? 'ready' : claude?.checking ? 'unknown' : 'missing', detail: claude?.authenticated ? `Signed in · ${claude.version}` : claude?.detail ?? 'Sign in with ant (ant auth login) to use Claude.' },
+      { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: claude?.sandboxSupported ? 'ready' : claude?.checking ? 'unknown' : 'error', detail: claude?.detail ?? 'Native sandbox readiness is unknown.' },
+      { id: 'mentat', label: 'Mentat Bridge', status: mentat.ready ? 'ready' : 'missing', detail: mentat.detail },
+      runner,
+    ];
+  }
+  // Initializes the bridge; a failure is the Mentat check's detail, not an error.
+  private async mentatBridge(): Promise<{ ready: boolean; detail: string }> {
+    try { await this.bridge.call('initialize'); return { ready: true, detail: 'Paired Mentat bridge connected.' }; }
+    catch (error) { return { ready: false, detail: (error as Error).message }; }
+  }
+  // Needs you: Duke reads each project's state and Mentat's records, then names who is next. Duke decides nothing here.
+  async needs(): Promise<NeedsList> {
+    await this.inspectRuntime();
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    const mentat = await this.mentatBridge();
+    const projects = this.all<Project>('project'), tasks = this.all<Task>('task').map(withBackend);
+    // Maps each workspace and audit to its project, so decisions on them can name the project.
+    const owner = new Map<string, string>();
+    const reads = Object.fromEntries(await Promise.all(projects.map(async project => [project.id, await this.projectNeeds(project, owner)] as const)));
+    if (this.closed) throw new ServiceError('The local service is stopping.', 503);
+    const taskProject = new Map(tasks.map(task => [task.id, task.projectId] as const));
+    const unknownDecisions = this.all<DecisionAttempt>('decision').filter(attempt => attempt.outcome === 'unknown' && !this.committing.has(attempt.requestId)).map(attempt => {
+      const taskId = attempt.kind === 'acceptance' || attempt.kind === 'review' ? attempt.target : undefined;
+      const projectId = attempt.kind === 'contract.approval' ? attempt.target
+        : taskId ? taskProject.get(taskId)
+        : attempt.kind === 'scope.approval' ? owner.get(attempt.target)
+        : owner.get((attempt.subject as RuleDecisionSubject | IntentAnswersSubject).auditId);
+      return { requestId: attempt.requestId, kind: attempt.kind, projectId, taskId };
+    });
+    return deriveNeeds({ projects, tasks, requests: [...this.requests.values()].flat(), unknownDecisions, readiness: await this.readinessChecks(mentat), reads });
+  }
+  // Demo projects have no Mentat state. A failed read leaves its section undefined, so only that section's items are left out.
+  private async projectNeeds(project: Project, owner: Map<string, string>): Promise<ProjectReads> {
+    if (project.demo) return {};
+    const listed = await this.listWorkspaces(project.id).catch(() => undefined);
+    const workspaceId = listed?.workspace?.workspaceId;
+    const [audit, autonomy, cohorts] = await Promise.all([
+      listed ? this.auditReads(project, workspaceId, owner).catch(() => undefined) : undefined,
+      this.listAutonomy(project.id).catch(() => undefined),
+      workspaceId ? this.listCohorts(workspaceId).catch(() => undefined) : undefined,
+    ]);
+    return { audit, autonomy, cohorts };
+  }
+  // The campaign is read only for an approved scope, and its latest completed run's result only for its questions.
+  private async auditReads(project: Project, workspaceId: string | undefined, owner: Map<string, string>): Promise<AuditReads> {
+    if (!workspaceId) return { copy: false };
+    owner.set(workspaceId, project.id);
+    const scope: ScopeRead = await this.getWorkspaceScope(workspaceId);
+    const audits: AuditSummary[] = (await this.listAudits(workspaceId)).audits;
+    for (const audit of audits) owner.set(audit.auditId, project.id);
+    if (scope.approval.status !== 'approved' || !scope.approval.subjectDigest) return { copy: true, scope, audits };
+    const campaign: CampaignGetResult = await this.getCampaign(scope.approval.subjectDigest);
+    const latest = campaign.runs.filter(run => run.status === 'completed').at(-1);
+    const result: AuditResult | undefined = latest ? await this.getAuditResult(latest.auditId) : undefined;
+    return { copy: true, scope, audits, campaign, result };
   }
   private async presentProject(project: Project): Promise<Project> {
     if (!project.contract.digest || !project.contract.claims.length) return project;

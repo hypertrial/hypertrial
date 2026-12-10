@@ -75,6 +75,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.post('/api/v1/launch',async c=>{const value=await c.req.json().catch(()=>null), session=sessions.exchange(typeof value?.nonce==='string'?value.nonce:'');if(!session)return c.json({error:'This sign-in link expired. Click Duke in the Dock again.'},401);setCookie(c,'duke_session',session.id,COOKIE);return c.json({csrfToken:session.csrf});});
  app.get('/api/v1/session',c=>{const s=authenticate(c);return s?c.json({csrfToken:s.csrf}):c.json({error:'Not signed in.'},401);});
  app.get('/api/v1/state',async c=>c.json(await service.snapshot({projectId:c.req.query('projectId'),taskId:c.req.query('taskId')})));
+ app.get('/api/v1/needs',async c=>c.json(await service.needs()));
  app.get('/api/v1/events',c=>{
   let unsubscribe:(()=>void)|undefined, unsubscribeRun:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
   let closeStream=()=>{};
