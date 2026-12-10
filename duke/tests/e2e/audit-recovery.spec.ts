@@ -105,4 +105,3 @@ for (const succeeds of [true, false]) test(`a pending message ${succeeds ? 'succ
     expect(sent).toEqual([{ text: 'First direction' }]);
   } finally { release(); }
 });
-

@@ -117,4 +117,3 @@ test('an older task can still verify while the new project base needs approval',
   await expect(page.getByRole('button', { name: 'Verify Candidate' })).toBeEnabled();
   await expect(page.getByRole('link', { name: 'Review Contract' })).toHaveCount(0);
 });
-
