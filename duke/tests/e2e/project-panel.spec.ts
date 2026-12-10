@@ -1,5 +1,9 @@
 import { expect, test } from '@playwright/test';
 import { base, mock, project, snapshot, task , needsEmpty } from '../fixtures/ui';
+import type { Page } from '@playwright/test';
+
+// The rules page's Details holds the Docker baseline, the rule identifiers and the recorded requirements.
+const openRulesDetails = (page: Page) => page.locator('section.console-content > details > summary', { hasText: 'Details' }).click();
 
 test('checks the exact Docker scope before approving and running a baseline', async ({ page }) => {
  await page.setViewportSize({ width: 320, height: 640 });
@@ -28,10 +32,11 @@ test('checks the exact Docker scope before approving and running a baseline', as
   if (path.endsWith('/tasks/baseline')) return route.fulfill({ json: { task: baseline, requests: [], messages: [], diff: '' } });
   return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
  });
- await page.goto('/projects/p1?view=contract&task=t1');
+ await page.goto('/projects/p1?view=rules&task=t1');
+ await openRulesDetails(page);
  const run = page.getByRole('button', { name: 'Verify Baseline', exact: true });
  const retry = page.getByRole('button', { name: 'Check Again' });
- await expect(page.getByText('Mentat Readiness: Blocked', { exact: true })).toBeInViewport();
+ await expect(page.getByText('Mentat Readiness: Blocked', { exact: true })).toBeVisible();
  await expect(page.getByText('Mentat image is missing; install it locally.')).toBeVisible();
  await expect(run).toBeDisabled();
  await retry.click();
@@ -39,27 +44,29 @@ test('checks the exact Docker scope before approving and running a baseline', as
  await expect(retry).toBeFocused();
  await expect(retry).toBeDisabled();
  releaseSecondCheck();
- await expect(page.getByText('Readiness did not match the current contract scope. Check again.')).toBeVisible();
+ await expect(page.getByText('Readiness did not match the current project rules. Check again.')).toBeVisible();
  await expect(run).toBeDisabled();
  await expect(retry).toBeFocused();
  await retry.click();
  await expect(page.getByText('Mentat Readiness: Ready')).toBeVisible();
  await expect(run).toBeDisabled();
- await page.getByRole('button', { name: 'Review Contract' }).click();
- await page.getByRole('dialog', { name: 'Review Contract' }).getByRole('button', { name: 'Approve Contract' }).click();
+ await page.getByRole('button', { name: 'Approve Project Rules', exact: true }).click();
+ await page.getByRole('dialog', { name: 'Approve Project Rules' }).getByRole('button', { name: 'Approve Project Rules', exact: true }).click();
  await expect(run).toBeEnabled();
  expect(checks).toBe(3);
  await run.click();
  expect(baselineBody).toEqual({ base, digest });
- await expect(page).toHaveURL(/view=assurance&task=baseline/);
+ await expect(page).toHaveURL(/view=task&task=baseline/);
+ await page.locator('#task-checks > details > summary').click();
  await expect(page.locator('.assurance-summary .status-fail')).toBeVisible();
  await expect(page.locator('.assurance-summary').getByText('current', { exact: true })).toBeVisible();
 });
 
 test('keeps a missing digest blocked', async ({ page }) => {
  await mock(page);
- await page.goto('/projects/p1?view=contract&task=t1');
- await expect(page.getByText('The contract digest is unavailable. Inspect the contract again.')).toBeVisible();
+ await page.goto('/projects/p1?view=rules&task=t1');
+ await openRulesDetails(page);
+ await expect(page.getByText('The rules digest is unavailable. Inspect the project rules again.')).toBeVisible();
  await expect(page.getByRole('button', { name: 'Verify Baseline', exact: true })).toBeDisabled();
 });
 
@@ -67,19 +74,10 @@ test('links to an in-flight baseline for the displayed scope', async ({ page }) 
  const digest = 'contract-digest';
  const baseline = { ...task, id: 'baseline', model: 'Mentat', status: 'verifying' as const, baseRevision: base, candidateRevision: base, baselineScope: { base, digest } };
  await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, digest } }], tasks: [task, baseline] });
- await page.goto('/projects/p1?view=contract&task=t1');
- await expect(page.getByRole('link', { name: 'View Baseline Verification' })).toHaveAttribute('href', /view=assurance&task=baseline/);
+ await page.goto('/projects/p1?view=rules&task=t1');
+ await openRulesDetails(page);
+ await expect(page.getByRole('link', { name: 'View Baseline Verification' })).toHaveAttribute('href', /view=task&task=baseline/);
  await expect(page.getByRole('button', { name: 'Verify Baseline', exact: true })).toHaveCount(0);
-});
-
-test('keeps the selected task in project context across views', async ({ page }) => {
-  const otherTask = { ...task, id: 't2', title: 'Second task', updatedAt: '2026-01-02T00:00:00Z' };
-  await mock(page, { ...snapshot, tasks: [task, otherTask] });
-  await page.goto('/projects/p1?view=operations&task=t1');
-  await expect(page.locator('.console-task-picker select')).toHaveValue('t1');
-  await page.locator('.console-task-picker select').selectOption('t2');
-  await expect(page).toHaveURL(/view=operations&task=t2/);
-  await expect(page.locator('.console-task-picker select')).toHaveValue('t2');
 });
 
 test('claim conditions and expectations remain readable at 320px without page overflow', async ({ page }) => {
@@ -87,8 +85,8 @@ test('claim conditions and expectations remain readable at 320px without page ov
   await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, claims: [
     { id: 'c1', statement: 'The result preserves values within the permitted bounds.', assumptions: ['The input is within the permitted bounds.'], plannedChecks: ['behavior'] },
   ] } }] });
-  await page.goto('/projects/p1?view=contract');
-  await page.getByText('Claim 1', { exact: true }).click();
+  await page.goto('/projects/p1?view=rules');
+  await page.getByText('Rule 1', { exact: true }).click();
   await expect(page.getByText('Given', { exact: true })).toBeVisible();
   await expect(page.getByText('Condition 1.1', { exact: true }).locator('..')).toBeVisible();
   await expect(page.getByText('Expect', { exact: true })).toBeVisible();
@@ -113,11 +111,11 @@ test('disables a pending approval when the project scope changes during preparat
     if (path.endsWith('/decisions/commit')) { approvals++; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: project.path, base, contract_digest: 'old-digest', approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
     return route.fulfill({ status: 400, json: { error: 'Unexpected request' } });
   });
-  await page.goto('/projects/p1?view=contract');
-  await page.getByRole('button', { name: 'Review Contract' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Review Contract' });
-  await expect(dialog.getByText('This review no longer matches the current scope. Close it and review again.')).toBeVisible();
-  await expect(dialog.getByRole('button', { name: 'Approve Contract' })).toBeDisabled();
+  await page.goto('/projects/p1?view=rules');
+  await page.getByRole('button', { name: 'Approve Project Rules', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Approve Project Rules' });
+  await expect(dialog.getByText('This review no longer matches the current scope. Close it and approve again.')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Approve Project Rules', exact: true })).toBeDisabled();
   expect(approvals).toBe(0);
 });
 
@@ -154,7 +152,8 @@ test('retains immutable evidence while live applicability becomes unknown', asyn
   if (path.endsWith('/tasks/t1')) return route.fulfill({json:{task:active,requests:[],messages:[],diff:''}});
   return route.fulfill({status:404,json:{error:'Unexpected fixture request'}});
  });
- await page.goto('/projects/p1?view=assurance&task=t1');
+ await page.goto('/projects/p1?view=task&task=t1');
+ await page.locator('#task-checks > details > summary').click();
  await page.getByText('Evidence Provenance',{exact:true}).click();
  await expect(page.getByText('Established for Acceptance',{exact:true})).toBeVisible();
  await expect(page.getByText('verified-result.json',{exact:true})).toBeVisible();
@@ -191,7 +190,7 @@ test('restores live observation after the first reconnect snapshot fails', async
  await page.route('**/api/v1/state*', route => failSnapshot
   ? route.fulfill({status:503,json:{error:'Snapshot unavailable'}})
   : route.fallback());
- await page.goto('/projects/p1?view=contract');
+ await page.goto('/projects/p1?view=rules');
  await expect(page.getByText('Live Updates Unavailable',{exact:true})).toBeVisible();
  failSnapshot = true;
  const unavailable = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/v1/state') && response.status() === 503);
@@ -219,10 +218,10 @@ test('an unconfirmed approval is checked with Mentat instead of approved again',
   if (path.endsWith('/decisions/reconcile')) { reconcileBody = route.request().postDataJSON(); unknown = false; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00Z', kind: 'contract.approval', subject: contract, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'unknown-request', actor: 'duke_local_operator' } } }); }
   return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
  });
- await page.goto('/projects/p1?view=contract');
+ await page.goto('/projects/p1?view=rules');
  await expect(page.getByText('Approval Unconfirmed', { exact: true })).toBeVisible();
- const review = page.getByRole('button', { name: 'Review Contract', exact: true });
- await expect(review).toBeDisabled();
+ // While the outcome is unknown, the rules page offers no approval at all.
+ await expect(page.getByRole('button', { name: 'Approve Project Rules', exact: true })).toHaveCount(0);
  await page.getByRole('button', { name: 'Check Decision', exact: true }).click();
  await expect(page.getByText('Approval Unconfirmed', { exact: true })).toHaveCount(0);
  expect(reconcileBody).toEqual({ requestId: 'unknown-request' });
@@ -243,10 +242,10 @@ test('an unconfirmed commit is checked instead of approved again', async ({ page
   if (path.endsWith('/decisions/reconcile')) { reconcileBody = route.request().postDataJSON(); unknown = false; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00Z', kind: 'contract.approval', subject: contract, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
   return route.fulfill({ status: 404, json: { error: 'Unexpected fixture request' } });
  });
- await page.goto('/projects/p1?view=contract');
- await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
- await page.getByRole('dialog', { name: 'Review Contract' }).getByRole('button', { name: 'Approve Contract' }).click();
- await expect(page.getByRole('dialog', { name: 'Review Contract' })).toHaveCount(0);
+ await page.goto('/projects/p1?view=rules');
+ await page.getByRole('button', { name: 'Approve Project Rules', exact: true }).click();
+ await page.getByRole('dialog', { name: 'Approve Project Rules' }).getByRole('button', { name: 'Approve Project Rules' }).click();
+ await expect(page.getByRole('dialog', { name: 'Approve Project Rules' })).toHaveCount(0);
  await expect(page.getByText('Approval Unconfirmed', { exact: true })).toBeVisible();
  await page.getByRole('button', { name: 'Check Decision', exact: true }).click();
  await expect(page.getByText('Approval Unconfirmed', { exact: true })).toHaveCount(0);

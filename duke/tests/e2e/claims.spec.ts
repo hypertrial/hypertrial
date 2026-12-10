@@ -8,6 +8,8 @@ const claimsView = (page: Page) => page.locator('section.claims-spec');
 const notionField = (page: Page) => page.getByLabel('Notion Page', { exact: true });
 const publishDialog = (page: Page) => page.getByRole('dialog', { name: 'Publish to Notion?' });
 const heading = (scope: Page | Locator, name: string) => scope.getByRole('heading', { name, exact: true });
+// The Claims Spec sits in the Details of Project Rules, so each test opens it first.
+const openRulesDetails = (page: Page) => page.locator('section.console-content > details > summary', { hasText: 'Details' }).click();
 
 // Setup: Notion token
 
@@ -59,6 +61,7 @@ test('a refused token is cleared from the field, is not echoed, and the field st
 test('a committed spec that is out of date says so, and names the next action with Publish disabled', async ({ page }) => {
   await mockClaims(page, { claims: claimsWith({ inSync: false }) });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await expect(heading(view, 'Claims Spec Out of Date')).toBeVisible();
   await expect(view).toContainText('Run mentat claims render in the repository and commit it.');
@@ -71,6 +74,7 @@ test('a committed spec that is stale still shows Out of Date when the contract r
     contract: { status: 'error', claims: [], detail: 'stale .mentat/claims.md; run mentat claims render and commit it.' },
   });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await expect(heading(view, 'Claims Spec Out of Date')).toBeVisible();
   await expect(view).toContainText('Run mentat claims render in the repository and commit it.');
@@ -80,8 +84,9 @@ test('a committed spec that is stale still shows Out of Date when the contract r
 test('a committed spec in sync shows its claim count and a Preview, and Publish is enabled for the saved page', async ({ page }) => {
   await mockClaims(page);
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
-  await expect(heading(view, 'Claims Spec Matches the Contract · 2 Claims')).toBeVisible();
+  await expect(heading(view, 'Claims Spec Matches the Project Rules · 2 Claims')).toBeVisible();
   await view.getByText('Preview', { exact: true }).click();
   await expect(view.locator('pre')).toContainText('# Claims Spec');
   await expect(notionField(page)).toHaveValue(notionPage);
@@ -91,6 +96,7 @@ test('a committed spec in sync shows its claim count and a Preview, and Publish 
 test('with the token unset, the Claims Spec links to Setup and disables the Notion controls', async ({ page }) => {
   await mockClaims(page, { notionToken: ex.notionTokenCleared });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await expect(view.getByText('Mentat needs the Notion token to check or publish this spec. Set it, then return here.')).toBeVisible();
   await expect(view.getByRole('link', { name: 'Set the Notion Token in Settings' })).toHaveAttribute('href', '/settings');
@@ -104,6 +110,7 @@ test('with the token unset, the Claims Spec links to Setup and disables the Noti
 test('a check that finds the local claims.md missing or stale names the fix and never reaches Notion', async ({ page }) => {
   const mock = await mockClaims(page, { claims: claimsWith({ inSync: false }), settled: { status: 'completed', result: ex.claimsResultLocalStale } });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await button(view, 'Check Notion').click();
   await expect(view.getByText(ex.claimsResultLocalStale.detail, { exact: true })).toBeVisible();
@@ -116,6 +123,7 @@ test('a check that finds the local claims.md missing or stale names the fix and 
 test('a check polls its operation while Notion is checked, then reports a stale page and then a matching one', async ({ page }) => {
   const mock = await mockClaims(page, { running: 1, settled: { status: 'completed', result: ex.claimsResultStale } });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await button(view, 'Check Notion').click();
   await expect(view.getByRole('status').filter({ hasText: 'Checking Notion…' })).toBeVisible();
@@ -131,6 +139,7 @@ test('a check polls its operation while Notion is checked, then reports a stale 
 test('a failed check shows its error, then Check Claims Again runs the check once more', async ({ page }) => {
   const mock = await mockClaims(page, { settled: { status: 'failed', error: 'Notion did not accept the page ID.' } });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await button(view, 'Check Notion').click();
   await expect(view.getByRole('alert')).toHaveText('Notion did not accept the page ID.');
@@ -144,6 +153,7 @@ test('a failed check shows its error, then Check Claims Again runs the check onc
 test('Publish to Notion asks first, Cancel sends nothing, and the confirmed publish is polled to Notion Page Matches', async ({ page }) => {
   const mock = await mockClaims(page, { running: 1 });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await button(view, 'Publish to Notion').click();
   const dialog = publishDialog(page);
@@ -163,6 +173,7 @@ test('Publish to Notion asks first, Cancel sends nothing, and the confirmed publ
 test('a keyboard-only pass enters the page, checks Notion, and publishes behind the confirm dialog', async ({ page }) => {
   const mock = await mockClaims(page, { claims: claimsWith({ page: null }), settled: { status: 'completed', result: ex.claimsResultStale } });
   await page.goto(contractPath);
+  await openRulesDetails(page);
   const view = claimsView(page);
   await tabTo(page, notionField(page));
   await page.keyboard.type(notionPage);
@@ -187,11 +198,12 @@ for (const theme of ['light', 'dark'] as const) {
   test(`the Claims Spec stays usable in ${theme} at 1280, 1440 and 1920`, async ({ page }) => {
     await mockClaims(page, { theme });
     await page.goto(contractPath);
+    await openRulesDetails(page);
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     const view = claimsView(page);
     for (const width of [1280, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
-      for (const locator of [heading(view, 'Claims Spec Matches the Contract · 2 Claims'), notionField(page), button(view, 'Check Notion'), button(view, 'Publish to Notion')]) {
+      for (const locator of [heading(view, 'Claims Spec Matches the Project Rules · 2 Claims'), notionField(page), button(view, 'Check Notion'), button(view, 'Publish to Notion')]) {
         await expect(locator).toBeVisible();
       }
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${width}px`).toBeLessThanOrEqual(width);

@@ -26,7 +26,7 @@ async function boardFixture(page: Page) {
 
 test('direction and interrupt remain explicit actions and preserve failed input', async ({ page }) => {
   const mutations = await boardFixture(page);
-  await page.goto('/projects/p1?view=operations&task=active');
+  await page.goto('/projects/p1?view=task&task=active');
   await page.getByRole('button', { name: 'Send Direction' }).click();
   const direction = page.getByLabel('Direction for the task');
   await direction.fill('Keep the existing behavior');
@@ -39,7 +39,7 @@ test('direction and interrupt remain explicit actions and preserve failed input'
   // A failed interrupt with a known target is unconfirmed until the next read, so it cannot be sent again.
   await expect(page.getByRole('button', { name: 'Interrupt Unconfirmed', exact: true })).toBeDisabled();
   expect(mutations).toEqual(['POST /api/v1/tasks/active/message', 'POST /api/v1/tasks/active/interrupt']);
-  await page.goto('/projects/p1?view=operations&task=stale');
+  await page.goto('/projects/p1?view=task&task=stale');
   await page.getByRole('button', { name: 'Start Follow-Up' }).click();
   await expect(page.getByLabel('Direction for the task')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Send Message' })).toBeDisabled();
@@ -88,9 +88,9 @@ async function liveFixture(page: Page, initialStatus: string) {
 
 test('cancel queued work and acknowledge an active interrupt until terminal update', async ({ page }) => {
   const fixture = await liveFixture(page, 'queued');
-  await page.goto('/projects/p1?view=operations&task=t1');
+  await page.goto('/projects/p1?view=task&task=t1');
   await page.getByRole('button', { name: 'Cancel Queued Task' }).click();
-  await expect(page.getByText('Canceled', { exact: true })).toBeVisible();
+  await expect(page.locator('.project-status')).toHaveText('The task was canceled.');
   await expect(page.getByRole('button', { name: 'Cancel Queued Task' })).toHaveCount(0);
   expect(fixture.calls).toEqual(['/api/v1/tasks/t1/interrupt']);
 
@@ -113,7 +113,7 @@ test('an older task can still verify while the new project base needs approval',
       contract: { ...project.contract, status: 'needs-approval' },
     })),
   });
-  await page.goto('/projects/p1?view=operations&task=t1');
-  await expect(page.getByRole('button', { name: 'Verify Candidate' })).toBeEnabled();
-  await expect(page.getByRole('link', { name: 'Review Contract' })).toHaveCount(0);
+  await page.goto('/projects/p1?view=task&task=t1');
+  await expect(page.getByRole('region', { name: 'Checks', exact: true }).getByRole('button', { name: 'Verify Candidate', exact: true })).toBeEnabled();
+  await expect(page.getByRole('link', { name: 'Review Project Rules' })).toHaveCount(0);
 });

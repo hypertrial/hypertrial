@@ -7,14 +7,14 @@ import { project, snapshot , needsEmpty } from './ui';
 type Json = Record<string, any>;
 
 const digest = 'contract-digest';
-// The project is approved, so the Contract view mounts ClaimsSpec; readiness is current, so the baseline controls stay quiet.
+// The project is approved, so the Project Rules page mounts ClaimsSpec inside its Details; readiness is current, so the baseline controls stay quiet.
 export const claimsProject: Json = { ...project, contract: { ...project.contract, status: 'approved', digest, claims: [] } };
 export const notionPage: string = ex.claimsCheckRequest.params.notion;
-export const contractPath = '/projects/p1?view=contract';
+export const contractPath = '/projects/p1?view=rules';
 // Fake tokens in the `ntn_` and `secret_` shapes the route accepts. Duke shows only the last four characters.
 export const notionTokens = { first: 'ntn_' + 'Fx7q'.repeat(6), second: 'secret_' + 'Zk3p'.repeat(6) };
 
-// The Contract view's render result with the page Duke saved for it. Tests patch the fields they vary.
+// The Project Rules page's render result with the page Duke saved for it. Tests patch the fields they vary.
 export const claimsWith = (fields: Json = {}): Json => ({ ...ex.claimsRenderResult, base: project.baseRevision, page: notionPage, ...fields });
 
 export interface ClaimsMock {

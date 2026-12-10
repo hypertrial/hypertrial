@@ -2,8 +2,8 @@ import { expect, test, type Page } from '@playwright/test';
 import { mock } from '../fixtures/ui';
 
 // The "Needs You" inbox reads GET /needs. Each test replaces the shared empty reply with its own list.
-const approve = { id: 'approve-rules:p1', kind: 'approve-rules', projectId: 'p1', title: 'Approve rules for Clamp', detail: 'The verification rules changed.', action: 'Review Contract', view: 'contract' };
-const accept = { id: 'accept-change:t1', kind: 'accept-change', projectId: 'p1', taskId: 't1', title: 'Repair clamp is ready to accept', detail: 'Its evidence is current.', action: 'Review Acceptance', view: 'assurance' };
+const approve = { id: 'approve-rules:p1', kind: 'approve-rules', projectId: 'p1', title: 'Approve rules for Clamp', detail: 'The verification rules changed.', action: 'Review', view: 'rules' };
+const accept = { id: 'accept-change:t1', kind: 'accept-change', projectId: 'p1', taskId: 't1', title: 'Repair clamp is ready to accept', detail: 'Its evidence is current.', action: 'Review', view: 'task' };
 
 async function needs(page: Page, reply: { status?: number; json: unknown }) {
   await page.route('**/api/v1/needs', route => route.fulfill(reply));
@@ -20,10 +20,10 @@ test('the inbox lists items in server order, with their context, and each action
   await expect(rows.nth(0).locator('small').first()).toHaveText('Clamp · Repair clamp');
   await expect(rows.nth(1).locator('strong')).toHaveText('Approve rules for Clamp');
   await expect(rows.nth(1).locator('small').first()).toHaveText('Clamp');
-  await expect(rows.nth(0).getByRole('link', { name: 'Review Acceptance: Repair clamp is ready to accept', exact: true })).toHaveAttribute('href', '/projects/p1?view=assurance&task=t1');
-  await rows.nth(1).getByRole('link', { name: 'Review Contract: Approve rules for Clamp', exact: true }).click();
-  await expect(page).toHaveURL(/\/projects\/p1\?view=contract$/);
-  await expect(page.getByRole('heading', { level: 1, name: 'Contract', exact: true })).toBeVisible();
+  await expect(rows.nth(0).getByRole('link', { name: 'Review: Repair clamp is ready to accept', exact: true })).toHaveAttribute('href', '/projects/p1?view=task&task=t1');
+  await rows.nth(1).getByRole('link', { name: 'Review: Approve rules for Clamp', exact: true }).click();
+  await expect(page).toHaveURL(/\/projects\/p1\?view=rules$/);
+  await expect(page.getByRole('heading', { level: 1, name: 'Project Rules', exact: true })).toBeVisible();
 });
 
 test('an empty inbox says nothing needs the person, and the sidebar shows no count', async ({ page }) => {
@@ -127,11 +127,10 @@ test('the project page names its first item and action, marks the audit step in 
   release();
   await expect(page.getByText('Checking…', { exact: true })).toHaveCount(0);
   await expect(page.locator('.project-status')).toContainText('Approve rules for Clamp');
-  await expect(page.locator('.project-status').getByRole('link', { name: 'Review Contract: Approve rules for Clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=contract');
+  await expect(page.locator('.project-status').getByRole('link', { name: 'Review: Approve rules for Clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=rules');
   const steps = page.getByRole('navigation', { name: 'Audit steps' });
   await expect(steps.getByRole('link', { name: 'Run Audit', exact: true })).toHaveAttribute('aria-current', 'step');
   await expect(steps.locator('[aria-current="step"]')).toHaveCount(1);
-  await expect(page.getByRole('link', { name: 'Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=operations&task=t1');
-  await expect(page.getByRole('link', { name: 'Checks: Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=assurance&task=t1');
-  await expect(page.getByRole('link', { name: 'Changes: Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=changes&task=t1');
+  await expect(page.getByRole('link', { name: 'Repair clamp', exact: true })).toHaveAttribute('href', '/projects/p1?view=task&task=t1');
+  // The per-row Checks and Changes links are gone: the task page holds both.
 });

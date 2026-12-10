@@ -81,9 +81,9 @@ test('new task starts on Codex with Claude disabled, its reason linked to the se
 });
 
 test('task view names the backend that ran the task', async ({ page }) => {
-  await mock(page); await page.goto('/projects/p1?view=operations&task=t1');
-  await page.locator('.inspector-details > summary').click();
-  await expect(page.locator('.inspector-details').getByText('Claude', { exact: true })).toBeVisible();
+  await mock(page); await page.goto('/projects/p1?view=task&task=t1');
+  await page.locator('.task-page > details > summary').click();
+  await expect(page.locator('.task-page > details').getByText('Claude', { exact: true })).toBeVisible();
 });
 
 test('startup errors offer recovery context', async ({ page }) => {
@@ -105,17 +105,19 @@ test('an empty workspace offers a repository and no task creation', async ({ pag
 
 test('a pending native request and failing historical assurance stay distinct from execution', async ({ page }) => {
   await mock(page);
-  await page.goto('/projects/p1?view=operations&task=t1');
+  await page.goto('/projects/p1?view=task&task=t1');
   await expect(page.getByText('Run tests?')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
-  await page.goto('/projects/p1?view=changes&task=t1');
+  await page.getByText('Show Changes', { exact: true }).click();
   await expect(page.getByText('+ new')).toBeVisible();
-  await page.goto('/projects/p1?view=assurance&task=t1');
-  await expect(page.getByText('historical', { exact: true })).toBeVisible();
-  await expect(page.getByText('Model passed')).toBeVisible();
-  await expect(page.getByText('Implementation violates upper bound')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Review Acceptance' })).toBeDisabled();
-  await page.goto('/projects/p1?view=operations&task=t1');
+  await page.goto('/projects/p1?view=task&task=t1');
+  await expect(page.locator('.project-status')).toHaveText('The agent is waiting for your answer.');
+  await page.locator('#task-checks > details > summary').click();
+  await expect(page.locator('#task-checks').getByText('historical', { exact: true })).toBeVisible();
+  await expect(page.locator('#task-checks').getByText('Model passed', { exact: true })).toBeVisible();
+  await expect(page.locator('#task-checks').getByText('Implementation violates upper bound', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Accept', exact: true })).toHaveCount(0);
+  await page.goto('/projects/p1?view=task&task=t1');
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
   await expect(page.getByText('Simulated request failure')).toBeVisible();
   await expect(page.getByText('Run tests?')).toBeVisible();

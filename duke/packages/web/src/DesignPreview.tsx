@@ -7,7 +7,7 @@ import ProjectPanel, { projectHref } from './ProjectPanel';
 const scenarios = [
  'Awaiting Approval', 'Approved; Ready to Verify', 'Execution Running', 'Verification Running',
  'Violation and Unresolved Check', 'Ready for Acceptance', 'Accepted', 'Candidate Changed',
- 'Contract Changed', 'Monitor Disconnected', 'Pause Requested', 'Pause Confirmed',
+ 'Rules Changed', 'Monitor Disconnected', 'Pause Requested', 'Pause Confirmed',
  'Pause Outcome Unknown', 'Pause Rejected', 'Pause Failed', 'Evidence Integrity Invalid',
 ] as const;
 const stamp = '2026-11-26T08:00:00.000Z';
@@ -72,9 +72,9 @@ function example(index: number) {
  };
  // Same wording as the server's needs.ts for the items these scenarios raise.
  const needs: NeedsList = {items: [], audit: {archive: 'approve'}, unavailable: []};
- if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before changes are verified.', action:'Review', view:'contract'});
- if (canReviewAcceptance(task)) needs.items.push({id:'accept-change:'+task.id, kind:'accept-change', projectId:project.id, taskId:task.id, title:task.title+' is ready to accept', detail:'Independent checks are complete. Review what they cover before accepting.', action:'Review', view:'assurance'});
- if (index === 4) needs.items.push({id:'checks-failed:'+task.id, kind:'checks-failed', projectId:project.id, taskId:task.id, title:task.title+' has failed checks', detail:'At least one check reports a violation.', action:'Inspect', view:'assurance'});
+ if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before changes are verified.', action:'Review', view:'rules'});
+ if (canReviewAcceptance(task)) needs.items.push({id:'accept-change:'+task.id, kind:'accept-change', projectId:project.id, taskId:task.id, title:task.title+' is ready to accept', detail:'Independent checks are complete. Review what they cover before accepting.', action:'Review', view:'task'});
+ if (index === 4) needs.items.push({id:'checks-failed:'+task.id, kind:'checks-failed', projectId:project.id, taskId:task.id, title:task.title+' has failed checks', detail:'At least one check reports a violation.', action:'Inspect', view:'task'});
  return {data, connected:!disconnected, needs, fixture:{detail, requirements, evidence}};
 }
 
@@ -107,7 +107,7 @@ export default function DesignPreview() {
      <h2>Independent Signals</h2>
      <ul className="console-list">{['Execution', 'Check Activity', 'Check Outcome', 'Applicability', 'Freshness', 'Integrity', 'Telemetry', 'Approval', 'Eligibility', 'Operator Decision'].map(label => <li key={label}>{label}</li>)}</ul>
     </section> : <ProjectPanel data={data} needs={needs} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}} retryNeeds={() => {}}/>}/>
-    <Route path="*" element={<Navigate replace to={projectHref('archive',undefined,undefined,true)}/>}/>
+    <Route path="*" element={<Navigate replace to={projectHref('archive','task','archive-task',true)}/>}/>
    </Routes>
   </main>
  </div>;

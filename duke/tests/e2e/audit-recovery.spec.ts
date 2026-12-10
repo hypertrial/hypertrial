@@ -92,7 +92,7 @@ for (const succeeds of [true, false]) test(`a pending message ${succeeds ? 'succ
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
   });
   try {
-    await page.goto('/projects/p1?view=operations&task=t1');
+    await page.goto('/projects/p1?view=task&task=t1');
     await page.getByRole('button', { name: 'Start Follow-Up' }).click();
     const input = page.getByLabel('Direction for the task');
     await input.fill('First direction');
