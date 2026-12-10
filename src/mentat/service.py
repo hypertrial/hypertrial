@@ -181,7 +181,7 @@ def _approval_artifacts(project: Project) -> list[dict]:
     except UnicodeDecodeError as exc:
         raise ValueError("Approval requires every contract file to be valid UTF-8") from exc
     summary = spec_review.summary(project)
-    details = {"lean_runs_on_host": summary["lean_runs_on_host"], "claims_and_checks": summary["review"]}
+    details = {"claims_and_checks": summary["review"]}
     artifacts.append({"path": "Execution summary (derived)",
                       "content": json.dumps(details, ensure_ascii=False, indent=2)})
     if len(json_bytes(artifacts)) > MAX_MESSAGE - 100_000:

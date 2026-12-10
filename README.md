@@ -39,8 +39,8 @@ set their own `--state`.
 
 The v0.1.2 release checks target Linux x86-64 and Apple Silicon macOS. Docker is
 the only behavior-check runner, so start it with `mentat runner start` first. The
-clamp quickstart also needs Git and a POSIX shell. Lean runs on the host with your
-local permissions. Use trusted code and see the [runner setup](docs/contracts.md#runners).
+clamp quickstart also needs Git and a POSIX shell. Lean checks run in the
+same runner. Use trusted code and see the [runner setup](docs/contracts.md#runners).
 
 ## Try it on a Git repo
 

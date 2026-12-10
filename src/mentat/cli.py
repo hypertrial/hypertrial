@@ -418,10 +418,7 @@ def approve_spec(
         state = _state(ctx, project)
         summary = service.spec_check(state, project, against)
         spec_review.show(summary)
-        decision = f"Approve contract {digest} for candidate execution in the Docker runner"
-        if summary["lean_runs_on_host"]:
-            decision += " and allow the reviewed Lean source to execute on this host"
-        _confirm(decision, project)
+        _confirm(f"Approve contract {digest} for candidate execution in the Docker runner", project)
         request, prepared = _prepare(state, project, decisions.APPROVAL)
         service.commit(state, prepared["token"], request, actor=_CLI_ACTOR)
         finish({"status": "pass", "contract_digest": digest}, False)

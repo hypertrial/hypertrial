@@ -222,6 +222,13 @@ def test_an_oversized_diagnostic_stream_is_incomplete_not_accepted(lean_image):
     assert result["detail"] == "Protected proof step returned an unexpected file"
 
 
+def test_a_writer_left_running_by_a_failed_step_cannot_change_its_returned_files(lean_image):
+    script = "(while :; do echo 0 >code; echo spam >out; done) & exit 3"
+    code, files = proof_checker.run_step(lean_image, ["sh", "-c", script], {}, {}, time.monotonic() + 60)
+    assert code == 3
+    assert files["code"] == b"3\n"
+
+
 def test_a_timed_out_check_is_incomplete_and_leaves_no_container(lean_image):
     result = proof_checker.check_submission(APPROVED, VALID, **POLICY, timeout_seconds=1)
     assert result["status"] == "incomplete"

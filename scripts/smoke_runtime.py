@@ -8,9 +8,8 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from mentat import colima
+from mentat import colima, proof_checker
 from mentat.evidence import status
-from mentat.project_formal import LEAN_VERSION
 from mentat.showcases.polaris import docker_runtime
 from mentat.showcases.polaris.evaluation import BEFORE, FIXED
 from mentat.showcases.polaris.formal import run_formal
@@ -63,28 +62,16 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, required=True, help="local Polaris checkout")
     args = parser.parse_args()
     try:
-        elan = shutil.which("elan")
-        toolchain = {}
-        for tool in ("git", "docker", "colima", "lean", "lake"):
-            executable = shutil.which(tool)
-            if not executable:
+        for tool in ("git", "docker", "colima"):
+            if not shutil.which(tool):
                 raise RuntimeError(f"missing required tool: {tool}")
-            # Elan proxies may install a missing toolchain; require already installed binaries.
-            if tool in ("lean", "lake"):
-                path = Path(executable).resolve()
-                if path.name == "elan" or (elan and path.samefile(elan)):
-                    raise RuntimeError(
-                        f"{tool} must point directly to the installed {LEAN_VERSION} toolchain"
-                    )
-                toolchain[tool] = path.parent
-        if toolchain["lean"] != toolchain["lake"]:
-            raise RuntimeError("lean and lake must come from the same installed toolchain")
         if not args.repo.is_dir():
             raise ValueError("--repo must be an existing local checkout")
         candidates = [snapshot(args.repo, revision) for revision in (BEFORE, FIXED)]
         runtime = docker_runtime.doctor(colima.CONTEXT)
         if not runtime["ok"]:
             raise RuntimeError(f"prepared dedicated Colima runtime required: {runtime}")
+        proof_checker.lean_image()  # raises unless the Lean image is built
         spec = load_spec(PACK / "contract.json")
         cases = load_cases(PACK / "public.json", spec)
         checks = run_formal(spec, PACK / "lean")

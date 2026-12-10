@@ -2884,7 +2884,6 @@
         "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
         "base_files": []
       },
-      "lean_runs_on_host": false,
       "approved_files": {
         "check.sh": "1111111111111111111111111111111111111111111111111111111111111111",
         "clamp.smt2": "2222222222222222222222222222222222222222222222222222222222222222",
@@ -2980,7 +2979,6 @@
         "docker_image": "alpine@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412",
         "base_files": []
       },
-      "lean_runs_on_host": false,
       "approved_files": {
         "check.sh": "1111111111111111111111111111111111111111111111111111111111111111",
         "clamp.smt2": "2222222222222222222222222222222222222222222222222222222222222222",

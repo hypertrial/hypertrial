@@ -18,9 +18,6 @@ def summary(project: Project) -> dict:
     staged = {file["staged"] for file in base_files.values()}
     return {
         "contract": contract.model_dump(mode="json", exclude_none=True),
-        "lean_runs_on_host": any(
-            check.engine in ("lean", "lean-comparator") for check in contract.formal
-        ),
         "approved_files": {
             name: digest(data) for name, data in project.files.items() if name not in staged
         },
@@ -210,7 +207,7 @@ def _line(label: str, value) -> None:
 
 
 def show(review: dict) -> None:
-    for key in ("repo", "base", "contract_digest", "lean_runs_on_host"):
+    for key in ("repo", "base", "contract_digest"):
         _line(key.replace("_", " "), review[key])
     _line(
         "contract settings",

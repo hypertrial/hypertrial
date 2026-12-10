@@ -4,7 +4,7 @@ Apache Polaris PR #5292 fixed a configuration round-trip bug. The Python setup C
 
 ## Prepare the showcase
 
-Use an Apple Silicon Mac with uv, the Docker CLI, Colima, and Lean 4.31.0 with Lake. Run these commands from the Mentat clone. Put `lean` and `lake` on `PATH`. Mentat checks the compiler selected by Lake before building the proof. With elan, install `leanprover/lean4:v4.31.0` and set `ELAN_TOOLCHAIN=leanprover/lean4:v4.31.0` for the Mentat session.
+Use an Apple Silicon Mac with uv, the Docker CLI and Colima. Run these commands from the Mentat clone. No host Lean is needed: the formal gate builds the proof with Lake 4.35.0 inside the Mentat Lean image (`mentat proof build-image`) in the Docker runner.
 
 ```sh
 uv sync --locked --extra polaris
@@ -70,7 +70,7 @@ A native test run with skipped tests or expected-failure results is incomplete. 
 
 ## Run the runtime smoke check
 
-Use the prepared Colima profile and images from the setup above. Put the installed Lean 4.31.0 toolchain's own `bin` directory on `PATH`. The smoke check requires a local Polaris checkout containing both pinned commits. It runs the formal checks and exercises both revisions through live replay and native pytest, then checks for leftover containers and networks labeled with its run IDs.
+Use the prepared Colima profile and images from the setup above, including the Lean image. The smoke check requires a local Polaris checkout containing both pinned commits. It runs the formal checks and exercises both revisions through live replay and native pytest, then checks for leftover containers and networks labeled with its run IDs.
 
 ```sh
 uv run --locked --extra polaris python scripts/smoke_runtime.py \

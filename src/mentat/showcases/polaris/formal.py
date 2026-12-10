@@ -1,16 +1,15 @@
 """Bounded model checks and an independently kernel-checked Lean theorem."""
 
-import os
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
+from time import monotonic
 
-from mentat.project_formal import LEAN_VERSION
+from mentat import proof_checker
+from mentat.image_templates import LEAN_VERSION
 
 from .spec import Spec
 
 Z3_DOMAIN = ("finance", "us", "finance.us")
+_LEAN_FILES = ("Check.lean", "Main.lean", "lakefile.toml", "lean-toolchain")
 
 
 def run_z3(spec: Spec) -> list[dict]:
@@ -110,82 +109,48 @@ def run_lean(lean_dir: Path) -> list[dict]:
         "assumptions": ["distinct paths", "complete snapshot", "successful restore"],
     }
     try:
-        with tempfile.TemporaryDirectory(prefix="mentat-lean-") as tmp:
-            project = Path(tmp) / "lean"
-            shutil.copytree(
-                lean_dir, project, ignore=shutil.ignore_patterns("*.olean", "*.ilean", ".lake")
+        toolchain = (lean_dir / "lean-toolchain").read_text().strip()
+        if toolchain != f"leanprover/lean4:v{LEAN_VERSION}":
+            result["detail"] = f"Lean toolchain is not pinned to {LEAN_VERSION}"
+            return [result]
+        image_id = proof_checker.lean_image()
+        result["image_id"] = image_id
+        # One fresh container: Lake selects the image's Lean, builds the pack, then checks the theorem.
+        code, files = proof_checker.run_step(
+            image_id,
+            ["sh", "-c", "lean --version && lake build && lake env lean Check.lean"],
+            {name: (lean_dir / name).read_bytes() for name in _LEAN_FILES},
+            {},
+            monotonic() + 120,
+        )
+        out = files["out"].decode("utf-8", "replace")
+        if not out.startswith(f"Lean (version {LEAN_VERSION},"):
+            result["detail"] = f"Lean {LEAN_VERSION} is not available in the Lean image"
+            return [result]
+        output = out + files["err"].decode("utf-8", "replace")
+        result["result"] = {"exit_code": code, "output": output[-8000:]}
+        result["lean_version"] = out.splitlines()[0]
+        axiom_line = next(
+            (line.strip() for line in output.splitlines() if line.startswith("'restore_lookup' ")),
+            "",
+        )
+        allowed_audits = {
+            "'restore_lookup' does not depend on any axioms",
+            "'restore_lookup' depends on axioms: [propext, Quot.sound]",
+        }
+        result["axiom_audit"] = axiom_line
+        if code == 0 and axiom_line in allowed_audits:
+            result.update(
+                status="pass",
+                detail="Lean checked restore_lookup; only audited standard axioms are used",
             )
-            toolchain = (project / "lean-toolchain").read_text().strip()
-            if toolchain != f"leanprover/lean4:v{LEAN_VERSION}":
-                result["detail"] = f"Lean toolchain is not pinned to {LEAN_VERSION}"
-                return [result]
-            # Let the pinned Lake toolchain select its own compiler and libraries.
-            env = {
-                key: value
-                for key, value in os.environ.items()
-                if key not in ("LEAN_PATH", "LEAN_SRC_PATH", "LAKE_OVERRIDE_LEAN")
-            }
-            version = subprocess.run(
-                ["lake", "env", "lean", "--version"],
-                cwd=project,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
+        else:
+            result["detail"] = (
+                "Lean project did not build, Lean failed, or the axiom audit was missing"
             )
-            if version.returncode != 0 or not version.stdout.startswith(
-                f"Lean (version {LEAN_VERSION},"
-            ):
-                result["detail"] = f"Lake must select Lean {LEAN_VERSION}"
-                return [result]
-            build = subprocess.run(
-                ["lake", "build"],
-                cwd=project,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if build.returncode:
-                result["detail"] = "Lean project did not build"
-                result["result"] = (build.stdout + build.stderr)[-8000:]
-                return [result]
-            run = subprocess.run(
-                ["lake", "env", "lean", "Check.lean"],
-                cwd=project,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            output = run.stdout + run.stderr
-            result["result"] = {"exit_code": run.returncode, "output": output[-8000:]}
-            result["lean_version"] = version.stdout.strip()
-            axiom_line = next(
-                (
-                    line.strip()
-                    for line in output.splitlines()
-                    if line.startswith("'restore_lookup' ")
-                ),
-                "",
-            )
-            allowed_audits = {
-                "'restore_lookup' does not depend on any axioms",
-                "'restore_lookup' depends on axioms: [propext, Quot.sound]",
-            }
-            result["axiom_audit"] = axiom_line
-            if run.returncode == 0 and axiom_line in allowed_audits:
-                result.update(
-                    status="pass",
-                    detail="Lean checked restore_lookup; only audited standard axioms are used",
-                )
-            else:
-                result["detail"] = "Lean failed or the theorem's axiom audit was missing"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        result["detail"] = f"Lean unavailable or timed out: {exc}"
+    except (OSError, ValueError) as exc:
+        # colima.RunnerError is a ValueError; its message names the operator's next action.
+        result["detail"] = f"Lean unavailable: {exc}"
     return [result]
 
 

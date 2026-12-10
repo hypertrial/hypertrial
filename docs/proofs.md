@@ -3,7 +3,7 @@
 The opt-in `lean-comparator` engine checks proofs of approved models. A model proof
 does not prove that an application implements the model. Keep tested implementation
 correspondence, witnesses, source mutations and operational assumptions separate.
-Existing `lean` checks still use Lean 4.31 on the host; Z3 behavior is unchanged.
+Plain `lean` checks and the Polaris formal gate run in the same Lean 4.35.0 image; Z3 behavior is unchanged.
 
 ## Environment and contract
 

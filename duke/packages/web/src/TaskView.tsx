@@ -146,7 +146,7 @@ const runOf = (attempt: DecisionAttempt) => (attempt.subject as DecisionEvaluati
 function readExecutionSummary(content: string) {
   try {
     const summary = JSON.parse(content);
-    if (typeof summary?.lean_runs_on_host !== 'boolean' || !Array.isArray(summary.claims_and_checks)) return;
+    if (!Array.isArray(summary?.claims_and_checks)) return;
     const claims: ContractClaim[] = (summary.claims_and_checks as unknown[]).flatMap(value => {
       if (!value || typeof value !== 'object') return [];
       const claim = value as Record<string, unknown>;
@@ -161,7 +161,7 @@ function readExecutionSummary(content: string) {
         plannedChecks: [...plannedChecks], plannedSignals: [...(Array.isArray(claim.behavior) ? claim.behavior.flatMap(check => typeof check?.id === 'string' ? [{ id: check.id, kind: 'behavior' as const }] : []) : []), ...(Array.isArray(claim.formal) ? claim.formal.flatMap(check => typeof check?.id === 'string' && (check.engine === 'z3' || check.engine === 'lean' || check.engine === 'lean-comparator') ? [{ id: check.id, kind: check.engine as ContractCheckKind }] : []) : [])] }];
     });
     if (claims.length !== summary.claims_and_checks.length) return;
-    return { claims, leanRunsOnHost: summary.lean_runs_on_host as boolean };
+    return { claims };
   } catch {
     return undefined;
   }
@@ -361,7 +361,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
         </section> : null}
         <section className="approval-runner">
           <h3>Where Verification Runs</h3>
-          <p>Docker for behavior checks.{execution?.leanRunsOnHost && <> <strong className="approval-warning">Lean proofs run on this machine.</strong></>}</p>
+          <p>Docker for behavior checks.</p>
         </section>
         {incomplete && <p role="alert" className="error">Complete verification inputs are required to approve this contract.</p>}
         {(inputs.length > 0 || execution) && <details className="approval-disclosure review-artifacts">

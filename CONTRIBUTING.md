@@ -9,7 +9,7 @@ scripts/verify
 
 `make help` lists the Make targets that wrap these commands. Mentat is at the root; Duke is in `duke/` with its own [AGENTS.md](duke/AGENTS.md). In a source checkout Duke runs against the Mentat built from this checkout, so there is no committed Mentat pin to update; a release records the Mentat identity in its manifest.
 
-`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), since the Lean checker runs in the Docker runner, and for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner, then Duke's Docker integration test (`duke/tests/unit/mentat-integration.test.ts`, enabled by `DUKE_DOCKER_TESTS=1`); `scripts/verify` skips them. Run it from the checkout while the runner is running:
+`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), since the Lean checker runs in the Docker runner, and for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`, `src/mentat/project_formal.py`, `src/mentat/showcases/polaris/formal.py`). It runs the docker-marked tests against the running runner, then Duke's Docker integration test (`duke/tests/unit/mentat-integration.test.ts`, enabled by `DUKE_DOCKER_TESTS=1`); `scripts/verify` skips them. Run it from the checkout while the runner is running:
 
 ```sh
 scripts/verify-docker
@@ -27,7 +27,7 @@ in the PR. The full no-skip upstream replay matrix remains a pre-release gate.
 
 The gate also lints with ruff's bugbear (`B`) and pyupgrade (`UP`) groups and type-checks `src/mentat` with pyright in basic mode (`showcases/` is excluded for now). `tests/test_static_checks.py` runs pyright once; pyright and its Node engine come from the `dev` group (`pyright[nodejs]`), so the check runs offline after `uv sync`. Keep `# noqa` and `# pyright: ignore[rule]` comments narrow, naming the rule, with a short reason. Pyright reports stale ignores as errors.
 
-Expect the Lean tests and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent.
+Expect the Docker-marked tests (including every Lean test, which needs the running runner) and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent.
 
 The **Mentat checks** job parses tracked Python files and checks the changed
 commit's whitespace. The **Duke checks** job installs Duke's pnpm workspace with
@@ -39,7 +39,7 @@ or implementation evidence, including any gates still pending at publication.
 
 Before release, run `scripts/verify-release` on Apple Silicon macOS. It checks the complete applicable suite without skips, builds both
 artifacts, and verifies their contents and installed behavior. Install Python
-3.12, uv, Node.js 26.10.0, Go 1.26.3, Lean 4.31.0, and the local replay
+3.12, uv, Node.js 26.10.0, Go 1.26.3, and the local replay
 mirrors first, then set `MENTAT_NANOID_SOURCE` and
 `MENTAT_ICEBERG_GO_SOURCE` to their absolute paths. For example:
 
@@ -51,10 +51,7 @@ export MENTAT_ICEBERG_GO_SOURCE=/absolute/path/iceberg-go.git
 scripts/verify-release
 ```
 
-The Lean 4.31.0 release archive SHA-256 pins are
-`07a633cc8d9151cbc08825ea4cdda50d4b02a2c9cb852c0131b13046f49cad7f`
-for Linux and `264105500c8abdf37b68ffe03390a783ed259807807222698da8dd92d6ce0a27`
-for Apple Silicon macOS. Verify the archive before installing it. The release gate
+No host Lean is needed: every Lean check runs in the Docker runner. The release gate
 runs every test without skips. The Lean 4.35.0 image is built with `mentat proof build-image`
 and needs no separate install.
 

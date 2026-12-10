@@ -17,17 +17,14 @@ from mentat import (
 )
 
 # Tool homes that real runs read from the operator's home. Read at import, before any test moves HOME.
-_REAL_TOOL_HOMES = {"ELAN_HOME": Path.home() / ".elan", "DOCKER_CONFIG": Path.home() / ".docker",
-                    "COLIMA_HOME": Path.home() / ".colima"}
+_REAL_TOOL_HOMES = {"DOCKER_CONFIG": Path.home() / ".docker", "COLIMA_HOME": Path.home() / ".colima"}
 
 
 @pytest.fixture(scope="session")
 def lean_tools():
+    """The Lean image's tool information; only docker-marked tests use it, so a missing runner fails rather than skips."""
     project = SimpleNamespace(contract=SimpleNamespace(formal=[SimpleNamespace(engine="lean")]))
-    try:
-        return project_formal.tool_info(project)
-    except ValueError as exc:
-        pytest.skip(str(exc))
+    return project_formal.tool_info(project)
 
 
 def pytest_configure(config):
@@ -41,7 +38,7 @@ def pytest_configure(config):
 def private_home(tmp_path_factory, monkeypatch):
     """Give every test its own HOME, so the per-user runner queue and reaper paths never touch the operator's account.
 
-    Tool homes keep pointing at the real locations (the defaults elan and docker use), so tests that run them still work.
+    Tool homes keep pointing at the real locations (the defaults docker and colima use), so tests that run them still work.
     A test that sets HOME itself overrides this."""
     for name, default in _REAL_TOOL_HOMES.items():
         monkeypatch.setenv(name, os.environ.get(name, str(default)))

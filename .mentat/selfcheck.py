@@ -598,8 +598,9 @@ def lean_audit(root):
     from dataclasses import replace
     from unittest.mock import patch
 
-    from mentat import project_formal
+    from mentat import project_formal, proof_checker
     from mentat.project import load_project
+    from mentat.project_formal import tool_info
 
     f = Fixture(root)
     project = load_project(f.repo, f.base)
@@ -617,8 +618,14 @@ def lean_audit(root):
         contract=project.contract.model_copy(update={"formal": [check]}),
         files={**project.files, "Model.lean": b"theorem verified : True := trivial"},
     )
-    (root / "leanchecker").touch()
-    tools = {"lean": {"version": "4.31.0", "executable": str(root / "lean"), "libdir": str(root)}}
+    image_id = "sha256:" + "b" * 64
+    with patch.object(proof_checker, "lean_image", return_value=image_id):
+        tools = tool_info(project)
+    assert tools == {"lean": {"version": "4.35.0", "image_id": image_id}}, tools
+
+    def reply(code, out=b"", **outputs):
+        return code, {"code": f"{code}\n".encode(), "out": out, "err": b"", **outputs}
+
     for theorem, audit, code, status in [
         ("verified", "'verified' does not depend on any axioms", 0, "pass"),
         ("verified", "'verified' depends on axioms: [bad]", 0, "incomplete"),
@@ -627,14 +634,16 @@ def lean_audit(root):
         ("missing", "missing theorem", 1, "incomplete"),
     ]:
 
-        def run(args, **kwargs):
-            if str(args[0]).endswith("leanchecker"):
-                return subprocess.CompletedProcess(args, 0, "", "")
-            if "--deps" in args:
-                return subprocess.CompletedProcess(args, 0, str(root / "Init.olean"), "")
-            if "-o" in args:
-                return subprocess.CompletedProcess(args, 0, "", "")
-            audit_source = Path(args[-1]).read_text()
+        def step(step_image, argv, inputs, outputs, deadline):
+            # Stands in for each Docker step; only the audit step's output decides the verdict.
+            assert step_image == image_id
+            if "--deps" in argv:
+                return reply(0, b"/opt/lean/lib/lean/Init.olean\n")
+            if argv[0] == "sh":
+                return reply(0, **{"Model.olean": b"olean"})
+            if "leanchecker" in argv:
+                return reply(0)
+            audit_source = inputs["Audit.lean"].decode()
             assert f"let decl := `{theorem}" in audit_source
             assert "let some idx := env.getModuleIdx? `Model" in audit_source
             # Pin each guard together with the branch that rejects, not only its condition.
@@ -648,12 +657,12 @@ def lean_audit(root):
                 '  | _ => throw <| IO.userError "Expected a checked theorem"\n'
             ) in audit_source
             assert "collectAxioms decl" in audit_source and "loadExts := false" in audit_source
-            return subprocess.CompletedProcess(args, code, audit, "")
+            return reply(code, audit.encode())
 
         target = project.contract.model_copy(
             update={"formal": [check.model_copy(update={"theorem": theorem})]}
         )
-        with patch.object(project_formal, "_run", side_effect=run):
+        with patch.object(proof_checker, "run_step", side_effect=step):
             result = project_formal.run_formal(replace(project, contract=target), tools)[0]
         assert result["status"] == status, result
     manifest = json.loads((f.repo / ".mentat/contract.json").read_text())
@@ -672,11 +681,10 @@ def lean_audit(root):
     base = f.commit("lean contract")
     scope = f.scope(base)
     checked = f.invoke("spec", "check", *scope, "--json")
-    assert json.loads(checked.output)["lean_runs_on_host"] is True
     prompts = []
     with patch.object(cli, "operator_confirm", side_effect=prompts.append):
         result = f.invoke("spec", "approve", json.loads(checked.output)["contract_digest"], *scope)
-    assert result.exit_code == 0 and "host" in prompts[0].lower(), result.output
+    assert result.exit_code == 0 and "host" not in prompts[0].lower(), result.output
 
 
 def runner_execution(root):
