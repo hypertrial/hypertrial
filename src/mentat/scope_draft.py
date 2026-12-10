@@ -66,6 +66,8 @@ RULES = (
     f"Each has an area from {', '.join(AREAS)}, an origin of intended, observed, inferred or uncertain, a verbatim "
     "statement and, when a tracked file states it, that file as source.",
     "depends_on names only obligations listed earlier in the same list.",
+    "Give each obligation exactly one component where you can. An obligation that lists several components must name in "
+    "depends_on, for each of them, an earlier obligation whose components is that single component.",
 )
 
 
