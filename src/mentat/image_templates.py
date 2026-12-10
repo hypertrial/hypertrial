@@ -49,7 +49,8 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/mentat/python UV_CACHE_DIR=/tmp/uv-cache
 WORKDIR /src
 COPY pyproject.toml uv.lock ./
 RUN UV_PROJECT_ENVIRONMENT=/opt/mentat/link/.venv uv sync --locked --no-install-project
-ENV PYTHONPATH=/work/src:/work UV_OFFLINE=1
+# UV_NO_SYNC: `uv run` uses the linked environment as built; a sync would try to build the project offline and fail.
+ENV PYTHONPATH=/work/src:/work UV_OFFLINE=1 UV_NO_SYNC=1
 """
 
 NODE = r"""FROM node:26.10.0-bookworm-slim@sha256:3ffc19ea878019d9e9ae8971732ad4a03cda44f167107173174b60ed7c65bed3
