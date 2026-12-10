@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { snapshot } from '../fixtures/ui';
+import { snapshot , needsEmpty } from '../fixtures/ui';
 
 // The launcher opens /launch#n=<nonce>. The nonce is posted once and the URL is cleared before the app renders.
 test('a launch nonce is exchanged once and the fragment is cleared', async ({ page }) => {
@@ -9,10 +9,11 @@ test('a launch nonce is exchanged once and the fragment is cleared', async ({ pa
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/launch')) { posts.push(route.request().postDataJSON()); return route.fulfill({ json: { csrfToken: 'fixture' } }); }
     if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
   });
   await page.goto('/launch#n=nonce-fixture');
-  await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Nothing Needs You' })).toBeVisible();
   expect(new URL(page.url()).pathname).toBe('/');
   expect(new URL(page.url()).hash).toBe('');
   expect(posts).toEqual([{ nonce: 'nonce-fixture' }]);
@@ -24,6 +25,7 @@ test('an expired launch nonce shows the Dock state, reachable by keyboard', asyn
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/launch')) { posts.push(route.request().postDataJSON()); return route.fulfill({ status: 401, json: { error: 'This sign-in link expired. Click Duke in the Dock again.' } }); }
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ status: 401, json: { error: 'Click Duke in the Dock to sign in.' } });
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
   });
@@ -43,6 +45,7 @@ test('a 401 from /state after a restart shows the Dock state', async ({ page }) 
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'fixture' } });
     if (path.endsWith('/state')) return route.fulfill({ status: 401, json: { error: 'Click Duke in the Dock to sign in.' } });
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });

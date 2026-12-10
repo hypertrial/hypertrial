@@ -1,30 +1,39 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowUp, Check, ChevronLeft, Expand, PanelRightClose, Square, ShieldCheck } from 'lucide-react';
+import { ArrowUp, Check, Square, ShieldCheck } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { ApprovalRequest, AuditQuestion, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, IntentAnswersSubject, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskLogPage } from '@hypertrial/contracts';
-import { getTask, getTaskChanges, getTaskLog, post, RequestError } from './api';
-import ContractClaims from './ContractClaims';
+import { canReviewAcceptance, evidenceFreshness } from '@hypertrial/contracts';
+import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskEvidence, TaskLogPage } from '@hypertrial/contracts';
+import { getTask, getTaskChanges, getTaskLog, post } from './api';
+import ContractClaims, { ClaimIdentifiers } from './ContractClaims';
 import { EvidenceExport } from './Cohort';
 import EvidenceInspector from './EvidenceInspector';
+import { RunEvidence } from './ProjectEvidence';
 import { ProofCampaignPicker } from './ProofsView';
-import { taskPhase, canReviewAcceptance, canVerifyCandidate, evidenceFreshness } from './taskPresentation';
+import { taskPhase, canVerifyCandidate } from './taskPresentation';
 import { date, Dialog, Empty, ErrorNotice, short, Status } from './ui';
 
-const tabs = ['controls', 'changes', 'evidence', 'log'] as const;
-type Tab = typeof tabs[number];
+// Work the agent is doing, named the same way for every working status.
+const working: Partial<Record<Task['status'], string>> = {
+ queued: 'This task is queued.', starting: 'The agent is starting.', running: 'The agent is working on this change.',
+ capturing: 'Duke is capturing the change.', verifying: 'Checks are running on this change.',
+};
+const claimResults: Record<string, string> = { pass: 'Pass', fail: 'Violation', violation: 'Violation', incomplete: 'Could not finish' };
+// A claim without its own status takes the worst result of its checks.
+const plainResult = (status?: string, checks: {status: string}[] = []) => {
+ const worst = status ?? ['violation', 'fail', 'incomplete', 'pass'].find(value => checks.some(check => check.status === value));
+ return worst === undefined ? 'Not reported' : Object.hasOwn(claimResults, worst) ? claimResults[worst] : worst;
+};
 
-export default function TaskView({ task, project, boardHref, expanded, onToggleExpanded, panel, readOnly = false, observationCurrent = true, fixture }: { task: Task; project?: Project; boardHref: string; expanded: boolean; onToggleExpanded: () => void; panel?: Tab; readOnly?: boolean; observationCurrent?: boolean; fixture?: TaskDetail }) {
+// One task page: the status sentence and its action, then the agent request, the change, its checks, talking to the agent, and details.
+// Machine detail loads only when its disclosure opens.
+export default function TaskView({ task, project, readOnly = false, observationCurrent = true, fixture, evidence }: { task: Task; project?: Project; readOnly?: boolean; observationCurrent?: boolean; fixture?: TaskDetail; evidence?: TaskEvidence }) {
  const reviewOpener = useRef<HTMLElement|null>(null);
  const current = useRef({task, project, readOnly}); current.current = {task, project, readOnly};
- const panelId = useId();
  const [params, setParams] = useSearchParams();
  const selectedRun = params.get('run') ?? task.assurance.runId ?? '';
  const historicalSelection = !!selectedRun && selectedRun !== task.assurance.runId;
  const selectRun = (run:string) => { const updated = new URLSearchParams(params); updated.set('run', run); setParams(updated, {replace:true}); };
- const requestedTab = params.get('tab');
- const tab: Tab = panel ?? tabs.find(t => t === requestedTab) ?? 'controls';
- const selectTab = (next: Tab) => { const updated = new URLSearchParams(params); if (next === 'controls') updated.delete('tab'); else updated.set('tab', next); setParams(updated, {replace:true}); };
  const client = useQueryClient();
  const messageRevision = useRef(0); const sendingMessage = useRef(false);
  const [message, setMessage] = useState(''); const [composer, setComposer] = useState(false); const [error, setError] = useState<unknown>(); const [busy, setBusy] = useState(false);
@@ -33,11 +42,12 @@ export default function TaskView({ task, project, boardHref, expanded, onToggleE
  const [interruptUnknown,setInterruptUnknown]=useState<string>();
  const [requestAnswers,setRequestAnswers]=useState<Record<string,Record<string,string>>>({});
  const [proofCampaigns,setProofCampaigns]=useState<string[]>([]);
+ const [changesOpen,setChangesOpen]=useState(false); const [checksOpen,setChecksOpen]=useState(() => window.location.hash.startsWith('#claim-') /* a claim link must show its claim */); const [logOpen,setLogOpen]=useState(false); const [historyOpen,setHistoryOpen]=useState(false);
  useEffect(() => setProofCampaigns([]), [task.candidateRevision]);
- const query = useQuery({ queryKey: ['task', task.id, 'summary'], queryFn: () => getTask(task.id), retry: false, enabled: !fixture && tab !== 'changes' });
- const changes = useQuery({queryKey:['task-changes',task.id,task.candidateRevision], queryFn:()=>getTaskChanges(task.id,task.candidateRevision), retry:false, enabled:!fixture && tab === 'changes', staleTime:task.candidateRevision ? Infinity : 0});
+ const query = useQuery({ queryKey: ['task', task.id, 'summary'], queryFn: () => getTask(task.id), retry: false, enabled: !fixture });
+ const changes = useQuery({queryKey:['task-changes',task.id,task.candidateRevision], queryFn:()=>getTaskChanges(task.id,task.candidateRevision), retry:false, enabled:!fixture && changesOpen, staleTime:task.candidateRevision ? Infinity : 0});
  const [pinnedLog,setPinnedLog] = useState<TaskLogPage>(); const [olderPages,setOlderPages] = useState<TaskLogPage[]>([]); const [loadingOlder,setLoadingOlder] = useState(false); const [olderError,setOlderError] = useState<unknown>();
- const log = useQuery({queryKey:['task-log',task.id], queryFn:()=>getTaskLog(task.id), retry:false, enabled:!fixture && tab === 'log' && !pinnedLog});
+ const log = useQuery({queryKey:['task-log',task.id], queryFn:()=>getTaskLog(task.id), retry:false, enabled:!fixture && logOpen && !pinnedLog});
  const resumeLog = () => { setPinnedLog(undefined); setOlderPages([]); setOlderError(undefined); };
  const loadOlder = async () => { const before = olderPages.length ? olderPages[olderPages.length - 1].nextBefore : (pinnedLog ?? log.data)?.nextBefore; if (!before || loadingOlder) return; if (!pinnedLog && log.data) setPinnedLog(log.data); setLoadingOlder(true); setOlderError(undefined); try { const page = await getTaskLog(task.id,before); setOlderPages(pages=>[...pages,page]); } catch (error) { setOlderError(error); } finally { setLoadingOlder(false); } };
  const messages = fixture?.messages ?? [...olderPages.slice().reverse().flatMap(page=>page.messages),...((pinnedLog ?? log.data)?.messages ?? [])];
@@ -51,12 +61,12 @@ export default function TaskView({ task, project, boardHref, expanded, onToggleE
   const result = await act('/decisions/prepare', {kind: 'review', taskId: task.id, action: reviewAction, reason: reviewReason}) as PreparedDecision | undefined;
   if (result) { setReviewAction(undefined); setReview(result); }
  };
+ const openReview = (action: 'reject' | 'defer' | 'resume', event: React.MouseEvent<HTMLButtonElement>) => { reviewOpener.current=event.currentTarget; setReviewReason(''); setReviewAction(action); };
  const data = fixture ?? query.data;
  const assurance = task.assurance;
  const recordedFreshness = evidenceFreshness(task);
  const freshness = !observationCurrent && recordedFreshness === 'current' ? 'unknown' : recordedFreshness;
  const verdict = assurance.status === 'pass' && freshness !== 'current' ? <span>Pass</span> : <Status value={assurance.status}/>;
- const detailCurrent = !!data && data.task.candidateRevision === task.candidateRevision && data.task.baseRevision === task.baseRevision;
  const requestsCurrent = !!data && data.task.turnId === task.turnId && data.task.status === task.status;
  const pending = data?.requests.filter(r => r.status === 'pending') || [];
  const unknownDecisions = data?.decisionAttempts?.filter(item => item.outcome === 'unknown') ?? [];
@@ -65,7 +75,7 @@ export default function TaskView({ task, project, boardHref, expanded, onToggleE
  const target = data?.controlTarget;
  const currentInterrupt = target ? data?.controlReceipts?.find(receipt =>
   receipt.target.identity === target.identity) : undefined;
- const readyToInterrupt = !panel || !!target && target.status === task.status && target.turnId === task.turnId && target.threadId === task.threadId;
+ const readyToInterrupt = !!target && target.status === task.status && target.turnId === task.turnId && target.threadId === task.threadId;
  const interruptSent = canInterrupt && (interruptedOperation === interruptKey || !!currentInterrupt);
  const sendInterrupt = async () => {
   const body = target && readyToInterrupt ? {
@@ -94,50 +104,212 @@ export default function TaskView({ task, project, boardHref, expanded, onToggleE
   const {task: live, project: p, readOnly: disconnected} = current.current;
   const evaluation = r.subject as DecisionEvaluation;
   const digest = live.assurance.contractDigest ?? (p?.baseRevision === live.baseRevision ? p?.contract.digest : undefined);
-  return !disconnected && !!p && (r.kind === 'review' ? live.status === 'review' && live.assurance.freshness === 'current' && live.assurance.runId === evaluation.runId && !live.assurance.accepted : canReviewAcceptance(live)) && evaluation.scope.repo === p.path && evaluation.scope.base === live.baseRevision && evaluation.revision === live.candidateRevision && evaluation.scope.contract_digest === digest;
+  return !disconnected && !!p && (r.kind === 'review' ? live.status === 'review' && live.assurance.freshness === 'current' && live.assurance.runId === evaluation.runId && !live.assurance.accepted : canReviewAcceptance(live) && live.assurance.runId === evaluation.runId) && evaluation.scope.repo === p.path && evaluation.scope.base === live.baseRevision && evaluation.revision === live.candidateRevision && evaluation.scope.contract_digest === digest;
  };
- return <div className={panel ? "task-page embedded-task" : "task-page"}>{!panel && <header className="task-header"><div><Link className="back-link" to={boardHref} state={{board:true}}><ChevronLeft size={15}/> Back to Board</Link><div className="title-row"><h1 id="task-inspector-title" tabIndex={-1}>{task.title}</h1></div><div className="subtle">{project?.name || 'Project unavailable'}</div></div><button className="button ghost inspector-expand" onClick={onToggleExpanded}>{expanded ? <PanelRightClose size={16}/> : <Expand size={16}/>} {expanded ? 'Restore Board' : 'Expand Inspector'}</button></header>}
- <ErrorNotice error={error || query.error}/>{unknownDecisions.map(item => <div className="notice" key={item.requestId}>Decision outcome unknown for run <code>{runOf(item)}</code>. Check Decision Receipt asks Mentat whether it was recorded; it does not decide again. <button className="button secondary" disabled={readOnly || busy} onClick={() => act('/decisions/reconcile', {requestId: item.requestId})}>Check Decision Receipt</button></div>)}{!panel && <div className="detail-top"><div className="tabs" role="tablist" aria-label="Task inspector">{tabs.map((t,index) => <button id={`${panelId}-${t}`} role="tab" aria-controls={`${panelId}-panel`} tabIndex={tab === t ? 0 : -1} onKeyDown={e => { const next=e.key==='ArrowRight'?(index+1)%tabs.length:e.key==='ArrowLeft'?(index+tabs.length-1)%tabs.length:e.key==='Home'?0:e.key==='End'?tabs.length-1:undefined; if(next!==undefined){e.preventDefault();selectTab(tabs[next]);document.getElementById(`${panelId}-${tabs[next]}`)?.focus();} }} aria-selected={tab === t} className={tab === t ? 'active' : ''} onClick={() => selectTab(t)} key={t}>{t[0].toUpperCase()+t.slice(1)}</button>)}</div></div>}
- <div key={tab} className="detail-scroll" id={`${panelId}-panel`} role={panel ? undefined : "tabpanel"} aria-labelledby={panel ? undefined : `${panelId}-${tab}`} tabIndex={panel ? undefined : 0}>
- {tab === 'controls' && <div className="inspector-controls">
- {query.isLoading ? <p>Loading requests…</p> : query.error ? <button className="button secondary" onClick={() => query.refetch()}>Retry Loading Task Details</button> : task.status === 'waiting' && !requestsCurrent ? <p>Refreshing requests…</p> : requestsCurrent && pending.length > 0 && <section className="inspector-requests"><h2 className="inspector-request-title">Requests</h2>{pending.map(r => <Request key={r.id} item={r} busy={busy || readOnly}
-  answers={requestAnswers[r.id] ?? {}}
-  onAnswer={(questionId, answer) => setRequestAnswers(previous => ({
-   ...previous, [r.id]: {...previous[r.id], [questionId]: answer},
-  }))}
-  decide={async (decision, answers) => {
-   const result = await act(`/tasks/${task.id}/requests/${r.id}`, {decision, ...(answers ? {answers} : {})});
-   if (result !== undefined) setRequestAnswers(previous => {
-    const remaining = {...previous};
-    delete remaining[r.id];
-    return remaining;
-   });
-  }}/>)}</section>}
+ const reviewDisabled = readOnly || busy || freshness !== 'current' || task.status !== 'review' || assurance.accepted || unknownDecisions.length > 0;
+ const verifyControl = canVerify && <button className="button secondary" disabled={readOnly || busy} onClick={verifyCandidate}><ShieldCheck size={15}/> Verify Candidate</button>;
+ const freshnessText = !assurance.runId ? 'Checks have not run on this change.' : freshness === 'current' ? 'These checks ran on this change.'
+  : freshness === 'historical' ? 'These checks ran on an earlier change and are out of date.' : 'Duke cannot confirm that these checks match this change.';
+ // Same conditions and order as the needs items in server needs.ts, so this sentence never contradicts them for this task.
+ const checksFailed = recordedFreshness !== 'historical' && (assurance.status === 'fail' || assurance.status === 'incomplete'
+  || assurance.claims.some(claim => claim.checks?.some(check => check.status === 'violation' || check.status === 'incomplete')));
+ const workingText = working[task.status];
+ const headline: {text: string; action?: ReactNode} = pending.length > 0 || task.status === 'waiting' ? {text: 'The agent is waiting for your answer.'}
+  : unknownDecisions.length > 0 ? {text: 'A decision needs checking. Duke sent it, but Mentat has not confirmed whether it was recorded.'}
+  : task.status === 'interrupted' ? {text: 'The task was interrupted before it finished.', action: <button className="button primary" disabled={readOnly} onClick={() => {setConfirmedStopped(false);setRecoveryReview(true);}}>Recover Task</button>}
+  : task.status === 'failed' ? {text: 'The task failed before it finished.', action: canMessage && <button className="button primary" disabled={readOnly} onClick={() => setComposer(true)}>Start Follow-Up</button>}
+  : task.status === 'canceled' ? {text: 'The task was canceled.'}
+  : checksFailed ? {text: 'Checks failed on this change.', action: <button className="button primary" onClick={() => document.getElementById('task-checks')?.scrollIntoView({block: 'start'})}>Show Checks</button>}
+  : canReviewAcceptance(task) ? {text: 'This change is ready for your decision.', action: <button className="button primary" disabled={readOnly || busy || !project} onClick={prepare}><Check size={15}/> Review Acceptance</button>}
+  : workingText ? {text: workingText}
+  : !task.candidateRevision ? {text: 'No change has been captured yet.'}
+  : task.status === 'accepted' && assurance.accepted && freshness === 'current' ? {text: 'You accepted this change.'}
+  : freshness !== 'current' ? {text: freshnessText, action: verifyControl}
+  : assurance.review?.status === 'defer' ? {text: 'This review is deferred.', action: <button className="button primary" disabled={readOnly || busy || task.status !== 'review' || assurance.accepted} onClick={event => openReview('resume', event)}>Resume Review</button>}
+  : assurance.review?.status === 'reject' ? {text: 'This change was rejected in review.'}
+  : assurance.status === 'pending' || assurance.status === 'running' ? {text: 'Checks are running on this change.'}
+  : {text: 'This change is not ready for acceptance yet.'};
+ const pendingRequests = (requestsCurrent && pending.length > 0) && <section className="project-section" aria-labelledby="task-request-title">
+  <h2 id="task-request-title">Agent Request</h2>
+  {task.status === 'waiting' && <p className="page-description">Waiting since <time dateTime={task.updatedAt}>{date(task.updatedAt)}</time>.</p>}
+  {pending.map(r => <Request key={r.id} item={r} busy={busy || readOnly}
+   facts={<><div><dt>Thread ID</dt><dd>{task.threadId || 'Not available'}</dd></div><div><dt>Turn ID</dt><dd>{task.turnId || 'Not available'}</dd></div></>}
+   answers={requestAnswers[r.id] ?? {}}
+   onAnswer={(questionId, answer) => setRequestAnswers(previous => ({
+    ...previous, [r.id]: {...previous[r.id], [questionId]: answer},
+   }))}
+   decide={async (decision, answers) => {
+    const result = await act(`/tasks/${task.id}/requests/${r.id}`, {decision, ...(answers ? {answers} : {})});
+    if (result !== undefined) setRequestAnswers(previous => {
+     const remaining = {...previous};
+     delete remaining[r.id];
+     return remaining;
+    });
+   }}/>)}
+ </section>;
+ // The plain results of each rule on this change. The decision dialog shows the same list.
+ const claimList = assurance.claims.length ? <ul className="console-list">{assurance.claims.map(claim => <li key={claim.id}>
+  <strong>{claim.statement}</strong> <small>{plainResult(claim.status, claim.checks)}</small>
+  {claim.checks?.map(check => <p key={check.id}>{check.detail}</p>)}
+ </li>)}</ul> : <p className="muted-block">No claims available for this run.</p>;
+ const checkResults = <>
+  <p>{freshnessText}</p>
+  {claimList}
+  {assurance.detail && <p className="notice">{assurance.detail}</p>}
+  {assurance.omissions?.map(o => <p className="notice" key={o}>{o}</p>)}
+ </>;
+ const reviewSummary = <>
+  <h3>What You Asked For</h3>
+  <p>{task.goal}</p>
+  <h3>Checks</h3>
+  {checkResults}
+ </>;
+ const reviewDecisionNotice = assurance.review && <div className="notice"><strong>Review Decision: {assurance.review.status === 'pending' ? 'Pending' : assurance.review.status === 'defer' ? 'Deferred' : 'Rejected'}</strong>{assurance.review.entry && <p>{assurance.review.entry.reason}</p>}</div>;
+ return <div className="task-page">
+ <ErrorNotice error={error || query.error}/>
+ <p className="project-status" role="status">{headline.text}{headline.action}</p>
+ {unknownDecisions.map(item => <div className="notice" key={item.requestId}>Decision outcome unknown. Check Decision Receipt asks Mentat whether it was recorded; it does not decide again. <button className="button secondary" disabled={readOnly || busy} onClick={() => act('/decisions/reconcile', {requestId: item.requestId})}>Check Decision Receipt</button></div>)}
+ {query.isLoading ? <p>Loading requests…</p> : query.error ? <button className="button secondary" onClick={() => query.refetch()}>Retry Loading Task Details</button> : task.status === 'waiting' && !requestsCurrent ? <p>Refreshing requests…</p> : pendingRequests}
  {task.error && <p className="notice">{task.error}</p>}
- {task.status === 'interrupted' && <div className="inspector-actions"><button className="button secondary" disabled={readOnly} onClick={() => {setConfirmedStopped(false);setRecoveryReview(true);}}>Recover Task</button></div>}
- <dl className="inspector-facts"><div><dt>Phase</dt><dd>{readOnly && panel ? 'Unknown' : taskPhase(task)}</dd></div><div><dt>Candidate</dt><dd>{task.candidateRevision ? <code>{short(task.candidateRevision)}</code> : 'Not captured'}</dd></div><div><dt>Verification</dt><dd>{verdict}{['pass','fail','incomplete'].includes(assurance.status) && <small>{freshness}</small>}</dd></div><div><dt>Decision</dt><dd>{assurance.accepted ? (freshness === 'current' ? 'Accepted' : 'Accepted historically') : freshness === 'unknown' ? 'Eligibility Unknown' : assurance.eligible && freshness === 'current' ? 'Eligible' : 'Not eligible'}</dd></div></dl>
- {canVerify && project && task.candidateRevision && !fixture && <ProofCampaignPicker project={project} revision={task.candidateRevision} selected={proofCampaigns} onChange={setProofCampaigns} disabled={readOnly || busy}/>}<div className="inspector-actions">{canInterrupt && <button className="button secondary" disabled={readOnly || busy || interruptSent || !readyToInterrupt || interruptUnknown === interruptKey} onClick={sendInterrupt}><Square size={13}/>{currentInterrupt ? currentInterrupt.outcome === 'confirmed' ? 'Interrupt Confirmed' : currentInterrupt.outcome === 'unknown' ? 'Interrupt Unconfirmed' : 'Interrupt Requested' : interruptUnknown === interruptKey ? 'Interrupt Unconfirmed' : interruptSent ? 'Interrupt Request Sent' : task.status === 'verifying' ? 'Cancel Verification' : task.status === 'queued' ? 'Cancel Queued Task' : 'Interrupt'}</button>}{needsApproval && !fixture && <Link className="button secondary" to={`/projects/${project.id}`}>Review Contract</Link>}{canVerify && <button className="button secondary" disabled={readOnly || busy} onClick={verifyCandidate}><ShieldCheck size={15}/> Verify Candidate</button>}{canReviewAcceptance(task) && <button className="button primary" disabled={readOnly || busy || !project || unknownDecisions.length > 0} onClick={prepare}><Check size={15}/> Review Acceptance</button>}{canMessage && <button className="button primary" disabled={readOnly} onClick={() => setComposer(true)}>{['running','waiting'].includes(task.status) ? 'Send Direction' : 'Start Follow-Up'}</button>}</div>
- {composer && <form className="composer inspector-composer" onSubmit={send}><label htmlFor="message">Direction for the task</label><textarea id="message" value={message} onChange={e => {messageRevision.current++; setMessage(e.target.value);}} placeholder="Add context or give direction…" rows={3}/><div className="composer-footer"><button type="button" className="button ghost" onClick={() => setComposer(false)}>Close</button><button className="send" aria-label="Send Message" disabled={readOnly || busy || !message.trim() || !canMessage}><ArrowUp size={17}/></button></div></form>}
- <details className="inspector-details"><summary>Details</summary><p>{task.goal}</p><dl className="review-scope"><div><dt>Task ID</dt><dd>{task.id}</dd></div><div><dt>Project ID</dt><dd>{task.projectId}</dd></div><div><dt>Repository</dt><dd>{project?.path || 'Unavailable'}</dd></div><div><dt>Worktree</dt><dd>{task.worktreePath || 'Not created'}</dd></div><div><dt>Branch</dt><dd>{task.branch || 'Not created'}</dd></div><div><dt>Base Revision</dt><dd>{task.baseRevision}</dd></div><div><dt>Candidate Revision</dt><dd>{task.candidateRevision || 'Not captured'}</dd></div><div><dt>Thread ID</dt><dd>{task.threadId || 'Not available'}</dd></div><div><dt>Turn ID</dt><dd>{task.turnId || 'Not available'}</dd></div>{task.tokens !== undefined && <div><dt>Tokens</dt><dd>{task.tokens}</dd></div>}{task.backend && <div><dt>Backend</dt><dd>{task.backend === 'claude' ? 'Claude' : 'Codex'}</dd></div>}<div><dt>Model</dt><dd>{task.model || 'Unavailable'}</dd></div><div><dt>Effort</dt><dd>{task.effort || 'Unavailable'}</dd></div><div><dt>Created</dt><dd>{date(task.createdAt)}</dd></div></dl><div className="section-actions">{['review','accepted','failed','canceled'].includes(task.status) && <button className="button ghost" disabled={readOnly || busy} onClick={() => act(`/tasks/${task.id}/archive`)}>{task.archived ? 'Unarchive' : 'Archive'}</button>}{task.archived && task.worktreePath && <button className="button ghost" disabled={readOnly || busy} onClick={() => setCleanupReview(true)}>Clean Workspace</button>}</div></details></div>}
- {tab === 'changes' && <><div className="detail-intro"><h2>Candidate Changes</h2><div className="revision"><span>Base <code>{short(task.baseRevision)}</code></span><span>Candidate <code>{short(task.candidateRevision)}</code></span></div></div>{changes.error ? <button className="button secondary" onClick={() => changes.refetch()}>Retry Loading Changes</button> : !fixture && changes.isPending ? <p>Refreshing changes…</p> : (fixture?.diff ?? changes.data?.diff) ? <pre className="diff">{(fixture?.diff ?? changes.data?.diff ?? '').split('\n').map((line, i) => <span className={line.startsWith('+') && !line.startsWith('+++') ? 'added' : line.startsWith('-') && !line.startsWith('---') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''} key={i}>{line || ' '}{'\n'}</span>)}</pre> : <Empty title="No Captured Changes Yet">Changes appear here after a candidate is captured.</Empty>}</>}
- {tab === 'evidence' && <>{!historicalSelection && <><h3 className="section-title">Current Candidate</h3><p>These controls and eligibility apply to the current candidate.</p>{assurance.review && <div className="notice"><strong>Review Decision: {assurance.review.status === 'pending' ? 'Pending' : assurance.review.status === 'defer' ? 'Deferred' : 'Rejected'}</strong>{assurance.review.entry && <p>{assurance.review.entry.reason}</p>}<div className="section-actions">{(assurance.review.status === 'pending' ? ['reject','defer'] as const : assurance.review.status === 'defer' ? ['resume'] as const : []).map(action => <button key={action} className="button secondary" disabled={readOnly || busy || freshness !== 'current' || task.status !== 'review' || assurance.accepted || unknownDecisions.length > 0} onClick={event => {reviewOpener.current=event.currentTarget;setReviewReason('');setReviewAction(action);}}>{action === 'reject' ? 'Reject' : action === 'defer' ? 'Defer' : 'Resume Review'}</button>)}</div></div>}{data?.decisionAttempts?.filter(item => item.kind === 'review' && item.outcome === 'confirmed').map(item => <div className="notice" key={item.requestId}>Recorded {item.choice === 'defer' ? 'Defer' : item.choice === 'reject' ? 'Reject' : 'Resume Review'} · Run <code>{runOf(item)}</code>{item.reason && <p>{item.reason}</p>}</div>)}<div className="assurance-summary"><div><span className="field-label">Verdict</span>{verdict}</div><div><span className="field-label">Freshness</span><strong>{freshness}</strong></div><div><span className="field-label">Source Qualification</span><strong>{assurance.qualification || 'Not reported'}</strong></div><div><span className="field-label">Eligible</span><strong>{freshness === 'unknown' ? 'Unknown' : assurance.eligible && freshness === 'current' ? 'Yes' : 'No'}</strong></div><div><span className="field-label">Accepted</span><strong>{assurance.accepted ? (freshness === 'current' ? 'Yes' : 'Historically') : 'No'}</strong></div><div><span className="field-label">Revision</span><code>{short(assurance.revision)}</code></div></div>{assurance.detail && <p className="notice">{assurance.detail}</p>}{assurance.method && <p className="notice"><strong>Method:</strong> {assurance.method}</p>}{assurance.omissions?.map(o => <p className="notice" key={o}>{o}</p>)}{canVerify && project && task.candidateRevision && !fixture && <ProofCampaignPicker project={project} revision={task.candidateRevision} selected={proofCampaigns} onChange={setProofCampaigns} disabled={readOnly || busy}/>}<div className="section-actions"><button className="button secondary" disabled={readOnly || busy || !canVerify} onClick={verifyCandidate}><ShieldCheck size={15}/> Verify Candidate</button><button className="button primary" disabled={readOnly || busy || !project || !canReviewAcceptance(task) || unknownDecisions.length > 0} onClick={prepare}><Check size={15}/> Review Acceptance</button></div><EvidenceExport taskId={task.id} disabled={readOnly || !assurance.runId}/><h3 className="section-title">Claims and Conditions</h3>{assurance.claims.length ? assurance.claims.map((c, claimIndex) => <div className="claim" key={c.id}><div className="claim-title"><strong><span className="contract-number">Claim {claimIndex + 1}</span>{' '}{c.statement}</strong>{c.status && <Status value={c.status}/>}</div>{c.assumptions.map((a, conditionIndex) => <p key={conditionIndex}><span className="contract-number">Condition {claimIndex + 1}.{conditionIndex + 1}</span> {a}</p>)}{c.formal && <pre>{c.formal}</pre>}{c.checks?.map(ch => <p key={ch.id}><strong>{ch.kind} · {ch.status}</strong> {ch.detail}</p>)}</div>) : <p className="muted-block">No claims available for this run.</p>}</>}{!fixture && <EvidenceInspector selected={selectedRun} onSelect={selectRun} task={task} history={data?.runHistory ?? []} changes={panel && project ? `/projects/${encodeURIComponent(project.id)}?view=changes&task=${encodeURIComponent(task.id)}` : `/tasks/${encodeURIComponent(task.id)}?tab=changes`}/>}</>}
- {tab === 'log' && <><div className="detail-intro"><h2>Log</h2>{pinnedLog ? <button className="button secondary" disabled={loadingOlder} onClick={resumeLog}>Resume Live Log</button> : log.isLoading ? <p>Loading log…</p> : log.error && <button className="button secondary" onClick={() => log.refetch()}>Retry Loading Log</button>}</div><div className="activity-row"><span className="timeline-dot"/><div><strong>Task {task.status}</strong><p>Updated {date(task.updatedAt)}</p>{task.error && <p>{task.error}</p>}</div></div>{data?.requests.map(r => <div className="activity-row" key={r.id}><span className="timeline-dot"/><div><strong>{r.title}</strong><p>{r.kind} · {r.status}</p></div></div>)}{nextBefore && <button className="button secondary" disabled={loadingOlder} onClick={loadOlder}>Load Older Messages</button>}<ErrorNotice error={olderError}/>{messages.length === 0 && (fixture || log.data) ? <Empty title="Ready for the Work">The conversation will appear here when the task starts.</Empty> : messages.map(m => <article className={'message message-' + m.role} key={m.id}><div className="message-meta"><span className="avatar">{m.role === 'assistant' ? '✳' : m.role === 'user' ? 'Y' : '•'}</span><strong>{m.role === 'assistant' ? 'Agent' : m.role === 'user' ? 'You' : m.toolName || m.role}</strong><time>{date(m.createdAt)}</time></div><div className="message-body">{m.text}</div></article>)}</>}
- </div>
+ <section className="project-section" aria-labelledby="task-goal-title">
+  <h2 id="task-goal-title">What You Asked For</h2>
+  <p>{task.goal}</p>
+ </section>
+ <section className="project-section" aria-labelledby="task-change-title">
+  <h2 id="task-change-title">The Change</h2>
+  <p>{task.candidateRevision ? 'Duke has captured the candidate change.' : 'No change has been captured yet.'}</p>
+  <details className="console-disclosure" onToggle={event => setChangesOpen(event.currentTarget.open)}><summary>Show Changes</summary>
+   {changesOpen && (changes.error ? <button className="button secondary" onClick={() => changes.refetch()}>Retry Loading Changes</button> : !fixture && changes.isPending ? <p>Refreshing changes…</p> : (fixture?.diff ?? changes.data?.diff) ? <pre className="diff">{(fixture?.diff ?? changes.data?.diff ?? '').split('\n').map((line, i) => <span className={line.startsWith('+') && !line.startsWith('+++') ? 'added' : line.startsWith('-') && !line.startsWith('---') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''} key={i}>{line || ' '}{'\n'}</span>)}</pre> : <Empty title="No Captured Changes Yet">Changes appear here after a candidate is captured.</Empty>)}
+  </details>
+  <details className="console-disclosure"><summary>Details</summary>
+   <dl className="review-scope"><div><dt>Base Revision</dt><dd>{task.baseRevision}</dd></div><div><dt>Candidate Revision</dt><dd>{task.candidateRevision || 'Not captured'}</dd></div></dl>
+  </details>
+ </section>
+ <section className="project-section" id="task-checks" aria-labelledby="task-checks-title">
+  <h2 id="task-checks-title">Checks</h2>
+  {historicalSelection ? <p className="notice">You are inspecting a recorded run, not the current change. Open Details to choose a run or return to the current change.</p> : <>
+   {checkResults}
+   {reviewDecisionNotice}
+   {data?.decisionAttempts?.filter(item => item.kind === 'review' && item.outcome === 'confirmed').map(item => <div className="notice" key={item.requestId}>Recorded {item.choice === 'defer' ? 'Decide Later' : item.choice === 'reject' ? 'Reject' : 'Resume Review'} · Run <code>{runOf(item)}</code>{item.reason && <p>{item.reason}</p>}</div>)}
+   {canVerify && project && task.candidateRevision && !fixture && <ProofCampaignPicker project={project} revision={task.candidateRevision} selected={proofCampaigns} onChange={setProofCampaigns} disabled={readOnly || busy}/>}
+   <div className="section-actions">
+    {canReviewAcceptance(task) && <button className="button primary" disabled={readOnly || busy || !project || unknownDecisions.length > 0} onClick={prepare}><Check size={15}/> Accept</button>}
+    {assurance.review?.status === 'pending' && <>
+     <button className="button secondary" disabled={reviewDisabled} onClick={event => openReview('reject', event)}>Reject</button>
+     <button className="button secondary" disabled={reviewDisabled} onClick={event => openReview('defer', event)}>Decide Later</button>
+    </>}
+    {assurance.review?.status === 'defer' && <button className="button secondary" disabled={reviewDisabled} onClick={event => openReview('resume', event)}>Resume Review</button>}
+    {verifyControl}
+    {needsApproval && !fixture && <Link className="button secondary" to={`/projects/${encodeURIComponent(project.id)}?view=rules`}>Review Project Rules</Link>}
+   </div>
+   </>}
+  <details className="console-disclosure" open={checksOpen} onToggle={event => setChecksOpen(event.currentTarget.open)}><summary>Details</summary>
+   {checksOpen && <>
+   {!historicalSelection && <>
+    <div className="assurance-summary"><div><span className="field-label">Verdict</span>{verdict}</div><div><span className="field-label">Freshness</span><strong>{freshness}</strong></div><div><span className="field-label">Source Qualification</span><strong>{assurance.qualification || 'Not reported'}</strong></div><div><span className="field-label">Eligible</span><strong>{freshness === 'unknown' ? 'Unknown' : assurance.eligible && freshness === 'current' ? 'Yes' : 'No'}</strong></div><div><span className="field-label">Accepted</span><strong>{assurance.accepted ? (freshness === 'current' ? 'Yes' : 'Historically') : 'No'}</strong></div><div><span className="field-label">Revision</span><code>{short(assurance.revision)}</code></div></div>
+    {assurance.method && <p className="notice"><strong>Method:</strong> {assurance.method}</p>}
+    <EvidenceExport taskId={task.id} disabled={readOnly || !assurance.runId}/>
+    <RunEvidence key={task.id + ':' + assurance.runId} task={task} fixture={evidence} current={observationCurrent}/>
+    <h3 className="section-title">Claims and Conditions</h3>{assurance.claims.length ? assurance.claims.map((c, claimIndex) => <div className="claim" key={c.id}><div className="claim-title"><strong><span className="contract-number">Claim {claimIndex + 1}</span>{' '}{c.statement}</strong>{c.status && <Status value={c.status}/>}</div>{c.assumptions.map((a, conditionIndex) => <p key={conditionIndex}><span className="contract-number">Condition {claimIndex + 1}.{conditionIndex + 1}</span> {a}</p>)}{c.formal && <pre>{c.formal}</pre>}{c.checks?.map(ch => <p key={ch.id}><strong>{ch.kind} · {ch.status}</strong> {ch.detail}</p>)}</div>) : <p className="muted-block">No claims available for this run.</p>}
+   </>}
+   {!fixture && <EvidenceInspector selected={selectedRun} onSelect={selectRun} task={task} history={data?.runHistory ?? []}/>}
+   </>}
+  </details>
+ </section>
+ {(canInterrupt || canMessage) && <section className="project-section" aria-labelledby="task-talk-title">
+  <h2 id="task-talk-title">Talk to the Agent</h2>
+  <div className="section-actions">{canInterrupt && <button className="button secondary" disabled={readOnly || busy || interruptSent || !readyToInterrupt || interruptUnknown === interruptKey} onClick={sendInterrupt}><Square size={13}/>{currentInterrupt ? currentInterrupt.outcome === 'confirmed' ? 'Interrupt Confirmed' : currentInterrupt.outcome === 'unknown' ? 'Interrupt Unconfirmed' : 'Interrupt Requested' : interruptUnknown === interruptKey ? 'Interrupt Unconfirmed' : interruptSent ? 'Interrupt Request Sent' : task.status === 'verifying' ? 'Cancel Verification' : task.status === 'queued' ? 'Cancel Queued Task' : 'Interrupt'}</button>}{canMessage && <button className="button secondary" disabled={readOnly} onClick={() => setComposer(true)}>{['running','waiting'].includes(task.status) ? 'Send Direction' : 'Start Follow-Up'}</button>}</div>
+  {composer && <form className="composer inspector-composer" onSubmit={send}><label htmlFor="message">Direction for the task</label><textarea id="message" value={message} onChange={e => {messageRevision.current++; setMessage(e.target.value);}} placeholder="Add context or give direction…" rows={3}/><div className="composer-footer"><button type="button" className="button ghost" onClick={() => setComposer(false)}>Close</button><button className="send" aria-label="Send Message" disabled={readOnly || busy || !message.trim() || !canMessage}><ArrowUp size={17}/></button></div></form>}
+ </section>}
+ <details className="console-disclosure"><summary>Details</summary>
+  <dl className="review-scope">
+   <div><dt>Phase</dt><dd>{readOnly ? 'Unknown' : taskPhase(task)}</dd></div>
+   <div><dt>Verification</dt><dd>{verdict}{['pass','fail','incomplete'].includes(assurance.status) && <small>{freshness}</small>}</dd></div>
+   <div><dt>Decision</dt><dd>{assurance.accepted ? (freshness === 'current' ? 'Accepted' : 'Accepted historically') : freshness === 'unknown' ? 'Eligibility Unknown' : assurance.eligible && freshness === 'current' ? 'Eligible' : 'Not eligible'}</dd></div>
+   <div><dt>Task ID</dt><dd>{task.id}</dd></div>
+   <div><dt>Project ID</dt><dd>{task.projectId}</dd></div>
+   <div><dt>Repository</dt><dd>{project?.path || 'Unavailable'}</dd></div>
+   <div><dt>Worktree</dt><dd>{task.worktreePath || 'Not created'}</dd></div>
+   <div><dt>Branch</dt><dd>{task.branch || 'Not created'}</dd></div>
+   <div><dt>Thread ID</dt><dd>{task.threadId || 'Not available'}</dd></div>
+   <div><dt>Turn ID</dt><dd>{task.turnId || 'Not available'}</dd></div>
+   {task.tokens !== undefined && <div><dt>Tokens</dt><dd>{task.tokens}</dd></div>}
+   {task.backend && <div><dt>Backend</dt><dd>{task.backend === 'claude' ? 'Claude' : 'Codex'}</dd></div>}
+   <div><dt>Model</dt><dd>{task.model || 'Unavailable'}</dd></div>
+   <div><dt>Effort</dt><dd>{task.effort || 'Unavailable'}</dd></div>
+   <div><dt>Created</dt><dd>{date(task.createdAt)}</dd></div>
+  </dl>
+  <div className="section-actions">{['review','accepted','failed','canceled'].includes(task.status) && <button className="button ghost" disabled={readOnly || busy} onClick={() => act(`/tasks/${task.id}/archive`)}>{task.archived ? 'Unarchive' : 'Archive'}</button>}{task.archived && task.worktreePath && <button className="button ghost" disabled={readOnly || busy} onClick={() => setCleanupReview(true)}>Clean Workspace</button>}</div>
+  <details className="console-disclosure" onToggle={event => setLogOpen(event.currentTarget.open)}><summary>Execution Log</summary>
+   {logOpen && <>
+    <div className="section-actions">{pinnedLog ? <button className="button secondary" disabled={loadingOlder} onClick={resumeLog}>Resume Live Log</button> : log.isLoading ? <p>Loading log…</p> : log.error && <button className="button secondary" onClick={() => log.refetch()}>Retry Loading Log</button>}</div>
+    <div className="activity-row"><span className="timeline-dot"/><div><strong>Task {task.status}</strong><p>Updated {date(task.updatedAt)}</p>{task.error && <p>{task.error}</p>}</div></div>{data?.requests.map(r => <div className="activity-row" key={r.id}><span className="timeline-dot"/><div><strong>{r.title}</strong><p>{r.kind} · {r.status}</p></div></div>)}{nextBefore && <button className="button secondary" disabled={loadingOlder} onClick={loadOlder}>Load Older Messages</button>}<ErrorNotice error={olderError}/>{messages.length === 0 && (fixture || log.data) ? <Empty title="Ready for the Work">The conversation will appear here when the task starts.</Empty> : messages.map(m => <article className={'message message-' + m.role} key={m.id}><div className="message-meta"><span className="avatar">{m.role === 'assistant' ? '✳' : m.role === 'user' ? 'Y' : '•'}</span><strong>{m.role === 'assistant' ? 'Agent' : m.role === 'user' ? 'You' : m.toolName || m.role}</strong><time>{date(m.createdAt)}</time></div><div className="message-body">{m.text}</div></article>)}
+   </>}
+  </details>
+  <details className="console-disclosure" onToggle={event => setHistoryOpen(event.currentTarget.open)}><summary>History</summary>{historyOpen && <ProjectHistory task={task} fixture={fixture}/>}</details>
+ </details>
  {cleanupReview && <Dialog title="Remove the Settled Workspace?" close={() => setCleanupReview(false)}><p className="dialog-copy">Remove this task’s clean worktree. Candidate commits and evidence stay preserved. Changed, ignored or untracked files block removal. Further coding will require a new task.</p><code>{task.worktreePath}</code><ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setCleanupReview(false)}>Cancel</button><button className="button primary" disabled={readOnly || busy} onClick={async () => { const result=await act(`/tasks/${task.id}/cleanup`); if(result!==undefined) setCleanupReview(false); }}>Remove Clean Workspace</button></div></Dialog>}
  {recoveryReview && <Dialog title="Recover Interrupted Work" close={() => setRecoveryReview(false)}><p className="dialog-copy">Duke cannot prove that a process stopped after a service interruption. Inspect the preserved worktree and native runtime before continuing. No previous action or approval will be replayed.</p><p><code>{task.worktreePath || 'No task worktree was created.'}</code></p><label className="check-label"><input type="checkbox" checked={confirmedStopped} onChange={e => setConfirmedStopped(e.target.checked)}/> I inspected the previous operation and confirm it is no longer running.</label><ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setRecoveryReview(false)}>Cancel</button><button className="button primary" disabled={readOnly || busy || !confirmedStopped} onClick={async () => { const result = await act(`/tasks/${task.id}/recover`, {confirmedStopped:true}); if(result !== undefined) setRecoveryReview(false); }}>Confirm Inspected Recovery</button></div></Dialog>}
- {reviewAction && <Dialog title={reviewAction === 'reject' ? 'Reject Evaluation' : reviewAction === 'defer' ? 'Defer Evaluation' : 'Resume Review'} close={() => setReviewAction(undefined)}><p>Run <code>{assurance.runId}</code></p><p>Candidate <code>{task.candidateRevision}</code></p><p>Contract <code>{assurance.contractDigest}</code></p>{reviewAction !== 'resume' && <label>Reason<textarea maxLength={2000} value={reviewReason} onChange={event => setReviewReason(event.target.value)}/></label>}<ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setReviewAction(undefined)}>Cancel</button><button className="button primary" disabled={readOnly || busy || (reviewAction !== 'resume' && !reviewReason.trim())} onClick={() => prepareReviewAction()}>Review Decision</button></div></Dialog>}
- {review && <DecisionDialog review={review} error={error} returnFocus={reviewOpener.current} close={() => setReview(undefined)} unavailable={liveScopeMatches(review) ? undefined : 'The task or verification scope changed. Review the current candidate again.'} confirm={async () => { const result = await act('/decisions/commit', {requestId: review.requestId, token: review.token}); if (result !== undefined) setReview(undefined); }}/>}</div>;
+ {reviewAction && <Dialog title={reviewAction === 'reject' ? 'Reject Evaluation' : reviewAction === 'defer' ? 'Decide Later' : 'Resume Review'} close={() => setReviewAction(undefined)}><details className="approval-disclosure"><summary>Details</summary><p>Run <code>{assurance.runId}</code></p><p>Candidate <code>{task.candidateRevision}</code></p><p>Rules <code>{assurance.contractDigest}</code></p></details>{reviewAction !== 'resume' && <label>Reason<textarea maxLength={2000} value={reviewReason} onChange={event => setReviewReason(event.target.value)}/></label>}<ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setReviewAction(undefined)}>Cancel</button><button className="button primary" disabled={readOnly || busy || (reviewAction !== 'resume' && !reviewReason.trim())} onClick={() => prepareReviewAction()}>Review Decision</button></div></Dialog>}
+ {review && <DecisionDialog review={review} error={error} returnFocus={reviewOpener.current} close={() => setReview(undefined)} summary={reviewSummary} unavailable={liveScopeMatches(review) ? undefined : 'The task or verification scope changed. Review the current candidate again.'} confirm={async () => { const result = await act('/decisions/commit', {requestId: review.requestId, token: review.token}); if (result !== undefined) setReview(undefined); }}/>}
+ </div>;
 }
-function Request({item, busy, answers, onAnswer, decide}: {
+
+// Recorded history for one task: its events, runs, decisions, interrupts and system messages.
+const assuranceLabel = { unconfigured: 'Unconfigured', pending: 'Pending', running: 'Running', pass: 'Pass', fail: 'Violation', incomplete: 'Incomplete' } as const;
+function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
+ const detail = useQuery({queryKey: ['task', task.id, 'history'], queryFn: () => getTask(task.id, 'history'), retry: false, enabled: !fixture});
+ const data = fixture ?? detail.data;
+ if (!fixture && detail.isPending) return <p role="status">Loading History…</p>;
+ return <>
+  <ErrorNotice error={detail.error}/>
+  <ul className="console-list">
+   <li><strong>{taskPhase(task)}</strong><p><time dateTime={task.updatedAt}>{date(task.updatedAt)}</time></p></li>
+   {task.assurance.accepted && !data?.runHistory?.some(run => run.runId === task.assurance.runId) && <li><strong>Acceptance Recorded</strong><p><code>{task.assurance.revision ?? 'Revision unavailable'}</code></p>{task.assurance.acceptance && <small>{task.assurance.acceptance.actor}</small>}</li>}
+   {data?.runHistory?.map(run => <li key={run.runId}>
+    <strong>{run.accepted ? 'Acceptance Recorded' : `Verification · ${assuranceLabel[run.status]}`}</strong>
+    <p>Run <code>{run.runId}</code> · <Link to={`/projects/${encodeURIComponent(task.projectId)}?view=task&task=${encodeURIComponent(task.id)}&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
+    <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptance && ` · ${run.acceptance.actor}`}</small>
+   </li>)}
+   {data?.decisionAttempts?.filter(item => item.outcome !== 'confirmed' || item.kind !== 'acceptance').map(item => <li key={`decision:${item.requestId}`}>
+    <strong>{decisionAttemptLabel(item)}</strong>
+    {'runId' in item.subject && <p>Run <code>{item.subject.runId}</code> · Candidate <code>{item.subject.revision}</code></p>}
+    {item.entry && <details className="console-disclosure">
+     <summary>Decision Receipt</summary>
+     {item.reason && <p>{item.reason}</p>}
+     <p>{item.entry.actor} · <time dateTime={item.entry.at}>{date(item.entry.at)}</time></p>
+    </details>}
+   </li>)}
+   {data?.controlReceipts?.map(item => <li key={item.requestId}>
+    <strong>Interrupt {item.outcome === 'confirmed' ? 'Confirmed' : item.outcome === 'unknown' ? 'Unconfirmed' : 'Requested'}</strong>
+    <p>{item.detail}</p>
+    <small>{item.actor} · <time dateTime={item.requestedAt}>{date(item.requestedAt)}</time></small>
+    <details className="console-disclosure"><summary>Original Target</summary><p>{item.target.status} · <code>{item.target.operationId ?? item.target.turnId ?? item.taskId}</code></p></details>
+   </li>)}
+   {data?.requests.filter(item => item.status !== 'pending').map(item => <li key={item.id}><strong>{item.title}</strong><p>{item.status}</p></li>)}
+   {data?.messages.filter(item => item.role === 'system').slice().reverse().map(item => <li key={item.id}><strong>{item.text}</strong><p><time dateTime={item.createdAt}>{date(item.createdAt)}</time></p></li>)}
+  </ul>
+ </>;
+}
+
+function decisionAttemptLabel(item: DecisionAttempt) {
+ if (item.outcome === 'unknown') return 'Decision Unconfirmed';
+ if (item.outcome === 'refused') return 'Decision Not Recorded';
+ return item.choice === 'accept' ? 'Acceptance Decision' : item.choice === 'reject' ? 'Review Rejected' : item.choice === 'defer' ? 'Review Deferred' : 'Review Resumed';
+}
+
+function Request({item, busy, answers, onAnswer, decide, facts}: {
  item: ApprovalRequest; busy: boolean; answers: Record<string,string>;
  onAnswer: (questionId:string, answer:string) => void;
  decide: (decision:'approved'|'declined', answers?:Record<string,string>) => void;
+ facts: ReactNode;
 }) {
  const questions = item.questions?.length ? item.questions : [{id:item.id,question:'Answer',options:item.options}];
  const complete = questions.every(q => answers[q.id]?.trim());
- return <div className="request"><div className="request-heading"><Status value={item.kind}/></div><h3>{item.title}</h3><p>{item.detail}</p>
+ return <div className="request"><h3>{item.title}</h3><p>{item.detail}</p>
  {item.kind === 'question' && questions.map(q => <label key={q.id}>{q.question}{q.options?.length ? <select value={answers[q.id] || ''} onChange={e => onAnswer(q.id, e.target.value)}><option value="">Choose an answer</option>{q.options.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}</select> : <input value={answers[q.id] || ''} onChange={e => onAnswer(q.id, e.target.value)}/>}</label>)}
  {item.canApprove === false && <p className="notice">This request would widen the task sandbox. Duke v0.1 can decline it, but does not grant unrestricted access.</p>}
+ <details className="console-disclosure"><summary>Details</summary><dl className="review-scope">{facts}<div><dt>Request ID</dt><dd><code>{item.id}</code></dd></div><div><dt>Kind</dt><dd>{item.kind}</dd></div></dl></details>
  <div className="section-actions"><button className="button secondary" disabled={busy} onClick={() => decide('declined')}>Decline</button><button className="button primary" disabled={busy || item.canApprove === false || (item.kind === 'question' && !complete)} onClick={() => decide('approved',item.kind === 'question' ? answers : undefined)}>{item.kind === 'question' ? 'Send Answer' : 'Approve'}</button></div></div>;
 }
 
@@ -168,7 +340,6 @@ function readExecutionSummary(content: string) {
 }
 
 const ruleChoiceLabels: Partial<Record<DecisionChoice, string>> = { approve: 'Approve', suggest: 'Suggest a Change', unresolved: 'Leave Unresolved' };
-const questionSources: Record<AuditQuestion['source'], string> = { uncertain_requirement: 'Uncertain Requirement', deferral: 'Deferral', agent: 'Agent' };
 
 type Json = Record<string, unknown>;
 const isJson = (value: unknown): value is Json => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -178,7 +349,8 @@ const sourceLines = /^lines (\d+-\d+), blob ([0-9a-f]+)$/;
 const areaLabels: Record<string, string> = { product: 'Product', functional: 'Functional', nonfunctional: 'Nonfunctional', architecture: 'Architecture', 'data-api': 'Data API', acceptance: 'Acceptance' };
 
 // Gate A tables come from the attached inputs, found by path. A missing, truncated or unparseable input gets a note and keeps its disclosure.
-function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['artifacts']> }) {
+// First sight is the rule statements and the trial outcome in words; the tables, digests and inputs are in Details.
+function ScopeReadout({ artifacts, digests }: { artifacts: NonNullable<PreparedDecision['artifacts']>; digests: ReactNode }) {
   const notes: string[] = [];
   const read = (path: string): Json | undefined => {
     const file = artifacts.find(item => item.path === path);
@@ -208,13 +380,24 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
       predicted: verdicts.includes('violation') ? 'violation' : verdicts.includes('incomplete') ? 'incomplete' : verdicts.length ? 'pass' : undefined,
     };
   });
+  const passedChecks = dryChecks?.filter(check => check.status === 'passed').length ?? 0;
+  const couldNotRun = dryChecks?.filter(check => check.status === 'incomplete').length ?? 0;
+  const failedChecks = (dryChecks?.length ?? 0) - passedChecks - couldNotRun;
   return <>
     {notes.map(note => <p className="notice" key={note}>{note}</p>)}
     {obligations && <section>
-      <h3>Obligations</h3>
-      <div className="audit-scroll">
-        <table className="audit-table" aria-label="Obligations">
-          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Witness</th><th scope="col">Dry Run</th></tr></thead>
+      <h3>Rules</h3>
+      <ul className="audit-list">{obligations.map(item => <li key={item.id}>{item.statement}</li>)}</ul>
+    </section>}
+    {dryChecks && <p>{`Trial run: ${passedChecks} of ${dryChecks.length} checks pass${failedChecks ? `, ${failedChecks} fail` : ''}${couldNotRun ? `, ${couldNotRun} could not run` : ''}.`}</p>}
+    <details className="approval-disclosure">
+      <summary>Details</summary>
+      {digests}
+      {obligations && <section>
+        <h3>Rule Details</h3>
+        <div className="audit-scroll">
+          <table className="audit-table" aria-label="Rules">
+          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Check Shown to Fail</th><th scope="col">Dry Run</th></tr></thead>
           <tbody>{obligations.map(item => <tr key={item.id}>
             <td><code>{item.id}</code></td>
             <td>{item.statement}</td>
@@ -267,14 +450,16 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
         </table>
       </div>
     </section>}
+    </details>
   </>;
 }
 
-// Shared decision dialog for every DecisionSubject kind (contract, scope.approval, rule.decision, intent.answers).
+// Shared decision dialog for the contract, scope.approval, rule.decision and task review kinds.
 // `review` is the prepared decision; `confirm` commits it and owns the request; `unavailable` blocks
 // confirmation with a message; `error` shows the last failure; `close` and `returnFocus` handle dismissal.
-export function DecisionDialog({ review, error, close, confirm, returnFocus, unavailable }: {
-  returnFocus?: HTMLElement | null; unavailable?: string; review: PreparedDecision; error?: unknown; close: () => void; confirm: () => void | Promise<void>;
+// `summary` is the plain first-sight readout for the task kinds (acceptance, review) and rules approval; IDs and digests go in Details.
+export function DecisionDialog({ review, error, close, confirm, returnFocus, unavailable, summary }: {
+  returnFocus?: HTMLElement | null; unavailable?: string; review: PreparedDecision; error?: unknown; close: () => void; confirm: () => void | Promise<void>; summary?: ReactNode;
 }) {
   const [pending, setPending] = useState(false);
   // A timer cannot wait past ~24 days, so the expiry is checked against the clock each second.
@@ -285,7 +470,6 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   const approval = review.kind === 'contract.approval';
   const scopeApproval = review.kind === 'scope.approval';
   const ruleDecision = review.kind === 'rule.decision';
-  const intentAnswer = review.kind === 'intent.answers';
   const artifacts = review.artifacts ?? [];
   const incomplete = artifacts.some(file => file.truncated) || ((approval || scopeApproval) && artifacts.length === 0);
   // Mentat appends the derived summary after the committed files.
@@ -303,14 +487,13 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
   const contract = contractReview ? (evaluation?.scope ?? review.subject as DecisionScope) : undefined;
   const repository = contract ? contract.repo.split('/').filter(Boolean).at(-1) ?? contract.repo : '';
   const scopeSubject = scopeApproval ? review.subject as ScopeApprovalSubject : undefined;
-  const intentSubject = intentAnswer ? review.subject as IntentAnswersSubject : undefined;
   const ruleSubject = review.subject as RuleDecisionSubject;
   const scope = contract ? <dl className="review-scope">
     <div><dt>Repository</dt><dd>{contract.repo}</dd></div>
     <div><dt>Base Revision</dt><dd>{contract.base}</dd></div>
     {evaluation && <div><dt>Run ID</dt><dd>{evaluation.runId}</dd></div>}
     {evaluation && <div><dt>Revision</dt><dd>{evaluation.revision}</dd></div>}
-    <div><dt>Contract Digest</dt><dd>{contract.contract_digest}</dd></div>
+    <div><dt>Rules Digest</dt><dd>{contract.contract_digest}</dd></div>
     <div><dt>Review Expires</dt><dd>{date(review.expiresAt)}</dd></div>
   </dl> : scopeSubject ? <dl className="review-scope">
     <div><dt>Copy</dt><dd>{scopeSubject.copy}</dd></div>
@@ -319,11 +502,6 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     <div><dt>FAS Digest</dt><dd>{scopeSubject.fasDigest}</dd></div>
     <div><dt>Workspace Digest</dt><dd>{scopeSubject.workspaceDigest}</dd></div>
     <div><dt>Image ID</dt><dd>{scopeSubject.imageId}</dd></div>
-  </dl> : intentSubject ? <dl className="review-scope">
-    <div><dt>Audit ID</dt><dd>{intentSubject.auditId}</dd></div>
-    <div><dt>Question ID</dt><dd>{intentSubject.questionId}</dd></div>
-    <div><dt>Report Digest</dt><dd>{intentSubject.reportDigest}</dd></div>
-    {review.reason && <div><dt>Answer</dt><dd>{review.reason}</dd></div>}
   </dl> : <dl className="review-scope">
     <div><dt>Audit ID</dt><dd>{ruleSubject.auditId}</dd></div>
     <div><dt>Rule</dt><dd>{ruleSubject.obligationId}</dd></div>
@@ -336,44 +514,50 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     <pre>{file.content}</pre>
     {file.truncated && <p>This input is truncated.</p>}
   </details>);
+  const inputsSection = inputs.length > 0 ? <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section> : null;
   const filesInScope = review.files?.length ? <>
     <h3>Files in Scope</h3>
     <ul>{review.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
   </> : null;
   const actions = <div className="dialog-actions">
-    <button className="button secondary" onClick={close}>Cancel</button>
+    <button className="button secondary" disabled={pending} onClick={close}>Cancel</button>
     <button className="button primary" disabled={pending || incomplete || !!blocked} onClick={async () => {
       if (pending || blocked || incomplete) return;
       setPending(true);
       try { await confirm(); } finally { setPending(false); }
     }}>
-      {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : intentAnswer ? 'Record Answer' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
+      {pending ? 'Submitting…' : approval ? 'Approve Project Rules' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
     </button>
   </div>;
-  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Audit Scope' : intentAnswer ? 'Review Answer' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
-    returnFocus={returnFocus} className="approval-dialog">
+  return <Dialog title={approval ? 'Approve Project Rules' : scopeApproval ? 'Approve Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
+    returnFocus={returnFocus} className="approval-dialog" locked={pending}>
     {approval ? <>
       <div className="approval-body">
-        <p className="approval-context">Approve these checks for <strong>{repository}</strong>.</p>
+        <p className="approval-context">Approve the project rules for <strong>{repository}</strong>.</p>
+        {summary}
         {execution?.claims.length ? <section className="approval-claims">
-          <h3>What Mentat Will Check</h3>
+          <h3>Rules</h3>
           <ContractClaims claims={execution.claims}/>
         </section> : null}
         <section className="approval-runner">
           <h3>Where Verification Runs</h3>
           <p>Docker for behavior checks.</p>
         </section>
-        {incomplete && <p role="alert" className="error">Complete verification inputs are required to approve this contract.</p>}
-        {(inputs.length > 0 || execution) && <details className="approval-disclosure review-artifacts">
-          <summary>Verification Inputs ({inputs.length} {inputs.length === 1 ? 'file' : 'files'})</summary>
-          {inputFiles}
-          {execution && <details><summary>Execution Summary</summary><pre>{lastArtifact?.content}</pre></details>}
-        </details>}
+        {incomplete && <p role="alert" className="error">Complete verification inputs are required to approve these project rules.</p>}
         <details className="approval-disclosure">
-          <summary>Exact Scope</summary>
+          <summary>Details</summary>
           <p className="dialog-copy">{review.detail}</p>
           {scope}
           {filesInScope}
+          {(inputs.length > 0 || execution) && <details className="approval-disclosure review-artifacts">
+            <summary>Verification Inputs ({inputs.length} {inputs.length === 1 ? 'file' : 'files'})</summary>
+            {inputFiles}
+            {execution && <details><summary>Execution Summary</summary><pre>{lastArtifact?.content}</pre></details>}
+          </details>}
+          {execution?.claims.length ? <>
+            <h3>Rule Identifiers</h3>
+            <ClaimIdentifiers claims={execution.claims}/>
+          </> : null}
         </details>
       </div>
       <div className="approval-footer">
@@ -386,15 +570,16 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     </> : <>
       <div className="approval-body">
        <p className="dialog-copy">{review.detail}</p>
-       {scope}
+       {summary}
+       {scopeSubject && <p>{`These rules apply to the Private Copy at ${scopeSubject.copy}, revision ${short(scopeSubject.revision)}.`}</p>}
        {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
-       {!ruleDecision && !intentAnswer && review.reason && <p>Reason: {review.reason}</p>}
-       {scopeApproval && <ScopeReadout artifacts={artifacts}/>}
-       {inputs.length > 0 && <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section>}
+       {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
+       {scopeApproval ? <ScopeReadout artifacts={artifacts} digests={<>{scope}{inputsSection}</>}/>
+        : contractReview ? <details className="approval-disclosure"><summary>Details</summary>{scope}{inputsSection}</details>
+        : <>{scope}{inputsSection}</>}
        {filesInScope}
       </div>
       <div className="approval-footer">
-       {intentAnswer && error instanceof RequestError && error.status === 409 && <p className="notice">The answer was not recorded. If the report changed, close this review and answer the question again from the current run.</p>}
        <ErrorNotice error={blocked || error}/>
        <div className="approval-footer-row">
         <p>Expires <time dateTime={review.expiresAt}>{date(review.expiresAt)}</time></p>
@@ -402,25 +587,5 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
        </div>
       </div>
     </>}
-  </Dialog>;
-}
-
-// intent.answers, choose step: the Owner's answer is the decision's reason. The parent prepares it and opens DecisionDialog to review it.
-export function IntentAnswerDialog({ auditId, question, close, onReview }: {
-  auditId: string; question: AuditQuestion; close: () => void; onReview: (answer: string) => void;
-}) {
-  const [answer, setAnswer] = useState('');
-  const ready = !!answer.trim() && !answer.includes('\0');
-  return <Dialog title="Answer Question" close={close}>
-    <p className="dialog-copy">{question.question}</p>
-    <dl className="review-scope">
-      <div><dt>Audit ID</dt><dd>{auditId}</dd></div>
-      <div><dt>Source</dt><dd>{questionSources[question.source]}</dd></div>
-    </dl>
-    <label>Answer<textarea data-autofocus maxLength={2000} rows={5} value={answer} onChange={event => setAnswer(event.target.value)}/></label>
-    <div className="dialog-actions">
-      <button className="button secondary" onClick={close}>Cancel</button>
-      <button className="button primary" disabled={!ready} onClick={() => { onReview(answer); close(); }}>Review Answer</button>
-    </div>
   </Dialog>;
 }

@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import { approvedScope, ex, mockAudit, workspaceId, type AuditMock } from './audit';
+import { needsEmpty } from './ui';
 
 // Browser contract doubles for the M8 cohort routes, built from the wire examples in tests/fixtures/duke-bridge-v2.json.
 // As in audit.ts, the mock only reshapes them into the HTTP responses Duke returns. Cases are named by hexadecimal slots
@@ -70,6 +71,7 @@ export async function mockCohort(page: Page, patch: Partial<Omit<CohortMock, 'au
     const method = request.method();
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     const reply = (status: number, json: Json) => route.fulfill({ status, json });
 
     if (method === 'GET' && path === `/workspaces/${workspaceId}/cohorts`) {

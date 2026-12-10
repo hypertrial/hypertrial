@@ -53,17 +53,17 @@ export default function ClaimsSpec({ project, readOnly }: { project: Project; re
     {!claims.data && !claims.isError && <p role="status">Reading the committed spec…</p>}
     {claims.data && (inSync
       ? <div>
-        <h4>{`Claims Spec Matches the Contract · ${claims.data.claims} ${claims.data.claims === 1 ? 'Claim' : 'Claims'}`}</h4>
+        <h4>{`Claims Spec Matches the Project Rules · ${claims.data.claims} ${claims.data.claims === 1 ? 'Claim' : 'Claims'}`}</h4>
         <details><summary>Preview</summary><pre>{claims.data.markdown}</pre></details>
       </div>
       : <div>
         <h4>Claims Spec Out of Date</h4>
-        <p>The committed <code>.mentat/claims.md</code> does not match the contract at <code>{short(base)}</code>. Run <code>mentat claims render</code> in the repository and commit it.</p>
+        <p>The committed <code>.mentat/claims.md</code> does not match the project rules at <code>{short(base)}</code>. Run <code>mentat claims render</code> in the repository and commit it.</p>
       </div>)}
     <div className="claims-spec-notion">
       {system.data && !tokenSet && <div>
         <p>Mentat needs the Notion token to check or publish this spec. Set it, then return here.</p>
-        <Link className="button secondary" to="/setup">Set the Notion Token in Setup</Link>
+        <Link className="button secondary" to="/settings">Set the Notion Token in Settings</Link>
       </div>}
       <label htmlFor={pageId}>Notion Page</label>
       <input id={pageId} type="text" autoComplete="off" spellCheck={false} placeholder="Page URL or ID" value={draft ?? claims.data?.page ?? ''} disabled={notionOff} onChange={event => setDraft(event.target.value)}/>

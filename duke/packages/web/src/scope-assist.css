@@ -1,7 +1,7 @@
-/* Draft, Changes, Dry Run and Requirements in the Scope view. Colors come from the theme variables in styles.css, so both themes apply. */
+/* Proposed Rules, trial run details and Requirements in the Rules step. Colors come from the theme variables in styles.css, so both themes apply. */
 .scope-panel { display: grid; gap: 12px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
-.scope-panel h3 { margin: 0; font-size: var(--type-heading); }
-.scope-panel h4 { margin: 4px 0 0; font-size: var(--type-control); }
+.scope-panel h2 { margin: 0; font-size: var(--type-heading); }
+.scope-panel h3 { margin: 4px 0 0; font-size: var(--type-control); }
 .scope-panel p { margin: 0; }
 .scope-panel .section-actions { margin: 0; }
 .scope-hint { margin: 0; color: var(--muted); font-size: var(--type-small); overflow-wrap: anywhere; }

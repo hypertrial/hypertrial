@@ -10,12 +10,12 @@ test('compact navigation keeps every project and workspace link reachable', asyn
     ...project, id: i === 0 ? 'p1' : `p${i + 1}`, name: i === 0 ? longName : `Repository ${i + 1}`,
   }));
   await mock(page, { ...snapshot, projects });
-  await page.goto('/?view=all');
-  await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Nothing Needs You' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   const sidebar = page.locator('.sidebar');
   await sidebar.getByRole('button', { name: 'Navigation', exact: true }).click();
-  for (const name of ['Overview', 'Settings']) {
+  for (const name of ['Needs You', 'Settings']) {
     const link = sidebar.getByRole('link', { name, exact: true });
     await link.scrollIntoViewIfNeeded();
     await expect(link).toBeInViewport({ ratio: 1 });
@@ -30,7 +30,7 @@ test('compact navigation keeps every project and workspace link reachable', asyn
   await expect(page).toHaveURL(/\/projects\/p10/);
 });
 
-test('compact inspector keeps tabs and log content reachable with long names', async ({ page }) => {
+test('compact task view keeps the controls and the log reachable with long names', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 700 });
   const longTask = { ...task, title: longTitle };
   await mock(page, { ...snapshot, projects: [{ ...project, name: longName }], tasks: [longTask] });
@@ -38,52 +38,17 @@ test('compact inspector keeps tabs and log content reachable with long names', a
   await page.route('**/api/v1/tasks/t1/log', route => route.fulfill({ json: {
     messages: Array.from({ length: 30 }, (_, i) => ({ ...detail.messages[0], id: `m${i}`, text: `Log entry ${i}` })), nextBefore: null,
   } }));
-  await page.goto('/tasks/t1?tab=controls');
-  const controls = page.getByRole('tab', { name: 'Controls' });
+  await page.goto('/projects/p1?view=task&task=t1');
+  await expect(page.getByRole('heading', { level: 1, name: longTitle, exact: true })).toBeVisible();
+  const controls = page.getByRole('button', { name: 'Start Follow-Up' });
   await expect(controls).toBeVisible();
-  const panel = page.getByRole('tabpanel', { name: 'Controls' });
-  expect((await panel.boundingBox())!.width).toBeGreaterThan(200);
-  await controls.focus();
-  await page.keyboard.press('End');
-  const log = page.getByRole('tab', { name: 'Log' });
-  await expect(log).toBeFocused();
-  await expect(log).toHaveAttribute('aria-selected', 'true');
-  const logPanel = page.getByRole('tabpanel', { name: 'Log' });
-  await expect(logPanel).toBeVisible();
-  const last = logPanel.getByText('Log entry 29', { exact: true });
+  expect((await controls.boundingBox())!.width).toBeGreaterThan(100);
+  await page.locator('.task-page > details > summary').click();
+  await page.getByText('Execution Log', { exact: true }).click();
+  const last = page.getByText('Log entry 29', { exact: true });
   await last.scrollIntoViewIfNeeded();
   await expect(last).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
-});
-
-test('compact board preserves readable task signals and task navigation', async ({ page }) => {
-  await page.setViewportSize({ width: 360, height: 800 });
-  await mock(page, {
-    ...snapshot,
-    projects: [{ ...project, name: longName.repeat(3) }],
-    tasks: [task, { ...task, id: 'archived', title: 'Prior clamp task', archived: true, status: 'accepted' }],
-  });
-  await page.goto('/?view=all');
-  const table = page.getByRole('table', { name: 'Tasks' });
-  const headers = table.getByRole('columnheader');
-  await expect(headers).toHaveText(['Task', 'Phase', 'Verification', 'Next Action']);
-  const cells = table.getByRole('row').last().getByRole('cell');
-  await expect(cells).toHaveCount(4);
-  for (const [index, label] of [[1, 'Phase'], [2, 'Verification'], [3, 'Next Action']] as const) {
-    await expect(cells.nth(index).getByText(label, { exact: true })).toBeVisible();
-  }
-  const boxes = await cells.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()));
-  expect(Math.min(boxes[1].width, boxes[2].width)).toBeGreaterThanOrEqual(100);
-  expect(Math.max(boxes[1].width, boxes[2].width) / Math.min(boxes[1].width, boxes[2].width)).toBeLessThan(1.5);
-  expect(boxes[0].width).toBeGreaterThan(boxes[1].width);
-  expect(boxes[3].width).toBeGreaterThan(boxes[2].width);
-  await page.getByRole('button', { name: 'Settled', exact: true }).click();
-  const archived = table.getByRole('row').filter({ hasText: 'Prior clamp task' }).getByText(/Archived$/);
-  await expect(archived).toBeInViewport({ ratio: 1 });
-  await page.getByRole('button', { name: 'All', exact: true }).click();
-  const link = table.getByRole('link', { name: /Repair clamp/ });
-  await link.click();
-  await expect(page).toHaveURL(/\/tasks\/t1/);
 });
 
 test('contract conditions adapt to the project pane at tablet width', async ({ page }) => {
@@ -91,8 +56,8 @@ test('contract conditions adapt to the project pane at tablet width', async ({ p
   await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, digest: 'project-digest', claims: [
     { id: 'c1', statement: 'The result stays within the permitted bounds.', assumptions: ['The input is within the permitted bounds.'], plannedChecks: ['behavior'] },
   ] } }] });
-  await page.goto('/projects/p1?view=contract');
-  await page.getByText('Claim 1', { exact: true }).click();
+  await page.goto('/projects/p1?view=rules');
+  await page.getByText('Rule 1', { exact: true }).click();
   const condition = page.getByText('Condition 1.1', { exact: true }).locator('..');
   await expect(condition).toContainText('The input is within the permitted bounds.');
   const matrix = page.locator('.contract-matrix');
@@ -100,7 +65,7 @@ test('contract conditions adapt to the project pane at tablet width', async ({ p
   const boxes = await cells.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()));
   expect(boxes.length).toBeGreaterThanOrEqual(2);
   expect(boxes[1].top).toBeGreaterThanOrEqual(boxes[0].bottom - 1);
-  await page.getByText('Exact Scope', { exact: true }).click();
+  await page.locator('section.console-content > details > summary', { hasText: 'Details' }).click();
   await expect(page.getByText(base, { exact: true })).toBeVisible();
   await expect(page.getByText('project-digest', { exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(780);

@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
-import type { Assurance, AttentionItem, ContractClaim, Project, ProjectRequirements, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
+import type { Assurance, ContractClaim, NeedsList, Project, ProjectRequirements, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
+import { canReviewAcceptance } from '@hypertrial/contracts';
 import ProjectPanel, { projectHref } from './ProjectPanel';
 
 const scenarios = [
  'Awaiting Approval', 'Approved; Ready to Verify', 'Execution Running', 'Verification Running',
  'Violation and Unresolved Check', 'Ready for Acceptance', 'Accepted', 'Candidate Changed',
- 'Contract Changed', 'Monitor Disconnected', 'Pause Requested', 'Pause Confirmed',
+ 'Rules Changed', 'Monitor Disconnected', 'Pause Requested', 'Pause Confirmed',
  'Pause Outcome Unknown', 'Pause Rejected', 'Pause Failed', 'Evidence Integrity Invalid',
 ] as const;
 const stamp = '2026-11-26T08:00:00.000Z';
@@ -48,15 +49,9 @@ function example(index: number) {
    : index === 3 ? 'verifying' : index === 6 ? 'accepted' : index === 11 ? 'interrupted' : 'review',
   createdAt:stamp, updatedAt:stamp, baseRevision:base, candidateRevision, assurance,
  };
- const attention: AttentionItem[] = [];
- if (reviewNeeded) attention.push({id:'approval', projectId:project.id, kind:'unconfigured', severity:'medium', title:'Contract Review Needed', detail:'Review the selected contract scope.', createdAt:stamp});
- if (index === 4) attention.push(
-  {id:'violation', projectId:project.id, taskId:task.id, kind:'violation', severity:'high', title:'Archive Precedence Violation', detail:'See the synthetic counterexample in Assurance.', createdAt:stamp},
-  {id:'timeout', projectId:project.id, taskId:task.id, kind:'incomplete', severity:'medium', title:'Poll Check Unresolved', detail:'The synthetic check timed out.', createdAt:stamp});
- if (index === 15) attention.push({id:'integrity', projectId:project.id, taskId:task.id, kind:'incomplete', severity:'high', title:'Evidence Integrity Invalid', detail:'The fixture artifact failed its integrity check.', createdAt:stamp});
  const data: Snapshot = {
   version:1, mode:'fixture', revision:index, observation:{generation:'design-fixture', observedAt:stamp},
-  projects:[project], tasks:[task], attention, readiness:[], models:[], claudeModels:[], settings:{theme:'dark', model:'', effort:'', concurrency:1},
+  projects:[project], tasks:[task], readiness:[], models:[], claudeModels:[], settings:{theme:'dark', model:'', effort:'', concurrency:1},
  };
  const detail: TaskDetail = {
   task, diff:'--- a/archive\n+++ b/archive\n- select newest record\n+ apply the first matching rule',
@@ -75,7 +70,12 @@ function example(index: number) {
   status:index === 15 ? 'invalid' : !haveRun ? 'unavailable' : 'available',
   assurance, record:haveRun ? {status:checkStatus, recordedAt:stamp, runner:'docker', artifactNames:['synthetic-result.json'], toolVersions:[], omissions:[]} : undefined,
  };
- return {data, connected:!disconnected, fixture:{detail, requirements, evidence}};
+ // Same wording as the server's needs.ts for the items these scenarios raise.
+ const needs: NeedsList = {items: [], audit: {archive: 'approve'}, unavailable: []};
+ if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before changes are verified.', action:'Review', view:'rules'});
+ if (canReviewAcceptance(task)) needs.items.push({id:'accept-change:'+task.id, kind:'accept-change', projectId:project.id, taskId:task.id, title:task.title+' is ready to accept', detail:'Independent checks are complete. Review what they cover before accepting.', action:'Review', view:'task'});
+ if (index === 4) needs.items.push({id:'checks-failed:'+task.id, kind:'checks-failed', projectId:project.id, taskId:task.id, title:task.title+' has failed checks', detail:'At least one check reports a violation.', action:'Inspect', view:'task'});
+ return {data, connected:!disconnected, needs, fixture:{detail, requirements, evidence}};
 }
 
 export default function DesignPreview() {
@@ -89,7 +89,7 @@ export default function DesignPreview() {
    else delete document.documentElement.dataset.theme;
   };
  }, []);
- const {data, connected, fixture} = example(index);
+ const {data, connected, needs, fixture} = example(index);
  return <div className="app-shell" data-testid="design-preview">
   <main className="main">
    <header className="topbar">
@@ -106,8 +106,8 @@ export default function DesignPreview() {
      <p>With synthetic data only. The preview has no connection to a live workspace.</p>
      <h2>Independent Signals</h2>
      <ul className="console-list">{['Execution', 'Check Activity', 'Check Outcome', 'Applicability', 'Freshness', 'Integrity', 'Telemetry', 'Approval', 'Eligibility', 'Operator Decision'].map(label => <li key={label}>{label}</li>)}</ul>
-    </section> : <ProjectPanel data={data} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}}/>}/>
-    <Route path="*" element={<Navigate replace to={projectHref('archive','operations',undefined,true)}/>}/>
+    </section> : <ProjectPanel data={data} needs={needs} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}} retryNeeds={() => {}}/>}/>
+    <Route path="*" element={<Navigate replace to={projectHref('archive','task','archive-task',true)}/>}/>
    </Routes>
   </main>
  </div>;

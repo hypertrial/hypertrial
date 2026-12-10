@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test';
 import { approvedScope, dryRunRecord, emptyScope, ex, mockAudit, needsApproval, type AuditMock } from './audit';
+import { needsEmpty } from './ui';
 
 // Mocked Scope view for scope-hardening.spec.ts. mockAudit answers the GETs, and this layer answers the scope POSTs (draft,
 // dry run and save) and moves the scope on as Mentat would. A start completes unless the test passes its receipt in `start`.
@@ -35,6 +36,7 @@ export async function mockScope(page: Page, scope: Json, options: { theme?: 'lig
     if (request.method() !== 'POST') return route.fallback();
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     mock.bodies.push({ method: 'POST', path, body });
     if (path.endsWith('/scope')) {
       mock.scope = { ...needsApproval(unsaved), draft: mock.scope.draft, changes: { draft: mock.scope.changes?.draft ?? null, approved: null }, requirements: body.requirements };
