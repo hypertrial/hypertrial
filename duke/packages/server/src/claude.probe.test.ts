@@ -1,15 +1,10 @@
-import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { runSandboxProbe, signedIn } from './claude';
+import { runSandboxProbe } from './claude';
 
-// Real SDK run: needs `ant` signed in. Skipped otherwise, like the Docker-backed tests. One run costs about $0.002.
-function antSignedIn(): boolean {
-  try { return signedIn(execFileSync('ant', ['auth', 'status'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })); }
-  catch (error) { return signedIn(String((error as { stdout?: string }).stdout ?? '')); }
-}
-const signed = antSignedIn();
+// Real paid SDK run (about $0.002): only with DUKE_LIVE_CLAUDE=1 and `ant` signed in, never in a default gate.
+const live = process.env.DUKE_LIVE_CLAUDE === '1';
 
-describe.skipIf(!signed)(signed ? 'Claude sandbox probe (real SDK)' : 'Claude sandbox probe (skipped: ant is not signed in)', () => {
+describe.skipIf(!live)(live ? 'Claude sandbox probe (real SDK)' : 'Claude sandbox probe (skipped: set DUKE_LIVE_CLAUDE=1)', () => {
   it('passes the Seatbelt readiness probe with the task configuration, under $0.01', async () => {
     const result = await runSandboxProbe();
     console.info('probe cost', result.costUsd);

@@ -232,6 +232,6 @@ the detail says the check could not run.
   response handling, path guard cases (symlinks, `.GIT`), the probe's failure
   paths, the bounded probe retries (backoff, three attempts, manual re-check), turn IDs,
   held messages, cancelled questions, temp folder cleanup and the sweep.
-- A sandbox probe test runs with `ant` signed in (`claude.probe.test.ts`). Otherwise it is skipped with a reason.
+- A live sandbox probe test (`claude.probe.test.ts`, about $0.002) runs only with `DUKE_LIVE_CLAUDE=1` and `ant` signed in; default gates skip it with a reason. Every other test runs with a guard (`tests/unit/no-real-claude.setup.ts`) that fails if it reaches the real Claude client.
 - e2e: Setup's Check Again when the Claude check could not run (`tests/e2e/setup.spec.ts`).
 - e2e: New Task defaults (`tests/workbench.spec.ts`): Claude when ready; Codex with the reason linked when not.

@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -138,7 +139,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration
     makePythonRepo(source);
     const sourceHead = git(source, 'rev-parse', 'HEAD');
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-audit-')));
-    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient });
+    service = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient });
     const s = service;
 
     const project = await s.addProject(source);
@@ -200,7 +201,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat audit integration
     process.env.PATH = `${codexDir}${delimiter}${savedPath ?? ''}`;
     source = realpathSync(mkdtempSync(join(tmpdir(), 'duke-campaign-src-')));
     makePythonRepo(source);
-    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient });
+    service = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient });
     const s = service;
 
     // Workspace, scope and Gate A, through the service.

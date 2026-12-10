@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
@@ -32,7 +33,7 @@ class Bridge extends EventEmitter {
 function setup() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-scope-'))); dirs.push(dir);
   const bridge = new Bridge();
-  const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge });
+  const s = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge });
   services.push(s);
   return { s, bridge };
 }

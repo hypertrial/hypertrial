@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -257,7 +258,7 @@ describe('service regression contracts', () => {
       const t = await s.createTask({backend:'codex', projectId: p.id, title: 'Race', goal: 'Work' }); await ready;
       expect(s.get<any>('task', t.id).status).toBe('starting'); s.close(); services.splice(services.indexOf(s), 1); release(); await done;
       await new Promise(resolve => setImmediate(resolve)); expect(start).not.toHaveBeenCalled();
-      const resumed = new DukeService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      const resumed = new DukeService({ claude: fakeClaude, dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } });
     } finally { release(); worktree.mockRestore(); start.mockRestore(); }
   });
@@ -315,7 +316,7 @@ describe('service regression contracts', () => {
       s.close(); services.splice(services.indexOf(s), 1);
       const callbacks = client.options as any; callbacks.onMessage({ role: 'assistant', text: 'late' }); callbacks.onRequest({ id: 'late', kind: 'command', title: 'late', detail: 'late' }); callbacks.onCompleted({ status: 'completed' });
       release({ threadId: 'late-thread', turnId: 'late-turn' }); await new Promise(resolve => setImmediate(resolve));
-      const resumed = new DukeService({ dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      const resumed = new DukeService({ claude: fakeClaude, dataDir: s.dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', t.id)).toMatchObject({ status: 'interrupted' }); expect(resumed.get<any>('task', t.id).threadId).toBeUndefined();
       expect((await resumed.detail(t.id)).messages.some(m => m.text === 'late')).toBe(false);
     } finally { start.mockRestore(); }
@@ -456,22 +457,22 @@ describe('runtime ownership and canonical data paths', () => {
     const dataDir = temp(), first = new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge, codex: FakeCodex as unknown as typeof CodexClient, claude: FakeClaude as unknown as typeof ClaudeClient }); services.push(first);
     const task = { id: 'active', status: 'running', assurance: { freshness: 'current', eligible: true, accepted: false, claims: [] } }; first.put('task', task.id, task);
     const owner = first.get('runtime', 'owner');
-    expect(() => new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge })).toThrow(/already using/i);
+    expect(() => new DukeService({ claude: fakeClaude, dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge })).toThrow(/already using/i);
     expect(first.get('runtime', 'owner')).toEqual(owner); expect(first.get('task', task.id)).toEqual(task); expect(first.get('quarantine', task.id)).toBeUndefined();
     first.close(); services.splice(services.indexOf(first), 1);
-    const second = new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(second);
+    const second = new DukeService({ claude: fakeClaude, dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(second);
     expect(second.get<any>('task', task.id)).toMatchObject({ status: 'interrupted', assurance: { freshness: 'unknown' } }); expect(second.get('quarantine', task.id)).toBe(true);
   });
   it('takes over an owner whose process has exited', () => {
-    const dataDir = temp(), first = new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(first);
+    const dataDir = temp(), first = new DukeService({ claude: fakeClaude, dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(first);
     const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']); expect(exited.status).toBe(0); expect(exited.pid).toBeGreaterThan(0);
     first.put('runtime', 'owner', { pid: exited.pid, nonce: 'dead-owner' }); first.close(); services.splice(services.indexOf(first), 1);
-    const second = new DukeService({ dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(second);
+    const second = new DukeService({ claude: fakeClaude, dataDir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(second);
     expect(second.get<any>('runtime', 'owner')).toMatchObject({ pid: process.pid }); expect(second.get<any>('runtime', 'owner').nonce).not.toBe('dead-owner');
   });
   it('canonicalizes an aliased data directory so a settled clean worktree can be removed', async () => {
     const parent = temp(), actual = join(parent, 'actual'), alias = join(parent, 'alias'); mkdirSync(actual); symlinkSync(actual, alias);
-    const bridge = new FakeBridge(), s = new DukeService({ dataDir: join(alias, 'data'), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s);
+    const bridge = new FakeBridge(), s = new DukeService({ claude: fakeClaude, dataDir: join(alias, 'data'), mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s);
     expect(s.dataDir).toBe(realpathSync(join(alias, 'data')));
     const r = repo(), project = await s.addProject(r.path), rev = r.git('rev-parse', 'HEAD'), workspace = join(s.dataDir, 'workspaces', 'aliased'); mkdirSync(join(s.dataDir, 'workspaces'));
     r.git('worktree', 'add', '-b', 'alias-cleanup', workspace, rev);
@@ -536,7 +537,7 @@ describe('verification intent and capture recovery', () => {
     else { r.git('-C', workspace, 'add', 'file'); r.git('-C', workspace, 'commit', '-qm', 'Unrelated user commit'); head = r.git('-C', workspace, 'rev-parse', 'HEAD'); s.put('captureIntent', id, { head: rev }); }
     s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
-    const bridge = new FakeBridge(), resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
+    const bridge = new FakeBridge(), resumed = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
     if (kind === 'legacy pinned checkpoint') {
       const recovered = await resumed.recover(id, true);
       expect(recovered).toMatchObject({ status: 'review', candidateRevision: head, assurance: { eligible: false, accepted: false } });
@@ -580,7 +581,7 @@ describe('verification intent and capture recovery', () => {
     s.put('captureIntent', id, { head: rev });
     s.put('task', id, { id, projectId: p.id, model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pending', freshness: 'unknown', eligible: false, accepted: false, claims: [] } });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
-    const bridge = new FakeBridge(), resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
+    const bridge = new FakeBridge(), resumed = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
     await expect(resumed.recover(id, true)).rejects.toThrow(/inspect|identity/i);
     expect(resumed.get<any>('task', id)).toMatchObject({ status: 'interrupted', candidateRevision: rev });
     expect(resumed.get('quarantine', id)).toBe(true); expect(r.git('-C', workspace, 'rev-parse', 'HEAD')).toBe(head);
@@ -599,7 +600,7 @@ describe('verification intent and capture recovery', () => {
       await expect(s.recover(id, true)).rejects.toThrow(/confirm/i);
       const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1); release();
       await expect(recovering).rejects.toThrow(/stopping/i);
-      const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      const resumed = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', id)).toMatchObject({ status: 'interrupted', candidateRevision: rev });
       expect(resumed.get('quarantine', id)).toBe(true); expect(resumed.get('captureIntent', id)).toEqual({ head: rev });
     } finally { release(); inspect.mockRestore(); }
@@ -614,7 +615,7 @@ describe('verification intent and capture recovery', () => {
     s.put('task', id, { id, projectId: p.id, title: 'Work', model: 'codex', status: 'capturing', baseRevision: rev, worktreePath: workspace, candidateRevision: rev, assurance: { status: 'pass', revision: rev, runId: 'old-run', freshness: 'current', eligible: true, accepted: true, claims: [] } });
     s.put('captureIntent', id, { head: rev });
     const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
-    const bridge = new FakeBridge(), resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
+    const bridge = new FakeBridge(), resumed = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(resumed);
     const aside = `${workspace}-temporarily-missing`; renameSync(workspace, aside);
     try {
       await expect(resumed.recover(id, true)).rejects.toThrow(/missing.*restore.*inspect/i);
@@ -686,7 +687,7 @@ describe('worktree recovery and bridge shutdown races', () => {
       const verifying = s.verify('pending'); await ready; const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1);
       settle(outcome === 'reject' ? new Error('late failure') : method === 'project.inspect' ? { status: 'approved', claims: [] } : { operationId: 'late' });
       await expect(verifying).resolves.toBeDefined();
-      const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
+      const resumed = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed);
       expect(resumed.get<any>('task', 'pending').status).toBe('interrupted');
       if (method === 'project.inspect') expect(bridge.calls.filter(c => c.method === 'verification.start')).toHaveLength(0);
     });
@@ -698,7 +699,7 @@ describe('worktree recovery and bridge shutdown races', () => {
     vi.spyOn(bridge, 'call').mockImplementation((name, params) => name === 'operation.get' ? new Promise(resolve => { entered(); settle = resolve; }) : original(name, params));
     await s.verify('poll'); await ready; const dir = s.dataDir; s.close(); services.splice(services.indexOf(s), 1); settle({ status: 'completed', runId: 'late' }); await new Promise(resolve => setImmediate(resolve));
     expect(bridge.calls.some(c => c.method === 'runs.get')).toBe(false);
-    const resumed = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed); expect(resumed.get<any>('task', 'poll').status).toBe('interrupted');
+    const resumed = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: new FakeBridge() as unknown as MentatBridge }); services.push(resumed); expect(resumed.get<any>('task', 'poll').status).toBe('interrupted');
   });
 });
 

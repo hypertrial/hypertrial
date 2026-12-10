@@ -12,10 +12,14 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const directories:string[]=[];
+// Stands in for the real Claude client: Claude reads as unavailable and no `ant` or SDK call is made.
+const fakeClaude=({inspect:async()=>({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Claude is not used by this test.'})}) as unknown as typeof ClaudeClient;
 // Readiness reports only a paired Mentat build, so these tests stand in for a bridge that answers initialize with the pinned identity.
 const pairedBridge=(service:DukeService)=>vi.spyOn((service as any).bridge,'call').mockImplementation(async(method)=>{if(method!=='initialize')throw new Error(`Unexpected ${method}`);return {protocol:2,instanceId:'test',mentat:{version:'0.1.3.dev0',packageDigest:'a'.repeat(64),codex:'0.174.0'}};});
 // Readiness runs a Mentat binary only after it reports the expected identity, so each fake answers that probe with the expected build (uv sync --locked).
-const identityProbe=()=>`if [ "$1" = --version ]; then printf '%s' '${JSON.stringify(expectedMentatPin())}'; exit 0; fi\n`;
+// Reading the pin starts the in-tree Mentat (Python), so it is read once per file, not once per fake binary.
+let pinJson:string|undefined;
+const identityProbe=()=>{pinJson??=JSON.stringify(expectedMentatPin());return `if [ "$1" = --version ]; then printf '%s' '${pinJson}'; exit 0; fi\n`;};
 function temp(){const path=mkdtempSync(join(tmpdir(),'duke-test-'));directories.push(path);return path;}
 afterEach(()=>{vi.restoreAllMocks();for(const path of directories.splice(0))rmSync(path,{recursive:true,force:true});});
 function setup(dataDir=temp()){vi.spyOn(CodexClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: native runtime unavailable.'});vi.spyOn(ClaudeClient,'inspect').mockResolvedValue({models:[],authenticated:false,sandboxSupported:false,version:'test',detail:'Test fixture: Claude unavailable.'});const server=createApp({dataDir,origin:'http://127.0.0.1:4310',host:'127.0.0.1:4310',mentatBin:'/missing/mentat'});const req=(path:string,init:RequestInit={})=>server.app.request(path,{...init,headers:{host:'127.0.0.1:4310',...init.headers}});return {server,req};}
@@ -50,7 +54,7 @@ describe('local API',()=>{
   it.skipIf(!existsSync(inTreeMentat))('accepts only scoped doctor results and handles failed or malformed output',async()=>{
     const dir=temp(), bin=join(dir,'mentat'), args=join(dir,'args'), base='a'.repeat(40), digest='b'.repeat(64), repo=temp();
     const project={id:'p',path:repo,baseRevision:base,contract:{status:'needs-approval',digest,claims:[]}};
-    const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
+    const service=new DukeService({dataDir:temp(),mentatBin:bin,claude:fakeClaude}); pairedBridge(service);
     // The fake records its argv and refuses any flag the doctor does not accept.
     // The eager bridge connection runs the same binary, so only a doctor run records its argv.
     const output=(value:unknown,code=0)=>{writeFileSync(bin,`#!/bin/sh\n${identityProbe()}case " $* " in *" doctor "*) printf '%s\\n' "$@" > '${args}';; esac\nwhile [ $# -gt 0 ]; do case "$1" in --state|--repo|--base) shift 2;; doctor|--json) shift;; *) echo "unrecognized arguments: $1" >&2; exit 2;; esac; done\nprintf '%s' '${JSON.stringify(value)}'\nexit ${code}\n`);chmodSync(bin,0o700);};
@@ -80,7 +84,7 @@ process.on('SIGINT', () => { writeFileSync(marker, 'interrupted'); process.exit(
 if (process.argv.includes('doctor')) writeFileSync(marker, 'started');
 setInterval(() => {}, 1000);
 `,{mode:0o700});
-    const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
+    const service=new DukeService({dataDir:temp(),mentatBin:bin,claude:fakeClaude}); pairedBridge(service);
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       const readiness=service.projectReadiness('p');
@@ -96,7 +100,7 @@ setInterval(() => {}, 1000);
     const other={...expectedMentatPin(),packageDigest:'c'.repeat(64)};
     // The eager bridge connection runs the same binary as `bridge --stdio`; only a doctor run is recorded.
     writeFileSync(bin,`#!/bin/sh\nif [ "$1" = --version ]; then printf '%s' '${JSON.stringify(other)}'; exit 0; fi\ncase " $* " in *" doctor "*) printf run > '${args}';; esac\nprintf '{}'\n`);chmodSync(bin,0o700);
-    const service=new DukeService({dataDir:temp(),mentatBin:bin}); pairedBridge(service);
+    const service=new DukeService({dataDir:temp(),mentatBin:bin,claude:fakeClaude}); pairedBridge(service);
     try {
       service.put('project','p',project);vi.spyOn(service as any,'refreshProject').mockResolvedValue(project);
       expect(await service.projectReadiness('p')).toMatchObject({status:'blocked',detail:expect.stringContaining('is not the paired Mentat build')});
