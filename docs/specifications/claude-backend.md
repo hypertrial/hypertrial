@@ -164,6 +164,17 @@ scope drafts always use Claude.
     says a mapped surface lists at least one id of a requirement in the same FAS.
   - REVIEW_FINAL_SOURCE_PROMPT states the 4096-byte limit on summary plus findings, and the error gives the
     actual size. Final-source reviews get no retry feedback, so the prompt is the fix.
+- Review of those fixes:
+  - The unused `autonomy_final_review.validate_findings` is deleted. Its tests now cover the live
+    `autonomy_source_corrections.validate_result`.
+  - A surface whose path is not a string, or whose requirement_ids are not a list of strings, is a validation
+    error (retried with feedback), not a crash. Unknown ids in the error are capped at 5 and 80 characters each.
+  - `.mentat/fas.json` and `.mentat/workspace.json` can no longer be Audit component paths. That makes the
+    old obligation-source check redundant, so it is removed.
+  - The review prompt's size rule names the actual measure: ASCII-escaped JSON bytes.
+- These changes alter the execution toolchain identity, because the Python modules are hashed. An autonomy
+  session started on the old toolchain must be started again, and running Mentat processes report
+  "restart required".
 - Autonomy sessions on `claude` still record the attested policy's model
   `gpt-6.1-terra` at `high` (`autonomy_policy` schema 4 and
   `autonomy_config.validate_config`, which `check_policy` compares). The real

@@ -1424,3 +1424,18 @@ def test_a_mapped_surface_with_unknown_requirements_is_named_in_the_error(tmp_pa
     fas['surfaces'] = [{'path': 'app.py', 'status': 'mapped', 'requirement_ids': ids}]
     with pytest.raises(ValueError, match='surface references unknown requirements: app.py ' + re.escape(detail)):
         validate_specification(_write_fas(tmp_path, fas))
+
+
+@pytest.mark.parametrize('surface, message', [
+    ({'path': 5, 'status': 'mapped', 'requirement_ids': []}, 'must be a string and a list of strings'),
+    ({'path': 'app.py', 'status': 'mapped', 'requirement_ids': [{}]}, 'must be a string and a list of strings'),
+    ({'path': 'app.py', 'status': 'mapped', 'requirement_ids': [f'id-{n}' for n in range(6)] + ['x' * 2000]},
+     r"surface references unknown requirements: app\.py \['id-0', 'id-1', 'id-2', 'id-3', 'id-4'\]$"),
+])
+def test_malformed_or_long_surface_data_is_a_bounded_validation_error(tmp_path, surface, message):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    fas = _fas()
+    fas['surfaces'] = [surface]
+    with pytest.raises(ValueError, match=message):
+        validate_specification(_write_fas(tmp_path, fas))

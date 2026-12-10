@@ -454,11 +454,14 @@ def validate_specification(
             "unexamined",
         }:
             raise ValueError("every inventoried surface needs a mapping or explicit gap")
-        safe_relative_path(surface.get("path", ""))
+        if not isinstance(surface.get("path"), str) or not isinstance(surface.get("requirement_ids", []), list) or any(
+                not isinstance(item, str) for item in surface.get("requirement_ids", [])):
+            raise ValueError("surface path and requirement_ids must be a string and a list of strings")
+        safe_relative_path(surface["path"])
         if surface.get("status") == "mapped" and (
             not surface.get("requirement_ids") or not set(surface.get("requirement_ids", [])) <= ids
         ):  # the path and unknown ids go into the retry feedback, so the generator can fix them
-            unknown = sorted(str(item) for item in set(surface.get("requirement_ids") or []) - ids)[:5]
+            unknown = sorted(item[:80] for item in set(surface.get("requirement_ids") or []) - ids)[:5]
             raise ValueError(f"surface references unknown requirements: {surface['path']} "
                              f"{'lists no requirement_ids' if not surface.get('requirement_ids') else unknown}")
     surface_paths = [surface["path"] for surface in fas["surfaces"]]

@@ -154,34 +154,6 @@ def batch(plan: dict, obligations: list[dict]) -> dict:
     return {**body, "id": identity(body)}
 
 
-def validate_findings(result: dict) -> dict:
-    """Validate complete source findings without truncating model output."""
-    summary = result.get("summary")
-    findings = result.get("findings")
-    if not isinstance(summary, str) or not isinstance(findings, list):
-        raise ValueError("invalid final source findings")
-    size = len(json.dumps({"summary": summary, "findings": findings}, ensure_ascii=True).encode())
-    if size > 4096:
-        raise ValueError(f"final source findings exceed 4096 bytes ({size})")
-    try:
-        detail = json.loads(summary)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("invalid final source summary") from exc
-    if (not isinstance(detail, dict) or set(detail) != {"findings", "unresolved_dependencies"}
-            or not isinstance(detail["findings"], str) or not detail["findings"].strip()
-            or not isinstance(detail["unresolved_dependencies"], list)
-            or any(not isinstance(item, str) or not item.strip() for item in detail["unresolved_dependencies"])):
-        raise ValueError("invalid final source summary")
-    if result.get("decision") == "accept" and any(
-        not isinstance(result.get(field), list) or result[field]
-        for field in ("requirements", "claims", "verification_requests", "defects", "changes")
-    ):
-        raise ValueError("accepted final source review has unsupported output fields")
-    if result.get("decision") == "accept" and detail["unresolved_dependencies"]:
-        raise ValueError("accepted final source review has unresolved dependencies")
-    return detail
-
-
 def batch_linked_records(source_batch: dict, inventory_paths: set[str]) -> list[dict]:
     """Select only records directly or transitively linked to batch obligations."""
     obligations = source_batch["obligations"]
@@ -520,7 +492,8 @@ REVIEW_FINAL_SOURCE_PROMPT = (
     "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
     "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
     "requests there. Defer suspected application defects as unresolved; never weaken intent. "
-    "Keep summary and findings short: together, as JSON, they must fit in 4096 bytes (about 3,500 characters); "
+    "Keep summary and findings short: together, serialized as ASCII-escaped JSON, they must fit in 4096 bytes. "
+    "Write plain ASCII (any other character counts 6 bytes, and each quote inside summary counts 2); "
     "state each finding once, in a sentence or two. "
 )
 REVIEW_SPEC_PROMPT = (

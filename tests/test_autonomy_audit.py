@@ -1245,7 +1245,8 @@ def test_scoped_audit_rejects_new_mapping_outside_scope(tmp_path, monkeypatch):
                for finding in snapshot["findings"])
     # the generator is told the boundary the validator enforces
     assert prompts and all("Map a surface (status mapped) only for a path listed in "
-                           "SOURCE_CONTEXT_JSON.audit_scope.components[].paths" in prompt for prompt in prompts)
+                           "SOURCE_CONTEXT_JSON.audit_scope.components[].paths" in prompt
+                           and ".mentat/workspace.json and .mentat/fas.json, unmapped" in prompt for prompt in prompts)
 
 
 def test_scoped_audit_rejects_changes_to_approved_source_before_running_checks(tmp_path, monkeypatch):
