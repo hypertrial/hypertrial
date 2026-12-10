@@ -45,7 +45,7 @@ export default function ContractClaims({ claims, links }: {
      <div className="contract-inspection">
       <details><summary>Exact Wording</summary><p>{claim.statement}</p>{claim.assumptions.length > 0 && <ul>{claim.assumptions.map((item, i) => <li key={i}>{item}</li>)}</ul>}</details>
       <details><summary>Evidence</summary>{claim.checks?.length ? <ul>{claim.checks.map(check => <li key={check.id}><strong>{check.kind} · {check.status}</strong> {check.detail}</li>)}</ul>
-       : links ? <Link to={links.evidence}>Open Candidate Assurance</Link> : <p>Recorded evidence is available in Assurance.</p>}</details>
+       : links ? <Link to={links.evidence}>Open Candidate Assurance</Link> : <p>Recorded evidence is on the task page, under Checks.</p>}</details>
      </div>
     </div>
    </details>;

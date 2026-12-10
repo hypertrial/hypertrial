@@ -212,6 +212,13 @@ for (const scenario of offlineStates) {
   });
 }
 
+test('offline, New Task on the project page is disabled', async ({ page }) => {
+  await serve(page, { task: taskWith('review', passing), offline: true });
+  await page.goto('/projects/p1');
+  await expect(page.getByText('Live Updates Unavailable', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'New Task', exact: true })).toBeDisabled();
+});
+
 // (f) An unknown acceptance decision: the unconfirmed notice, and Check Decision Receipt instead of Accept.
 
 test('an unknown acceptance decision shows the unconfirmed notice with Check Decision Receipt and no enabled Accept', async ({ page }) => {

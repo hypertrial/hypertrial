@@ -19,7 +19,11 @@ const working: Partial<Record<Task['status'], string>> = {
  capturing: 'Duke is capturing the change.', verifying: 'Checks are running on this change.',
 };
 const claimResults: Record<string, string> = { pass: 'Pass', fail: 'Violation', violation: 'Violation', incomplete: 'Could not finish' };
-const plainResult = (status?: string) => status === undefined ? 'Not reported' : Object.hasOwn(claimResults, status) ? claimResults[status] : status;
+// A claim without its own status takes the worst result of its checks.
+const plainResult = (status?: string, checks: {status: string}[] = []) => {
+ const worst = status ?? ['violation', 'fail', 'incomplete', 'pass'].find(value => checks.some(check => check.status === value));
+ return worst === undefined ? 'Not reported' : Object.hasOwn(claimResults, worst) ? claimResults[worst] : worst;
+};
 
 // One task page: the status sentence and its action, then the agent request, the change, its checks, talking to the agent, and details.
 // Machine detail loads only when its disclosure opens.
@@ -100,7 +104,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
   const {task: live, project: p, readOnly: disconnected} = current.current;
   const evaluation = r.subject as DecisionEvaluation;
   const digest = live.assurance.contractDigest ?? (p?.baseRevision === live.baseRevision ? p?.contract.digest : undefined);
-  return !disconnected && !!p && (r.kind === 'review' ? live.status === 'review' && live.assurance.freshness === 'current' && live.assurance.runId === evaluation.runId && !live.assurance.accepted : canReviewAcceptance(live)) && evaluation.scope.repo === p.path && evaluation.scope.base === live.baseRevision && evaluation.revision === live.candidateRevision && evaluation.scope.contract_digest === digest;
+  return !disconnected && !!p && (r.kind === 'review' ? live.status === 'review' && live.assurance.freshness === 'current' && live.assurance.runId === evaluation.runId && !live.assurance.accepted : canReviewAcceptance(live) && live.assurance.runId === evaluation.runId) && evaluation.scope.repo === p.path && evaluation.scope.base === live.baseRevision && evaluation.revision === live.candidateRevision && evaluation.scope.contract_digest === digest;
  };
  const reviewDisabled = readOnly || busy || freshness !== 'current' || task.status !== 'review' || assurance.accepted || unknownDecisions.length > 0;
  const verifyControl = canVerify && <button className="button secondary" disabled={readOnly || busy} onClick={verifyCandidate}><ShieldCheck size={15}/> Verify Candidate</button>;
@@ -145,7 +149,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
  </section>;
  // The plain results of each rule on this change. The decision dialog shows the same list.
  const claimList = assurance.claims.length ? <ul className="console-list">{assurance.claims.map(claim => <li key={claim.id}>
-  <strong>{claim.statement}</strong> <small>{plainResult(claim.status)}</small>
+  <strong>{claim.statement}</strong> <small>{plainResult(claim.status, claim.checks)}</small>
   {claim.checks?.map(check => <p key={check.id}>{check.detail}</p>)}
  </li>)}</ul> : <p className="muted-block">No claims available for this run.</p>;
  const checkResults = <>
@@ -164,7 +168,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
  return <div className="task-page">
  <ErrorNotice error={error || query.error}/>
  <p className="project-status" role="status">{headline.text}{headline.action}</p>
- {unknownDecisions.map(item => <div className="notice" key={item.requestId}>Decision outcome unknown for run <code>{runOf(item)}</code>. Check Decision Receipt asks Mentat whether it was recorded; it does not decide again. <button className="button secondary" disabled={readOnly || busy} onClick={() => act('/decisions/reconcile', {requestId: item.requestId})}>Check Decision Receipt</button></div>)}
+ {unknownDecisions.map(item => <div className="notice" key={item.requestId}>Decision outcome unknown. Check Decision Receipt asks Mentat whether it was recorded; it does not decide again. <button className="button secondary" disabled={readOnly || busy} onClick={() => act('/decisions/reconcile', {requestId: item.requestId})}>Check Decision Receipt</button></div>)}
  {query.isLoading ? <p>Loading requests…</p> : query.error ? <button className="button secondary" onClick={() => query.refetch()}>Retry Loading Task Details</button> : task.status === 'waiting' && !requestsCurrent ? <p>Refreshing requests…</p> : pendingRequests}
  {task.error && <p className="notice">{task.error}</p>}
  <section className="project-section" aria-labelledby="task-goal-title">
@@ -516,7 +520,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     <ul>{review.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
   </> : null;
   const actions = <div className="dialog-actions">
-    <button className="button secondary" onClick={close}>Cancel</button>
+    <button className="button secondary" disabled={pending} onClick={close}>Cancel</button>
     <button className="button primary" disabled={pending || incomplete || !!blocked} onClick={async () => {
       if (pending || blocked || incomplete) return;
       setPending(true);
@@ -526,7 +530,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     </button>
   </div>;
   return <Dialog title={approval ? 'Approve Project Rules' : scopeApproval ? 'Approve Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
-    returnFocus={returnFocus} className="approval-dialog">
+    returnFocus={returnFocus} className="approval-dialog" locked={pending}>
     {approval ? <>
       <div className="approval-body">
         <p className="approval-context">Approve the project rules for <strong>{repository}</strong>.</p>

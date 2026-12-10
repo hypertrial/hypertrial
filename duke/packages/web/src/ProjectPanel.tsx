@@ -120,7 +120,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
    <section className="project-section" aria-labelledby="tasks-title">
     <div className="console-view-header">
      <h2 id="tasks-title">Tasks</h2>
-     <button className="button primary" onClick={newTask}>New Task</button>
+     <button className="button primary" disabled={readOnly} onClick={newTask}>New Task</button>
     </div>
     {active.length ? <ul className="console-list">{active.map(taskRow)}</ul> : <p className="page-description">{archived.length ? 'No active tasks.' : 'No tasks yet.'}</p>}
     {archived.length > 0 && <details className="console-disclosure"><summary>Archived</summary><ul className="console-list">{archived.map(taskRow)}</ul></details>}
@@ -171,7 +171,7 @@ function ProjectRules({project, tasks, task, busy, error, act, readOnly, fixture
  const readiness = useQuery({
   queryKey: ['project-readiness', project.id, project.baseRevision, contract.digest],
   queryFn: () => request<unknown>(scope + '/readiness'),
-  enabled: dockerScope && !!contract.digest && !readOnly,
+  enabled: dockerScope && !!contract.digest && !readOnly && detailsOpen,
   retry: false,
   staleTime: Infinity,
   refetchOnWindowFocus: false,
@@ -286,7 +286,7 @@ function ProjectRules({project, tasks, task, busy, error, act, readOnly, fixture
     <h2 id="rule-ids-title">Rule Identifiers</h2>
     <ClaimIdentifiers claims={contract.claims}/>
    </section>}
-   {!fixture && contract.status !== 'unconfigured' && <ClaimsSpec project={project} readOnly={readOnly}/>}
+   {detailsOpen && !fixture && contract.status !== 'unconfigured' && <ClaimsSpec project={project} readOnly={readOnly}/>}
    {detailsOpen && <section aria-labelledby="recorded-requirements-title">
     <h2 id="recorded-requirements-title">Recorded Requirements</h2>
     <ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={requirements}/>
