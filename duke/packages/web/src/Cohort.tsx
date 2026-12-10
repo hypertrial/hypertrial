@@ -15,7 +15,7 @@ import './cohort.css';
 type ExportResult = { downloadUrl: string; verify: EvidenceVerifyResult };
 type ExportSubject = { campaignId: string } | { cohortId: string } | { taskId: string };
 
-const backends: { value: AuditBackend; label: string }[] = [{ value: 'codex', label: 'Codex (ChatGPT Plan)' }, { value: 'responses', label: 'OpenAI API Key' }];
+const backends: { value: AuditBackend; label: string }[] = [{ value: 'claude', label: 'Claude (Haiku 5.5)' }, { value: 'codex', label: 'Codex (ChatGPT Plan)' }, { value: 'responses', label: 'OpenAI API Key' }];
 const costCaps = [1, 2, 5, 10];
 const phaseLabels: Record<AuditPhase, string> = { waiting_for_runner: 'Waiting for Runner', preflight: 'Preflight', snapshot: 'Snapshot', session: 'Agent Session', report: 'Report', finished: 'Finishing' };
 const caseLabels: Record<CohortCase['status'], string> = { not_started: 'Not Started', queued: 'Queued', running: 'Running', cancel_requested: 'Canceling', completed: 'Completed', failed: 'Failed', canceled: 'Canceled', interrupted: 'Interrupted', skipped: 'Skipped' };
@@ -114,7 +114,7 @@ function CohortImport({ workspaceId, cohorts, readOnly, onImported, onOpen }: { 
   </div>;
 }
 
-// The StartAudit form (AuditRun.tsx): a backend, a time limit and a cost cap for the API key backend.
+// The StartAudit form (AuditRun.tsx): a backend, a time limit and a cost cap for the Claude and API key backends.
 function CohortStart({ cohort, readOnly }: { cohort: CohortResult; readOnly: boolean }) {
   const client = useQueryClient();
   const id = useId();
@@ -122,12 +122,13 @@ function CohortStart({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
   const group = useId();
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const keySet = !!system.data?.apiKey.set;
+  const claudeSignedIn = !!system.data?.claude.signedIn;
   const [seconds, setSeconds] = useState(limits[0].seconds);
-  const [backend, setBackend] = useState<AuditBackend>('codex');
+  const [backend, setBackend] = useState<AuditBackend>('claude');
   const [costCap, setCostCap] = useState(2);
-  const unavailable = backend === 'responses' && !keySet;
+  const unavailable = (backend === 'claude' && !claudeSignedIn) || (backend === 'responses' && !keySet);
   const start = useMutation({
-    mutationFn: () => post<CohortResult>(`/cohorts/${encodeURIComponent(cohort.cohortId)}/start`, { backend, seconds, ...(backend === 'responses' ? { costCap } : {}) }),
+    mutationFn: () => post<CohortResult>(`/cohorts/${encodeURIComponent(cohort.cohortId)}/start`, { backend, seconds, ...(backend === 'claude' || backend === 'responses' ? { costCap } : {}) }),
     onSuccess: result => {
       client.setQueryData(['cohort', result.cohortId], result);
       void client.invalidateQueries({ queryKey: ['cohorts', cohort.workspaceId] });
@@ -142,16 +143,17 @@ function CohortStart({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
       <fieldset className="audit-backend">
         <legend>Backend</legend>
         {backends.map(choice => <label key={choice.value} className="audit-radio">
-          <input type="radio" name={group} value={choice.value} checked={backend === choice.value} disabled={start.isPending || (choice.value === 'responses' && !keySet)} onChange={() => setBackend(choice.value)}/>
+          <input type="radio" name={group} value={choice.value} checked={backend === choice.value} disabled={start.isPending || (choice.value === 'claude' && !claudeSignedIn) || (choice.value === 'responses' && !keySet)} onChange={() => setBackend(choice.value)}/>
           {choice.label}
         </label>)}
       </fieldset>
+      {!claudeSignedIn && <p className="audit-hint">The Claude backend needs a sign-in. <Link to="/setup">Sign In to Claude in Setup</Link></p>}
       {!keySet && <p className="audit-hint">The OpenAI API Key backend needs a saved key. <Link to="/setup">Set the Key in Setup</Link></p>}
       <label htmlFor={id}>Time Limit</label>
       <select id={id} value={seconds} disabled={start.isPending} onChange={event => setSeconds(Number(event.target.value))}>
         {limits.map(limit => <option key={limit.seconds} value={limit.seconds}>{limit.label}</option>)}
       </select>
-      {backend === 'responses' && <>
+      {(backend === 'claude' || backend === 'responses') && <>
         <label htmlFor={costId}>Cost Cap</label>
         <select id={costId} value={costCap} disabled={start.isPending} onChange={event => setCostCap(Number(event.target.value))}>
           {costCaps.map(cap => <option key={cap} value={cap}>${cap}</option>)}

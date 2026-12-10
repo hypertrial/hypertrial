@@ -58,6 +58,8 @@ function unpack(name, tool, file, env) {
     const [saved] = Object.values(tool.bin);
     copyFileSync(file, join(toolDir, saved));
     chmodSync(join(toolDir, saved), 0o755);
+  } else if (tool.archive === 'zip') {
+    run('/usr/bin/ditto', ['-x', '-k', file, toolDir]);
   } else {
     run('tar', ['-xf', file, '-C', toolDir]);
   }
@@ -207,6 +209,7 @@ function checkTools(env, home) {
   if (output(join(bin, 'codex'), ['--version'], { env: e }) !== `codex-cli ${lock.tools.codex.version}`) fail(`codex is not ${lock.tools.codex.version}`);
   if (!output(join(bin, 'colima'), ['version'], { env: e }).includes(lock.tools.colima.version)) fail(`colima is not ${lock.tools.colima.version}`);
   if (!output(join(bin, 'docker'), ['--version'], { env: e }).includes(lock.tools.docker.version)) fail(`docker is not ${lock.tools.docker.version}`);
+  if (output(join(bin, 'ant'), ['--version'], { env: e }) !== `ant version ${lock.tools.ant.version}`) fail(`ant is not ${lock.tools.ant.version}`);
 }
 
 // Builds the env in place. It is never renamed, since venvs and pnpm shims embed absolute paths.

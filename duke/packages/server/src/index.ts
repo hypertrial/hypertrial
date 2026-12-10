@@ -155,6 +155,7 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.delete('/api/v1/settings/api-key',async c=>c.json(await service.clearApiKey()));
  app.put('/api/v1/settings/notion-token',async c=>c.json(await service.setNotionToken((await body<{token:string}>(c,setNotionTokenParamsSchema)).token)));
  app.delete('/api/v1/settings/notion-token',async c=>c.json(await service.clearNotionToken()));
+ app.post('/api/v1/settings/claude-sign-in',async c=>c.json(await service.claudeSignIn(),202));
  app.get('/api/v1/audits/:id',async c=>c.json(await service.getAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
  app.post('/api/v1/audits/:id/again',async c=>c.json(await service.runAgain(auditParam(c),await body<Parameters<typeof service.runAgain>[1]>(c,runAgainSchema)),202));

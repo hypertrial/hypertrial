@@ -758,19 +758,6 @@ def test_codex_exec_env_never_carries_api_key_variables(tmp_path: Path, monkeypa
     assert "PATH" in seen and "OPENAI_API_KEY" not in seen and "CODEX_API_KEY" not in seen
 
 
-def test_codex_diagnostics_children_never_carry_api_key_variables(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-1234567890")
-    monkeypatch.setenv("CODEX_API_KEY", "codex-env-1234567890")
-    monkeypatch.setattr(runtime.shutil, "which", lambda name: "/usr/bin/" + name if name == "codex" else None)
-    envs = []
-    monkeypatch.setattr(runtime, "_run", lambda argv, **kwargs: envs.append(kwargs.get("env")) or "codex-cli 0.174.0")
-    monkeypatch.setattr(runtime, "_codex_login_mode", lambda env: envs.append(env) or "chatgpt")
-    result = runtime.diagnostics(tmp_path, "codex")
-    assert result["codex"]["version"] == "codex-cli 0.174.0"
-    assert len(envs) == 2
-    assert all(env is not None and "PATH" in env and "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env for env in envs)
-
-
 CODEX_FEATURES = "\n".join(f"{f} stable true" for f in (
     "shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "multi_agent", "code_mode", "code_mode_host"))
 

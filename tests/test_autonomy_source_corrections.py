@@ -553,7 +553,7 @@ def test_unsupported_or_ambiguous_source_correction_never_qualifies(fault):
     else:
         result['findings'] = [{'summary': 'x' * 4097}]
     result['summary'] = json.dumps(detail)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r'exceed 4096 bytes \(\d+\)' if fault == 'oversized' else None):
         validate_result(result, _source_review_scope(), {'src.py', 'other.py'})
 
 

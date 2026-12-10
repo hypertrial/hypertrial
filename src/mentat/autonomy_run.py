@@ -19,6 +19,7 @@ from pathlib import Path
 
 from . import audit_run, colima, evidence, local_command, reaper, runqueue, workspace
 from .autonomy import Coordinator, load_config, mark_termination_unconfirmed, state_path
+from .autonomy_claude import ClaudeAgent
 from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import Cancellable, CodexAgent, GitHub, git
 from .autonomy_state import Store
@@ -177,7 +178,7 @@ def _session(state: Path, path: Path, receipt: dict, progress: audit_run.Progres
     progress.phase("session")
     repo = Path(receipt["repo"])
     store = Store(state_path(repo, state))
-    agent = CodexAgent() if receipt["backend"] == "codex" else ResponsesAgent()
+    agent = CodexAgent() if receipt["backend"] == "codex" else ClaudeAgent() if receipt["backend"] == "claude" else ResponsesAgent()
     meter = local_command.CostCap(agent, receipt["costCap"], lambda: coordinator.stop.set(),
                                    lambda: coordinator.stop.is_set(), receipt["backend"])
     coordinator = Coordinator(repo, store, meter, DockerWorker(), GitHub(), mapping_share_spent=meter.mapping_share_spent)

@@ -1,4 +1,4 @@
-"""The agent's scope draft: one Codex generator job that proposes a scope form, kept as the workspace's draft.
+"""The agent's scope draft: one Claude generator job that proposes a scope form, kept as the workspace's draft.
 
 Mentat never applies or approves a draft. The agent answers with one write change to .mentat/scope-draft.json whose
 content is the form, and Mentat decodes and validates it here. The agent cannot read the repository, so the prompt
@@ -10,8 +10,8 @@ import os
 import time
 from pathlib import Path
 
-from . import canonical, colima, evidence, gitio, pricing, scope, workspace
-from .autonomy_runtime import CodexAgent, codex_status
+from . import canonical, evidence, gitio, pricing, scope, workspace
+from .autonomy_claude import ClaudeAgent, claude_status
 from .autonomy_spec_scope import AREAS
 
 PATH = ".mentat/scope-draft.json"
@@ -195,10 +195,10 @@ def _requirement_bounds(form: dict) -> None:
         raise ValueError(f"{NO_DRAFT}: a requirement is outside the form schema")
 
 
-def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = None) -> dict:
+def run(state: Path, wid: str, operation_id: str, *, agent: ClaudeAgent | None = None) -> dict:
     """Ask the agent for a scope form and keep it as the workspace's draft. Returns the operation result.
 
-    Raises WorkspaceError for a dirty copy and colima.RunnerError when Codex is not ready. An unusable answer raises
+    Raises WorkspaceError for a dirty copy or a Claude sign-in that is missing. An unusable answer raises
     ValueError and keeps the previous draft. A form with validation errors is stored with status invalid.
     """
     info = workspace.get(state, wid)
@@ -207,9 +207,9 @@ def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = 
             "invalid_request",
             "The copy has uncommitted changes; discard them before drafting a scope",
         )
-    readiness = codex_status()
-    if not readiness["ready"]:
-        raise colima.RunnerError(readiness["detail"], readiness["next"])
+    readiness = claude_status()
+    if not readiness["signedIn"]:
+        raise workspace.WorkspaceError("invalid_request", readiness["detail"])
     copy, head = Path(info["copy"]), info["head"]
     job = {
         "id": operation_id,
@@ -218,7 +218,7 @@ def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = 
     }
     output = workspace.record_path(state, wid).parent / "draft-agent" / operation_id
     started = time.monotonic()
-    answer = (agent or CodexAgent()).run(copy, job, output, timeout_seconds=TIMEOUT_SECONDS)
+    answer = (agent or ClaudeAgent()).run(copy, job, output, timeout_seconds=TIMEOUT_SECONDS)
     seconds = int(time.monotonic() - started)
     if workspace.get(state, wid)["head"] != head:  # the draft describes a copy that has moved on
         raise workspace.WorkspaceError("conflict", "The copy changed while the draft ran; draft again")
@@ -230,10 +230,11 @@ def run(state: Path, wid: str, operation_id: str, *, agent: CodexAgent | None = 
     _requirement_bounds(form)
     if len(errors) > ERROR_LIMIT:
         errors = [*errors[: ERROR_LIMIT - 1], f"... and {len(errors) - ERROR_LIMIT + 1} more errors"]
+    # The stored draft and the result carry integer tokens, so the meter counts the call's input and output tokens.
     tokens = sum(
         pricing.tokens(event.get("usage"))
         for event in answer["events"]
-        if event.get("type") == "turn.completed"
+        if event.get("type") == "message.completed"
     )
     status = "invalid" if errors else "valid"
     scope.store_draft(

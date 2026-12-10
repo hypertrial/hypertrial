@@ -124,13 +124,13 @@ def queue_turn(kind: str, ref: str, state: Path, label: str,
         guard.finish()
 
 
-AgentBackend = Annotated[str | None, typer.Option("--agent-backend", help="Agent backend: responses (default, API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]
+AgentBackend = Annotated[str | None, typer.Option("--agent-backend", help="Agent backend: claude (default, ant sign-in), responses (API key) or codex (ChatGPT sign-in). Defaults to MENTAT_AGENT_BACKEND.")]
 
 
 def selected_backend(value: str | None) -> str:
-    chosen = value or os.environ.get("MENTAT_AGENT_BACKEND") or "responses"
-    if chosen not in ("responses", "codex"):
-        raise ValueError(f"unknown agent backend: {chosen}; use responses or codex")
+    chosen = value or os.environ.get("MENTAT_AGENT_BACKEND") or "claude"
+    if chosen not in ("claude", "responses", "codex"):
+        raise ValueError(f"unknown agent backend: {chosen}; use claude, responses or codex")
     return chosen
 
 
@@ -185,6 +185,8 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
         raise typer.BadParameter(str(exc)) from exc
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
+    if backend == "claude" and cost_cap < 1:
+        raise typer.BadParameter("--cost-cap must be at least 1 for --agent-backend claude; one call reserves up to $0.82")
     with queue_turn("audit", "mentat check", evidence.resolve_state(ctx.obj["state"]), os.getcwd()):
         return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
                                  open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
@@ -899,7 +901,7 @@ def workspace_list(
 
 @scope_app.command("draft")
 def scope_draft(ctx: typer.Context, wid: str, output_json: JsonOutput = False) -> None:
-    """Ask Codex for a scope draft and store it beside the saved scope. Exits 1 when the draft is invalid."""
+    """Ask Claude for a scope draft and store it beside the saved scope. Exits 1 when the draft is invalid."""
     from .bridge import Bridge
 
     try:
@@ -1067,11 +1069,11 @@ def _wait(state: Path, aid: str, output_json: bool, *, autonomy: bool = False) -
 def audit_start(
     ctx: typer.Context,
     wid: str,
-    backend: Annotated[Literal["codex", "responses"],
-                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    backend: Annotated[Literal["claude", "codex", "responses"],
+                       typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: AuditTime = 1800,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the audit's exit code.")] = False,
     output_json: JsonOutput = False,
 ) -> None:
@@ -1079,7 +1081,7 @@ def audit_start(
     from .bridge import Bridge
 
     if backend == "codex" and cost_cap is not None:
-        raise typer.BadParameter("--cost-cap applies to --backend responses; a ChatGPT plan has no dollar cap")
+        raise typer.BadParameter("--cost-cap applies to --backend claude or responses; a ChatGPT plan has no dollar cap")
     try:
         state = _mentat_state(ctx)
         aid = uuid4().hex
@@ -1247,11 +1249,11 @@ def _start(ctx: typer.Context, repo: Path, session: str | None, *, resume: bool,
 def autonomy_run(
     ctx: typer.Context,
     repo: Repo,
-    backend: Annotated[Literal["codex", "responses"],
-                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    backend: Annotated[Literal["claude", "codex", "responses"],
+                       typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: Annotated[int, typer.Option("--time", help="Time limit in seconds, 60 to 7200.")] = 3600,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     spec_surface: Annotated[str | None,
                             typer.Option(help="Repo-relative tracked path of a spec surface to review without agent file edits.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the run's exit code.")] = False,
@@ -1267,11 +1269,11 @@ def autonomy_resume(
     ctx: typer.Context,
     repo: Repo,
     session: Annotated[str | None, typer.Option(help="Session to resume. Defaults to the newest.")] = None,
-    backend: Annotated[Literal["codex", "responses"],
-                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    backend: Annotated[Literal["claude", "codex", "responses"],
+                       typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: Annotated[int, typer.Option("--time", help="Time limit in seconds, 60 to 7200.")] = 3600,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Print events and exit with the run's exit code.")] = False,
     output_json: JsonOutput = False,
 ) -> None:
@@ -1366,11 +1368,11 @@ def cohort_import(
 def cohort_start(
     ctx: typer.Context,
     cid: Annotated[str, typer.Argument(help="Cohort ID from cohort import.")],
-    backend: Annotated[Literal["codex", "responses"],
-                       typer.Option(help="Codex (ChatGPT plan) or responses (OpenAI API key).")] = "codex",
+    backend: Annotated[Literal["claude", "codex", "responses"],
+                       typer.Option(help="Claude (ant sign-in), Codex (ChatGPT plan) or responses (OpenAI API key).")] = "claude",
     time_limit: AuditTime = 1800,
     cost_cap: Annotated[float | None,
-                        typer.Option("--cost-cap", help="Dollar cap, 0.50 to 50, for --backend responses only.")] = None,
+                        typer.Option("--cost-cap", help="Dollar cap: 1 to 50 for --backend claude, 0.50 to 50 for --backend responses.")] = None,
     wait: Annotated[bool, typer.Option("--wait", help="Follow each case in order. Exit 0 when finished, 1 when stopped, 2 on error.")] = False,
     output_json: JsonOutput = False,
 ) -> None:

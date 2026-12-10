@@ -61,6 +61,7 @@
     "settings.clearApiKey",
     "settings.setNotionToken",
     "settings.clearNotionToken",
+    "settings.claudeSignIn",
     "autonomy.init",
     "autonomy.run",
     "autonomy.resume",
@@ -274,6 +275,12 @@
       }
     },
     "systemStatusWithOperations": {
+      "claude": {
+        "installed": true,
+        "signedIn": true,
+        "model": "claude-haiku-5-5",
+        "detail": "Signed in to Claude"
+      },
       "runner": {
         "state": "missing",
         "next": "start_runner"
@@ -744,8 +751,7 @@
         "operationId": "draft-3",
         "kind": "scope.draft",
         "status": "failed",
-        "error": "Codex backend requires ChatGPT sign-in (run codex login; API keys are not used by this backend)",
-        "next": "sign_in_codex"
+        "error": "Not signed in: run Sign In to Claude"
       }
     },
     "scopeDraftConflict": {
@@ -1471,6 +1477,12 @@
       }
     },
     "systemStatusWithApiKey": {
+      "claude": {
+        "installed": true,
+        "signedIn": true,
+        "model": "claude-haiku-5-5",
+        "detail": "Signed in to Claude"
+      },
       "apiKey": {
         "set": true,
         "last4": "0001"
@@ -1480,6 +1492,12 @@
       }
     },
     "systemStatusWithApiKeyError": {
+      "claude": {
+        "installed": true,
+        "signedIn": true,
+        "model": "claude-haiku-5-5",
+        "detail": "Signed in to Claude"
+      },
       "apiKey": {
         "set": false,
         "last4": null,
@@ -1555,6 +1573,12 @@
       }
     },
     "systemStatusWithNotionToken": {
+      "claude": {
+        "installed": true,
+        "signedIn": true,
+        "model": "claude-haiku-5-5",
+        "detail": "Signed in to Claude"
+      },
       "notionToken": {
         "set": true,
         "last4": "Q7vX"
@@ -1562,6 +1586,14 @@
       "queue": {
         "length": 0
       }
+    },
+    "claudeSignInRequest": {
+      "id": 66,
+      "method": "settings.claudeSignIn",
+      "params": {}
+    },
+    "claudeSignInStarted": {
+      "started": true
     },
     "verificationQueued": {
       "operationId": "verify-2",
@@ -3183,6 +3215,12 @@
       "dockerfileSha256": "6666666666666666666666666666666666666666666666666666666666666666"
     },
     "systemStatusLean": {
+      "claude": {
+        "installed": true,
+        "signedIn": true,
+        "model": "claude-haiku-5-5",
+        "detail": "Signed in to Claude"
+      },
       "lean": {
         "version": "4.35.0",
         "imageId": null,

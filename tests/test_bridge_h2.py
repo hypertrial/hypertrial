@@ -31,6 +31,7 @@ def quiet(monkeypatch):
     """system.status without the real Colima or Codex."""
     monkeypatch.setattr(colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"})
     monkeypatch.setattr(bridge_module, "codex_status", lambda: {"ready": False, "next": "install_codex"})
+    monkeypatch.setattr(bridge_module, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
 
 
 @pytest.fixture
@@ -91,7 +92,7 @@ def test_audit_start_needs_a_backend_and_codex_refuses_a_cost_cap(state, repo, a
     wid = create_workspace(api, repo)
     assert refused(state, "audit.start", {"auditId": AID, "workspaceId": wid})["code"] == "invalid_request"
     refusal = refused(state, "audit.start", {"auditId": AID, "workspaceId": wid, "backend": "codex", "costCap": 2})
-    assert refusal == {"code": "invalid_request", "message": "costCap is only for the responses backend"}
+    assert refusal == {"code": "invalid_request", "message": "costCap is only for the claude and responses backends"}
     assert not (state / "audits" / AID).exists()
 
 

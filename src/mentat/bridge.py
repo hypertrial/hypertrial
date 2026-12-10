@@ -4,6 +4,7 @@ import fcntl
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -31,6 +32,7 @@ from . import (
     worker_docker,
     workspace,
 )
+from .autonomy_claude import claude_status, forget_claude_status
 from .autonomy_runtime import Cancellable, codex_status
 from .canonical import decode_json, json_bytes
 from .gitio import verify_revision
@@ -82,7 +84,7 @@ _ALLOWED = {
     "cohort.get": {"cohortId"}, "cohort.list": {"workspaceId"},
     "claims.render": _SCOPE, "claims.check": _CLAIMS, "claims.publish": _CLAIMS,
     "queue.list": set(), "settings.setApiKey": {"key"}, "settings.clearApiKey": set(),
-    "settings.setNotionToken": {"token"}, "settings.clearNotionToken": set(),
+    "settings.setNotionToken": {"token"}, "settings.clearNotionToken": set(), "settings.claudeSignIn": set(),
     "autonomy.init": {"repo", "mergePolicy", "trustConfiguredChecks"},
     "autonomy.run": {"runId", "repo", "backend", "seconds", "costCap", "specSurface"},
     "autonomy.resume": {"runId", "repo", "sessionId", "backend", "seconds", "costCap"},
@@ -750,8 +752,8 @@ class Bridge:
             return {"protocol": PROTOCOL, "instanceId": self.instance, "mentat": service.identity()}
         if method == "system.status":
             state = self.state_directory()
-            return {"mentat": service.identity(), "codex": codex_status(), "runner": colima.status(),
-                    "lean": service.lean_status(),
+            return {"mentat": service.identity(), "codex": codex_status(), "claude": claude_status(),
+                    "runner": colima.status(), "lean": service.lean_status(),
                     "operations": self.runner_operations(state), "apiKey": self.api_key_status(),
                     "notionToken": self.notion_token_status(),
                     "queue": {"length": len(service.queue_list(state)["entries"])}}
@@ -771,6 +773,8 @@ class Bridge:
             return self.notion_token_change(lambda: service.set_secret("notion", _string(params, "token", maximum=4096)))
         if method == "settings.clearNotionToken":
             return self.notion_token_change(lambda: service.clear_secret("notion"))
+        if method == "settings.claudeSignIn":
+            return claude_sign_in()
         if method == "claims.render":
             return service.claims_render(_path(params, "repo"), _string(params, "base", maximum=64))
         if method == "workspace.get":
@@ -1012,6 +1016,39 @@ class AuditWatcher:
                 pass
             if self.stopping.wait(self.interval):
                 return
+
+
+_sign_in_lock = threading.Lock()
+_sign_in_child: subprocess.Popen | None = None  # the live `ant auth login`; a start while it runs starts no other
+
+
+def claude_sign_in() -> dict:
+    """Start `ant auth login` detached: it opens the browser and finishes there, so nothing here waits for it."""
+    global _sign_in_child
+    ant = shutil.which("ant")
+    if ant is None:
+        raise ValueError("ant is not installed; install Mentat's tools, then sign in to Claude")
+    forget_claude_status()
+    with _sign_in_lock:
+        if _sign_in_child is None:
+            env = {name: value for name, value in os.environ.items() if name not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+            try:
+                proc = subprocess.Popen([ant, "auth", "login"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as exc:
+                raise ValueError("could not start ant auth login") from exc
+            _sign_in_child = proc
+            threading.Thread(target=_finish_sign_in, args=(proc,), daemon=True).start()
+    return {"started": True}
+
+
+def _finish_sign_in(proc: subprocess.Popen) -> None:
+    """Reap the login when it ends, so it is not a zombie, and re-check the sign-in on the next status read."""
+    global _sign_in_child
+    proc.wait()
+    with _sign_in_lock:
+        _sign_in_child = None
+    forget_claude_status()
 
 
 def serve(state, stdin=None, stdout=None):

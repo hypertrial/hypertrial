@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { validateBridgeResult } from '../../packages/contracts/src/index.js';
 
+const claude = { installed: true, signedIn: false, model: 'claude-haiku-5-5', detail: 'Not signed in to Claude.' };
+
 const status = {
   mentat: { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64), codex: '0.174.0' },
   codex: { required: '0.174.0', found: '0.174.0', login: 'chatgpt', ready: true, detail: 'Codex is ready.', next: 'none' },
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
+  claude,
   apiKey: { set: false, last4: null },
   notionToken: { set: false, last4: null },
   lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' },
@@ -44,12 +47,24 @@ describe('system.status contract', () => {
     expect(() => validateBridgeResult('system.status', { ...status, notionToken: { set: false, last4: 'Q7vX' } })).toThrow();
     expect(() => validateBridgeResult('system.status', { ...status, notionToken: { set: false, last4: null, error: 'locked' } })).toThrow();
   });
-  it('rejects a status without the API key, the Notion token or the queue', () => {
+  it('rejects a status without the API key, the Notion token, the Claude state or the queue', () => {
     const { apiKey: _apiKey, ...withoutApiKey } = status;
     const { notionToken: _notionToken, ...withoutNotionToken } = status;
+    const { claude: _claude, ...withoutClaude } = status;
     const { queue: _queue, ...withoutQueue } = status;
     expect(() => validateBridgeResult('system.status', withoutApiKey)).toThrow();
     expect(() => validateBridgeResult('system.status', withoutNotionToken)).toThrow();
+    expect(() => validateBridgeResult('system.status', withoutClaude)).toThrow();
     expect(() => validateBridgeResult('system.status', withoutQueue)).toThrow();
+  });
+  it('accepts the Claude sign-in state and rejects unknown or missing fields', () => {
+    expect(validateBridgeResult('system.status', { ...status, claude: { ...claude, signedIn: true } }).claude).toEqual({ ...claude, signedIn: true });
+    expect(() => validateBridgeResult('system.status', { ...status, claude: { ...claude, extra: 1 } })).toThrow();
+    expect(() => validateBridgeResult('system.status', { ...status, claude: { installed: true, signedIn: true, model: 'claude-haiku-5-5' } })).toThrow();
+  });
+  it('accepts only the started answer from settings.claudeSignIn', () => {
+    expect(validateBridgeResult('settings.claudeSignIn', { started: true })).toEqual({ started: true });
+    expect(() => validateBridgeResult('settings.claudeSignIn', { started: false })).toThrow();
+    expect(() => validateBridgeResult('settings.claudeSignIn', { started: true, detail: 'opened' })).toThrow();
   });
 });

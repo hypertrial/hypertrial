@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { approvedScope, audits, auditId, contrast, ex, mockAudit, tabTo, workspaceId } from '../fixtures/audit';
+import { approvedScope, audits, auditId, claudeNotSignedIn, contrast, ex, mockAudit, tabTo, workspaceId } from '../fixtures/audit';
 
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
 const runLog = (page: Page) => page.getByRole('log', { name: 'Run Log' });
@@ -13,14 +13,29 @@ const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }
 
 // Backend and caps
 
-test('without a saved key, Codex starts with the posted body and the API key backend stays disabled', async ({ page }) => {
+test('signed in to Claude, Claude is the default and starts with the posted body and its cost cap', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [] });
   await page.goto(runRoute);
-  await expect(page.getByRole('radio', { name: 'Codex (ChatGPT Plan)' })).toBeChecked();
+  await expect(page.getByRole('radio', { name: 'Claude (Haiku 5.5)' })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Set the Key in Setup' })).toHaveAttribute('href', '/setup');
-  await expect(page.getByLabel('Cost Cap')).toHaveCount(0);
+  await expect(page.getByLabel('Cost Cap')).toHaveValue('2');
   await expect(page.getByLabel('Time Limit')).toHaveValue('1800');
+  await button(page, 'Start Audit').click();
+  await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'claude', seconds: 1800, costCap: 2 } }]);
+  await expect(queuedStatus(page, 2)).toBeVisible();
+});
+
+test('without a Claude sign-in, Claude is disabled and blocks the start, and Codex starts with the posted body', async ({ page }) => {
+  const mock = await mockAudit(page, { scope: approvedScope(), audits: [], claude: claudeNotSignedIn });
+  await page.goto(runRoute);
+  await expect(page.getByRole('radio', { name: 'Claude (Haiku 5.5)' })).toBeDisabled();
+  await expect(page.getByText('The Claude backend needs a sign-in.')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Sign In to Claude in Setup' })).toHaveAttribute('href', '/setup');
+  await expect(button(page, 'Start Audit')).toBeDisabled();
+  await page.getByRole('radio', { name: 'Codex (ChatGPT Plan)' }).check();
+  await expect(page.getByLabel('Cost Cap')).toHaveCount(0);
+  await expect(button(page, 'Start Audit')).toBeEnabled();
   await button(page, 'Start Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'codex', seconds: 1800 } }]);
   await expect(queuedStatus(page, 2)).toBeVisible();
@@ -256,8 +271,9 @@ test('after Duke restarts mid-run, the UI reconnects and shows the audit as it n
 test('a keyboard-only pass chooses the API key backend and starts the audit', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], apiKey: savedKey });
   await page.goto(runRoute);
-  // Tab skips the other radio in a group, so the group is entered on Codex and ArrowDown picks the API key backend.
-  await tabTo(page, page.getByRole('radio', { name: 'Codex (ChatGPT Plan)' }));
+  // Tab skips the other radio in a group, so the group is entered on Claude, and two ArrowDowns pick the API key backend.
+  await tabTo(page, page.getByRole('radio', { name: 'Claude (Haiku 5.5)' }));
+  await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeChecked();
   await tabTo(page, button(page, 'Start Audit'));

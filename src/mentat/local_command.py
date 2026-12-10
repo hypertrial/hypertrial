@@ -23,6 +23,9 @@ import typer
 
 from . import gitio, keychain, local_report, local_retention, pricing
 from .autonomy import Coordinator
+from .autonomy_claude import MAX_TOKENS as CLAUDE_MAX_TOKENS
+from .autonomy_claude import MODEL as CLAUDE_MODEL
+from .autonomy_claude import ClaudeAgent, claude_status
 from .autonomy_config import MODEL, default_config, validate_config
 from .autonomy_policy import pin_local_trial_policy, private_directory, private_store
 from .autonomy_projection import project
@@ -411,23 +414,29 @@ def _scope_inputs(source: Path, checkout: Path, snapshot: dict) -> tuple[list[st
 
 # shortcut: the Responses request sets no max_output_tokens, so no call has a bound here and a call costing more than
 # this overshoots the cap; upgrade by bounding the output in autonomy_responses and deriving this from that bound.
-_CALL_RESERVE_UNITS = pricing.UNITS_PER_DOLLAR // 2  # $0.50: the worst case each call holds while it is in flight
+_RESPONSES_CALL_RESERVE_UNITS = pricing.UNITS_PER_DOLLAR // 2  # $0.50: the worst case each call holds while it is in flight
+_CLAUDE_CALL_RESERVE_UNITS = pricing.claude_worst_case_units(CLAUDE_MAX_TOKENS)  # a full context and the output limit
 
 
 class CostCap:
-    """Meters each agent call against the dollar cap on Responses, or counts its tokens on Codex, which has no cap.
+    """Meters each agent call against the dollar cap on Claude and Responses, or counts its tokens on Codex, which has no cap.
     An in-flight call holds a reservation, so settled spend plus reservations never exceeds the cap. Any stop is
     reported by its reason."""
 
-    def __init__(self, agent: ResponsesAgent | CodexAgent, cap: float | None, stop: Callable[[], object],
-                 stopping: Callable[[], bool], backend: str = "responses") -> None:
+    def __init__(self, agent: ClaudeAgent | ResponsesAgent | CodexAgent, cap: float | None, stop: Callable[[], object],
+                 stopping: Callable[[], bool], backend: str = "claude") -> None:
         self._agent, self._stop, self._stopping, self.backend = agent, stop, stopping, backend
         self._codex = backend == "codex"
         self._cap = None if self._codex else cap
         self._cap_units = None if self._codex else Fraction(str(cap)) * pricing.UNITS_PER_DOLLAR
         self._idle = threading.Condition()
         self._spent_units = 0  # billing units on Responses; total tokens on Codex
-        self._reserve_units = 0 if self._cap_units is None else min(_CALL_RESERVE_UNITS, self._cap_units)  # held per in-flight call
+        if self._cap_units is None:
+            self._reserve_units = 0  # held per in-flight call: none on Codex
+        elif backend == "claude":  # never clamped: the claude cap floor admits the worst case
+            self._reserve_units = _CLAUDE_CALL_RESERVE_UNITS
+        else:
+            self._reserve_units = min(_RESPONSES_CALL_RESERVE_UNITS, self._cap_units)
         self._reserved_units = 0  # the reservations of in-flight calls, released when they settle
         self.calls = 0
         self.succeeded = 0
@@ -435,6 +444,8 @@ class CostCap:
         self.cancelled = 0  # calls cut short by a stop that this run requested
         self.unmetered = 0
         self.unmetered_reason: str | None = None
+        self.reserve_settled_calls = 0  # calls settled at the reserve because their usage was unknown
+        self.reserve_settled_units = 0  # the part of spent that those calls account for
         self.in_flight = 0
         self.first_error: str | None = None
         self.reason: str | None = None  # why new calls stop
@@ -447,7 +458,7 @@ class CostCap:
 
     def _refused(self, error: str) -> dict:
         return {"status": "failed", "error": error, "events": [], "session_id": None,
-                "model": MODEL, "backend": self.backend}
+                "model": CLAUDE_MODEL if self.backend == "claude" else MODEL, "backend": self.backend}
 
     def _fits(self) -> bool:
         """Whether a call's reservation fits under the cap beside settled spend and the other in-flight reservations."""
@@ -474,25 +485,32 @@ class CostCap:
         except Exception:
             self._settle(0, "agent call raised", None)
             raise
-        if result.get("usage_unknown"):
-            cost, reason = 0, "usage unknown"
+        unknown = bool(result.get("usage_unknown"))
+        if unknown:  # billed but unreadable: settles at the worst case, so the cap still holds
+            cost = self._reserve_units
+            # A call cut short by our own stop ends the run as that stop; it is not an unmetered call.
+            cancelled = result.get("cancelled") is True and self._stopping()
+            reason = None if cancelled else "usage unknown"
         else:
             try:
-                cost, reason = (_tokens(result) if self._codex else _billed(result)), None
+                cost, reason = (_tokens(result) if self._codex else _billed(result, self.backend)), None
             except ValueError:
                 cost, reason = 0, "usage not reported"
-        self._settle(cost, reason, result)
+        self._settle(cost, reason, result, unknown=unknown)
         if reason is not None:
             return self._refused(reason)
         if self._codex and result.get("status") != "succeeded":  # the coordinator stores this error as a finding
             return {**result, "error": _shown(result.get("error", ""))}
         return result
 
-    def _settle(self, cost: int, reason: str | None, result: dict | None) -> None:
+    def _settle(self, cost: int | Fraction, reason: str | None, result: dict | None, *, unknown: bool = False) -> None:
         with self._idle:
             self.in_flight -= 1
             self._reserved_units -= self._reserve_units
             self._spent_units += cost
+            if unknown:
+                self.reserve_settled_calls += 1
+                self.reserve_settled_units += cost
             cancelled = (reason is None and result is not None and result.get("cancelled") is True
                          and self._stopping())
             if cancelled:
@@ -542,7 +560,10 @@ class CostCap:
                       "failed": self.failed, "in_flight": self.in_flight, "capped": self.capped, "reason": self.reason}
             if self._codex:
                 return {"cap": None, "tokens": self._spent_units, **counts}
-            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "tokens": None, **counts}
+            # spent from calls whose usage was unknown, settled at the reserve rather than their real cost
+            settled = {"calls": self.reserve_settled_calls, "dollars": round(self.reserve_settled_units / pricing.UNITS_PER_DOLLAR, 6)}
+            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "tokens": None,
+                    "reserve_settled": settled, **counts}
 
 
 def _tokens(result: dict) -> int:
@@ -555,13 +576,13 @@ def _tokens(result: dict) -> int:
     return sum(pricing.tokens(usage) for usage in usages)
 
 
-def _billed(result: dict) -> int:
-    """Cost in billing units; a succeeded call without usage raises ValueError."""
-    # shortcut: a request sent and cancelled before any response is metered at $0; flagging it would turn every normal cap or timeout stop into exit 2, so upgrade only if the API reports billed cancelled requests.
+def _billed(result: dict, backend: str) -> int:
+    """Cost in billing units, priced at the backend's rates; a succeeded call without usage raises ValueError."""
+    price = pricing.claude_units if backend == "claude" else pricing.units
     usages = [event.get("usage") for event in result.get("events", [])]
     if result.get("usage") is not None:  # a billed response whose call failed afterwards
         usages.append(result["usage"])
-    return sum(pricing.units(usage) for usage in usages)
+    return sum(price(usage) for usage in usages)
 
 
 def exit_stop(reason: str | None) -> str | None:
@@ -640,7 +661,7 @@ class Progress(Protocol):
 
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
-             backend: str = "responses", audit_scope: Path | None = None,
+             backend: str = "claude", audit_scope: Path | None = None,
              run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None) -> int:
     if progress is not None:
         progress.phase("preflight")
@@ -658,6 +679,10 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         except RuntimeError as exc:  # our own one-line message; _describe shows other errors by class only
             raise ValueError(str(exc)) from exc
         typer.echo("Using Codex CLI with ChatGPT sign-in")
+    elif backend == "claude":  # the one check before the snapshot; the ant sign-in is the only credential
+        if not claude_status()["signedIn"]:
+            raise ValueError("Sign in to Claude: run `ant auth login`")
+        typer.echo("Using Claude API with ant sign-in")
     else:
         typer.echo(_auth_line())
     # Before the snapshot, so a missing runner or image spends nothing on model calls. RunnerError is a ValueError.
@@ -711,7 +736,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         raise
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
     identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
-    agent = CodexAgent() if backend == "codex" else ResponsesAgent()
+    agent = CodexAgent() if backend == "codex" else ClaudeAgent("high") if backend == "claude" else ResponsesAgent()
     meter = CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
     timed_out = threading.Event()
     interrupted = threading.Event()
@@ -733,7 +758,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
             written = _write_report(toplevel=toplevel, cache=cache, run=run, repo=repo, store=store, base=snapshot["base"],
                                     head=snapshot["head"], uncommitted=snapshot["uncommitted"],
                                     meter=meter, stop=stop, gaps=[*gaps, *limit], answers=answers, messages=messages,
-                                    hosts=hosts, retained_questions=retained_questions, backend=backend)
+                                    hosts=hosts, retained_questions=retained_questions, backend=backend,
+                                    model=CLAUDE_MODEL if backend == "claude" else MODEL)
             if scope is not None:
                 try:
                     from .audit_scope import write_composition
@@ -900,7 +926,7 @@ def _deliver(coordinator: Coordinator, messages: dict[str, str], done: threading
 def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: Store, base: str, meter: CostCap,
                   stop: str | None, gaps: list[tuple[str, str]], answers: dict[str, tuple[str, str]],
                   messages: dict[str, str], hosts: tuple[Path, ...], head: str, uncommitted: bool,
-                  retained_questions: list[dict], backend: str) -> tuple[bool, bool]:
+                  retained_questions: list[dict], backend: str, model: str) -> tuple[bool, bool]:
     """Write this run's report; returns (report.json written, report.html written). A failure prints one warning
     and never changes the exit code."""
     try:
@@ -914,7 +940,7 @@ def _write_report(*, toplevel: Path, cache: Path, run: Path, repo: Path, store: 
         report = local_report.build(
             raw, projection, toplevel=toplevel, head=head, uncommitted=uncommitted,
             checkout=repo, snapshot=base, stop=stop, cost=meter.report(), gaps=gaps, answers=answers,
-            messages=messages, hosts=hosts, backend=backend, model=MODEL)
+            messages=messages, hosts=hosts, backend=backend, model=model)
         local_report.write(report, toplevel=toplevel, cache=cache, run=run, keep_questions=raw is None,
                            retained_questions=retained_questions)
         return True, True
@@ -936,7 +962,7 @@ def _describe(exc: BaseException) -> str:
 
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
-        backend: str = "responses", audit_scope: Path | None = None,
+        backend: str = "claude", audit_scope: Path | None = None,
         run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None) -> int:
     """Analyze the current repository and return the process exit code. Codex runs have no cost cap.
     run_id names the run directory (default: a generated local-... id); progress records the phases.

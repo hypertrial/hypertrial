@@ -363,6 +363,12 @@ export class DukeService {
     this.systemCache = undefined;
     return result;
   }
+  // Mentat starts the sign-in detached; the cache is cleared so the next system read sees the sign-in as it completes.
+  async claudeSignIn() {
+    const result = validateBridgeResult('settings.claudeSignIn', await this.bridge.call('settings.claudeSignIn'));
+    this.systemCache = undefined;
+    return result;
+  }
   async getAudit(auditId: string) {
     return validateBridgeResult('audit.get', await this.bridge.call('audit.get', { auditId }));
   }

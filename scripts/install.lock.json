@@ -62,6 +62,13 @@
       "sha256": "60613f4f92d319ffc3065b8c07bb1339069eaec7b8e29050c69aed1f59224ef5",
       "archive": "tar.gz",
       "bin": { "codex": "bin/codex" }
+    },
+    "ant": {
+      "version": "2.18.0",
+      "url": "https://github.com/anthropics/anthropic-cli/releases/download/v2.18.0/ant_2.18.0_macos_arm64.zip",
+      "sha256": "8a7edb3e4940b6a1846e2e042572d18b5201a3a1128d1dd09b989094d126988a",
+      "archive": "zip",
+      "bin": { "ant": "ant" }
     }
   }
 }

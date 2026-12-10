@@ -63,7 +63,8 @@ test('an imported cohort names its deviation and requirements, and an API key ba
   await expect(heading(page, 'Cohort Imported')).toBeVisible();
   await expect(page.getByText('Each case runs the approved scope with its source revision set to the case’s commit. This is recorded as a deviation.')).toBeVisible();
   await expect(page.getByText('File Mappings from the Reviewed Run 1f6c3b8e5')).toBeVisible();
-  await expect(page.getByRole('radio', { name: 'Codex (ChatGPT Plan)', exact: true })).toBeChecked();
+  await expect(page.getByRole('radio', { name: 'Claude (Haiku 5.5)', exact: true })).toBeChecked();
+  await expect(page.getByLabel('Cost Cap')).toHaveValue('2');
   await expect(page.getByRole('radio', { name: 'OpenAI API Key', exact: true })).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Set the Key in Setup' })).toHaveAttribute('href', '/setup');
   await expect(page.getByLabel('Time Limit')).toHaveValue('1800');
@@ -91,7 +92,7 @@ test('import, start and follow the queue through the finished matrix', async ({ 
   const id = importedId(mock);
   await button(page, 'Start Cohort').click();
   await expect(heading(page, 'Cohort Running')).toBeVisible();
-  expect(mock.bodies.at(-1)).toEqual({ method: 'POST', path: `/cohorts/${id}/start`, body: { backend: 'codex', seconds: 1800 } });
+  expect(mock.bodies.at(-1)).toEqual({ method: 'POST', path: `/cohorts/${id}/start`, body: { backend: 'claude', seconds: 1800, costCap: 2 } });
   await expectCells(caseRow(page, 'Control'), ['Queued · Position 1']);
   await expectCells(caseRow(page, hexSlots[0]), ['Queued · Position 2']);
 

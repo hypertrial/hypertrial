@@ -189,13 +189,14 @@ describe('S1 bridge methods', () => {
     await s.saveScope(workspaceId, { summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest: manifest as any, requirements: [] });
     await s.startAudit({ auditId, workspaceId, backend: 'codex', seconds: 600 });
     await s.startAudit({ auditId, workspaceId, backend: 'responses', costCap: 2 });
+    await s.startAudit({ auditId, workspaceId, backend: 'claude', costCap: 2 });
     await s.getAudit(auditId); await s.cancelAudit(auditId); await s.getAuditResult(auditId); await s.listAudits(workspaceId);
     await s.auditLog(auditId, 1210); await s.auditLog(auditId); await s.listQueue();
     const params = (method: string) => bridge.calls.filter(call => call.method === method).map(call => call.params);
     expect(params('workspace.create')).toEqual([{ operationId: expect.stringMatching(/^[0-9a-f-]{36}$/), repo: project.path, template: 'rust' }]);
     expect(params('workspace.list')).toEqual([{ repo: project.path }]);
     expect(params('scope.save')).toEqual([{ workspaceId, summary: 'Exchange order book', plan: [['sh', 'scripts/run-suite.sh']], manifest, requirements: [] }]);
-    expect(params('audit.start')).toEqual([{ auditId, workspaceId, backend: 'codex', seconds: 600 }, { auditId, workspaceId, backend: 'responses', costCap: 2 }]);
+    expect(params('audit.start')).toEqual([{ auditId, workspaceId, backend: 'codex', seconds: 600 }, { auditId, workspaceId, backend: 'responses', costCap: 2 }, { auditId, workspaceId, backend: 'claude', costCap: 2 }]);
     expect(Object.keys(params('audit.start')[0])).toEqual(['auditId', 'workspaceId', 'backend', 'seconds']);
     expect(params('audit.get')).toEqual([{ auditId }]);
     expect(params('audit.cancel')).toEqual([{ auditId }]);

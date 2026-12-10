@@ -38,6 +38,7 @@ def fakes(monkeypatch):
     monkeypatch.setattr(image, "build", fake_build)
     monkeypatch.setattr(worker_docker, "runner_ready", lambda config: None)
     monkeypatch.setattr(service, "codex_status", lambda: {"ready": True, "detail": "ready", "next": "none"})
+    monkeypatch.setattr(service, "claude_status", lambda: {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"})
 
 
 @pytest.fixture

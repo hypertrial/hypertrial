@@ -301,6 +301,50 @@ def test_a_stopped_session_leaves_no_live_lease(tmp_path, monkeypatch):
     assert store.snapshot(session_ids[0])["jobs"][0]["status"] == "queued"
 
 
+def test_a_claude_receipt_runs_on_the_claude_agent(tmp_path, monkeypatch):
+    """The receipt's backend picks the agent: a claude run builds a ClaudeAgent and no other agent."""
+    state, repo = tmp_path / "state", tmp_path / "repo"
+    state.mkdir()
+    repo.mkdir()
+    path = state / "autonomy" / "runs" / RID
+    path.mkdir(parents=True)
+    receipt = {"version": 1, "runId": RID, "repo": str(repo), "mode": "run", "sessionId": None, "specSurface": None,
+               "seconds": 60, "backend": "claude", "costCap": 2.0, "head": "head", "createdAt": "2026-12-08T09:00:00Z",
+               "queueSeq": 0, "status": "running"}
+    evidence.write_record(path / "receipt.json", canonical.json_bytes(receipt))
+    built, meters = [], []
+
+    class RecordingClaudeAgent(autonomy_run.ClaudeAgent):
+        def __init__(self):
+            super().__init__()
+            built.append(self)
+
+    class StoppedCoordinator:
+        def __init__(self, _repo, store, meter, worker, github, *, mapping_share_spent=None):
+            self.session_id, self.stop = None, threading.Event()
+            meters.append(meter)
+
+        def run(self, *, resume=None, spec_surface=None):
+            return None
+
+        def wait_idle(self, timeout):
+            return True
+
+    monkeypatch.setattr(autonomy_run, "ClaudeAgent", RecordingClaudeAgent)
+    monkeypatch.setattr(autonomy_run, "ResponsesAgent", lambda: pytest.fail("a claude run builds no Responses agent"))
+    monkeypatch.setattr(autonomy_run, "CodexAgent", lambda: pytest.fail("a claude run builds no Codex agent"))
+    monkeypatch.setattr(autonomy_run, "Coordinator", StoppedCoordinator)
+    monkeypatch.setattr(autonomy_run, "DockerWorker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(autonomy_run, "GitHub", lambda *args, **kwargs: None)
+    progress = audit_run.Progress(audit_run.Journal(path / "progress.jsonl"), receipt["seconds"])
+    try:
+        autonomy_run._session(state, path, receipt, progress)
+    finally:
+        progress.close()
+    assert len(built) == 1
+    assert [meter.backend for meter in meters] == ["claude"]
+
+
 def _receipt_at(tmp_path: Path, status: str) -> Path:
     path = tmp_path / "run"
     path.mkdir()

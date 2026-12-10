@@ -67,12 +67,12 @@ def test_manifest_must_be_a_regular_file():
 
 
 @pytest.mark.parametrize("source", [".mentat/fas.json", ".mentat/workspace.json", ".mentat/WORKSPACE.JSON"])
-def test_obligation_source_cannot_be_mutable_audit_state(manifest, source):
+def test_mutable_audit_state_cannot_be_a_component_or_obligation_source(manifest, source):
     path, data = manifest
     data["components"][0]["paths"].append(source)
     data["obligations"][0]["source"] = source
     path.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="separate from mutable Audit state"):
+    with pytest.raises(ValueError, match="component path is mutable Audit state"):
         audit_scope.load_scope(path, source=SOURCE, paths=[*FILES, source], commands=COMMANDS)
 
 
