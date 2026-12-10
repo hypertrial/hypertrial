@@ -61,13 +61,13 @@ docker --context colima-mentat-runner pull alpine@sha256:4b7ce07002c69e8f3d704a9
 ## First workflow
 
 1. Choose **Create Demo Project**. This creates a disposable Git repository with a small clamp defect and a verification contract. Creating it makes no model request.
-2. Open **Contract**. Expand a claim to inspect **Given**, **Expect**, and **Checks**. Choose **Review Contract** for the exact committed inputs and approval scope. In the demo, choose **Verify Baseline** to see the recorded violation.
-3. Choose **New Task**, select a Codex model and effort, and describe the repair. **Operations** shows the task, native requests, and direction controls. The execution log is a disclosure. Duke captures the result as a committed candidate and starts verification when the contract and runner permit it.
-4. Open **Changes** for the exact base-to-candidate diff and **Assurance** for independent results, provenance and acceptance. **Review Acceptance** opens an explicit review of the eligible revision. **Export** saves its evidence locally.
+2. Open **Project Rules**. Expand a rule to inspect **Given**, **Expect**, and **Checks**. Choose **Approve Project Rules** to review the rules, then open **Details** for the exact committed inputs and approval scope. In the demo, open **Details** and choose **Verify Baseline** to see the recorded violation.
+3. Choose **New Task**, select a Codex model and effort, and describe the repair. The task page shows its status and next action, any native request, and the direction controls. Its execution log is a disclosure. Duke captures the result as a committed candidate and starts verification when the contract and runner permit it.
+4. On the task page, **Show Changes** opens the exact base-to-candidate diff. **Checks** holds the independent results, and its **Details** holds provenance, run selection and **Export Evidence**, which saves the evidence locally. **Accept** opens an explicit review of the eligible revision.
 
 In **Execution Log**, **Load Older Messages** holds the current view in place while you page back. **Resume Live Log** returns to the latest output.
 
-The project header keeps the base, candidate, contract and observation context in sight. **Requirements** shows recorded provenance, linked claims and gaps. **Attention** links to the scope that needs inspection. **History** keeps the runs and decisions observed for the selected task. Returning to Duke opens your last project in **Operations**. **Overview** still opens the workspace board, and old project and task links still work.
+The project header keeps the base, rules and observation context in sight. The task page's **Details** holds its **History** of runs and decisions, and the project rules' **Details** lists the **Recorded Requirements** with their provenance, linked claims and gaps. **Attention** links to the scope that needs inspection. Returning to Duke opens your last project. **Overview** still opens the workspace board. Links to the retired Contract, Operations, Assurance, Changes, History and Requirements views open the project page instead.
 
 In development, open **/design-preview** for the 16 synthetic states and **Design System**. The preview uses the project panel components and does not connect to the local service.
 

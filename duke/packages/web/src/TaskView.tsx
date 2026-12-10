@@ -38,7 +38,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
  const [interruptUnknown,setInterruptUnknown]=useState<string>();
  const [requestAnswers,setRequestAnswers]=useState<Record<string,Record<string,string>>>({});
  const [proofCampaigns,setProofCampaigns]=useState<string[]>([]);
- const [changesOpen,setChangesOpen]=useState(false); const [checksOpen,setChecksOpen]=useState(false); const [logOpen,setLogOpen]=useState(false); const [historyOpen,setHistoryOpen]=useState(false);
+ const [changesOpen,setChangesOpen]=useState(false); const [checksOpen,setChecksOpen]=useState(() => window.location.hash.startsWith('#claim-') /* a claim link must show its claim */); const [logOpen,setLogOpen]=useState(false); const [historyOpen,setHistoryOpen]=useState(false);
  useEffect(() => setProofCampaigns([]), [task.candidateRevision]);
  const query = useQuery({ queryKey: ['task', task.id, 'summary'], queryFn: () => getTask(task.id), retry: false, enabled: !fixture });
  const changes = useQuery({queryKey:['task-changes',task.id,task.candidateRevision], queryFn:()=>getTaskChanges(task.id,task.candidateRevision), retry:false, enabled:!fixture && changesOpen, staleTime:task.candidateRevision ? Infinity : 0});
@@ -199,7 +199,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
     {needsApproval && !fixture && <Link className="button secondary" to={`/projects/${encodeURIComponent(project.id)}?view=rules`}>Review Project Rules</Link>}
    </div>
    </>}
-  <details className="console-disclosure" onToggle={event => setChecksOpen(event.currentTarget.open)}><summary>Details</summary>
+  <details className="console-disclosure" open={checksOpen} onToggle={event => setChecksOpen(event.currentTarget.open)}><summary>Details</summary>
    {checksOpen && <>
    {!historicalSelection && <>
     <div className="assurance-summary"><div><span className="field-label">Verdict</span>{verdict}</div><div><span className="field-label">Freshness</span><strong>{freshness}</strong></div><div><span className="field-label">Source Qualification</span><strong>{assurance.qualification || 'Not reported'}</strong></div><div><span className="field-label">Eligible</span><strong>{freshness === 'unknown' ? 'Unknown' : assurance.eligible && freshness === 'current' ? 'Yes' : 'No'}</strong></div><div><span className="field-label">Accepted</span><strong>{assurance.accepted ? (freshness === 'current' ? 'Yes' : 'Historically') : 'No'}</strong></div><div><span className="field-label">Revision</span><code>{short(assurance.revision)}</code></div></div>

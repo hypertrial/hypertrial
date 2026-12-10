@@ -17,7 +17,7 @@ test('native multi-question request sends every answer under its own ID', async 
     if (path.endsWith('/requests/request')) { payload = route.request().postDataJSON(); return route.fulfill({ json: { decision: 'approved' } }); }
     return route.fulfill({ status: 404, json: { error: 'Unexpected request' } });
   });
-  await page.goto('/projects/p?view=operations&task=t');
+  await page.goto('/projects/p?view=task&task=t');
   const send = page.getByRole('button', { name: 'Send Answer' });
   await expect(send).toBeDisabled();
   await page.getByLabel('Which environment?').selectOption('dev');
@@ -25,6 +25,8 @@ test('native multi-question request sends every answer under its own ID', async 
   await page.getByLabel('What is the reason?').fill('  ');
   await expect(send).toBeDisabled();
   await page.getByLabel('What is the reason?').fill('Test safely');
+  // The log sits inside the closed Details; the answers must survive opening and closing it.
+  await page.locator('.task-page > details > summary').click();
   await page.getByText('Execution Log', { exact: true }).click();
   await page.getByText('Execution Log', { exact: true }).click();
   await expect(page.getByLabel('Which environment?')).toHaveValue('dev');

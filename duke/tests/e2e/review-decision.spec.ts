@@ -17,17 +17,20 @@ test('requires a reason and displays the exact run before deferring', async ({ p
   if(path.endsWith('/decisions/commit')) { commits++; return route.fulfill({json:{entry:{seq:1,prev:'0'.repeat(64), digest: '1'.repeat(64),at:'2099-01-01T00:00:00+00:00',kind:'review',subject:{runId,manifest:'4'.repeat(64),revision,scope,approval:{...scope,approved_at:'2099-01-01T00:00:00+00:00'}},subjectDigest:'review-digest',choice:'defer',reason:'later',requestId:'request-1',actor:'duke_local_operator'}}}); }
   return route.fulfill({status:404,json:{error:'unexpected'}});
  });
- await page.goto('/projects/p1?view=assurance&task=t1');
- await page.getByRole('button',{name:'Defer',exact:true}).click();
- const entry=page.getByRole('dialog',{name:'Defer Evaluation'});
+ await page.goto('/projects/p1?view=task&task=t1');
+ await page.getByRole('button',{name:'Decide Later',exact:true}).click();
+ const entry=page.getByRole('dialog',{name:'Decide Later'});
  await expect(entry.getByRole('button',{name:'Review Decision'})).toBeDisabled();
  await entry.getByLabel('Reason').fill('later');
  await entry.getByRole('button',{name:'Review Decision'}).click();
  const review=page.getByRole('dialog',{name:'Review Decision'});
+ await expect(review.getByText('Reason: later')).toBeVisible();
+ // The run, candidate and rules digest are machine facts, so they stay in the closed Details.
+ await expect(review.getByText(runId)).toBeHidden();
+ await review.getByText('Details',{exact:true}).click();
  await expect(review.getByText(runId)).toBeVisible();
  await expect(review.getByText(revision)).toBeVisible();
  await expect(review.getByText(digest)).toBeVisible();
- await expect(review.getByText('Reason: later')).toBeVisible();
  await review.getByRole('button',{name:'Defer',exact:true}).click();
  expect(commits).toBe(1);
 });
