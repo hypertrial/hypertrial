@@ -6,14 +6,15 @@ const checkLabels: Record<ContractCheckKind, string> = {
  behavior: 'Behavior', z3: 'Z3 Model', lean: 'Lean', 'lean-comparator': 'Lean Comparator',
 };
 
+// Rule rows. Claim IDs and formal blocks are machine detail: ClaimIdentifiers puts them in a Details disclosure.
 export default function ContractClaims({ claims, links }: {
  claims: ContractClaim[];
- links?: { evidence: string; scope: string };
+ links?: { evidence: string };
 }) {
  const group = useId();
- if (!claims.length) return <p className="contract-empty">No claims available.</p>;
+ if (!claims.length) return <p className="contract-empty">No rules available.</p>;
  return <div className="contract-signals">
-  <div className="contract-signal-labels" aria-hidden="true"><span>Claim</span><span>Expected Outcome</span><span>Planned Checks</span><span /></div>
+  <div className="contract-signal-labels" aria-hidden="true"><span>Rule</span><span>Expected Outcome</span><span>Planned Checks</span><span /></div>
   {claims.map((claim, index) => {
    const number = index + 1;
    const title = claim.title?.trim();
@@ -25,7 +26,7 @@ export default function ContractClaims({ claims, links }: {
    const checks = [...signals, ...(claim.plannedChecks?.filter(kind => !represented.has(kind) && Object.hasOwn(checkLabels, kind)).map(kind => checkLabels[kind]) ?? [])].join(' · ') || planned.join(' · ');
    return <details className="contract-signal" name={group} key={claim.id}>
     <summary className="contract-signal-row">
-     <span className="contract-claim"><span className="contract-number">Claim {number}</span>{title && title !== outcome && <span className="contract-claim-title">{title}</span>}</span>
+     <span className="contract-claim"><span className="contract-number">Rule {number}</span>{title && title !== outcome && <span className="contract-claim-title">{title}</span>}</span>
      <span className="contract-outcome"><span className="contract-inline-label">Expected Outcome: </span><span className="contract-outcome-text">{outcome}</span></span>
      <span className="contract-checks"><span className="contract-inline-label">Planned Checks: </span>{badges.slice(0, 4).map((signal, i) => <span className="contract-check-badge" key={`${signal.kind}-${signal.id}-${i}`} title={signal.id} aria-label={signal.id ? `${checkLabels[signal.kind]}: ${signal.id}` : undefined}>{signal.id && badges.filter(other => other.kind === signal.kind).length > 1 ? `${checkLabels[signal.kind]}: ${signal.id}` : checkLabels[signal.kind]}</span>)}{badges.length > 4 && <span className="contract-check-badge" aria-label={`${badges.length - 4} more planned checks; expand for details`}>+{badges.length - 4}</span>}{!checks && 'Not Reported'}</span>
      <span className="contract-chevron" aria-hidden="true">›</span>
@@ -45,11 +46,13 @@ export default function ContractClaims({ claims, links }: {
       <details><summary>Exact Wording</summary><p>{claim.statement}</p>{claim.assumptions.length > 0 && <ul>{claim.assumptions.map((item, i) => <li key={i}>{item}</li>)}</ul>}</details>
       <details><summary>Evidence</summary>{claim.checks?.length ? <ul>{claim.checks.map(check => <li key={check.id}><strong>{check.kind} · {check.status}</strong> {check.detail}</li>)}</ul>
        : links ? <Link to={links.evidence}>Open Candidate Assurance</Link> : <p>Recorded evidence is available in Assurance.</p>}</details>
-      <details><summary>Technical</summary><p>Claim ID <code>{claim.id}</code></p>{claim.formal && <pre>{claim.formal}</pre>}
-       {links && <a href={links.scope} onClick={() => { const scope = document.getElementById(links.scope.slice(1)); if (scope instanceof HTMLDetailsElement) scope.open = true; }}>Open Exact Scope</a>}</details>
      </div>
     </div>
    </details>;
   })}
  </div>;
+}
+
+export function ClaimIdentifiers({ claims }: { claims: ContractClaim[] }) {
+ return <ul className="console-list">{claims.map(claim => <li key={claim.id}><code>{claim.id}</code>{claim.formal && <pre>{claim.formal}</pre>}</li>)}</ul>;
 }

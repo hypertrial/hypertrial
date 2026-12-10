@@ -4,8 +4,8 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import type { AuditList, AuditPage, AuditStep, CampaignGetResult, DecisionScope, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { request } from './api';
 import ClaimsSpec from './ClaimsSpec';
-import ContractClaims from './ContractClaims';
-import ContractChanges from './ContractChanges';
+import ContractClaims, { ClaimIdentifiers } from './ContractClaims';
+import ContractChanges, { RuleChangeList, ruleChanges, useContractChanges } from './ContractChanges';
 import OpenSpecDraft from './OpenSpecDraft';
 import ProofsView, { proofTargets } from './ProofsView';
 import TaskView, { DecisionDialog } from './TaskView';
@@ -23,10 +23,9 @@ const views = [
  ['audit', 'Audit'],
  ['cohort', 'Blind Test'],
  ['autonomy', 'Autonomy'],
- ['contract', 'Contract'],
+ ['rules', 'Project Rules'],
  ['task', 'Task'],
  ['proofs', 'Proofs'],
- ['requirements', 'Requirements'],
 ] as const;
 export type View = typeof views[number][0];
 const exchangeViews: View[] = ['audit', 'cohort'];
@@ -104,7 +103,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
       <div><dt>Repository</dt><dd>{project.path}</dd></div>
       <div><dt>Branch</dt><dd>{project.branch || 'Unavailable'}</dd></div>
       <div><dt>Base Revision</dt><dd>{project.baseRevision}</dd></div>
-      {project.contract.digest && <div><dt>Contract Digest</dt><dd>{project.contract.digest}</dd></div>}
+      {project.contract.digest && <div><dt>Rules Digest</dt><dd>{project.contract.digest}</dd></div>}
       <div><dt>Source</dt><dd>{data.mode === 'fixture' ? 'Synthetic Preview' : 'Local Workspace'}</dd></div>
       <div><dt>Observed</dt><dd>{data.observation ? <time dateTime={data.observation.observedAt}>{date(data.observation.observedAt)}</time> : 'Not Reported'}</dd></div>
      </dl>
@@ -128,44 +127,45 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
    </section>
    <section className="project-section" aria-labelledby="rules-title">
     <h2 id="rules-title">Project Rules</h2>
-    <p>{rulesLabel[project.contract.status]}. <Link to={pageHref('contract')}>Open Project Rules</Link></p>
+    <p>{rulesLabel[project.contract.status]}. <Link to={pageHref('rules')}>Open Project Rules</Link></p>
    </section>
    <nav className="console-more" aria-label="More">
     <Link to={pageHref('autonomy')}>Autonomy</Link>
     <Link to={pageHref('cohort')}>Blind Test</Link>
     {hasProofTargets && <Link to={pageHref('proofs')}>Proofs</Link>}
-    <Link to={pageHref('requirements')}>Requirements</Link>
    </nav>
   </div> : <section className="console-content" aria-labelledby="console-view-title">
    <div className="console-view-header">
     <h1 id="console-view-title">{viewTitle}</h1>
    </div>
    <ErrorNotice error={error}/>
-   {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
+   {view === 'rules' && <ProjectRules project={project} tasks={tasks} task={task} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture} requirements={fixture?.requirements}/>}
    {view === 'audit' && <AuditStepper step={step} page={page} href={stepHref}/>}
    {exchangeViews.includes(view) && <ExchangeViews view={view} page={page} project={project} href={stepHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
    {view === 'autonomy' && <Autonomy projectId={project.id} readOnly={readOnly}/>}
    {view === 'proofs' && <ProofsView project={project} readOnly={readOnly}/>}
    {view === 'task' && (task ? <TaskView key={task.id} task={task} project={project} readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail} evidence={fixture?.evidence}/> : <Empty title={taskParam ? 'Task Not Found' : 'No Work Yet'}>{taskParam ? 'Select a task in this project.' : 'Start a task to delegate work from the current base.'}</Empty>)}
-   {view === 'requirements' && <><section aria-labelledby="recorded-requirements-title"><h3 id="recorded-requirements-title">Recorded Requirements</h3><ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/></section></>}
   </section>}
  </div>;
 }
 
-function ProjectContract({project, tasks, selectedTask, busy, error, act, readOnly, fixture}: {
+function ProjectRules({project, tasks, task, busy, error, act, readOnly, fixture, requirements}: {
  project: Project;
  tasks: Task[];
- selectedTask?: string;
+ task?: Task;
  busy: boolean;
  error: unknown;
  act: <T>(path: string, body?: unknown) => Promise<T | undefined>;
  readOnly: boolean;
  fixture: boolean;
+ requirements?: RequirementData;
 }) {
  const [review, setReview] = useState<PreparedDecision>();
+ const [detailsOpen, setDetailsOpen] = useState(false);
  const opener = useRef<HTMLElement | null>(null);
  const navigate = useNavigate();
  const contract = project.contract;
+ const taskId = task?.id;
  const scope = '/projects/' + encodeURIComponent(project.id);
  const dockerScope = !fixture && ['approved', 'needs-approval'].includes(contract.status);
  const readiness = useQuery({
@@ -185,10 +185,10 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
  const ready = dockerScope && !readOnly && !readiness.isFetching && !readiness.isError && current?.status === 'ready';
  const readinessStatus = readOnly || readiness.isError ? 'unknown' : readiness.isFetching ? 'checking' : current?.status ?? 'unknown';
  const readinessDetail = readOnly ? 'Live readiness is unavailable while offline.'
-  : !contract.digest ? 'The contract digest is unavailable. Inspect the contract again.'
+  : !contract.digest ? 'The rules digest is unavailable. Inspect the project rules again.'
   : readiness.isError ? 'Readiness is unavailable. Check again when Mentat is available.'
-  : readiness.isFetching ? 'Checking the current contract scope…'
-  : current?.detail ?? 'Readiness did not match the current contract scope. Check again.';
+  : readiness.isFetching ? 'Checking the current project rules…'
+  : current?.detail ?? 'Readiness did not match the current project rules. Check again.';
  const inFlight = tasks.find(item => item.baselineScope?.base === project.baseRevision && item.baselineScope?.digest === contract.digest
   && ['queued', 'starting', 'verifying'].includes(item.status));
  const liveScope = useRef({project, readOnly}); liveScope.current = {project, readOnly};
@@ -205,71 +205,100 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
   const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'contract.approval', projectId: project.id});
   if (result) setReview(result);
  };
- const reviewAction = contract.status === 'needs-approval' && <button className="button primary" disabled={busy || readOnly || !!unknown} onClick={async event => {
+ // What changed since the last approval, when there was one. Without a comparison the status says only that approval is needed.
+ const changes = useContractChanges(project, contract.status === 'needs-approval' && !fixture);
+ const delta = changes.data?.delta;
+ const changeCount = delta ? ruleChanges(delta).length : 0;
+ const status = {
+  approved: 'These rules are approved.',
+  'needs-approval': delta === null ? 'These rules have not been approved yet.'
+   : changeCount ? `${changeCount === 1 ? '1 rule' : `${changeCount} rules`} changed since you last approved.`
+   : delta ? 'These rules changed since you last approved.' : 'These rules need your approval.',
+  unconfigured: 'There are no project rules yet.',
+  error: 'The project rules could not be read.',
+ }[contract.status];
+ const approveAction = contract.status === 'needs-approval' && !unknown && <button className="button primary" disabled={busy || readOnly} onClick={async event => {
     opener.current = event.currentTarget;
     await prepareApproval();
-   }}>Review Contract</button>;
+   }}>Approve Project Rules</button>;
  const baselineAction = inFlight && dockerScope ? <Link className="button primary" to={projectHref(project.id, 'task', inFlight.id)}>View Baseline Verification</Link>
-  : (dockerScope || project.demo || !selectedTask && contract.status === 'approved') && <button
+  : (dockerScope || project.demo || !taskId && contract.status === 'approved') && <button
    className={'button ' + (dockerScope && contract.status === 'approved' ? 'primary' : 'secondary')}
    disabled={busy || readOnly || contract.status !== 'approved' || (dockerScope && !ready)} onClick={async () => {
     const result = await act<{id: string}>(scope + '/baseline', dockerScope ? {base: project.baseRevision, digest: contract.digest} : undefined);
     if (result) navigate(projectHref(project.id, 'task', result.id));
    }}>Verify Baseline</button>;
  return <>
-  {dockerScope ? <section className="console-baseline" aria-labelledby="baseline-title">
-   <div className="console-baseline-heading">
-    <div className="console-baseline-title">
-     <h3 id="baseline-title">Baseline Verification</h3>
-     <span>Docker</span>
-    </div>
-    <span className="console-baseline-approval">{contract.status === 'approved' ? 'Contract Approved' : 'Approval Required'}</span>
-    <p>Run Mentat checks on the committed base without starting a coding task.</p>
-   </div>
-   <div className="console-baseline-readiness" role="status">
-    <strong data-status={readinessStatus}>Mentat Readiness: {{ unknown: 'Unknown', checking: 'Checking', blocked: 'Blocked', ready: 'Ready' }[readinessStatus]}</strong>
-    <p>{readinessDetail}</p>
-   </div>
-   <div className="console-contract-actions">
-    {reviewAction}
-    {baselineAction}
-    <button className="button secondary" disabled={readOnly || !contract.digest} aria-disabled={readiness.isFetching || undefined} onClick={() => {
-     if (!readiness.isFetching) void readiness.refetch();
-    }}>Check Again</button>
-   </div>
-  </section> : <div className="console-contract-actions">
-   <span>Docker</span>
-   {reviewAction}
-   {baselineAction}
-  </div>}
+  <div className="console-contract-actions">
+   <p role="status">{status}</p>
+   {approveAction}
+  </div>
   {contract.detail && <p className="notice">{contract.detail}</p>}
-  {contract.status === 'unconfigured' ? <section className="contract-unconfigured" aria-labelledby="no-contract-title">
-   <h3 id="no-contract-title">No Contract Yet</h3>
+  {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
+  {contract.status === 'unconfigured' && <section className="contract-unconfigured">
    <p>Draft claims from committed OpenSpec specs, or add <code>.mentat/contract.json</code> and commit.</p>
    <OpenSpecDraft project={project} primary readOnly={readOnly}/>
-  </section> : <details className="console-disclosure">
-   <summary>OpenSpec Draft</summary>
-   <OpenSpecDraft project={project} primary={false} readOnly={readOnly}/>
-  </details>}
-  {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
+  </section>}
   {contract.status === 'needs-approval' && !fixture && <ContractChanges project={project}/>}
-  <ContractClaims claims={contract.claims} links={{
-   evidence: projectHref(project.id, 'task', selectedTask, fixture),
-   scope: '#project-exact-scope',
-  }}/>
-  {!fixture && contract.status !== 'unconfigured' && <ClaimsSpec project={project} readOnly={readOnly}/>}
-  <details className="console-disclosure" id="project-exact-scope">
-   <summary>Exact Scope</summary>
+  <section aria-labelledby="rules-title">
+   <h2 id="rules-title">Rules</h2>
+   <ContractClaims claims={contract.claims} links={{evidence: projectHref(project.id, 'task', taskId, fixture)}}/>
+  </section>
+  <details className="console-disclosure">
+   <summary>Draft Rules from OpenSpec</summary>
+   <p>Requirements are edited in the Audit rules step, next to the trial run that checks them.</p>
+   <p><Link to={projectHref(project.id, 'audit', undefined, fixture, 'rules')}>Open Audit Rules</Link></p>
+   {contract.status !== 'unconfigured' && <OpenSpecDraft project={project} primary={false} readOnly={readOnly}/>}
+  </details>
+  <details className="console-disclosure" onToggle={event => setDetailsOpen(event.currentTarget.open)}>
+   <summary>Details</summary>
    <dl className="review-scope">
     <div><dt>Repository</dt><dd>{project.path}</dd></div>
     <div><dt>Branch</dt><dd>{project.branch || 'Unavailable'}</dd></div>
     <div><dt>Base Revision</dt><dd>{project.baseRevision}</dd></div>
-    {contract.digest && <div><dt>Contract Digest</dt><dd>{contract.digest}</dd></div>}
+    {contract.digest && <div><dt>Rules Digest</dt><dd>{contract.digest}</dd></div>}
     {contract.approvedSource && <div><dt>Approved By</dt><dd>{contract.approvedSource}</dd></div>}
    </dl>
+   {dockerScope ? <section className="console-baseline" aria-labelledby="baseline-title">
+    <div className="console-baseline-heading">
+     <div className="console-baseline-title">
+      <h2 id="baseline-title">Baseline Verification</h2>
+      <span>Docker</span>
+     </div>
+     <span className="console-baseline-approval">{contract.status === 'approved' ? 'Rules Approved' : 'Approval Required'}</span>
+     <p>Run Mentat checks on the committed base without starting a coding task.</p>
+    </div>
+    <div className="console-baseline-readiness" role="status">
+     <strong data-status={readinessStatus}>Mentat Readiness: {{ unknown: 'Unknown', checking: 'Checking', blocked: 'Blocked', ready: 'Ready' }[readinessStatus]}</strong>
+     <p>{readinessDetail}</p>
+    </div>
+    <div className="console-contract-actions">
+     {baselineAction}
+     <button className="button secondary" disabled={readOnly || !contract.digest} aria-disabled={readiness.isFetching || undefined} onClick={() => {
+      if (!readiness.isFetching) void readiness.refetch();
+     }}>Check Again</button>
+    </div>
+   </section> : <div className="console-contract-actions">
+    <span>Docker</span>
+    {baselineAction}
+   </div>}
+   {contract.claims.length > 0 && <section aria-labelledby="rule-ids-title">
+    <h2 id="rule-ids-title">Rule Identifiers</h2>
+    <ClaimIdentifiers claims={contract.claims}/>
+   </section>}
+   {!fixture && contract.status !== 'unconfigured' && <ClaimsSpec project={project} readOnly={readOnly}/>}
+   {detailsOpen && <section aria-labelledby="recorded-requirements-title">
+    <h2 id="recorded-requirements-title">Recorded Requirements</h2>
+    <ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={requirements}/>
+   </section>}
   </details>
   {review && <DecisionDialog review={review} error={error} returnFocus={opener.current} close={() => setReview(undefined)}
-   unavailable={reviewCurrent() ? undefined : 'This review no longer matches the current scope. Close it and review again.'}
+   summary={<>
+    <p>{project.name} has {contract.claims.length === 1 ? '1 rule' : `${contract.claims.length} rules`}.</p>
+    {delta === null ? <p>This is the first approval for this repository.</p> : delta && <RuleChangeList delta={delta}/>}
+    {contract.detail && <p className="notice">{contract.detail}</p>}
+   </>}
+   unavailable={reviewCurrent() ? undefined : 'This review no longer matches the current scope. Close it and approve again.'}
    confirm={async () => {
     if (!reviewCurrent()) return;
     const result = await act('/decisions/commit', {requestId: review.requestId, token: review.token});

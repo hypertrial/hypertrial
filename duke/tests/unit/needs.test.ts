@@ -60,7 +60,7 @@ describe('deriveNeeds', () => {
 
   it('asks for rules only when they need approval, never when unconfigured', () => {
     const items = deriveNeeds({ ...empty, projects: [project('a', { status: 'needs-approval', claims: [] }), project('b', { status: 'unconfigured', claims: [] })] }).items;
-    expect(items.map(item => [item.kind, item.projectId, item.view])).toEqual([['approve-rules', 'a', 'contract']]);
+    expect(items.map(item => [item.kind, item.projectId, item.view])).toEqual([['approve-rules', 'a', 'rules']]);
   });
 
   it('answers pending requests and flags tasks with failed checks, interruptions, and acceptance', () => {

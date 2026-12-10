@@ -7,7 +7,7 @@ import ProjectPanel, { projectHref } from './ProjectPanel';
 const scenarios = [
  'Awaiting Approval', 'Approved; Ready to Verify', 'Execution Running', 'Verification Running',
  'Violation and Unresolved Check', 'Ready for Acceptance', 'Accepted', 'Candidate Changed',
- 'Contract Changed', 'Monitor Disconnected', 'Pause Requested', 'Pause Confirmed',
+ 'Rules Changed', 'Monitor Disconnected', 'Pause Requested', 'Pause Confirmed',
  'Pause Outcome Unknown', 'Pause Rejected', 'Pause Failed', 'Evidence Integrity Invalid',
 ] as const;
 const stamp = '2026-11-26T08:00:00.000Z';
@@ -72,7 +72,7 @@ function example(index: number) {
  };
  // Same wording as the server's needs.ts for the items these scenarios raise.
  const needs: NeedsList = {items: [], audit: {archive: 'approve'}, unavailable: []};
- if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before changes are verified.', action:'Review', view:'contract'});
+ if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before changes are verified.', action:'Review', view:'rules'});
  if (canReviewAcceptance(task)) needs.items.push({id:'accept-change:'+task.id, kind:'accept-change', projectId:project.id, taskId:task.id, title:task.title+' is ready to accept', detail:'Independent checks are complete. Review what they cover before accepting.', action:'Review', view:'task'});
  if (index === 4) needs.items.push({id:'checks-failed:'+task.id, kind:'checks-failed', projectId:project.id, taskId:task.id, title:task.title+' has failed checks', detail:'At least one check reports a violation.', action:'Inspect', view:'task'});
  return {data, connected:!disconnected, needs, fixture:{detail, requirements, evidence}};

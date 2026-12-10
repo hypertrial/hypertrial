@@ -5,7 +5,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { canReviewAcceptance, evidenceFreshness } from '@hypertrial/contracts';
 import type { ApprovalRequest, ContractCheckKind, ContractClaim, DecisionAttempt, DecisionChoice, DecisionEvaluation, DecisionScope, PreparedDecision, Project, RuleDecisionSubject, ScopeApprovalSubject, Task, TaskDetail, TaskEvidence, TaskLogPage } from '@hypertrial/contracts';
 import { getTask, getTaskChanges, getTaskLog, post } from './api';
-import ContractClaims from './ContractClaims';
+import ContractClaims, { ClaimIdentifiers } from './ContractClaims';
 import { EvidenceExport } from './Cohort';
 import EvidenceInspector from './EvidenceInspector';
 import { RunEvidence } from './ProjectEvidence';
@@ -196,7 +196,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
     </>}
     {assurance.review?.status === 'defer' && <button className="button secondary" disabled={reviewDisabled} onClick={event => openReview('resume', event)}>Resume Review</button>}
     {verifyControl}
-    {needsApproval && !fixture && <Link className="button secondary" to={`/projects/${encodeURIComponent(project.id)}?view=contract`}>Review Contract</Link>}
+    {needsApproval && !fixture && <Link className="button secondary" to={`/projects/${encodeURIComponent(project.id)}?view=rules`}>Review Project Rules</Link>}
    </div>
    </>}
   <details className="console-disclosure" onToggle={event => setChecksOpen(event.currentTarget.open)}><summary>Details</summary>
@@ -246,7 +246,7 @@ export default function TaskView({ task, project, readOnly = false, observationC
  </details>
  {cleanupReview && <Dialog title="Remove the Settled Workspace?" close={() => setCleanupReview(false)}><p className="dialog-copy">Remove this task’s clean worktree. Candidate commits and evidence stay preserved. Changed, ignored or untracked files block removal. Further coding will require a new task.</p><code>{task.worktreePath}</code><ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setCleanupReview(false)}>Cancel</button><button className="button primary" disabled={readOnly || busy} onClick={async () => { const result=await act(`/tasks/${task.id}/cleanup`); if(result!==undefined) setCleanupReview(false); }}>Remove Clean Workspace</button></div></Dialog>}
  {recoveryReview && <Dialog title="Recover Interrupted Work" close={() => setRecoveryReview(false)}><p className="dialog-copy">Duke cannot prove that a process stopped after a service interruption. Inspect the preserved worktree and native runtime before continuing. No previous action or approval will be replayed.</p><p><code>{task.worktreePath || 'No task worktree was created.'}</code></p><label className="check-label"><input type="checkbox" checked={confirmedStopped} onChange={e => setConfirmedStopped(e.target.checked)}/> I inspected the previous operation and confirm it is no longer running.</label><ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setRecoveryReview(false)}>Cancel</button><button className="button primary" disabled={readOnly || busy || !confirmedStopped} onClick={async () => { const result = await act(`/tasks/${task.id}/recover`, {confirmedStopped:true}); if(result !== undefined) setRecoveryReview(false); }}>Confirm Inspected Recovery</button></div></Dialog>}
- {reviewAction && <Dialog title={reviewAction === 'reject' ? 'Reject Evaluation' : reviewAction === 'defer' ? 'Decide Later' : 'Resume Review'} close={() => setReviewAction(undefined)}><details className="approval-disclosure"><summary>Details</summary><p>Run <code>{assurance.runId}</code></p><p>Candidate <code>{task.candidateRevision}</code></p><p>Contract <code>{assurance.contractDigest}</code></p></details>{reviewAction !== 'resume' && <label>Reason<textarea maxLength={2000} value={reviewReason} onChange={event => setReviewReason(event.target.value)}/></label>}<ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setReviewAction(undefined)}>Cancel</button><button className="button primary" disabled={readOnly || busy || (reviewAction !== 'resume' && !reviewReason.trim())} onClick={() => prepareReviewAction()}>Review Decision</button></div></Dialog>}
+ {reviewAction && <Dialog title={reviewAction === 'reject' ? 'Reject Evaluation' : reviewAction === 'defer' ? 'Decide Later' : 'Resume Review'} close={() => setReviewAction(undefined)}><details className="approval-disclosure"><summary>Details</summary><p>Run <code>{assurance.runId}</code></p><p>Candidate <code>{task.candidateRevision}</code></p><p>Rules <code>{assurance.contractDigest}</code></p></details>{reviewAction !== 'resume' && <label>Reason<textarea maxLength={2000} value={reviewReason} onChange={event => setReviewReason(event.target.value)}/></label>}<ErrorNotice error={error}/><div className="dialog-actions"><button className="button secondary" onClick={() => setReviewAction(undefined)}>Cancel</button><button className="button primary" disabled={readOnly || busy || (reviewAction !== 'resume' && !reviewReason.trim())} onClick={() => prepareReviewAction()}>Review Decision</button></div></Dialog>}
  {review && <DecisionDialog review={review} error={error} returnFocus={reviewOpener.current} close={() => setReview(undefined)} summary={reviewSummary} unavailable={liveScopeMatches(review) ? undefined : 'The task or verification scope changed. Review the current candidate again.'} confirm={async () => { const result = await act('/decisions/commit', {requestId: review.requestId, token: review.token}); if (result !== undefined) setReview(undefined); }}/>}
  </div>;
 }
@@ -453,7 +453,7 @@ function ScopeReadout({ artifacts, digests }: { artifacts: NonNullable<PreparedD
 // Shared decision dialog for the contract, scope.approval, rule.decision and task review kinds.
 // `review` is the prepared decision; `confirm` commits it and owns the request; `unavailable` blocks
 // confirmation with a message; `error` shows the last failure; `close` and `returnFocus` handle dismissal.
-// `summary` is the plain first-sight readout for the task kinds (acceptance, review); their IDs and digests go in Details.
+// `summary` is the plain first-sight readout for the task kinds (acceptance, review) and rules approval; IDs and digests go in Details.
 export function DecisionDialog({ review, error, close, confirm, returnFocus, unavailable, summary }: {
   returnFocus?: HTMLElement | null; unavailable?: string; review: PreparedDecision; error?: unknown; close: () => void; confirm: () => void | Promise<void>; summary?: ReactNode;
 }) {
@@ -489,7 +489,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     <div><dt>Base Revision</dt><dd>{contract.base}</dd></div>
     {evaluation && <div><dt>Run ID</dt><dd>{evaluation.runId}</dd></div>}
     {evaluation && <div><dt>Revision</dt><dd>{evaluation.revision}</dd></div>}
-    <div><dt>Contract Digest</dt><dd>{contract.contract_digest}</dd></div>
+    <div><dt>Rules Digest</dt><dd>{contract.contract_digest}</dd></div>
     <div><dt>Review Expires</dt><dd>{date(review.expiresAt)}</dd></div>
   </dl> : scopeSubject ? <dl className="review-scope">
     <div><dt>Copy</dt><dd>{scopeSubject.copy}</dd></div>
@@ -522,33 +522,38 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       setPending(true);
       try { await confirm(); } finally { setPending(false); }
     }}>
-      {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
+      {pending ? 'Submitting…' : approval ? 'Approve Project Rules' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
     </button>
   </div>;
-  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
+  return <Dialog title={approval ? 'Approve Project Rules' : scopeApproval ? 'Approve Scope' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
     returnFocus={returnFocus} className="approval-dialog">
     {approval ? <>
       <div className="approval-body">
-        <p className="approval-context">Approve these checks for <strong>{repository}</strong>.</p>
+        <p className="approval-context">Approve the project rules for <strong>{repository}</strong>.</p>
+        {summary}
         {execution?.claims.length ? <section className="approval-claims">
-          <h3>What Mentat Will Check</h3>
+          <h3>Rules</h3>
           <ContractClaims claims={execution.claims}/>
         </section> : null}
         <section className="approval-runner">
           <h3>Where Verification Runs</h3>
           <p>Docker for behavior checks.</p>
         </section>
-        {incomplete && <p role="alert" className="error">Complete verification inputs are required to approve this contract.</p>}
-        {(inputs.length > 0 || execution) && <details className="approval-disclosure review-artifacts">
-          <summary>Verification Inputs ({inputs.length} {inputs.length === 1 ? 'file' : 'files'})</summary>
-          {inputFiles}
-          {execution && <details><summary>Execution Summary</summary><pre>{lastArtifact?.content}</pre></details>}
-        </details>}
+        {incomplete && <p role="alert" className="error">Complete verification inputs are required to approve these project rules.</p>}
         <details className="approval-disclosure">
-          <summary>Exact Scope</summary>
+          <summary>Details</summary>
           <p className="dialog-copy">{review.detail}</p>
           {scope}
           {filesInScope}
+          {(inputs.length > 0 || execution) && <details className="approval-disclosure review-artifacts">
+            <summary>Verification Inputs ({inputs.length} {inputs.length === 1 ? 'file' : 'files'})</summary>
+            {inputFiles}
+            {execution && <details><summary>Execution Summary</summary><pre>{lastArtifact?.content}</pre></details>}
+          </details>}
+          {execution?.claims.length ? <>
+            <h3>Rule Identifiers</h3>
+            <ClaimIdentifiers claims={execution.claims}/>
+          </> : null}
         </details>
       </div>
       <div className="approval-footer">

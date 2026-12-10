@@ -19,7 +19,7 @@ export interface NeedsInput {
 
 const kindOrder: NeedKind[] = ['agent-question', 'decision-unconfirmed', 'task-interrupted', 'audit-stopped', 'approve-scope', 'review-results', 'accept-change', 'approve-rules', 'checks-failed', 'autonomy-blocked', 'blind-test-stopped', 'setup'];
 const unconfirmed: Record<DecisionKind, { view: string; step?: AuditPage; what: string }> = {
-  'contract.approval': { view: 'contract', what: 'a rules approval' },
+  'contract.approval': { view: 'rules', what: 'a rules approval' },
   'acceptance': { view: 'task', what: 'a task acceptance' },
   'review': { view: 'task', what: 'a task review' },
   'scope.approval': { view: 'audit', step: 'rules', what: 'a scope approval' },
@@ -89,7 +89,7 @@ export function deriveNeeds(input: NeedsInput): NeedsList {
     const reads = input.reads[project.id] ?? {};
     const tasks = input.tasks.filter(task => task.projectId === project.id && !task.archived);
     if (reads.unavailable) unavailable.push(project.id);
-    if (project.contract.status === 'needs-approval' && !approvalUnknown.has(project.id)) items.push({ id: `approve-rules:${project.id}`, kind: 'approve-rules', projectId: project.id, title: `Approve rules for ${project.name}`, detail: 'Review the verification rules before changes are verified.', action: 'Review', view: 'contract' });
+    if (project.contract.status === 'needs-approval' && !approvalUnknown.has(project.id)) items.push({ id: `approve-rules:${project.id}`, kind: 'approve-rules', projectId: project.id, title: `Approve rules for ${project.name}`, detail: 'Review the verification rules before changes are verified.', action: 'Review', view: 'rules' });
     if (reads.audit) {
       if (!reads.audit.copy || !reads.audit.unread) audit[project.id] = auditStep(reads.audit);
       if (reads.audit.copy) items.push(...auditItems(project, reads.audit));
