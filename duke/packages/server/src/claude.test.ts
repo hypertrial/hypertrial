@@ -110,7 +110,7 @@ describe('ClaudeClient options', () => {
     const toolchains = [...new Set((process.env.PATH ?? '').split(':').filter(dir => isAbsolute(dir) && dir !== homedir() && (dir.startsWith(homedir() + '/'))))];
     expect(sandbox.filesystem).toEqual({
       denyWrite: [join(ctx.wt, '.git'), join(ctx.main, '.git'), `/tmp/claude-${uid}`, `/private/tmp/claude-${uid}`],
-      denyRead: ['/tmp', '/private/tmp', realpathSync(tmpdir()), homedir(), join(homedir(), '.config', 'anthropic'), ctx.dataDir],
+      denyRead: [...new Set(['/tmp', '/private/tmp', realpathSync(tmpdir()), homedir(), join(homedir(), '.config', 'anthropic'), ctx.dataDir])],
       allowRead: [...new Set([ctx.wt, join(ctx.main, '.git'), tmp, realpathSync(tmp), ...toolchains])],
     });
   });
@@ -400,21 +400,29 @@ describe('ClaudeClient session', () => {
 });
 
 describe('readiness probe', () => {
+  // The Seatbelt sandbox and its probe exist only on macOS; elsewhere the probe reports that without a turn.
+  const macOS = process.platform === 'darwin';
+  it.runIf(!macOS)('reports that the sandbox needs macOS without running a turn', async () => {
+    const sdk = vi.fn();
+    await expect(runSandboxProbe(sdk as any, 1000)).resolves.toMatchObject({ ok: false, detail: 'Restricted native sandbox is supported only on macOS.' });
+    expect(sdk).not.toHaveBeenCalled();
+  });
+
   // A query that never answers and ends when it is aborted, as a stalled CLI or helper would.
   const stalled = vi.fn(({ options }: { options: any }) => (async function* () {
     await new Promise<void>(resolve => options.abortController.signal.addEventListener('abort', () => resolve(), { once: true }));
   })());
   const yields = (...messages: unknown[]) => vi.fn(() => (async function* () { for (const message of messages) yield message; })());
 
-  it('a probe that never answers times out and throws instead of returning a verdict', async () => {
+  it.skipIf(!macOS)('a probe that never answers times out and throws instead of returning a verdict', async () => {
     await expect(runSandboxProbe(stalled as any, 1000)).rejects.toThrow('no result after 1 s');
   });
 
-  it('a probe whose turn ends in an error result throws', async () => {
+  it.skipIf(!macOS)('a probe whose turn ends in an error result throws', async () => {
     await expect(runSandboxProbe(yields(result({ subtype: 'error_during_execution', is_error: true, errors: ['boom'] })) as any, 5000)).rejects.toThrow('ended without a success result (error_during_execution)');
   });
 
-  it('a probe that does not run its command as written throws rather than reporting a verdict', async () => {
+  it.skipIf(!macOS)('a probe that does not run its command as written throws rather than reporting a verdict', async () => {
     await expect(runSandboxProbe(yields(result()) as any, 5000)).rejects.toThrow('did not run the probe command as written');
   });
 
