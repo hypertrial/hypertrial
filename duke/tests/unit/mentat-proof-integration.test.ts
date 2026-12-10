@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -76,7 +77,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1' || !existsSync(bin))('Ment
     makeRepo(source);
     const base = git(source, 'rev-parse', 'HEAD');
 
-    const s = new DukeService({ dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient });
+    const s = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient });
     service = s;
     const project = await s.addProject(source);
     expect(project.baseRevision).toBe(base);

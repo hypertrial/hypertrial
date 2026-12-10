@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -136,7 +137,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat run integration (
     leaveHome = enterTempHome();
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-run-')));
     process.env.PATH = `${fakeCodexDir}${delimiter}${savedPath ?? ''}`;
-    const options = { dataDir: dir, mentatBin: fakeMentat, codex: NoModelCodex as unknown as typeof CodexClient };
+    const options = { claude: fakeClaude, dataDir: dir, mentatBin: fakeMentat, codex: NoModelCodex as unknown as typeof CodexClient };
 
     let s = new DukeService(options); service = s; watch(s, 1);
     const workspaceA = await approvedWorkspace(s);

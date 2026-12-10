@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -97,7 +98,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat autonomy integrat
     cli(state, 'image', 'build', '--pin', '--repo', source);
     const pinned = JSON.parse(readFileSync(join(source, '.mentat', 'workspace.json'), 'utf8'));
 
-    const options = { dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient };
+    const options = { claude: fakeClaude, dataDir: dir, mentatBin: bin, codex: NoModelCodex as unknown as typeof CodexClient };
     let generation = 1;
     const updates: Update[] = [];
     const follow = (svc: DukeService) => svc.subscribeRun((name, params) => {

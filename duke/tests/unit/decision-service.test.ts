@@ -77,7 +77,7 @@ function repo() {
 async function setup() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-decision-'))); dirs.push(dir);
   const bridge = new Bridge();
-  const create = () => { const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
+  const create = () => { const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge, claude: { inspect: async () => ({ models: [], authenticated: false, sandboxSupported: false, version: 'test', detail: 'Claude is not used by this test.' }) } as any }); services.push(s); return s; };
   const s = create();
   const project = await s.addProject(repo());
   const revision = project.baseRevision; bridge.base = revision; bridge.revision = revision; bridge.repo = project.path;

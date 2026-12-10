@@ -44,6 +44,10 @@ async function mockSetup(page: Page, initial: Omit<Partial<Live>, 'bodies'> & { 
       live.bodies.push({ path, body: null }); live.claude = { ...live.claude, signedIn: true };
       return route.fulfill({ status: 202, json: { started: true } });
     }
+    if (path.endsWith('/settings/claude-check')) {
+      live.bodies.push({ path, body: null });
+      return route.fulfill({ status: 202, json: { started: true } });
+    }
     if (path.endsWith('/runner/stop')) {
       live.bodies.push({ path, body: null }); live.runner = 'stopped';
       return route.fulfill({ json: runners.stopped });
@@ -148,6 +152,26 @@ test('the runner primary action and recreate confirmation work from the keyboard
   await tabTo(page, dialog.getByRole('button', { name: 'Recreate Runner', exact: true }));
   await page.keyboard.press('Enter');
   await expect.poll(() => live.bodies).toEqual([{ path: '/api/v1/runner/start', body: { recreate: true } }]);
+});
+
+test('Setup offers Check Again when the Claude readiness check could not run, and sends one more check', async ({ page }) => {
+  const live = await mockSetup(page, { runner: 'running', readiness: [
+    { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Claude readiness check could not run; use Check Again in Setup' },
+  ] });
+  await page.goto('/setup');
+  const section = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Claude', exact: true }) });
+  await section.getByRole('button', { name: 'Check Again', exact: true }).click();
+  await expect.poll(() => live.bodies).toEqual([{ path: '/api/v1/settings/claude-check', body: null }]);
+});
+
+test('setup shows the New Task sandbox result for Claude beside Codex', async ({ page }) => {
+  await mockSetup(page, { runner: 'running', readiness: [
+    { id: 'sandbox', label: 'Bounded Execution', status: 'ready', detail: 'Codex sandbox passed.' },
+    { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Native sandbox probe failed: secret unreadable.' },
+  ] });
+  await page.goto('/setup');
+  await expect(page.locator('.settings-section', { has: page.locator('#setup-codex') }).getByText('Codex sandbox passed.')).toBeVisible();
+  await expect(page.locator('.settings-section', { has: page.locator('#setup-claude') }).getByText('Native sandbox probe failed: secret unreadable.')).toBeVisible();
 });
 
 test('a Codex version mismatch names the pinned version and the next action', async ({ page }) => {

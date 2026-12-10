@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -101,8 +102,11 @@ describe.skipIf(!existsSync(inTreeMentat) || !existsSync(python))('Mentat claims
     writeFileSync(seedPath, JSON.stringify(SEED));
 
     // The bridge child inherits HOME and PATH only. The fake codex answers Mentat's probes, so no real Codex runs.
+    // Mentat's Claude status runs `ant auth status`; a stub ahead of the real CLI keeps `ant` out of the test.
+    const antDir = tempDir('duke-claims-ant-');
+    writeFileSync(join(antDir, 'ant'), '#!/bin/sh\necho "No credentials."\n', { mode: 0o700 });
     process.env.HOME = home;
-    process.env.PATH = `${fakeCodexDir}${delimiter}${savedPath ?? ''}`;
+    process.env.PATH = `${fakeCodexDir}${delimiter}${antDir}${delimiter}${savedPath ?? ''}`;
     const { api } = await startFakeNotion(seedPath);
     writeFileSync(join(home, 'fake-notion.api'), api + '\n');
 
@@ -111,7 +115,7 @@ describe.skipIf(!existsSync(inTreeMentat) || !existsSync(python))('Mentat claims
     const logs: string[] = [];
     for (const level of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, level).mockImplementation((...args: unknown[]) => { logs.push(format(...args)); });
 
-    const instance = createApp({ dataDir, origin: ORIGIN, host: HOST, mentatBin: wrapper });
+    const instance = createApp({ dataDir, origin: ORIGIN, host: HOST, mentatBin: wrapper, claude: fakeClaude });
     server = instance;
     const responses: string[] = [];
     const sessionResponse = await instance.app.request('/api/v1/launch', { method: 'POST', headers: { host: HOST, origin: ORIGIN, 'content-type': 'application/json' }, body: JSON.stringify({ nonce: instance.sessions.issueNonce() }) });

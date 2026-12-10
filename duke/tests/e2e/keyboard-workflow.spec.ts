@@ -135,7 +135,7 @@ for (const theme of ['light', 'dark'] as const) {
       { path: '/projects', body: { path: '/tmp/clamp' } },
       { path: '/decisions/prepare', body: { kind: 'contract.approval', projectId: 'p1' } },
       { path: '/decisions/commit', body: { requestId: 'request-1', token: 'contract-review-token' } },
-      { path: '/tasks', body: { projectId: 'p1', title: 'Repair clamp', goal: 'Repair the clamp', model: 'codex', effort: 'high' } },
+      { path: '/tasks', body: { projectId: 'p1', title: 'Repair clamp', goal: 'Repair the clamp', backend: 'claude', model: 'claude-haiku-5-5', effort: 'xhigh' } },
       { path: '/decisions/prepare', body: { kind: 'acceptance', taskId: 't1' } },
       { path: '/decisions/commit', body: { requestId: 'candidate-request', token: 'candidate-review-token' } },
     ]);

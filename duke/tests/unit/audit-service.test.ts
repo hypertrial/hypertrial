@@ -1,3 +1,4 @@
+import { fakeClaude } from './fake-claude';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
@@ -86,7 +87,7 @@ function repo() {
 async function setup() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-audit-'))); dirs.push(dir);
   const bridge = new Bridge();
-  const create = () => { const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
+  const create = () => { const s = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
   const s = create();
   const project = await s.addProject(repo());
   bridge.calls.length = 0;
@@ -236,7 +237,7 @@ describe('S1 bridge methods', () => {
 });
 
 describe('H2 run hardening', () => {
-  const service = (bridge: Bridge) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-audit-'))); dirs.push(dir); const s = new DukeService({ dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
+  const service = (bridge: Bridge) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), 'duke-audit-'))); dirs.push(dir); const s = new DukeService({ claude: fakeClaude, dataDir: dir, mentatBin: '/missing', bridge: bridge as unknown as MentatBridge }); services.push(s); return s; };
   const queueCalls = (bridge: Bridge) => bridge.calls.filter(call => call.method === 'queue.list').length;
 
   it('reads the queue at construction, then again after a disconnect with backoff capped at 30 s', async () => {

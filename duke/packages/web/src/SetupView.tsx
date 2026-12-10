@@ -54,6 +54,9 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
   const runnerBusy = !!status?.operations?.runner || active(runnerReceipt.data);
   const runner = status?.runner;
   const codex = status?.codex;
+  // New Task readiness from the snapshot, shown beside each backend's own status.
+  const codexSandbox = data.readiness.find(check => check.id === 'sandbox');
+  const claudeSandbox = data.readiness.find(check => check.id === 'claude-sandbox');
   const lean = status?.lean;
   const [leanOperation, setLeanOperation] = useState<string>();
   const claudeSignIn = async () => {
@@ -99,6 +102,7 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
           <div><dt>Pinned Version</dt><dd>{codex.required}</dd></div>
           <div><dt>Found</dt><dd>{codex.found ?? 'Not found'}</dd></div>
           <div><dt>Sign-In</dt><dd>{signIn[codex.login]}</dd></div>
+          {codexSandbox && <div><dt>New Task Sandbox</dt><dd><Status value={codexSandbox.status}/> {codexSandbox.detail}</dd></div>}
         </dl>
         <p>{guidance(codex.next, codex.ready)}</p>
       </div>
@@ -110,6 +114,8 @@ export default function SetupView({ data, act, busy, error }: { data: Snapshot; 
         <p>{status.claude.detail}</p>
         {Date.now() < signInUntil && !status.claude.signedIn && <p role="status">Finish signing in to Claude in your browser.</p>}
         {!status.claude.signedIn && <div className="section-actions"><button className="button primary" disabled={busy || !status.claude.installed} onClick={() => void claudeSignIn()}>Sign In to Claude</button></div>}
+        {claudeSandbox && <dl className="review-scope"><div><dt>New Task Sandbox</dt><dd><Status value={claudeSandbox.status}/> {claudeSandbox.detail}</dd></div></dl>}
+        {claudeSandbox?.status === 'error' && claudeSandbox.detail.includes('could not run') && <div className="section-actions"><button className="button secondary" disabled={busy} onClick={() => void act('/settings/claude-check')}>Check Again</button></div>}
       </div>
     </section>}
     {status && <KeychainSection status={status.apiKey} title="OpenAI API Key" label="API Key" field="key" route="/settings/api-key" copy="Mentat keeps the key in your macOS Keychain. Duke never stores or shows it." removeCopy="Mentat deletes the key from your macOS Keychain. API audits cannot start until you save a key again."/>}

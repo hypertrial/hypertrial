@@ -25,7 +25,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat clamp integration
     // The bridge child inherits HOME, so the Mentat queue must not land in the real home.
     leaveHome = enterTempHome();
     dir = mkdtempSync(join(tmpdir(), 'duke-real-mentat-'));
-    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient });
+    service = new DukeService({ dataDir: dir, mentatBin: bin, codex: StubCodex as unknown as typeof CodexClient, claude: { inspect: async () => ({ models: [], authenticated: false, sandboxSupported: false, version: 'test', detail: 'Claude is not used by this test.' }) } as any });
     const s = service;
     const project = await s.demo();
     const approval = await s.prepareDecision({ kind: 'contract.approval', projectId: project.id });
@@ -41,7 +41,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat clamp integration
     expect(failed).toMatchObject({ revision: project.baseRevision, freshness: 'current', eligible: false });
     expect(failed.runId).toBeTruthy();
 
-    const task = await s.createTask({ projectId: project.id, title: 'Fix clamp', goal: 'Clamp negative integers to zero.' });
+    const task = await s.createTask({ backend: 'codex', projectId: project.id, title: 'Fix clamp', goal: 'Clamp negative integers to zero.' });
     await vi.waitFor(() => expect(s.get<any>('task', task.id).status).toBe('running'), { timeout: 10000 });
     const client = StubCodex.instances.at(-1)!;
     const clamp = join(client.options.cwd, 'clamp');
