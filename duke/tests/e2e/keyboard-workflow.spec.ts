@@ -17,7 +17,7 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     if (path === '/events') return route.abort();
     if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
-    if (path === '/state') return route.fulfill({ json: { ...structuredClone(snapshot), settings: { ...snapshot.settings, theme }, projects: currentProject ? [currentProject] : [], tasks: currentTask ? [currentTask] : [], attention: [] } });
+    if (path === '/state') return route.fulfill({ json: { ...structuredClone(snapshot), settings: { ...snapshot.settings, theme }, projects: currentProject ? [currentProject] : [], tasks: currentTask ? [currentTask] : [] } });
     if (path === '/projects/p1/readiness' && request.method() === 'GET' && currentProject) return route.fulfill({ json: { status: 'ready', base: currentProject.baseRevision, digest: currentProject.contract.digest, detail: 'Docker verification is ready.' } });
     if (path === '/tasks/t1' && request.method() === 'GET') return route.fulfill({ json: { ...structuredClone(detail), task: currentTask, requests: [] } });
     if (path === '/tasks/t1/changes' && request.method() === 'GET') return route.fulfill({ json: {diff:detail.diff, revision} });

@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, Navigate, NavLink, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router-dom';
 import { ChevronRight, FolderGit2, Inbox as InboxIcon, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import type { AuditUpdated, NeedsList, Project, QueueList, Settings, Snapshot, TaskBackend } from '@hypertrial/contracts';
 import { bootstrap, getState, patch, post, request, RequestError } from './api';
@@ -38,7 +38,7 @@ export default function App() {
    },
  });
  const queue = useQuery({ queryKey: ['queue'], enabled: session, queryFn: () => request<QueueList>('/queue') });
- const needs = useQuery({ queryKey: ['needs'], enabled: session, queryFn: () => request<NeedsList>('/needs') });
+ const needs = useQuery({ queryKey: ['needs'], enabled: session, refetchInterval: connected ? 15000 : 10000, queryFn: () => request<NeedsList>('/needs') });
  useEffect(() => {
   if (!session) return;
   const events = new EventSource('/api/v1/events');
@@ -57,6 +57,7 @@ export default function App() {
     streamSince.current = Date.now();
     await client.fetchQuery({queryKey: ['state'], staleTime: 0, retry: false});
     refreshRuns();
+    void client.invalidateQueries({queryKey: ['needs']});
     if (attempt === opening) setConnected(true);
    } catch {
     if (attempt === opening) setConnected(false);
@@ -130,7 +131,7 @@ if (signInError) return <div className="startup"><div className="brand-mark">✳
    <div className="side-section">
     <div className="side-label">Projects<button className="icon-button" title="Add Repository" aria-label="Add Repository" onClick={() => setModal('repo')}><Plus size={15}/></button></div>
     {data.projects.map(p => <NavLink className="project-link" to={projectHref(p.id)} key={p.id}>
-     <span className="project-icon"><FolderGit2 size={15}/></span><span>{p.name}</span>{needingProjects.has(p.id) && <span className="readiness-dot" data-status="missing" aria-hidden="true"/>}<ChevronRight size={14}/>
+     <span className="project-icon"><FolderGit2 size={15}/></span><span>{p.name}</span>{needingProjects.has(p.id) && <><span className="readiness-dot" data-status="missing" aria-hidden="true"/><span className="visually-hidden"> (Needs You)</span></>}<ChevronRight size={14}/>
     </NavLink>)}
    </div>
    <nav className="main-nav" aria-label="Settings">
@@ -142,10 +143,9 @@ if (signInError) return <div className="startup"><div className="brand-mark">✳
   <main className="main" id="main-content" tabIndex={-1}>
    {state.error && <div className="connection-banner" role="status">Workspace data may be stale. <button className="text-button" onClick={() => void state.refetch()}>Refresh</button></div>}
    <Routes>
-    <Route path="/" element={<Inbox data={data} needs={needs} queue={queue.data?.entries ?? []} demo={() => act('/demo')} add={() => setModal('repo')} busy={busy} error={error}/>}/>
-    <Route path="/projects/:id" element={<ProjectPanel key={projectRoute?.params.id} data={data} needs={needs.data} needsFailed={needs.isError && !needs.data} act={act} busy={busy} error={error} connected={connected && !state.error} newTask={() => setModal('task')}/>}/>
+    <Route path="/" element={<Inbox data={data} needs={needs} queue={queue.data?.entries ?? []} demo={() => act('/demo')} add={() => setModal('repo')} newTask={() => setModal('task')} busy={busy} error={error}/>}/>
+    <Route path="/projects/:id" element={<ProjectPanel key={projectRoute?.params.id} data={data} needs={needs.data} needsFailed={needs.isError} retryNeeds={() => void needs.refetch()} act={act} busy={busy} error={error} connected={connected && !state.error} newTask={() => setModal('task')}/>}/>
     <Route path="/settings" element={<SettingsPage settings={data.settings} models={data.models}><SetupView data={data} act={act} busy={busy} error={error}/></SettingsPage>}/>
-    <Route path="/setup" element={<Navigate replace to="/settings"/>}/>
     <Route path="*" element={<Empty title="Page Not Found"><Link to="/">Return to Needs You</Link></Empty>}/>
    </Routes>
   </main>
@@ -165,8 +165,7 @@ function RepoDialog({close,submit,error,busy}:{close:()=>void;submit:(path:strin
 const claudeChecks = ['claude', 'claude-sandbox'];
 function TaskDialog({data,close,submit,error,busy}:{data:Snapshot;close:()=>void;submit:(body:unknown)=>void;error:unknown;busy:boolean}) {
  const location=useLocation();
- const filteredProject=new URLSearchParams(location.search).get('project');
- const [projectId,setProject]=useState(data.projects.find(p => location.pathname === '/projects/'+encodeURIComponent(p.id) || p.id===filteredProject)?.id || data.projects[0]?.id || '');
+ const [projectId,setProject]=useState(data.projects.find(p => location.pathname === '/projects/'+encodeURIComponent(p.id))?.id || data.projects[0]?.id || '');
  const [title,setTitle]=useState(''); const [goal,setGoal]=useState('');
  // Codex keeps the Settings defaults; Claude has one fixed model and effort.
  const modelsFor=(next:TaskBackend)=>next==='claude'?data.claudeModels:data.models;

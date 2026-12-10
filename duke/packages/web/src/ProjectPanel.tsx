@@ -55,10 +55,11 @@ export function projectHref(id: string, view?: View, taskId?: string, fixture = 
  return query ? path + '?' + query : path;
 }
 
-export default function ProjectPanel({data, needs, needsFailed, act, busy, error, connected, newTask, fixture}: {
+export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act, busy, error, connected, newTask, fixture}: {
  data: Snapshot;
  needs?: NeedsList; // undefined while the needs query is loading
- needsFailed?: boolean; // the needs query failed, so nothing is claimed about this project
+ needsFailed?: boolean; // the needs query is in error, so nothing is claimed about this project
+ retryNeeds: () => void;
  act: <T>(path: string, body?: unknown) => Promise<T | undefined>;
  busy: boolean;
  error: unknown;
@@ -89,10 +90,11 @@ export default function ProjectPanel({data, needs, needsFailed, act, busy, error
  const hasProofTargets = proofTargets(project).length > 0;
  const viewTitle = views.find(([key]) => key === view)?.[1];
  const needing = needs?.items.find(item => item.projectId === project.id);
+ const unavailable = !!needs?.unavailable.includes(project.id);
  const step: AuditStep | undefined = needs?.audit[project.id];
  const active = tasks.filter(item => !item.archived);
  const archived = tasks.filter(item => item.archived);
- const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small></li>;
+ const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small><span className="console-task-links"><Link to={pageHref('assurance', item.id)}>Checks</Link><Link to={pageHref('changes', item.id)}>Changes</Link></span></li>;
 
  return <div className="project-console" ref={scroller} onScroll={event => savedScroll.current.set(scrollKey, event.currentTarget.scrollTop)}>
   <header className="console-header">
@@ -102,7 +104,9 @@ export default function ProjectPanel({data, needs, needsFailed, act, busy, error
    </div>
    {!view && <>
     <h1>{project.name}</h1>
-    {needs && <p className="project-status">{needing ? needing.title : 'Nothing needs you here.'}{needing && <Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId)}>{needing.action}</Link>}</p>}
+    {needsFailed && <p className="project-status" role="status">Couldn’t load what needs you. <button className="button ghost" onClick={retryNeeds}>Retry</button></p>}
+    {needing ? <p className="project-status">{needing.title}<Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId)} aria-label={`${needing.action}: ${needing.title}`}>{needing.action}</Link></p>
+     : needs && !needsFailed && <p className="project-status">{unavailable ? 'Some of this project’s state could not be read.' : 'Nothing needs you here.'}</p>}
     <details className="console-disclosure">
      <summary>Details</summary>
      <dl className="review-scope">
@@ -123,8 +127,7 @@ export default function ProjectPanel({data, needs, needsFailed, act, busy, error
      const state = index < auditIndex[step] ? 'done' : index === auditIndex[step] ? 'current' : 'plain';
      return <li key={key} data-state={state}><Link to={pageHref(destination)} aria-current={state === 'current' ? 'step' : undefined}>{label}</Link></li>;
     })}</ol></nav>
-     : needs ? <p className="page-description">Audit status is unavailable. <Link to={pageHref('workspace')}>Open Private Copy</Link></p>
-     : needsFailed ? <p className="page-description">Couldn’t load what needs you. Reload to try again.</p>
+     : needs || needsFailed ? <p className="page-description">Audit status is unavailable. <Link to={pageHref('workspace')}>Open Private Copy</Link></p>
      : <p className="page-description" role="status">Checking…</p>}
    </section>
    <section className="project-section" aria-labelledby="tasks-title">

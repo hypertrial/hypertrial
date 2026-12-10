@@ -9,23 +9,30 @@ const working: Task['status'][] = ['queued', 'starting', 'running', 'capturing',
 const kinds: Record<QueueEntry['kind'], string> = { audit: 'Audit', verification: 'Verification', autonomy: 'Autonomy' };
 
 // The home route: what needs the human first, then what Duke is doing without them.
-export default function Inbox({ data, needs, queue, demo, add, busy, error }: {
+export default function Inbox({ data, needs, queue, demo, add, newTask, busy, error }: {
   data: Snapshot;
   needs: UseQueryResult<NeedsList>;
   queue: QueueEntry[];
   demo: () => void;
   add: () => void;
+  newTask: () => void;
   busy: boolean;
   error: unknown;
 }) {
   const items = needs.data?.items ?? [];
+  const unavailable = needs.data?.unavailable ?? [];
   const projects = new Map(data.projects.map(project => [project.id, project.name]));
   const tasks = new Map(data.tasks.map(task => [task.id, task]));
   const running = data.tasks.filter(task => working.includes(task.status));
-  const heading = items.length === 1 ? '1 Thing Needs You' : items.length ? `${items.length} Things Need You` : 'Nothing Needs You';
+  // Only a successful read can say that nothing needs the person; pending, failed, and unavailable reads keep the plain heading.
+  const heading = !needs.isSuccess || (!items.length && unavailable.length) ? 'Needs You' : items.length === 1 ? '1 Thing Needs You' : items.length ? `${items.length} Things Need You` : 'Nothing Needs You';
   return <section className="page" aria-labelledby="inbox-title">
-    <h1 id="inbox-title">{heading}</h1>
-    {!items.length && !needs.isError && <p className="page-description">Nothing is waiting for you right now.</p>}
+    <div className="console-view-header">
+      <h1 id="inbox-title">{heading}</h1>
+      {data.projects.length > 0 && <button className="button primary" onClick={newTask}>New Task</button>}
+    </div>
+    {needs.isPending && <p className="page-description" role="status">Checking…</p>}
+    {needs.isSuccess && !items.length && !unavailable.length && <p className="page-description">Nothing is waiting for you right now.</p>}
     {needs.isError && <p className="page-description" role="status">Couldn’t load what needs you. <button className="button ghost" onClick={() => void needs.refetch()}>Retry</button></p>}
     <ErrorNotice error={error}/>
     {!data.projects.length && <div className="quiet-state">
@@ -38,7 +45,7 @@ export default function Inbox({ data, needs, queue, demo, add, busy, error }: {
         </div>
       </div>
     </div>}
-    {items.length > 0 && <div className="task-list">
+    {(items.length > 0 || unavailable.length > 0) && <div className="task-list">
       {items.map(item => {
         const context = [item.projectId && projects.get(item.projectId), item.taskId && tasks.get(item.taskId)?.title].filter(Boolean).join(' · ');
         return <div className="work-row" key={item.id}>
@@ -47,11 +54,20 @@ export default function Inbox({ data, needs, queue, demo, add, busy, error }: {
             <strong>{item.title}</strong>
             <small>{item.detail}</small>
           </div>
-          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId) : '/settings'}>{item.action}</Link>
+          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId) : '/settings'} aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
+        </div>;
+      })}
+      {unavailable.map(id => {
+        const name = projects.get(id) ?? 'Project';
+        return <div className="work-row" key={`unavailable:${id}`}>
+          <div>
+            <small>{`${name}: some of its state could not be read.`}</small>
+          </div>
+          <Link className="button secondary" to={projectHref(id)} aria-label={`Open: ${name}`}>Open</Link>
         </div>;
       })}
     </div>}
-    {(queue.length > 0 || running.length > 0) && <section aria-labelledby="inbox-working-title">
+    {(queue.length > 0 || running.length > 0) && <section className="inbox-working" aria-labelledby="inbox-working-title">
       <h2 id="inbox-working-title">Working Without You</h2>
       <div className="task-list">
         {queue.map(entry => <div className="work-row" key={entry.position}>

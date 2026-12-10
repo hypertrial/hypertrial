@@ -52,7 +52,7 @@ export async function mockClaims(page: Page, patch: Partial<ClaimsMock> = {}): P
     if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], settings: { ...snapshot.settings, theme: mock.theme } } });
     if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, claude: claudeSignedIn, notionToken: mock.notionToken, queue: { length: 0 } } });
     if (path === `/projects/${project.id}/readiness`) return route.fulfill({ json: { status: 'ready', base: project.baseRevision, digest, detail: 'Mentat is available.' } });
     if (path === `/projects/${project.id}/claims`) return route.fulfill({ json: mock.claims });

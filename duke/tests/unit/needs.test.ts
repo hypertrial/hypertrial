@@ -6,7 +6,9 @@ const BASE = 'a'.repeat(40);
 const DIGEST = 'd'.repeat(64);
 
 const project = (id: string, contract: object = { status: 'approved', claims: [] }) => ({ id, name: `Repo ${id}`, path: `/repos/${id}`, branch: 'main', baseRevision: BASE, createdAt: T, contract }) as NeedsInput['projects'][number];
-const task = (id: string, projectId: string, extra: object = {}) => ({ id, projectId, title: `Task ${id}`, goal: 'goal', model: 'm', effort: 'e', status: 'review', createdAt: T, updatedAt: T, baseRevision: BASE, assurance: { status: 'pass', eligible: false, accepted: false, freshness: 'current', claims: [] }, ...extra }) as NeedsInput['tasks'][number];
+// A candidate whose evidence is current for it: the same fields canReviewAcceptance reads.
+const ready = (extra: object = {}) => ({ status: 'pass', runId: 'run', revision: BASE, eligible: true, accepted: false, freshness: 'current', claims: [], ...extra });
+const task = (id: string, projectId: string, extra: object = {}) => ({ id, projectId, title: `Task ${id}`, goal: 'goal', model: 'm', effort: 'e', status: 'review', createdAt: T, updatedAt: T, baseRevision: BASE, candidateRevision: BASE, assurance: ready({ eligible: false }), ...extra }) as NeedsInput['tasks'][number];
 const scope = (extra: object = {}): ScopeRead => ({ status: 'saved', approval: { status: 'needs-approval', subjectDigest: DIGEST }, dryRun: { status: 'done', record: { subjectDigest: DIGEST, checks: [{ status: 'passed' }, { status: 'passed' }] } }, running: {}, changes: { draft: null, approved: null }, manifest: { obligations: [{}, {}, {}, {}, {}] }, ...extra }) as unknown as ScopeRead;
 const rule = (obligationId: string, status: string, decision = 'approve') => ({ obligationId, status, decision });
 const run = (auditId: string, n: number, status: string, rules: object[] = []) => ({ auditId, run: n, againOf: null, status, passed: false, rules });
@@ -24,7 +26,8 @@ describe('deriveNeeds', () => {
       ['run', approved([]), 'run'],
       ['running', approved([run('r1', 1, 'running')]), 'running'],
       ['results', approved([run('r1', 1, 'completed', [rule('o1', 'pass', 'none')])]), 'results'],
-      ['done after a stop', approved([run('r1', 1, 'completed', [rule('o1', 'pass', 'none')])], { stop: { reason: 'all_pass' } }), 'done'],
+      ['done after a stop', approved([run('r1', 1, 'completed', [rule('o1', 'pass')])], { stop: { reason: 'all_pass' } }), 'done'],
+      ['results after a stop while a rule is undecided', approved([run('r1', 1, 'completed', [rule('o1', 'pass', 'none')])], { stop: { reason: 'all_pass' } }), 'results'],
       ['results while Run Again is allowed', approved([run('r1', 1, 'completed', [rule('o1', 'pass')])], { again: { allowed: true, from: 'r1' } }), 'results'],
       ['done when everything is decided', approved([run('r1', 1, 'completed', [rule('o1', 'pass')])]), 'done'],
     ];
@@ -67,7 +70,7 @@ describe('deriveNeeds', () => {
         task('t1', 'p', { status: 'waiting' }),
         task('t2', 'p', { status: 'interrupted' }),
         task('t3', 'p', { assurance: { status: 'fail', eligible: false, accepted: false, freshness: 'current', claims: [] } }),
-        task('t4', 'p', { assurance: { status: 'pass', eligible: true, accepted: false, freshness: 'current', claims: [{ id: 'c', statement: 's', assumptions: [], checks: [{ id: 'k', kind: 'z3', status: 'incomplete', detail: '' }] }] } }),
+        task('t4', 'p', { assurance: ready({ eligible: true, claims: [{ id: 'c', statement: 's', assumptions: [], checks: [{ id: 'k', kind: 'z3', status: 'incomplete', detail: '' }] }] }) }),
         task('t5', 'p', { archived: true, status: 'failed' }),
       ],
       requests: [{ id: 'q1', taskId: 't1', title: 'Allow a command', detail: '', status: 'pending', kind: 'command' }, { id: 'q2', taskId: 't1', title: 'Old', detail: '', status: 'approved', kind: 'command' }],
@@ -85,7 +88,7 @@ describe('deriveNeeds', () => {
     const input: NeedsInput = {
       ...empty,
       projects: [project('p1', { status: 'needs-approval', claims: [] }), project('p2', { status: 'needs-approval', claims: [] })],
-      tasks: [task('t2', 'p2', { status: 'interrupted' }), task('t1', 'p1', { status: 'interrupted' }), task('t3', 'p1', { assurance: { status: 'pass', eligible: true, accepted: false, freshness: 'current', claims: [] } })],
+      tasks: [task('t2', 'p2', { status: 'interrupted' }), task('t1', 'p1', { status: 'interrupted' }), task('t3', 'p1', { assurance: ready({ eligible: true }) })],
       readiness: [{ id: 'codex', label: 'Codex', status: 'missing', detail: 'Sign in.' }],
       unknownDecisions: [{ requestId: 'u1', kind: 'contract.approval', projectId: 'p2' }],
       requests: [{ id: 'q', taskId: 't2', title: 'Ask', detail: '', status: 'pending', kind: 'question' } as never],
@@ -97,7 +100,6 @@ describe('deriveNeeds', () => {
       'task-interrupted:t2',
       'accept-change:t3',
       'approve-rules:p1',
-      'approve-rules:p2',
       'setup:codex',
     ]);
   });
@@ -133,8 +135,54 @@ describe('deriveNeeds', () => {
     expect(items.map(item => [item.kind, item.view])).toEqual([['audit-stopped', 'run'], ['autonomy-blocked', 'autonomy'], ['blind-test-stopped', 'cohort']]);
   });
 
+  it('raises review-results after a stop while a rule is undecided or a question is unanswered', () => {
+    const undecided = approved([run('r1', 1, 'completed', [rule('o1', 'pass', 'none')])], { stop: { reason: 'all_pass' } });
+    const unanswered = approved([run('r1', 1, 'completed', [rule('o1', 'pass')])], { stop: { reason: 'all_pass' } });
+    (unanswered as { result: unknown }).result = { auditId: 'r1', questions: [{ questionId: 'Q-0000000001', answer: { status: 'open' } }] };
+    for (const audit of [undecided, unanswered]) {
+      const items = deriveNeeds({ ...empty, projects: [project('p')], reads: { p: { audit } } }).items;
+      expect(items.map(item => [item.kind, item.view])).toEqual([['review-results', 'results']]);
+    }
+  });
+
+  it('keeps the audit step and the stopped-audit item when the campaign read failed', () => {
+    const audit: AuditReads = { copy: true, scope: scope({ status: 'saved', approval: { status: 'approved', subjectDigest: DIGEST } }), audits: [{ auditId: 'a', status: 'failed', createdAt: T }] as never, unread: true };
+    const output = deriveNeeds({ ...empty, projects: [project('p')], reads: { p: { audit, unavailable: true } } });
+    expect(output.audit).toEqual({});
+    expect(output.items.map(item => item.kind)).toEqual(['audit-stopped']);
+    expect(output.unavailable).toEqual(['p']);
+  });
+
+  it('lists a project whose reads failed or timed out as unavailable, and gives no all-clear for it', () => {
+    const output = deriveNeeds({ ...empty, projects: [project('p'), project('q')], reads: { p: { unavailable: true }, q: {} } });
+    expect(output).toEqual({ items: [], audit: {}, unavailable: ['p'] });
+  });
+
   it('derives no audit or Mentat items for a project with no reads', () => {
     const output = deriveNeeds({ ...empty, projects: [project('demo', { status: 'approved', claims: [] })], reads: { demo: {} } });
-    expect(output).toEqual({ items: [], audit: {} });
+    expect(output).toEqual({ items: [], audit: {}, unavailable: [] });
+  });
+
+  it('does not ask for a rules approval while its decision is unconfirmed, and says changes, not candidates', () => {
+    const input: NeedsInput = { ...empty, projects: [project('p', { status: 'needs-approval', claims: [] })], unknownDecisions: [{ requestId: 'u', kind: 'contract.approval', projectId: 'p' }] };
+    expect(deriveNeeds(input).items.map(item => item.kind)).toEqual(['decision-unconfirmed']);
+    const asked = deriveNeeds({ ...input, unknownDecisions: [] }).items[0];
+    expect(asked).toEqual(expect.objectContaining({ kind: 'approve-rules', detail: 'Review the verification rules before changes are verified.' }));
+  });
+
+  it('skips checks-failed for historical evidence, and accept-change for a task with an unconfirmed decision or an open deferral', () => {
+    const input: NeedsInput = {
+      ...empty,
+      projects: [project('p')],
+      tasks: [
+        task('old', 'p', { assurance: ready({ status: 'fail', eligible: false, freshness: 'historical' }) }),
+        task('unconfirmed', 'p', { assurance: ready({ eligible: true }) }),
+        task('deferred', 'p', { assurance: ready({ eligible: true, review: { status: 'defer' } }) }),
+        task('pending', 'p', { assurance: ready({ eligible: true, review: { status: 'pending' } }) }),
+      ],
+      unknownDecisions: [{ requestId: 'u', kind: 'acceptance', projectId: 'p', taskId: 'unconfirmed' }],
+    };
+    const items = deriveNeeds(input).items.map(item => [item.kind, item.taskId]);
+    expect(items).toEqual([['decision-unconfirmed', 'unconfirmed'], ['accept-change', 'pending']]);
   });
 });

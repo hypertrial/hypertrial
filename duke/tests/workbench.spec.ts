@@ -6,7 +6,7 @@ const base = 'a'.repeat(40), revision = 'b'.repeat(40), oldRevision = 'c'.repeat
 const assurance = { status: 'fail', revision: oldRevision, freshness: 'historical', qualification: 'qualified', eligible: false, accepted: false, claims: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: [], checks: [{ id: 'm', kind: 'model', status: 'pass', detail: 'Model passed' }, { id: 'i', kind: 'implementation', status: 'fail', detail: 'Implementation violates upper bound' }] }] };
 const task = { id: 't1', projectId: 'p1', title: 'Repair clamp', goal: 'Repair the clamp', backend: 'claude', model: 'claude-haiku-5-5', effort: 'xhigh', status: 'review', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', baseRevision: base, candidateRevision: revision, assurance };
 const project = { id: 'p1', name: 'Clamp', path: '/tmp/clamp', branch: 'main', baseRevision: base, createdAt: task.createdAt, contract: { status: 'approved', claims: [] } };
-const snapshot = { version: 1, projects: [project], tasks: [task], attention: [{ id: 'a1', taskId: 't1', projectId: 'p1', title: 'Permission needed', detail: 'Review command', kind: 'permission', severity: 'high', createdAt: task.createdAt }], readiness: [{ id: 'codex', label: 'Codex', status: 'ready', detail: 'Available' }, { id: 'claude', label: 'Claude', status: 'ready', detail: 'Signed in · claude-agent-sdk 0.3.337' }, { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'ready', detail: 'Native sandbox probe passed with the task configuration.' }], models: [{ id: 'codex', name: 'Codex', efforts: ['low', 'high'], defaultEffort: 'high' }], claudeModels: [{ id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', efforts: ['xhigh'], defaultEffort: 'xhigh' }], settings: { theme: 'dark', model: 'codex', effort: 'high', concurrency: 1 }, mode: 'live', revision: 1 };
+const snapshot = { version: 1, projects: [project], tasks: [task], readiness: [{ id: 'codex', label: 'Codex', status: 'ready', detail: 'Available' }, { id: 'claude', label: 'Claude', status: 'ready', detail: 'Signed in · claude-agent-sdk 0.3.337' }, { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'ready', detail: 'Native sandbox probe passed with the task configuration.' }], models: [{ id: 'codex', name: 'Codex', efforts: ['low', 'high'], defaultEffort: 'high' }], claudeModels: [{ id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', efforts: ['xhigh'], defaultEffort: 'xhigh' }], settings: { theme: 'dark', model: 'codex', effort: 'high', concurrency: 1 }, mode: 'live', revision: 1 };
 const detail = { task, messages: [{ id: 'm1', role: 'assistant', text: 'Candidate captured', createdAt: task.createdAt }], diff: '--- a/clamp\n+++ b/clamp\n- old\n+ new', requests: [{ id: 'r1', taskId: 't1', title: 'Run tests?', detail: 'Allow command', status: 'pending', kind: 'command' }] };
 async function mock(page: Page, state: unknown = snapshot) {
   await page.route('**/api/v1/**', async route => {
@@ -94,7 +94,7 @@ test('startup errors offer recovery context', async ({ page }) => {
 });
 
 test('an empty workspace offers a repository and no task creation', async ({ page }) => {
-  await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [] });
+  await mock(page, { ...snapshot, projects: [], tasks: [], models: [] });
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Nothing Needs You' })).toBeVisible();
   await expect(page.getByText('No Projects Yet')).toBeVisible();

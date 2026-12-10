@@ -9,6 +9,7 @@ test('a launch nonce is exchanged once and the fragment is cleared', async ({ pa
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/launch')) { posts.push(route.request().postDataJSON()); return route.fulfill({ json: { csrfToken: 'fixture' } }); }
     if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
   });
   await page.goto('/launch#n=nonce-fixture');

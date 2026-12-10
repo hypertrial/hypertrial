@@ -34,7 +34,7 @@ for (const { theme, scheme } of [
     const assurance = { status: 'fail', freshness: 'historical', qualification: 'qualified', revision, eligible: false, accepted: false, claims: [] };
     const task = { id: 't', projectId: 'p', title: 'Review candidate', goal: 'Repair', model: 'codex', effort: 'high', status: 'review', createdAt: timestamp, updatedAt: timestamp, baseRevision: revision, candidateRevision: revision, assurance };
     const project = { id: 'p', name: 'Repo', path: '/tmp/repo', branch: 'main', baseRevision: revision, createdAt: timestamp, contract: { status: 'approved', claims: [] } };
-    const snapshot = { version: 1, mode: 'live', revision: 1, projects: [project], tasks: [task], attention: [], readiness: [], models: [], settings: { theme, model: 'codex', effort: 'high', concurrency: 1 } };
+    const snapshot = { version: 1, mode: 'live', revision: 1, projects: [project], tasks: [task], readiness: [], models: [], settings: { theme, model: 'codex', effort: 'high', concurrency: 1 } };
     const detail = { task, messages: [{ id: 'm', role: 'assistant', text: 'Review the captured implementation and evidence.', createdAt: timestamp }], diff: '', requests: [] };
     await page.route('**/api/v1/**', async route => {
       const path = new URL(route.request().url()).pathname;

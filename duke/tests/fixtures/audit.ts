@@ -169,7 +169,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
     if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], settings: { ...snapshot.settings, theme: mock.theme } } });
     if (path === `/projects/${project.id}/workspace`) {
       if (method === 'POST') {
         mock.creating = { operationId };

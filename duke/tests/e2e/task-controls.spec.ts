@@ -7,10 +7,7 @@ async function boardFixture(page: Page) {
   const stale = { ...task, id: 'stale', title: 'Stale evidence' };
   const active = { ...task, id: 'active', title: 'Active task', status: 'running', assurance: { ...task.assurance, status: 'unconfigured', freshness: 'unknown' } };
   const archived = { ...task, id: 'archived', title: 'Archived task', status: 'accepted', archived: true };
-  const state = { ...snapshot, tasks: [archived, active, stale, pending], attention: [
-    { ...snapshot.attention[0], id: 'a1', taskId: pending.id },
-    { ...snapshot.attention[0], id: 'a2', taskId: pending.id },
-  ] };
+  const state = { ...snapshot, tasks: [archived, active, stale, pending] };
   const requests = [detail.requests[0], { ...detail.requests[0], id: 'r2', title: 'Run lint?' }].map(r => ({ ...r, taskId: pending.id }));
   const mutations: string[] = [];
   await page.route('**/api/v1/**', async route => {
@@ -69,7 +66,7 @@ async function liveFixture(page: Page, initialStatus: string) {
     const req = route.request();
     const path = new URL(req.url()).pathname;
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
-    if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, tasks: [currentTask], projects: [currentProject], attention: [] } });
+    if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, tasks: [currentTask], projects: [currentProject] } });
     if (path.endsWith('/tasks/t1') && req.method() === 'GET') return route.fulfill({ json: { ...detail, task: currentTask, requests: [], controlTarget: { identity: `control-${currentTask.status}`, status: currentTask.status }, controlReceipts: receipts } });
     if (path.endsWith('/interrupt') && req.method() === 'POST') {
       calls.push(path);

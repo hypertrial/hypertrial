@@ -98,7 +98,7 @@ export async function mockContractReview(page: Page, patch: Partial<Omit<Contrac
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
     if (path === '/needs') return route.fulfill({ json: needsEmpty });
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, settings: { ...snapshot.settings, theme: mock.theme }, projects: [mock.project], tasks: mock.tasks, attention: [], readiness: [] } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, settings: { ...snapshot.settings, theme: mock.theme }, projects: [mock.project], tasks: mock.tasks, readiness: [] } });
     if (path === `${project}/readiness` && method === 'GET') return route.fulfill({ json: { status: 'ready', base: mock.project.baseRevision, digest: mock.project.contract.digest, detail: 'Docker verification is ready.' } });
     if (path === `${project}/contract/changes` && method === 'GET') {
       mock.reads.push('changes');
