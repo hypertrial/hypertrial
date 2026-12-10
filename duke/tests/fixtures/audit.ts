@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, type Locator, type Page, type Route } from '@playwright/test';
-import { project, snapshot } from './ui';
+import { project, snapshot , needsEmpty } from './ui';
 
 // Browser contract doubles built from the wire examples (tests/fixtures/duke-bridge-v2.json). The mock only
 // reshapes them into the HTTP responses Duke returns, so the request and response bodies stay real.
@@ -166,6 +166,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       mock.stream = route;
       return;
     }
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
     if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });

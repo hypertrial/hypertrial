@@ -4,13 +4,13 @@ import { againstBase, changed, changedDigest, downloadUrl, drafted, expectReadab
 
 // The Contract view compares the committed contract with the last approved base (M10), and the Assurance view exports the
 // candidate's evidence bundle. Every state names its next action.
-const contractPage = '/projects/p1';
+const contractPage = '/projects/p1?view=contract';
 const assurancePage = '/projects/p1?view=assurance&task=t1';
 const changesHeading = `Changes Since Approved Base ${againstBase.slice(0, 9)}`;
 const citation = (item: { path: string; start_line: number; end_line: number }) => `${item.path}:${item.start_line}–${item.end_line}`;
 const heading = (page: Page, name: string) => page.getByRole('heading', { name, exact: true });
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
-const exportReady = (page: Page) => page.getByRole('status').filter({ has: heading(page, 'Export Ready') });
+const exportReady = (page: Page) => page.getByRole('main').getByRole('status').filter({ has: heading(page, 'Export Ready') });
 
 // Changes Since Approved Base
 
@@ -55,11 +55,11 @@ test('the comparison shows its status until the changes arrive', async ({ page }
   const gate = new Promise<void>(resolve => { release = resolve; });
   const mock = await mockContractReview(page, { changeReplies: [{ json: changed, wait: gate }] });
   await page.goto(contractPage);
-  await expect(page.getByRole('status').filter({ hasText: 'Comparing with the Last Approved Contract…' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Comparing with the Last Approved Contract…' })).toBeVisible();
   await expect(page.getByRole('heading', { name: /^Changes Since/ })).toHaveCount(0);
   release();
   await expect(heading(page, changesHeading)).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: 'Comparing with the Last Approved Contract…' })).toHaveCount(0);
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Comparing with the Last Approved Contract…' })).toHaveCount(0);
   expect(mock.reads).toEqual(['changes']);
 });
 
@@ -96,7 +96,7 @@ test('the OpenSpec draft says it is reading the specs until the draft arrives', 
   const mock = await mockContractReview(page, { project: projectWith('unconfigured'), openspecReplies: [{ json: ex.openspecDraft, wait: gate }] });
   await page.goto(contractPage);
   await button(page, 'Draft Claims from OpenSpec').click();
-  await expect(page.getByRole('status').filter({ hasText: 'Reading OpenSpec Specs…' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Reading OpenSpec Specs…' })).toBeVisible();
   release();
   await expect(heading(page, '1 Draft Claim')).toBeVisible();
   expect(mock.reads).toEqual(['openspec']);
@@ -208,9 +208,7 @@ test('the changes, the OpenSpec draft and the export complete with only Tab and 
   await tabTo(page, button(page, 'Draft Claims from OpenSpec'));
   await page.keyboard.press('Enter');
   await expect(heading(page, '1 Draft Claim')).toBeVisible();
-  await tabTo(page, page.getByRole('navigation', { name: 'Project Views' }).getByRole('link', { name: 'Assurance', exact: true }));
-  await page.keyboard.press('Enter');
-  await expect(page).toHaveURL(/view=assurance/);
+  await page.goto(assurancePage);
   await tabTo(page, button(page, 'Export Evidence'));
   await page.keyboard.press('Enter');
   await expect(heading(page, 'Export Ready')).toBeVisible();

@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { needsEmpty } from '../fixtures/ui';
 
 test('native multi-question request sends every answer under its own ID', async ({ page }) => {
   const rev = 'a'.repeat(40), timestamp = '2026-01-01T00:00:00Z';
@@ -9,13 +10,14 @@ test('native multi-question request sends every answer under its own ID', async 
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/state')) return route.fulfill({ json: state });
     if (path.endsWith('/tasks/t')) return route.fulfill({ json: detail });
     if (path.endsWith('/requests/request')) { payload = route.request().postDataJSON(); return route.fulfill({ json: { decision: 'approved' } }); }
     return route.fulfill({ status: 404, json: { error: 'Unexpected request' } });
   });
-  await page.goto('/tasks/t');
+  await page.goto('/projects/p?view=operations&task=t');
   const send = page.getByRole('button', { name: 'Send Answer' });
   await expect(send).toBeDisabled();
   await page.getByLabel('Which environment?').selectOption('dev');
@@ -23,8 +25,8 @@ test('native multi-question request sends every answer under its own ID', async 
   await page.getByLabel('What is the reason?').fill('  ');
   await expect(send).toBeDisabled();
   await page.getByLabel('What is the reason?').fill('Test safely');
-  await page.getByRole('tab', { name: 'Log' }).click();
-  await page.getByRole('tab', { name: 'Controls' }).click();
+  await page.getByText('Execution Log', { exact: true }).click();
+  await page.getByText('Execution Log', { exact: true }).click();
   await expect(page.getByLabel('Which environment?')).toHaveValue('dev');
   await expect(page.getByLabel('What is the reason?')).toHaveValue('Test safely');
   await expect(send).toBeEnabled(); await send.click();

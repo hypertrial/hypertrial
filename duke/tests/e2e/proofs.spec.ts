@@ -29,7 +29,7 @@ async function openCampaign(page: Page) {
 test('a missing Lean image is built from Setup, and its image ID then appears', async ({ page }) => {
   await fakeEvents(page);
   const mock = await mockProofs(page, { lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' } });
-  await page.goto('/setup');
+  await page.goto('/settings');
   const lean = page.getByRole('region', { name: 'Lean Image', exact: true });
   await expect(lean.getByText('Downloads the official Lean 4.35.0 release into the runner VM. Nothing is installed on this Mac.')).toBeVisible();
   await expect(lean.getByText('Not built', { exact: true })).toBeVisible();
@@ -49,9 +49,9 @@ test('a Lean image that is not built is named on the Proofs view, and Setup is o
   await openProofs(page);
   await expect(proofs(page).locator('.notice', { hasText: 'Lean Image Not Built' })).toBeVisible();
   await expect(button(page, 'Prepare Campaign')).toBeDisabled();
-  await expect(proofs(page).getByText('Build the Lean image in Setup before preparing proofs.', { exact: true })).toBeVisible();
-  await proofs(page).getByRole('link', { name: 'Setup', exact: true }).click();
-  await expect(page).toHaveURL(/\/setup$/);
+  await expect(proofs(page).getByText('Build the Lean image in Settings before preparing proofs.', { exact: true })).toBeVisible();
+  await proofs(page).getByRole('link', { name: 'Settings', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings$/);
   await expect(page.getByRole('region', { name: 'Lean Image', exact: true }).getByRole('button', { name: 'Build Lean Image', exact: true })).toBeVisible();
 });
 
@@ -115,13 +115,14 @@ test('a project without a lean-comparator check has no Proofs view', async ({ pa
   await openProofs(page);
   await expect(page.getByRole('heading', { name: 'No Proof Targets', exact: true })).toBeVisible();
   await expect(page.getByText('Declare a lean-comparator check in the approved contract.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Project Views' }).getByRole('link', { name: 'Proofs', exact: true })).toHaveCount(0);
+  await page.goto(`/projects/`);
+  await expect(page.getByRole('navigation', { name: 'More' }).getByRole('link', { name: 'Proofs', exact: true })).toHaveCount(0);
 });
 
 test('the Proofs view is opened from the project navigation', async ({ page }) => {
   await mockProofs(page);
   await page.goto(`/projects/${projectId}`);
-  await page.getByRole('navigation', { name: 'Project Views' }).getByRole('link', { name: 'Proofs', exact: true }).click();
+  await page.getByRole('navigation', { name: 'More' }).getByRole('link', { name: 'Proofs', exact: true }).click();
   await expect(page).toHaveURL(/view=proofs/);
   await expect(page.getByRole('heading', { name: 'Campaigns', exact: true })).toBeVisible();
 });
@@ -191,7 +192,7 @@ test('a running check can be canceled, and the campaign keeps its last result', 
 
 test('Verify Candidate sends only the proof campaigns that are checked', async ({ page }) => {
   const mock = await mockProofs(page);
-  await page.goto(`/tasks/t1?tab=evidence`);
+  await page.goto(`/projects/${projectId}?view=assurance&task=t1`);
   const picker = page.getByRole('group', { name: 'Proof Campaigns', exact: true });
   const checkbox = picker.getByRole('checkbox');
   await expect(checkbox).toHaveCount(1);

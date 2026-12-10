@@ -45,7 +45,7 @@ test('a suggested change makes Run Again available, Run shows the new run, and r
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignAgainBlocked, result: resultWithQuestions([rule({ decision: { status: 'none' } })]) });
   await page.goto(resultsRoute);
   await expect(page.getByRole('heading', { name: 'Run 1 of 3', exact: true })).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: 'Decide every rule above to run again.' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Decide every rule above to run again.' })).toBeVisible();
   await expect(button(page, 'Run Again')).toBeDisabled();
   const row = page.getByRole('region', { name: 'Audit Rules' }).getByRole('row', { name: /XCHG-002/ });
   await button(row, 'Decide Rule').click();
@@ -56,12 +56,12 @@ test('a suggested change makes Run Again available, Run shows the new run, and r
   await button(page.getByRole('dialog', { name: 'Review Decision' }), 'Record Decision').click();
   await expect(row).toContainText('Suggested a Change');
   await expect(row).toContainText('Recorded');
-  await expect(page.getByRole('status').filter({ hasText: 'Run Again starts run 2 of 3' })).toHaveText('Run Again starts run 2 of 3 with a fresh state. It carries 1 suggestion, 1 answer and the reviewed file mappings from run 1.');
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Run Again starts run 2 of 3' })).toHaveText('Run Again starts run 2 of 3 with a fresh state. It carries 1 suggestion, 1 answer and the reviewed file mappings from run 1.');
   await expect(button(page, 'Run Again')).toBeEnabled();
   await page.getByLabel('Time Limit', { exact: true }).selectOption({ label: '60 Minutes' });
   await button(page, 'Run Again').click();
   await expect(page).toHaveURL(/view=run/);
-  await expect(page.getByRole('status').filter({ hasText: 'Queued: Position 1. Waiting for the runner.' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Queued: Position 1. Waiting for the runner.' })).toBeVisible();
   await expect.poll(() => again(mock)).toEqual([{ method: 'POST', path: `/audits/${auditId}/again`, body: { auditId: expect.stringMatching(idPattern), seconds: 3600 } }]);
   // Duke finishes run 2 with its own result. The audit event refreshes Run and the campaign, as it does in the app.
   const run2Id: string = again(mock)[0].body!.auditId;
@@ -70,7 +70,7 @@ test('a suggested change makes Run Again available, Run shows the new run, and r
   mock.results[run2Id] = resultWithQuestions([rule({ decision: { status: 'none' } })], []);
   await mock.emit(['audit', { auditId: run2Id, workspaceId, status: 'completed', progressBytes: 2048, logBytes: 0 }]);
   await expect(page.getByRole('heading', { name: 'Audit Finished', level: 2 })).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: 'Next: Review Results, Then Run Again.' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Next: Review Results, Then Run Again.' })).toBeVisible();
   const requested = page.waitForRequest(request => request.url().endsWith(`/audits/${run2Id}/result`));
   await button(page, 'View Results').click();
   expect(new URL((await requested).url()).pathname).toBe(`/api/v1/audits/${run2Id}/result`);
@@ -79,7 +79,7 @@ test('a suggested change makes Run Again available, Run shows the new run, and r
   await expect(runSelect.locator('option')).toHaveText(['Run 1', 'Run 2']);
   await expect(runSelect).toHaveValue(run2Id);
   await expect(page.getByRole('region', { name: 'Audit Rules' }).getByRole('row', { name: /XCHG-002/ })).toContainText('Not Decided');
-  await expect(page.getByRole('status').filter({ hasText: 'Decide every rule above to run again.' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Decide every rule above to run again.' })).toBeVisible();
 });
 
 test('at run 3 of 3 the campaign is finished: Run Again is unavailable, and the reason says to edit the scope', async ({ page }) => {
@@ -89,7 +89,7 @@ test('at run 3 of 3 the campaign is finished: Run Again is unavailable, and the 
   const runSelect = page.getByLabel('Run', { exact: true });
   await expect(runSelect.locator('option')).toHaveText(['Run 1', 'Run 2', 'Run 3']);
   await expect(runSelect).toHaveValue(run3Id);
-  await expect(page.getByRole('status').filter({ hasText: 'Campaign Finished' })).toHaveText('Campaign Finished: Three Runs Edit and approve the scope to start a new campaign.');
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Campaign Finished' })).toHaveText('Campaign Finished: Three Runs Edit and approve the scope to start a new campaign.');
   await expect(button(page, 'Run Again')).toBeDisabled();
   await expect(page.getByLabel('Time Limit', { exact: true })).toHaveCount(0);
   // The finished campaign also stops Run Again from an older run.
@@ -133,7 +133,7 @@ test('an older run selected disables Run Again, and the note says to select the 
   await expect(button(page, 'Run Again')).toBeEnabled();
   await page.getByLabel('Run', { exact: true }).selectOption(run1Id);
   await expect(page.getByRole('heading', { name: 'Run 1 of 3', exact: true })).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: 'Run Again is available from the latest run.' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Run Again is available from the latest run.' })).toBeVisible();
   await expect(button(page, 'Run Again')).toBeDisabled();
   expect(again(mock)).toEqual([]);
 });
@@ -146,7 +146,7 @@ test('a Run Again refused with 409 refetches the campaign, so its stop note show
   mock.campaign = ex.campaignStopped;
   await button(page, 'Run Again').click();
   await expect(page.getByRole('alert')).toHaveText('Three runs reached.');
-  await expect(page.getByRole('status').filter({ hasText: 'Campaign Finished' })).toHaveText('Campaign Finished: Three Runs Edit and approve the scope to start a new campaign.');
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Campaign Finished' })).toHaveText('Campaign Finished: Three Runs Edit and approve the scope to start a new campaign.');
   await expect(button(page, 'Run Again')).toBeDisabled();
   expect(again(mock)).toHaveLength(1);
 });

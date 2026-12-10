@@ -15,11 +15,9 @@ test('project claims expose compact planned checks and their exact conditions on
     ],
   } }] };
   await mock(page, state);
-  await page.goto('/projects/p1');
-  await expect(page.getByText('Needs approval', { exact: true })).toHaveCount(1);
+  await page.goto('/projects/p1?view=contract');
+  await expect(page.getByRole('button', { name: 'Review Contract', exact: true })).toHaveCount(1);
   await expect(page.getByText('Docker', { exact: true })).toBeVisible();
-  await expect(page.getByText(base.slice(0, 9), { exact: true })).toBeVisible();
-  await expect(page.getByText(base, { exact: true })).toBeHidden();
 
   const title = page.locator('summary').getByText(titledClaim, { exact: true });
   const titledRow = page.locator('details').filter({ has: title });
@@ -77,7 +75,7 @@ test('approval displays the prepared artifact claims rather than the project sna
     detail: 'Review the prepared scope.', expiresAt: '2099-01-01T00:00:00Z', files: ['src/prepared.ts'],
     artifacts: [{ path: '.mentat/contract.json', content: 'prepared exact contract' }, { path: 'Execution summary (derived)', content: JSON.stringify(summary) }],
   } }));
-  await page.goto('/projects/p1');
+  await page.goto('/projects/p1?view=contract');
   await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Review Contract' });
   await expect(dialog.getByText('Prepared safety claim', { exact: true })).toBeVisible();
@@ -142,8 +140,8 @@ test('task evidence numbers the claims and conditions recorded for that run', as
   const first = { ...task.assurance.claims[0], assumptions: ['First input is present.', 'Second input is present.'] };
   const second = { ...first, id: 'c2', statement: 'The result is recorded.', assumptions: ['The registry is open.'] };
   await mock(page, { ...snapshot, tasks: [{ ...task, assurance: { ...task.assurance, claims: [first, second] } }] });
-  await page.goto('/tasks/t1?tab=evidence');
-  const evidence = page.getByRole('tabpanel', { name: 'Evidence' });
+  await page.goto('/projects/p1?view=assurance&task=t1');
+  const evidence = page.getByRole('region', { name: 'Assurance', exact: true });
   await expect(evidence.getByText('Claim 1', { exact: true }).locator('..')).toContainText(first.statement);
   await expect(evidence.getByText('Condition 1.2', { exact: true }).locator('..')).toContainText(first.assumptions[1]);
   await expect(evidence.getByText('Claim 2', { exact: true }).locator('..')).toContainText(second.statement);
@@ -155,7 +153,7 @@ test('long fallback outcomes stay compact until expanded at wide and narrow widt
   const statement = 'A long exact statement with all of its context. '.repeat(65);
   const plannedSignals = Array.from({ length: 12 }, (_, i) => ({ id: `behavior-${i}`, kind: 'behavior' }));
   await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, claims: [{ id: 'long', statement, assumptions: [], plannedChecks: ['behavior'], plannedSignals }] } }] });
-  await page.goto('/projects/p1');
+  await page.goto('/projects/p1?view=contract');
   const row = page.locator('.contract-signal').first();
   for (const width of [1100, 390]) {
     await page.setViewportSize({ width, height: 800 });
@@ -177,7 +175,7 @@ test('a malformed derived summary remains available among review inputs', async 
     detail: 'Review', expiresAt: '2099-01-01T00:00:00Z',
     artifacts: [{ path: '.mentat/contract.json', content: 'original contract' }, { path: 'Execution summary (derived)', content: malformed }],
   } }));
-  await page.goto('/projects/p1');
+  await page.goto('/projects/p1?view=contract');
   await page.getByRole('button', { name: 'Review Contract', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Review Contract' });
   await dialog.getByText('Verification Inputs (2 files)', { exact: true }).click();
@@ -194,7 +192,7 @@ test('planned checks of the same kind name their targets, and a single check sta
     ],
   } }] };
   await mock(page, state);
-  await page.goto('/projects/p1');
+  await page.goto('/projects/p1?view=contract');
   const badges = page.locator('summary .contract-check-badge');
   await expect(badges).toHaveText(['Behavior', 'Lean Comparator: first', 'Lean Comparator: second']);
 });

@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { claudeSignedIn, ex, mockAudit, type AuditMock } from './audit';
-import { detail, snapshot } from './ui';
+import { detail, snapshot , needsEmpty } from './ui';
 
 // Browser contract doubles for the M11 Lean image, proof campaigns and verify with campaigns, built from the wire examples in
 // tests/fixtures/duke-bridge-v2.json. As in autonomy.ts and contract-review.ts, the mock only reshapes them into the HTTP
@@ -147,6 +147,7 @@ export async function mockProofs(page: Page, patch: Partial<Omit<ProofsMock, 'au
     const url = new URL(request.url());
     const path = url.pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     const reply = (json: Json, status = 200) => route.fulfill({ status, json });
     const record = () => mock.bodies.push({ method, path, body });
 

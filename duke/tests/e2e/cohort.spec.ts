@@ -4,7 +4,6 @@ import { advance, caseAudit, cohortId, downloadUrl, folder, hexSlots, mockCohort
 
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
 const heading = (page: Page, name: string) => page.getByRole('heading', { name, exact: true });
-const nav = (page: Page, name: string) => page.getByRole('navigation', { name: 'Project Views' }).getByRole('link', { name, exact: true });
 const cohortRoute = '/projects/p1?view=cohort';
 const cases = (page: Page) => page.getByRole('region', { name: 'Cohort Cases' });
 const caseRow = (page: Page, name: string) => cases(page).getByRole('row', { name: new RegExp(`^${name}\\b`) });
@@ -66,7 +65,7 @@ test('an imported cohort names its deviation and requirements, and an API key ba
   await expect(page.getByRole('radio', { name: 'Claude (Haiku 5.5)', exact: true })).toBeChecked();
   await expect(page.getByLabel('Cost Cap')).toHaveValue('2');
   await expect(page.getByRole('radio', { name: 'OpenAI API Key', exact: true })).toBeDisabled();
-  await expect(page.getByRole('link', { name: 'Set the Key in Setup' })).toHaveAttribute('href', '/setup');
+  await expect(page.getByRole('link', { name: 'Set the Key in Settings' })).toHaveAttribute('href', '/settings');
   await expect(page.getByLabel('Time Limit')).toHaveValue('1800');
   await expect(page.getByText('Control runs first. If any control rule does not pass, the remaining cases are skipped.')).toBeVisible();
 });
@@ -123,7 +122,7 @@ test('a control that fails stops the cohort, and the remaining cases are skipped
   await expect(heading(page, 'Cohort Stopped: The Control Did Not Pass')).toBeVisible(refresh);
   await expect(page.getByText('The control did not pass: XCHG-005.')).toBeVisible();
   // Only the failing control rules are listed, so the passing XCHG-002 is absent.
-  const notice = page.getByRole('status').filter({ has: heading(page, 'Cohort Stopped: The Control Did Not Pass') });
+  const notice = page.getByRole('main').getByRole('status').filter({ has: heading(page, 'Cohort Stopped: The Control Did Not Pass') });
   await expect(notice.getByRole('listitem')).toHaveText(['XCHG-005: Violation']);
   await expect(page.getByText('Fix the scope or the control, then import a new cohort.')).toBeVisible();
   await expectCells(caseRow(page, 'Control'), ['Completed', 'Pass', 'Violation']);
@@ -225,7 +224,7 @@ test('Export Evidence with a violation still offers the download, and names each
   await mockCohort(page, { cohorts: { [cohortId]: ex.cohortFinished }, verify: ex.evidenceVerifyViolation });
   await page.goto(cohortRoute);
   await button(page, 'Export Evidence').click();
-  const ready = page.getByRole('status').filter({ has: heading(page, 'Export Ready') });
+  const ready = page.getByRole('main').getByRole('status').filter({ has: heading(page, 'Export Ready') });
   await expect(ready.getByText('Verification Failed', { exact: true })).toBeVisible();
   await expect(ready.getByRole('link', { name: 'Download Evidence', exact: true })).toBeVisible();
   await expect(ready).not.toContainText('Verified:');
@@ -241,8 +240,7 @@ test('Export Evidence with a violation still offers the download, and names each
 test('import, start, cancel and export complete with only Tab, Enter and Space', async ({ page }) => {
   const mock = await mockCohort(page, { cohorts: {} });
   await page.goto('/projects/p1?view=scope');
-  await tabTo(page, nav(page, 'Cohort'));
-  await page.keyboard.press('Enter');
+  await page.goto(cohortRoute);
   await tabTo(page, page.getByLabel('Cohort Folder'));
   await page.keyboard.type(folder);
   await tabTo(page, button(page, 'Import Cohort'));

@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { base, revision, snapshot, project, task, detail } from '../fixtures/ui';
+import { base, revision, snapshot, project, task, detail , needsEmpty } from '../fixtures/ui';
 import { claimsWith } from '../fixtures/claims';
 import { claudeSignedIn, ex } from '../fixtures/audit';
 
@@ -15,6 +15,7 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     const request = route.request();
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     if (path === '/events') return route.abort();
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path === '/state') return route.fulfill({ json: { ...structuredClone(snapshot), settings: { ...snapshot.settings, theme }, projects: currentProject ? [currentProject] : [], tasks: currentTask ? [currentTask] : [], attention: [] } });
     if (path === '/projects/p1/readiness' && request.method() === 'GET' && currentProject) return route.fulfill({ json: { status: 'ready', base: currentProject.baseRevision, digest: currentProject.contract.digest, detail: 'Docker verification is ready.' } });
@@ -58,8 +59,7 @@ for (const theme of ['light', 'dark'] as const) {
     const calls = await fixture(page, theme);
     await page.goto('/');
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-    await expect(page.getByText('No Tasks Yet')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'New Task', exact: true }).first()).toBeDisabled();
+    await expect(page.getByText('No Projects Yet')).toBeVisible();
 
     await page.keyboard.press('Meta+k');
     const search = page.getByRole('textbox', { name: 'Search projects, tasks, and actions' });
@@ -75,7 +75,7 @@ for (const theme of ['light', 'dark'] as const) {
     await page.keyboard.press('Enter');
     await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
 
-    await tabTo(page, page.getByRole('link', { name: 'Contract', exact: true }));
+    await tabTo(page, page.getByRole('link', { name: 'Open Rules', exact: true }));
     await page.keyboard.press('Enter');
     await tabTo(page, page.getByRole('button', { name: 'Review Contract' }));
     await page.keyboard.press('Enter');
@@ -98,7 +98,9 @@ for (const theme of ['light', 'dark'] as const) {
     await tabTo(page, dialog.getByRole('button', { name: 'Approve Contract' }));
     await page.keyboard.press('Enter');
     await expect(dialog).toBeHidden();
-    await expect(page.getByText('Contract approved', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Review Contract', exact: true })).toHaveCount(0);
+    await tabTo(page, page.getByRole('link', { name: /‹ Clamp/ }));
+    await page.keyboard.press('Enter');
 
     await tabTo(page, page.getByRole('button', { name: 'New Task', exact: true }).last());
     await page.keyboard.press('Enter');
@@ -111,11 +113,9 @@ for (const theme of ['light', 'dark'] as const) {
     await tabTo(page, dialog.getByRole('button', { name: 'Start Task' }));
     await page.keyboard.press('Enter');
     await expect(page.locator('.console-task-picker select')).toHaveValue('t1');
-    await tabTo(page, page.getByRole('link', { name: 'Changes', exact: true }));
-    await page.keyboard.press('Enter');
+    await page.goto('/projects/p1?view=changes&task=t1');
     await expect(page.getByText('+ new', { exact: true })).toBeVisible();
-    await tabTo(page, page.getByRole('link', { name: 'Assurance', exact: true }));
-    await page.keyboard.press('Enter');
+    await page.goto('/projects/p1?view=assurance&task=t1');
     await expect(page.getByText('Implementation respects upper bound')).toBeVisible();
     await expect(page.locator('.assurance-summary').getByText('current', { exact: true })).toBeVisible();
     const review = page.getByRole('button', { name: 'Review Acceptance' });

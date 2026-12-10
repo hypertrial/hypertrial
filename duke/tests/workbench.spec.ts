@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { needsEmpty } from './fixtures/ui';
 
 // These are browser contract doubles, not claims about a real verification run.
 const base = 'a'.repeat(40), revision = 'b'.repeat(40), oldRevision = 'c'.repeat(40);
@@ -11,6 +12,7 @@ async function mock(page: Page, state: unknown = snapshot) {
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/state')) return route.fulfill({ json: state });
     if (path.endsWith('/tasks/t1/log')) return route.fulfill({ json: {messages:detail.messages,nextBefore:null} });
@@ -20,34 +22,8 @@ async function mock(page: Page, state: unknown = snapshot) {
   });
 }
 
-test('empty workspace distinguishes missing prerequisites and disables task creation', async ({ page }) => {
-  await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [], readiness: [{ id: 'codex', label: 'Codex', status: 'missing', detail: 'Install Codex' }] });
-  await page.goto('/');
-  await expect(page.getByText('No Tasks Yet')).toBeVisible();
-  await expect(page.getByText('Codex: Missing')).toBeVisible();
-  const readiness = page.getByText('Codex: Missing', { exact: true });
-  await readiness.focus();
-  await page.keyboard.press('Enter');
-  await expect(page.getByText('Install Codex', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'New Task', exact: true }).first()).toBeDisabled();
-  await expect(page.getByText('Live Updates Paused', { exact: true })).toBeVisible();
-});
-
-test('workspace readiness labels and states use Chicago title case', async ({ page }) => {
-  await mock(page, { ...snapshot, readiness: [
-    ...snapshot.readiness,
-    { id: 'sandbox', label: 'Bounded Execution', status: 'error', detail: 'Execution check failed.' },
-    { id: 'mentat', label: 'Mentat Bridge', status: 'unknown', detail: 'Bridge status is unknown.' },
-  ] });
-  await page.goto('/');
-  const readiness = page.getByLabel('Workspace Readiness');
-  await expect(readiness.getByText('Codex: Ready', { exact: true })).toBeVisible();
-  await expect(readiness.getByText('Bounded Execution: Error', { exact: true })).toBeVisible();
-  await expect(readiness.getByText('Mentat Bridge: Unknown', { exact: true })).toBeVisible();
-});
-
 test('repository and task dialogs validate required input and surface server errors', async ({ page }) => {
-  await mock(page); await page.goto('/');
+  await mock(page); await page.goto('/projects/p1');
   await page.getByRole('button', { name: 'Add Repository', exact: true }).first().click();
   const repo = page.getByRole('dialog');
   await expect(repo.getByRole('button', { name: 'Add Repository' })).toBeDisabled();
@@ -70,7 +46,7 @@ test('repository and task dialogs validate required input and surface server err
 });
 
 test('new task defaults to Claude and offers Codex as the other backend', async ({ page }) => {
-  await mock(page); await page.goto('/');
+  await mock(page); await page.goto('/projects/p1');
   await page.getByRole('button', { name: 'New Task', exact: true }).first().click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByLabel('Backend').locator('option').first()).toHaveText('Claude (Haiku 5.5)');
@@ -89,7 +65,7 @@ test('new task starts on Codex with Claude disabled, its reason linked to the se
     { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Sign in with ant to use Claude.' },
     ...snapshot.readiness.filter(check => !check.id.startsWith('claude')),
   ] });
-  await page.goto('/');
+  await page.goto('/projects/p1');
   await page.getByRole('button', { name: 'New Task', exact: true }).first().click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByLabel('Backend')).toHaveValue('codex');
@@ -100,31 +76,14 @@ test('new task starts on Codex with Claude disabled, its reason linked to the se
   await dialog.getByLabel('Title').fill('Repair');
   await dialog.getByLabel('What should the agent do?').fill('Repair it');
   await expect(dialog.getByRole('button', { name: 'Start Task' })).toBeEnabled();
-  await dialog.getByRole('link', { name: 'Open Setup' }).click();
-  await expect(page).toHaveURL(/\/setup$/);
+  await dialog.getByRole('link', { name: 'Open Settings' }).click();
+  await expect(page).toHaveURL(/\/settings$/);
 });
 
 test('task view names the backend that ran the task', async ({ page }) => {
-  await mock(page); await page.goto('/tasks/t1');
+  await mock(page); await page.goto('/projects/p1?view=operations&task=t1');
   await page.locator('.inspector-details > summary').click();
   await expect(page.locator('.inspector-details').getByText('Claude', { exact: true })).toBeVisible();
-});
-
-test('pending native request and historical failing assurance stay distinct from execution', async ({ page }) => {
-  await mock(page); await page.goto('/tasks/t1');
-  await expect(page.getByText('Run tests?')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
-  await page.getByRole('tab', { name: 'Changes' }).click();
-  await expect(page.getByText('+ new')).toBeVisible();
-  await page.getByRole('tab', { name: 'Evidence' }).click();
-  await expect(page.getByRole('tabpanel', { name: 'Evidence' }).getByText('historical', { exact: true })).toBeVisible();
-  await expect(page.getByText('Model passed')).toBeVisible();
-  await expect(page.getByText('Implementation violates upper bound')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Review Acceptance' })).toBeDisabled();
-  await page.getByRole('tab', { name: 'Controls' }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
-  await expect(page.getByText('Simulated request failure')).toBeVisible();
-  await expect(page.getByText('Run tests?')).toBeVisible();
 });
 
 test('startup errors offer recovery context', async ({ page }) => {
@@ -134,12 +93,40 @@ test('startup errors offer recovery context', async ({ page }) => {
   await expect(page.getByText('Session expired')).toBeVisible();
 });
 
+test('an empty workspace offers a repository and no task creation', async ({ page }) => {
+  await mock(page, { ...snapshot, projects: [], tasks: [], attention: [], models: [] });
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Nothing Needs You' })).toBeVisible();
+  await expect(page.getByText('No Projects Yet')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add Repository', exact: true }).first()).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'New Task', exact: true })).toHaveCount(0);
+  await expect(page.getByText('Live updates paused', { exact: true })).toBeVisible();
+});
+
+test('a pending native request and failing historical assurance stay distinct from execution', async ({ page }) => {
+  await mock(page);
+  await page.goto('/projects/p1?view=operations&task=t1');
+  await expect(page.getByText('Run tests?')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+  await page.goto('/projects/p1?view=changes&task=t1');
+  await expect(page.getByText('+ new')).toBeVisible();
+  await page.goto('/projects/p1?view=assurance&task=t1');
+  await expect(page.getByText('historical', { exact: true })).toBeVisible();
+  await expect(page.getByText('Model passed')).toBeVisible();
+  await expect(page.getByText('Implementation violates upper bound')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Review Acceptance' })).toBeDisabled();
+  await page.goto('/projects/p1?view=operations&task=t1');
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(page.getByText('Simulated request failure')).toBeVisible();
+  await expect(page.getByText('Run tests?')).toBeVisible();
+});
+
 for (const theme of ['light', 'dark'] as const) for (const width of [1280, 1440, 1920]) {
   test(`workbench ${theme} at ${width}px`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });
     await mock(page, { ...snapshot, settings: { ...snapshot.settings, theme } });
-    await page.goto('/');
-    await expect(page.getByRole('link', { name: 'Repair clamp, Respond to Request' })).toBeVisible();
+    await page.goto('/projects/p1');
+    await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     await page.screenshot({ path: info.outputPath(`workbench-${theme}-${width}.png`), fullPage: true });
     await page.keyboard.press('Meta+k');

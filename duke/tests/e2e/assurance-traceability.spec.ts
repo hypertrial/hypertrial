@@ -63,8 +63,8 @@ test('TaskView has no Compare box or run-ID compare input, and EvidenceInspector
   const requests: string[] = [];
   page.on('request', request => requests.push(request.url()));
   await setup(page);
-  await page.goto('/tasks/t1?tab=evidence');
-  const inspector = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Recorded Evidence', exact: true }) });
+  await page.goto('/projects/p1?view=assurance&task=t1');
+  const inspector = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Recorded Evidence', exact: true }) }).last();
   await expect(inspector).toBeVisible();
   await expect(page.getByLabel('Compare with a run', { exact: true })).toHaveCount(0);
   await expect(page.getByPlaceholder('Run ID', { exact: true })).toHaveCount(0);
@@ -77,7 +77,7 @@ test('TaskView has no Compare box or run-ID compare input, and EvidenceInspector
 
 test('comparison pins both runs and shows mode and actual check verdicts', async ({ page }) => {
   await setup(page);
-  await page.goto('/tasks/t1?tab=evidence');
+  await page.goto('/projects/p1?view=assurance&task=t1');
   await page.getByLabel('Compare Recorded Runs').selectOption('historical');
   const comparisonRequest = page.waitForRequest(request => request.url().includes('/evidence/compare?'));
   await page.getByLabel('Compare Recorded Runs').locator('..').locator('..').getByRole('button', { name: 'Compare', exact: true }).click();

@@ -22,7 +22,7 @@ export default function Inbox({ data, needs, queue, demo, add, busy, error }: {
   const projects = new Map(data.projects.map(project => [project.id, project.name]));
   const tasks = new Map(data.tasks.map(task => [task.id, task]));
   const running = data.tasks.filter(task => working.includes(task.status));
-  const heading = items.length === 1 ? '1 thing needs you' : items.length ? `${items.length} things need you` : 'Nothing needs you';
+  const heading = items.length === 1 ? '1 Thing Needs You' : items.length ? `${items.length} Things Need You` : 'Nothing Needs You';
   return <section className="page" aria-labelledby="inbox-title">
     <h1 id="inbox-title">{heading}</h1>
     {!items.length && !needs.isError && <p className="page-description">Nothing is waiting for you right now.</p>}
@@ -52,7 +52,7 @@ export default function Inbox({ data, needs, queue, demo, add, busy, error }: {
       })}
     </div>}
     {(queue.length > 0 || running.length > 0) && <section aria-labelledby="inbox-working-title">
-      <h2 id="inbox-working-title">Working without you</h2>
+      <h2 id="inbox-working-title">Working Without You</h2>
       <div className="task-list">
         {queue.map(entry => <div className="work-row" key={entry.position}>
           <div>

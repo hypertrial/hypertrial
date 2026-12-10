@@ -47,8 +47,8 @@ for (const [next, link] of [['sign_in_codex', true], ['none', false]] as const) 
     const draft = panel(page, 'Draft');
     await button(draft, 'Draft Scope').click();
     await expect(page.getByRole('alert')).toContainText(failedDraft.error);
-    if (link) await expect(page.getByRole('link', { name: 'Open Setup' })).toHaveAttribute('href', '/setup');
-    else await expect(page.getByRole('link', { name: 'Open Setup' })).toHaveCount(0);
+    if (link) await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveAttribute('href', '/settings');
+    else await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveCount(0);
     await expect(button(draft, 'Draft Scope')).toBeEnabled();
   });
 }
@@ -227,7 +227,7 @@ test('a failed Dry Run names the error, and offers Open Setup when Mentat names 
   const dryRun = panel(page, 'Dry Run');
   await button(dryRun, 'Run Dry Run').click();
   await expect(page.getByRole('alert')).toContainText(notReadyDryRun.error);
-  await expect(page.getByRole('link', { name: 'Open Setup' })).toHaveAttribute('href', '/setup');
+  await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveAttribute('href', '/settings');
   await expect(button(dryRun, 'Run Dry Run')).toBeEnabled();
 });
 
@@ -287,7 +287,7 @@ test('draft, load, edit a requirement, save, dry run and Review Scope complete w
   await expect.poll(() => mock.bodies.at(-1)?.body?.requirements).toEqual([{ ...requirement, statement: edited }]);
   await tabTo(page, button(page, 'Run Dry Run'));
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('status').filter({ hasText: '2 of 2 Checks Pass.' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: '2 of 2 Checks Pass.' })).toBeVisible();
   await tabTo(page, button(page, 'Review Scope'));
   await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog', { name: 'Approve Audit Scope' })).toBeVisible();

@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { claudeSignedIn, ex } from './audit';
-import { project, snapshot } from './ui';
+import { project, snapshot , needsEmpty } from './ui';
 
 // Browser contract doubles for the Claims Spec and the Notion token, built from the wire examples (tests/fixtures/duke-bridge-v2.json).
 // Duke's HTTP responses are reshaped from them; the request bodies the browser sends are recorded unchanged.
@@ -49,6 +49,7 @@ export async function mockClaims(page: Page, patch: Partial<ClaimsMock> = {}): P
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
     if (path.endsWith('/events')) return route.abort();
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
     if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });

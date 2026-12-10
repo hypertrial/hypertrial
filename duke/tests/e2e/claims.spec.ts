@@ -13,7 +13,7 @@ const heading = (scope: Page | Locator, name: string) => scope.getByRole('headin
 
 test('the Notion token is set, replaced and cleared in Setup, and only its last four characters are shown', async ({ page }) => {
   const mock = await mockClaims(page, { notionToken: ex.notionTokenCleared });
-  await page.goto('/setup');
+  await page.goto('/settings');
   const section = keychain(page, 'Notion Token');
   const field = section.getByLabel('Notion Token', { exact: true });
   await expect(section.getByText('Not Set', { exact: true })).toBeVisible();
@@ -43,7 +43,7 @@ test('the Notion token is set, replaced and cleared in Setup, and only its last 
 
 test('a refused token is cleared from the field, is not echoed, and the field stays open', async ({ page }) => {
   await mockClaims(page, { notionToken: ex.notionTokenCleared, refuseToken: true });
-  await page.goto('/setup');
+  await page.goto('/settings');
   const section = keychain(page, 'Notion Token');
   const field = section.getByLabel('Notion Token', { exact: true });
   await field.fill('ntn_short');
@@ -93,11 +93,11 @@ test('with the token unset, the Claims Spec links to Setup and disables the Noti
   await page.goto(contractPath);
   const view = claimsView(page);
   await expect(view.getByText('Mentat needs the Notion token to check or publish this spec. Set it, then return here.')).toBeVisible();
-  await expect(view.getByRole('link', { name: 'Set the Notion Token in Setup' })).toHaveAttribute('href', '/setup');
+  await expect(view.getByRole('link', { name: 'Set the Notion Token in Settings' })).toHaveAttribute('href', '/settings');
   await expect(notionField(page)).toBeDisabled();
   await expect(button(view, 'Check Notion')).toBeDisabled();
   await expect(button(view, 'Publish to Notion')).toBeDisabled();
-  await view.getByRole('link', { name: 'Set the Notion Token in Setup' }).click();
+  await view.getByRole('link', { name: 'Set the Notion Token in Settings' }).click();
   await expect(heading(page, 'Notion Token')).toBeVisible();
 });
 

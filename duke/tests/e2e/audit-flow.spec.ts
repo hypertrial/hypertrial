@@ -2,7 +2,6 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { approvedScope, audits, auditId, contrast, dryRunRecord, emptyScope, ex, failedDryRun, fasRecord, finishCopy, manifest, mockAudit, needsApproval, operationId, resultWith, rule, scopeDigest, tabTo, workspaceId } from '../fixtures/audit';
 
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
-const nav = (page: Page, name: string) => page.getByRole('navigation', { name: 'Project Views' }).getByRole('link', { name, exact: true });
 const planText = ex.scopeSaveRequest.params.plan.map((argv: string[]) => JSON.stringify(argv)).join('\n');
 const saveBody = { summary: ex.scopeSaveRequest.params.summary, plan: ex.scopeSaveRequest.params.plan, manifest, requirements: [] };
 const scopeSavePath = `/workspaces/${workspaceId}/scope`;
@@ -29,7 +28,7 @@ test('no Audit Copy offers templates, posts the chosen one, and then links to Sc
   await page.getByLabel('Template').selectOption('python');
   await button(page, 'Create Audit Copy').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/projects/p1/workspace', body: { template: 'python' } }]);
-  await expect(page.getByRole('status')).toContainText('Creating Audit Copy… Building the runner image can take several minutes.');
+  await expect(page.getByRole('main').getByRole('status')).toContainText('Creating Audit Copy… Building the runner image can take several minutes.');
   finishCopy(mock);
   await expect(page.locator('.workspace-facts')).toContainText(ex.workspaceRecord.copy);
   await expect(page.getByRole('link', { name: 'Define the Scope' })).toHaveAttribute('href', '/projects/p1?view=scope');
@@ -38,7 +37,7 @@ test('no Audit Copy offers templates, posts the chosen one, and then links to Sc
 test('an Audit Copy still being built resumes its progress and then becomes ready', async ({ page }) => {
   const mock = await mockAudit(page, { workspace: null, creating: { operationId }, receipts: { [operationId]: { operationId, kind: 'workspace.create', status: 'running' } } });
   await page.goto('/projects/p1?view=workspace');
-  await expect(page.getByRole('status')).toContainText('Creating Audit Copy…');
+  await expect(page.getByRole('main').getByRole('status')).toContainText('Creating Audit Copy…');
   finishCopy(mock);
   await expect(page.locator('.workspace-facts')).toContainText(ex.workspaceRecord.branch);
 });
@@ -48,7 +47,7 @@ test('a failed Audit Copy shows the error and Open Setup when Mentat names a set
   await page.goto('/projects/p1?view=workspace');
   await button(page, 'Create Audit Copy').click();
   await expect(page.getByRole('alert')).toContainText('Docker build failed with exit status 1.');
-  await expect(page.getByRole('link', { name: 'Open Setup' })).toHaveAttribute('href', '/setup');
+  await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveAttribute('href', '/settings');
   await expect(button(page, 'Create Audit Copy')).toBeEnabled();
 });
 
@@ -57,7 +56,7 @@ test('a failed Audit Copy without a setup action omits Open Setup', async ({ pag
   await page.goto('/projects/p1?view=workspace');
   await button(page, 'Create Audit Copy').click();
   await expect(page.getByRole('alert')).toContainText('Clone failed.');
-  await expect(page.getByRole('link', { name: 'Open Setup' })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveCount(0);
   await expect(page.getByText('Fix the reported error, then select Create Audit Copy again.')).toBeVisible();
 });
 
@@ -103,8 +102,8 @@ test('a valid scope posts the exact save body and reports the seeded requirement
   await obligation.getByRole('checkbox', { name: 'sh scripts/run-suite.sh x002 --locked', exact: true }).check();
   await button(page, 'Save Scope').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: scopeSavePath, body: saveBody }]);
-  await expect(page.getByRole('status')).toContainText('6 requirements seeded across 6 areas');
-  await expect(page.getByRole('status')).toContainText(scopeDigest);
+  await expect(page.getByRole('main').getByRole('status')).toContainText('6 requirements seeded across 6 areas');
+  await expect(page.getByRole('main').getByRole('status')).toContainText(scopeDigest);
 });
 
 test('a rejected scope lists the server errors, and a failed request shows its message', async ({ page }) => {
@@ -188,7 +187,7 @@ test('an approved scope starts the default 30 minute audit', async ({ page }) =>
   await expect(page.getByLabel('Time Limit').locator('option')).toHaveText(['30 Minutes', '60 Minutes']);
   await button(page, 'Start Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(/^[0-9a-f]{32}$/), workspaceId, backend: 'claude', seconds: 1800, costCap: 2 } }]);
-  await expect(page.getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
+  await expect(page.getByRole('main').getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
 });
 
 test('a 60 minute limit posts 3600 seconds', async ({ page }) => {
@@ -202,10 +201,10 @@ test('a 60 minute limit posts 3600 seconds', async ({ page }) => {
 test('a queued audit can be canceled, and then shows that it is stopping', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.queued] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
+  await expect(page.getByRole('main').getByRole('status')).toContainText('Queued: Position 2. Waiting for the runner.');
   await button(page, 'Cancel Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: `/audits/${auditId}/cancel` }]);
-  await expect(page.getByRole('status').filter({ hasText: 'Stopping agents and containers…' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Stopping agents and containers…' })).toBeVisible();
   await expect(button(page, 'Cancel Audit')).toHaveCount(0);
 });
 
@@ -240,7 +239,7 @@ test('elapsed time is flagged only once it passes the limit', async ({ page }) =
 test('a stopping audit says so and offers no cancel', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.cancelRequested] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status').filter({ hasText: 'Stopping agents and containers…' })).toBeVisible();
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Stopping agents and containers…' })).toBeVisible();
   await expect(button(page, 'Cancel Audit')).toHaveCount(0);
 });
 
@@ -254,7 +253,7 @@ test('a completed audit offers View Results, and notes its stop reason only when
   // Duke records the run in the campaign once it is complete, so Run offers Results instead of Start Audit.
   mock.campaign = ex.campaignOpen;
   await page.reload();
-  await expect(page.getByRole('status').filter({ hasText: 'Stopped at' })).toHaveText('Stopped at the Time Limit');
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Stopped at' })).toHaveText('Stopped at the Time Limit');
   await button(page, 'View Results').click();
   await expect(page).toHaveURL(/view=results/);
   await expect(page.getByRole('region', { name: 'Audit Rules' })).toBeVisible();
@@ -272,14 +271,14 @@ test('a failed audit shows its error and its run log, and offers Start Audit', a
 test('an interrupted audit says to start a new one', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.interrupted] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status').filter({ hasText: 'Mentat stopped unexpectedly.' })).toContainText('Mentat stopped unexpectedly. Start a new audit.');
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Mentat stopped unexpectedly.' })).toContainText('Mentat stopped unexpectedly. Start a new audit.');
   await expect(button(page, 'Start Audit')).toBeEnabled();
 });
 
 test('a canceled audit says to start a new one when ready', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.canceled] });
   await page.goto('/projects/p1?view=run');
-  await expect(page.getByRole('status').filter({ hasText: 'Canceled.' })).toContainText('Canceled. Start a new audit when ready.');
+  await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Canceled.' })).toContainText('Canceled. Start a new audit when ready.');
   await expect(button(page, 'Start Audit')).toBeEnabled();
 });
 
@@ -503,8 +502,7 @@ test('scope approval, a run and a rule decision complete with only Tab, Enter an
   await tabTo(page, button(approve, 'Approve Scope'));
   await page.keyboard.press('Space');
   await expect(approve).toBeHidden();
-  await tabTo(page, nav(page, 'Run'));
-  await page.keyboard.press('Enter');
+  await page.goto('/projects/p1?view=run');
   await tabTo(page, button(page, 'Start Audit'));
   await page.keyboard.press('Enter');
   await tabTo(page, button(page, 'View Results'));

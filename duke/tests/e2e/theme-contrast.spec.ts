@@ -1,4 +1,5 @@
 import { expect, test, type Locator } from '@playwright/test';
+import { needsEmpty } from '../fixtures/ui';
 
 // Compute the visible background by compositing each ancestor, including transparent layers.
 async function contrast(locator: Locator) {
@@ -38,21 +39,22 @@ for (const { theme, scheme } of [
     await page.route('**/api/v1/**', async route => {
       const path = new URL(route.request().url()).pathname;
       if (path.endsWith('/events')) return route.abort();
+      if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
       if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
       if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
       if (path.endsWith('/tasks/t/log')) return route.fulfill({ json: { messages:detail.messages, nextBefore:null } });
       if (path.endsWith('/tasks/t')) return route.fulfill({ json: detail });
       return route.fulfill({ status: 404, json: { error: 'Unexpected request' } });
     });
-    await page.goto('/tasks/t');
+    await page.goto('/projects/p?view=operations&task=t');
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-    await page.getByRole('tab', { name: 'Log' }).click();
+    await page.getByText('Execution Log', { exact: true }).click();
     await expect(page.locator('.message-body')).toBeVisible();
     const messageContrast = await contrast(page.locator('.message-body'));
     expect(messageContrast.ratio, `message: ${JSON.stringify(messageContrast)}`).toBeGreaterThanOrEqual(4.5);
-    await page.getByRole('tab', { name: 'Evidence' }).click();
+    await page.goto('/projects/p?view=assurance&task=t');
     const checks: [string, Locator][] = [
-      ['task heading', page.getByRole('heading', { name: 'Review candidate' })],
+      ['view heading', page.getByRole('heading', { name: 'Assurance', exact: true })],
       ['verification status', page.locator('.assurance-summary .status-fail')],
       ['freshness', page.locator('.assurance-summary strong').filter({ hasText: 'historical' })],
       ['qualification', page.locator('.assurance-summary strong').filter({ hasText: 'qualified' })],

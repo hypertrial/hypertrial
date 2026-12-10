@@ -42,10 +42,9 @@ for (const item of stageCases) {
 test('the Autonomy view is the project view, and the Mentat Session link and route are gone', async ({ page }) => {
   await mockAutonomy(page);
   await page.goto(view);
-  const nav = page.getByRole('navigation', { name: 'Project Views' });
-  await expect(nav.getByRole('link', { name: 'Autonomy', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(heading(page, 'Autonomy')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Mentat Session', exact: true })).toHaveCount(0);
-  await page.goto('/?view=all');
+  await page.goto('/');
   await expect(page.getByRole('link', { name: 'Mentat Session', exact: true })).toHaveCount(0);
   await page.goto('/mentat-session');
   await expect(heading(page, 'Page Not Found')).toBeVisible();
@@ -113,7 +112,7 @@ test('without a saved key the API key backend is unavailable, and the view says 
   await page.goto(view);
   await expect(page.getByRole('radio', { name: 'OpenAI API Key', exact: true })).toBeDisabled();
   await expect(page.getByText('The OpenAI API Key backend needs a saved key.')).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Set the Key in Setup', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Set the Key in Settings', exact: true })).toBeVisible();
 });
 
 test('a session starts with only Tab and Enter', async ({ page }) => {
