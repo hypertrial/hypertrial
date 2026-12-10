@@ -27,7 +27,7 @@ in the PR. The full no-skip upstream replay matrix remains a pre-release gate.
 
 The gate also lints with ruff's bugbear (`B`) and pyupgrade (`UP`) groups and type-checks `src/mentat` with pyright in basic mode (`showcases/` is excluded for now). `tests/test_static_checks.py` runs pyright once; pyright and its Node engine come from the `dev` group (`pyright[nodejs]`), so the check runs offline after `uv sync`. Keep `# noqa` and `# pyright: ignore[rule]` comments narrow, naming the rule, with a short reason. Pyright reports stale ignores as errors.
 
-Expect the Lean tests and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent.
+Expect the Docker-marked tests (including every Lean test, which needs the running runner) and the opt-in Nano ID and Iceberg Go upstream replays to skip when their prerequisites are absent.
 
 The **Mentat checks** job parses tracked Python files and checks the changed
 commit's whitespace. The **Duke checks** job installs Duke's pnpm workspace with

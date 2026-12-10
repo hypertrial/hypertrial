@@ -48,9 +48,14 @@ container isolation flags.
 - The identifier regex comment is re-checked against Lean 4.35.
 
 ### Proof policy hash (`proof_checker.py`)
-- `policy_sha256` = sha256 of a JSON list: `_STEP`, `LEAN`, the three Lean
-  helper sources, the full source text of `proof_checker.py`, and the source
-  of `runner.isolation_flags`.
+- `policy_sha256` = sha256 of a JSON list: the sha256 of each checker module
+  file (`proof_checker.py`, `proof_lean.py`, `canonical.py`, `runner.py`,
+  `worker_docker.py`, `process.py`) captured at import, plus `_STEP` and
+  `LEAN`. `runner.py` covers the isolation flags. `checker_identity()`
+  refuses with "restart required" if any of those files changes on disk after
+  import, so the hash always names the code that is running.
+- The step wrapper kills every process a step left behind before it
+  collects `code`, `out` and `err`.
 - The identity `limits` include `cpus`, read from `_LIMITS` (no separate
   literals).
 - Existing campaigns and saved identities become stale. That is intended; no
@@ -65,8 +70,8 @@ container isolation flags.
 - Unit: tests pinned to 4.31 updated (`test_proof_checker.py:351`,
   `test_trial_workflow.py:270`, `test_verify_characterization.py:268`,
   `test_lean_audit_imports.py`, `test_smoke_runtime.py:56-97`,
-  `test_lean_image.py`); a test proves `policy_sha256` changes when
-  `isolation_flags` or the checker source changes.
+  `test_lean_image.py`); tests prove `policy_sha256` changes with any
+  listed module's digest and that on-disk drift needs a restart.
 - Docker: the Polaris formal gate passes in the image; one plain `lean`
   engine check passes in the image.
 - Gates: `scripts/verify`, `scripts/verify-docker`, `pnpm smoke`, CI.
