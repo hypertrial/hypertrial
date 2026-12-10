@@ -762,6 +762,38 @@ def test_a_carry_keeps_only_the_checkpoint_mappings_to_base_requirements_and_val
     assert validate_specification(check, tracked=[row["path"] for row in carried["surfaces"]])["requirements"] == requirements[:6]
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_an_unmapped_checkpoint_row_keeps_the_base_mapping_only_for_an_identical_blob(tmp_path, changed):
+    requirement = {"id": str(uuid.UUID(int=1)), "area": "product", "origin": "intended", "statement": "a statement",
+                   "spec_path": SPEC}
+    spec = f"# Engine\n<!-- {requirement['id']} -->\n"
+    base = {"schema_version": 1, "requirements": [requirement], "claims": [], "surfaces": [
+        {"path": "src/a.py", "status": "mapped", "requirement_ids": [requirement["id"]]},
+        {"path": "src/g.py", "status": "mapped", "requirement_ids": [requirement["id"]]}]}
+    checkpoint = {"schema_version": 1, "requirements": [requirement], "claims": [], "surfaces": [
+        {"path": "src/a.py", "status": "unexamined", "requirement_ids": []},
+        {"path": "src/g.py", "status": "gap", "requirement_ids": [], "note": "contradicts"}]}
+    repo = tmp_path / "repo"
+    base_rev = _commit(repo, {".mentat/fas.json": canonical.json_bytes(base), SPEC: spec.encode(),
+                              "src/a.py": b"print(1)\n", "src/g.py": b"print(3)\n"})
+    checkpoint_rev = _commit(repo, {".mentat/fas.json": canonical.json_bytes(checkpoint),
+                                    "src/a.py": b"print(2)\n" if changed else b"print(1)\n",
+                                    "src/g.py": b"print(3)\n"})
+    path = tmp_path / "audit"
+    path.mkdir()
+    assert audit_run._carry(path, repo, base_rev, checkpoint_rev) is True
+    manifest = json.loads((path / "reviewed" / "manifest.json").read_text())
+    fas = next(item["sha256"] for item in manifest["files"] if item["path"] == ".mentat/fas.json")
+    carried = json.loads((path / "reviewed" / fas).read_bytes())
+    expected = "unexamined" if changed else "mapped"
+    assert carried["surfaces"] == [
+        {"path": "src/a.py", "status": expected, "requirement_ids": [] if changed else [requirement["id"]]},
+        {"path": "src/g.py", "status": "unexamined", "requirement_ids": []},  # the gap row gets no base mapping; it carries as unexamined
+    ]
+    gap = {"path": "src/g.py", "status": "gap", "requirement_ids": [], "note": "contradicts"}
+    assert audit_run._kept_mapping(repo, base_rev, checkpoint_rev, gap, base["surfaces"][1]) == gap
+
+
 def test_a_carry_refuses_a_base_requirement_whose_spec_is_the_fas_itself(tmp_path):
     base_fas = {"schema_version": 1, "claims": [], "surfaces": [],
                 "requirements": [{"id": REQUIREMENT, "spec_path": ".mentat/fas.json"}]}

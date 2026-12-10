@@ -165,6 +165,18 @@ def test_mount_probe_judges_host_sharing_not_docker_runtime_mounts(tmp_path, tab
     assert mount_probe(tmp_path, "\n".join(table) + "\n" if table else "") == expected
 
 
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (["overlay /tmp/containerd-mount2857381562"], "unshared"),
+        (["overlay /tmp/containerd-mount2857381562", "virtiofs /Users/example /Users/example"], "mounted"),
+    ],
+    ids=["containerd-build-mount", "containerd-build-mount-with-host-share"],
+)
+def test_mount_probe_allows_containerd_build_mounts_but_not_host_shares(tmp_path, extra, expected):
+    assert mount_probe(tmp_path, "\n".join(VM_MOUNTS + extra) + "\n") == expected
+
+
 def test_mount_probe_is_unknown_when_findmnt_is_unavailable(tmp_path):
     result = subprocess.run(["/bin/sh", "-c", colima._MOUNT_PROBE], env={"PATH": str(tmp_path)},
                             capture_output=True, text=True)

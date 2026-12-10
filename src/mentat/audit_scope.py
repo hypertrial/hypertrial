@@ -262,7 +262,7 @@ def composition_report(
     head = checkpoint.get("head")
     session = snapshot.get("session", {})
     starts = [event["payload"] for event in events if event["kind"] == "session_started"]
-    fenced = any(decision.get("head") == head and decision.get("decision") == "revise"
+    fenced = any(decision.get("head") == head and decision.get("decision") in {"revise", "defer"}
                  and decision.get("source_batch_id") for decision in snapshot.get("decisions", []))
     selection = registered_selection if registered_selection is not None else ("scoped" if require_pinned_scope else "baseline")
     pinned = len(starts) == 1 and matches_selection(scope, starts[0], selection)

@@ -56,7 +56,7 @@ _ALLOWED = {
     "verification.start": _CANDIDATE | {"operationId", "proofCampaigns"},
     "verification.cancel": {"operationId"}, "operation.get": {"operationId"},
     "runner.start": {"operationId", "recreate"}, "runner.stop": set(),
-    "runner.image.build": {"operationId", "repo", "revision"},
+    "runner.image.build": {"operationId", "repo", "revision", "pin"},
     "proof.image.build": {"operationId"},
     "proof.prepare": {"operationId", "repo", "base", "revision", "out", "targets"},
     "proof.check": {"operationId", "campaignId", "submission"},
@@ -519,6 +519,11 @@ class Bridge:
             return None, {"kind": kind, "state": str(state), "campaignId": campaign_id, "submission": str(submission)}
         repo = _path(params, "repo")
         revision = image.resolve_revision(repo, _string(params, "revision", maximum=64) if "revision" in params else None)
+        if kind == "runner.image.build":
+            if type(params.get("pin", False)) is not bool:
+                raise ValueError("pin must be boolean")
+            return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision,
+                          "pin": params.get("pin", False)}
         return None, {"kind": kind, "state": str(state), "repo": str(repo), "revision": revision}
 
     def operation_start(self, params, kind):
@@ -609,7 +614,13 @@ class Bridge:
                     _clear_termination_markers(state)
                 outcome = {"status": "completed", "result": result}
             elif scope["kind"] == "runner.image.build":
-                outcome = {"status": "completed", "result": image.build(Path(scope["repo"]), scope["revision"])}
+                built = image.build(Path(scope["repo"]), scope["revision"])
+                outcome = {"status": "completed", "result": built}
+                if scope["pin"]:  # as `mentat image build --pin`: the built image ID goes into the workspace configuration
+                    try:
+                        image.pin(Path(scope["repo"]), built["imageId"])
+                    except Exception as exc:  # the built image is still reported when its pin fails
+                        outcome = {"status": "failed", "error": str(exc)[:1000], "result": built}
             elif scope["kind"] == "workspace.create":
                 worker_docker.runner_unshared()
                 result = service.workspace_create(state, Path(scope["repo"]), scope["template"])

@@ -67,7 +67,7 @@ def budget_history(tmp_path):
     return repo, config, check, record, base, head, optional, omitted
 
 
-def final_context(history, tmp_path, monkeypatch, *, mandatory_growth=80_000):
+def final_context(history, tmp_path, monkeypatch, *, mandatory_growth=80_000, **payload_extra):
     repo, config, check, _, base, head, _, _ = history
     coordinator = Coordinator(repo, Store(tmp_path / 'state/state.db'), None, None, None)
     coordinator.config = config
@@ -78,7 +78,7 @@ def final_context(history, tmp_path, monkeypatch, *, mandatory_growth=80_000):
     summary = {'status': 'passed', 'head': head, 'source_cases': [{'status': 'passed',
                'case': {'path': 'bad.py', 'function': 'bad'}, 'evidence': {'id': 'case-1'}}]}
     proposal = {'parent': base, 'head': head, 'observed_source_revision': base}
-    payload = {'kind': 'review_final', 'proposal': proposal, 'check_summary': summary}
+    payload = {'kind': 'review_final', 'proposal': proposal, 'check_summary': summary, **payload_extra}
     text, omitted, included, deferred = coordinator._source_context(head, {'payload': payload})
     return json.loads(text.split('SOURCE_CONTEXT_JSON:\n', 1)[1]), omitted, included, deferred, summary, composition, check
 
@@ -111,6 +111,20 @@ def test_final_context_evicts_optional_source_for_complete_omission_inventory(bu
 def test_final_context_mandatory_overflow_raises_capacity(budget_history, tmp_path, monkeypatch):
     with pytest.raises(ReviewContextCapacity):
         final_context(budget_history, tmp_path, monkeypatch, mandatory_growth=425_000)
+
+
+def test_reviewer_feedback_is_capped_and_its_size_is_reserved(budget_history, tmp_path, monkeypatch):
+    from mentat import autonomy
+
+    findings = [{'id': f'finding-{index}', 'summary': 'x' * 5000} for index in range(20)]
+    bounded = autonomy._bounded_feedback(findings)
+    assert all(len(finding['summary']) == autonomy.FEEDBACK_TEXT_CHARS for finding in bounded)
+    assert 0 < len(bounded) < len(findings)  # trailing findings are dropped to fit the serialized bound
+    assert len(json.dumps(bounded, ensure_ascii=True)) <= autonomy.FEEDBACK_BYTES
+    assert autonomy._bounded_feedback({'reason': 'y' * 5000}) == {'reason': 'y' * autonomy.FEEDBACK_TEXT_CHARS}
+    final_context(budget_history, tmp_path, monkeypatch, feedback=bounded)  # the capped feedback fits every reservation
+    with pytest.raises(ReviewContextCapacity):  # uncapped feedback that does not fit raises instead of being sent
+        final_context(budget_history, tmp_path, monkeypatch, feedback={'reason': 'z' * 500_000})
 
 
 def test_both_final_review_jobs_receive_proof_and_complete_final_context(tmp_path):

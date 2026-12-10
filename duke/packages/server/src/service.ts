@@ -253,7 +253,7 @@ export class DukeService {
   }
   async buildImage(id: string) {
     const project = this.project(id);
-    return this.startOperation('runner.image.build', { operationId: randomUUID(), repo: project.path, revision: project.baseRevision });
+    return this.startOperation('runner.image.build', { operationId: randomUUID(), repo: project.path, revision: project.baseRevision, pin: true });
   }
   // M11 Lean proofs. Campaigns are always read from Mentat; Duke stores nothing about them.
   async buildLeanImage() { return this.startOperation('proof.image.build', { operationId: randomUUID() }); }

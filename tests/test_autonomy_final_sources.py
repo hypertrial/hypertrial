@@ -1030,8 +1030,8 @@ def test_linked_authority_forces_real_git_source_batch_split(tmp_path):
     evidence = {'id': 'check', 'head': head, 'base': head, 'status': 'passed',
                 'check_key': 'key', 'checks': []}
     proposal = {'head': head, 'parent': head}
-    batches = coordinator._final_source_batches({}, proposal, evidence, plan)
-    assert batches == coordinator._final_source_batches({}, proposal, evidence, plan)
+    batches = coordinator._final_source_batches({'payload': {}}, proposal, evidence, plan)
+    assert batches == coordinator._final_source_batches({'payload': {}}, proposal, evidence, plan)
     assert len({batch['id'] for batch in batches}) == len(batches)
     assert len(batches) > 2
     selected_groups = []
@@ -1054,6 +1054,52 @@ def test_linked_authority_forces_real_git_source_batch_split(tmp_path):
                    for path, contents in data['files'].items()) <= 360_000
     assert set.union(*selected_groups) == set(selected)
     assert max(map(len, selected_groups)) < 5
+
+
+def test_feedback_counts_at_preflight_so_a_batch_that_fits_only_without_it_splits(tmp_path):
+    from mentat import autonomy
+    from mentat.autonomy import Coordinator, ReviewContextCapacity
+    from mentat.autonomy_final_review import build_plan
+    from mentat.autonomy_state import Store
+
+    repo = repo_fixture.__wrapped__(tmp_path)
+    selected = [f'a{index}.py' for index in range(3)]
+    for path in selected:
+        (repo / path).write_text('# source\n' + 'x' * 100_000)
+    fas = {'schema_version': 1, 'requirements': [{'id': 'active', 'citations': []}], 'claims': [],
+           'surfaces': [{'path': path, 'status': 'mapped', 'requirement_ids': ['active']} for path in selected]}
+    (repo / '.mentat/fas.json').write_text(json.dumps(fas))
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'observed source and mapped requirements')
+    head = git(repo, 'rev-parse', 'HEAD')
+    entries = {}
+    for path in selected:
+        tree = git(repo, 'ls-tree', head, '--', path).split()
+        entries[path] = {'base': {'mode': tree[0], 'type': tree[1], 'blob': tree[2]},
+                         'current': {'mode': tree[0], 'type': tree[1], 'blob': tree[2]}}
+    plan = build_plan({'requirements': [], 'claims': [], 'surfaces': []}, fas, selected, entries, {})
+    coordinator = Coordinator(repo, Store(tmp_path / 'feedback-state/state.db'), Agent(), None, None)
+    evidence = {'id': 'check', 'head': head, 'base': head, 'status': 'passed',
+                'check_key': 'key', 'checks': []}
+    proposal = {'head': head, 'parent': head}
+    feedback = [{'id': f'finding-{index}', 'summary': 'f' * 2000} for index in range(20)]
+    assert len(coordinator._final_source_batches({'payload': {}}, proposal, evidence, plan)) == 1
+    # Stub capacity: a batch of several obligations fits only without the feedback, as the preflight must see it.
+    real_source_context = coordinator._source_context
+    preflight_feedback = []
+
+    def capacity(revision, job):
+        if 'feedback' in job['payload']:
+            preflight_feedback.append(job['payload']['feedback'])
+            if len(job['payload']['source_batch']['obligations']) > 1:
+                raise ReviewContextCapacity('feedback exceeds the batch budget')
+        return real_source_context(revision, job)
+
+    coordinator._source_context = capacity
+    split = coordinator._final_source_batches({'payload': {'feedback': feedback}}, proposal, evidence, plan)
+    assert len(split) > 1
+    assert preflight_feedback and all(item == autonomy._bounded_feedback(feedback) for item in preflight_feedback)
+    assert sorted(row['path'] for scope in split for row in scope['obligations']) == selected
 
 
 def test_revision_lineage_evidence_is_required_support(source_batch_history):

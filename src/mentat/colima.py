@@ -18,7 +18,8 @@ NEXT_ACTIONS = ("install_colima", "start_runner", "recreate_runner", "build_imag
 _LABELS = ("org.hypertrial.mentat.worker", "org.hypertrial.mentat.run")
 _OUTPUT_LIMIT = 1024 * 1024
 # Allowlist of the VM's own filesystem types (checked on the live runner). Any other type is a host share
-# unless Docker mounted it: a container's overlay rootfs or network namespace (checked on the live runner).
+# unless Docker mounted it: a container's overlay rootfs or network namespace (checked on the live runner), or
+# containerd's transient overlay for an image build (/tmp/containerd-mount*). Host shares are never overlay.
 _SYSTEM_FSTYPES = (
     "autofs binfmt_misc bpf cgroup2 configfs debugfs devpts devtmpfs efivarfs ext4 fusectl hugetlbfs "
     "iso9660 mqueue proc pstore securityfs sysfs tmpfs tracefs vfat"
@@ -26,7 +27,7 @@ _SYSTEM_FSTYPES = (
 _MOUNT_PROBE = (
     "out=$(findmnt -rn -o FSTYPE,TARGET) || { printf unknown; exit 0; }; bad=; "
     "while read -r t m; do case $t in '' | " + "|".join(_SYSTEM_FSTYPES) + ") ;; "
-    "overlay) case $m in /var/lib/docker/* | /mnt/lima-colima-mentat-runner/docker/*) ;; *) bad=1 ;; esac ;; "
+    "overlay) case $m in /var/lib/docker/* | /mnt/lima-colima-mentat-runner/docker/* | /tmp/containerd-mount*) ;; *) bad=1 ;; esac ;; "
     "nsfs) case $m in /run/docker/netns/*) ;; *) bad=1 ;; esac ;; "
     "*) bad=1 ;; esac; done <<EOF\n$out\nEOF\n"
     "if [ -n \"$bad\" ]; then printf mounted; else printf unshared; fi"

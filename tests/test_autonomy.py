@@ -2341,6 +2341,35 @@ def test_spec_prompts_allow_reviewed_incremental_batches(repo, tmp_path):
     assert "Reject fabricated mappings" in review
 
 
+def test_prompts_do_not_report_check_runs_and_revise_unless_prior_findings_are_addressed(repo, tmp_path):
+    coordinator = Coordinator(repo, Store(tmp_path / "state/state.db"), Agent(), Worker(), GitHub())
+    session = {"head": "head", "base": "base"}
+    checks = "Do not state whether checks ran; the controller runs the configured checks."
+    revise = "Revise unless each prior finding in feedback is addressed or rebutted."
+    for kind in ("generate_spec", "review_spec", "review_final_source"):
+        assert checks in coordinator._prompt({"loop": "scl", "payload": {"kind": kind}}, session), kind
+    for kind in ("review_spec", "review_final_source"):
+        assert revise in coordinator._prompt({"loop": "scl", "payload": {"kind": kind}}, session), kind
+
+
+def test_next_round_reviewers_receive_the_generators_feedback(repo, tmp_path):
+    store = Store(tmp_path / "state/state.db")
+    config = pinned(default_config(repo))
+    coordinator = Coordinator(repo, store, Agent(), Worker(), GitHub())
+    coordinator.config = config
+    head = git(repo, "rev-parse", "HEAD")
+    coordinator.session_id = store.new_session(str(repo), head, head, config, 1, 100)
+    feedback = [{"summary": "the mapping misses the second rider", "severity": "gap"}]
+    job = {"id": "generation", "item_id": "cas.inventory", "loop": "scl",
+           "payload": {"kind": "generate_spec", "target_head": head, "feedback": feedback}}
+    proposal = {"head": head, "parent": head, "author_id": "generator", "round": 1,
+                "root_item": "cas.inventory", "prior_authors": []}
+    coordinator._enqueue_reviewers(job, proposal, "review_spec")
+    reviewers = [j for j in store.snapshot(coordinator.session_id)["jobs"] if j["payload"]["kind"] == "review_spec"]
+    assert len(reviewers) == 2
+    assert all(j["payload"]["feedback"] == feedback for j in reviewers)
+
+
 def test_deferred_spec_stops_at_fixed_batch_limit(repo, tmp_path):
     store = Store(tmp_path / "state/state.db")
     config = pinned(default_config(repo))

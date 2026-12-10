@@ -833,15 +833,20 @@ def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head
                        (coordinator.session_id, corrected, 'cycle'))
     snapshot = store.snapshot(coordinator.session_id)
     jobs = [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
-    assert len(jobs) == 1
-    assert jobs[0]['payload'] == {'kind': 'audit_configured_checks', 'target_head': corrected}
+    if checkpoint_state == 'blocked':  # a blocked cycle fences its head, so no check is queued for it
+        assert jobs == []
+        jobs = [{'id': 'audit.held', 'loop': 'ivl', 'item_id': 'audit.configured.' + corrected,
+                 'payload': {'kind': 'audit_configured_checks', 'target_head': corrected}}]  # a held job still refused
+    else:
+        assert len(jobs) == 1
+        assert jobs[0]['payload'] == {'kind': 'audit_configured_checks', 'target_head': corrected}
     generation, nomination = _direct_generation(corrected)
     generation['payload']['source_cycle_id'] = 'cycle'
     autonomy_audit.nominate_generated(coordinator, generation, nomination)
     assert not [job for job in store.snapshot(coordinator.session_id)['jobs']
                 if job['payload']['kind'] == PREPARE_KIND]
 
-    if checkpoint_state in {'accepted', 'blocked'}:
+    if checkpoint_state == 'accepted':
         outcome = coordinator._execute(jobs[0], time.time() + 60)
         coordinator._advance(jobs[0], outcome)
         evidence = next(row for row in store.snapshot(coordinator.session_id)['evidence']

@@ -43,12 +43,13 @@ accepted specification checkpoint in the session:
    could not be validated.
 
    A source correction that blocks ends its cycle, and the block fences the head it
-   targeted. The early stop queues the configured checks on the accepted checkpoint
-   when the head is unfenced and the stopping job has no source cycle, or when the
-   fence belongs to a blocked cycle (`autonomy_audit.checks_admitted`). A fenced head
-   takes no verification. A blocked cycle's stop on a checkpoint it did not fence,
-   or on a checkpoint held by an unresolved correction, records a gap finding and
-   queues nothing. The fence still refuses other jobs on that head that carry a
+   targeted. A continuation chunk (chunk, no round) that makes no change does not block
+   its cycle; it is reviewed like any batch. The early stop queues the configured checks
+   on the accepted checkpoint only when the head is unfenced and the stopping job has no
+   source cycle (`autonomy_audit.checks_admitted`). A fenced head takes no checks and no
+   verification, including a head fenced by a blocked cycle. A blocked cycle's stop on a
+   checkpoint it did not fence, or on a checkpoint held by an unresolved correction,
+   records a gap finding and queues nothing. The fence still refuses other jobs on that head that carry a
    source cycle or target it, except allowlisted kinds without a cycle (`enqueue_job`),
    and `review_fix`, `adjudicate_*` and `investigate_defect` transitions are not staled
    by the fence (`source_transition_ready`). Both exemptions predate this rule.
@@ -56,7 +57,8 @@ accepted specification checkpoint in the session:
 ## Invariants
 
 - The final-batch path is unchanged: every accepted final batch queues checks
-  and verification on its head.
+  and verification on its head, unless the head is fenced. A fenced final-batch head records a gap finding and
+  queues nothing, the same as a fenced early stop.
 - An early stop is idempotent per checkpoint. It queues nothing while live
   verification exists for that head. Verification that went stale, failed or
   exhausted does not count, so a later stop can queue it again.

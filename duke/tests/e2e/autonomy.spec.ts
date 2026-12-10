@@ -70,6 +70,12 @@ test('an uninitialized repository pins the merge policy and trust choices, and a
   expect(mock.bodies).toEqual([init, init]);
 });
 
+test('the view shows the merge policy pinned for the repository', async ({ page }) => {
+  await mockAutonomy(page);
+  await page.goto(view);
+  await expect(page.getByLabel('Autonomy Policy', { exact: true })).toContainText('GitHub Protected');
+});
+
 test('Check Again starts the session once the configuration is committed', async ({ page }) => {
   const mock = await mockAutonomy(page, { configCommitted: false });
   await page.goto(view);

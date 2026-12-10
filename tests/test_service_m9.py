@@ -416,15 +416,33 @@ def test_status_and_records_read_the_session_by_its_revision(ready):
 
 def test_list_reports_initialization_and_sessions_without_creating_a_store(ready):
     state, repo = ready
-    assert service.autonomy_list(state, repo) == {"initialized": False, "configCommitted": False, "runs": [],
-                                                  "sessions": []}
+    assert service.autonomy_list(state, repo) == {"initialized": False, "configCommitted": False, "policy": None,
+                                                  "policyError": None, "runs": [], "sessions": []}
     assert not state_path(repo, state).exists()
     initialized(state, repo)
     sid = session(state, repo)
     listed = service.autonomy_list(state, repo)
-    assert (listed["initialized"], listed["configCommitted"]) == (True, True)
+    assert listed["policy"]["mergePolicy"] == "github-protected"  # the policy pinned at init
+    assert listed["policyError"] is None
     [entry] = listed["sessions"]
     assert entry["sessionId"] == sid and entry["status"] == "running" and entry["createdAt"].endswith("+00:00")
+
+
+def test_list_reports_an_unsupported_policy_and_still_lists_the_sessions(ready):
+    state, repo = ready
+    initialized(state, repo)
+    sid = session(state, repo)
+    policy_file = service._policy_path(state, repo)
+    policy = json.loads(policy_file.read_text())
+    policy_file.write_text(json.dumps({**policy, "schema_version": 3}))
+    listed = service.autonomy_list(state, repo)
+    assert listed["initialized"] is True and listed["policy"] is None
+    assert "unsupported local policy" in listed["policyError"]
+    assert [entry["sessionId"] for entry in listed["sessions"]] == [sid]
+    policy_file.write_text(json.dumps({k: v for k, v in policy.items() if k != "auto_merge"}))
+    listed = service.autonomy_list(state, repo)
+    assert listed["policy"] is None and listed["policyError"] and len(listed["policyError"]) <= 1000
+    assert [entry["sessionId"] for entry in listed["sessions"]] == [sid]
 
 
 def test_records_page_by_offset_and_keep_each_page_under_the_bound():

@@ -63,14 +63,10 @@ def enabled(controller: Any, payload: dict) -> bool:
 
 
 def checks_admitted(controller: Any, payload: dict, head: str) -> bool:
-    """Whether an early stop by this job may queue configured checks on this checkpoint head. An unfenced head
-    admits only a job without a source cycle; a fenced head admits checks only when a blocked cycle fenced it."""
-    if not configured_checks_enabled(controller, payload):
-        return False
-    owner = controller.store.source_head_fence_owner(controller.session_id, head)
-    if owner is None:
-        return not payload.get("source_cycle_id")
-    return controller.store.source_cycle_blocked(controller.session_id, owner)
+    """Whether an early stop by this job may queue configured checks on this checkpoint head: only a job without a
+    source cycle, on a head no source correction fenced."""
+    return (configured_checks_enabled(controller, payload) and not payload.get("source_cycle_id")
+            and not controller.store.source_head_fenced(controller.session_id, head))
 
 
 def latest_checkpoint(snapshot: dict) -> dict | None:
@@ -267,7 +263,7 @@ def _artifact(repo, snapshot: str, head: str, replay: dict) -> dict:
 
 
 def _gap(controller: Any, job: dict, summary: str) -> None:
-    controller.store.put_record(controller.session_id, "finding", {
+    controller.store.put_record(controller.session_id, "finding", {"origin": "controller",
         "id": record_digest({"audit": job["id"]}), "loop": "ivl", "status": "inconclusive",
         "summary": summary,
     })
@@ -619,9 +615,12 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
         if cycle is None or controller.store.source_cycle_blocked(controller.session_id, cycle):  # an active cycle ends itself
             gap = digest({"head": head, "record": "mapping-refused"})
             if not any(finding["id"] == gap for finding in snapshot["findings"]):
-                summary = (f"The latest accepted specification checkpoint {head} is not fenced by the blocked source correction"
+                fenced_by = controller.store.source_head_fence_owner(controller.session_id, head)
+                summary = (f"The latest accepted specification checkpoint {head} is fenced by the blocked source correction"
+                           if cycle and fenced_by == cycle else
+                           f"The latest accepted specification checkpoint {head} is not fenced by the blocked source correction"
                            if cycle else f"The latest accepted specification checkpoint {head} is fenced by an unresolved source correction")
-                controller.store.put_record(controller.session_id, "finding", {
+                controller.store.put_record(controller.session_id, "finding", {"origin": "controller",
                     "id": gap, "status": "inconclusive", "loop": "scl",
                     "summary": summary + ", so no checks or verification were queued."})
         return
@@ -636,7 +635,7 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
         controller.store.put_record(
             controller.session_id,
             "finding",
-            {
+            {"origin": "controller",
                 "id": digest({"head": head, "record": "mapping-unvalidated"}),
                 "status": "inconclusive",
                 "loop": "scl",
@@ -657,7 +656,7 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
         controller.store.put_record(
             controller.session_id,
             "finding",
-            {
+            {"origin": "controller",
                 "id": gap,
                 "status": "inconclusive",
                 "loop": "scl",

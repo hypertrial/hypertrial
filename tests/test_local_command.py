@@ -86,6 +86,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("mentat.autonomy.current_tool_identity", lambda: {})
     monkeypatch.setattr(local_command, "DockerWorker", FakeWorker)
     monkeypatch.setattr(local_command, "runner_ready", lambda config: None)
+    monkeypatch.setattr(local_command, "runner_unshared", lambda: None)  # the test runner never probes a live runner
     monkeypatch.setattr(local_command, "default_config", lambda repo: pinned(default_config(repo)))
     return path
 
@@ -938,6 +939,31 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
         "reason": "cost cap reached", "reserve_settled": {"calls": 0, "dollars": 0.0}}
     assert str(run) in out
     assert (git(project, "status", "--porcelain"), git(project, "count-objects", "-v")) == before
+
+
+@pytest.mark.parametrize("failed_probes", [0, 1, 2])
+def test_a_blocked_session_exits_two_when_the_runner_is_lost(project, home, tmp_path, monkeypatch, capsys, failed_probes):
+    class Blocked(local_command.Coordinator):
+        def run(self, **kwargs):
+            result = super().run(**kwargs)
+            return {**result, "session": {**result["session"], "status": "blocked"}}
+
+    probes = []
+
+    def probe():
+        probes.append(None)
+        if len(probes) <= failed_probes:
+            raise local_command.RunnerError("Runner not running: mentat runner start", "start_runner")
+
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    monkeypatch.setattr(local_command, "Coordinator", Blocked)
+    monkeypatch.setattr(local_command, "runner_unshared", probe)
+    code = local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="responses")
+    out, err = capsys.readouterr()
+    lost = failed_probes == 2  # one failed probe is probed again; the session is lost only when both fail
+    assert code == (2 if lost else 0), out + err
+    assert ("the runner became unavailable; run again" in err) is lost
+    assert "Session blocked" in out and len(probes) == (1 if failed_probes == 0 else 2)
 
 
 def test_failing_agent_exits_two_with_the_first_error(project, home, tmp_path, monkeypatch, capsys):

@@ -583,6 +583,19 @@ def _mapping(row: dict, ids: set[str]) -> dict:
     return {"path": row["path"], "status": "mapped" if kept else "unexamined", "requirement_ids": kept}
 
 
+def _kept_mapping(repo: Path, base: str, checkpoint: str, row: dict, base_row: dict | None) -> dict:
+    """An unexamined checkpoint row keeps the base mapping when the file's blob is identical in both revisions. Gap,
+    unsupported and other statuses are kept as the checkpoint wrote them."""
+    if row.get("status") != "unexamined" or base_row is None or base_row.get("status") != "mapped":
+        return row
+    try:
+        same = (gitio.read_file_entry(repo, base, row["path"])[1]
+                == gitio.read_file_entry(repo, checkpoint, row["path"])[1])
+    except ValueError:  # the file is missing from the base revision
+        return row
+    return base_row if same else row
+
+
 def _carry(path: Path, repo: Path, base: str, checkpoint: str) -> bool:
     """Copy the checkpoint's file mappings, with the requirements and specs of the base revision, into reviewed/, each
     file named by its sha256, then the manifest. The FAS is rebuilt here, so claims, notes and other observations are never
@@ -595,8 +608,10 @@ def _carry(path: Path, repo: Path, base: str, checkpoint: str) -> bool:
         if _FAS in names or len(names) + 1 > _CARRY_FILES or not all(_carried(name) for name in names):
             return False  # _FAS is rebuilt from the checkpoint, so a base spec may not be it
         ids = {item["id"] for item in approved["requirements"]}
+        base_rows = {row["path"]: row for row in approved.get("surfaces", [])}
         reviewed = {"schema_version": 1, "requirements": approved["requirements"], "claims": [],
-                    "surfaces": [_mapping(row, ids) for row in fas["surfaces"]]}
+                    "surfaces": [_mapping(_kept_mapping(repo, base, checkpoint, row, base_rows.get(row["path"])), ids)
+                                 for row in fas["surfaces"]]}
         files = {_FAS: canonical.json_bytes(reviewed),
                  **{name: gitio.read_file(repo, base, name) for name in sorted(names)}}
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):

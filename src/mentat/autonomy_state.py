@@ -607,7 +607,7 @@ class Store:
     @staticmethod
     def _source_block_finding(db: sqlite3.Connection, session_id: str, cycle_id: str, head: str, reason: str) -> None:
         finding_id = hashlib.sha256(f"source-block:{session_id}:{cycle_id}:{head}".encode()).hexdigest()
-        finding = {"id": finding_id, "status": "inconclusive", "loop": "ivl", "summary": reason[:2000]}
+        finding = {"origin": "controller", "id": finding_id, "status": "inconclusive", "loop": "ivl", "summary": reason[:2000]}
         old = db.execute("SELECT 1 FROM records WHERE session_id=? AND kind='finding' AND id=?", (session_id, finding_id)).fetchone()
         if not old:
             db.execute("INSERT INTO records VALUES (?, 'finding', ?, ?)", (session_id, finding_id, _json(finding)))
@@ -1099,11 +1099,6 @@ class Store:
         if fence is None:
             return False
         cycle_id = fence[0]
-        if payload.get("kind") == "audit_configured_checks":
-            # A blocked cycle is terminal, so read-only Audit checks may run on the accepted head it fenced.
-            status = db.execute("SELECT status FROM source_correction_cycles WHERE id=? AND session_id=?", (cycle_id, session_id)).fetchone()
-            if status is not None and status[0] == "blocked":
-                return False
         if payload.get("kind") == "review_final_source" and payload.get("source_cycle_id") == cycle_id:
             if job_id is None:
                 return True
@@ -1210,7 +1205,7 @@ class Store:
                         self._event(db, session_id, "source_epoch_stale", {"job_id": candidate["id"]})
                         continue
                     if self._source_fenced(db, session_id, candidate_payload, candidate["id"]):
-                        if candidate_payload.get("source_cycle_id"):
+                        if candidate_payload.get("source_cycle_id") or candidate_payload.get("kind") == "audit_configured_checks":
                             db.execute("UPDATE jobs SET status='stale' WHERE id=?", (candidate["id"],))
                             continue
                     totals = db.execute("SELECT coalesce(sum(attempt - CASE WHEN status IN ('running', 'succeeded') THEN 1 ELSE 0 END), 0), sum(CASE WHEN status='running' THEN 1 ELSE 0 END) FROM jobs WHERE session_id=? AND item_id=? AND input_digest=?", (session_id, candidate["item_id"], candidate["input_digest"])).fetchone()
@@ -1515,7 +1510,7 @@ class Store:
             if now < session["deadline"]:
                 raise ValueError("trial deadline has not expired")
             if session["status"] in {"running", "paused"}:
-                finding = {"id": uuid.uuid4().hex, "status": "inconclusive",
+                finding = {"origin": "controller", "id": uuid.uuid4().hex, "status": "inconclusive",
                            "summary": "Local trial expired; unfinished worker state is unconfirmed."}
                 db.execute("INSERT INTO records VALUES (?, 'finding', ?, ?)",
                            (session_id, finding["id"], _json(finding)))

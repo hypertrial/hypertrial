@@ -70,11 +70,12 @@ def test_init_and_list_return_the_documented_shapes(state, repo, monkeypatch):
     default = autonomy.default_config
     monkeypatch.setattr(autonomy, "default_config", lambda root: pinned(default(root)))
     bridge = Bridge(state)
-    assert same_shape(bridge.call("autonomy.list", {"repo": str(repo)}), EXAMPLES["autonomyList"])
+    assert same_shape(bridge.call("autonomy.list", {"repo": str(repo)}), {**EXAMPLES["autonomyList"], "policy": None})
     initialized = bridge.call("autonomy.init", {"repo": str(repo)})
     assert same_shape(initialized, EXAMPLES["autonomyInitialized"])
     assert initialized["configCommitted"] is False
     assert (repo / ".mentat" / "workspace.json").is_file()
+    assert same_shape(bridge.call("autonomy.list", {"repo": str(repo)}), EXAMPLES["autonomyList"])  # the pinned policy
     bridge.close()
 
 
