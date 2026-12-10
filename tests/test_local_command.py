@@ -1797,7 +1797,7 @@ def test_repair_paths_are_pinned_in_the_local_trial_policy(project, home, monkey
     assert pinned[0]["local_trial"]["repair_paths"] == ["app.py"]
     output = capsys.readouterr().out
     assert "Repair paths: app.py" in output
-    assert "Read-only audit checks and defect reproduction do not run in repair mode." in output
+    assert "Read-only audit checks and audit defect reproduction do not run in repair mode." in output
 
 
 def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):

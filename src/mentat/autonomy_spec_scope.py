@@ -386,12 +386,11 @@ def validate_specification(
             raise ValueError("requirement must reference its repository OpenSpec document")
         safe_relative_path(spec_path)
         spec = repo / spec_path
-        # The canonical UUID keeps the echoed id bounded; spec_path is already length-capped by safe_relative_path.
-        label = str(uuid.UUID(rid))
+        # The echo is bounded: rid parsed as a UUID above, and the path is cut. The id is shown as written, since that is what is searched for.
         if spec.is_symlink() or not spec.is_file():
-            raise ValueError(f"OpenSpec document {spec_path} does not exist; spec_path must be its plain path")
+            raise ValueError(f"OpenSpec document {spec_path[:120]} does not exist; spec_path must be its plain path")
         if not isinstance(rid, str) or rid not in spec.read_text():
-            raise ValueError(f"OpenSpec document {spec_path} does not contain persistent requirement ID {label}")
+            raise ValueError(f"OpenSpec document {spec_path[:120]} does not contain persistent requirement ID {rid}")
         ids.add(rid)
         areas.add(requirement["area"])
     if areas != set(AREAS):

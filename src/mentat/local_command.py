@@ -873,7 +873,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     typer.echo(f"Checks: {snapshot['checks']}")
     if repair_paths:
         typer.echo(f"Repair paths: {', '.join(repair_paths)}")
-        typer.echo("Read-only audit checks and defect reproduction do not run in repair mode.")
+        typer.echo("Read-only audit checks and audit defect reproduction do not run in repair mode.")
     for gap in snapshot["gaps"]:
         typer.echo(f"Gap: {gap}")
     typer.echo(f"State: {run}")
