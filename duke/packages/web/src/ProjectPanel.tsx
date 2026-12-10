@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import type { AuditList, AuditPage, AuditStep, CampaignGetResult, DecisionAttempt, DecisionScope, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
-import { getTask, request } from './api';
+import type { AuditList, AuditPage, AuditStep, CampaignGetResult, DecisionScope, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
+import { request } from './api';
 import ClaimsSpec from './ClaimsSpec';
 import ContractClaims from './ContractClaims';
 import ContractChanges from './ContractChanges';
 import OpenSpecDraft from './OpenSpecDraft';
 import ProofsView, { proofTargets } from './ProofsView';
 import TaskView, { DecisionDialog } from './TaskView';
-import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
+import { ProjectRequirements } from './ProjectEvidence';
 import { RunView } from './AuditRun';
 import { Cohort, EvidenceExport } from './Cohort';
 import { Autonomy } from './Autonomy';
@@ -23,19 +23,15 @@ const views = [
  ['audit', 'Audit'],
  ['cohort', 'Blind Test'],
  ['autonomy', 'Autonomy'],
- ['operations', 'Operations'],
  ['contract', 'Contract'],
- ['assurance', 'Assurance'],
+ ['task', 'Task'],
  ['proofs', 'Proofs'],
  ['requirements', 'Requirements'],
- ['changes', 'Changes'],
- ['history', 'History'],
 ] as const;
 export type View = typeof views[number][0];
 const exchangeViews: View[] = ['audit', 'cohort'];
 type ProjectWorkspace = { workspace: WorkspaceRecord | null; creating: { operationId: string } | null };
 type ScopeState = ScopeSnapshot & { unknownDecision?: { requestId: string } };
-const assuranceLabel = { unconfigured: 'Unconfigured', pending: 'Pending', running: 'Running', pass: 'Pass', fail: 'Violation', incomplete: 'Incomplete' } as const;
 const rulesLabel: Record<Project['contract']['status'], string> = { approved: 'Rules approved', 'needs-approval': 'Rules changed and need your approval', unconfigured: 'No rules yet', error: 'Rules could not be read' };
 
 export function projectHref(id: string, view?: View, taskId?: string, fixture = false, page?: AuditPage) {
@@ -81,7 +77,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
  const pageHref = (destination?: View, selection?: string, page?: AuditPage) => projectHref(project.id, destination, selection, !!fixture, page);
  const stepHref = (page: AuditPage) => pageHref('audit', undefined, page);
  const hasProofTargets = proofTargets(project).length > 0;
- const viewTitle = views.find(([key]) => key === view)?.[1];
+ const viewTitle = view === 'task' ? task?.title ?? 'Task' : views.find(([key]) => key === view)?.[1];
  const needing = needs?.items.find(item => item.projectId === project.id);
  const unavailable = !!needs?.unavailable.includes(project.id);
  const step: AuditStep | undefined = needs?.audit[project.id];
@@ -89,7 +85,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
  const page = requestedAuditPage(params.get('step')) ?? auditPage(step);
  const active = tasks.filter(item => !item.archived);
  const archived = tasks.filter(item => item.archived);
- const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small><span className="console-task-links"><Link to={pageHref('assurance', item.id)} aria-label={`Checks: ${item.title}`}>Checks</Link><Link to={pageHref('changes', item.id)} aria-label={`Changes: ${item.title}`}>Changes</Link></span></li>;
+ const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('task', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small></li>;
 
  return <div className="project-console" ref={scroller} onScroll={event => savedScroll.current.set(scrollKey, event.currentTarget.scrollTop)}>
   <header className="console-header">
@@ -139,14 +135,10 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
     <Link to={pageHref('cohort')}>Blind Test</Link>
     {hasProofTargets && <Link to={pageHref('proofs')}>Proofs</Link>}
     <Link to={pageHref('requirements')}>Requirements</Link>
-    <Link to={pageHref('history')}>History</Link>
    </nav>
   </div> : <section className="console-content" aria-labelledby="console-view-title">
    <div className="console-view-header">
     <h1 id="console-view-title">{viewTitle}</h1>
-    {view !== 'contract' && view !== 'requirements' && view !== 'autonomy' && view !== 'proofs' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
-     <TaskPicker projectId={project.id} tasks={tasks} view={view} taskId={taskId} fixture={!!fixture}/>
-    </label>}
    </div>
    <ErrorNotice error={error}/>
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
@@ -154,27 +146,10 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
    {exchangeViews.includes(view) && <ExchangeViews view={view} page={page} project={project} href={stepHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
    {view === 'autonomy' && <Autonomy projectId={project.id} readOnly={readOnly}/>}
    {view === 'proofs' && <ProofsView project={project} readOnly={readOnly}/>}
-   {view === 'operations' && (task ? <>
-    <TaskView key={task.id} task={task} project={project} panel="controls" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
-    <LogDisclosure key={task.id} task={task} project={project} panel="log" readOnly observationCurrent={!stale} fixture={fixture?.detail}/>
-   </> : <Empty title={taskParam ? 'Task Not Found' : 'No Work Yet'}>{taskParam ? 'Select a task in this project.' : 'Start a task to delegate work from the current base.'}</Empty>)}
-   {view === 'assurance' && (task ? <>
-    {(!params.get('run') || params.get('run') === task.assurance.runId) && <RunEvidence key={task.id + ':' + task.assurance.runId} task={task} fixture={fixture?.evidence} current={!stale}/>}
-    <TaskView key={task.id} task={task} project={project} panel="evidence" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/>
-   </> : <Empty title="No Candidate Yet">Assurance appears after work is captured and verified.</Empty>)}
+   {view === 'task' && (task ? <TaskView key={task.id} task={task} project={project} readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail} evidence={fixture?.evidence}/> : <Empty title={taskParam ? 'Task Not Found' : 'No Work Yet'}>{taskParam ? 'Select a task in this project.' : 'Start a task to delegate work from the current base.'}</Empty>)}
    {view === 'requirements' && <><section aria-labelledby="recorded-requirements-title"><h3 id="recorded-requirements-title">Recorded Requirements</h3><ProjectRequirements key={project.baseRevision} project={project} task={task} fixture={fixture?.requirements}/></section></>}
-   {view === 'changes' && (task ? <TaskView key={task.id} task={task} project={project} panel="changes" readOnly={readOnly} observationCurrent={!stale} fixture={fixture?.detail}/> : <Empty title="No Comparison Target">Select a captured task to compare it to its base.</Empty>)}
-   {view === 'history' && (task ? <ProjectHistory key={task.id} task={task} fixture={fixture?.detail}/> : <Empty title="No Task History">Select a task to inspect its recorded events.</Empty>)}
   </section>}
  </div>;
-}
-
-function TaskPicker({ projectId, tasks, view, taskId, fixture }: { projectId: string; tasks: Task[]; view: View; taskId?: string; fixture: boolean }) {
- const navigate = useNavigate();
- return <select value={taskId ?? ''} onChange={event => navigate(projectHref(projectId, view, event.target.value, fixture))}>
-  {!taskId && <option disabled value="">Select a Task</option>}
-  {tasks.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
- </select>;
 }
 
 function ProjectContract({project, tasks, selectedTask, busy, error, act, readOnly, fixture}: {
@@ -234,12 +209,12 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
     opener.current = event.currentTarget;
     await prepareApproval();
    }}>Review Contract</button>;
- const baselineAction = inFlight && dockerScope ? <Link className="button primary" to={projectHref(project.id, 'assurance', inFlight.id)}>View Baseline Verification</Link>
+ const baselineAction = inFlight && dockerScope ? <Link className="button primary" to={projectHref(project.id, 'task', inFlight.id)}>View Baseline Verification</Link>
   : (dockerScope || project.demo || !selectedTask && contract.status === 'approved') && <button
    className={'button ' + (dockerScope && contract.status === 'approved' ? 'primary' : 'secondary')}
    disabled={busy || readOnly || contract.status !== 'approved' || (dockerScope && !ready)} onClick={async () => {
     const result = await act<{id: string}>(scope + '/baseline', dockerScope ? {base: project.baseRevision, digest: contract.digest} : undefined);
-    if (result) navigate(projectHref(project.id, 'assurance', result.id));
+    if (result) navigate(projectHref(project.id, 'task', result.id));
    }}>Verify Baseline</button>;
  return <>
   {dockerScope ? <section className="console-baseline" aria-labelledby="baseline-title">
@@ -279,7 +254,7 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
   {unknown && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknown.requestId})}>Check Decision</button></div>}
   {contract.status === 'needs-approval' && !fixture && <ContractChanges project={project}/>}
   <ContractClaims claims={contract.claims} links={{
-   evidence: projectHref(project.id, 'assurance', selectedTask, fixture),
+   evidence: projectHref(project.id, 'task', selectedTask, fixture),
    scope: '#project-exact-scope',
   }}/>
   {!fixture && contract.status !== 'unconfigured' && <ClaimsSpec project={project} readOnly={readOnly}/>}
@@ -403,50 +378,4 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
     if (result !== undefined) setAuditReview(undefined);
    }}/>}
  </>;
-}
-
-function ProjectHistory({task, fixture}: {task: Task; fixture?: TaskDetail}) {
- const detail = useQuery({queryKey: ['task', task.id, 'history'], queryFn: () => getTask(task.id, 'history'), retry: false, enabled: !fixture});
- const data = fixture ?? detail.data;
- if (!fixture && detail.isPending) return <p role="status">Loading History…</p>;
- return <>
-  <ErrorNotice error={detail.error}/>
-  <ul className="console-list">
-   <li><strong>{taskPhase(task)}</strong><p><time dateTime={task.updatedAt}>{date(task.updatedAt)}</time></p></li>
-   {task.assurance.accepted && !data?.runHistory?.some(run => run.runId === task.assurance.runId) && <li><strong>Acceptance Recorded</strong><p><code>{task.assurance.revision ?? 'Revision unavailable'}</code></p>{task.assurance.acceptance && <small>{task.assurance.acceptance.actor}</small>}</li>}
-   {data?.runHistory?.map(run => <li key={run.runId}>
-    <strong>{run.accepted ? 'Acceptance Recorded' : `Verification · ${assuranceLabel[run.status]}`}</strong>
-    <p>Run <code>{run.runId}</code> · <Link to={`${projectHref(task.projectId, 'assurance', task.id)}&run=${encodeURIComponent(run.runId)}`}>Inspect Evidence</Link></p><p>Candidate <code>{run.revision}</code></p>
-    <small><time dateTime={run.observedAt}>{date(run.observedAt)}</time>{run.acceptance && ` · ${run.acceptance.actor}`}</small>
-   </li>)}
-   {data?.decisionAttempts?.filter(item => item.outcome !== 'confirmed' || item.kind !== 'acceptance').map(item => <li key={`decision:${item.requestId}`}>
-    <strong>{decisionAttemptLabel(item)}</strong>
-    {'runId' in item.subject && <p>Run <code>{item.subject.runId}</code> · Candidate <code>{item.subject.revision}</code></p>}
-    {item.entry && <details className="console-disclosure">
-     <summary>Decision Receipt</summary>
-     {item.reason && <p>{item.reason}</p>}
-     <p>{item.entry.actor} · <time dateTime={item.entry.at}>{date(item.entry.at)}</time></p>
-    </details>}
-   </li>)}
-   {data?.controlReceipts?.map(item => <li key={item.requestId}>
-    <strong>Interrupt {item.outcome === 'confirmed' ? 'Confirmed' : item.outcome === 'unknown' ? 'Unconfirmed' : 'Requested'}</strong>
-    <p>{item.detail}</p>
-    <small>{item.actor} · <time dateTime={item.requestedAt}>{date(item.requestedAt)}</time></small>
-    <details className="console-disclosure"><summary>Original Target</summary><p>{item.target.status} · <code>{item.target.operationId ?? item.target.turnId ?? item.taskId}</code></p></details>
-   </li>)}
-   {data?.requests.filter(item => item.status !== 'pending').map(item => <li key={item.id}><strong>{item.title}</strong><p>{item.status}</p></li>)}
-   {data?.messages.filter(item => item.role === 'system').slice().reverse().map(item => <li key={item.id}><strong>{item.text}</strong><p><time dateTime={item.createdAt}>{date(item.createdAt)}</time></p></li>)}
-  </ul>
- </>;
-}
-
-function decisionAttemptLabel(item: DecisionAttempt) {
- if (item.outcome === 'unknown') return 'Decision Unconfirmed';
- if (item.outcome === 'refused') return 'Decision Not Recorded';
- return item.choice === 'accept' ? 'Acceptance Decision' : item.choice === 'reject' ? 'Review Rejected' : item.choice === 'defer' ? 'Review Deferred' : 'Review Resumed';
-}
-
-function LogDisclosure(props: React.ComponentProps<typeof TaskView>) {
- const [open,setOpen] = useState(false);
- return <details className="console-disclosure" onToggle={event => setOpen(event.currentTarget.open)}><summary>Execution Log</summary>{open && <TaskView {...props}/>}</details>;
 }

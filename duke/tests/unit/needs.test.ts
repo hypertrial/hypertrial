@@ -77,11 +77,11 @@ describe('deriveNeeds', () => {
       requests: [{ id: 'q1', taskId: 't1', title: 'Allow a command', detail: '', status: 'pending', kind: 'command' }, { id: 'q2', taskId: 't1', title: 'Old', detail: '', status: 'approved', kind: 'command' }],
     };
     expect(deriveNeeds(input).items.map(item => [item.kind, item.taskId, item.view, item.action])).toEqual([
-      ['agent-question', 't1', 'operations', 'Answer'],
-      ['task-interrupted', 't2', 'operations', 'Inspect'],
-      ['accept-change', 't4', 'assurance', 'Review'],
-      ['checks-failed', 't3', 'assurance', 'Inspect'],
-      ['checks-failed', 't4', 'assurance', 'Inspect'],
+      ['agent-question', 't1', 'task', 'Answer'],
+      ['task-interrupted', 't2', 'task', 'Inspect'],
+      ['accept-change', 't4', 'task', 'Review'],
+      ['checks-failed', 't3', 'task', 'Inspect'],
+      ['checks-failed', 't4', 'task', 'Inspect'],
     ]);
   });
 
@@ -121,7 +121,7 @@ describe('deriveNeeds', () => {
       ],
     };
     const items = deriveNeeds(input).items;
-    expect(items.filter(item => item.kind === 'decision-unconfirmed').map(item => [item.view, item.step, item.action])).toEqual([['audit', 'rules', 'Check'], ['audit', 'results', 'Check'], ['assurance', undefined, 'Check']]);
+    expect(items.filter(item => item.kind === 'decision-unconfirmed').map(item => [item.view, item.step, item.action])).toEqual([['audit', 'rules', 'Check'], ['audit', 'results', 'Check'], ['task', undefined, 'Check']]);
     expect(items.filter(item => item.kind === 'setup')).toEqual([expect.objectContaining({ id: 'setup:mentat', title: 'Mentat Bridge', action: 'Open Settings' })]);
     expect(items.find(item => item.kind === 'setup')).not.toHaveProperty('projectId');
   });

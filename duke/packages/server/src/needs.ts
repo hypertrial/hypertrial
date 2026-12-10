@@ -20,8 +20,8 @@ export interface NeedsInput {
 const kindOrder: NeedKind[] = ['agent-question', 'decision-unconfirmed', 'task-interrupted', 'audit-stopped', 'approve-scope', 'review-results', 'accept-change', 'approve-rules', 'checks-failed', 'autonomy-blocked', 'blind-test-stopped', 'setup'];
 const unconfirmed: Record<DecisionKind, { view: string; step?: AuditPage; what: string }> = {
   'contract.approval': { view: 'contract', what: 'a rules approval' },
-  'acceptance': { view: 'assurance', what: 'a task acceptance' },
-  'review': { view: 'assurance', what: 'a task review' },
+  'acceptance': { view: 'task', what: 'a task acceptance' },
+  'review': { view: 'task', what: 'a task review' },
   'scope.approval': { view: 'audit', step: 'rules', what: 'a scope approval' },
   'rule.decision': { view: 'audit', step: 'results', what: 'an audit rule decision' },
   'intent.answers': { view: 'audit', step: 'results', what: 'an audit question answer' },
@@ -104,16 +104,16 @@ export function deriveNeeds(input: NeedsInput): NeedsList {
     }
     for (const task of tasks) {
       const { assurance } = task;
-      for (const request of input.requests) if (request.taskId === task.id && request.status === 'pending') items.push({ id: `agent-question:${task.id}:${request.id}`, kind: 'agent-question', projectId: project.id, taskId: task.id, title: `${task.title} is waiting for an answer`, detail: request.title, action: 'Answer', view: 'operations' });
-      if (task.status === 'interrupted' || task.status === 'failed') items.push({ id: `task-interrupted:${task.id}`, kind: 'task-interrupted', projectId: project.id, taskId: task.id, title: `${task.title} stopped`, detail: task.status === 'interrupted' ? 'The task was interrupted before it finished.' : 'The task failed before it finished.', action: 'Inspect', view: 'operations' });
+      for (const request of input.requests) if (request.taskId === task.id && request.status === 'pending') items.push({ id: `agent-question:${task.id}:${request.id}`, kind: 'agent-question', projectId: project.id, taskId: task.id, title: `${task.title} is waiting for an answer`, detail: request.title, action: 'Answer', view: 'task' });
+      if (task.status === 'interrupted' || task.status === 'failed') items.push({ id: `task-interrupted:${task.id}`, kind: 'task-interrupted', projectId: project.id, taskId: task.id, title: `${task.title} stopped`, detail: task.status === 'interrupted' ? 'The task was interrupted before it finished.' : 'The task failed before it finished.', action: 'Inspect', view: 'task' });
       const checks = assurance.claims.flatMap(claim => claim.checks ?? []);
       // Historical evidence describes an earlier candidate, so its failures are not the person's next step.
       if (evidenceFreshness(task) !== 'historical' && (assurance.status === 'fail' || assurance.status === 'incomplete' || checks.some(check => check.status === 'violation' || check.status === 'incomplete'))) {
         const violation = assurance.status === 'fail' || checks.some(check => check.status === 'violation');
-        items.push({ id: `checks-failed:${task.id}`, kind: 'checks-failed', projectId: project.id, taskId: task.id, title: `${task.title} has failed checks`, detail: violation ? 'At least one check reports a violation.' : 'At least one required check is incomplete.', action: 'Inspect', view: 'assurance' });
+        items.push({ id: `checks-failed:${task.id}`, kind: 'checks-failed', projectId: project.id, taskId: task.id, title: `${task.title} has failed checks`, detail: violation ? 'At least one check reports a violation.' : 'At least one required check is incomplete.', action: 'Inspect', view: 'task' });
       }
       // The same gate as the task view's Accept, and no decision on the task may still be unconfirmed.
-      if (canReviewAcceptance(task) && !input.unknownDecisions.some(decision => decision.taskId === task.id)) items.push({ id: `accept-change:${task.id}`, kind: 'accept-change', projectId: project.id, taskId: task.id, title: `${task.title} is ready to accept`, detail: 'Independent checks are complete. Review what they cover before accepting.', action: 'Review', view: 'assurance' });
+      if (canReviewAcceptance(task) && !input.unknownDecisions.some(decision => decision.taskId === task.id)) items.push({ id: `accept-change:${task.id}`, kind: 'accept-change', projectId: project.id, taskId: task.id, title: `${task.title} is ready to accept`, detail: 'Independent checks are complete. Review what they cover before accepting.', action: 'Review', view: 'task' });
     }
   }
   for (const decision of input.unknownDecisions) {

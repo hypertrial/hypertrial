@@ -128,14 +128,12 @@
 .console-list li > a { display: inline-flex; align-items: center; gap: 8px; color: var(--console-accent, var(--blue)); }
 .console-list small, .console-requirement-meta { color: var(--muted); }
 .console-task { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
-.console-task-links { display: flex; gap: 12px; font-size: var(--type-small); }
 .console-requirement-meta { display: flex; gap: 8px 16px; flex-wrap: wrap; font-size: var(--type-small); margin-bottom: 3px; }
-.project-console .embedded-task > .detail-scroll { padding: 0; overflow: visible; }
-.project-console .embedded-task .inspector-facts, .project-console .embedded-task .assurance-summary {
+.project-console .task-page .assurance-summary {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
 }
-.project-console .embedded-task :is(.claim, .compare, .diff) { min-width: 0; overflow-wrap: anywhere; }
-.project-console .embedded-task pre { max-width: 100%; overflow: auto; }
+.project-console .task-page :is(.claim, .compare, .diff) { min-width: 0; overflow-wrap: anywhere; }
+.project-console .task-page pre { max-width: 100%; overflow: auto; }
 .console-disclosure dl, .approval-dialog dl { overflow-wrap: anywhere; }
 
 .contract-matrix {
