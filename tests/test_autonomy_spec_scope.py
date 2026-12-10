@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 
 import pytest
 from fakes import pinned
@@ -1413,3 +1414,13 @@ def test_generation_accepts_inherited_prose_and_structured_source_text(repo, tmp
     expected = [1, 2] if case in {'duplicate', 'source-to-prose'} else [1]
     assert [attempt for kind, attempt, _ in calls if kind == 'generate_spec'] == expected, snapshot
     assert len([payload for kind, _, payload in calls if kind == 'review_spec']) == 2, snapshot
+
+
+@pytest.mark.parametrize('ids, detail', [([], 'lists no requirement_ids'), (['not-a-requirement'], "['not-a-requirement']")])
+def test_a_mapped_surface_with_unknown_requirements_is_named_in_the_error(tmp_path, ids, detail):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    fas = _fas()
+    fas['surfaces'] = [{'path': 'app.py', 'status': 'mapped', 'requirement_ids': ids}]
+    with pytest.raises(ValueError, match='surface references unknown requirements: app.py ' + re.escape(detail)):
+        validate_specification(_write_fas(tmp_path, fas))

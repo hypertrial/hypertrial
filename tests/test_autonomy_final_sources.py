@@ -311,7 +311,7 @@ def test_final_source_findings_fail_closed(fault):
         result['summary'] = 'unstructured acceptance'
     else:
         del result['findings']
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"exceed 4096 bytes \(\d+\)" if fault == 'oversized' else None):
         validate_findings(result)
 
 

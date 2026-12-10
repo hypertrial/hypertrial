@@ -160,8 +160,9 @@ def validate_findings(result: dict) -> dict:
     findings = result.get("findings")
     if not isinstance(summary, str) or not isinstance(findings, list):
         raise ValueError("invalid final source findings")
-    if len(json.dumps({"summary": summary, "findings": findings}, ensure_ascii=True).encode()) > 4096:
-        raise ValueError("final source findings exceed 4096 bytes")
+    size = len(json.dumps({"summary": summary, "findings": findings}, ensure_ascii=True).encode())
+    if size > 4096:
+        raise ValueError(f"final source findings exceed 4096 bytes ({size})")
     try:
         detail = json.loads(summary)
     except (TypeError, ValueError) as exc:
@@ -519,6 +520,8 @@ REVIEW_FINAL_SOURCE_PROMPT = (
     "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
     "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
     "requests there. Defer suspected application defects as unresolved; never weaken intent. "
+    "Keep summary and findings short: together, as JSON, they must fit in 4096 bytes (about 3,500 characters); "
+    "state each finding once, in a sentence or two. "
 )
 REVIEW_SPEC_PROMPT = (
     "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required."

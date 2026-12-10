@@ -159,6 +159,11 @@ scope drafts always use Claude.
   Audit's generator prompt now says to map only `audit_scope.components[].paths` and to leave the notes
   document, `.mentat/workspace.json` and `.mentat/fas.json` unmapped. The rejection names the offending path,
   so retry feedback is actionable. Test: `test_scoped_audit_rejects_new_mapping_outside_scope`.
+- Run 4 (high effort) passed that check but hit two more rules the prompts never stated. Fixed the same way:
+  - "surface references unknown requirements" now names the path and the bad ids. GENERATION_INSTRUCTIONS
+    says a mapped surface lists at least one id of a requirement in the same FAS.
+  - REVIEW_FINAL_SOURCE_PROMPT states the 4096-byte limit on summary plus findings, and the error gives the
+    actual size. Final-source reviews get no retry feedback, so the prompt is the fix.
 - Autonomy sessions on `claude` still record the attested policy's model
   `gpt-6.1-terra` at `high` (`autonomy_policy` schema 4 and
   `autonomy_config.validate_config`, which `check_policy` compares). The real
