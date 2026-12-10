@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anthropic
 import httpx2
@@ -34,7 +34,8 @@ from .pricing import claude_units
 MODEL = "claude-haiku-5-5"
 _BASE_URL = "https://api.anthropic.com"  # tests monkeypatch this, as claims_notion.API is patched
 MAX_TOKENS = 128000  # the model's maximum output, thinking included; 64000 ran out during thinking in a live audit
-EFFORTS = ("high", "xhigh")  # Owner 2026-12-10: audits and checks run at high, everything else at xhigh
+Effort = Literal["high", "xhigh"]
+EFFORTS: tuple[Effort, ...] = ("high", "xhigh")  # Owner 2026-12-10: audits and checks run at high, everything else at xhigh
 _MAX_ATTEMPTS = 4  # as ResponsesAgent: only 429, 529, 5xx and connection errors retry; billing and other 4xx do not
 _RETRY_AFTER_LIMIT = 60.0
 _ANT_TIMEOUT_SECONDS = 30
@@ -189,10 +190,10 @@ class _Unmetered(ValueError):
 
 
 class ClaudeAgent:
-    def __init__(self, effort: str = "xhigh") -> None:
+    def __init__(self, effort: Effort = "xhigh") -> None:
         if effort not in EFFORTS:
             raise ValueError(f"unsupported Claude effort: {effort}")
-        self.effort = effort
+        self.effort: Effort = effort
         self._lock = threading.Lock()
         self._streams: set[MessageStream] = set()
         # shortcut: the flag is never cleared, so a reused agent stays cancelled; clear it per run if agents are reused.
