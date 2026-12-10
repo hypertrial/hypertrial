@@ -101,8 +101,9 @@
 }
 .audit-steps a { display: block; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); text-decoration: none; }
 .audit-steps [data-state=done] a { color: var(--text); }
-.audit-steps [data-state=done] a::before { content: "✓ "; }
-.audit-steps a[aria-current=step] { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
+.audit-steps [data-state=done] a::before { content: "✓ " / "Done: "; }
+.audit-steps [data-state=current] a { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
+.audit-steps a.selected { background: var(--soft); color: var(--text); font-weight: 650; }
 .console-more {
   display: flex;
   flex-wrap: wrap;
@@ -113,6 +114,7 @@
 }
 .console-more a { color: var(--console-accent, var(--blue)); }
 .console-content { padding-block: 16px 40px; min-width: 0; }
+.console-content > nav[aria-label="Audit steps"] { margin-bottom: 28px; }
 .console-view-header { margin-bottom: 12px; }
 .console-view-header h1 { margin: 0; font-size: var(--type-heading); }
 .console-task-picker { margin: 0; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
@@ -126,14 +128,12 @@
 .console-list li > a { display: inline-flex; align-items: center; gap: 8px; color: var(--console-accent, var(--blue)); }
 .console-list small, .console-requirement-meta { color: var(--muted); }
 .console-task { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
-.console-task-links { display: flex; gap: 12px; font-size: var(--type-small); }
 .console-requirement-meta { display: flex; gap: 8px 16px; flex-wrap: wrap; font-size: var(--type-small); margin-bottom: 3px; }
-.project-console .embedded-task > .detail-scroll { padding: 0; overflow: visible; }
-.project-console .embedded-task .inspector-facts, .project-console .embedded-task .assurance-summary {
+.project-console .task-page .assurance-summary {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
 }
-.project-console .embedded-task :is(.claim, .compare, .diff) { min-width: 0; overflow-wrap: anywhere; }
-.project-console .embedded-task pre { max-width: 100%; overflow: auto; }
+.project-console .task-page :is(.claim, .compare, .diff) { min-width: 0; overflow-wrap: anywhere; }
+.project-console .task-page pre { max-width: 100%; overflow: auto; }
 .console-disclosure dl, .approval-dialog dl { overflow-wrap: anywhere; }
 
 .contract-matrix {

@@ -25,5 +25,5 @@ export const getState = (signal?: AbortSignal, priority?: {projectId?:string;tas
 export const getTask = (id: string, view: 'summary' | 'history' = 'summary') => request<TaskDetail>(`/tasks/${encodeURIComponent(id)}?view=${view}`);
 export const getTaskLog = (id: string, before?: string) => request<TaskLogPage>(`/tasks/${encodeURIComponent(id)}/log${before ? `?before=${encodeURIComponent(before)}` : ''}`);
 export const getTaskChanges = (id: string, revision?: string) => request<TaskChanges>(`/tasks/${encodeURIComponent(id)}/changes${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`);
-export const post = <T = unknown>(path: string, body?: unknown) => request<T>(path, { method: 'POST', ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+export const post = <T = unknown>(path: string, body?: unknown, options: RequestInit = {}) => request<T>(path, { method: 'POST', ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...options });
 export const patch = <T = unknown>(path: string, body: unknown) => request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });

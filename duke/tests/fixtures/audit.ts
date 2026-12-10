@@ -125,6 +125,10 @@ export interface AuditMock {
   campaign: Json;
   // Results that differ from `result`, by audit ID.
   results: Record<string, Json>;
+  // The needs list: its audit steps name the step each project's audit is on.
+  needs: Json;
+  // Marks the state as observed, so the UI is read-only while the events stream is not connected.
+  observed: boolean;
   // Run Again responses that fail, in order, before one succeeds.
   againFailures: { status: number; error: string }[];
   startUnavailable: boolean;
@@ -141,7 +145,7 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
   const mock: AuditMock = {
     theme: 'light', workspace: ex.workspaceRecord, creating: null, receipts: {}, scope: needsApproval(), scopeSaved: ex.scopeSaved,
     reviewExpiresAt: '2099-01-01T00:00:00+00:00', review: { dryRun: dryRunRecord, fas: fasRecord }, startAs: ex.auditQueuedPosition, audits: [], result: ex.auditResult, pending: {}, bodies: [],
-    apiKey: { set: false, last4: null }, claude: claudeSignedIn, queue: [], logs: {}, campaign: ex.campaignEmpty, results: {}, againFailures: [], startUnavailable: false, down: false,
+    apiKey: { set: false, last4: null }, claude: claudeSignedIn, queue: [], logs: {}, campaign: ex.campaignEmpty, results: {}, needs: needsEmpty, observed: false, againFailures: [], startUnavailable: false, down: false,
     emit: async (...frames) => {
       const stream = await held();
       await stream.fulfill({ status: 200, contentType: 'text/event-stream', body: frames.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('') });
@@ -166,10 +170,10 @@ export async function mockAudit(page: Page, patch: Partial<AuditMock> = {}): Pro
       mock.stream = route;
       return;
     }
-    if (path === '/needs') return route.fulfill({ json: needsEmpty });
+    if (path === '/needs') return route.fulfill({ json: mock.needs });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], settings: { ...snapshot.settings, theme: mock.theme } } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [project], tasks: [], settings: { ...snapshot.settings, theme: mock.theme }, ...(mock.observed && { observation: { generation: 'audit-test', observedAt: '2026-01-01T00:00:00+00:00' } }) } });
     if (path === `/projects/${project.id}/workspace`) {
       if (method === 'POST') {
         mock.creating = { operationId };
@@ -315,4 +319,11 @@ export async function tabTo(page: Page, target: Locator) {
     await page.keyboard.press('Tab');
   }
   await expect(target).toBeFocused();
+}
+
+// Opens a closed disclosure by its summary, unless it is already open, so its content can be read and used.
+export async function openDisclosure(summary: Locator) {
+  const details = summary.locator('xpath=..');
+  if (!(await details.evaluate(element => (element as HTMLDetailsElement).open))) await summary.click();
+  await expect(details).toHaveJSProperty('open', true);
 }

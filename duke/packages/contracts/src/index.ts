@@ -583,8 +583,10 @@ export function validateBridgeResult(method: string, value: unknown): any {
 export type NeedKind = 'agent-question' | 'accept-change' | 'checks-failed' | 'task-interrupted' | 'approve-rules' | 'approve-scope' | 'review-results' | 'audit-stopped' | 'autonomy-blocked' | 'blind-test-stopped' | 'decision-unconfirmed' | 'setup';
 // Where a project's audit stands. 'running' covers a queued or active audit.
 export type AuditStep = 'copy' | 'rules' | 'trial-run' | 'approve' | 'run' | 'running' | 'results' | 'done';
-// `view` is the project view that handles the item (omitted for setup, which opens Settings). `action` is the button label.
-export interface NeedItem { id: string; kind: NeedKind; projectId?: string; taskId?: string; title: string; detail: string; action: string; view?: string }
+// The Audit page's steps, as the `step` query parameter names them.
+export type AuditPage = 'copy' | 'rules' | 'run' | 'results';
+// `view` is the project view that handles the item (omitted for setup, which opens Settings). `step` is the Audit page step for audit items. `action` is the button label.
+export interface NeedItem { id: string; kind: NeedKind; projectId?: string; taskId?: string; title: string; detail: string; action: string; view?: string; step?: AuditPage }
 // `items` are ordered most consequential first. `audit` is keyed by project ID; a project whose audit state could not be read is absent.
 // `unavailable` lists the project IDs where any read failed or timed out, so their state is unknown rather than clear.
 export interface NeedsList { items: NeedItem[]; audit: Record<string, AuditStep>; unavailable: string[] }

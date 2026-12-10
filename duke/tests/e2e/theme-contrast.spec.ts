@@ -46,15 +46,17 @@ for (const { theme, scheme } of [
       if (path.endsWith('/tasks/t')) return route.fulfill({ json: detail });
       return route.fulfill({ status: 404, json: { error: 'Unexpected request' } });
     });
-    await page.goto('/projects/p?view=operations&task=t');
+    await page.goto('/projects/p?view=task&task=t');
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.locator('.task-page > details > summary').click();
     await page.getByText('Execution Log', { exact: true }).click();
     await expect(page.locator('.message-body')).toBeVisible();
     const messageContrast = await contrast(page.locator('.message-body'));
     expect(messageContrast.ratio, `message: ${JSON.stringify(messageContrast)}`).toBeGreaterThanOrEqual(4.5);
-    await page.goto('/projects/p?view=assurance&task=t');
+    await page.goto('/projects/p?view=task&task=t');
+    await page.locator('#task-checks > details > summary').click();
     const checks: [string, Locator][] = [
-      ['view heading', page.getByRole('heading', { name: 'Assurance', exact: true })],
+      ['view heading', page.getByRole('heading', { name: 'Review candidate', exact: true })],
       ['verification status', page.locator('.assurance-summary .status-fail')],
       ['freshness', page.locator('.assurance-summary strong').filter({ hasText: 'historical' })],
       ['qualification', page.locator('.assurance-summary strong').filter({ hasText: 'qualified' })],

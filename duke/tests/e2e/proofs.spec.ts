@@ -104,9 +104,9 @@ test('the prepare form names what is missing before a campaign can be prepared',
 test('an unapproved contract blocks preparing a campaign and links to its review', async ({ page }) => {
   await mockProofs(page, { project: projectWith('needs-approval') });
   await openProofs(page);
-  const notice = proofs(page).locator('.notice', { hasText: 'Contract Not Approved' });
-  await expect(notice.getByRole('link', { name: 'Review Contract', exact: true })).toHaveAttribute('href', `/projects/${projectId}?view=contract`);
-  await expect(proofs(page).getByText('Approve the contract before preparing proofs.', { exact: true })).toBeVisible();
+  const notice = proofs(page).locator('.notice', { hasText: 'Project Rules Not Approved' });
+  await expect(notice.getByRole('link', { name: 'Review Project Rules', exact: true })).toHaveAttribute('href', `/projects/${projectId}?view=rules`);
+  await expect(proofs(page).getByText('Approve the project rules before preparing proofs.', { exact: true })).toBeVisible();
   await expect(button(page, 'Prepare Campaign')).toBeDisabled();
 });
 
@@ -192,7 +192,7 @@ test('a running check can be canceled, and the campaign keeps its last result', 
 
 test('Verify Candidate sends only the proof campaigns that are checked', async ({ page }) => {
   const mock = await mockProofs(page);
-  await page.goto(`/projects/${projectId}?view=assurance&task=t1`);
+  await page.goto(`/projects/${projectId}?view=task&task=t1`);
   const picker = page.getByRole('group', { name: 'Proof Campaigns', exact: true });
   const checkbox = picker.getByRole('checkbox');
   await expect(checkbox).toHaveCount(1);

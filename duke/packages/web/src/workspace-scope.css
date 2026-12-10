@@ -33,3 +33,4 @@
 @media (max-width: 720px) {
   .scope-grid { grid-template-columns: minmax(0, 1fr); }
 }
+.scope-view .status { text-transform: none; }

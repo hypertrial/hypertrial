@@ -38,11 +38,12 @@ test('compact task view keeps the controls and the log reachable with long names
   await page.route('**/api/v1/tasks/t1/log', route => route.fulfill({ json: {
     messages: Array.from({ length: 30 }, (_, i) => ({ ...detail.messages[0], id: `m${i}`, text: `Log entry ${i}` })), nextBefore: null,
   } }));
-  await page.goto('/projects/p1?view=operations&task=t1');
-  await expect(page.getByRole('heading', { name: 'Operations', exact: true })).toBeVisible();
+  await page.goto('/projects/p1?view=task&task=t1');
+  await expect(page.getByRole('heading', { level: 1, name: longTitle, exact: true })).toBeVisible();
   const controls = page.getByRole('button', { name: 'Start Follow-Up' });
   await expect(controls).toBeVisible();
   expect((await controls.boundingBox())!.width).toBeGreaterThan(100);
+  await page.locator('.task-page > details > summary').click();
   await page.getByText('Execution Log', { exact: true }).click();
   const last = page.getByText('Log entry 29', { exact: true });
   await last.scrollIntoViewIfNeeded();
@@ -55,8 +56,8 @@ test('contract conditions adapt to the project pane at tablet width', async ({ p
   await mock(page, { ...snapshot, projects: [{ ...project, contract: { ...project.contract, digest: 'project-digest', claims: [
     { id: 'c1', statement: 'The result stays within the permitted bounds.', assumptions: ['The input is within the permitted bounds.'], plannedChecks: ['behavior'] },
   ] } }] });
-  await page.goto('/projects/p1?view=contract');
-  await page.getByText('Claim 1', { exact: true }).click();
+  await page.goto('/projects/p1?view=rules');
+  await page.getByText('Rule 1', { exact: true }).click();
   const condition = page.getByText('Condition 1.1', { exact: true }).locator('..');
   await expect(condition).toContainText('The input is within the permitted bounds.');
   const matrix = page.locator('.contract-matrix');
@@ -64,7 +65,7 @@ test('contract conditions adapt to the project pane at tablet width', async ({ p
   const boxes = await cells.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()));
   expect(boxes.length).toBeGreaterThanOrEqual(2);
   expect(boxes[1].top).toBeGreaterThanOrEqual(boxes[0].bottom - 1);
-  await page.getByText('Exact Scope', { exact: true }).click();
+  await page.locator('section.console-content > details > summary', { hasText: 'Details' }).click();
   await expect(page.getByText(base, { exact: true })).toBeVisible();
   await expect(page.getByText('project-digest', { exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(780);

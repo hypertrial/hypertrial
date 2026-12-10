@@ -239,7 +239,7 @@ test('Export Evidence with a violation still offers the download, and names each
 
 test('import, start, cancel and export complete with only Tab, Enter and Space', async ({ page }) => {
   const mock = await mockCohort(page, { cohorts: {} });
-  await page.goto('/projects/p1?view=scope');
+  await page.goto('/projects/p1?view=audit&step=rules');
   await page.goto(cohortRoute);
   await tabTo(page, page.getByLabel('Cohort Folder'));
   await page.keyboard.type(folder);

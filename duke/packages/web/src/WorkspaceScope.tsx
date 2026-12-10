@@ -1,16 +1,14 @@
-// Wiring for T11 (ProjectPanel views array, ahead of 'operations'):
-//   ['workspace', 'Workspace', FolderGit2] -> <WorkspaceView project={project}/>
-//   ['scope', 'Scope', ListTree]           -> <ScopeView project={project} onReviewScope={openScopeReview}/>
-// onReviewScope opens the Gate A dialog ("Approve Audit Scope") for the saved scope. Both views render inside the console content, so they add no h1.
-// ScopeSections follows h1-spec §1.5 order: Draft, Form with Requirements, Changes, Dry Run, then Status with Review Scope.
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+// The Private Copy and Rules steps of the Audit page. WorkspaceView creates the copy; ScopeView drafts, edits, trial-runs and approves the rules.
+// onReviewScope opens the Gate A dialog ("Approve Scope") for the saved rules. Both views render inside the Audit page, so they add no h1.
+// The Rules step shows one status line with one primary action, then the rules, the changes since approval, and disclosures for editing and details.
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import type { DryRunRecord, NextAction, OperationReceipt, Project, ScopeForm, ScopeManifest, ScopeObligation, ScopeRequirement, ScopeSaveResult, ScopeSnapshot, WorkspaceRecord, WorkspaceTemplate } from '@hypertrial/contracts';
+import type { DryRunRecord, NextAction, OperationReceipt, Project, ScopeComponent, ScopeForm, ScopeManifest, ScopeObligation, ScopeRequirement, ScopeSaveResult, ScopeSnapshot, WorkspaceRecord, WorkspaceTemplate } from '@hypertrial/contracts';
 import { post, request } from './api';
-import { ChangesPanel, DraftPanel, DryRunPanel } from './ScopeAssist';
+import { ChangeList, ChangeTable, DraftPanel, Failure, TrialDetails, Verdict, type Tone } from './ScopeAssist';
 import { RequirementsEditor } from './RequirementsEditor';
-import { Empty, ErrorNotice, short } from './ui';
+import { Dialog, Empty, ErrorNotice, short } from './ui';
 import './workspace-scope.css';
 
 type ProjectWorkspace = { workspace: WorkspaceRecord | null; creating: { operationId: string } | null };
@@ -41,7 +39,7 @@ function useProjectWorkspace(project: Project) {
   return useQuery({ queryKey: ['project-workspace', project.id], queryFn: () => request<ProjectWorkspace>(`/projects/${encodeURIComponent(project.id)}/workspace`), retry: false });
 }
 
-// Mentat runs the copy, the draft and the dry run as operations, so each is polled every 2 s until it settles.
+// Mentat runs the copy, the draft and the trial run as operations, so each is polled every 2 s until it settles.
 // A receipt of another kind is not the operation the view asked for, so polling stops on it.
 function useOperation(operationId?: string, kind?: string) {
   return useQuery({
@@ -62,12 +60,31 @@ function runState(query: { data?: ReceiptWithNext; isError: boolean; error: unkn
   return { running, failure: query.isError ? query.error : outcome ? (outcome.error ?? fallback) : undefined, next: outcome?.next };
 }
 
-// A Dry Run counts only for the subject the scope is reviewed against, so an edit after it makes it stale.
+// A trial run counts only for the subject the scope is reviewed against, so an edit after it makes it stale.
 function currentDryRun(scope: ScopeState): DryRunRecord | undefined {
   return scope.dryRun.status === 'done' && scope.dryRun.record.subjectDigest === scope.approval.subjectDigest ? scope.dryRun.record : undefined;
 }
 
-export function WorkspaceView({ project }: { project: Project }) {
+// What the current trial run says about one rule: every check it runs must pass for the rule to pass.
+function ruleOutcome(rule: ScopeObligation, trial?: DryRunRecord): [Tone, string] {
+  if (!trial) return ['', 'Not tried yet'];
+  const statuses = rule.checks.map(argv => trial.checks.find(check => JSON.stringify(check.command) === JSON.stringify(argv))?.status);
+  if (!statuses.length) return ['', 'No check to run'];
+  if (statuses.includes(undefined)) return ['', 'Not tried yet'];
+  if (statuses.includes('incomplete')) return ['incomplete', 'Check could not run'];
+  if (statuses.includes('failed')) return ['fail', 'Check fails on current code'];
+  return ['pass', 'Check passes on current code'];
+}
+
+// The components a rule covers, named with their paths in plain text.
+function coverage(rule: ScopeObligation, components: ScopeComponent[]) {
+  return rule.components.map(id => {
+    const component = components.find(item => item.id === id);
+    return component ? `${id} (${component.paths.join(', ')})` : id;
+  }).join('; ');
+}
+
+export function WorkspaceView({ project, readOnly }: { project: Project; readOnly: boolean }) {
   const client = useQueryClient();
   const workspace = useProjectWorkspace(project);
   const [template, setTemplate] = useState<WorkspaceTemplate>('rust');
@@ -93,28 +110,31 @@ export function WorkspaceView({ project }: { project: Project }) {
   };
   if (workspace.isError) return <>
     <ErrorNotice error={workspace.error}/>
-    <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Workspace</button>
+    <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Private Copy</button>
   </>;
-  if (!workspace.data) return <p className="page-description">Checking the Audit Copy…</p>;
+  if (!workspace.data) return <p className="page-description">Checking the Private Copy…</p>;
   const record = workspace.data.workspace;
   if (record) return <div className="workspace-view">
-    <dl className="review-scope workspace-facts">
-      <div><dt>Copy Path</dt><dd><code>{record.copy}</code></dd></div>
-      <div><dt>Branch</dt><dd><code>{record.branch}</code></dd></div>
-      <div><dt>Source Head</dt><dd><code title={record.sourceHead}>{short(record.sourceHead)}</code></dd></div>
-      <div><dt>Image ID</dt><dd><code>{record.imageId}</code></dd></div>
-    </dl>
-    <p>Next: <Link to={`/projects/${encodeURIComponent(project.id)}?view=scope`}>Define the Scope</Link></p>
+    <p role="status">The Private Copy is ready.</p>
+    <p><Link className="button primary" to={`/projects/${encodeURIComponent(project.id)}?view=audit&step=rules`}>Continue to Rules</Link></p>
+    <details className="console-disclosure"><summary>Details</summary>
+      <dl className="review-scope workspace-facts">
+        <div><dt>Copy Path</dt><dd><code>{record.copy}</code></dd></div>
+        <div><dt>Branch</dt><dd><code>{record.branch}</code></dd></div>
+        <div><dt>Source Head</dt><dd><code title={record.sourceHead}>{short(record.sourceHead)}</code></dd></div>
+        <div><dt>Image ID</dt><dd><code>{record.imageId}</code></dd></div>
+      </dl>
+    </details>
   </div>;
-  if (pending) return <p role="status">Creating Audit Copy… Building the runner image can take several minutes.</p>;
+  if (pending) return <p role="status">Creating Private Copy… Building the runner image can take several minutes.</p>;
   const next = (outcome as ReceiptWithNext | undefined)?.next;
   const notice = startError ?? (receipt.isError ? receipt.error : undefined);
   return <div className="workspace-view">
-    <p className="page-description">Mentat clones this repository into a private copy. The original is never written.</p>
+    <p className="page-description">Mentat clones this repository into the Private Copy. The original is never written.</p>
     {outcome && <>
-      <ErrorNotice error={outcome.error ?? 'Mentat did not create the Audit Copy.'}/>
+      <ErrorNotice error={outcome.error ?? 'Mentat did not create the Private Copy.'}/>
       {next && next !== 'none' && <p><Link className="text-button" to="/settings">Open Settings</Link></p>}
-      <p>Fix the reported error, then select Create Audit Copy again.</p>
+      <p>Fix the reported error, then select Create Private Copy again.</p>
     </>}
     <ErrorNotice error={notice}/>
     <div className="section-actions">
@@ -123,50 +143,32 @@ export function WorkspaceView({ project }: { project: Project }) {
           {Object.entries(templates).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
-      <button className="button primary" disabled={starting} onClick={() => void create()}>Create Audit Copy</button>
+      <button className="button primary" disabled={starting || readOnly} onClick={() => void create()}>Create Private Copy</button>
     </div>
   </div>;
 }
 
-export function ScopeView({ project, onReviewScope }: { project: Project; onReviewScope: () => void }) {
+export function ScopeView({ project, readOnly, onReviewScope }: { project: Project; readOnly: boolean; onReviewScope: () => void }) {
   const workspace = useProjectWorkspace(project);
   if (workspace.isError) return <>
     <ErrorNotice error={workspace.error}/>
-    <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Workspace</button>
+    <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Private Copy</button>
   </>;
-  if (!workspace.data) return <p className="page-description">Checking the Audit Copy…</p>;
+  if (!workspace.data) return <p className="page-description">Checking the Private Copy…</p>;
   const record = workspace.data.workspace;
-  if (!record) return <Empty title="No Audit Copy Yet">{workspace.data.creating ? 'The Audit Copy is still being created. Define its scope once it is ready.' : 'Create an Audit Copy in Workspace, then define its scope here.'}</Empty>;
-  return <ScopeEditor key={record.workspaceId} workspaceId={record.workspaceId} onReviewScope={onReviewScope}/>;
+  if (!record) return <Empty title="No Private Copy Yet">{workspace.data.creating ? 'The Private Copy is still being created. Write its rules once it is ready.' : <>Create one on <Link to={`/projects/${encodeURIComponent(project.id)}?view=audit&step=copy`}>Private Copy</Link> first, then write its rules here.</>}</Empty>;
+  return <ScopeEditor key={record.workspaceId} projectId={project.id} workspaceId={record.workspaceId} readOnly={readOnly} onReviewScope={onReviewScope}/>;
 }
 
-function ScopeEditor({ workspaceId, onReviewScope }: { workspaceId: string; onReviewScope: () => void }) {
+function ScopeEditor({ projectId, workspaceId, readOnly, onReviewScope }: { projectId: string; workspaceId: string; readOnly: boolean; onReviewScope: () => void }) {
   const scopeQuery = useQuery({ queryKey: ['workspace-scope', workspaceId], queryFn: () => request<ScopeState>(`/workspaces/${encodeURIComponent(workspaceId)}/scope`), retry: false });
   const scope = scopeQuery.data;
   return <>
     <ErrorNotice error={scopeQuery.error}/>
-    {scope ? <ScopeSections workspaceId={workspaceId} scope={scope} onReviewScope={onReviewScope}/>
-    : scopeQuery.isError ? <button className="button secondary" onClick={() => void scopeQuery.refetch()}>Retry Loading Scope</button>
-    : <p className="page-description">Loading the scope…</p>}
+    {scope ? <ScopeSections projectId={projectId} workspaceId={workspaceId} scope={scope} readOnly={readOnly} onReviewScope={onReviewScope}/>
+    : scopeQuery.isError ? <button className="button secondary" onClick={() => void scopeQuery.refetch()}>Retry Loading Rules</button>
+    : <p className="page-description">Loading the rules…</p>}
   </>;
-}
-
-function ScopeStatus({ scope, onReviewScope }: { scope: ScopeState; onReviewScope: () => void }) {
-  if (scope.status === 'empty') return <div className="scope-status"><p>Save the scope to unlock the Dry Run and Review Scope.</p></div>;
-  if (scope.status === 'stale') return <div className="scope-status" role="status"><p>The copy changed since this scope was saved. Save the scope again.</p></div>;
-  if (scope.approval.status === 'approved') return <div className="scope-status" role="status"><p>Scope Approved · Next: Start the Audit</p></div>;
-  if (scope.approval.status === 'needs-approval') {
-    // An earlier Dry Run does not count while a new one runs, since its result may change.
-    const reviewable = !scope.running.dryRun && !!currentDryRun(scope);
-    const reason = reviewable ? undefined : scope.running.dryRun ? 'Wait for the Dry Run to finish before review.' : 'Run the Dry Run before Review.';
-    return <div className="scope-status" role="status">
-      <p>Review the saved scope before the audit starts.</p>
-      {scope.unknownDecision && <p>A scope decision has an unknown outcome. Check it before reviewing the scope again.</p>}
-      {reason && <p className="scope-hint">{reason}</p>}
-      <button className="button primary" disabled={!reviewable || !!scope.unknownDecision} onClick={onReviewScope}>Review Scope</button>
-    </div>;
-  }
-  return <div className="scope-status" role="status"><p>Approval is unavailable for this scope{scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the scope again.</p></div>;
 }
 
 interface ObligationDraft { id: string; requirementId: string; statement: string; source: string; components: string; dependsOn: string; assumptions: string[]; checks: string[]; witness: string; exitCode: string; stdoutLine: string }
@@ -239,10 +241,12 @@ function payloadFrom(draft: ScopeFormDraft): { body: ScopeBody } | { errors: str
   return { body: { summary: draft.summary.trim(), plan, manifest: { version: 1, notes_path: `openspec/specs/${draft.capability.trim()}/spec.md`, components, obligations }, requirements: draft.requirements } };
 }
 
-function ScopeSections({ workspaceId, scope, onReviewScope }: { workspaceId: string; scope: ScopeState; onReviewScope: () => void }) {
+function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope }: { projectId: string; workspaceId: string; scope: ScopeState; readOnly: boolean; onReviewScope: () => void }) {
   const client = useQueryClient();
   // Mounted once per copy: later refetches keep the form the user is editing.
   const [draft, setDraft] = useState(() => initialDraft(scope));
+  // The form as last saved, so the status can tell when the form has edits Mentat does not have yet.
+  const [savedForm, setSavedForm] = useState(() => JSON.stringify(payloadFrom(initialDraft(scope))));
   const [pasted, setPasted] = useState('');
   const [errors, setErrors] = useState<string[]>([]);
   const [failure, setFailure] = useState<unknown>();
@@ -255,14 +259,19 @@ function ScopeSections({ workspaceId, scope, onReviewScope }: { workspaceId: str
   const dryRunId = scope.running.dryRun ?? started.dryRun;
   const draftQuery = useOperation(draftId, 'scope.draft');
   const dryRunQuery = useOperation(dryRunId, 'scope.dryRun');
-  const draftRun = runState(draftQuery, draftId, 'scope.draft', 'Mentat did not finish the Scope draft.');
-  const dryRunRun = runState(dryRunQuery, dryRunId, 'scope.dryRun', 'Mentat did not finish the Dry Run.');
-  // Refresh the scope when an operation ends, so its draft or dry run and the running IDs are current.
+  const draftRun = runState(draftQuery, draftId, 'scope.draft', 'Mentat did not finish drafting the rules.');
+  const dryRunRun = runState(dryRunQuery, dryRunId, 'scope.dryRun', 'Mentat did not finish the trial run.');
+  // Refresh the scope when an operation ends, so its draft or trial run and the running IDs are current.
   const draftDone = !!draftQuery.data && !active(draftQuery.data);
   const dryRunDone = !!dryRunQuery.data && !active(dryRunQuery.data);
   useEffect(() => {
     if (draftDone || dryRunDone) void client.invalidateQueries({ queryKey: ['workspace-scope', workspaceId] });
   }, [client, workspaceId, draftDone, dryRunDone]);
+  // Drafting spends model credit, so it asks first.
+  const [confirmDraft, setConfirmDraft] = useState(false);
+  // Stale and unavailable rules send the person to Edit Rules, opened and focused.
+  const editRef = useRef<HTMLDetailsElement>(null);
+  const editRules = () => { if (!editRef.current) return; editRef.current.open = true; editRef.current.scrollIntoView({ block: 'start' }); editRef.current.querySelector('summary')?.focus(); };
   const start = async (kind: 'draft' | 'dryRun', path: string) => {
     setStartFailure(current => ({ ...current, [kind]: undefined }));
     try {
@@ -284,7 +293,7 @@ function ScopeSections({ workspaceId, scope, onReviewScope }: { workspaceId: str
       setErrors(['The pasted text is not an audit scope manifest. It needs notes_path, components and obligations.']);
     }
   };
-  // Fills the form only; nothing is saved until Save Scope.
+  // Fills the form only; nothing is saved until Save Rules.
   const loadDraft = (form: ScopeForm) => {
     setDraft({ summary: form.summary, plan: planText(form.plan), requirements: form.requirements, ...manifestDraft(form.manifest) });
     setErrors([]);
@@ -303,104 +312,207 @@ function ScopeSections({ workspaceId, scope, onReviewScope }: { workspaceId: str
       if (result.status === 'invalid') setErrors(result.errors);
       else {
         setSaved(result);
+        setSavedForm(JSON.stringify(built));
         await client.invalidateQueries({ queryKey: ['workspace-scope', workspaceId] });
       }
     } catch (error) { setFailure(error); }
     finally { setSaving(false); }
   };
+  const edited = JSON.stringify(payloadFrom(draft)) !== savedForm;
   const planKeys = lines(draft.plan).flatMap(({ text }) => { const argv = parseArgv(text); return argv ? [JSON.stringify(argv)] : []; });
   const componentPaths = lines(draft.components).flatMap(({ text }) => { const colon = text.indexOf(':'); return colon < 0 ? [] : list(text.slice(colon + 1)); });
   // Obligation records are seeded as functional, so they cover that area; owner requirements cover their own.
   const covered = new Set<string>([...(draft.obligations.length ? ['functional'] : []), ...draft.requirements.map(item => item.area)]);
   const unknownAreas = areas.filter(area => !covered.has(area));
-  const dryRun = currentDryRun(scope);
+  const trial = currentDryRun(scope);
+  const trialFailure = startFailure.dryRun ?? dryRunRun.failure;
+  const draftFailure = startFailure.draft ?? draftRun.failure;
+  const approved = scope.approval.status === 'approved';
+  const rules = scope.manifest?.obligations ?? [];
+  const components = scope.manifest?.components ?? [];
+  const couldNotRun = rules.filter(rule => ruleOutcome(rule, trial)[0] === 'incomplete');
+  const passed = trial?.checks.filter(check => check.status === 'passed').length ?? 0;
+  const runTrial = <button className="button primary" disabled={readOnly} onClick={() => void start('dryRun', 'dry-run')}>Run Trial</button>;
+  const editButton = <button className="button secondary" onClick={editRules}>Edit Rules</button>;
+  // One status line and at most one primary action. Earlier states win: the draft, then the saved rules, then the trial run, then approval.
+  let message: ReactNode = null;
+  let action: ReactNode = null;
+  let hint: ReactNode = null;
+  if (draftRun.running) {
+    // The proposal below shows the draft in progress.
+  } else if (scope.status === 'empty') {
+    message = 'No rules yet. Draft them from the Private Copy, or write them in Edit Rules.';
+    action = <button className="button primary" disabled={readOnly} onClick={() => setConfirmDraft(true)}>Draft Rules</button>;
+  }
+  else if (scope.status === 'stale') {
+    message = 'The copy changed since these rules were saved. Save the rules again in Edit Rules.';
+    action = editButton;
+  }
+  else if (approved) {
+    message = 'Scope approved.';
+    action = <Link className="button primary" to={`/projects/${encodeURIComponent(projectId)}?view=audit&step=run`}>Continue to Run Audit</Link>;
+  }
+  else if (dryRunRun.running) message = 'Running the trial… Each check builds in a fresh container.';
+  else if (scope.approval.status === 'unavailable') {
+    message = `Approval is unavailable for these rules${scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the rules again in Edit Rules.`;
+    action = editButton;
+  }
+  else if (!trial) {
+    message = 'Run the trial to see whether each check passes on current code.';
+    action = runTrial;
+  }
+  else if (trial.checks.some(check => check.status === 'incomplete')) {
+    message = couldNotRun.length ? <>
+      <p>Checks could not run for these rules:</p>
+      <ul className="scope-assist-list">{couldNotRun.map(rule => <li key={rule.id}>{rule.statement}</li>)}</ul>
+    </> : 'Some checks could not run. Run the trial again.';
+    // Approval stays open here: the server and the inbox allow it, so the person can decide with the list above in view.
+    action = <>
+      {runTrial}
+      <button className="button secondary" disabled={readOnly || !!scope.unknownDecision} onClick={onReviewScope}>Approve Scope</button>
+    </>;
+  }
+  else {
+    message = scope.unknownDecision ? 'A scope decision has an unknown outcome. Check it before approving again.'
+      : `${passed} of ${trial.checks.length} checks pass on current code. Approve the rules before the audit starts.`;
+    hint = 'On healthy code every check should pass.';
+    action = <>
+      <button className="button primary" disabled={readOnly || !!scope.unknownDecision} onClick={onReviewScope}>Approve Scope</button>
+      <button className="button secondary" disabled={readOnly} onClick={() => void start('dryRun', 'dry-run')}>Run Trial Again</button>
+    </>;
+  }
   return <div className="scope-view">
-    <DraftPanel draft={scope.draft} changes={scope.changes.draft} running={draftRun.running} failure={startFailure.draft ?? draftRun.failure} next={draftRun.next}
-      onDraft={() => void start('draft', 'draft')} onLoad={loadDraft}/>
-    <form className="scope-form" onSubmit={save} aria-busy={saving}>
-      <p className="page-description">Save Scope writes this scope into the audit copy. Review it before the audit starts.</p>
-      <details className="scope-disclosure">
-        <summary>Paste Manifest JSON</summary>
-        <label className="scope-field"><span className="field-label">Manifest JSON</span>
-          <textarea rows={6} value={pasted} onChange={event => setPasted(event.target.value)}/>
-        </label>
-        <div className="section-actions"><button type="button" className="button secondary" onClick={fillFromPaste}>Fill Form from Manifest</button></div>
-      </details>
-      <fieldset disabled={saving}>
-        <div className="scope-grid">
-          <label className="scope-field"><span className="field-label">Summary</span>
-            <input required maxLength={500} value={draft.summary} onChange={event => setDraft({ ...draft, summary: event.target.value })}/>
-          </label>
-          <label className="scope-field"><span className="field-label">Capability</span>
-            <input required value={draft.capability} onChange={event => setDraft({ ...draft, capability: event.target.value })}/>
-            <small className="scope-hint">Writes <code>openspec/specs/{draft.capability.trim() || 'capability'}/spec.md</code>.</small>
-          </label>
-        </div>
-        <label className="scope-field"><span className="field-label">Components</span>
-          <textarea rows={4} value={draft.components} onChange={event => setDraft({ ...draft, components: event.target.value })}/>
-          <small className="scope-hint">One per line: an ID, a colon, then paths separated by commas, such as exchange: src/exchange, src/api</small>
-        </label>
-        <label className="scope-field"><span className="field-label">Check Plan</span>
-          <textarea rows={4} value={draft.plan} onChange={event => setDraft({ ...draft, plan: event.target.value })}/>
-          <small className="scope-hint">One JSON argument list per line, such as ["cargo", "test"]</small>
-        </label>
-        <fieldset className="scope-obligations">
-          <legend>Obligations</legend>
-          {draft.obligations.map((item, index) => {
-            const checkOptions = [...new Set([...planKeys, ...item.checks])];
-            const witnessOptions = [...new Set([...planKeys, ...(item.witness ? [item.witness] : [])])];
-            return <fieldset key={index} className="scope-obligation">
-              <legend>Obligation {index + 1}</legend>
-              <div className="scope-grid">
-                <Field label="ID"><input required value={item.id} onChange={event => patch(index, () => ({ id: event.target.value }))}/></Field>
-                <Field label="Requirement ID (Optional)"><input value={item.requirementId} onChange={event => patch(index, () => ({ requirementId: event.target.value }))}/></Field>
-                <Field label="Source"><input required value={item.source} onChange={event => patch(index, () => ({ source: event.target.value }))}/></Field>
-                <Field label="Components"><input value={item.components} onChange={event => patch(index, () => ({ components: event.target.value }))}/></Field>
-                <Field label="Depends On"><input value={item.dependsOn} onChange={event => patch(index, () => ({ dependsOn: event.target.value }))}/></Field>
-              </div>
-              <Field label="Statement"><textarea required rows={3} value={item.statement} onChange={event => patch(index, () => ({ statement: event.target.value }))}/></Field>
-              <fieldset className="scope-checks">
-                <legend>Checks</legend>
-                {checkOptions.length ? checkOptions.map(key => <label key={key} className="scope-check">
-                  <input type="checkbox" checked={item.checks.includes(key)} onChange={event => patch(index, current => ({ checks: event.target.checked ? [...current.checks, key] : current.checks.filter(check => check !== key) }))}/>
-                  <code>{display(key)}</code>
-                </label>) : <p className="scope-hint">Add checks to the check plan first.</p>}
-              </fieldset>
-              <div className="scope-grid">
-                <Field label="Witness Check"><select value={item.witness} onChange={event => patch(index, () => ({ witness: event.target.value }))}>
-                  <option value="">No Witness</option>
-                  {witnessOptions.map(key => <option key={key} value={key}>{display(key)}</option>)}
-                </select></Field>
-                {item.witness && <>
-                  <Field label="Witness Exit Code"><input type="number" min={1} max={125} required value={item.exitCode} onChange={event => patch(index, () => ({ exitCode: event.target.value }))}/></Field>
-                  <Field label="Witness FAILED Line"><input required value={item.stdoutLine} onChange={event => patch(index, () => ({ stdoutLine: event.target.value }))}/></Field>
-                </>}
-              </div>
-              <div className="section-actions">
-                <button type="button" className="button secondary" aria-label={`Remove Obligation ${index + 1}`} onClick={() => setDraft({ ...draft, obligations: draft.obligations.filter((_, position) => position !== index) })}>Remove Obligation</button>
-              </div>
-            </fieldset>;
-          })}
-          <div className="section-actions">
-            <button type="button" className="button secondary" onClick={() => setDraft({ ...draft, obligations: [...draft.obligations, blankObligation] })}>Add Obligation</button>
+    {(message || action || !!trialFailure || edited) && <div className="scope-status">
+      <Failure error={trialFailure} next={dryRunRun.next}/>
+      {message && <div role="status">{message}</div>}
+      {hint && <p className="scope-hint">{hint}</p>}
+      {edited && !approved && <p className="scope-hint">Unsaved rule edits are not part of this status. Save them in Edit Rules.</p>}
+      {action && <div className="section-actions">{action}</div>}
+    </div>}
+    {confirmDraft && <Dialog title="Draft Rules?" close={() => setConfirmDraft(false)}>
+      <p className="dialog-copy">Mentat’s agent reads the private copy and proposes rules. This spends model credit and usually takes a few minutes. Nothing is saved or approved until you do it.</p>
+      <div className="dialog-actions">
+        <button className="button secondary" data-autofocus onClick={() => setConfirmDraft(false)}>Cancel</button>
+        <button className="button primary" disabled={readOnly} onClick={() => { setConfirmDraft(false); void start('draft', 'draft'); }}>Draft Rules</button>
+      </div>
+    </Dialog>}
+    {rules.length > 0 && <section aria-labelledby="rules-list-title">
+      <h2 id="rules-list-title">Rules</h2>
+      <div className="task-list">{rules.map(rule => {
+        const [tone, label] = ruleOutcome(rule, trial);
+        const covers = coverage(rule, components);
+        return <div className="work-row" key={rule.id}>
+          <div>
+            <strong>{rule.statement}</strong>
+            {covers && <small>Covers {covers}</small>}
           </div>
+          <Verdict tone={tone}>{label}</Verdict>
+        </div>;
+      })}</div>
+    </section>}
+    {scope.changes.approved && scope.changes.approved.length > 0 && <section aria-labelledby="changed-rules-title">
+      <h2 id="changed-rules-title">Changed Since Last Approval</h2>
+      <ChangeList changes={scope.changes.approved}/>
+    </section>}
+    {(scope.draft || draftRun.running || !!draftFailure) && <DraftPanel draft={scope.draft} changes={scope.changes.draft} running={draftRun.running} failure={draftFailure} next={draftRun.next} readOnly={readOnly}
+      onDraft={() => setConfirmDraft(true)} onLoad={loadDraft}/>}
+    <details className="console-disclosure" ref={editRef}>
+      <summary>Edit Rules</summary>
+      {rules.length > 0 && !scope.draft && <div className="section-actions">
+        <button type="button" className="button secondary" disabled={readOnly || draftRun.running} onClick={() => setConfirmDraft(true)}>Draft Rules Again</button>
+      </div>}
+      <form className="scope-form" onSubmit={save} aria-busy={saving}>
+        <p className="page-description">Save Rules writes these rules into the Private Copy. Review them before the audit starts.</p>
+        <details className="scope-disclosure">
+          <summary>Paste Manifest JSON</summary>
+          <label className="scope-field"><span className="field-label">Manifest JSON</span>
+            <textarea rows={6} value={pasted} onChange={event => setPasted(event.target.value)}/>
+          </label>
+          <div className="section-actions"><button type="button" className="button secondary" onClick={fillFromPaste}>Fill Form from Manifest</button></div>
+        </details>
+        <fieldset disabled={saving}>
+          <div className="scope-grid">
+            <label className="scope-field"><span className="field-label">Summary</span>
+              <input required maxLength={500} value={draft.summary} onChange={event => setDraft({ ...draft, summary: event.target.value })}/>
+            </label>
+            <label className="scope-field"><span className="field-label">Capability</span>
+              <input required value={draft.capability} onChange={event => setDraft({ ...draft, capability: event.target.value })}/>
+              <small className="scope-hint">Writes <code>openspec/specs/{draft.capability.trim() || 'capability'}/spec.md</code>.</small>
+            </label>
+          </div>
+          <label className="scope-field"><span className="field-label">Components</span>
+            <textarea rows={4} value={draft.components} onChange={event => setDraft({ ...draft, components: event.target.value })}/>
+            <small className="scope-hint">One per line: an ID, a colon, then paths separated by commas, such as exchange: src/exchange, src/api</small>
+          </label>
+          <label className="scope-field"><span className="field-label">Check Plan</span>
+            <textarea rows={4} value={draft.plan} onChange={event => setDraft({ ...draft, plan: event.target.value })}/>
+            <small className="scope-hint">One JSON argument list per line, such as ["cargo", "test"]</small>
+          </label>
+          <fieldset className="scope-obligations">
+            <legend>Rules</legend>
+            {draft.obligations.map((item, index) => {
+              const checkOptions = [...new Set([...planKeys, ...item.checks])];
+              const witnessOptions = [...new Set([...planKeys, ...(item.witness ? [item.witness] : [])])];
+              return <fieldset key={index} className="scope-obligation">
+                <legend>{`Rule ${index + 1}`}</legend>
+                <div className="scope-grid">
+                  <Field label="ID"><input required value={item.id} onChange={event => patch(index, () => ({ id: event.target.value }))}/></Field>
+                  <Field label="Requirement ID (Optional)"><input value={item.requirementId} onChange={event => patch(index, () => ({ requirementId: event.target.value }))}/></Field>
+                  <Field label="Source"><input required value={item.source} onChange={event => patch(index, () => ({ source: event.target.value }))}/></Field>
+                  <Field label="Components"><input value={item.components} onChange={event => patch(index, () => ({ components: event.target.value }))}/></Field>
+                  <Field label="Depends On"><input value={item.dependsOn} onChange={event => patch(index, () => ({ dependsOn: event.target.value }))}/></Field>
+                </div>
+                <Field label="Statement"><textarea required rows={3} value={item.statement} onChange={event => patch(index, () => ({ statement: event.target.value }))}/></Field>
+                <fieldset className="scope-checks">
+                  <legend>Checks</legend>
+                  {checkOptions.length ? checkOptions.map(key => <label key={key} className="scope-check">
+                    <input type="checkbox" checked={item.checks.includes(key)} onChange={event => patch(index, current => ({ checks: event.target.checked ? [...current.checks, key] : current.checks.filter(check => check !== key) }))}/>
+                    <code>{display(key)}</code>
+                  </label>) : <p className="scope-hint">Add checks to the check plan first.</p>}
+                </fieldset>
+                <div className="scope-grid">
+                  <Field label="Check Shown to Fail"><select value={item.witness} onChange={event => patch(index, () => ({ witness: event.target.value }))}>
+                    <option value="">No Check Shown to Fail</option>
+                    {witnessOptions.map(key => <option key={key} value={key}>{display(key)}</option>)}
+                  </select></Field>
+                  {item.witness && <>
+                    <Field label="Expected Exit Code"><input type="number" min={1} max={125} required value={item.exitCode} onChange={event => patch(index, () => ({ exitCode: event.target.value }))}/></Field>
+                    <Field label="Expected Failure Line"><input required value={item.stdoutLine} onChange={event => patch(index, () => ({ stdoutLine: event.target.value }))}/></Field>
+                  </>}
+                </div>
+                <div className="section-actions">
+                  <button type="button" className="button secondary" aria-label={`Remove Rule ${index + 1}`} onClick={() => setDraft({ ...draft, obligations: draft.obligations.filter((_, position) => position !== index) })}>Remove Rule</button>
+                </div>
+              </fieldset>;
+            })}
+            <div className="section-actions">
+              <button type="button" className="button secondary" onClick={() => setDraft({ ...draft, obligations: [...draft.obligations, blankObligation] })}>Add Rule</button>
+            </div>
+          </fieldset>
+          <RequirementsEditor
+            obligations={draft.obligations.map(item => ({ id: item.id, statement: item.statement }))}
+            requirements={draft.requirements}
+            unknownAreas={unknownAreas}
+            componentPaths={componentPaths}
+            onChange={requirements => setDraft({ ...draft, requirements })}/>
         </fieldset>
-        <RequirementsEditor
-          obligations={draft.obligations.map(item => ({ id: item.id, statement: item.statement }))}
-          requirements={draft.requirements}
-          unknownAreas={unknownAreas}
-          componentPaths={componentPaths}
-          onChange={requirements => setDraft({ ...draft, requirements })}/>
-      </fieldset>
-      {errors.length > 0 && <div role="alert" className="error scope-errors"><p>The scope was not saved.</p><ul>{errors.map((message, index) => <li key={index}>{message}</li>)}</ul></div>}
-      <ErrorNotice error={failure}/>
-      {saved && <p role="status">Saved · <code>{saved.scopeDigest}</code> · {saved.fas.records} requirements seeded across {saved.fas.areas} areas</p>}
-      <div className="section-actions"><button className="button primary" type="submit" disabled={saving}>Save Scope</button></div>
-    </form>
-    <ChangesPanel changes={scope.changes.approved}/>
-    <DryRunPanel scopeStatus={scope.status} approved={scope.approval.status === 'approved'} record={dryRun} running={dryRunRun.running}
-      failure={startFailure.dryRun ?? dryRunRun.failure} next={dryRunRun.next} onRun={() => void start('dryRun', 'dry-run')}/>
-    <ScopeStatus scope={scope} onReviewScope={onReviewScope}/>
+        {errors.length > 0 && <div role="alert" className="error scope-errors"><p>The rules were not saved.</p><ul>{errors.map((message, index) => <li key={index}>{message}</li>)}</ul></div>}
+        <ErrorNotice error={failure}/>
+        {saved && <p role="status">Saved · {saved.fas.records} requirements seeded across {saved.fas.areas} areas</p>}
+        <div className="section-actions"><button className="button primary" type="submit" disabled={saving || readOnly}>Save Rules</button></div>
+      </form>
+    </details>
+    <details className="console-disclosure">
+      <summary>Details</summary>
+      <dl className="review-scope">
+        {scope.scopeDigest && <div><dt>Scope Digest</dt><dd><code>{scope.scopeDigest}</code></dd></div>}
+        {scope.revision && <div><dt>Revision</dt><dd><code>{scope.revision}</code></dd></div>}
+        {scope.approval.subjectDigest && <div><dt>Approved Subject</dt><dd><code>{scope.approval.subjectDigest}</code></dd></div>}
+        {trial && <div><dt>Trial Image</dt><dd><code>{trial.imageId}</code></dd></div>}
+      </dl>
+      {trial && <TrialDetails record={trial}/>}
+      {scope.changes.approved && scope.changes.approved.length > 0 && <ChangeTable label="Changes Since Last Approval" changes={scope.changes.approved}/>}
+    </details>
   </div>;
 }
 

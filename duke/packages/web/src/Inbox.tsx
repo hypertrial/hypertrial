@@ -9,7 +9,7 @@ const working: Task['status'][] = ['queued', 'starting', 'running', 'capturing',
 const kinds: Record<QueueEntry['kind'], string> = { audit: 'Audit', verification: 'Verification', autonomy: 'Autonomy' };
 
 // The home route: what needs the human first, then what Duke is doing without them.
-export default function Inbox({ data, needs, queue, demo, add, newTask, busy, error }: {
+export default function Inbox({ data, needs, queue, demo, add, newTask, busy, error, connected }: {
   data: Snapshot;
   needs: UseQueryResult<NeedsList>;
   queue: QueueEntry[];
@@ -18,7 +18,10 @@ export default function Inbox({ data, needs, queue, demo, add, newTask, busy, er
   newTask: () => void;
   busy: boolean;
   error: unknown;
+  connected: boolean;
 }) {
+  // Same offline rule as ProjectPanel: stale only once a workspace observation exists.
+  const offline = !!data.observation && !connected;
   const items = needs.data?.items ?? [];
   const unavailable = needs.data?.unavailable ?? [];
   const projects = new Map(data.projects.map(project => [project.id, project.name]));
@@ -29,7 +32,7 @@ export default function Inbox({ data, needs, queue, demo, add, newTask, busy, er
   return <section className="page" aria-labelledby="inbox-title">
     <div className="console-view-header">
       <h1 id="inbox-title">{heading}</h1>
-      {data.projects.length > 0 && <button className="button primary" onClick={newTask}>New Task</button>}
+      {data.projects.length > 0 && <button className="button primary" disabled={offline} onClick={newTask}>New Task</button>}
     </div>
     {needs.isPending && <p className="page-description" role="status">Checking…</p>}
     {needs.isSuccess && !items.length && !unavailable.length && <p className="page-description">Nothing is waiting for you right now.</p>}
@@ -40,8 +43,8 @@ export default function Inbox({ data, needs, queue, demo, add, newTask, busy, er
         <strong>No Projects Yet</strong>
         <p>Add a repository or create a demo project to start.</p>
         <div className="section-actions">
-          <button className="button secondary" onClick={add}>Add Repository</button>
-          <button className="button ghost" disabled={busy} onClick={demo}>Create Demo Project</button>
+          <button className="button secondary" disabled={offline} onClick={add}>Add Repository</button>
+          <button className="button ghost" disabled={busy || offline} onClick={demo}>Create Demo Project</button>
         </div>
       </div>
     </div>}
@@ -54,7 +57,7 @@ export default function Inbox({ data, needs, queue, demo, add, newTask, busy, er
             <strong>{item.title}</strong>
             <small>{item.detail}</small>
           </div>
-          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId) : '/settings'} aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
+          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId, false, item.step) : '/settings'} aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
         </div>;
       })}
       {unavailable.map(id => {
