@@ -424,9 +424,11 @@ def test_claude_report_names_its_backend_model_and_cap(project, home, tmp_path, 
     usage = {"input_tokens": 1000, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
     agent = FakeAgent(lambda: {**succeeded(usage), "backend": "claude", "model": "claude-haiku-5-5",
                                "events": [{"type": "message.completed", "usage": usage}]})
-    monkeypatch.setattr(local_command, "ClaudeAgent", lambda: agent)
+    efforts = []
+    monkeypatch.setattr(local_command, "ClaudeAgent", lambda effort: efforts.append(effort) or agent)
 
     assert local_command.run(tmp_path.resolve() / "state", cost_cap=2.0, seconds=1800, backend="claude") == 0
+    assert efforts == ["high"]  # audits and checks run at high effort
 
     report = json.loads((project / ".mentat" / "report.json").read_text())
     assert (report["backend"], report["model"], report["cost"]["cap"]) == ("claude", "claude-haiku-5-5", 2.0)

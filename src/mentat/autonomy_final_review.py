@@ -154,33 +154,6 @@ def batch(plan: dict, obligations: list[dict]) -> dict:
     return {**body, "id": identity(body)}
 
 
-def validate_findings(result: dict) -> dict:
-    """Validate complete source findings without truncating model output."""
-    summary = result.get("summary")
-    findings = result.get("findings")
-    if not isinstance(summary, str) or not isinstance(findings, list):
-        raise ValueError("invalid final source findings")
-    if len(json.dumps({"summary": summary, "findings": findings}, ensure_ascii=True).encode()) > 4096:
-        raise ValueError("final source findings exceed 4096 bytes")
-    try:
-        detail = json.loads(summary)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("invalid final source summary") from exc
-    if (not isinstance(detail, dict) or set(detail) != {"findings", "unresolved_dependencies"}
-            or not isinstance(detail["findings"], str) or not detail["findings"].strip()
-            or not isinstance(detail["unresolved_dependencies"], list)
-            or any(not isinstance(item, str) or not item.strip() for item in detail["unresolved_dependencies"])):
-        raise ValueError("invalid final source summary")
-    if result.get("decision") == "accept" and any(
-        not isinstance(result.get(field), list) or result[field]
-        for field in ("requirements", "claims", "verification_requests", "defects", "changes")
-    ):
-        raise ValueError("accepted final source review has unsupported output fields")
-    if result.get("decision") == "accept" and detail["unresolved_dependencies"]:
-        raise ValueError("accepted final source review has unresolved dependencies")
-    return detail
-
-
 def batch_linked_records(source_batch: dict, inventory_paths: set[str]) -> list[dict]:
     """Select only records directly or transitively linked to batch obligations."""
     obligations = source_batch["obligations"]
@@ -520,7 +493,10 @@ REVIEW_FINAL_SOURCE_PROMPT = (
     "batch-linked requirement, claim, or surface targets explicitly; use an empty array otherwise. "
     "Report all substantive findings in summary and findings. For accept or revise, requirements, claims, "
     "verification_requests, defects and changes must each be empty arrays; do not hide defects or "
-    "requests there. Defer suspected application defects as unresolved; never weaken intent. " + REVISE_NOTE
+    "requests there. Defer suspected application defects as unresolved; never weaken intent. "
+    "Keep summary and findings short: together, serialized as ASCII-escaped JSON, they must fit in 4096 bytes. "
+    "Write plain ASCII (any other character counts 6 bytes, and each quote inside summary counts 2); "
+    "state each finding once, in a sentence or two. " + REVISE_NOTE
 )
 REVIEW_SPEC_PROMPT = (
     "Review this incremental specification draft against the included source and proposal diff. Local citations identify repository paths (optionally with line anchors); HTTP(S) citations are external metadata, not inspected source. The context revision and proposal_head identify the reviewed candidate; observed_source_revision is the generator input and proposal_base is the cumulative review baseline. An observation may cite an ancestor if the relevant file blobs or content and scope remain unchanged through the candidate; flag actual drift and defer when equivalence cannot be established from available evidence. source_changes_since_observation lists changed paths since the generator input when supplied. cited_source_continuity compares the stated path and regular-file mode and blob at the two endpoints and reports ancestry; it does not establish uninterrupted history, semantic correspondence, or review acceptance. cited_content holds the cited file's text and cited_records the cited FAS requirements and claims at the cited revision. Treat unverified and changed entries as gaps requiring independent assessment. Never require a versioned document to cite its own resulting commit hash. Accept a defensible partial draft when omitted surfaces remain explicitly unexamined or gaps; do not require unsupported completeness. Reject fabricated mappings or weakened established requirements. When correspondence_refresh is present, inspect each listed current source file against its mapped FAS records; it changed since the earlier specification checkpoint, so independently reassess that correspondence. Remaining batches and final verification remain required. " + REVISE_NOTE

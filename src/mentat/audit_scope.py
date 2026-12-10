@@ -143,6 +143,8 @@ def load_scope(
         for file in files:
             if safe_relative_path(file) != file or file not in tracked:
                 raise ValueError(f"Audit component path is not a tracked regular file: {file}")
+            if _path_key(file) in _MUTABLE_AUDIT_FILES:
+                raise ValueError(f"Audit component path is mutable Audit state: {file}")
         declared_paths.update(files)
         components[name] = Component(name, files)
 
@@ -161,8 +163,6 @@ def load_scope(
         spec_path = entry["source"]
         if not isinstance(spec_path, str) or spec_path not in declared_paths:
             raise ValueError("obligation source must be a declared component path")
-        if _path_key(spec_path) in _MUTABLE_AUDIT_FILES:
-            raise ValueError("obligation source must be separate from mutable Audit state")
         owners = _unique(_strings(entry["components"], "obligation components"), "obligation components")
         dependencies = _unique(_strings(entry["depends_on"], "depends_on", empty=True), "depends_on")
         if name in obligations or set(owners) - components.keys() or set(dependencies) - obligations.keys():
