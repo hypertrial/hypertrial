@@ -1,12 +1,17 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { dryRunRecord, emptyScope, ex, failedDryRun, tabTo, workspaceId } from '../fixtures/audit';
+import { dryRunRecord, emptyScope, ex, failedDryRun, openDisclosure, tabTo, workspaceId } from '../fixtures/audit';
 import { approvedChanges, approvedWithChanges, draftChanges, draftId, draftedScope, dryRunId, expectLayoutClean, invalidDraft, mockScope, requirement, savedScope, validDraft } from '../fixtures/scope-hardening';
 
+// The Rules step under hardening: drafting, the form, owner requirements, changes since approval and the trial run.
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
-const panel = (page: Page, heading: string) => page.locator('section.scope-panel').filter({ has: page.getByRole('heading', { name: heading, exact: true }) });
+const draftPanel = (page: Page) => page.locator('section.scope-panel').filter({ has: page.getByRole('heading', { name: 'Proposed Rules', exact: true }) });
+const status = (page: Page) => page.getByRole('main').getByRole('status');
+const rulesRoute = '/projects/p1?view=audit&step=rules';
 const scopePath = `/workspaces/${workspaceId}/scope`;
 const draftPath = `${scopePath}/draft`;
 const dryRunPath = `${scopePath}/dry-run`;
+const detailsToggle = (page: Page) => page.locator('.scope-view > details > summary', { hasText: /^Details$/ });
+const editRules = (page: Page) => openDisclosure(page.getByText('Edit Rules', { exact: true }));
 // Playwright exposes a fieldset as the group role.
 const requirementFieldset = (page: Page, index: number) => page.getByRole('group', { name: `Requirement ${index}`, exact: true });
 const requirementArea = (page: Page, index: number) => requirementFieldset(page, index).getByRole('combobox', { name: 'Area', exact: true });
@@ -16,71 +21,70 @@ const draftReceipt = (status: string, extra: Record<string, unknown> = {}) => ({
 const dryRunReceipt = (status: string, extra: Record<string, unknown> = {}) => ({ operationId: dryRunId, kind: 'scope.dryRun', status, ...extra });
 const failedDraft = ex.scopeDraftFailed.params;
 const notReadyDryRun = ex.scopeDryRunNotReady.params;
+const confirmDraft = (page: Page) => button(page.getByRole('dialog', { name: 'Draft Rules?' }), 'Draft Rules');
 
-async function openScope(page: Page) {
-  await page.goto('/projects/p1?view=scope');
-}
+// Drafting asks first: the status line and the Proposed Rules panel both open the same confirm dialog.
 
-// Draft
-
-test('no draft offers Draft Scope and says that nothing is saved or approved', async ({ page }) => {
+test('an empty scope offers Draft Rules and shows no proposal yet', async ({ page }) => {
   await mockScope(page, emptyScope());
-  await openScope(page);
-  const draft = panel(page, 'Draft');
-  await expect(draft.getByText("Mentat's agent reads the copy and proposes a scope. Nothing is saved or approved until you do it.")).toBeVisible();
-  await expect(button(draft, 'Draft Scope')).toBeEnabled();
-  await expect(button(draft, 'Load Draft into Form')).toHaveCount(0);
+  await page.goto(rulesRoute);
+  await expect(status(page)).toHaveText('No rules yet. Draft them from the Private Copy, or write them in Edit Rules.');
+  await expect(button(page, 'Draft Rules')).toBeEnabled();
+  await expect(draftPanel(page)).toHaveCount(0);
 });
 
-test('a running draft shows its progress and holds Draft Scope', async ({ page }) => {
+test('a running draft shows its progress in Proposed Rules and holds Draft Rules', async ({ page }) => {
   await mockScope(page, { ...emptyScope(), running: { draft: draftId } }, { receipts: { [draftId]: draftReceipt('running') } });
-  await openScope(page);
-  const draft = panel(page, 'Draft');
-  await expect(draft.getByRole('status')).toHaveText('Drafting the Scope… This usually takes a few minutes.');
-  await expect(button(draft, 'Draft Scope')).toBeDisabled();
+  await page.goto(rulesRoute);
+  const draft = draftPanel(page);
+  await expect(draft.getByRole('status')).toHaveText('Drafting the Rules… This usually takes a few minutes.');
+  await expect(button(draft, 'Draft Rules')).toBeDisabled();
 });
 
 for (const [next, link] of [['sign_in_codex', true], ['none', false]] as const) {
-  test(`a failed draft names the error, and ${link ? 'offers' : 'omits'} Open Setup for next "${next}"`, async ({ page }) => {
+  test(`a failed draft names the error, and ${link ? 'offers' : 'omits'} Open Settings for next "${next}"`, async ({ page }) => {
     await mockScope(page, emptyScope(), { start: { draft: draftReceipt('failed', { error: failedDraft.error, next }) } });
-    await openScope(page);
-    const draft = panel(page, 'Draft');
-    await button(draft, 'Draft Scope').click();
+    await page.goto(rulesRoute);
+    await button(page, 'Draft Rules').click();
+    await confirmDraft(page).click();
+    const draft = draftPanel(page);
     await expect(page.getByRole('alert')).toContainText(failedDraft.error);
     if (link) await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveAttribute('href', '/settings');
     else await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveCount(0);
-    await expect(button(draft, 'Draft Scope')).toBeEnabled();
+    await expect(button(draft, 'Draft Rules')).toBeEnabled();
   });
 }
 
-test('a draft refused as a conflict shows Mentat\'s 409 message, and Draft Scope stays usable', async ({ page }) => {
+test('a draft refused as a conflict shows Mentat\'s 409 message, and Draft Rules stays usable', async ({ page }) => {
   await mockScope(page, emptyScope(), { refuse: { draft: 'A runner start is in progress. Wait for it to finish.' } });
-  await openScope(page);
-  const draft = panel(page, 'Draft');
-  await button(draft, 'Draft Scope').click();
+  await page.goto(rulesRoute);
+  await button(page, 'Draft Rules').click();
+  await confirmDraft(page).click();
   await expect(page.getByRole('alert')).toHaveText('A runner start is in progress. Wait for it to finish.');
-  await expect(draft.getByRole('status')).toHaveCount(0);
-  await expect(button(draft, 'Draft Scope')).toBeEnabled();
+  await expect(draftPanel(page).getByRole('status')).toHaveCount(0);
+  await expect(button(draftPanel(page), 'Draft Rules')).toBeEnabled();
 });
 
 test('a draft answered with another kind of receipt shows no draft progress or failure', async ({ page }) => {
   await mockScope(page, emptyScope(), { start: { draft: { operationId: draftId, kind: 'runner.start', status: 'failed', error: 'Runner failed to start.' } } });
-  await openScope(page);
-  const draft = panel(page, 'Draft');
-  await Promise.all([page.waitForResponse(response => response.url().includes(`/operations/${draftId}`)), button(draft, 'Draft Scope').click()]);
+  await page.goto(rulesRoute);
+  await button(page, 'Draft Rules').click();
+  await Promise.all([page.waitForResponse(response => response.url().includes(`/operations/${draftId}`)), confirmDraft(page).click()]);
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(draft.getByRole('status')).toHaveCount(0);
-  await expect(button(draft, 'Draft Scope')).toBeEnabled();
+  await expect(draftPanel(page).getByRole('status')).toHaveCount(0);
+  await expect(button(page, 'Draft Rules')).toBeEnabled();
 });
 
-test('a valid draft shows its revision, validity, tokens and changes from the saved scope', async ({ page }) => {
+test('a valid draft shows its validity, tokens, revision and changes from the saved rules', async ({ page }) => {
   await mockScope(page, draftedScope());
-  await openScope(page);
-  const draft = panel(page, 'Draft');
-  await expect(draft).toContainText(`Draft from ${validDraft.revision.slice(0, 7)} · Valid · 9,120 tokens`);
+  await page.goto(rulesRoute);
+  const draft = draftPanel(page);
+  await expect(draft).toContainText('Valid · 9,120 tokens');
   await expect(button(draft, 'Load Draft into Form')).toBeEnabled();
-  await expect(button(draft, 'Draft Scope Again')).toBeEnabled();
-  const changes = draft.getByRole('region', { name: 'Changes from Saved Scope' });
+  await expect(button(draft, 'Draft Rules Again')).toBeEnabled();
+  await openDisclosure(draft.locator('summary', { hasText: /^Details$/ }));
+  await expect(draft.getByText(validDraft.revision, { exact: true })).toBeVisible();
+  const changes = draft.getByRole('region', { name: 'Changes from Saved Rules' });
   await expect(changes.getByRole('columnheader')).toHaveText(['Field', 'Before', 'After']);
   await expect(changes.getByRole('row').nth(1)).toContainText(`Requirement ${draftChanges[0].path.split('/')[1]}`);
   await expect(changes.getByRole('row').nth(1)).toContainText('None');
@@ -88,17 +92,18 @@ test('a valid draft shows its revision, validity, tokens and changes from the sa
 
 test('an invalid draft lists each error and asks for a fix before saving', async ({ page }) => {
   await mockScope(page, draftedScope({ draft: invalidDraft, changes: { draft: null, approved: null } }));
-  await openScope(page);
-  const draft = panel(page, 'Draft');
+  await page.goto(rulesRoute);
+  const draft = draftPanel(page);
   await expect(draft).toContainText('Invalid');
   await expect(draft.getByRole('listitem')).toHaveText([invalidDraft.errors[0]]);
-  await expect(draft).toContainText('Load Draft into Form, fix these errors, then save the scope.');
+  await expect(draft).toContainText('Load Draft into Form, fix these errors, then save the rules.');
 });
 
 test('Load Draft into Form fills the form from the draft and saves nothing', async ({ page }) => {
   const mock = await mockScope(page, draftedScope());
-  await openScope(page);
-  await button(panel(page, 'Draft'), 'Load Draft into Form').click();
+  await page.goto(rulesRoute);
+  await button(draftPanel(page), 'Load Draft into Form').click();
+  await editRules(page);
   await expect(page.getByLabel('Summary')).toHaveValue(validDraft.form.summary);
   await expect(page.getByLabel('Capability')).toHaveValue('exchange');
   await expect(page.getByLabel('Components').first()).toHaveValue('engine: src/engine.rs\ncontract: docs/contract.md');
@@ -112,7 +117,8 @@ test('Load Draft into Form fills the form from the draft and saves nothing', asy
 
 test('owner requirements can be added and removed, and obligation rows stay read-only', async ({ page }) => {
   await mockScope(page, savedScope());
-  await openScope(page);
+  await page.goto(rulesRoute);
+  await editRules(page);
   const obligation = page.locator('.requirement-readonly').filter({ hasText: 'From Obligation XCHG-002' });
   await expect(obligation).toHaveCount(1);
   await expect(obligation.locator('input, select, textarea, button')).toHaveCount(0);
@@ -136,161 +142,119 @@ test('owner requirements can be added and removed, and obligation rows stay read
 
 // Changes
 
-test('Changes Since Approval lists each approved change under a readable label', async ({ page }) => {
+test('Changed Since Last Approval lists each approved change under a readable label, with its values in Details', async ({ page }) => {
   await mockScope(page, approvedWithChanges(approvedChanges));
-  await openScope(page);
-  const changes = panel(page, 'Changes Since Approval').getByRole('region', { name: 'Changes Since Approval' });
-  await expect(changes.getByRole('columnheader')).toHaveText(['Field', 'Before', 'After']);
-  await expect(changes.getByRole('row').nth(1)).toContainText('Obligation XCHG-002 · Statement');
-  await expect(changes.getByRole('row').nth(2)).toContainText('Check Plan Item 1');
-  await expect(changes.getByRole('row').nth(2)).toContainText('None');
-  await expect(changes.getByRole('row').nth(3)).toContainText('Summary');
+  await page.goto(rulesRoute);
+  const changed = page.getByRole('region', { name: 'Changed Since Last Approval', exact: true });
+  await expect(changed.locator('li')).toHaveText(['Obligation XCHG-002 · Statement', 'Check Plan Item 1', 'Summary']);
+  await openDisclosure(detailsToggle(page));
+  const table = page.getByRole('region', { name: 'Changes Since Last Approval', exact: true });
+  await expect(table.getByRole('columnheader')).toHaveText(['Field', 'Before', 'After']);
+  await expect(table.getByRole('row').nth(1)).toContainText('Obligation XCHG-002 · Statement');
+  await expect(table.getByRole('row').nth(2)).toContainText('Check Plan Item 1');
+  await expect(table.getByRole('row').nth(2)).toContainText('None');
+  await expect(table.getByRole('row').nth(3)).toContainText('Summary');
 });
 
-test('no approved changes says so, and an unapproved scope says what the panel is for', async ({ page }) => {
+// With no approved change, the section is not shown at all: an unapproved scope has no changes to list.
+test('no approved changes, before or after approval, hides the Changed Since Last Approval section', async ({ page }) => {
   await mockScope(page, approvedWithChanges([]));
-  await openScope(page);
-  await expect(panel(page, 'Changes Since Approval').getByText(/No changes since approval/)).toBeVisible();
-  await expect(panel(page, 'Changes Since Approval').getByRole('region')).toHaveCount(0);
+  await page.goto(rulesRoute);
+  await expect(page.getByRole('heading', { name: 'Changed Since Last Approval', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Changes Since Last Approval', exact: true })).toHaveCount(0);
 });
 
-test('before approval the Changes Since Approval panel waits for approval', async ({ page }) => {
-  await mockScope(page, savedScope());
-  await openScope(page);
-  await expect(panel(page, 'Changes Since Approval').getByText('Review and approve the scope to track changes since approval.')).toBeVisible();
-});
+// Trial run
 
-// Dry Run
-
-for (const [label, scope, reason, enabled] of [
-  ['a saved scope', savedScope(), undefined, true],
-  ['an empty scope', emptyScope(), 'Save the scope before running the Dry Run.', false],
-  ['a stale scope', { ...savedScope(), status: 'stale', approval: { status: 'unavailable' } }, 'The copy changed since this scope was saved. Save the scope again, then run the Dry Run.', false],
-  ['an approved scope', { ...approvedWithChanges([]), dryRun: { status: 'none' } }, 'This scope is approved, so its Dry Run is final.', false],
-] as const) {
-  test(`Dry Run with no run yet, for ${label}, ${enabled ? 'can run' : 'says why it cannot'}`, async ({ page }) => {
-    await mockScope(page, scope);
-    await openScope(page);
-    const dryRun = panel(page, 'Dry Run');
-    await expect(button(dryRun, 'Run Dry Run')).toHaveCount(1);
-    if (enabled) {
-      await expect(dryRun.getByText('Runs every planned check once on the saved scope. On healthy code every check should pass.')).toBeVisible();
-      await expect(button(dryRun, 'Run Dry Run')).toBeEnabled();
-    } else {
-      await expect(dryRun.getByText(reason!)).toBeVisible();
-      await expect(button(dryRun, 'Run Dry Run')).toBeDisabled();
-    }
-  });
-}
-
-test('a running Dry Run shows progress and holds its button', async ({ page }) => {
+test('a running trial shows its progress and offers neither Run Trial nor Approve Scope', async ({ page }) => {
   await mockScope(page, savedScope({ running: { dryRun: dryRunId } }), { receipts: { [dryRunId]: dryRunReceipt('running') } });
-  await openScope(page);
-  const dryRun = panel(page, 'Dry Run');
-  await expect(dryRun.getByRole('status')).toHaveText('Running Checks… Each check builds in a fresh container.');
-  await expect(button(dryRun, 'Run Dry Run')).toBeDisabled();
+  await page.goto(rulesRoute);
+  await expect(status(page)).toHaveText('Running the trial… Each check builds in a fresh container.');
+  await expect(button(page, 'Run Trial')).toHaveCount(0);
+  await expect(button(page, 'Approve Scope')).toHaveCount(0);
 });
 
-test('a finished Dry Run counts its passing checks and predicts each obligation', async ({ page }) => {
+test('a finished trial counts its passing checks, lists each check and predicts each obligation', async ({ page }) => {
   await mockScope(page, savedScope({ dryRun: { status: 'done', record: dryRunRecord } }));
-  await openScope(page);
-  const dryRun = panel(page, 'Dry Run');
-  await expect(dryRun.getByRole('status')).toHaveText('2 of 2 Checks Pass.');
-  await expect(dryRun).toContainText('Every check passed. Review the scope to approve it.');
-  const checks = dryRun.getByRole('region', { name: 'Dry Run Checks' });
+  await page.goto(rulesRoute);
+  await expect(status(page)).toHaveText('2 of 2 checks pass on current code. Approve the rules before the audit starts.');
+  await expect(button(page, 'Run Trial Again')).toBeEnabled();
+  await openDisclosure(detailsToggle(page));
+  const checks = page.getByRole('region', { name: 'Trial Run Checks' });
   await expect(checks.getByRole('columnheader')).toHaveText(['Check', 'Result', 'Exit', 'Output']);
   await expect(checks.getByRole('row')).toHaveCount(3);
   await expect(checks.getByRole('row').nth(1)).toContainText('sh scripts/run-suite.sh x001 --locked');
   await expect(checks.getByRole('row').nth(1)).toContainText('Passed');
   await expect(checks.locator('pre').first()).toContainText('x001: 214 passed');
-  const verdicts = dryRun.getByRole('region', { name: 'Predicted Verdicts' });
+  const verdicts = page.getByRole('region', { name: 'Predicted Verdicts' });
   await expect(verdicts.getByRole('row').nth(1)).toContainText('XCHG-002');
   await expect(verdicts.getByRole('row').nth(1)).toContainText('Pass');
-  await expect(button(dryRun, 'Run Dry Run Again')).toBeEnabled();
 });
 
-test('a Dry Run with a failed check counts it and shows the FAILED reason beside it', async ({ page }) => {
+test('a trial with a failed check counts it, shows the FAILED reason, and marks the rule as failing', async ({ page }) => {
   await mockScope(page, savedScope({ dryRun: { status: 'done', record: failedDryRun } }));
-  await openScope(page);
-  const dryRun = panel(page, 'Dry Run');
-  await expect(dryRun.getByRole('status')).toHaveText('1 of 2 Checks Pass.');
-  await expect(dryRun).toContainText('Open the output of each check that did not pass. Healthy code should pass every check.');
-  const failed = dryRun.getByRole('region', { name: 'Dry Run Checks' }).getByRole('row').nth(2);
+  await page.goto(rulesRoute);
+  await expect(status(page)).toHaveText('1 of 2 checks pass on current code. Approve the rules before the audit starts.');
+  await expect(page.getByRole('region', { name: 'Rules', exact: true }).locator('.work-row').first()).toContainText('Check fails on current code');
+  await openDisclosure(detailsToggle(page));
+  const failed = page.getByRole('region', { name: 'Trial Run Checks' }).getByRole('row').nth(2);
   await expect(failed).toContainText('Failed');
   await expect(failed).toContainText('FAILED XCHG-002 accepted quantity');
-  await expect(dryRun.getByRole('region', { name: 'Predicted Verdicts' }).getByRole('row').nth(1)).toContainText('Violation');
+  await expect(page.getByRole('region', { name: 'Predicted Verdicts' }).getByRole('row').nth(1)).toContainText('Violation');
 });
 
-test('a failed Dry Run names the error, and offers Open Setup when Mentat names a step', async ({ page }) => {
+test('a failed trial names the error, and offers Open Settings when Mentat names a step', async ({ page }) => {
   await mockScope(page, savedScope(), { start: { dryRun: dryRunReceipt('failed', { error: notReadyDryRun.error, next: notReadyDryRun.next }) } });
-  await openScope(page);
-  const dryRun = panel(page, 'Dry Run');
-  await button(dryRun, 'Run Dry Run').click();
+  await page.goto(rulesRoute);
+  await button(page, 'Run Trial').click();
   await expect(page.getByRole('alert')).toContainText(notReadyDryRun.error);
   await expect(page.getByRole('link', { name: 'Open Settings' })).toHaveAttribute('href', '/settings');
-  await expect(button(dryRun, 'Run Dry Run')).toBeEnabled();
+  await expect(button(page, 'Run Trial')).toBeEnabled();
 });
 
-// Review Scope
+// Approve Scope is offered only for a trial of this scope that has finished
 
-test('Review Scope is disabled until a Dry Run for this scope passes, and gives the reason', async ({ page }) => {
-  await mockScope(page, savedScope());
-  await openScope(page);
-  await expect(button(page, 'Review Scope')).toBeDisabled();
-  await expect(page.getByText('Run the Dry Run before Review.')).toBeVisible();
-});
-
-test('Review Scope waits while the Dry Run runs', async ({ page }) => {
-  await mockScope(page, savedScope({ running: { dryRun: dryRunId } }), { receipts: { [dryRunId]: dryRunReceipt('running') } });
-  await openScope(page);
-  await expect(button(page, 'Review Scope')).toBeDisabled();
-  await expect(page.getByText('Wait for the Dry Run to finish before review.')).toBeVisible();
-});
-
-test('Review Scope waits while a new Dry Run runs, even after an earlier one passed', async ({ page }) => {
-  await mockScope(page, savedScope({ dryRun: { status: 'done', record: dryRunRecord }, running: { dryRun: dryRunId } }), { receipts: { [dryRunId]: dryRunReceipt('running') } });
-  await openScope(page);
-  await expect(button(page, 'Review Scope')).toBeDisabled();
-  await expect(page.getByText('Wait for the Dry Run to finish before review.')).toBeVisible();
-});
-
-test('a Dry Run for an older subject does not unlock Review Scope', async ({ page }) => {
+test('a trial for an older subject does not unlock Approve Scope', async ({ page }) => {
   await mockScope(page, savedScope({ dryRun: { status: 'done', record: { ...dryRunRecord, subjectDigest: '0'.repeat(64) } } }));
-  await openScope(page);
-  await expect(button(page, 'Review Scope')).toBeDisabled();
-  await expect(page.getByText('Run the Dry Run before Review.')).toBeVisible();
+  await page.goto(rulesRoute);
+  await expect(status(page)).toHaveText('Run the trial to see whether each check passes on current code.');
+  await expect(button(page, 'Approve Scope')).toHaveCount(0);
 });
 
-test('a finished Dry Run unlocks Review Scope', async ({ page }) => {
-  await mockScope(page, savedScope({ dryRun: { status: 'done', record: dryRunRecord } }));
-  await openScope(page);
-  await expect(button(page, 'Review Scope')).toBeEnabled();
-  await expect(page.getByText('Run the Dry Run before Review.')).toHaveCount(0);
+test('a new trial that is running blocks Approve Scope, even after an earlier trial passed', async ({ page }) => {
+  await mockScope(page, savedScope({ dryRun: { status: 'done', record: dryRunRecord }, running: { dryRun: dryRunId } }), { receipts: { [dryRunId]: dryRunReceipt('running') } });
+  await page.goto(rulesRoute);
+  await expect(status(page)).toHaveText('Running the trial… Each check builds in a fresh container.');
+  await expect(button(page, 'Approve Scope')).toHaveCount(0);
 });
 
 // Keyboard
 
-test('draft, load, edit a requirement, save, dry run and Review Scope complete with only the keyboard', async ({ page }) => {
+test('draft, load, edit a requirement, save, trial and approval complete with only the keyboard', async ({ page }) => {
   const mock = await mockScope(page, emptyScope());
-  await openScope(page);
-  await tabTo(page, button(page, 'Draft Scope'));
+  await page.goto(rulesRoute);
+  await tabTo(page, button(page, 'Draft Rules'));
+  await page.keyboard.press('Enter');
+  await tabTo(page, confirmDraft(page));
   await page.keyboard.press('Enter');
   await tabTo(page, button(page, 'Load Draft into Form'));
+  await page.keyboard.press('Enter');
+  await tabTo(page, page.getByText('Edit Rules', { exact: true }));
   await page.keyboard.press('Enter');
   const statement = requirementStatement(page, 1);
   await tabTo(page, statement);
   const edited = 'Each order is acknowledged within 20 milliseconds at the 99th percentile.';
   await page.keyboard.press('ControlOrMeta+A');
   await page.keyboard.type(edited);
-  await tabTo(page, button(page, 'Save Scope'));
+  await tabTo(page, button(page, 'Save Rules'));
   await page.keyboard.press('Enter');
   await expect.poll(() => mock.bodies.at(-1)?.body?.requirements).toEqual([{ ...requirement, statement: edited }]);
-  await tabTo(page, button(page, 'Run Dry Run'));
+  await tabTo(page, button(page, 'Run Trial'));
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('main').getByRole('status').filter({ hasText: '2 of 2 Checks Pass.' })).toBeVisible();
-  await tabTo(page, button(page, 'Review Scope'));
+  await expect(page.locator('.scope-status [role="status"]')).toContainText('2 of 2 checks pass on current code.');
+  await tabTo(page, button(page, 'Approve Scope'));
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('dialog', { name: 'Approve Audit Scope' })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Approve Scope' })).toBeVisible();
   expect(mock.bodies.map(item => item.path)).toEqual([draftPath, scopePath, dryRunPath, '/decisions/prepare']);
 });
 
@@ -298,12 +262,12 @@ test('draft, load, edit a requirement, save, dry run and Review Scope complete w
 
 for (const width of [1280, 1440, 1920]) {
   for (const theme of ['light', 'dark'] as const) {
-    test(`${theme} theme at ${width}px lays out a full Scope view without overflow or overlap`, async ({ page }) => {
+    test(`${theme} theme at ${width}px lays out a full Rules step without overflow or overlap`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       await mockScope(page, savedScope({ dryRun: { status: 'done', record: failedDryRun }, draft: validDraft, changes: { draft: draftChanges, approved: approvedChanges } }), { theme });
-      await openScope(page);
+      await page.goto(rulesRoute);
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-      await expect(page.getByText('1 of 2 Checks Pass.')).toBeVisible();
+      await expect(page.getByText('1 of 2 checks pass on current code.')).toBeVisible();
       await expectLayoutClean(page);
     });
   }

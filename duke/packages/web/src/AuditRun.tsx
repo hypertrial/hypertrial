@@ -23,7 +23,7 @@ export const newAuditId = () => crypto.randomUUID().replaceAll('-', '');
 // RunView({workspaceId, approved, hasResults, rules, href}): starts and follows audits. `approved` is the Gate A scope status and `rules` the approved rule count.
 // `hasResults` means the campaign has a completed round: then Review Results leads and a plain start is not offered.
 // `href` links to the Audit page steps. Query keys for invalidation after a start: ['audits', workspaceId], ['audit', auditId].
-export function RunView({ workspaceId, approved, hasResults, rules, href }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; href: (page: AuditPage) => string }) {
+export function RunView({ workspaceId, approved, hasResults, rules, readOnly, href }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; readOnly: boolean; href: (page: AuditPage) => string }) {
   const client = useQueryClient();
   const audits = useQuery({ queryKey: ['audits', workspaceId], queryFn: () => request<AuditList>(`/workspaces/${encodeURIComponent(workspaceId)}/audits`) });
   // An audit started in this view is followed at once; otherwise the newest audit in the workspace is shown.
@@ -48,7 +48,7 @@ export function RunView({ workspaceId, approved, hasResults, rules, href }: { wo
   return <div className="audit-run">
     {!approved && <p className="page-description" role="status">Approve Scope before running an audit. <Link to={href('rules')}>Open Rules</Link></p>}
     <ErrorNotice error={audits.error ?? audit.error}/>
-    {showState && <RunStatus workspaceId={workspaceId} approved={approved} hasResults={hasResults} rules={rules} href={href} audit={current} logBytes={logBytes} onStarted={setStarted}/>}
+    {showState && <RunStatus workspaceId={workspaceId} approved={approved} hasResults={hasResults} rules={rules} readOnly={readOnly} href={href} audit={current} logBytes={logBytes} onStarted={setStarted}/>}
   </div>;
 }
 
@@ -62,13 +62,13 @@ function progress(audit: AuditSnapshot): string {
   return `${clock(usage.elapsedSeconds)} elapsed of ${clock(audit.seconds)}, ${spend} so far`;
 }
 
-function RunStatus({ workspaceId, approved, hasResults, rules, href, audit, logBytes, onStarted }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; href: (page: AuditPage) => string; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void }) {
+function RunStatus({ workspaceId, approved, hasResults, rules, readOnly, href, audit, logBytes, onStarted }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; readOnly: boolean; href: (page: AuditPage) => string; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void }) {
   const client = useQueryClient();
   const cancel = useMutation({
     mutationFn: (auditId: string) => post<AuditSnapshot>(`/audits/${encodeURIComponent(auditId)}/cancel`),
     onSuccess: snapshot => client.setQueryData(['audit', snapshot.auditId], snapshot),
   });
-  const start = <StartAudit workspaceId={workspaceId} disabled={!approved} rules={rules} last={audit} onStarted={onStarted}/>;
+  const start = <StartAudit workspaceId={workspaceId} disabled={!approved || readOnly} rules={rules} last={audit} onStarted={onStarted}/>;
   // Once the campaign has a completed round, a plain start is refused: the next step is Results, where Run Another Round is.
   const next = <>
     <p role="status">Next: Review Results, then Run Another Round.</p>
@@ -77,7 +77,7 @@ function RunStatus({ workspaceId, approved, hasResults, rules, href, audit, logB
   const after = hasResults ? next : start;
   if (!audit) return start;
   const round = roundOf(audit);
-  const cancelButton = <button className="button secondary" disabled={cancel.isPending} onClick={() => cancel.mutate(audit.auditId)}>Cancel Audit</button>;
+  const cancelButton = <button className="button secondary" disabled={readOnly || cancel.isPending} onClick={() => cancel.mutate(audit.auditId)}>Cancel Audit</button>;
   const error = <ErrorNotice error={cancel.error}/>;
   // Terminal states keep the log readable; the stop note says why a limit ended the audit.
   const log = <RunLog path={`/audits/${encodeURIComponent(audit.auditId)}/log`} active={polling(audit.status)} logBytes={logBytes}/>;
@@ -195,6 +195,10 @@ function StartAudit({ workspaceId, disabled, rules, last, onStarted }: { workspa
   // One ID per form instance (D15), so a retry after a lost response replays the same audit. A definite refusal (4xx) gets a new ID; a 5xx or lost response keeps it, so the retry cannot start a second audit.
   const [auditId, setAuditId] = useState(newAuditId);
   const unavailable = (settings.backend === 'claude' && !claudeSignedIn) || (settings.backend === 'responses' && !keySet);
+  // Opens when the chosen backend cannot run, and stays as the person left it afterwards.
+  const [limitsOpen, setLimitsOpen] = useState(false);
+  const known = !!system.data;
+  useEffect(() => { if (known && unavailable) setLimitsOpen(true); }, [known, unavailable]);
   const start = useMutation({
     mutationFn: () => post<AuditSnapshot>('/audits', { auditId, workspaceId, backend: settings.backend, seconds: settings.seconds, ...(settings.backend === 'claude' || settings.backend === 'responses' ? { costCap: settings.costCap } : {}) }),
     onSuccess: snapshot => {
@@ -216,7 +220,7 @@ function StartAudit({ workspaceId, disabled, rules, last, onStarted }: { workspa
     <div className="section-actions">
       <button className="button primary" disabled={disabled || unavailable || start.isPending} onClick={() => start.mutate()}>Run Audit</button>
     </div>
-    <details className="console-disclosure" open={unavailable || undefined}>
+    <details className="console-disclosure" open={limitsOpen} onToggle={event => setLimitsOpen(event.currentTarget.open)}>
       <summary>Change Limits and Backend</summary>
       <div className="audit-start">
         <RunSettings value={settings} onChange={setSettings} limits={limits} keySet={keySet} keyError={keyError} claudeSignedIn={claudeSignedIn} disabled={start.isPending}/>

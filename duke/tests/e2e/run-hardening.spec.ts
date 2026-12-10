@@ -1,11 +1,15 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { approvedScope, audits, auditId, claudeNotSignedIn, contrast, ex, mockAudit, tabTo, workspaceId } from '../fixtures/audit';
+import { approvedScope, audits, auditId, claudeNotSignedIn, contrast, ex, mockAudit, openDisclosure, tabTo, workspaceId } from '../fixtures/audit';
 
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
 const runLog = (page: Page) => page.getByRole('log', { name: 'Run Log' });
 const runText = (page: Page) => runLog(page).evaluate(element => element.textContent);
-const queuedStatus = (page: Page, position: number) => page.getByRole('main').getByRole('status').filter({ hasText: `Queued: Position ${position}. Waiting for the runner.` });
-const runRoute = '/projects/p1?view=run';
+const queuedStatus = (page: Page, position: number) => page.getByRole('main').getByRole('status').filter({ hasText: `is queued. Position ${position} in the queue. Waiting for the runner.` });
+const runRoute = '/projects/p1?view=audit&step=run';
+// The run's log, jobs and meter sit in the Details disclosure, which a test opens before it reads them.
+const details = (page: Page) => page.locator('summary').filter({ hasText: /^Details$/ }).first();
+const openDetails = (page: Page) => openDisclosure(details(page));
+const changeLimits = (page: Page) => openDisclosure(page.getByText('Change Limits and Backend', { exact: true }));
 const idPattern = /^[0-9a-f]{32}$/;
 const savedKey = { set: true, last4: '0001' };
 const update = (logBytes: number, status = 'running') => ({ auditId, workspaceId, status, progressBytes: 2048, logBytes });
@@ -16,12 +20,13 @@ const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }
 test('signed in to Claude, Claude is the default and starts with the posted body and its cost cap', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [] });
   await page.goto(runRoute);
+  await changeLimits(page);
   await expect(page.getByRole('radio', { name: 'Claude (Haiku 5.5)' })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Set the Key in Settings' })).toHaveAttribute('href', '/settings');
   await expect(page.getByLabel('Cost Cap')).toHaveValue('2');
   await expect(page.getByLabel('Time Limit')).toHaveValue('1800');
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'claude', seconds: 1800, costCap: 2 } }]);
   await expect(queuedStatus(page, 2)).toBeVisible();
 });
@@ -32,11 +37,11 @@ test('without a Claude sign-in, Claude is disabled and blocks the start, and Cod
   await expect(page.getByRole('radio', { name: 'Claude (Haiku 5.5)' })).toBeDisabled();
   await expect(page.getByText('The Claude backend needs a sign-in.')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Sign In to Claude in Settings' })).toHaveAttribute('href', '/settings');
-  await expect(button(page, 'Start Audit')).toBeDisabled();
+  await expect(button(page, 'Run Audit')).toBeDisabled();
   await page.getByRole('radio', { name: 'Codex (ChatGPT Plan)' }).check();
   await expect(page.getByLabel('Cost Cap')).toHaveCount(0);
-  await expect(button(page, 'Start Audit')).toBeEnabled();
-  await button(page, 'Start Audit').click();
+  await expect(button(page, 'Run Audit')).toBeEnabled();
+  await button(page, 'Run Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'codex', seconds: 1800 } }]);
   await expect(queuedStatus(page, 2)).toBeVisible();
 });
@@ -44,6 +49,7 @@ test('without a Claude sign-in, Claude is disabled and blocks the start, and Cod
 test('with a saved key, the API key backend shows Cost Cap, defaulting to $2, and posts the chosen cap', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], apiKey: savedKey });
   await page.goto(runRoute);
+  await changeLimits(page);
   await expect(page.getByRole('link', { name: 'Set the Key in Settings' })).toHaveCount(0);
   await page.getByRole('radio', { name: 'OpenAI API Key' }).check();
   const cap = page.getByLabel('Cost Cap');
@@ -51,7 +57,7 @@ test('with a saved key, the API key backend shows Cost Cap, defaulting to $2, an
   await expect(cap).toHaveValue('2');
   await page.getByLabel('Time Limit').selectOption({ label: '60 Minutes' });
   await cap.selectOption({ label: '$10' });
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'responses', seconds: 3600, costCap: 10 } }]);
 });
 
@@ -59,9 +65,9 @@ test('with a saved key, the API key backend shows Cost Cap, defaulting to $2, an
 test('a retried start after a 503 resends the same audit ID', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], startUnavailable: true });
   await page.goto(runRoute);
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect(page.getByRole('alert')).toContainText('Duke is busy. Try again.');
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect.poll(() => mock.bodies.length).toBe(2);
   expect(mock.bodies[1].body?.auditId).toBe(mock.bodies[0].body?.auditId);
   await expect(queuedStatus(page, 2)).toBeVisible();
@@ -79,9 +85,9 @@ test('a retried start after a 409 sends a new audit ID', async ({ page }) => {
     return route.fallback();
   });
   await page.goto(runRoute);
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect(page.getByRole('alert')).toContainText('Audit is already starting.');
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect.poll(() => mock.bodies.length).toBe(1);
   expect(starts).toHaveLength(2);
   expect(starts[1]).toMatch(idPattern);
@@ -95,6 +101,7 @@ test('a retried start after a 409 sends a new audit ID', async ({ page }) => {
 test('audit events append the new log bytes once, in order', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\n' } });
   await page.goto(runRoute);
+  await openDetails(page);
   await expect.poll(() => runText(page)).toBe('Step 1\n');
   mock.logs[auditId] = 'Step 1\nStep 2\nStep 3\n';
   // Two events in one stream, as Duke can send them back to back.
@@ -105,6 +112,7 @@ test('audit events append the new log bytes once, in order', async ({ page }) =>
 test('Follow keeps the newest lines in view until it is turned off', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: lines(1, 200) } });
   await page.goto(runRoute);
+  await openDetails(page);
   const follow = button(page, 'Follow');
   const output = runLog(page);
   const atBottom = () => output.evaluate(element => element.scrollTop + element.clientHeight >= element.scrollHeight - 2);
@@ -193,6 +201,7 @@ test('an unreadable Keychain shows its error instead of Not Set, and Check Again
   await expect(section.getByText('Not Set', { exact: true })).toHaveCount(0);
   await expect(page.getByLabel('API Key', { exact: true })).toHaveCount(0);
   await page.goto(runRoute);
+  await changeLimits(page);
   await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeDisabled();
   await expect(page.getByText('Unlock your login keychain, then select Check Again.')).toBeVisible();
   await page.goto('/settings');
@@ -206,6 +215,7 @@ test('an unreadable Keychain shows its error instead of Not Set, and Check Again
 test('an audit event refreshes the running audit and its log without a reload', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\n' } });
   await page.goto(runRoute);
+  await openDetails(page);
   const jobs = page.getByRole('region', { name: 'Audit Jobs' }).getByRole('row');
   await expect(jobs).toHaveCount(3);
   mock.audits = [{ ...audits.running, jobs: [...audits.running.jobs, { jobId: 'job-3', kind: 'check', role: 'auditor', loop: 'scl', item: 'XCHG-003', status: 'running', attempt: 1 }], usage: { ...audits.running.usage, elapsedSeconds: 120, spent: 0.55 } }];
@@ -219,9 +229,11 @@ test('an audit event refreshes the running audit and its log without a reload', 
 test('a reload mid-run shows the same running audit with its log tail and jobs', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\nStep 2\n' } });
   await page.goto(runRoute);
+  await openDetails(page);
   await expect(page.locator('.audit-meter').getByText('Agent Session')).toBeVisible();
   const tail = page.waitForRequest(request => request.url().endsWith(`/audits/${auditId}/log`));
   await page.reload();
+  await openDetails(page);
   // Reattach reads the tail, which has no `after` offset.
   expect(new URL((await tail).url()).search).toBe('');
   await expect(page.locator('.audit-meter').getByText('Agent Session')).toBeVisible();
@@ -234,6 +246,7 @@ test('a reload mid-run shows the same running audit with its log tail and jobs',
 test('after Duke restarts mid-run, the UI reconnects and shows the audit as it now is', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\n' } });
   await page.goto(runRoute);
+  await openDetails(page);
   await mock.emit(['audit', update(7)]);
   // Duke stops: its events stream closes and every request fails until it starts again.
   await mock.disconnect();
@@ -253,12 +266,14 @@ test('after Duke restarts mid-run, the UI reconnects and shows the audit as it n
 test('a keyboard-only pass chooses the API key backend and starts the audit', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], apiKey: savedKey });
   await page.goto(runRoute);
+  await tabTo(page, page.getByText('Change Limits and Backend', { exact: true }));
+  await page.keyboard.press('Enter');
   // Tab skips the other radio in a group, so the group is entered on Claude, and two ArrowDowns pick the API key backend.
   await tabTo(page, page.getByRole('radio', { name: 'Claude (Haiku 5.5)' }));
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   await expect(page.getByRole('radio', { name: 'OpenAI API Key' })).toBeChecked();
-  await tabTo(page, button(page, 'Start Audit'));
+  await tabTo(page, button(page, 'Run Audit'));
   await page.keyboard.press('Enter');
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/audits', body: { auditId: expect.stringMatching(idPattern), workspaceId, backend: 'responses', seconds: 1800, costCap: 2 } }]);
   await expect(queuedStatus(page, 2)).toBeVisible();
@@ -278,6 +293,7 @@ for (const width of [1280, 1440, 1920]) {
       await mockAudit(page, { theme, scope: approvedScope(), audits: [audits.running], logs: { [auditId]: 'Step 1\n' }, queue: [{ position: 1, kind: 'audit', ref: 'running-audit', label: '/repo-copy', local: true, running: true }], apiKey: savedKey });
       for (const { view, path, targets } of themeChecks) {
         await page.goto(path);
+        if (view === 'run') await openDetails(page);
         await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
         for (const selector of targets) {
           const locator = page.locator(selector).first();
@@ -293,7 +309,7 @@ for (const width of [1280, 1440, 1920]) {
 test('a second audit queues behind the running one, and the inbox lists both', async ({ page }) => {
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [], queue: [{ position: 1, kind: 'audit', ref: 'running-audit', label: '/repo-copy', local: true, running: true }] });
   await page.goto(runRoute);
-  await button(page, 'Start Audit').click();
+  await button(page, 'Run Audit').click();
   await expect(queuedStatus(page, 2)).toBeVisible();
   // Duke announces the new queue entry on the events stream, which refreshes the queue the inbox reads.
   await mock.emit(['queue', { entries: mock.queue }]);

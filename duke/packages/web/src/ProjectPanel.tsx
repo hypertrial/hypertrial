@@ -351,7 +351,7 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
  const body = view === 'audit' && page === 'copy' ? <WorkspaceView project={project}/>
   : view === 'audit' && page === 'rules' ? <>
    {unknownScope && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this scope approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknownScope.requestId})}>Check Decision</button></div>}
-   <ScopeView project={project} onReviewScope={reviewScope}/>
+   <ScopeView project={project} readOnly={readOnly} onReviewScope={reviewScope}/>
   </>
   : workspace.isError ? <>
    <ErrorNotice error={workspace.error}/>
@@ -377,7 +377,7 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
    </>)
   : <>
    {campaign.isError && <ErrorNotice error={campaign.error}/>}
-   <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} rules={scopeData?.manifest?.obligations.length ?? 0} href={href}/>
+   <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} rules={scopeData?.manifest?.obligations.length ?? 0} readOnly={readOnly} href={href}/>
   </>;
  return <>
   {body}

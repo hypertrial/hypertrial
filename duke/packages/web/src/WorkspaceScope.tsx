@@ -148,7 +148,7 @@ export function WorkspaceView({ project }: { project: Project }) {
   </div>;
 }
 
-export function ScopeView({ project, onReviewScope }: { project: Project; onReviewScope: () => void }) {
+export function ScopeView({ project, readOnly, onReviewScope }: { project: Project; readOnly: boolean; onReviewScope: () => void }) {
   const workspace = useProjectWorkspace(project);
   if (workspace.isError) return <>
     <ErrorNotice error={workspace.error}/>
@@ -157,15 +157,15 @@ export function ScopeView({ project, onReviewScope }: { project: Project; onRevi
   if (!workspace.data) return <p className="page-description">Checking the Private Copy…</p>;
   const record = workspace.data.workspace;
   if (!record) return <Empty title="No Private Copy Yet">{workspace.data.creating ? 'The Private Copy is still being created. Write its rules once it is ready.' : <>Create one on <Link to={`/projects/${encodeURIComponent(project.id)}?view=audit&step=copy`}>Private Copy</Link> first, then write its rules here.</>}</Empty>;
-  return <ScopeEditor key={record.workspaceId} projectId={project.id} workspaceId={record.workspaceId} onReviewScope={onReviewScope}/>;
+  return <ScopeEditor key={record.workspaceId} projectId={project.id} workspaceId={record.workspaceId} readOnly={readOnly} onReviewScope={onReviewScope}/>;
 }
 
-function ScopeEditor({ projectId, workspaceId, onReviewScope }: { projectId: string; workspaceId: string; onReviewScope: () => void }) {
+function ScopeEditor({ projectId, workspaceId, readOnly, onReviewScope }: { projectId: string; workspaceId: string; readOnly: boolean; onReviewScope: () => void }) {
   const scopeQuery = useQuery({ queryKey: ['workspace-scope', workspaceId], queryFn: () => request<ScopeState>(`/workspaces/${encodeURIComponent(workspaceId)}/scope`), retry: false });
   const scope = scopeQuery.data;
   return <>
     <ErrorNotice error={scopeQuery.error}/>
-    {scope ? <ScopeSections projectId={projectId} workspaceId={workspaceId} scope={scope} onReviewScope={onReviewScope}/>
+    {scope ? <ScopeSections projectId={projectId} workspaceId={workspaceId} scope={scope} readOnly={readOnly} onReviewScope={onReviewScope}/>
     : scopeQuery.isError ? <button className="button secondary" onClick={() => void scopeQuery.refetch()}>Retry Loading Rules</button>
     : <p className="page-description">Loading the rules…</p>}
   </>;
@@ -241,7 +241,7 @@ function payloadFrom(draft: ScopeFormDraft): { body: ScopeBody } | { errors: str
   return { body: { summary: draft.summary.trim(), plan, manifest: { version: 1, notes_path: `openspec/specs/${draft.capability.trim()}/spec.md`, components, obligations }, requirements: draft.requirements } };
 }
 
-function ScopeSections({ projectId, workspaceId, scope, onReviewScope }: { projectId: string; workspaceId: string; scope: ScopeState; onReviewScope: () => void }) {
+function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope }: { projectId: string; workspaceId: string; scope: ScopeState; readOnly: boolean; onReviewScope: () => void }) {
   const client = useQueryClient();
   // Mounted once per copy: later refetches keep the form the user is editing.
   const [draft, setDraft] = useState(() => initialDraft(scope));
@@ -345,6 +345,7 @@ function ScopeSections({ projectId, workspaceId, scope, onReviewScope }: { proje
     action = <Link className="button primary" to={`/projects/${encodeURIComponent(projectId)}?view=audit&step=run`}>Continue to Run Audit</Link>;
   }
   else if (dryRunRun.running) message = 'Running the trial… Each check builds in a fresh container.';
+  else if (scope.approval.status === 'unavailable') message = `Approval is unavailable for these rules${scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the rules again in Edit Rules.`;
   else if (!trial) {
     message = 'Run the trial to see whether each check passes on current code.';
     action = runTrial;
@@ -356,17 +357,13 @@ function ScopeSections({ projectId, workspaceId, scope, onReviewScope }: { proje
     </> : 'Some checks could not run. Run the trial again.';
     action = runTrial;
   }
-  else if (scope.approval.status === 'needs-approval') {
+  else {
     message = scope.unknownDecision ? 'A scope decision has an unknown outcome. Check it before approving again.'
       : `${passed} of ${trial.checks.length} checks pass on current code. Approve the rules before the audit starts.`;
     action = <>
-      <button className="button primary" disabled={!!scope.unknownDecision} onClick={onReviewScope}>Approve Scope</button>
+      <button className="button primary" disabled={readOnly || !!scope.unknownDecision} onClick={onReviewScope}>Approve Scope</button>
       <button className="button secondary" onClick={() => void start('dryRun', 'dry-run')}>Run Trial Again</button>
     </>;
-  }
-  else {
-    message = `Approval is unavailable for these rules${scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the rules again.`;
-    action = <button className="button secondary" onClick={() => void start('dryRun', 'dry-run')}>Run Trial Again</button>;
   }
   return <div className="scope-view">
     {(message || action || !!trialFailure || edited) && <div className="scope-status">

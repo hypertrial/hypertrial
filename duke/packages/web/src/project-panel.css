@@ -101,7 +101,7 @@
 }
 .audit-steps a { display: block; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); text-decoration: none; }
 .audit-steps [data-state=done] a { color: var(--text); }
-.audit-steps [data-state=done] a::before { content: "✓ "; }
+.audit-steps [data-state=done] a::before { content: "✓ " / "Done: "; }
 .audit-steps a[aria-current=step] { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
 .audit-steps a.selected { background: var(--soft); color: var(--text); font-weight: 650; }
 .console-more {
