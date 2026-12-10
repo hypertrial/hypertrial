@@ -216,8 +216,9 @@ def build(raw: dict | None, projection: dict | None, *, toplevel: Path, head: st
     for finding in projection.get("findings", []):
         status = finding.get("status") if isinstance(finding, dict) else None
         if isinstance(status, str) and status in (_BLOCKING_FINDINGS if finished else _OPEN_FINDINGS):
+            summary = text(finding.get("summary"))  # written by an agent before the controller's checks ran
             gaps.append((f"{status.replace('-', '_')}_finding",
-                         text(finding.get("summary")) or text(finding.get("statement"))))
+                         f"Agent note (written before checks ran): {summary}" if summary else text(finding.get("statement"))))
     if cost.get("unmetered"):
         gaps.append(("spend", f"{_plural(cost['unmetered'], 'model call')} could not be metered; spend may be understated"))
     if cost.get("cancelled"):

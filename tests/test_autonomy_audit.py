@@ -833,6 +833,9 @@ def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head
                        (coordinator.session_id, corrected, 'cycle'))
     snapshot = store.snapshot(coordinator.session_id)
     jobs = [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
+    if checkpoint_state == 'blocked':  # a blocked cycle fences its head, and a fenced head takes no checks
+        assert jobs == []
+        return
     assert len(jobs) == 1
     assert jobs[0]['payload'] == {'kind': 'audit_configured_checks', 'target_head': corrected}
     generation, nomination = _direct_generation(corrected)
@@ -841,7 +844,7 @@ def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head
     assert not [job for job in store.snapshot(coordinator.session_id)['jobs']
                 if job['payload']['kind'] == PREPARE_KIND]
 
-    if checkpoint_state in {'accepted', 'blocked'}:
+    if checkpoint_state == 'accepted':
         outcome = coordinator._execute(jobs[0], time.time() + 60)
         coordinator._advance(jobs[0], outcome)
         evidence = next(row for row in store.snapshot(coordinator.session_id)['evidence']

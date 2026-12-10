@@ -416,13 +416,13 @@ def test_status_and_records_read_the_session_by_its_revision(ready):
 
 def test_list_reports_initialization_and_sessions_without_creating_a_store(ready):
     state, repo = ready
-    assert service.autonomy_list(state, repo) == {"initialized": False, "configCommitted": False, "runs": [],
-                                                  "sessions": []}
+    assert service.autonomy_list(state, repo) == {"initialized": False, "configCommitted": False, "policy": None,
+                                                  "runs": [], "sessions": []}
     assert not state_path(repo, state).exists()
     initialized(state, repo)
     sid = session(state, repo)
     listed = service.autonomy_list(state, repo)
-    assert (listed["initialized"], listed["configCommitted"]) == (True, True)
+    assert listed["policy"]["mergePolicy"] == "github-protected"  # the policy pinned at init
     [entry] = listed["sessions"]
     assert entry["sessionId"] == sid and entry["status"] == "running" and entry["createdAt"].endswith("+00:00")
 

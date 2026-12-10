@@ -63,7 +63,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | system.status | none | `SystemStatus` |
 | runner.start | `{operationId,recreate}` | `{operationId}` |
 | runner.stop | none | runner status |
-| runner.image.build | `{operationId,repo,revision}` | `{operationId}` |
+| runner.image.build | `{operationId,repo,revision,pin?}` | `{operationId}` |
 | project.inspect | none | `ContractSummary` directly, with approval read from the journal |
 | spec.check | `{repo,base,against?}`, where `against` is a full commit or `approved` (M10) | `{repo,base,contract_digest,contract,approved_files,base_files,review,delta}` (M10) |
 | spec.importOpenspec | `{repo,base}` (M10) | `{schema_version,status,revision,claims,diagnostics}` (M10) |
@@ -111,7 +111,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | autonomy.events | `{runId,after?,limit?}` | `{events,next,done}` (M9) |
 | autonomy.log | `{runId,after?,limit?}` | `{text,next,size,done}` (M9) |
 | autonomy.cancel | `{runId}` | run snapshot (M9) |
-| autonomy.list | `{repo}` | `{initialized,configCommitted,runs,sessions}` (M9) |
+| autonomy.list | `{repo}` | `{initialized,configCommitted,policy,runs,sessions}` (M9; `policy` is the pinned policy or null) |
 | autonomy.status | `{repo,sessionId}` | session status, counts, blockers, publications and merges (M9) |
 | autonomy.records | `{repo,sessionId,resource,offset?,limit?,revision?}` | `{resource,offset,total,next,revision,items}` (M9) |
 | autonomy.feedback | `{repo,sessionId,requestId,message}` | `{status,seq}` (M9) |

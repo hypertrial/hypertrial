@@ -1099,11 +1099,6 @@ class Store:
         if fence is None:
             return False
         cycle_id = fence[0]
-        if payload.get("kind") == "audit_configured_checks":
-            # A blocked cycle is terminal, so read-only Audit checks may run on the accepted head it fenced.
-            status = db.execute("SELECT status FROM source_correction_cycles WHERE id=? AND session_id=?", (cycle_id, session_id)).fetchone()
-            if status is not None and status[0] == "blocked":
-                return False
         if payload.get("kind") == "review_final_source" and payload.get("source_cycle_id") == cycle_id:
             if job_id is None:
                 return True

@@ -2642,6 +2642,7 @@ class Coordinator:
         common += autonomy_final_review.reviewer_note(kind, local)
         if kind in autonomy_audit.JOBS:
             return common + autonomy_audit.prompt(kind)
+        common += autonomy_final_review.CHECKS_NOTE
         if kind == "review_verification" and autonomy_audit.enabled(self, job["payload"]):
             common += autonomy_audit.NOMINATION
         if kind in {"generate_spec", "generate_verification", "investigate_defect"}:
@@ -2679,7 +2680,7 @@ class Coordinator:
                     "complete cumulative diff, records, current checks, controls and proof evidence. Assess coverage, "
                     "cross-batch consistency, assumptions and unintended changes. You may rely on the two independent "
                     "source inspectors without claiming personal inspection of omitted files. Accept, revise or defer; "
-                    "correspondence is not a theorem.")
+                    "correspondence is not a theorem. " + autonomy_final_review.REVISE_NOTE)
         if kind == "review_spec":
             if autonomy_audit.enabled(self, job["payload"]):
                 common += autonomy_audit.REVIEW_SOURCE_CONTRACT
@@ -2743,11 +2744,11 @@ class Coordinator:
     def _queue_verification(self, job: dict, head: str, fas: dict, authors: list[str], suffix: str = "") -> None:
         """Queue Audit checks and verification on one accepted checkpoint; the final batch and early stops share this."""
         assert self.session_id
+        if self.store.source_head_fenced(self.session_id, head):
+            return  # a fenced head takes no checks or verification, even when a blocked cycle fenced it
         if autonomy_audit.configured_checks_enabled(self, job["payload"]) and self._check_plan([]):
             audit_payload = {"kind": "audit_configured_checks", "target_head": head}
             self._enqueue("ivl", "verifier", "audit.configured." + head + suffix, audit_payload)
-        if self.store.source_head_fenced(self.session_id, head):
-            return  # a fenced head takes no verification; a blocked cycle's checks above still run
         human = job["payload"].get("human_feedback")
         verification_item = "verification.inventory" + ("." + digest(human) if human is not None else "") + suffix
         self._enqueue(
@@ -3136,7 +3137,9 @@ class Coordinator:
                 {**job["payload"], "kind": "investigate_defect"},
             )
             return
-        if (kind == "generate_spec" and job["payload"].get("source_cycle_id")
+        # A continuation chunk (chunk, no round) that changes nothing is reviewed like any batch; it does not block its cycle.
+        continuation = "chunk" in job["payload"] and "round" not in job["payload"]
+        if (kind == "generate_spec" and job["payload"].get("source_cycle_id") and not continuation
                 and outcome.get("head") == job["payload"].get("target_head")
                 and result.get("decision") != "defer"):
             self.store.block_source_cycle(self.session_id, job["payload"]["source_cycle_id"],
@@ -3909,6 +3912,7 @@ class Coordinator:
                     "proposal": proposal,
                     "prior_authors": proposal["prior_authors"],
                     **({"human_feedback": review_payload["human_feedback"]} if "human_feedback" in review_payload else {}),
+                    **({"feedback": job["payload"]["feedback"]} if "feedback" in job["payload"] else {}),
                     "source_checks": job["payload"].get("source_checks", []),
                     "repair": job["payload"].get("repair"),
                     "targetfiles": job["payload"].get("targetfiles"),

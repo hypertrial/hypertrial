@@ -17,6 +17,7 @@ type Stage = 'start' | 'queued' | 'running' | 'stopping' | 'paused' | 'blocked' 
 const sessionLimits = [{ seconds: 1800, label: '30 Minutes' }, { seconds: 3600, label: '60 Minutes' }, { seconds: 7200, label: '120 Minutes' }];
 const sessionLabels: Record<AutonomySessionStatus, string> = { queued: 'Queued', running: 'Running', paused: 'Paused', completed: 'Completed', blocked: 'Blocked', failed: 'Failed', stopped: 'Stopped', invalidated: 'Invalidated' };
 const blockedLabels: Record<AutonomyBlockedReason, string> = { failed_jobs: 'Failed Jobs', deferred_decisions: 'Deferred Decisions', gap_findings: 'Gap Findings', unresolved_claims: 'Unresolved Claims' };
+const mergePolicyLabels: Record<'github-protected' | 'controller-private', string> = { 'github-protected': 'GitHub Protected', 'controller-private': 'Controller Private' };
 const resources: { value: AutonomyResource; label: string }[] = [
   { value: 'claims', label: 'Claims' }, { value: 'requirements', label: 'Requirements' }, { value: 'findings', label: 'Findings' },
   { value: 'evidence', label: 'Evidence' }, { value: 'jobs', label: 'Jobs' }, { value: 'inventory', label: 'Inventory' },
@@ -209,6 +210,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   const showLog = !!current && stage !== 'start' && stage !== 'queued';
   return <div className="autonomy" data-testid="autonomy-view" data-stage={stage}>
     <ErrorNotice error={launch.error ?? cancel.error}/>
+    {list.data.policy && <dl className="autonomy-summary" aria-label="Autonomy Policy"><div><dt>Merge Policy</dt><dd>{mergePolicyLabels[list.data.policy.mergePolicy]}</dd></div></dl>}
     {content}
     {showLog && <RunLog path={`/autonomy/runs/${encodeURIComponent(current!)}/log`} active={live} logBytes={logBytes}/>}
     {sessionData && <SessionRecords key={sessionData.sessionId} projectId={projectId} session={sessionData}/>}

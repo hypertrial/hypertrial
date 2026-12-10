@@ -209,7 +209,7 @@ Amendments recorded for M2:
 | `system.status` | none | `{mentat, codex, runner, operations}` (see below) |
 | `runner.start` | `operationId`, optional `recreate` | `operationId`; an operation whose snapshot reports the runner VM state |
 | `runner.stop` | none | the runner status after stopping |
-| `runner.image.build` | `operationId`, `repo`, optional `revision` | `operationId`; the snapshot's result carries `imageId`, `dockerfileSha256` and `revision` |
+| `runner.image.build` | `operationId`, `repo`, optional `revision`, optional `pin` (boolean; true writes the built image into the workspace configuration, as `mentat image build --pin`) | `operationId`; the snapshot's result carries `imageId`, `dockerfileSha256` and `revision` |
 
 `runner.start` and `runner.image.build` are operations: they use the same receipts, snapshots, cancellation and `operation.updated` notifications as verification.
 
@@ -1068,7 +1068,7 @@ Params are strict. The run and resume preflight steps are listed below the table
 | `autonomy.events` | `runId`, `after?`, `limit?` (1–1000, default 1000) | `{events, next, done}` | As `audit.events` |
 | `autonomy.log` | `runId`, `after?`, `limit?` (1–65536, default 65536) | `{text, next, size, done}` | As `audit.log` |
 | `autonomy.cancel` | `runId` | run snapshot | `not_found` |
-| `autonomy.list` | `repo` | `{initialized, configCommitted, runs:[summary], sessions:[{sessionId, status, head, base, createdAt, deadline}]}` | `invalid_request` (repository rule) |
+| `autonomy.list` | `repo` | `{initialized, configCommitted, policy: policy \| null, runs:[summary], sessions:[{sessionId, status, head, base, createdAt, deadline}]}` | `invalid_request` (repository rule) |
 | `autonomy.status` | `repo`, `sessionId` | `{sessionId, status, head, base, revision, freshness, counts, blockedBy, publications, merges, pendingFeedback}` | `invalid_request` (repository rule), `not_found` ("Session not found") |
 | `autonomy.records` | `repo`, `sessionId`, `resource` (one of the seven count keys), `offset?` (default 0), `limit?` (1–100, default 25), `revision?` | `{resource, offset, total, next, revision, items}` | `invalid_request` for a bad field; `not_found`; `conflict`: "The session changed; reload from the first page" when `revision` is given and differs |
 | `autonomy.feedback` | `repo`, `sessionId`, `requestId`, `message` | `{status:"recorded", seq}` | `not_found`; `invalid_request` for a completed or invalidated session; `conflict`: "The request ID was already used for another message" |
@@ -1102,7 +1102,7 @@ Notes on the methods:
 
 **`autonomy.init`.** `configCommitted` is true when `.mentat/workspace.json` at HEAD loads. The `policy` fields come from the pinned `policy.json`: `mergePolicy` is the pinned merge mode (`github-protected` when the pin has no merge authority), `autoMerge` is `auto_merge`, `sessionSeconds` is `session_seconds`, `concurrency`, `maxAttempts` and `reviewRounds` are as pinned, `localChecks` is `mandatory_local_checks`, `workerChecks` is `mandatory_worker_checks`, `sourceChecks` is `mandatory_source_checks` and `imageId` is `worker_profile.image_id`.
 
-**`autonomy.list`.** `initialized` is true when `policy.json` exists. `runs` are the receipts with this `repo`, newest first by `createdAt`, at most 100. `sessions` are the Store's sessions, newest first, at most 100, with `createdAt` and `deadline` as ISO-8601 UTC strings from `started_at` and `deadline`. Both lists are empty when the repository has no Store.
+**`autonomy.list`.** `initialized` is true when `policy.json` exists; `policy` is the pinned policy (the `autonomy.init` view) when it does, and null otherwise. `runs` are the receipts with this `repo`, newest first by `createdAt`, at most 100. `sessions` are the Store's sessions, newest first, at most 100, with `createdAt` and `deadline` as ISO-8601 UTC strings from `started_at` and `deadline`. Both lists are empty when the repository has no Store.
 
 **`autonomy.status`.** It is built from `autonomy_projection.project(store.integration_snapshot(sessionId))`, with the same bounds and killable subprocess as the projection.
 - `status`, `head` and `base` come from the projection's `session`, so `status` is `invalidated` when the source or policy changed.

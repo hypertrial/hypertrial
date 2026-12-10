@@ -398,7 +398,7 @@ describe('Setup routes',()=>{
       const started=await req('/api/v1/projects/p/image',{method:'POST',headers:{cookie,origin:'http://127.0.0.1:4310','x-csrf-token':csrf}});
       expect(started.status).toBe(202);
       const {operationId}=await started.json() as {operationId:string};
-      expect(calls[0]).toEqual(['runner.image.build',{operationId,repo:path,revision:base}]);
+      expect(calls[0]).toEqual(['runner.image.build',{operationId,repo:path,revision:base,pin:true}]);
       expect(await (await req(`/api/v1/operations/${operationId}`,{headers:{cookie}})).json()).toMatchObject({status:'completed',result:{imageId,logTail:'Successfully built'}});
       expect((await req('/api/v1/operations/not-an-operation',{headers:{cookie}})).status).toBe(400);
     } finally {server.close();}

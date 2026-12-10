@@ -174,6 +174,13 @@ def test_native_failure_needs_the_registered_witness(ledger, tmp_path, line, exp
                                        "failedLine": failed_line}
 
 
+@pytest.mark.parametrize("decision", ["revise", "defer"])
+def test_source_block_fences_checkpoint_for_revise_or_defer(ledger, tmp_path, decision):
+    _, snapshot = ledger
+    snapshot["decisions"] = [{"head": HEAD, "decision": decision, "source_batch_id": "source-review"}]
+    assert report(ledger, tmp_path)["obligations"][2]["status"] == "incomplete"
+
+
 def _fired_witness_with_source_unmapped_for_boundary(ledger, monkeypatch):
     """The boundary's witness fires, and its source is unmapped for its requirement: a carried mapping that is too narrow."""
     _, snapshot = ledger

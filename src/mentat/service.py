@@ -1332,7 +1332,9 @@ def autonomy_list(state: Path, repo: Path) -> dict:
     state = Path(state).expanduser().resolve()
     repo = _source(state, repo)
     path = state_path(repo, state)
-    return {"initialized": _policy_path(state, repo).is_file(), "configCommitted": _committed(repo),
+    initialized = _policy_path(state, repo).is_file()
+    return {"initialized": initialized, "configCommitted": _committed(repo),
+            "policy": _policy_view(load_policy_path(path)) if initialized else None,
             "runs": autonomy_run.runs(state, str(repo)),
             "sessions": _sessions(Store(path)) if path.is_file() else []}
 

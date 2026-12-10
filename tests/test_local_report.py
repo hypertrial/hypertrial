@@ -287,14 +287,15 @@ def test_every_open_ledger_finding_is_a_gap(checkout):
         {"status": "resolved", "summary": "not listed"},
         {"status": ["gap"], "summary": "not listed"},
     ]}
+    note = "Agent note (written before checks ran): "
     blocking = [
-        ("gap_finding", "Some tracked surfaces remain unmapped"),
+        ("gap_finding", note + "Some tracked surfaces remain unmapped"),
         ("unsupported_finding", "No checker covers this claim"),
-        ("inconclusive_finding", "review deferred"),
+        ("inconclusive_finding", note + "review deferred"),
     ]
     intermediate = [
-        ("awaiting_context_finding", "Some requirements remain uncertain"),
-        ("revision_requested_finding", "required context exceeds capacity"),
+        ("awaiting_context_finding", note + "Some requirements remain uncertain"),
+        ("revision_requested_finding", note + "required context exceeds capacity"),
     ]
 
     def listed(status):
@@ -321,7 +322,7 @@ def test_gaps_name_their_sources_and_repeat_once(checkout):
         ("snapshot", "file over 5 MB not sent: big.bin"),
         ("check_discovery", NO_CHECKS),
         ("formal_gaps", "formal gap: claims remain unresolved"),
-        ("inconclusive_finding", "Not reproduced by a trusted worker"),
+        ("inconclusive_finding", "Agent note (written before checks ran): Not reproduced by a trusted worker"),
         ("spend", "1 model call could not be metered; spend may be understated"),
         ("spend", "2 in-flight model calls cut short; their spend may not be counted"),
         ("model_calls", "1 of 3 model calls failed"),

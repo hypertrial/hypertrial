@@ -33,8 +33,9 @@ from .autonomy_responses import ResponsesAgent
 from .autonomy_runtime import CodexAgent, GitHub, codex_ready
 from .autonomy_state import Store
 from .check_discovery import NO_CHECKS, discover
+from .colima import RunnerError
 from .project import safe_relative_path
-from .worker_docker import DockerWorker, runner_ready
+from .worker_docker import DockerWorker, runner_ready, runner_unshared
 
 _ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _CONFIG = ".mentat/workspace.json"
@@ -601,6 +602,15 @@ def _partial_line(meter: CostCap) -> str | None:
     return None
 
 
+def _runner_lost() -> bool:
+    # shortcut: the runner is probed once, after a blocked session, so a runner lost and restored mid-session is not seen; upgrade when the worker reports runner loss per job.
+    try:
+        runner_unshared()
+    except RunnerError:
+        return True
+    return False
+
+
 def _verdict(session: str, meter: CostCap, *, interrupted: bool, timed_out: bool) -> tuple[int, str | None]:
     if interrupted:
         return 130, None
@@ -832,6 +842,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         timed = timed_out.is_set() or late
         status = "interrupted" if interrupted.is_set() else "timed out" if timed else session["status"]
         code, message = _verdict(session["status"], meter, interrupted=interrupted.is_set(), timed_out=timed)
+        if code == 0 and session["status"] == "blocked" and _runner_lost():
+            code, message = 2, "mentat: the runner became unavailable; run again"  # a failed audit, not a Run Again slot
     except BaseException as exc:  # every exit after the snapshot leaves a report; the exception still propagates
         write_report("interrupted" if isinstance(exc, KeyboardInterrupt) else f"unexpected error ({type(exc).__name__})")
         raise

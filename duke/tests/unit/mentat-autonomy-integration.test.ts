@@ -121,7 +121,7 @@ describe.skipIf(process.env.DUKE_DOCKER_TESTS !== '1')('Mentat autonomy integrat
     const head = git(source, 'rev-parse', 'HEAD');
     const base = git(source, 'rev-parse', 'origin/main');
     expect(await s.initAutonomy(project.id, {})).toEqual({ ...init, configCommitted: true }); // the same pin replays
-    expect(await s.listAutonomy(project.id)).toEqual({ initialized: true, configCommitted: true, runs: [], sessions: [] });
+    expect(await s.listAutonomy(project.id)).toEqual({ initialized: true, configCommitted: true, policy: init.policy, runs: [], sessions: [] });
 
     const journalBefore = sha256(journal);
     const started = await s.startAutonomy(project.id, { runId: RUN_ID, backend: 'codex' });

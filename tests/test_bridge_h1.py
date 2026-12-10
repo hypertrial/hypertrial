@@ -119,6 +119,17 @@ def wait_operation(api, operation_id: str) -> dict:
     return api.call("operation.get", {"operationId": operation_id})
 
 
+def test_a_runner_image_build_with_pin_pins_the_built_image(state, repo, api, monkeypatch):
+    pins = []
+    monkeypatch.setattr(image, "pin", lambda root, image_id: pins.append((root, image_id)))
+    api.call("runner.image.build", {"operationId": "build-pin", "repo": str(repo), "pin": True})
+    assert wait_operation(api, "build-pin")["status"] == "completed"
+    assert pins == [(repo, IMAGE)]
+    api.call("runner.image.build", {"operationId": "build-plain", "repo": str(repo)})
+    assert wait_operation(api, "build-plain")["status"] == "completed"
+    assert len(pins) == 1  # without pin, the image is built and not pinned
+
+
 def running(state, operation_id: str, params: dict):
     """A receipt left running with its owner lock held, as a live bridge leaves it. Close the returned file to end it."""
     directory = Bridge(state).state_directory() / "bridge-operations" / operation_id
