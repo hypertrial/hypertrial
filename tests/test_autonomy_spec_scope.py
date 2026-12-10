@@ -1297,9 +1297,34 @@ def test_endpoint_reads_shared_spec_once_and_checks_each_requirement(tmp_path, m
     if missing_id is None:
         assert _endpoint(SimpleNamespace(repo=root), revision, inventory) == fas
     else:
-        with pytest.raises(ValueError, match='missing its persistent requirement ID'):
+        with pytest.raises(ValueError, match='does not contain persistent requirement ID'):
             _endpoint(SimpleNamespace(repo=root), revision, inventory)
     assert calls.count((revision, SPEC_PATH)) == 1
+
+
+@pytest.mark.parametrize('spec_path, message', [
+    (SPEC_PATH + ' <!-- ' + REQUIREMENT_IDS[0] + ' -->', 'does not exist'),
+    (SPEC_PATH, 'does not contain persistent requirement ID ' + REQUIREMENT_IDS[0]),
+])
+def test_spec_path_errors_name_the_document_and_distinguish_absence_from_missing_id(tmp_path, spec_path, message):
+    from mentat.autonomy_spec_scope import validate_specification
+
+    fas = _fas()
+    fas['requirements'][0]['spec_path'] = spec_path
+    root = _write_fas(tmp_path, fas)
+    if spec_path == SPEC_PATH:
+        (root / SPEC_PATH).write_text('\n'.join(REQUIREMENT_IDS[1:]))
+    with pytest.raises(ValueError, match=re.escape('OpenSpec document ' + spec_path + ' ' + message)):
+        validate_specification(root)
+
+
+def test_generation_instructions_require_plain_spec_path_and_list_assumptions():
+    from mentat.autonomy_spec_scope import GENERATION_INSTRUCTIONS
+
+    assert 'spec_path set to exactly the plain OpenSpec document path openspec/specs/<name>/spec.md' in GENERATION_INSTRUCTIONS
+    assert '<!-- mentat:requirement-id=<uuid>; area=<area> -->' in GENERATION_INSTRUCTIONS
+    assert 'assumptions (a list of strings, [] when none)' in GENERATION_INSTRUCTIONS
+    assert 'in an HTML comment' not in GENERATION_INSTRUCTIONS
 
 
 @pytest.mark.parametrize('always_invalid', [False, True])
