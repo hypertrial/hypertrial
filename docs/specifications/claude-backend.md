@@ -36,8 +36,8 @@ scope drafts always use Claude.
   service (`_limits`, `_cost_cap`, preflights), the bridge, hosted autonomy
   (`autonomy_run.py`), and reports. An unknown value stays a usage error.
 - `claude` takes a cost cap: default $2.00, allowed $1.00–$50. Each
-  in-flight Claude call reserves its worst case (1M-token prompt plus 64,000
-  output tokens at the long-prompt rate, about $0.66), and that reserve is
+  in-flight Claude call reserves its worst case (1M-token prompt plus 128,000
+  output tokens, the model maximum, at the long-prompt rate, about $0.82), and that reserve is
   never clamped, so a $1.00 cap admits one call. `responses` keeps $0.50–$50
   and its reserve (clamped to a smaller cap). Below the floor: the service
   refuses with `invalid_request` ("costCap must be from 1.00 to 50 dollars"),
@@ -71,7 +71,7 @@ scope drafts always use Claude.
   that the SDK does not wrap. The `ant` token call waits at most
   min(30 s, the remaining deadline) and is skipped once cancelled. One streamed
   `messages.stream(...)` call, final message via `get_final_message()`:
-  model `claude-haiku-5-5`, `max_tokens` 64000, `thinking={"type":
+  model `claude-haiku-5-5`, `max_tokens` 128000 (`MAX_TOKENS`), `thinking={"type":
   "adaptive"}`, `output_config={"effort": "xhigh", "format": {"type":
   "json_schema", "schema": AGENT_SCHEMA}}`, one user message holding the job
   prompt, no tools, no system prompt, no `fallbacks`, no betas.
@@ -84,7 +84,14 @@ scope drafts always use Claude.
   "claude-haiku-5-5"`. `refusal` fails with the category recorded
   (`refusal: <category or none>`); `max_tokens` fails as "output limit
   reached". The answer is the first text block; over `OUTPUT_LIMIT` bytes it
-  fails.
+  fails. A failed attempt is never a result: when the job's last attempt
+  fails, `autonomy.py` records the job `succeeded` with `exhausted: true` (the
+  attempt limit, for any failure), and no result is stored.
+- Streamed, so the SDK's non-streaming timeout check does not apply. The
+  stream's timeout is the remaining deadline, and each agent call is capped at
+  `MAX_AGENT_SECONDS` (1200 s). In the failed live run each 64,000-token
+  attempt finished within about 265 s of the one before, so 128K tokens stay
+  near 9 minutes at that rate or faster.
 - Success: `claude-events.jsonl` (one `message.completed` event: message id,
   model, effort, stop_reason, usage, request id) and `claude-result.json`;
   returns `{"status": "succeeded", ..., "backend": "claude", "model":
@@ -108,11 +115,15 @@ scope drafts always use Claude.
   must be absent, null or 0 (Mentat sends no `cache_control`); anything else,
   or malformed usage, raises `ValueError` (fail closed, run stops unmetered).
 - The cost meter in `local_command.py` prices each call by its backend.
-  A call with `usage_unknown` settles at the backend's reserve ($0.66 claude,
+  A call with `usage_unknown` settles at the backend's reserve ($0.82 claude,
   $0.50 responses) instead of $0 and ends the run as the unmetered stop
   ("usage unknown", exit 2). A call of that kind cut short by the meter's own
   stop (cap, time limit, interrupt) settles at the reserve as cancelled, so the
   stop's own exit code stands.
+- `cost.json` (and `report.json`'s `cost`) for claude and responses carries
+  `reserve_settled: {calls, dollars}`: how many calls settled at the reserve
+  because their usage was unknown, and the dollars of `spent` they account for.
+  Codex has no dollars, so its report has no such field.
 
 ### Status and sign-in (bridge)
 - `system.status` gains `claude: {installed, signedIn, model, detail}`.
@@ -136,6 +147,9 @@ scope drafts always use Claude.
   Claude**.
 
 ## Open (reported, not changed by the review fixes)
+- The live audit's attempt 2 was all thinking (64,000 thinking tokens of 64,000
+  output). `MAX_TOKENS` is now the model maximum, but a call can still run out
+  during thinking at `xhigh`; the next live audit decides whether 128K is enough.
 - Autonomy sessions on `claude` still record the attested policy's model
   `gpt-6.1-terra` at `high` (`autonomy_policy` schema 4 and
   `autonomy_config.validate_config`, which `check_policy` compares). The real
@@ -156,6 +170,8 @@ scope drafts always use Claude.
   mid-stream, 429/529 retry then success, billing 400 no retry, environment
   keys present but not sent, token absent from every output file.
 - Pricing: both tiers, the 100,000 boundary, cache tokens fail closed.
+- Reserve: derived from `MAX_TOKENS`, about $0.82, under the $1.00 claude cap
+  floor; unknown-usage and cut-short calls count in `reserve_settled`.
 - Service/bridge/CLI: default backend is `claude`; preflight messages.
 - Review fixes (targeted): cap floor in CLI, service and Duke; reserve
   unclamped for claude; usage_unknown settlement and cancel exemption;

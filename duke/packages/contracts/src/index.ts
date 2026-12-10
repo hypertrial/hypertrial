@@ -239,7 +239,7 @@ const costCapSchema = z.number().min(0.5).max(50);
 // claude and responses take a cost cap; codex does not.
 const costCapBackend = (backend: string) => backend === 'claude' || backend === 'responses';
 const costCapMessage = { message: 'costCap is only valid with the claude and responses backends.' };
-// claude takes at least $1: one call reserves $0.66, its worst case. responses keeps $0.50.
+// claude takes at least $1: one call reserves $0.82, its worst case. responses keeps $0.50.
 const claudeCostCapFloor = (value: { backend: string; costCap?: number }) => value.backend !== 'claude' || value.costCap === undefined || value.costCap >= 1;
 const claudeCostCapFloorMessage = { message: 'costCap must be at least 1 for the claude backend.' };
 const auditStartBaseSchema = z.object({ auditId: auditIdSchema, workspaceId: uuidSchema, seconds: z.number().int().min(60).max(3600).optional() });

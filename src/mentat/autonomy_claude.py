@@ -33,7 +33,7 @@ from .pricing import claude_units
 
 MODEL = "claude-haiku-5-5"
 _BASE_URL = "https://api.anthropic.com"  # tests monkeypatch this, as claims_notion.API is patched
-MAX_TOKENS = 64000
+MAX_TOKENS = 128000  # the model's maximum output, thinking included; 64000 ran out during thinking in a live audit
 _EFFORT = "xhigh"
 _MAX_ATTEMPTS = 4  # as ResponsesAgent: only 429, 529, 5xx and connection errors retry; billing and other 4xx do not
 _RETRY_AFTER_LIMIT = 60.0

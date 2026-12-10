@@ -186,7 +186,7 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
     if backend == "codex" and _given(ctx, "cost_cap"):
         raise typer.BadParameter("--cost-cap does not apply to --agent-backend codex; a ChatGPT plan has no dollar cap")
     if backend == "claude" and cost_cap < 1:
-        raise typer.BadParameter("--cost-cap must be at least 1 for --agent-backend claude; one call reserves up to $0.66")
+        raise typer.BadParameter("--cost-cap must be at least 1 for --agent-backend claude; one call reserves up to $0.82")
     with queue_turn("audit", "mentat check", evidence.resolve_state(ctx.obj["state"]), os.getcwd()):
         return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
                                  open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)

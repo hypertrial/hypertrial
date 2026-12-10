@@ -183,7 +183,7 @@ def test_success_sends_pinned_request_and_writes_private_artifacts(fake_messages
     body = request["body"]
     assert request["path"] == "/v1/messages" and body.pop("stream") is True
     assert body == {
-        "model": MODEL, "max_tokens": 64000, "messages": [{"role": "user", "content": "review the source"}],
+        "model": MODEL, "max_tokens": autonomy_claude.MAX_TOKENS, "messages": [{"role": "user", "content": "review the source"}],
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": "xhigh", "format": {"type": "json_schema", "schema": autonomy_claude._API_SCHEMA}},
     }

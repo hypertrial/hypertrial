@@ -12,12 +12,13 @@ import pytest
 from test_local_command import FakeAgent
 from typer.testing import CliRunner
 
-from mentat import autonomy_claude, cli, colima, local_command, service, workspace
+from mentat import autonomy_claude, cli, colima, local_command, pricing, service, workspace
 from mentat import bridge as bridge_module
 from mentat.bridge import Bridge
 
 SIGNED_IN = {"installed": True, "signedIn": True, "model": "claude-haiku-5-5", "detail": "Signed in to Claude"}
 AID = "a" * 32
+RESERVE_DOLLARS = pricing.claude_worst_case_units(autonomy_claude.MAX_TOKENS) / pricing.UNITS_PER_DOLLAR
 USAGE = {"input_tokens": 1000, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
 
 
@@ -241,24 +242,27 @@ def meter_for(behave, backend, cap=10.0, stop=lambda: None, stopping=lambda: Fal
     return local_command.CostCap(agent, cap, stop, stopping, backend=backend)
 
 
-@pytest.mark.parametrize("backend, dollars", [("claude", 0.66), ("responses", 0.5)])
+@pytest.mark.parametrize("backend, dollars", [("claude", RESERVE_DOLLARS), ("responses", 0.5)])
 def test_a_call_with_unknown_usage_settles_at_the_backend_reserve_and_stops_the_run(backend, dollars):
     stops = []
     meter = meter_for(lambda: UNKNOWN, backend, stop=lambda: stops.append(True))
     assert meter.run(Path("."), {}, Path("."), timeout_seconds=5)["status"] == "failed"
     report = meter.report()
     assert report["spent"] == pytest.approx(dollars) and report["unmetered"] == 1 and report["reason"] == "usage unknown"
+    assert report["reserve_settled"] == {"calls": 1, "dollars": pytest.approx(dollars)}
     assert stops == [True]
     refused = meter.run(Path("."), {}, Path("."), timeout_seconds=5)  # the stop refuses the next call, and names its model
     assert refused["status"] == "failed" and refused["model"] == ("claude-haiku-5-5" if backend == "claude" else "gpt-6.1-terra")
 
 
 def test_claude_cap_of_one_dollar_admits_one_call_at_the_worst_case_reserve():
+    assert RESERVE_DOLLARS < 1.0  # the claude cap floor
     ok = {"status": "succeeded", "result": {}, "session_id": "msg_1", "backend": "claude",
           "events": [{"type": "message.completed", "usage": USAGE}]}
     meter = meter_for(lambda: ok, "claude", cap=1.0)
     assert meter.run(Path("."), {}, Path("."), timeout_seconds=5)["status"] == "succeeded"
     assert meter.report()["calls"] == 1 and meter.report()["capped"] is False
+    assert meter.report()["reserve_settled"] == {"calls": 0, "dollars": 0.0}  # a metered call settles at its usage
 
 
 def test_a_call_with_unknown_usage_cut_short_by_our_own_stop_is_cancelled_not_unmetered():
@@ -269,5 +273,6 @@ def test_a_call_with_unknown_usage_cut_short_by_our_own_stop_is_cancelled_not_un
     assert meter.run(Path("."), {}, Path("."), timeout_seconds=5)["cancelled"] is True
     report = meter.report()
     assert report["cancelled"] == 1 and report["unmetered"] == 0 and report["reason"] is None
-    assert report["spent"] == pytest.approx(0.66)
+    assert report["spent"] == pytest.approx(RESERVE_DOLLARS)
+    assert report["reserve_settled"]["calls"] == 1  # settled at the reserve, and cut short
     assert local_command._verdict("blocked", meter, interrupted=False, timed_out=True)[0] == 3  # the time limit, not exit 2

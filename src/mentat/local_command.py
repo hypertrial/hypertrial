@@ -444,6 +444,8 @@ class CostCap:
         self.cancelled = 0  # calls cut short by a stop that this run requested
         self.unmetered = 0
         self.unmetered_reason: str | None = None
+        self.reserve_settled_calls = 0  # calls settled at the reserve because their usage was unknown
+        self.reserve_settled_units = 0  # the part of spent that those calls account for
         self.in_flight = 0
         self.first_error: str | None = None
         self.reason: str | None = None  # why new calls stop
@@ -483,7 +485,8 @@ class CostCap:
         except Exception:
             self._settle(0, "agent call raised", None)
             raise
-        if result.get("usage_unknown"):  # billed but unreadable: settles at the worst case, so the cap still holds
+        unknown = bool(result.get("usage_unknown"))
+        if unknown:  # billed but unreadable: settles at the worst case, so the cap still holds
             cost = self._reserve_units
             # A call cut short by our own stop ends the run as that stop; it is not an unmetered call.
             cancelled = result.get("cancelled") is True and self._stopping()
@@ -493,18 +496,21 @@ class CostCap:
                 cost, reason = (_tokens(result) if self._codex else _billed(result, self.backend)), None
             except ValueError:
                 cost, reason = 0, "usage not reported"
-        self._settle(cost, reason, result)
+        self._settle(cost, reason, result, unknown=unknown)
         if reason is not None:
             return self._refused(reason)
         if self._codex and result.get("status") != "succeeded":  # the coordinator stores this error as a finding
             return {**result, "error": _shown(result.get("error", ""))}
         return result
 
-    def _settle(self, cost: int | Fraction, reason: str | None, result: dict | None) -> None:
+    def _settle(self, cost: int | Fraction, reason: str | None, result: dict | None, *, unknown: bool = False) -> None:
         with self._idle:
             self.in_flight -= 1
             self._reserved_units -= self._reserve_units
             self._spent_units += cost
+            if unknown:
+                self.reserve_settled_calls += 1
+                self.reserve_settled_units += cost
             cancelled = (reason is None and result is not None and result.get("cancelled") is True
                          and self._stopping())
             if cancelled:
@@ -554,7 +560,10 @@ class CostCap:
                       "failed": self.failed, "in_flight": self.in_flight, "capped": self.capped, "reason": self.reason}
             if self._codex:
                 return {"cap": None, "tokens": self._spent_units, **counts}
-            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "tokens": None, **counts}
+            # spent from calls whose usage was unknown, settled at the reserve rather than their real cost
+            settled = {"calls": self.reserve_settled_calls, "dollars": round(self.reserve_settled_units / pricing.UNITS_PER_DOLLAR, 6)}
+            return {"cap": self._cap, "spent": round(self._spent_units / pricing.UNITS_PER_DOLLAR, 6), "tokens": None,
+                    "reserve_settled": settled, **counts}
 
 
 def _tokens(result: dict) -> int:

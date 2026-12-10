@@ -932,7 +932,7 @@ def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child, env_keys
 
 def _cost_cap(backend: str, cost_cap) -> float | None:
     """The stored cap in dollars: null on codex, which takes none; 2.00 on claude and responses when omitted.
-    Claude takes at least $1.00, above the $0.66 worst case one call reserves; responses takes at least $0.50."""
+    Claude takes at least $1.00, above the $0.82 worst case one call reserves; responses takes at least $0.50."""
     if backend == "codex":
         if cost_cap is not None:
             raise workspace.WorkspaceError("invalid_request", "costCap is only for the claude and responses backends")
