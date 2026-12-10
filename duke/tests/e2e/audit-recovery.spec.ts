@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { detail, mock, snapshot } from '../fixtures/ui';
+import { detail, mock, snapshot , needsEmpty } from '../fixtures/ui';
 
 test('saved settings stay visible after refresh fails and remain out of later patches', async ({ page }) => {
   let settings = { ...snapshot.settings };
@@ -8,6 +8,7 @@ test('saved settings stay visible after refresh fails and remain out of later pa
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'fixture' } });
     if (path.endsWith('/state')) {
       if (refreshFailed) return route.fulfill({ status: 503, json: { error: 'Temporary workspace refresh failure' } });
@@ -56,6 +57,7 @@ for (const cookieEstablished of [false, true]) {
         }
         return route.fulfill({ status: 401, json: { error: 'This sign-in link expired. Click Duke in the Dock again.' } });
       }
+      if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
       if (path.endsWith('/session')) {
         return authenticated ? route.fulfill({ json: { csrfToken: 'fixture' } }) : route.fulfill({ status: 401, json: { error: 'Click Duke in the Dock to sign in.' } });
       }
@@ -67,7 +69,7 @@ for (const cookieEstablished of [false, true]) {
     expect(await page.evaluate(() => location.hash)).toBe('');
     expect(await page.evaluate(() => location.pathname)).toBe('/');
     await page.getByRole('button', { name: /retry|try again/i }).click();
-    if (cookieEstablished) await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
+    if (cookieEstablished) await expect(page.getByRole('heading', { name: 'Nothing Needs You' })).toBeVisible();
     else await expect(page.getByRole('paragraph').filter({ hasText: 'Click Duke in the Dock to sign in.' })).toBeVisible();
     expect(hashes.every(hash => hash === '')).toBe(true);
     expect(posts).toEqual([{ nonce: 'temporary-fixture' }]);
@@ -82,6 +84,7 @@ for (const succeeds of [true, false]) test(`a pending message ${succeeds ? 'succ
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'fixture' } });
     if (path.endsWith('/state')) return route.fulfill({ json: snapshot });
     if (path.endsWith('/tasks/t1/message')) { sent.push(route.request().postDataJSON()); received(); await gate; return route.fulfill(succeeds ? { json: { sent: true } } : { status: 503, json: { error: 'Send failed' } }); }
@@ -89,7 +92,7 @@ for (const succeeds of [true, false]) test(`a pending message ${succeeds ? 'succ
     return route.fulfill({ status: 404, json: { error: 'unexpected endpoint' } });
   });
   try {
-    await page.goto('/tasks/t1');
+    await page.goto('/projects/p1?view=task&task=t1');
     await page.getByRole('button', { name: 'Start Follow-Up' }).click();
     const input = page.getByLabel('Direction for the task');
     await input.fill('First direction');
@@ -101,13 +104,4 @@ for (const succeeds of [true, false]) test(`a pending message ${succeeds ? 'succ
     if (!succeeds) await expect(page.getByText('Send failed')).toBeVisible();
     expect(sent).toEqual([{ text: 'First direction' }]);
   } finally { release(); }
-});
-
-test('command palette Overview opens the board after visiting a project', async ({ page }) => {
-  await mock(page); await page.goto('/projects/p1');
-  await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
-  await page.keyboard.press('Meta+k');
-  await page.getByRole('dialog', { name: 'Jump To' }).getByRole('button', { name: 'Overview' }).click();
-  await expect(page.getByRole('heading', { name: 'Flight Board' })).toBeVisible();
-  await expect(page).toHaveURL(/\/$/);
 });

@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { snapshot } from '../fixtures/ui';
+import { snapshot , needsEmpty } from '../fixtures/ui';
 
 const operation = '11111111-1111-4111-8111-111111111111';
 const digest = 'a'.repeat(64);
@@ -36,6 +36,7 @@ async function mockSetup(page: Page, initial: Omit<Partial<Live>, 'bodies'> & { 
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path.endsWith('/events')) return route.abort();
+    if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/state')) return route.fulfill({ json: { ...snapshot, readiness: live.readiness ?? [], settings: { ...snapshot.settings, theme: live.theme ?? 'light' } } });
     if (path.endsWith('/system')) return route.fulfill({ json: { ...pinned, codex: { ...pinned.codex, ...live.codex }, claude: { ...pinned.claude, ...live.claude }, runner: runners[live.runner], ...(live.inProgress ? { operations: live.inProgress } : {}) } });
@@ -73,8 +74,8 @@ async function tabTo(page: Page, target: Locator) {
 
 test('a missing runner names its start action', async ({ page }) => {
   await mockSetup(page, { runner: 'missing' });
-  await page.goto('/setup');
-  await expect(page.getByRole('heading', { name: 'Setup', exact: true })).toBeVisible();
+  await page.goto('/settings');
+  await expect(page.getByRole('heading', { name: 'This Mac', exact: true })).toBeVisible();
   await expect(page.getByText('Start the runner before verifying candidates.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Start Runner', exact: true })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Stop Runner', exact: true })).toHaveCount(0);
@@ -82,14 +83,14 @@ test('a missing runner names its start action', async ({ page }) => {
 
 test('a stopped runner starts without recreating it', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'stopped' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await page.getByRole('button', { name: 'Start Runner', exact: true }).click();
   await expect.poll(() => live.bodies).toEqual([{ path: '/api/v1/runner/start', body: { recreate: false } }]);
 });
 
 test('a running runner stops, and recreate waits for confirmation', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'running' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('Build each project image below to check its committed .mentat/Dockerfile.')).toBeVisible();
   await page.getByRole('button', { name: 'Recreate Runner', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Recreate Runner?' });
@@ -105,7 +106,7 @@ test('a running runner stops, and recreate waits for confirmation', async ({ pag
 
 test('a drifted runner recreates after confirmation', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'drift' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('The runner configuration differs from the pinned runner.')).toBeVisible();
   await expect(page.getByText('Recreate the runner, then select Check Again.')).toBeVisible();
   await page.getByRole('button', { name: 'Recreate Runner', exact: true }).click();
@@ -115,7 +116,7 @@ test('a drifted runner recreates after confirmation', async ({ page }) => {
 
 test('an errored runner shows its detail and offers recreate', async ({ page }) => {
   await mockSetup(page, { runner: 'error' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('Colima could not report the runner status.')).toBeVisible();
   await expect(page.getByText('Recreate the runner, then select Check Again.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Recreate Runner', exact: true })).toBeEnabled();
@@ -124,7 +125,7 @@ test('an errored runner shows its detail and offers recreate', async ({ page }) 
 
 test('an errored runner with a start action starts without a destructive primary action', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'errorStart' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('Host mounts could not be verified.')).toBeVisible();
   await expect(page.getByText('Start the runner before verifying candidates.')).toBeVisible();
   const start = page.getByRole('button', { name: 'Start Runner', exact: true });
@@ -137,7 +138,7 @@ test('an errored runner with a start action starts without a destructive primary
 
 test('the runner primary action and recreate confirmation work from the keyboard', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'drift' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   const recreate = page.getByRole('button', { name: 'Recreate Runner', exact: true });
   await tabTo(page, recreate);
   await page.keyboard.press('Enter');
@@ -156,11 +157,10 @@ test('the runner primary action and recreate confirmation work from the keyboard
 
 test('Setup offers Check Again when the Claude readiness check could not run, and sends one more check', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'running', readiness: [
-    { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Claude readiness check could not run; use Check Again in Setup' },
+    { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Claude readiness check could not run; use Check Again in Settings' },
   ] });
-  await page.goto('/setup');
-  const section = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Claude', exact: true }) });
-  await section.getByRole('button', { name: 'Check Again', exact: true }).click();
+  await page.goto('/settings');
+  await page.getByRole('region', { name: 'Claude', exact: true }).getByRole('button', { name: 'Check Again', exact: true }).click();
   await expect.poll(() => live.bodies).toEqual([{ path: '/api/v1/settings/claude-check', body: null }]);
 });
 
@@ -169,14 +169,14 @@ test('setup shows the New Task sandbox result for Claude beside Codex', async ({
     { id: 'sandbox', label: 'Bounded Execution', status: 'ready', detail: 'Codex sandbox passed.' },
     { id: 'claude-sandbox', label: 'Claude Bounded Execution', status: 'error', detail: 'Native sandbox probe failed: secret unreadable.' },
   ] });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.locator('.settings-section', { has: page.locator('#setup-codex') }).getByText('Codex sandbox passed.')).toBeVisible();
   await expect(page.locator('.settings-section', { has: page.locator('#setup-claude') }).getByText('Native sandbox probe failed: secret unreadable.')).toBeVisible();
 });
 
 test('a Codex version mismatch names the pinned version and the next action', async ({ page }) => {
   await mockSetup(page, { runner: 'running', codex: { found: 'codex-cli 0.173.0', ready: false, detail: 'Unsupported Codex version; expected 0.174.0.' } });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('Unsupported Codex version; expected 0.174.0.')).toBeVisible();
   await expect(page.getByText('Resolve the detail above, then select Check Again.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Check Again', exact: true })).toBeEnabled();
@@ -184,8 +184,8 @@ test('a Codex version mismatch names the pinned version and the next action', as
 
 test('Setup shows Claude not signed in, and Sign In to Claude starts the sign-in and then shows it signed in', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'running', claude: { signedIn: false, detail: 'Not signed in. Sign in to Claude to use it for audits.' } });
-  await page.goto('/setup');
-  const section = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Claude', exact: true }) });
+  await page.goto('/settings');
+  const section = page.getByRole('region', { name: 'Claude', exact: true });
   await expect(section.getByText('Not Signed In', { exact: true })).toBeVisible();
   await expect(section.getByText('Not signed in. Sign in to Claude to use it for audits.')).toBeVisible();
   await section.getByRole('button', { name: 'Sign In to Claude', exact: true }).click();
@@ -194,18 +194,9 @@ test('Setup shows Claude not signed in, and Sign In to Claude starts the sign-in
   await expect(section.getByRole('button', { name: 'Sign In to Claude', exact: true })).toHaveCount(0);
 });
 
-test('a not-ready readiness indicator with a Setup action links to Setup', async ({ page }) => {
-  await mockSetup(page, { runner: 'stopped', readiness: [{ id: 'runner', label: 'Runner', status: 'missing', detail: 'The runner VM is stopped.', next: 'start_runner' }] });
-  await page.goto('/');
-  await page.getByText('Runner: Missing').click();
-  await page.getByRole('link', { name: 'Open Setup', exact: true }).click();
-  await expect(page).toHaveURL(/\/setup$/);
-  await expect(page.getByRole('heading', { name: 'Setup', exact: true })).toBeVisible();
-});
-
 test('a project image build shows its image ID and log tail', async ({ page }) => {
   await mockSetup(page, { runner: 'running' });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await page.getByRole('button', { name: 'Build Image', exact: true }).click();
   await expect(page.getByText('sha256:' + 'b'.repeat(64))).toBeVisible();
   await expect(page.getByText('Successfully built')).toBeVisible();
@@ -213,7 +204,7 @@ test('a project image build shows its image ID and log tail', async ({ page }) =
 
 test('a failed project image build names the error and the retry', async ({ page }) => {
   await mockSetup(page, { runner: 'running', receipt: failedImage });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await page.getByRole('button', { name: 'Build Image', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'Docker build failed with exit status 1.' })).toBeVisible();
   await expect(page.getByText('Fix the reported error, then select Build Image again.')).toBeVisible();
@@ -221,7 +212,7 @@ test('a failed project image build names the error and the retry', async ({ page
 
 test('a runner start runs to completion without a reload', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'stopped', receipt: runningRunner });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await page.getByRole('button', { name: 'Start Runner', exact: true }).click();
   await expect(page.getByText('Runner operation running…')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Start Runner', exact: true })).toBeDisabled();
@@ -236,7 +227,7 @@ for (const [status, text] of [
   ['canceled', 'The operation was canceled. Then select a runner action again.'],
 ] as const) test(`${status === "interrupted" ? "an" : "a"} ${status} runner start names the next action`, async ({ page }) => {
   await mockSetup(page, { runner: 'stopped', receipt: { ...runningRunner, status } });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await page.getByRole('button', { name: 'Start Runner', exact: true }).click();
   await expect(page.getByText(text)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Start Runner', exact: true })).toBeEnabled();
@@ -244,7 +235,7 @@ for (const [status, text] of [
 
 test('an incomplete runner receipt shows its reason and the next action', async ({ page }) => {
   await mockSetup(page, { runner: 'stopped', receipt: { ...runningRunner, status: 'incomplete', error: 'Mentat returned an invalid operation receipt. Required' } });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await page.getByRole('button', { name: 'Start Runner', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'Mentat returned an invalid operation receipt.' })).toBeVisible();
   await expect(page.getByText('Select Check Again, then select a runner action again.')).toBeVisible();
@@ -252,7 +243,7 @@ test('an incomplete runner receipt shows its reason and the next action', async 
 
 test('a reloaded page attaches to a runner operation still in progress', async ({ page }) => {
   const live = await mockSetup(page, { runner: 'stopped', inProgress: { runner: operation }, receipt: runningRunner });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('Runner operation running…')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Start Runner', exact: true })).toBeDisabled();
   live.receipt = { ...runningRunner, status: 'completed' }; live.runner = 'running'; delete live.inProgress;
@@ -263,7 +254,7 @@ test('a reloaded page attaches to a runner operation still in progress', async (
 
 test('a reloaded page attaches to a project image build still in progress', async ({ page }) => {
   await mockSetup(page, { runner: 'running', inProgress: { image: { operationId: operation, repo: project.path } }, receipt: { ...completedImage, status: 'running' } });
-  await page.goto('/setup');
+  await page.goto('/settings');
   await expect(page.getByText('Building image…')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Build Image', exact: true })).toBeDisabled();
 });
@@ -272,8 +263,8 @@ for (const theme of ['light', 'dark'] as const) for (const width of [1280, 1440,
   test(`setup fits ${theme} theme at ${width}px without overflow`, async ({ page }) => {
     await mockSetup(page, { runner: 'running', theme });
     await page.setViewportSize({ width, height: 900 });
-    await page.goto('/setup');
-    await expect(page.getByRole('heading', { name: 'Setup', exact: true })).toBeVisible();
+    await page.goto('/settings');
+    await expect(page.getByRole('heading', { name: 'This Mac', exact: true })).toBeVisible();
     const overflow = await page.locator('.page').evaluate(element => element.scrollWidth - element.clientWidth);
     expect(overflow).toBeLessThanOrEqual(1);
   });

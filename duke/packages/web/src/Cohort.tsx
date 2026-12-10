@@ -147,8 +147,8 @@ function CohortStart({ cohort, readOnly }: { cohort: CohortResult; readOnly: boo
           {choice.label}
         </label>)}
       </fieldset>
-      {!claudeSignedIn && <p className="audit-hint">The Claude backend needs a sign-in. <Link to="/setup">Sign In to Claude in Setup</Link></p>}
-      {!keySet && <p className="audit-hint">The OpenAI API Key backend needs a saved key. <Link to="/setup">Set the Key in Setup</Link></p>}
+      {!claudeSignedIn && <p className="audit-hint">The Claude backend needs a sign-in. <Link to="/settings">Sign In to Claude in Settings</Link></p>}
+      {!keySet && <p className="audit-hint">The OpenAI API Key backend needs a saved key. <Link to="/settings">Set the Key in Settings</Link></p>}
       <label htmlFor={id}>Time Limit</label>
       <select id={id} value={seconds} disabled={start.isPending} onChange={event => setSeconds(Number(event.target.value))}>
         {limits.map(limit => <option key={limit.seconds} value={limit.seconds}>{limit.label}</option>)}

@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import { approvedScope, ex, mockAudit, type AuditMock } from './audit';
+import { needsEmpty } from './ui';
 
 // Browser contract doubles for the M9 autonomy routes, built from the wire examples in tests/fixtures/duke-bridge-v2.json.
 // As in cohort.ts, the mock only reshapes them into the HTTP responses Duke returns. It holds what Mentat would hold: the
@@ -136,6 +137,7 @@ export async function mockAutonomy(page: Page, patch: Partial<Omit<AutonomyMock,
     const url = new URL(request.url());
     const path = url.pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     const reply = (status: number, json: Json) => route.fulfill({ status, json });
 
     if (path === project && method === 'GET') return reply(200, listOf(mock));

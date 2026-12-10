@@ -1,6 +1,6 @@
 import { expect, type Locator, type Page, type Route } from '@playwright/test';
 import { contrast, ex, mockAudit, type AuditMock } from './audit';
-import { detail, revision, snapshot } from './ui';
+import { detail, revision, snapshot , needsEmpty } from './ui';
 
 // Browser contract doubles for the M10 contract review and evidence export routes, built from the wire examples in
 // tests/fixtures/duke-bridge-v2.json. As in autonomy.ts, the mock only reshapes them into the HTTP responses Duke returns.
@@ -97,7 +97,8 @@ export async function mockContractReview(page: Page, patch: Partial<Omit<Contrac
     const method = request.method();
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, settings: { ...snapshot.settings, theme: mock.theme }, projects: [mock.project], tasks: mock.tasks, attention: [], readiness: [] } });
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, settings: { ...snapshot.settings, theme: mock.theme }, projects: [mock.project], tasks: mock.tasks, readiness: [] } });
     if (path === `${project}/readiness` && method === 'GET') return route.fulfill({ json: { status: 'ready', base: mock.project.baseRevision, digest: mock.project.contract.digest, detail: 'Docker verification is ready.' } });
     if (path === `${project}/contract/changes` && method === 'GET') {
       mock.reads.push('changes');

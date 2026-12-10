@@ -69,8 +69,8 @@ export default function ProofsView({ project, readOnly }: { project: Project; re
   const canCheck = !mutating && !!detail.data?.checker.current && !!submission.trim();
   const prepareNote = readOnly ? 'Duke is offline. Reconnect to prepare a campaign.'
     : !lean ? 'Checking the Lean image…'
-    : !approved ? 'Approve the contract before preparing proofs.'
-    : !lean.imageId ? 'Build the Lean image in Setup before preparing proofs.'
+    : !approved ? 'Approve the project rules before preparing proofs.'
+    : !lean.imageId ? 'Build the Lean image in Settings before preparing proofs.'
     : running ? 'Wait for the running operation to finish, or cancel it.'
     : !revision.trim() ? 'Enter the candidate revision to prepare.'
     : chosen.length === 0 ? 'Choose at least one target.' : '';
@@ -78,8 +78,8 @@ export default function ProofsView({ project, readOnly }: { project: Project; re
 
   return <div className="proofs">
     <ErrorNotice error={system.error || campaigns.error || prepare.error || check.error || cancel.error}/>
-    {lean && !lean.imageId && <div className="notice"><strong>Lean Image Not Built</strong><p>Build the Lean image in <Link className="text-button" to="/setup">Setup</Link>.</p></div>}
-    {!approved && <div className="notice"><strong>Contract Not Approved</strong><p>Approve the contract before preparing proofs. <Link className="text-button" to={`/projects/${enc(project.id)}?view=contract`}>Review Contract</Link></p></div>}
+    {lean && !lean.imageId && <div className="notice"><strong>Lean Image Not Built</strong><p>Build the Lean image in <Link className="text-button" to="/settings">Settings</Link>.</p></div>}
+    {!approved && <div className="notice"><strong>Project Rules Not Approved</strong><p>Approve the project rules before preparing proofs. <Link className="text-button" to={`/projects/${enc(project.id)}?view=rules`}>Review Project Rules</Link></p></div>}
     {running && <div className="notice" role="status">
       <strong>Running in the Docker runner…</strong>
       <p>{outcome?.queuePosition ? `Queue position ${outcome.queuePosition}. ` : ''}Cancel stops the operation.</p>
@@ -92,7 +92,7 @@ export default function ProofsView({ project, readOnly }: { project: Project; re
     {operation && !running && outcome?.status === 'canceled' && <p role="status">The operation was canceled. Select {retry[operation.kind]} to start again.</p>}
     {operation && !running && outcome && !['completed', 'canceled'].includes(outcome.status) && <div className="notice">
       <ErrorNotice error={outcome.error ?? 'The operation did not finish.'}/>
-      <p>{outcome.next === 'build_lean_image' ? `Build the Lean image in Setup, then select ${retry[operation.kind]} again.` : `Fix the reported error, then select ${retry[operation.kind]} again.`}</p>
+      <p>{outcome.next === 'build_lean_image' ? `Build the Lean image in Settings, then select ${retry[operation.kind]} again.` : `Fix the reported error, then select ${retry[operation.kind]} again.`}</p>
     </div>}
 
     <section className="proofs-section" aria-labelledby="proofs-campaigns-title">

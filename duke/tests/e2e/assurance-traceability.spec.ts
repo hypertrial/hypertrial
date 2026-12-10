@@ -29,28 +29,35 @@ async function setup(page: import('@playwright/test').Page) {
   await page.route('**/api/v1/tasks/t1/evidence/compare?*', route => route.fulfill({ json: compared }));
 }
 
+// The task page's History and Checks Details hold the recorded runs; both start closed.
+const openChecks = (page: import('@playwright/test').Page) => page.locator('#task-checks > details > summary').click();
+
 test('history opens the selected historical evidence with its own scope and disclosed details', async ({ page }) => {
   await setup(page);
-  await page.goto('/projects/p1?view=history&task=t1');
+  await page.goto('/projects/p1?view=task&task=t1');
+  await page.locator('.task-page > details > summary').click();
+  await page.getByText('History', { exact: true }).click();
   const row = page.locator('li').filter({ hasText: 'Run historical' });
   await row.getByRole('link', { name: 'Inspect Evidence' }).click();
   await expect(page).toHaveURL(/run=historical/);
+  await openChecks(page);
   await expect(page.getByLabel('Inspect a Recorded Run')).toHaveValue('historical');
   await expect(page.locator('summary').filter({ hasText: 'Historical claim only' })).toBeVisible();
   const recorded = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Recorded Evidence' }) });
   await expect(recorded.getByText('Selected Historical Run', { exact: true })).toBeVisible();
   await expect(recorded.getByText('Current claim only', { exact: true })).toHaveCount(0);
   await expect(recorded.getByRole('button', { name: /Review Acceptance|Verify Candidate|Export/ })).toHaveCount(0);
-  await expect(page.getByText('Current claim only', { exact: true })).toHaveCount(0);
-  await expect(page.getByText('Eligible', { exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /Review Acceptance|Verify Candidate|Export/ })).toHaveCount(0);
-  const scope = page.locator('details').filter({ has: page.locator('summary').getByText('Recorded Scope', { exact: true }) });
+  const checks = page.locator('#task-checks');
+  await expect(checks.getByText('Current claim only', { exact: true })).toHaveCount(0);
+  await expect(checks.getByText('Eligible', { exact: true })).toHaveCount(0);
+  await expect(checks.getByRole('button', { name: /Accept|Reject|Decide Later|Verify Candidate|Export/ })).toHaveCount(0);
+  const scope = page.locator('details').filter({ has: page.locator('summary').getByText('Recorded Scope', { exact: true }) }).last();
   await expect(scope.getByText('old-contract', { exact: true })).toBeHidden();
   await scope.locator(':scope > summary').click();
   await expect(scope.getByText('old-contract', { exact: true })).toBeVisible();
   await expect(scope.getByText(oldRevision, { exact: true })).toBeVisible();
   await expect(scope.locator('div').filter({ has: page.locator('dt', { hasText: /^Runner$/ }) }).locator('code')).toHaveText('docker');
-  const claim = page.locator('details').filter({ has: page.locator('summary').getByText(/Claim 1/) });
+  const claim = page.locator('details').filter({ has: page.locator('summary').getByText(/Claim 1/) }).last();
   await expect(claim.getByText('Historical condition', { exact: false })).toBeHidden();
   await claim.locator(':scope > summary').click();
   await expect(claim.getByText('Historical condition', { exact: false })).toBeVisible();
@@ -63,8 +70,9 @@ test('TaskView has no Compare box or run-ID compare input, and EvidenceInspector
   const requests: string[] = [];
   page.on('request', request => requests.push(request.url()));
   await setup(page);
-  await page.goto('/tasks/t1?tab=evidence');
-  const inspector = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Recorded Evidence', exact: true }) });
+  await page.goto('/projects/p1?view=task&task=t1');
+  await openChecks(page);
+  const inspector = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Recorded Evidence', exact: true }) }).last();
   await expect(inspector).toBeVisible();
   await expect(page.getByLabel('Compare with a run', { exact: true })).toHaveCount(0);
   await expect(page.getByPlaceholder('Run ID', { exact: true })).toHaveCount(0);
@@ -77,7 +85,8 @@ test('TaskView has no Compare box or run-ID compare input, and EvidenceInspector
 
 test('comparison pins both runs and shows mode and actual check verdicts', async ({ page }) => {
   await setup(page);
-  await page.goto('/tasks/t1?tab=evidence');
+  await page.goto('/projects/p1?view=task&task=t1');
+  await openChecks(page);
   await page.getByLabel('Compare Recorded Runs').selectOption('historical');
   const comparisonRequest = page.waitForRequest(request => request.url().includes('/evidence/compare?'));
   await page.getByLabel('Compare Recorded Runs').locator('..').locator('..').getByRole('button', { name: 'Compare', exact: true }).click();
@@ -116,9 +125,11 @@ test('a Requirements claim link opens and focuses the later claim after evidence
     await evidenceGate;
     await route.fulfill({ json: { ...current, claims } });
   });
-  await page.goto('/projects/p1?view=requirements&task=t1');
+  await page.goto('/projects/p1?view=rules&task=t1');
+  // Recorded requirements load only while the rules Details is open.
+  await page.locator('section.console-content > details > summary', { hasText: 'Details' }).click();
   await page.getByText('Provenance', { exact: true }).click();
-  const evidenceRequest = page.waitForRequest(request => request.url().includes('/evidence/inspect?'));
+  const evidenceRequest = page.waitForRequest(request => request.url().includes('/evidence/inspect?'), { timeout: 5_000 });
   await page.getByRole('link', { name: 'Inspect Recorded Claim' }).click();
   await evidenceRequest;
   await expect(page).toHaveURL(/run=current#claim-late-claim$/);

@@ -43,7 +43,7 @@ export function ProjectRequirements({project, fixture, task}: {project: Project;
       <div><dt>Recorded State</dt><dd>{item.status}</dd></div>
      </dl>
      {item.citations.length > 0 && <ul>{item.citations.map(citation => <li key={JSON.stringify(citation)}><code>{citation.path}</code> at <code>{citation.revision}</code> · {citation.source}</li>)}</ul>}
-     {item.claims.length > 0 && <ul>{item.claims.map(claim => <li key={claim.id}><code>{claim.id}</code> · {claim.active ? 'Active' : 'Historical'} · {claim.statement}{claim.active && task?.assurance.runId && task.assurance.contractDigest && task.assurance.base === project.baseRevision && task.assurance.contractDigest === project.contract.digest && <p><Link to={`/tasks/${encodeURIComponent(task.id)}?tab=evidence&run=${encodeURIComponent(task.assurance.runId)}#claim-${encodeURIComponent(claim.id)}`}>Inspect Recorded Claim</Link></p>}{claim.gap && <p>{claim.gap}</p>}</li>)}</ul>}
+     {item.claims.length > 0 && <ul>{item.claims.map(claim => <li key={claim.id}><code>{claim.id}</code> · {claim.active ? 'Active' : 'Historical'} · {claim.statement}{claim.active && task?.assurance.runId && task.assurance.contractDigest && task.assurance.base === project.baseRevision && task.assurance.contractDigest === project.contract.digest && <p><Link to={`/projects/${encodeURIComponent(project.id)}?view=task&task=${encodeURIComponent(task.id)}&run=${encodeURIComponent(task.assurance.runId)}#claim-${encodeURIComponent(claim.id)}`}>Inspect Recorded Claim</Link></p>}{claim.gap && <p>{claim.gap}</p>}</li>)}</ul>}
     </details>
    </li>)}
   </ul>

@@ -45,7 +45,6 @@ export interface SystemStatus { mentat: { version: string; packageDigest: string
 export interface ImageBuildResult { imageId: string; dockerfileSha256: string; revision: string; logTail: string }
 // Runner and image operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; runId?: string; assurance?: Assurance; result?: unknown; error?: string; next?: NextAction; queuePosition?: number }
-export interface AttentionItem { id: string; taskId?: string; projectId: string; title: string; detail: string; kind: 'permission' | 'violation' | 'incomplete' | 'interrupted' | 'unconfigured' | 'review'; severity: 'high' | 'medium' | 'low'; createdAt: string }
 export interface RequirementCitation { path: string; revision: string; source: string }
 export interface Requirement { id: string; area: string; statement: string; origin: string; specPath: string; citations: RequirementCitation[]; status: string; claims: { id: string; statement: string; active: boolean; gap?: string }[] }
 export interface ProjectRequirements { projectId: string; base: string; status: 'available' | 'missing' | 'invalid' | 'unavailable'; requirements: Requirement[]; unmatchedClaims: { id: string; statement: string; reason: string }[] }
@@ -53,7 +52,7 @@ export interface TaskEvidence { taskId: string; runId?: string; revision?: strin
 export interface EvidenceRunRef { runId: string; base: string; revision: string; contractDigest: string }
 export interface EvidenceProjection { run: EvidenceRunRef & { manifestDigest: string; status: string; qualificationStatus?: string }; claims: { id: string; statement: string; assumptions: string[]; locations?: {commit:string;blob:string;path:string;start_line:number;end_line:number}[]; assurance?: {implementation_checks?:{check_id:string;case_ids?:string[]}[];witness_checks?:{check_id:string;case_ids?:string[]}[];bounds?:{id:string;statement:string;kind:string;assumption?:string;checks?:{check_id:string;case_ids?:string[]}[]}[];exclusions?:{scenario:string;reason:string;effect:string;affected_claims:string[]}[];deviations?:{citation:{commit:string;blob:string;path:string;start_line:number;end_line:number};rationale:string;effect:string}[]}; checks: {id:string;method:string;status:string;engine?:string;artifacts:Record<string,{name:string;sha256:string}>;artifactOmissions:string[];logOmissions:string[];outcome?:string;qualified?:boolean;requiredCases?:string[];caseResults?:Record<string,string>}[] }[]; environment: {runner:string;tools:Record<string,string>;platform?:string;image?:string;image_id?:string}; omissions:string[] }
 export interface ScopedComparison { mode: string; status: string; before: EvidenceProjection['run']; after: EvidenceProjection['run']; scopeDifferences:string[]; environmentChanged:boolean; inputChanges?:Record<string,string>; claims: {id:string;statement?:string;definition?:string;checks?:{id:string;kind?:string;before?:{status:string};after?:{status:string}}[];before?:{checks:{id:string;kind:string;status:string}[]}|null;after?:{checks:{id:string;kind:string;status:string}[]}|null}[]; omissions:string[] }
-export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; attention: AttentionItem[]; readiness: ReadinessCheck[]; models: Model[]; claudeModels: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number }
+export interface Snapshot { observation?: { generation: string; observedAt: string }; version: 1; projects: Project[]; tasks: Task[]; readiness: ReadinessCheck[]; models: Model[]; claudeModels: Model[]; settings: Settings; mode: 'live' | 'fixture'; revision: number }
 // S1 exchange slice: bridge results for workspaces, scope, audit runs and rule decisions (bridge S1 amendment).
 export type WorkspaceTemplate = 'rust' | 'python' | 'node';
 export interface WorkspaceRecord { version: 1; workspaceId: string; sourceRepo: string; sourceHead: string; copy: string; branch: 'mentat-coverage'; template: WorkspaceTemplate; createdAt: string; configCommit: string; pinCommit: string; imageId: string; dockerfileSha256: string }
@@ -578,4 +577,33 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'autonomy.feedback') return autonomyFeedbackResultSchema.parse(value);
   if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
   return value;
+}
+
+// "Needs you": every moment where a person is the next actor, across all loops. Duke's server derives it from recorded state and decides nothing.
+export type NeedKind = 'agent-question' | 'accept-change' | 'checks-failed' | 'task-interrupted' | 'approve-rules' | 'approve-scope' | 'review-results' | 'audit-stopped' | 'autonomy-blocked' | 'blind-test-stopped' | 'decision-unconfirmed' | 'setup';
+// Where a project's audit stands. 'running' covers a queued or active audit.
+export type AuditStep = 'copy' | 'rules' | 'trial-run' | 'approve' | 'run' | 'running' | 'results' | 'done';
+// The Audit page's steps, as the `step` query parameter names them.
+export type AuditPage = 'copy' | 'rules' | 'run' | 'results';
+// `view` is the project view that handles the item (omitted for setup, which opens Settings). `step` is the Audit page step for audit items. `action` is the button label.
+export interface NeedItem { id: string; kind: NeedKind; projectId?: string; taskId?: string; title: string; detail: string; action: string; view?: string; step?: AuditPage }
+// `items` are ordered most consequential first. `audit` is keyed by project ID; a project whose audit state could not be read is absent.
+// `unavailable` lists the project IDs where any read failed or timed out, so their state is unknown rather than clear.
+export interface NeedsList { items: NeedItem[]; audit: Record<string, AuditStep>; unavailable: string[] }
+// The one acceptance gate: the task view and the server's needs both use it, so they name the same tasks.
+export function evidenceFreshness(task: Task): Task['assurance']['freshness'] {
+  const { freshness, revision } = task.assurance;
+  if (freshness !== 'current') return freshness;
+  if (!revision || !task.candidateRevision) return 'unknown';
+  return revision === task.candidateRevision ? 'current' : 'historical';
+}
+export function canReviewAcceptance(task: Task) {
+  const evidence = task.assurance;
+  return (task.status === 'review' || task.status === 'accepted')
+    && Boolean(task.candidateRevision && evidence.runId)
+    && evidence.status === 'pass'
+    && evidenceFreshness(task) === 'current'
+    && evidence.eligible
+    && !evidence.accepted
+    && (!evidence.review || evidence.review.status === 'pending');
 }

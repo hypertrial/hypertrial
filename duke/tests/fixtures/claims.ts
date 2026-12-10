@@ -1,20 +1,20 @@
 import type { Page } from '@playwright/test';
 import { claudeSignedIn, ex } from './audit';
-import { project, snapshot } from './ui';
+import { project, snapshot , needsEmpty } from './ui';
 
 // Browser contract doubles for the Claims Spec and the Notion token, built from the wire examples (tests/fixtures/duke-bridge-v2.json).
 // Duke's HTTP responses are reshaped from them; the request bodies the browser sends are recorded unchanged.
 type Json = Record<string, any>;
 
 const digest = 'contract-digest';
-// The project is approved, so the Contract view mounts ClaimsSpec; readiness is current, so the baseline controls stay quiet.
+// The project is approved, so the Project Rules page mounts ClaimsSpec inside its Details; readiness is current, so the baseline controls stay quiet.
 export const claimsProject: Json = { ...project, contract: { ...project.contract, status: 'approved', digest, claims: [] } };
 export const notionPage: string = ex.claimsCheckRequest.params.notion;
-export const contractPath = '/projects/p1?view=contract';
+export const contractPath = '/projects/p1?view=rules';
 // Fake tokens in the `ntn_` and `secret_` shapes the route accepts. Duke shows only the last four characters.
 export const notionTokens = { first: 'ntn_' + 'Fx7q'.repeat(6), second: 'secret_' + 'Zk3p'.repeat(6) };
 
-// The Contract view's render result with the page Duke saved for it. Tests patch the fields they vary.
+// The Project Rules page's render result with the page Duke saved for it. Tests patch the fields they vary.
 export const claimsWith = (fields: Json = {}): Json => ({ ...ex.claimsRenderResult, base: project.baseRevision, page: notionPage, ...fields });
 
 export interface ClaimsMock {
@@ -49,9 +49,10 @@ export async function mockClaims(page: Page, patch: Partial<ClaimsMock> = {}): P
     const path = new URL(request.url()).pathname.replace('/api/v1', '');
     const body = request.postData() ? request.postDataJSON() : undefined;
     if (path.endsWith('/events')) return route.abort();
+    if (path === '/needs') return route.fulfill({ json: needsEmpty });
     if (path === '/session') return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (method !== 'GET') mock.bodies.push({ method, path, body });
-    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], attention: [], settings: { ...snapshot.settings, theme: mock.theme } } });
+    if (path === '/state') return route.fulfill({ json: { ...snapshot, projects: [{ ...claimsProject, contract: mock.contract }], tasks: [], settings: { ...snapshot.settings, theme: mock.theme } } });
     if (path === '/system') return route.fulfill({ json: { apiKey: mock.apiKey, claude: claudeSignedIn, notionToken: mock.notionToken, queue: { length: 0 } } });
     if (path === `/projects/${project.id}/readiness`) return route.fulfill({ json: { status: 'ready', base: project.baseRevision, digest, detail: 'Mentat is available.' } });
     if (path === `/projects/${project.id}/claims`) return route.fulfill({ json: mock.claims });
