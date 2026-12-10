@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from mentat import colima, evidence, project_formal, proof_checker
+from mentat import colima, evidence, proof_checker
 from mentat.image_templates import LEAN, LEAN_TAG
 
 APPROVED = b'''import Init
@@ -273,7 +273,7 @@ def test_a_failed_compile_is_incomplete_with_its_log_kept(engine):
 def test_a_timeout_is_incomplete_and_removes_the_container_by_name(engine):
     engine.sleep = True
     with pytest.raises(ValueError, match="timed out"):
-        proof_checker._step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
+        proof_checker.run_step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
     name = engine.runs[0]["name"]
     assert ("rm", "-f", name) in engine.calls
     assert ("ps", "-a", "-q", "--filter", f"name={name}") in engine.calls
@@ -283,7 +283,7 @@ def test_a_container_that_survives_removal_makes_the_step_incomplete(engine):
     engine.sleep = True
     engine.stubborn = True
     with pytest.raises(ValueError, match="cleanup did not complete"):
-        proof_checker._step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
+        proof_checker.run_step(IMAGE_ID, ["lean", "--version"], {}, {}, time.monotonic() + 0.05)
 
 
 def test_the_identity_changes_with_the_image_id_and_carries_no_host_toolchain(engine):
@@ -348,9 +348,34 @@ def test_the_bwrap_systemd_and_host_lean_paths_are_gone():
 
 def test_pinned_lean_versions_are_explicit():
     # A version bump must be a reviewed change to these literals.
-    assert project_formal.LEAN_VERSION == "4.31.0"
     assert proof_checker.LEAN_VERSION == "4.35.0"
 
 
 def test_saved_proof_checker_versions_include_the_current_checker():
     assert proof_checker.LEAN_VERSION in evidence._SAVED_CHECKER_VERSIONS
+
+
+@pytest.mark.parametrize("index", range(len(proof_checker._CHECKER_MODULES)))
+def test_policy_hash_changes_with_any_loaded_checker_module_digest(monkeypatch, index):
+    before = proof_checker._policy_sha256()
+    digests = list(proof_checker._LOADED_DIGESTS)
+    digests[index] = "0" * 64
+    monkeypatch.setattr(proof_checker, "_LOADED_DIGESTS", digests)
+    assert proof_checker._policy_sha256() != before
+
+
+@pytest.mark.parametrize("name", proof_checker._CHECKER_MODULES)
+def test_a_checker_module_changed_on_disk_needs_a_restart(engine, monkeypatch, tmp_path, name):
+    for module in proof_checker._CHECKER_MODULES:
+        (tmp_path / module).write_bytes(Path(proof_checker.__file__).with_name(module).read_bytes())
+    monkeypatch.setattr(proof_checker, "__file__", str(tmp_path / "proof_checker.py"))
+    assert proof_checker.checker_identity()["policy_sha256"] == proof_checker._POLICY_SHA256
+    changed = tmp_path / name
+    changed.write_bytes(changed.read_bytes() + b"\n# changed\n")
+    with pytest.raises(ValueError, match="trusted proof checker code changed after import; restart required"):
+        proof_checker.checker_identity()
+
+
+def test_identity_limits_are_read_from_the_checker_limits(engine):
+    limits = proof_checker.checker_identity()["limits"]
+    assert {key: limits[key] for key in proof_checker._LIMITS} == proof_checker._LIMITS

@@ -58,7 +58,7 @@ def test_spec_check_against_a_commit_reviews_the_claim_that_changed(quickstart):
     changed = edit_contract(repo, OLD_CLAIM, NEW_CLAIM)
     project = load_project(repo, changed)
     result = service.spec_check(state, project, scope["base"])
-    assert set(result) == {"repo", "base", "contract_digest", "contract", "lean_runs_on_host", "approved_files",
+    assert set(result) == {"repo", "base", "contract_digest", "contract", "approved_files",
                            "base_files", "review", "delta"}
     summary = {key: result[key] for key in result if key != "delta"}
     assert summary == {"repo": str(repo), "base": changed, "contract_digest": project.fingerprint,

@@ -32,7 +32,7 @@ async function fixture(page: Page, theme: 'light' | 'dark') {
     if (path === '/projects') { currentProject = pendingProject; return route.fulfill({ json: currentProject }); }
     if (path === '/decisions/prepare' && body.kind === 'contract.approval') return route.fulfill({ json: { token: 'contract-review-token', requestId: 'request-1', kind: 'contract.approval', choice: 'approve', subjectDigest: 'approval-digest', subject: { repo: '/tmp/clamp', base, contract_digest: 'fixture-digest' }, detail: 'Inspect the committed contract', expiresAt: '2099-01-01T00:00:00Z', artifacts: [
       { path: 'contract.json', content: 'fixture committed contract' },
-      { path: 'Execution summary (derived)', content: JSON.stringify({ lean_runs_on_host: true, claims_and_checks: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: ['Input is an integer.'] }] }) },
+      { path: 'Execution summary (derived)', content: JSON.stringify({ claims_and_checks: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: ['Input is an integer.'] }] }) },
     ] } });
     if (path === '/decisions/commit' && body.token === 'contract-review-token') { currentProject = approvedProject; return route.fulfill({ json: { entry: { seq: 1, prev: '0'.repeat(64), digest: '1'.repeat(64), at: '2099-01-01T00:00:00+00:00', kind: 'contract.approval', subject: { repo: '/tmp/clamp', base, contract_digest: 'fixture-digest', approved_at: '2099-01-01T00:00:00+00:00' }, subjectDigest: 'approval-digest', choice: 'approve', requestId: 'request-1', actor: 'duke_local_operator' } } }); }
     if (path === '/tasks') { currentTask = candidate; return route.fulfill({ json: { id: 't1' } }); }
@@ -84,7 +84,6 @@ for (const theme of ['light', 'dark'] as const) {
     await tabTo(page, claim);
     await page.keyboard.press('Enter');
     await expect(dialog.getByText('Condition 1.1', { exact: true }).locator('..')).toBeVisible();
-    await expect(dialog.getByText('Lean proofs run on this machine.')).toBeVisible();
     await expect(dialog.getByText(base, { exact: true })).toBeHidden();
     await expect(dialog.getByText('fixture-digest', { exact: true })).toBeHidden();
     await tabTo(page, dialog.getByText('Verification Inputs (1 file)', { exact: true }));

@@ -562,6 +562,7 @@ describe('S1 exchange routes',()=>{
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'openai'})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'codex',costCap:2})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'claude',costCap:60})).status).toBe(400);
+      expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'claude',costCap:0.5})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'responses',costCap:60})).status).toBe(400);
       expect((await post('/api/v1/audits',{auditId,workspaceId,backend:'codex',seconds:600,extra:true})).status).toBe(400);
       expect((await post('/api/v1/decisions/prepare',{kind:'scope.approval',workspaceId:'not-a-uuid'})).status).toBe(400);
@@ -856,7 +857,7 @@ describe('M8 cohort and export routes',()=>{
       expect((await post('/api/v1/cohorts',{...cohortBody,pad})).status).toBe(413);
       for(const value of [{...cohortBody,cohortId:'not-hex'},{...cohortBody,workspaceId:'not-a-uuid'},{...cohortBody,folder:'cohorts/exchange'},{...cohortBody,extra:true},{workspaceId,folder:cohortBody.folder}]) expect((await post('/api/v1/cohorts',value)).status,JSON.stringify(value)).toBe(400);
       expect((await post(`/api/v1/cohorts/not-hex/start`,{backend:'codex'})).status).toBe(400);
-      for(const value of [{},{backend:'openai'},{backend:'codex',costCap:2},{backend:'responses',costCap:60},{backend:'responses',seconds:30},{backend:'codex',extra:true},{backend:'codex',cohortId}]) expect((await post(`/api/v1/cohorts/${cohortId}/start`,value)).status,JSON.stringify(value)).toBe(400);
+      for(const value of [{},{backend:'openai'},{backend:'codex',costCap:2},{backend:'claude',costCap:0.5},{backend:'responses',costCap:60},{backend:'responses',seconds:30},{backend:'codex',extra:true},{backend:'codex',cohortId}]) expect((await post(`/api/v1/cohorts/${cohortId}/start`,value)).status,JSON.stringify(value)).toBe(400);
       for(const value of [{runId:'9f2d4c6a0b1e4f7a8c3d5e9b0a1f2c4d'},{campaignId:'not-hex'},{campaignId,cohortId},{cohortId,out:'/tmp/out'},{}]) expect((await post('/api/v1/exports',value)).status,JSON.stringify(value)).toBe(400);
       expect((await req('/api/v1/cohorts/not-hex',{headers:{cookie}})).status).toBe(400);
       expect((await req('/api/v1/workspaces/not-a-uuid/cohorts',{headers:{cookie}})).status).toBe(400);
@@ -989,7 +990,7 @@ describe('M9 autonomy routes',()=>{
       const {cookie,csrf}=await login(server,req);
       const headers=headersFor(cookie,csrf), post=(url:string,value:unknown)=>req(url,{method:'POST',headers,body:JSON.stringify(value)});
       const runs='/api/v1/projects/p/autonomy/runs', feedback=`/api/v1/projects/p/autonomy/sessions/${sessionId}/feedback`;
-      for(const value of [{runId:'not-hex',backend:'codex'},{runId,backend:'openai'},{runId,backend:'codex',costCap:2},{runId,backend:'responses',costCap:60},{runId,backend:'codex',seconds:30},{runId,backend:'codex',specSurface:'spec.md'},{runId,backend:'codex',sessionId:'not-hex'},{runId,backend:'codex',extra:true},{}]) expect((await post(runs,value)).status,JSON.stringify(value)).toBe(400);
+      for(const value of [{runId:'not-hex',backend:'codex'},{runId,backend:'openai'},{runId,backend:'codex',costCap:2},{runId,backend:'claude',costCap:0.5},{runId,backend:'responses',costCap:60},{runId,backend:'codex',seconds:30},{runId,backend:'codex',specSurface:'spec.md'},{runId,backend:'codex',sessionId:'not-hex'},{runId,backend:'codex',extra:true},{}]) expect((await post(runs,value)).status,JSON.stringify(value)).toBe(400);
       for(const value of [{mergePolicy:'open'},{extra:true}]) expect((await post('/api/v1/projects/p/autonomy/init',value)).status,JSON.stringify(value)).toBe(400);
       for(const value of [{requestId:'bad id',message:'x'},{requestId:'feedback-1',message:'   '},{requestId:'feedback-1',message:'x',repo:path}]) expect((await post(feedback,value)).status,JSON.stringify(value)).toBe(400);
       expect((await post('/api/v1/autonomy/runs/not-hex/cancel',{})).status).toBe(400);

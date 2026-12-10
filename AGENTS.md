@@ -22,7 +22,7 @@ Completion gate: `scripts/verify`
 
 Both gates include Duke, which lives in `duke/` with its own `AGENTS.md`. Work inside `duke/` follows that file; the root gates only run its checks.
 
-`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), because the Lean checker runs in the Docker runner. It is also required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`). It runs the docker-marked tests against the running runner, with no skipped tests; `scripts/verify` skips them.
+`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), because the Lean checker runs in the Docker runner. It is also required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`, `src/mentat/project_formal.py`, `src/mentat/showcases/polaris/formal.py`). It runs the docker-marked tests against the running runner, with no skipped tests; `scripts/verify` skips them.
 
 A change is not complete while required verification is failing or unrun. Record why if a required command cannot run.
 

@@ -65,7 +65,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | runner.stop | none | runner status |
 | runner.image.build | `{operationId,repo,revision}` | `{operationId}` |
 | project.inspect | none | `ContractSummary` directly, with approval read from the journal |
-| spec.check | `{repo,base,against?}`, where `against` is a full commit or `approved` (M10) | `{repo,base,contract_digest,contract,lean_runs_on_host,approved_files,base_files,review,delta}` (M10) |
+| spec.check | `{repo,base,against?}`, where `against` is a full commit or `approved` (M10) | `{repo,base,contract_digest,contract,approved_files,base_files,review,delta}` (M10) |
 | spec.importOpenspec | `{repo,base}` (M10) | `{schema_version,status,revision,claims,diagnostics}` (M10) |
 | verification.start | `{operationId,revision,proofCampaigns?}` (`proofCampaigns` is M11) | `{operationId}` |
 | verification.cancel | `{operationId}` | operation snapshot |

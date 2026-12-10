@@ -736,7 +736,7 @@ def test_cost_sums_succeeded_and_failed_billed_calls():
     assert call(meter)["status"] == "failed"
     report = meter.report()
     assert report == {"cap": 10, "spent": 0.003, "tokens": None, "calls": 2, "unmetered": 0, "cancelled": 0, "failed": 1,
-                      "in_flight": 0, "capped": False, "reason": None}
+                      "in_flight": 0, "capped": False, "reason": None, "reserve_settled": {"calls": 0, "dollars": 0.0}}
     assert stops == []
 
 
@@ -756,7 +756,8 @@ def test_cap_refuses_later_calls_and_stops_the_session():
                        "model": MODEL, "backend": "responses"}
     assert agent.calls == 1
     assert meter.report() == {"cap": 0.10, "spent": 0.15, "tokens": None, "calls": 1, "unmetered": 0, "cancelled": 0,
-                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
+                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached",
+                              "reserve_settled": {"calls": 0, "dollars": 0.0}}
 
 
 def test_succeeded_call_without_usage_fails_closed():
@@ -932,7 +933,7 @@ def test_cap_stops_the_analysis_and_leaves_a_private_record(project, home, tmp_p
     assert json.loads((run / "cost.json").read_text()) == {
         "cap": 0.10, "spent": pytest.approx(0.15), "tokens": None, "calls": 1, "unmetered": 0, "cancelled": 0,
         "failed": 0, "in_flight": 0, "capped": True,
-        "reason": "cost cap reached"}
+        "reason": "cost cap reached", "reserve_settled": {"calls": 0, "dollars": 0.0}}
     assert str(run) in out
     assert (git(project, "status", "--porcelain"), git(project, "count-objects", "-v")) == before
 
@@ -1035,12 +1036,13 @@ def test_in_flight_reservations_keep_concurrent_spend_within_the_cap():
     assert sorted(result["status"] for result in results) == ["failed", "succeeded", "succeeded"]
     assert agent.calls == 2 and stops == [True]
     assert meter.report() == {"cap": 1.0, "spent": 0.8, "tokens": None, "calls": 2, "unmetered": 0, "cancelled": 0,
-                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached"}
+                              "failed": 0, "in_flight": 0, "capped": True, "reason": "cost cap reached",
+                              "reserve_settled": {"calls": 0, "dollars": 0.0}}
 
 
 @pytest.mark.parametrize("backend, usage, admitted", [
     ("responses", SMALL, 2),  # holds $0.50 per call: two fit under $1.10
-    ("claude", {"input_tokens": 1000, "output_tokens": 100}, 1),  # holds the $0.66 worst case: one fits
+    ("claude", {"input_tokens": 1000, "output_tokens": 100}, 1),  # holds the $0.82 worst case: one fits
 ])
 def test_call_reserve_is_the_backend_worst_case_cost(backend, usage, admitted):
     started, gate = threading.Semaphore(0), threading.Event()
@@ -1150,14 +1152,14 @@ def test_second_ctrl_c_aborts_and_restores_the_previous_handler(project, home, t
         real_signal(signal.SIGINT, original)
 
 
-def test_local_run_never_calls_gh_or_the_gh_based_diagnostics(project, home, tmp_path, monkeypatch, capsys):
+def test_local_run_never_calls_gh(project, home, tmp_path, monkeypatch, capsys):
     from mentat import autonomy_runtime, process
 
     attempted = []
 
     def forbidden(*args, **kwargs):
         attempted.append("runtime helper")
-        raise AssertionError("gh-based diagnostics must not run on the local path")
+        raise AssertionError("gh must not run on the local path")
 
     def guard(real):
         def check(argv, *args, **kwargs):
@@ -1169,7 +1171,6 @@ def test_local_run_never_calls_gh_or_the_gh_based_diagnostics(project, home, tmp
 
     monkeypatch.setattr(autonomy_runtime, "gh", forbidden)
     monkeypatch.setattr(autonomy_runtime, "_gh", forbidden)
-    monkeypatch.setattr(autonomy_runtime, "diagnostics", forbidden)
     monkeypatch.setattr(process, "run", guard(process.run))
     monkeypatch.setattr(subprocess, "run", guard(subprocess.run))
     use_agent(monkeypatch, lambda: succeeded(LARGE))
@@ -1489,9 +1490,9 @@ def test_bare_mentat_runs_the_analysis_with_defaults(home, recorded):
 
 
 def test_check_alias_takes_the_same_flags(home, recorded, tmp_path):
-    result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "0.5", "--time", "600"])
+    result = runner.invoke(app, ["--state", str(tmp_path), "check", "--cost-cap", "1.5", "--time", "600"])
     assert result.exit_code == 0, result.output
-    assert recorded == [(tmp_path, 0.5, 600, True, "claude")]
+    assert recorded == [(tmp_path, 1.5, 600, True, "claude")]
 
 
 def test_whole_repo_selection_is_removed_from_local_analysis():

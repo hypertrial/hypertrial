@@ -174,16 +174,16 @@ def test_a_proof_step_container_carries_the_operation_label_and_stops_when_cance
     monkeypatch.setattr(proof_checker, "docker", fake_docker)
     deadline = time.monotonic() + 60
     with proof_checker.operation_scope("op-1", lambda: None):
-        proof_checker._step(IMAGE, ["true"], {}, {}, deadline)
+        proof_checker.run_step(IMAGE, ["true"], {}, {}, deadline)
     assert f"{proof_checker.OPERATION_LABEL}=op-1" in replies[-1]
-    proof_checker._step(IMAGE, ["true"], {}, {}, deadline)
+    proof_checker.run_step(IMAGE, ["true"], {}, {}, deadline)
     assert not any(proof_checker.OPERATION_LABEL in arg for arg in replies[-1])
 
     def cancelled():
         raise proof_checker.Cancelled("Verification cancellation requested")
 
     with pytest.raises(proof_checker.Cancelled), proof_checker.operation_scope("op-2", cancelled):
-        proof_checker._step(IMAGE, ["true"], {}, {}, deadline)
+        proof_checker.run_step(IMAGE, ["true"], {}, {}, deadline)
     assert len(replies) == 2  # the cancelled step started no container
 
 
@@ -208,7 +208,7 @@ def test_a_container_started_after_the_cancel_sweep_is_removed_and_its_attempt_i
     monkeypatch.setattr(proof_checker, "local_context", lambda: "context")
     monkeypatch.setattr(proof_checker, "docker", fake_docker)
     with pytest.raises(proof_checker.Cancelled), proof_checker.operation_scope("op-3", checkpoint):
-        proof_checker._step(IMAGE, ["true"], {}, {}, time.monotonic() + 60)
+        proof_checker.run_step(IMAGE, ["true"], {}, {}, time.monotonic() + 60)
     run = next(args for args in calls if args[0] == "run")
     assert ("rm", "-f", run[run.index("--name") + 1]) in calls
 
@@ -219,7 +219,7 @@ def test_cancelling_a_verification_stops_its_recheck_lean_steps(approved, api, l
     def recheck_in_flight(*args, **kwargs):
         started.set()
         release.wait(60)
-        proof_checker._step(IMAGE, ["true"], {}, {}, time.monotonic() + 60)  # the recheck's next Lean step
+        proof_checker.run_step(IMAGE, ["true"], {}, {}, time.monotonic() + 60)  # the recheck's next Lean step
         raise AssertionError("a Lean step ran after the cancel")
 
     monkeypatch.setattr(verification, "verify", recheck_in_flight)

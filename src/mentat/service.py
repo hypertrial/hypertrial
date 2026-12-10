@@ -181,7 +181,7 @@ def _approval_artifacts(project: Project) -> list[dict]:
     except UnicodeDecodeError as exc:
         raise ValueError("Approval requires every contract file to be valid UTF-8") from exc
     summary = spec_review.summary(project)
-    details = {"lean_runs_on_host": summary["lean_runs_on_host"], "claims_and_checks": summary["review"]}
+    details = {"claims_and_checks": summary["review"]}
     artifacts.append({"path": "Execution summary (derived)",
                       "content": json.dumps(details, ensure_ascii=False, indent=2)})
     if len(json_bytes(artifacts)) > MAX_MESSAGE - 100_000:
@@ -931,15 +931,17 @@ def _spawn(state: Path, path: Path, cwd: str | Path, owner: int, child, env_keys
 
 
 def _cost_cap(backend: str, cost_cap) -> float | None:
-    """The stored cap in dollars: null on codex, which takes none; 2.00 on claude and responses when omitted."""
+    """The stored cap in dollars: null on codex, which takes none; 2.00 on claude and responses when omitted.
+    Claude takes at least $1.00, above the $0.82 worst case one call reserves; responses takes at least $0.50."""
     if backend == "codex":
         if cost_cap is not None:
             raise workspace.WorkspaceError("invalid_request", "costCap is only for the claude and responses backends")
         return None
     if cost_cap is None:
         return 2.0
-    if isinstance(cost_cap, bool) or not isinstance(cost_cap, int | float) or not 0.5 <= cost_cap <= 50:
-        raise workspace.WorkspaceError("invalid_request", "costCap must be from 0.50 to 50 dollars")
+    floor = 1.0 if backend == "claude" else 0.5
+    if isinstance(cost_cap, bool) or not isinstance(cost_cap, int | float) or not floor <= cost_cap <= 50:
+        raise workspace.WorkspaceError("invalid_request", f"costCap must be from {floor:.2f} to 50 dollars")
     return float(cost_cap)
 
 

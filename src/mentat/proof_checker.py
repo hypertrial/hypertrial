@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from uuid import uuid4
 
 from . import colima
@@ -34,12 +35,14 @@ _LOG_LIMIT = 128_000
 _EXPORT_LIMIT = 64 * 1024**2
 _OLEAN_LIMIT = 128 * 1024**2
 _LIMITS = {"cpus": 2, "memory_mib": 3072, "pids": 128}
+_CHECKER_MODULES = ("proof_checker.py", "proof_lean.py", "canonical.py", "runner.py", "worker_docker.py", "process.py")
 _BUILD_LEAN = "Build the Lean image: mentat proof build-image"
 _TIMED_OUT = "Protected proof checker timed out"
 _INCOMPLETE = "Protected proof checker could not complete"
 _CLEANUP = "Protected proof checker cleanup did not complete"
 # Runs as sh -c _STEP mentat-step <argv>; each declared output is appended as a file name. Only the returned tar is read.
-_STEP = 'tar -x -o -f - -C /work || exit 125; "$@" >out 2>err; echo $? >code; tar -cf - code out err'
+# The shell is PID 1, so kill -1 spares it; it stops anything the step left running before the exit code is written.
+_STEP = 'tar -x -o -f - -C /work || exit 125; "$@" >out 2>err; s=$?; kill -KILL -1 2>/dev/null; wait; echo $s >code; tar -cf - code out err'
 OPERATION_LABEL = "org.hypertrial.mentat.proof_operation"  # names the proof operation whose step containers these are
 # The proof operation running on this thread: its ID labels each step container, and its checkpoint is run before each step.
 _OPERATION: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar("proof_operation", default=None)
@@ -86,18 +89,35 @@ def lean_image() -> str:
     raise colima.RunnerError(_BUILD_LEAN, "build_lean_image")
 
 
+def _module_digests() -> list[str]:
+    return [_hash(Path(__file__).with_name(name).read_bytes()) for name in _CHECKER_MODULES]
+
+
+# Refuse to attest checker code that changed after this process imported it.
+_LOADED_DIGESTS = _module_digests()
+
+
+def _policy_sha256() -> str:
+    # The step command, the Lean image and the verdict-relevant modules (their digests) all decide the outcome.
+    return _hash(json.dumps([*_LOADED_DIGESTS, _STEP, LEAN]).encode())
+
+
+_POLICY_SHA256 = _policy_sha256()
+
+
 def checker_identity() -> dict:
+    if _module_digests() != _LOADED_DIGESTS:
+        raise ValueError("trusted proof checker code changed after import; restart required")
     return {
         "engine": "lean-comparator",
         "version": LEAN_VERSION,
         "image_id": lean_image(),
         "dockerfile_sha256": _hash(LEAN.encode()),
         "archive_sha256": LEAN_ARCHIVE_SHA256,
-        "policy_sha256": _hash((_STEP + LEAN + PARSER_SOURCE + EXPORTER_SOURCE + AUDIT_SOURCE).encode()),
+        "policy_sha256": _POLICY_SHA256,
         "limits": {
+            **_LIMITS,
             "seconds": 120,
-            "memory_bytes": 3 * 1024**3,
-            "tasks": 128,
             "workspace_bytes": 384 * 1024**2,
             "diagnostic_bytes": _DIAGNOSTIC_LIMIT,
         },
@@ -145,7 +165,7 @@ def _remove_when_cancelled(check, context, name, stop):
             _removed(context, name)
 
 
-def _step(image_id, argv, inputs, outputs, deadline):
+def run_step(image_id, argv, inputs, outputs, deadline):
     """Run argv in one fresh container that sees only `inputs`; return its exit code and the files it returned.
 
     `outputs` maps each file the step may return to its size cap. A timeout, a cancel or a refused reply
@@ -238,7 +258,7 @@ def _judge(image_id, approved, solution, policy, deadline):
     policy_file = json.dumps(policy).encode()
 
     def step(argv, inputs, outputs=None):
-        code, files = _step(image_id, argv, inputs, outputs or {}, deadline)
+        code, files = run_step(image_id, argv, inputs, outputs or {}, deadline)
         logs.extend((files["out"] + files["err"])[: _LOG_LIMIT - len(logs)])
         return code, files
 
