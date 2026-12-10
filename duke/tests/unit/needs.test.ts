@@ -28,6 +28,7 @@ describe('deriveNeeds', () => {
       ['results', approved([run('r1', 1, 'completed', [rule('o1', 'pass', 'none')])]), 'results'],
       ['done after a stop', approved([run('r1', 1, 'completed', [rule('o1', 'pass')])], { stop: { reason: 'all_pass' } }), 'done'],
       ['results after a stop while a rule is undecided', approved([run('r1', 1, 'completed', [rule('o1', 'pass', 'none')])], { stop: { reason: 'all_pass' } }), 'results'],
+      ['results while a rule is left unresolved', approved([run('r1', 1, 'completed', [rule('o1', 'fail', 'unresolved')])], { stop: { reason: 'all_pass' } }), 'results'],
       ['results while Run Again is allowed', approved([run('r1', 1, 'completed', [rule('o1', 'pass')])], { again: { allowed: true, from: 'r1' } }), 'results'],
       ['done when everything is decided', approved([run('r1', 1, 'completed', [rule('o1', 'pass')])]), 'done'],
     ];

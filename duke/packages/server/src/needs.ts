@@ -35,7 +35,7 @@ const trialRun = (scope: ScopeRead): DryRunRecord | undefined => scope.dryRun.st
 function latestResults(campaign: CampaignGetResult | undefined, result: AuditResult | undefined) {
   const latest = campaign?.runs.filter(run => run.status === 'completed').at(-1);
   if (!campaign || !latest) return undefined;
-  const undecided = latest.rules.filter(rule => rule.decision === 'none').length;
+  const undecided = latest.rules.filter(rule => rule.decision === 'none' || rule.decision === 'unresolved').length;
   const questions = (result?.questions ?? []).filter(question => question.answer.status !== 'answered' || question.answer.auditId !== latest.auditId).length;
   return { latest, undecided, questions, passed: latest.rules.filter(rule => rule.status === 'pass').length, violations: latest.rules.filter(rule => rule.status === 'violation').length, incomplete: latest.rules.filter(rule => rule.status === 'incomplete').length };
 }
