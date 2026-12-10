@@ -2,6 +2,8 @@
 
 # Every FROM is digest-pinned, so the base cannot drift between builds.
 _DEBIAN = "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+# The Python template uses trixie: wheels built for glibc 2.38 or newer (z3-solver 5.x) do not install on bookworm (2.36).
+_DEBIAN_PYTHON = "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 
 RUST = r"""FROM __DEBIAN__ AS base
 RUN apt-get update \
@@ -62,7 +64,7 @@ RUN npm ci --ignore-scripts && mkdir -p /opt/mentat/link && mv node_modules /opt
 
 TEMPLATES = {
     "rust": RUST.replace("__DEBIAN__", _DEBIAN),
-    "python": PYTHON.replace("__DEBIAN__", _DEBIAN),
+    "python": PYTHON.replace("__DEBIAN__", _DEBIAN_PYTHON),
     "node": NODE,
 }
 
