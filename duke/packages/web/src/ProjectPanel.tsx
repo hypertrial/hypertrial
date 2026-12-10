@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import type { AuditList, AuditPage, AuditStep, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
+import type { AuditList, AuditPage, AuditStep, CampaignGetResult, DecisionAttempt, DecisionScope, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ClaimsSpec from './ClaimsSpec';
 import ContractClaims from './ContractClaims';
@@ -13,7 +13,7 @@ import { ProjectRequirements, RunEvidence } from './ProjectEvidence';
 import { RunView } from './AuditRun';
 import { Cohort, EvidenceExport } from './Cohort';
 import { Autonomy } from './Autonomy';
-import { ResultsView, type QuestionAnswerRequest, type RuleDecisionRequest } from './AuditResults';
+import { ResultsView, type RuleDecisionRequest } from './AuditResults';
 import { ScopeView, WorkspaceView } from './WorkspaceScope';
 import { AuditStepper, auditPage, requestedAuditPage } from './AuditStepper';
 import { taskPhase } from './taskPresentation';
@@ -342,13 +342,11 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
   // An identical committed request returns its entry instead of a review.
   if (result && 'token' in result) setScopeReview(result);
  };
- // Gate B (rule.decision) and intent answers share one review step, so both prepare through here.
- const prepareAudit = async (body: object) => {
-  const result = await act<PreparedDecision>('/decisions/prepare', body);
+ // Gate B (rule.decision) prepares here and opens its review step. Intent answers are recorded in Results without one.
+ const decideRule = async (decision: RuleDecisionRequest) => {
+  const result = await act<PreparedDecision>('/decisions/prepare', {kind: 'rule.decision', ...decision});
   if (result && 'token' in result) setAuditReview(result);
  };
- const decideRule = (decision: RuleDecisionRequest) => prepareAudit({kind: 'rule.decision', ...decision});
- const answerQuestion = (answer: QuestionAnswerRequest) => prepareAudit({kind: 'intent.answers', ...answer});
  const noAuditCopy = <Empty title="No Private Copy Yet">Create one on <Link to={href('copy')}>Private Copy</Link> first, then return here.</Empty>;
  const body = view === 'audit' && page === 'copy' ? <WorkspaceView project={project}/>
   : view === 'audit' && page === 'rules' ? <>
@@ -374,12 +372,12 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
    </>
    : !campaign.data ? <p className="page-description" role="status">Loading results…</p>
    : <>
-    <ResultsView workspaceId={workspaceId} campaign={campaign.data} onDecideRule={decideRule} onAnswerQuestion={answerQuestion} onRunAgain={() => navigate(href('run'))}/>
+    <ResultsView workspaceId={workspaceId} campaign={campaign.data} readOnly={readOnly} busy={busy} onDecideRule={decideRule} onRunAgain={() => navigate(href('run'))}/>
     <EvidenceExport campaignId={campaignId}/>
    </>)
   : <>
    {campaign.isError && <ErrorNotice error={campaign.error}/>}
-   <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} onViewResults={() => navigate(href('results'))}/>
+   <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} rules={scopeData?.manifest?.obligations.length ?? 0} href={href}/>
   </>;
  return <>
   {body}
@@ -394,7 +392,7 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
   {auditReview && <DecisionDialog review={auditReview} error={error} close={() => setAuditReview(undefined)}
    unavailable={readOnly ? 'Duke is offline. Reconnect before recording a decision.' : undefined}
    confirm={async () => {
-    const {auditId} = auditReview.subject as RuleDecisionSubject | IntentAnswersSubject;
+    const {auditId} = auditReview.subject as RuleDecisionSubject;
     const result = await act('/decisions/commit', {requestId: auditReview.requestId, token: auditReview.token});
     // The outcome may be unknown after a failed commit; Results shows Check Decision for that rule or question.
     void client.invalidateQueries({queryKey: ['audits', workspaceId]});

@@ -5,9 +5,8 @@
 .audit-run .button,.audit-results .button{justify-self:start}
 .audit-meter{margin:0}
 .audit-campaign{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
-.audit-next,.audit-again{display:grid;gap:8px;min-width:0}
-.audit-next{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
-.audit-next p,.audit-again p{margin:0}
+.audit-again{display:grid;gap:8px;min-width:0}
+.audit-again p{margin:0}
 .audit-note{color:var(--muted);font-size:var(--type-small)}
 .audit-start{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .audit-start label{margin:0;color:var(--muted)}
@@ -28,8 +27,6 @@
 .audit-table td:first-child code{white-space:nowrap;overflow-wrap:normal}
 .audit-list{margin:0;padding-left:18px}
 .audit-list li+li{margin-top:6px}
-.audit-choice{border:0;padding:0;margin:0 0 16px;min-width:0}
-.audit-choice legend{padding:0;margin-bottom:8px;color:var(--muted);font-weight:600}
 .audit-radio{display:flex;align-items:center;gap:10px;margin:0 0 10px;color:var(--text);font-weight:400;cursor:pointer}
 .audit-radio input{width:auto;margin:0;padding:0;flex:none}
 .audit-feedback{display:block;width:100%;margin-top:7px;padding:10px 11px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:var(--type-body);resize:vertical}

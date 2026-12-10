@@ -1,16 +1,11 @@
 import { useEffect, useId, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import type { AuditBackend, AuditJob, AuditList, AuditPhase, AuditSnapshot, AuditStatus, AuditStop, SystemStatus } from '@hypertrial/contracts';
+import type { AuditBackend, AuditJob, AuditList, AuditPage, AuditPhase, AuditSnapshot, AuditStatus, AuditStop, SystemStatus } from '@hypertrial/contracts';
 import { post, request, RequestError } from './api';
 import { ErrorNotice, Status } from './ui';
 import { RunLog } from './RunLog';
 import './audit-run.css';
-
-// RunView({workspaceId, approved, hasResults, onViewResults?}): starts and follows audits. `approved` is the Gate A scope status.
-// `hasResults` means the campaign has a completed run: Run then points to Results and Run Again instead of starting a plain audit.
-// `onViewResults` switches the parent to the Results view (AuditResults.tsx); the "View Results" button is shown only when it is given.
-// Query keys for invalidation after a start: ['audits', workspaceId], ['audit', auditId].
 
 export const limits = [{ seconds: 1800, label: '30 Minutes' }, { seconds: 3600, label: '60 Minutes' }];
 export const campaignCap = 3;
@@ -25,7 +20,10 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.fl
 const dollars = (value: number | null) => value === null ? 'Not reported' : `$${value.toFixed(2)}`;
 export const newAuditId = () => crypto.randomUUID().replaceAll('-', '');
 
-export function RunView({ workspaceId, approved, hasResults, onViewResults }: { workspaceId: string; approved: boolean; hasResults: boolean; onViewResults?: () => void }) {
+// RunView({workspaceId, approved, hasResults, rules, href}): starts and follows audits. `approved` is the Gate A scope status and `rules` the approved rule count.
+// `hasResults` means the campaign has a completed round: then Review Results leads and a plain start is not offered.
+// `href` links to the Audit page steps. Query keys for invalidation after a start: ['audits', workspaceId], ['audit', auditId].
+export function RunView({ workspaceId, approved, hasResults, rules, href }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; href: (page: AuditPage) => string }) {
   const client = useQueryClient();
   const audits = useQuery({ queryKey: ['audits', workspaceId], queryFn: () => request<AuditList>(`/workspaces/${encodeURIComponent(workspaceId)}/audits`) });
   // An audit started in this view is followed at once; otherwise the newest audit in the workspace is shown.
@@ -48,75 +46,84 @@ export function RunView({ workspaceId, approved, hasResults, onViewResults }: { 
   // A running audit keeps its Cancel Audit control even after the scope stops being approved.
   const showState = approved || (!!current && polling(current.status));
   return <div className="audit-run">
-    {!approved && <p className="page-description">Approve the scope before auditing.</p>}
+    {!approved && <p className="page-description" role="status">Approve Scope before running an audit. <Link to={href('rules')}>Open Rules</Link></p>}
     <ErrorNotice error={audits.error ?? audit.error}/>
-    {showState && <RunStatus workspaceId={workspaceId} approved={approved} hasResults={hasResults} audit={current} logBytes={logBytes} onStarted={setStarted} onViewResults={onViewResults}/>}
+    {showState && <RunStatus workspaceId={workspaceId} approved={approved} hasResults={hasResults} rules={rules} href={href} audit={current} logBytes={logBytes} onStarted={setStarted}/>}
   </div>;
 }
 
-function RunStatus({ workspaceId, approved, hasResults, audit, logBytes, onStarted, onViewResults }: { workspaceId: string; approved: boolean; hasResults: boolean; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void; onViewResults?: () => void }) {
+// A round is the campaign's run number; an audit without one is named as the audit.
+const roundOf = (audit: AuditSnapshot) => audit.run != null ? `Round ${audit.run} of ${campaignCap}` : 'This audit';
+// The meter in one sentence: elapsed time against the limit, then spend (or tokens for Codex) so far.
+function progress(audit: AuditSnapshot): string {
+  const usage = audit.usage;
+  if (!usage) return 'Usage is not reported yet';
+  const spend = audit.backend === 'codex' ? (usage.tokens === null ? 'tokens not reported' : `${usage.tokens.toLocaleString()} tokens`) : usage.spent === null ? 'spend not reported' : `${dollars(usage.spent)} spent`;
+  return `${clock(usage.elapsedSeconds)} elapsed of ${clock(audit.seconds)}, ${spend} so far`;
+}
+
+function RunStatus({ workspaceId, approved, hasResults, rules, href, audit, logBytes, onStarted }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; href: (page: AuditPage) => string; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void }) {
   const client = useQueryClient();
   const cancel = useMutation({
     mutationFn: (auditId: string) => post<AuditSnapshot>(`/audits/${encodeURIComponent(auditId)}/cancel`),
     onSuccess: snapshot => client.setQueryData(['audit', snapshot.auditId], snapshot),
   });
-  const start = <StartAudit workspaceId={workspaceId} disabled={!approved} onStarted={onStarted}/>;
-  // Once the campaign has results, a plain start is refused: the next step is Results, where Run Again is.
-  const next = <div className="audit-next">
-    <p role="status">Next: Review Results, Then Run Again.</p>
-    {onViewResults && <button className="button primary" onClick={onViewResults}>View Results</button>}
-  </div>;
+  const start = <StartAudit workspaceId={workspaceId} disabled={!approved} rules={rules} last={audit} onStarted={onStarted}/>;
+  // Once the campaign has a completed round, a plain start is refused: the next step is Results, where Run Another Round is.
+  const next = <>
+    <p role="status">Next: Review Results, then Run Another Round.</p>
+    <div className="section-actions"><Link className="button primary" to={href('results')}>Review Results</Link></div>
+  </>;
   const after = hasResults ? next : start;
   if (!audit) return start;
+  const round = roundOf(audit);
   const cancelButton = <button className="button secondary" disabled={cancel.isPending} onClick={() => cancel.mutate(audit.auditId)}>Cancel Audit</button>;
   const error = <ErrorNotice error={cancel.error}/>;
   // Terminal states keep the log readable; the stop note says why a limit ended the audit.
   const log = <RunLog path={`/audits/${encodeURIComponent(audit.auditId)}/log`} active={polling(audit.status)} logBytes={logBytes}/>;
+  const logDetails = <details className="console-disclosure"><summary>Details</summary>{log}</details>;
   const stop = audit.exit?.stop ? stopLabels[audit.exit.stop] : undefined;
   const stopNote = stop && <p role="status">{stop}</p>;
   switch (audit.status) {
     case 'queued': return <div className="audit-progress">
       {error}
-      <p role="status">{audit.queuePosition ? `Queued: Position ${audit.queuePosition}. Waiting for the runner.` : 'Queued: Waiting for the runner.'}</p>
+      <p role="status">{`${round} is queued. ${audit.queuePosition ? `Position ${audit.queuePosition} in the queue. ` : ''}Waiting for the runner.`}</p>
       <div className="section-actions">{cancelButton}</div>
     </div>;
     case 'running': return <div className="audit-progress">
       {error}
-      <RunMeter audit={audit}/>
-      <JobTable jobs={audit.jobs}/>
-      {log}
+      <p role="status">{`${round} is running. ${progress(audit)}.`}</p>
       <div className="section-actions">{cancelButton}</div>
+      <details className="console-disclosure"><summary>Details</summary><RunMeter audit={audit}/><JobTable jobs={audit.jobs}/>{log}</details>
     </div>;
     case 'cancel_requested': return <div className="audit-progress">
       {error}
       <p role="status">Stopping agents and containers…</p>
-      <RunMeter audit={audit}/>
-      <JobTable jobs={audit.jobs}/>
-      {log}
+      <details className="console-disclosure"><summary>Details</summary><RunMeter audit={audit}/><JobTable jobs={audit.jobs}/>{log}</details>
     </div>;
     case 'completed': return <div className="audit-progress">
       <h2>Audit Finished</h2>
       {stopNote}
-      {log}
+      {logDetails}
       {after}
     </div>;
     case 'failed': return <div className="audit-progress">
       <h2>Audit Failed</h2>
       <ErrorNotice error={audit.error ?? 'The audit failed.'}/>
       {stopNote}
-      {log}
+      {logDetails}
       {after}
     </div>;
     case 'interrupted': return <div className="audit-progress">
       <p role="status">Mentat stopped unexpectedly. Start a new audit.</p>
       {stopNote}
-      {log}
+      {logDetails}
       {after}
     </div>;
     case 'canceled': return <div className="audit-progress">
       <p role="status">Canceled. Start a new audit when ready.</p>
       {stopNote}
-      {log}
+      {logDetails}
       {after}
     </div>;
   }
@@ -128,7 +135,7 @@ export function RunMeter({ audit }: { audit: Pick<AuditSnapshot, 'phase' | 'seco
   const over = !!usage && usage.elapsedSeconds > audit.seconds;
   return <dl className="review-scope audit-meter">
     <div><dt>Phase</dt><dd>{audit.phase ? phaseLabels[audit.phase] : 'Starting'}</dd></div>
-    {audit.run != null && <div><dt>Campaign</dt><dd>{`Run ${audit.run} of ${campaignCap}`}</dd></div>}
+    {audit.run != null && <div><dt>Round</dt><dd>{`Round ${audit.run} of ${campaignCap}`}</dd></div>}
     <div><dt>Elapsed</dt><dd>{usage ? `${clock(usage.elapsedSeconds)} of ${clock(audit.seconds)}` : `Not reported yet of ${clock(audit.seconds)}`}{over && ' · Over Limit'}</dd></div>
     {audit.backend !== 'codex'
       ? <div><dt>Spent</dt><dd>{usage ? `${dollars(usage.spent)} of ${dollars(usage.cap)}` : 'Not reported yet'}</dd></div>
@@ -177,7 +184,8 @@ export function RunSettings({ value, onChange, limits, keySet, keyError, claudeS
   </>;
 }
 
-function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string; disabled: boolean; onStarted: (auditId: string) => void }) {
+// The start form: what will run and what it may spend, in sentences built from the current settings. The pickers sit in a disclosure that opens when the chosen backend cannot run.
+function StartAudit({ workspaceId, disabled, rules, last, onStarted }: { workspaceId: string; disabled: boolean; rules: number; last?: AuditSnapshot; onStarted: (auditId: string) => void }) {
   const client = useQueryClient();
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const keyError = system.data?.apiKey.error;
@@ -197,11 +205,22 @@ function StartAudit({ workspaceId, disabled, onStarted }: { workspaceId: string;
     },
     onError: error => { if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId()); },
   });
+  const backend = backends.find(choice => choice.value === settings.backend)?.label;
+  const spend = settings.backend === 'codex' ? `Up to ${settings.seconds / 60} minutes on ${backend}. The plan has no cost cap here; its own plan limit applies.`
+    : `Up to ${settings.seconds / 60} minutes and up to $${settings.costCap} on ${backend}.`;
   return <div className="audit-start-form">
+    <p>{`Mentat will check ${rules} ${rules === 1 ? 'rule' : 'rules'} on the Private Copy.`}</p>
+    <p>{spend}</p>
+    {last?.usage && <p className="audit-note">{`The last round took ${clock(last.usage.elapsedSeconds)}${last.backend !== 'codex' && last.usage.spent !== null ? ` and cost ${dollars(last.usage.spent)}` : ''}.`}</p>}
     <ErrorNotice error={start.error}/>
-    <div className="audit-start">
-      <RunSettings value={settings} onChange={setSettings} limits={limits} keySet={keySet} keyError={keyError} claudeSignedIn={claudeSignedIn} disabled={start.isPending}/>
-      <button className="button primary" disabled={disabled || unavailable || start.isPending} onClick={() => start.mutate()}>Start Audit</button>
+    <div className="section-actions">
+      <button className="button primary" disabled={disabled || unavailable || start.isPending} onClick={() => start.mutate()}>Run Audit</button>
     </div>
+    <details className="console-disclosure" open={unavailable || undefined}>
+      <summary>Change Limits and Backend</summary>
+      <div className="audit-start">
+        <RunSettings value={settings} onChange={setSettings} limits={limits} keySet={keySet} keyError={keyError} claudeSignedIn={claudeSignedIn} disabled={start.isPending}/>
+      </div>
+    </details>
   </div>;
 }
