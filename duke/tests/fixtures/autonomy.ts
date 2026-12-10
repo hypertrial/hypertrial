@@ -91,7 +91,7 @@ export interface AutonomyMock {
 function listOf(mock: AutonomyMock): Json {
   const runs = mock.runs.map(run => Object.fromEntries(Object.entries(run).filter(([key]) => !summaryOmits.includes(key))));
   const sessions = mock.session ? [{ ...ex.autonomyList.sessions[0], sessionId: mock.session.sessionId, status: mock.session.status }] : [];
-  return { initialized: mock.initialized, configCommitted: mock.configCommitted, policy: mock.initialized ? ex.autonomyList.policy : null, runs, sessions };
+  return { initialized: mock.initialized, configCommitted: mock.configCommitted, policy: mock.initialized ? ex.autonomyList.policy : null, policyError: null, runs, sessions };
 }
 
 function statusOf(mock: AutonomyMock): Json {

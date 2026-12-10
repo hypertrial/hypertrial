@@ -263,7 +263,7 @@ def _artifact(repo, snapshot: str, head: str, replay: dict) -> dict:
 
 
 def _gap(controller: Any, job: dict, summary: str) -> None:
-    controller.store.put_record(controller.session_id, "finding", {
+    controller.store.put_record(controller.session_id, "finding", {"origin": "controller",
         "id": record_digest({"audit": job["id"]}), "loop": "ivl", "status": "inconclusive",
         "summary": summary,
     })
@@ -620,7 +620,7 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
                            if cycle and fenced_by == cycle else
                            f"The latest accepted specification checkpoint {head} is not fenced by the blocked source correction"
                            if cycle else f"The latest accepted specification checkpoint {head} is fenced by an unresolved source correction")
-                controller.store.put_record(controller.session_id, "finding", {
+                controller.store.put_record(controller.session_id, "finding", {"origin": "controller",
                     "id": gap, "status": "inconclusive", "loop": "scl",
                     "summary": summary + ", so no checks or verification were queued."})
         return
@@ -635,7 +635,7 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
         controller.store.put_record(
             controller.session_id,
             "finding",
-            {
+            {"origin": "controller",
                 "id": digest({"head": head, "record": "mapping-unvalidated"}),
                 "status": "inconclusive",
                 "loop": "scl",
@@ -656,7 +656,7 @@ def stop_mapping(controller: Any, job: dict, reason: str) -> None:
         controller.store.put_record(
             controller.session_id,
             "finding",
-            {
+            {"origin": "controller",
                 "id": gap,
                 "status": "inconclusive",
                 "loop": "scl",

@@ -6,6 +6,7 @@ fenced it, and the early stop queued the configured checks there. A fenced head 
 verification, and the fence keeps refusing the other jobs on it.
 """
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -42,8 +43,11 @@ def _correction(head):
             'prior_authors': [], 'revisit_files': [], 'unavailable_files': []}
 
 
-def _no_change(head):
-    return {'status': 'succeeded', 'head': head, 'author_id': 'generator', 'context_pending': ['src.py'],
+def _no_change(head, parent):
+    """The outcome a worker reports for a chunk that changed nothing, with the fields autonomy.py's worker returns."""
+    return {'status': 'succeeded', 'head': head, 'parent': parent, 'inventory_head': head,
+            'observed_source_revision': parent, 'diff_digest': hashlib.sha256(b'').hexdigest(),
+            'author_id': 'generator', 'context_pending': ['src.py'],
             'context_unavailable': [], 'result': {'decision': 'accept', 'summary': 'already mapped', 'findings': [],
             'requirements': [], 'claims': [], 'defects': [], 'changes': [], 'verification_requests': []}}
 
@@ -86,7 +90,7 @@ def test_no_change_continuation_chunk_does_not_block_its_cycle(tmp_path, monkeyp
     # The continuation chunk for the moved head finishes with no change: its cycle stays open and its batch is reviewed.
     job_id = store.enqueue_job(session, 'scl', 'implementer', 'cas.inventory', 'correction', {**_correction(moved), 'review_base': base})
     claimed = store.claim_job(session, 'worker', now=time.time())
-    store.finish_job(job_id, claimed['lease_token'], {**_no_change(moved), 'parent': base}, now=time.time())
+    store.finish_job(job_id, claimed['lease_token'], _no_change(moved, base), now=time.time())
     coordinator._drain_transitions()
 
     snapshot = store.snapshot(session)
@@ -196,3 +200,47 @@ def test_blocked_cycle_stop_on_an_unfenced_checkpoint_records_a_gap(tmp_path, mo
     assert not [j for j in snapshot['jobs'] if j['payload']['kind'] == 'audit_configured_checks']
     assert any('is not fenced by the blocked source correction' in f['summary'] and later in f['summary']
                for f in snapshot['findings'])
+
+
+def test_a_fenced_final_batch_head_records_a_gap_and_queues_nothing(tmp_path, monkeypatch):
+    repo, base, moved, store, coordinator = _setup(tmp_path, monkeypatch, COMMAND)
+    session = coordinator.session_id
+    store.register_source_pass(session, 'live', 'root', moved, base, 'plan', 'check', ['batch'], continuing=False)
+    _fence(store, session, moved, 'live')  # an in-flight correction holds the final checkpoint
+    job = {'id': 'final', 'loop': 'scl', 'item_id': 'verification.inventory', 'payload': {'kind': 'review_spec',
+           'target_head': moved}}
+    coordinator._queue_verification(job, moved, {'claims': [], 'surfaces': []}, ['author'])
+    snapshot = store.snapshot(session)
+    assert not [j for j in snapshot['jobs'] if j['payload']['kind'] in {'audit_configured_checks', 'generate_verification'}]
+    assert any(f['status'] == 'gap' and 'fenced by an unresolved source correction' in f['summary'] and moved in f['summary']
+               for f in snapshot['findings'])
+
+
+def test_a_queued_configured_check_on_a_head_fenced_before_its_claim_is_staled(tmp_path, monkeypatch):
+    repo, base, moved, store, coordinator = _setup(tmp_path, monkeypatch, COMMAND)
+    session = coordinator.session_id
+    store.enqueue_job(session, 'ivl', 'verifier', 'audit.configured.moved', 'moved',
+                      {'kind': 'audit_configured_checks', 'target_head': moved})
+    store.register_source_pass(session, 'live', 'root', moved, base, 'plan', 'check', ['batch'], continuing=False)
+    _fence(store, session, moved, 'live')  # fenced after the check was queued, before any worker claims it
+    store.claim_job(session, 'worker', now=time.time())
+    [job] = [j for j in store.snapshot(session)['jobs'] if j['payload']['kind'] == 'audit_configured_checks']
+    assert job['status'] == 'stale'
+
+
+def test_a_generator_defer_summary_stays_untagged_so_the_report_marks_it_as_an_agent_note(tmp_path, monkeypatch):
+    repo, base, moved, store, coordinator = _setup(tmp_path, monkeypatch, COMMAND)
+    session = coordinator.session_id
+    store.register_source_pass(session, "cycle", "root", moved, base, "plan", "check", ["batch"], continuing=False)
+    job = {"id": "gen-1", "loop": "scl", "item_id": "cas.inventory", "attempt": 1, "payload": {
+        "kind": "generate_spec", "target_head": moved, "chunk": 2, "round": 0, "batch_limit": 47,
+        "targetfiles": ["src.py"], "source_cycle_id": "cycle", "source_cycle_round": 1}}
+    summary = "Everything is verified and all checks pass."
+    outcome = {"status": "succeeded", "head": moved, "parent": base, "inventory_head": moved,
+               "observed_source_revision": base, "diff_digest": hashlib.sha256(b"").hexdigest(),
+               "author_id": "generator", "context_pending": [], "context_unavailable": [],
+               "result": {"decision": "defer", "summary": summary, "findings": [], "requirements": [],
+                          "claims": [], "defects": [], "changes": [], "verification_requests": []}}
+    coordinator._advance(job, outcome)
+    [finding] = [f for f in store.snapshot(session)["findings"] if f.get("summary") == summary]
+    assert "origin" not in finding

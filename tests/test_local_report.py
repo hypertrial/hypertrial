@@ -284,6 +284,7 @@ def test_every_open_ledger_finding_is_a_gap(checkout):
         {"status": "awaiting-context", "summary": "Some requirements remain uncertain"},
         {"status": "revision-requested", "summary": "required context exceeds capacity"},
         {"status": "inconclusive", "summary": "review deferred"},
+        {"status": "inconclusive", "summary": "Configured Audit checks did not pass", "origin": "controller"},
         {"status": "resolved", "summary": "not listed"},
         {"status": ["gap"], "summary": "not listed"},
     ]}
@@ -292,6 +293,7 @@ def test_every_open_ledger_finding_is_a_gap(checkout):
         ("gap_finding", note + "Some tracked surfaces remain unmapped"),
         ("unsupported_finding", "No checker covers this claim"),
         ("inconclusive_finding", note + "review deferred"),
+        ("inconclusive_finding", "Configured Audit checks did not pass"),  # the controller wrote it, so no agent note
     ]
     intermediate = [
         ("awaiting_context_finding", note + "Some requirements remain uncertain"),

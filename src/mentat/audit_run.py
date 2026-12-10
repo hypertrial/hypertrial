@@ -584,8 +584,9 @@ def _mapping(row: dict, ids: set[str]) -> dict:
 
 
 def _kept_mapping(repo: Path, base: str, checkpoint: str, row: dict, base_row: dict | None) -> dict:
-    """An unmapped checkpoint row keeps the base mapping when the file's blob is identical in both revisions."""
-    if row.get("status") == "mapped" or base_row is None or base_row.get("status") != "mapped":
+    """An unexamined checkpoint row keeps the base mapping when the file's blob is identical in both revisions. Gap,
+    unsupported and other statuses are kept as the checkpoint wrote them."""
+    if row.get("status") != "unexamined" or base_row is None or base_row.get("status") != "mapped":
         return row
     try:
         same = (gitio.read_file_entry(repo, base, row["path"])[1]

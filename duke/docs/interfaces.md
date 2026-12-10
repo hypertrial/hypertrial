@@ -111,7 +111,7 @@ Repository scopes are `{repo,base}` with absolute `repo` and full committed `bas
 | autonomy.events | `{runId,after?,limit?}` | `{events,next,done}` (M9) |
 | autonomy.log | `{runId,after?,limit?}` | `{text,next,size,done}` (M9) |
 | autonomy.cancel | `{runId}` | run snapshot (M9) |
-| autonomy.list | `{repo}` | `{initialized,configCommitted,policy,runs,sessions}` (M9; `policy` is the pinned policy or null) |
+| autonomy.list | `{repo}` | `{initialized,configCommitted,policy,policyError,runs,sessions}` (M9; `policy` is the pinned policy or null, and `policyError` is why it cannot be read) |
 | autonomy.status | `{repo,sessionId}` | session status, counts, blockers, publications and merges (M9) |
 | autonomy.records | `{repo,sessionId,resource,offset?,limit?,revision?}` | `{resource,offset,total,next,revision,items}` (M9) |
 | autonomy.feedback | `{repo,sessionId,requestId,message}` | `{status,seq}` (M9) |

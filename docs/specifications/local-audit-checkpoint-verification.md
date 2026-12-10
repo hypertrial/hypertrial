@@ -57,7 +57,8 @@ accepted specification checkpoint in the session:
 ## Invariants
 
 - The final-batch path is unchanged: every accepted final batch queues checks
-  and verification on its head.
+  and verification on its head, unless the head is fenced. A fenced final-batch head records a gap finding and
+  queues nothing, the same as a fenced early stop.
 - An early stop is idempotent per checkpoint. It queues nothing while live
   verification exists for that head. Verification that went stale, failed or
   exhausted does not count, so a later stop can queue it again.

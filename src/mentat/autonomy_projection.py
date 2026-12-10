@@ -23,7 +23,7 @@ _FIELDS = {
     "requirements": ("id", "area", "statement", "origin", "citations", "spec_path", "status", "freshness"),
     "claims": ("id", "requirement_ids", "statement", "assumptions", "status", "freshness", "evidence_ids", "formal_meaning", "formal_contract", "proof_scope", "declared_status"),
     "jobs": ("id", "loop", "role", "state", "status", "summary", "attempt", "item_id", "input_digest", "operation", "target_head", "review_cohort", "author_id", "outcome_status", "outcome_decision", "diagnostic"),
-    "findings": ("id", "statement", "summary", "status", "severity", "requirement_ids"),
+    "findings": ("id", "statement", "summary", "status", "severity", "requirement_ids", "origin"),
     "decisions": ("id", "statement", "summary", "status", "decision", "review_kind", "reviewer_id", "author_id", "job_id", "head", "base", "diff_digest", "review_cohort", "check_evidence_id", "check_key", "source_batch_id", "input_manifest_sha256"),
     "evidence": ("id", "statement", "summary", "status", "freshness", "kind", "claim_ids", "requirement_ids", "claim_id", "method", "assumptions", "source_identity", "contract", "precondition", "violation", "reason", "solver_version", "python_version", "python_implementation", "solver_binding_sha256", "solver_library_sha256", "frontend_sha256", "contract_sha256", "counterexample", "head", "base", "check_key", "input_digest", "policy_digest", "tool_digest", "check_evidence_id"),
 }

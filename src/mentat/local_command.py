@@ -603,12 +603,14 @@ def _partial_line(meter: CostCap) -> str | None:
 
 
 def _runner_lost() -> bool:
-    # shortcut: the runner is probed once, after a blocked session, so a runner lost and restored mid-session is not seen; upgrade when the worker reports runner loss per job.
-    try:
-        runner_unshared()
-    except RunnerError:
-        return True
-    return False
+    # shortcut: the runner is probed at most twice, after a blocked session, so a runner lost and restored mid-session is not seen, and a second probe that fails for a transient reason reads as a loss; upgrade when the worker reports runner loss per job.
+    for _ in range(2):  # a failed probe is probed again, as colima.start does, before the runner is called lost
+        try:
+            runner_unshared()
+            return False
+        except RunnerError:
+            pass
+    return True
 
 
 def _verdict(session: str, meter: CostCap, *, interrupted: bool, timed_out: bool) -> tuple[int, str | None]:

@@ -58,6 +58,8 @@ CONFIG_PATH = ".mentat/workspace.json"
 FAS_PATH = ".mentat/fas.json"
 MAX_ARTIFACT = 1_000_000
 MAX_AGENT_SECONDS = 1200
+FEEDBACK_BYTES = 32 * 1024  # the serialized generator feedback a reviewer receives
+FEEDBACK_TEXT_CHARS = 2000
 LOCATION_INSTRUCTION = " Set location to the defect's repository path and 1-based line as path:line, or an empty string if unknown."
 
 
@@ -86,6 +88,29 @@ def current_tool_identity() -> dict:
     if not isinstance(execution, str) or not execution:
         raise ValueError("trusted execution identity is unavailable")
     return {**source, "execution_sha256": execution}
+
+
+def _bounded_feedback(feedback):
+    """Cap each text field of the generator's feedback, then drop trailing findings until the list fits FEEDBACK_BYTES."""
+    # shortcut: a feedback object is capped per text field but not trimmed, so an oversized one fails the review capacity check; upgrade when feedback is always a finding list.
+    def capped(value):
+        if isinstance(value, str):
+            return value[:FEEDBACK_TEXT_CHARS]
+        if isinstance(value, dict):
+            return {key: capped(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [capped(item) for item in value]
+        return value
+    bounded = capped(feedback)
+    if isinstance(bounded, list):
+        while bounded and len(json.dumps(bounded, ensure_ascii=True)) > FEEDBACK_BYTES:
+            bounded.pop()
+    return bounded
+
+
+def _feedback_payload(payload: dict) -> dict:
+    """The feedback a reviewer receives, bounded; empty when the job carries none. Preflights and reviewers share it."""
+    return {"feedback": _bounded_feedback(payload["feedback"])} if "feedback" in payload else {}
 
 
 def state_path(repo: Path, state_root: Path) -> Path:
@@ -375,7 +400,7 @@ class Coordinator:
                     self.store.put_record(
                         self.session_id,
                         "finding",
-                        {
+                        {"origin": "controller",
                             "id": digest({"job": job["id"], "record": "transition-error"}),
                             "status": "inconclusive",
                             "loop": job["loop"],
@@ -391,7 +416,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {"id": digest({"job": job["id"], "record": "mapping-error"}), "status": "inconclusive",
+                    {"origin": "controller", "id": digest({"job": job["id"], "record": "mapping-error"}), "status": "inconclusive",
                      "loop": job["loop"], "summary": str(exc)},
                 )
             self.store.finish_transition(job["id"])
@@ -694,7 +719,7 @@ class Coordinator:
                                 self.store.put_record(
                                     self.session_id,
                                     "finding",
-                                    {
+                                    {"origin": "controller",
                                         "id": uuid.uuid4().hex,
                                         "status": "inconclusive",
                                         "loop": job["loop"],
@@ -827,6 +852,7 @@ class Coordinator:
             self._source_context(proposal["head"], {"payload": {
                 "kind": "review_final_source", "proposal": proposal, "source_batch": scope,
                 "targetfiles": targets, "check_summary": self._check_summary(evidence),
+                **_feedback_payload(job["payload"]),
             }})
             return scope
         def split(items: list[dict]) -> None:
@@ -1999,6 +2025,7 @@ class Coordinator:
         if diff is not None:
             reserved += len(json.dumps(diff, ensure_ascii=True))
         reserved += len(json.dumps(job["payload"].get("cited_evidence"), ensure_ascii=True))
+        reserved += len(json.dumps(job["payload"].get("feedback"), ensure_ascii=True))
         # Keep room for field names and omission metadata.
         if used > 360_000 or used + reserved > 490_000:
             raise ReviewContextCapacity(
@@ -2061,7 +2088,6 @@ class Coordinator:
             reserved += len(json.dumps(composition, ensure_ascii=True))
             reserved += len(json.dumps(trusted_verifier, ensure_ascii=True))
             reserved += len(json.dumps(job["payload"].get("check_summary"), ensure_ascii=True))
-            reserved += len(json.dumps(feedback_summary, ensure_ascii=True))
             reserved += len(json.dumps((proposal or job["payload"]).get("source_checks", []), ensure_ascii=True))
             if used + reserved > 490_000:
                 raise ReviewContextCapacity("mandatory review evidence exceeds context capacity")
@@ -2745,6 +2771,10 @@ class Coordinator:
         """Queue Audit checks and verification on one accepted checkpoint; the final batch and early stops share this."""
         assert self.session_id
         if self.store.source_head_fenced(self.session_id, head):
+            self.store.put_record(self.session_id, "finding", {
+                "origin": "controller", "id": digest({"head": head, "record": "fenced-checkpoint"}), "status": "gap",
+                "loop": "ivl", "summary": f"The accepted checkpoint {head} is fenced by an unresolved source correction, "
+                                           "so no checks or verification were queued."})
             return  # a fenced head takes no checks or verification, even when a blocked cycle fenced it
         if autonomy_audit.configured_checks_enabled(self, job["payload"]) and self._check_plan([]):
             audit_payload = {"kind": "audit_configured_checks", "target_head": head}
@@ -2791,7 +2821,7 @@ class Coordinator:
             return
         if kind == "investigate_defect" and "repair_checkpoint_gap" in outcome:
             self.store.put_record(
-                self.session_id, "finding", {
+                self.session_id, "finding", {"origin": "controller",
                     "id": record_id("repair-checkpoint-gap"), "status": "inconclusive",
                     "loop": "iil", "summary": outcome["repair_checkpoint_gap"],
                 },
@@ -2824,7 +2854,7 @@ class Coordinator:
             self.store.put_record(self.session_id, "evidence", evidence)
             if kind == "audit_configured_checks":
                 if evidence.get("status") != "passed":
-                    self.store.put_record(self.session_id, "finding", {
+                    self.store.put_record(self.session_id, "finding", {"origin": "controller",
                         "id": record_id("audit-configured-gap"), "status": "inconclusive", "loop": job["loop"],
                         "summary": "Configured Audit checks did not pass on the accepted specification commit"
                         + autonomy_final_review.failed_checks_note(evidence, self._check_plan([])),
@@ -2901,7 +2931,7 @@ class Coordinator:
                     self.store.put_record(
                         self.session_id,
                         "finding",
-                        {
+                        {"origin": "controller",
                             "id": record_id("pre-review-gap"),
                             "status": "revision-requested" if retry else "inconclusive",
                             "loop": job["loop"],
@@ -2978,7 +3008,7 @@ class Coordinator:
                         self.store.put_record(
                             self.session_id,
                             "finding",
-                            {
+                            {"origin": "controller",
                                 "id": record_id("record.1"),
                                 "status": "inconclusive",
                                 "loop": "iil",
@@ -3002,7 +3032,7 @@ class Coordinator:
                     self.store.put_record(
                         self.session_id,
                         "finding",
-                        {
+                        {"origin": "controller",
                             "id": record_id("record.2"),
                             "status": "inconclusive",
                             "loop": "ivl",
@@ -3016,7 +3046,7 @@ class Coordinator:
                     self.store.put_record(
                         self.session_id,
                         "finding",
-                        {
+                        {"origin": "controller",
                             "id": record_id("record.3"),
                             "status": "inconclusive",
                             "loop": "iil",
@@ -3045,7 +3075,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {
+                    {"origin": "controller",
                         "id": record_id("record.4"),
                         "status": "inconclusive",
                         "loop": "ivl",
@@ -3072,7 +3102,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {
+                    {"origin": "controller",
                         "id": record_id("record.5"),
                         "status": "inconclusive",
                         "loop": "iil",
@@ -3119,7 +3149,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {
+                    {"origin": "controller",
                         "id": record_id("domain-gap"),
                         "status": "inconclusive",
                         "loop": "iil",
@@ -3228,7 +3258,7 @@ class Coordinator:
                     self.store.put_record(
                         self.session_id,
                         "finding",
-                        {
+                        {**({"origin": "controller"} if pending else {}),  # without pending context the summary is the generator's
                             "id": record_id("record.6"),
                             "status": "inconclusive",
                             "summary": result["summary"]
@@ -3470,7 +3500,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {
+                    {"origin": "controller",
                         "id": record_id("record.9"),
                         "status": "awaiting-context" if continuing_batches else "gap",
                         "loop": "scl",
@@ -3482,7 +3512,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {
+                    {"origin": "controller",
                         "id": record_id("record.10"),
                         "status": "awaiting-context" if continuing_batches else "inconclusive",
                         "loop": "scl",
@@ -3535,7 +3565,7 @@ class Coordinator:
                 self.store.put_record(
                     self.session_id,
                     "finding",
-                    {
+                    {"origin": "controller",
                         "id": record_id("context-stalled"),
                         "status": "gap",
                         "loop": "scl",
@@ -3559,7 +3589,7 @@ class Coordinator:
                     self.store.put_record(
                         self.session_id,
                         "finding",
-                        {
+                        {"origin": "controller",
                             "id": record_id("context-bound"),
                             "status": "gap",
                             "loop": "scl",
@@ -3742,7 +3772,7 @@ class Coordinator:
         self.store.put_record(
             self.session_id,
             "finding",
-            {
+            {"origin": "controller",
                 "id": digest({"job": job["id"], "record": "review-capacity"}),
                 "status": "revision-requested" if retry else "inconclusive",
                 "loop": job["loop"],
@@ -3794,7 +3824,8 @@ class Coordinator:
             try:
                 self._source_context(
                     proposal["head"],
-                    {"payload": {**job["payload"], "kind": kind, "proposal": proposal}},
+                    {"payload": {**job["payload"], "kind": kind, "proposal": proposal,
+                                 **_feedback_payload(job["payload"])}},
                 )
             except ReviewContextCapacity as exc:
                 self._handle_spec_capacity(job, proposal, exc)
@@ -3912,7 +3943,7 @@ class Coordinator:
                     "proposal": proposal,
                     "prior_authors": proposal["prior_authors"],
                     **({"human_feedback": review_payload["human_feedback"]} if "human_feedback" in review_payload else {}),
-                    **({"feedback": job["payload"]["feedback"]} if "feedback" in job["payload"] else {}),
+                    **_feedback_payload(job["payload"]),
                     "source_checks": job["payload"].get("source_checks", []),
                     "repair": job["payload"].get("repair"),
                     "targetfiles": job["payload"].get("targetfiles"),

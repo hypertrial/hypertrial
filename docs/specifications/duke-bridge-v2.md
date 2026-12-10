@@ -1068,7 +1068,7 @@ Params are strict. The run and resume preflight steps are listed below the table
 | `autonomy.events` | `runId`, `after?`, `limit?` (1–1000, default 1000) | `{events, next, done}` | As `audit.events` |
 | `autonomy.log` | `runId`, `after?`, `limit?` (1–65536, default 65536) | `{text, next, size, done}` | As `audit.log` |
 | `autonomy.cancel` | `runId` | run snapshot | `not_found` |
-| `autonomy.list` | `repo` | `{initialized, configCommitted, policy: policy \| null, runs:[summary], sessions:[{sessionId, status, head, base, createdAt, deadline}]}` | `invalid_request` (repository rule) |
+| `autonomy.list` | `repo` | `{initialized, configCommitted, policy: policy \| null, policyError: string \| null, runs:[summary], sessions:[{sessionId, status, head, base, createdAt, deadline}]}` | `invalid_request` (repository rule) |
 | `autonomy.status` | `repo`, `sessionId` | `{sessionId, status, head, base, revision, freshness, counts, blockedBy, publications, merges, pendingFeedback}` | `invalid_request` (repository rule), `not_found` ("Session not found") |
 | `autonomy.records` | `repo`, `sessionId`, `resource` (one of the seven count keys), `offset?` (default 0), `limit?` (1–100, default 25), `revision?` | `{resource, offset, total, next, revision, items}` | `invalid_request` for a bad field; `not_found`; `conflict`: "The session changed; reload from the first page" when `revision` is given and differs |
 | `autonomy.feedback` | `repo`, `sessionId`, `requestId`, `message` | `{status:"recorded", seq}` | `not_found`; `invalid_request` for a completed or invalidated session; `conflict`: "The request ID was already used for another message" |

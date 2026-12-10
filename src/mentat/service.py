@@ -1333,9 +1333,14 @@ def autonomy_list(state: Path, repo: Path) -> dict:
     repo = _source(state, repo)
     path = state_path(repo, state)
     initialized = _policy_path(state, repo).is_file()
-    return {"initialized": initialized, "configCommitted": _committed(repo),
-            "policy": _policy_view(load_policy_path(path)) if initialized else None,
-            "runs": autonomy_run.runs(state, str(repo)),
+    policy, policy_error = None, None
+    if initialized:
+        try:
+            policy = _policy_view(load_policy_path(path))
+        except (OSError, ValueError, KeyError, TypeError) as exc:  # an unreadable or unsupported policy still lists the runs and sessions
+            policy_error = (str(exc) or type(exc).__name__)[:1000]
+    return {"initialized": initialized, "configCommitted": _committed(repo), "policy": policy,
+            "policyError": policy_error, "runs": autonomy_run.runs(state, str(repo)),
             "sessions": _sessions(Store(path)) if path.is_file() else []}
 
 

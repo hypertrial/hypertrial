@@ -2739,6 +2739,7 @@
         "sourceChecks": [],
         "imageId": "sha256:c706100f35f12ba5434f398f2a7d64790cb41f3d53d85c21436da3542a8bcfbf"
       },
+      "policyError": null,
       "runs": [
         {
           "runId": "b71e4d02c9a84f3e8d1a6c5b0e9f7a26",

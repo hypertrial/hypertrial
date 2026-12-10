@@ -210,7 +210,7 @@ export function Autonomy({ projectId, readOnly }: { projectId: string; readOnly:
   const showLog = !!current && stage !== 'start' && stage !== 'queued';
   return <div className="autonomy" data-testid="autonomy-view" data-stage={stage}>
     <ErrorNotice error={launch.error ?? cancel.error}/>
-    {list.data.policy && <dl className="autonomy-summary" aria-label="Autonomy Policy"><div><dt>Merge Policy</dt><dd>{mergePolicyLabels[list.data.policy.mergePolicy]}</dd></div></dl>}
+    {(list.data.policy || list.data.policyError) && <dl className="autonomy-summary" aria-label="Autonomy Policy"><div><dt>Merge Policy</dt><dd>{list.data.policy ? mergePolicyLabels[list.data.policy.mergePolicy] : list.data.policyError}</dd></div></dl>}
     {content}
     {showLog && <RunLog path={`/autonomy/runs/${encodeURIComponent(current!)}/log`} active={live} logBytes={logBytes}/>}
     {sessionData && <SessionRecords key={sessionData.sessionId} projectId={projectId} session={sessionData}/>}

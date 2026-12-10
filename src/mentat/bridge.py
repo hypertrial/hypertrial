@@ -615,9 +615,12 @@ class Bridge:
                 outcome = {"status": "completed", "result": result}
             elif scope["kind"] == "runner.image.build":
                 built = image.build(Path(scope["repo"]), scope["revision"])
-                if scope["pin"]:  # as `mentat image build --pin`: the built image ID goes into the workspace configuration
-                    image.pin(Path(scope["repo"]), built["imageId"])
                 outcome = {"status": "completed", "result": built}
+                if scope["pin"]:  # as `mentat image build --pin`: the built image ID goes into the workspace configuration
+                    try:
+                        image.pin(Path(scope["repo"]), built["imageId"])
+                    except Exception as exc:  # the built image is still reported when its pin fails
+                        outcome = {"status": "failed", "error": str(exc)[:1000], "result": built}
             elif scope["kind"] == "workspace.create":
                 worker_docker.runner_unshared()
                 result = service.workspace_create(state, Path(scope["repo"]), scope["template"])

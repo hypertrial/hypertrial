@@ -833,11 +833,13 @@ def test_source_correction_runs_configured_audit_checks_only_on_an_accepted_head
                        (coordinator.session_id, corrected, 'cycle'))
     snapshot = store.snapshot(coordinator.session_id)
     jobs = [job for job in snapshot['jobs'] if job['payload']['kind'] == 'audit_configured_checks']
-    if checkpoint_state == 'blocked':  # a blocked cycle fences its head, and a fenced head takes no checks
+    if checkpoint_state == 'blocked':  # a blocked cycle fences its head, so no check is queued for it
         assert jobs == []
-        return
-    assert len(jobs) == 1
-    assert jobs[0]['payload'] == {'kind': 'audit_configured_checks', 'target_head': corrected}
+        jobs = [{'id': 'audit.held', 'loop': 'ivl', 'item_id': 'audit.configured.' + corrected,
+                 'payload': {'kind': 'audit_configured_checks', 'target_head': corrected}}]  # a held job still refused
+    else:
+        assert len(jobs) == 1
+        assert jobs[0]['payload'] == {'kind': 'audit_configured_checks', 'target_head': corrected}
     generation, nomination = _direct_generation(corrected)
     generation['payload']['source_cycle_id'] = 'cycle'
     autonomy_audit.nominate_generated(coordinator, generation, nomination)
