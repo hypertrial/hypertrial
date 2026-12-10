@@ -20,6 +20,8 @@ export interface DukeConfig {
   webDist: string;
 }
 
+export const isPort = (port: unknown): port is number => typeof port === 'number' && Number.isInteger(port) && port >= 1024 && port <= 65535;
+
 export const defaultRoot = (home = homedir()) => join(home, 'Library', 'Application Support', 'Hypertrial');
 
 // Validates config.json and derives every path from its directory, which is the root.
@@ -37,7 +39,7 @@ export function loadConfig(configPath: string): DukeConfig {
   const { schemaVersion, pairSha, port } = parsed as Record<string, unknown>;
   if (schemaVersion !== 1) throw new Error('config.json schemaVersion must be 1.');
   if (typeof pairSha !== 'string' || !/^[0-9a-f]{40}$/.test(pairSha)) throw new Error('config.json pairSha must be a full lowercase commit SHA.');
-  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('config.json port must be an integer from 1024 to 65535.');
+  if (!isPort(port)) throw new Error('config.json port must be an integer from 1024 to 65535.');
 
   const socket = join(root, 'run', 'launch.sock');
   if (Buffer.byteLength(socket) > SOCKET_PATH_MAX) throw new Error(`The launch socket path is longer than ${SOCKET_PATH_MAX} bytes: ${socket}`);

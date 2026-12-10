@@ -32,7 +32,15 @@ From the repository root, create the Mentat environment that Duke runs and pairs
 uv sync --locked
 ```
 
-From `duke/`, install dependencies and start the development server.
+To use Duke, run this from the repository root. It installs what Duke needs, starts Duke if it is not running, and opens your browser signed in. Run it again to reopen Duke; `make duke-stop` stops it.
+
+```sh
+make duke
+```
+
+Duke keeps its data under `duke/.dev/` (gitignored); its Mentat state is `duke/.dev/data/assurance`. `make duke DUKE_ROOT=<dir> PORT=<n>` uses another private folder instead, so a second Duke can run beside the first; a folder keeps the port it was first opened on.
+
+To work on Duke itself, install dependencies and start the development server from `duke/`.
 
 ```sh
 cd duke
