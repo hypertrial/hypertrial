@@ -2,7 +2,6 @@
 
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 from importlib.util import find_spec
@@ -59,25 +58,22 @@ def doctor(
 ) -> None:
     require_dependencies()
     docker = (docker_runtime.prepare if prepare else docker_runtime.doctor)(ctx.obj["docker"])
-    lean = shutil.which("lean")
-    lake = shutil.which("lake")
     try:
         spec, _ = contract_inputs(ctx)
         models = run_formal(spec, PACK / "lean")
     except (OSError, ValueError, KeyError) as exc:
         error(exc, output_json)
         return
-    ok = bool(docker["ok"] and lean and lake and evidence.status(models) == "pass")
+    # The formal gate runs Lean in the runner's Lean image, so a passing gate requires both.
+    ok = bool(docker["ok"] and evidence.status(models) == "pass")
     finish(
         {
             **docker,
             "status": "pass" if ok else "incomplete",
-            "lean": lean,
-            "lake": lake,
             "model_checks": models,
             "next_action": None
             if ok
-            else "Check the pinned Lean toolchain. Run doctor --prepare to provision images.",
+            else "Run doctor --prepare to provision the runner and images, then mentat proof build-image for the Lean image.",
         },
         output_json,
     )

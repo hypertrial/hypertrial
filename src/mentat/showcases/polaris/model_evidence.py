@@ -22,6 +22,13 @@ def pack_digest(spec: Spec) -> str:
         ):
             files[relative.as_posix()] = file_digest(path)
     for name in (
+        "autonomy_config.py",
+        "autonomy_git_transaction.py",
+        "autonomy_policy.py",
+        "autonomy_private_merge.py",
+        "autonomy_runtime.py",
+        "autonomy_spec_scope.py",
+        "autonomy_state.py",
         "canonical.py",
         "claims.py",
         "colima.py",
@@ -29,11 +36,16 @@ def pack_digest(spec: Spec) -> str:
         "decisions.py",
         "evidence.py",
         "gitio.py",
+        "image.py",
+        "image_templates.py",
         "process.py",
         "project.py",
         "project_formal.py",
+        "proof_checker.py",
+        "proof_lean.py",
         "records.py",
         "runner.py",
+        "worker_docker.py",
     ):
         files[f"mentat/{name}"] = file_digest(root.parents[1] / name)
     return digest(json_bytes(inputs))

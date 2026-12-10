@@ -265,12 +265,12 @@ def test_verify_reads_the_cli_tool_info_seam(tmp_path, monkeypatch, fixed_clock)
     repo, base = _repo(tmp_path, FIXED_CONTRACT, PASS_CHECK)
 
     def missing_tool(project):
-        raise ValueError("Install Lean 4.31.0")
+        raise ValueError("Build the Lean image: mentat proof build-image")
 
     monkeypatch.setattr(cli, "tool_info", missing_tool)
     result, _ = _verify(tmp_path, monkeypatch, repo, base)
     assert result.exit_code == 2, result.output
-    assert json.loads(result.output)["detail"] == "Install Lean 4.31.0"
+    assert json.loads(result.output)["detail"] == "Build the Lean image: mentat proof build-image"
 
 
 @pytest.fixture

@@ -1,7 +1,9 @@
-import subprocess
+import time
 from pathlib import Path
 
 import pytest
+
+from mentat import proof_checker
 
 CONTRACT = Path(__file__).resolve().parents[1] / "examples/iceberg-go/contract"
 
@@ -23,12 +25,15 @@ def test_z3_preservation_and_missing_whole_file_assumption():
     assert solve(model.replace(assumption, "") + "\n" + counterexample) == "sat"
 
 
-def test_lean_model_compiles_without_sorry(tmp_path, lean_tools):
-    lean = lean_tools["lean"]["executable"]
-    model = (CONTRACT / "Model.lean").read_text()
-    audit = tmp_path / "Audit.lean"
-    audit.write_text(model + "\n#print axioms IcebergCompaction.rows_preserved\n")
-    result = subprocess.run([lean, str(audit)], text=True, capture_output=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "sorryAx" not in result.stdout + result.stderr
-    assert "rows_preserved" in result.stdout
+@pytest.mark.docker
+def test_lean_model_compiles_without_sorry(lean_tools):
+    model = (CONTRACT / "Model.lean").read_bytes()
+    audit = model + b"\n#print axioms IcebergCompaction.rows_preserved\n"
+    code, files = proof_checker.run_step(
+        lean_tools["lean"]["image_id"], ["lean", "Audit.lean"], {"Audit.lean": audit}, {},
+        time.monotonic() + 60,
+    )
+    output = (files["out"] + files["err"]).decode()
+    assert code == 0, output
+    assert "sorryAx" not in output
+    assert "rows_preserved" in files["out"].decode()

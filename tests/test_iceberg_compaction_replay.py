@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from mentat import cli, project_formal
+from mentat import cli, project_formal, proof_checker
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples/iceberg-go"
@@ -30,49 +30,56 @@ def trace_formal_runs(monkeypatch):
     trace_path = os.environ.get("MENTAT_ICEBERG_FORMAL_TRACE")
     if trace_path is None:
         return
-    original = project_formal._run
 
-    def traced(*args, **kwargs):
-        try:
-            started = time.monotonic()
-            before = resource.getrusage(resource.RUSAGE_CHILDREN)
-            load_before = os.getloadavg()
-        except Exception:
-            started = before = load_before = None
-        status, returncode = "error", None
-        try:
-            result = original(*args, **kwargs)
-            status = "returncode"
+    def traced_runner(original, argv_of, returncode_of):
+        def traced(*args, **kwargs):
             try:
-                returncode = result.returncode
+                started = time.monotonic()
+                before = resource.getrusage(resource.RUSAGE_CHILDREN)
+                load_before = os.getloadavg()
             except Exception:
-                pass
-            return result
-        except subprocess.TimeoutExpired:
-            status = "timeout"
-            raise
-        finally:
+                started = before = load_before = None
+            status, returncode = "error", None
             try:
-                after = resource.getrusage(resource.RUSAGE_CHILDREN)
-                argv = [Path(str(arg)).name[:120] for arg in args[0]]
-                phase = next((name for name in argv if name in ("Audit.lean", "Model.lean")), argv[0])
-                record = {
-                    "phase": phase, "argv_basenames": argv, "status": status,
-                    "returncode": returncode, "elapsed_seconds": time.monotonic() - started if started is not None else None,
-                    "load_start": load_before, "load_end": os.getloadavg(),
-                    "rusage_scope": "process-wide cumulative children; deltas may include other children",
-                    "maxrss_scope": "process-wide children high-water mark",
-                    "maxrss_units": "bytes" if sys.platform == "darwin" else "KiB",
-                    "maxrss_end": after.ru_maxrss,
-                    "user_cpu_seconds_delta": after.ru_utime - before.ru_utime if before else None,
-                    "system_cpu_seconds_delta": after.ru_stime - before.ru_stime if before else None,
-                }
-                with open(trace_path, "a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(record) + "\n")
-            except Exception:
-                pass
+                result = original(*args, **kwargs)
+                status = "returncode"
+                try:
+                    returncode = returncode_of(result)
+                except Exception:
+                    pass
+                return result
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+                raise
+            finally:
+                try:
+                    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    argv = [Path(str(arg)).name[:120] for arg in argv_of(args)]
+                    phase = next((name for name in argv if name in ("Audit.lean", "Model.lean")), argv[0])
+                    record = {
+                        "phase": phase, "argv_basenames": argv, "status": status,
+                        "returncode": returncode, "elapsed_seconds": time.monotonic() - started if started is not None else None,
+                        "load_start": load_before, "load_end": os.getloadavg(),
+                        "rusage_scope": "process-wide cumulative children; deltas may include other children",
+                        "maxrss_scope": "process-wide children high-water mark",
+                        "maxrss_units": "bytes" if sys.platform == "darwin" else "KiB",
+                        "maxrss_end": after.ru_maxrss,
+                        "user_cpu_seconds_delta": after.ru_utime - before.ru_utime if before else None,
+                        "system_cpu_seconds_delta": after.ru_stime - before.ru_stime if before else None,
+                    }
+                    with open(trace_path, "a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(record) + "\n")
+                except Exception:
+                    pass
 
-    monkeypatch.setattr(project_formal, "_run", traced)
+        return traced
+
+    # z3 runs through project_formal._run; each Lean step runs through proof_checker.run_step(image, argv, ...),
+    # which returns (exit code, files).
+    monkeypatch.setattr(project_formal, "_run", traced_runner(
+        project_formal._run, lambda args: args[0], lambda result: result.returncode))
+    monkeypatch.setattr(proof_checker, "run_step", traced_runner(
+        proof_checker.run_step, lambda args: args[1], lambda result: result[0]))
 
 
 def test_setup_refuses_existing_destinations(tmp_path):
@@ -98,7 +105,7 @@ def test_iceberg_fresh_checkout_replay(tmp_path, monkeypatch):
     if source is None:
         pytest.skip("set MENTAT_ICEBERG_GO_SOURCE to a local iceberg-go mirror")
     assert Path(source).is_dir()
-    for tool in ("git", "go", "mentat", "lean"):
+    for tool in ("git", "go", "mentat"):
         assert shutil.which(tool), f"required tool missing from PATH: {tool}"
     config = tmp_path / "global git config"
     config.write_text('[core]\n    hooksPath = /dev/null\n[commit]\n    gpgSign = false\n'
@@ -365,10 +372,13 @@ def test_native_limits_unbounded_go_output(tmp_path):
     assert raw.stat().st_size < 200_000
 
 
-def test_formal_trace_preserves_result_and_arguments(tmp_path, monkeypatch):
+Z3_ARGV = [sys.executable, "-I", "-c", "pass"]
+
+
+def test_formal_trace_preserves_z3_result_and_arguments(tmp_path, monkeypatch):
     trace = tmp_path / "formal trace.jsonl"
     monkeypatch.setenv("MENTAT_ICEBERG_FORMAL_TRACE", str(trace))
-    result = subprocess.CompletedProcess(["lean"], 7, "out", "err")
+    result = subprocess.CompletedProcess(Z3_ARGV, 7, "out", "err")
     calls = []
 
     def original(*args, **kwargs):
@@ -377,13 +387,12 @@ def test_formal_trace_preserves_result_and_arguments(tmp_path, monkeypatch):
 
     monkeypatch.setattr(project_formal, "_run", original)
     trace_formal_runs(monkeypatch)
-    argv = ["/tools/lean", "/tmp/session/Audit.lean"]
     kwargs = {"input": "private input", "cwd": tmp_path, "timeout": 15, "env": {"SECRET": "value"}}
-    assert project_formal._run(argv, **kwargs) is result
-    assert calls == [((argv,), kwargs)]
+    assert project_formal._run(Z3_ARGV, **kwargs) is result
+    assert calls == [((Z3_ARGV,), kwargs)]
     record = json.loads(trace.read_text())
     assert (record["phase"], record["argv_basenames"], record["status"], record["returncode"]) == (
-        "Audit.lean", ["lean", "Audit.lean"], "returncode", 7
+        Path(sys.executable).name, [Path(sys.executable).name, "-I", "-c", "pass"], "returncode", 7
     )
     assert record["elapsed_seconds"] >= 0
     assert record["maxrss_units"] in {"bytes", "KiB"}
@@ -391,17 +400,39 @@ def test_formal_trace_preserves_result_and_arguments(tmp_path, monkeypatch):
     assert "SECRET" not in trace.read_text() and "private input" not in trace.read_text()
 
 
+def test_formal_trace_preserves_lean_step_result_and_arguments(tmp_path, monkeypatch):
+    trace = tmp_path / "formal trace.jsonl"
+    monkeypatch.setenv("MENTAT_ICEBERG_FORMAL_TRACE", str(trace))
+    result = (7, {"out": b"diagnostics"})
+    calls = []
+
+    def original(*args):
+        calls.append(args)
+        return result
+
+    monkeypatch.setattr(proof_checker, "run_step", original)
+    trace_formal_runs(monkeypatch)
+    args = ("sha256:" + "a" * 64, ["lean", "--run", "Audit.lean"], {"Audit.lean": b"private input"}, {}, 123.0)
+    assert proof_checker.run_step(*args) is result
+    assert calls == [args]
+    record = json.loads(trace.read_text())
+    assert (record["phase"], record["argv_basenames"], record["status"], record["returncode"]) == (
+        "Audit.lean", ["lean", "--run", "Audit.lean"], "returncode", 7
+    )
+    assert "private input" not in trace.read_text()
+
+
 def test_formal_trace_preserves_timeout_and_appends(tmp_path, monkeypatch):
     trace = tmp_path / "trace.jsonl"
     monkeypatch.setenv("MENTAT_ICEBERG_FORMAL_TRACE", str(trace))
-    timeout = subprocess.TimeoutExpired(["lean"], 15)
+    timeout = subprocess.TimeoutExpired(Z3_ARGV, 15)
     def original(*args, **kwargs):
         raise timeout
     monkeypatch.setattr(project_formal, "_run", original)
     trace_formal_runs(monkeypatch)
     for _ in range(2):
         with pytest.raises(subprocess.TimeoutExpired) as caught:
-            project_formal._run(["/bin/lean", "--deps"], timeout=15)
+            project_formal._run(Z3_ARGV, timeout=15)
         assert caught.value is timeout
     records = [json.loads(line) for line in trace.read_text().splitlines()]
     assert [record["status"] for record in records] == ["timeout", "timeout"]
@@ -410,7 +441,7 @@ def test_formal_trace_preserves_timeout_and_appends(tmp_path, monkeypatch):
 @pytest.mark.parametrize("failure", [False, True])
 def test_formal_trace_write_failure_does_not_mask_outcome(tmp_path, monkeypatch, failure):
     monkeypatch.setenv("MENTAT_ICEBERG_FORMAL_TRACE", str(tmp_path / "absent" / "trace"))
-    result = subprocess.CompletedProcess(["lean"], 0)
+    result = subprocess.CompletedProcess(Z3_ARGV, 0)
     error = ValueError("original")
     def original(*args, **kwargs):
         if failure:
@@ -420,10 +451,10 @@ def test_formal_trace_write_failure_does_not_mask_outcome(tmp_path, monkeypatch,
     trace_formal_runs(monkeypatch)
     if failure:
         with pytest.raises(ValueError) as caught:
-            project_formal._run(["lean"])
+            project_formal._run(Z3_ARGV)
         assert caught.value is error
     else:
-        assert project_formal._run(["lean"]) is result
+        assert project_formal._run(Z3_ARGV) is result
 
 
 def test_formal_trace_unset_leaves_runner_unchanged(monkeypatch):
@@ -442,15 +473,15 @@ def test_formal_trace_logs_error_without_changing_exception(tmp_path, monkeypatc
     monkeypatch.setattr(project_formal, "_run", original)
     trace_formal_runs(monkeypatch)
     with pytest.raises(OSError) as caught:
-        project_formal._run(["lean"])
+        project_formal._run(Z3_ARGV)
     assert caught.value is error
     assert json.loads(trace.read_text())["status"] == "error"
 
 
 def test_formal_trace_collection_failure_does_not_mask_result(monkeypatch, tmp_path):
     monkeypatch.setenv("MENTAT_ICEBERG_FORMAL_TRACE", str(tmp_path / "trace"))
-    result = subprocess.CompletedProcess(["lean"], 0)
+    result = subprocess.CompletedProcess(Z3_ARGV, 0)
     monkeypatch.setattr(project_formal, "_run", lambda *args, **kwargs: result)
     monkeypatch.setattr(resource, "getrusage", lambda *_: (_ for _ in ()).throw(OSError("unavailable")))
     trace_formal_runs(monkeypatch)
-    assert project_formal._run(["lean"]) is result
+    assert project_formal._run(Z3_ARGV) is result

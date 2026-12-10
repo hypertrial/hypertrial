@@ -12,8 +12,8 @@ from helpers import commit, git
 from typer.testing import CliRunner
 
 from mentat import cli
+from mentat.image_templates import LEAN_VERSION
 from mentat.project import load_project, snapshot
-from mentat.project_formal import LEAN_VERSION
 from mentat.runner import run_behavior
 
 INFO = {"runner": "docker", "context": FAKE_CONTEXT, "path": "/bin", "image_id": FAKE_IMAGE_ID}
@@ -250,44 +250,6 @@ def test_state_alias_into_candidate_does_not_create_state(trial, tmp_path):
     assert not target.exists()
 
 
-def test_lean_resolution_survives_formal_staging_cwd(trial, tmp_path, monkeypatch):
-    from mentat import project_formal
-
-    repo, manifest = trial
-    manifest["formal"] = [
-        {"id": "proof", "claim": "claim", "engine": "lean", "source": "Model.lean", "theorem": "t"}
-    ]
-    (repo / ".mentat/Model.lean").write_text("theorem t : True := trivial\n")
-    project = load_project(repo, save(repo, manifest))
-    monkeypatch.chdir(tmp_path)
-    original_path = os.environ["PATH"]
-    tools = tmp_path / "relative tools"
-    tools.mkdir()
-    lean = tools / "lean"
-    # Real Lean's libdir does not depend on its cwd. Formal probes run in a private directory
-    # removed after each run, so this fake reports a fixed directory instead of pwd.
-    lean.write_text(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'Lean (version 4.31.0)'; "
-        f"else echo {tools}; fi\n"
-    )
-    lean.chmod(0o755)
-    monkeypatch.setenv("PATH", "relative tools:" + original_path)
-    selected = project_formal.tool_info(project)["lean"]
-    assert selected["executable"] == str(lean)
-    assert selected["libdir"] == str(tools)
-    stage = tmp_path / "formal stage"
-    stage.mkdir()
-    assert (
-        subprocess.run([selected["executable"], "--version"], cwd=stage, check=True).returncode == 0
-    )
-
-
-def _script(path, body):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\n" + body)
-    path.chmod(0o755)
-
-
 def _lean_project(trial):
     repo, manifest = trial
     manifest["formal"] = [
@@ -297,134 +259,42 @@ def _lean_project(trial):
     return load_project(repo, save(repo, manifest))
 
 
-def _toolchain(prefix, version=LEAN_VERSION):
-    (prefix / "lib/lean").mkdir(parents=True)
-    _script(
-        prefix / "bin/lean",
-        f'case "$1" in --version) echo "Lean (version {version})";; '
-        f'--print-libdir) echo "{prefix}/lib/lean";; esac\n',
-    )
-    _script(prefix / "bin/leanchecker", "exit 0\n")
-    return prefix / "bin/lean"
-
-
-def _launcher(tmp_path, monkeypatch, prefix_output):
-    # Like elan, this launcher finds its toolchains only through the operator's HOME.
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / "toolchain-prefix").write_text(prefix_output)
-    _script(
-        tmp_path / "launcher/lean",
-        'test -f "$HOME/toolchain-prefix" || { echo "no default toolchain" >&2; exit 1; }\n'
-        'test "$1" = --print-prefix || { echo "Lean (version 9.9.9)"; exit 0; }\n'
-        'ls -A > "$HOME/listing"\nenv > "$HOME/env"\ncat "$HOME/toolchain-prefix"\n',
-    )
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("PATH", f"{tmp_path / 'launcher'}{os.pathsep}{os.environ['PATH']}")
-    return home
-
-
-def test_lean_launcher_resolves_to_installed_toolchain_binary(trial, tmp_path, monkeypatch):
-    from mentat import project_formal
+def test_lean_tool_info_is_the_pinned_image_identity(trial, monkeypatch):
+    from mentat import project_formal, proof_checker
 
     project = _lean_project(trial)
-    prefix = tmp_path / "toolchain"
-    lean = _toolchain(prefix)
-    home = _launcher(tmp_path, monkeypatch, f"{prefix}\n")
-    monkeypatch.setenv("ELAN_TOOLCHAIN", f"leanprover/lean4:v{LEAN_VERSION}")
-    monkeypatch.setenv("UNDECLARED_SECRET", "sentinel")
-    monkeypatch.chdir(project.root)
+    monkeypatch.setattr(proof_checker, "lean_image", lambda: FAKE_IMAGE_ID)
+    assert project_formal.tool_info(project)["lean"] == {"version": LEAN_VERSION, "image_id": FAKE_IMAGE_ID}
+
+
+def test_lean_tool_info_reports_the_runner_detail(trial, monkeypatch):
+    from mentat import colima, project_formal, proof_checker
+
+    project = _lean_project(trial)
+
+    def missing():
+        raise colima.RunnerError("Build the Lean image: mentat proof build-image", "build_lean_image")
+
+    monkeypatch.setattr(proof_checker, "lean_image", missing)
+    with pytest.raises(ValueError, match="Build the Lean image: mentat proof build-image"):
+        project_formal.tool_info(project)
+
+
+def test_lean_checks_run_in_the_pinned_image(trial, monkeypatch):
+    from mentat import project_formal, proof_checker
+
+    project = _lean_project(trial)
+    monkeypatch.setattr(proof_checker, "lean_image", lambda: FAKE_IMAGE_ID)
     tools = project_formal.tool_info(project)
-    assert tools["lean"] == {
-        "version": LEAN_VERSION,
-        "executable": str(lean),
-        "libdir": str(prefix / "lib/lean"),
-    }
-    # The launcher ran in an empty directory, away from any project toolchain file.
-    assert (home / "listing").read_text() == ""
-    # It received the toolchain selection but not the rest of the operator's environment.
-    launcher_env = (home / "env").read_text().splitlines()
-    assert f"ELAN_TOOLCHAIN=leanprover/lean4:v{LEAN_VERSION}" in launcher_env
-    assert not any(line.startswith("UNDECLARED_SECRET=") for line in launcher_env)
-    # Formal checks then run the resolved binary, not the launcher.
-    calls = []
+    images = []
 
-    def record(args, **kwargs):
-        calls.append(args[0])
-        return subprocess.CompletedProcess(args, 1, "", "")
+    def run_step(image_id, argv, inputs, outputs, deadline):
+        images.append(image_id)
+        return 1, {"code": b"1\n", "out": b"", "err": b"unsupported import"}
 
-    monkeypatch.setattr(project_formal, "_run", record)
+    monkeypatch.setattr(proof_checker, "run_step", run_step)
     assert project_formal.run_formal(project, tools)[0]["status"] == "incomplete"
-    assert calls and set(calls) == {str(lean)}
-
-
-@pytest.mark.parametrize(
-    "case", ["empty", "relative", "two-lines", "no-binary", "wrong-version", "launcher-fails"]
-)
-def test_lean_launcher_that_cannot_select_the_pinned_toolchain_is_rejected(
-    trial, tmp_path, monkeypatch, case
-):
-    from mentat import project_formal
-
-    project = _lean_project(trial)
-    prefix = tmp_path / "toolchain"
-    if case != "no-binary":
-        _toolchain(prefix, "4.36.0" if case == "wrong-version" else LEAN_VERSION)
-    else:
-        prefix.mkdir()
-    output = {"empty": "", "relative": "toolchain\n", "two-lines": f"{prefix}\n{prefix}\n"}.get(
-        case, f"{prefix}\n"
-    )
-    home = _launcher(tmp_path, monkeypatch, output)
-    if case == "launcher-fails":
-        (home / "toolchain-prefix").unlink()
-    if case == "relative":
-        # The relative prefix names a real toolchain from here; only its form rejects it.
-        monkeypatch.chdir(tmp_path)
-        assert Path("toolchain/bin/lean").is_file()
-    with pytest.raises(ValueError, match="ELAN_TOOLCHAIN"):
-        project_formal.tool_info(project)
-
-
-@pytest.mark.parametrize("version", [LEAN_VERSION, "4.36.0"])
-def test_direct_lean_install_is_not_resolved_through_its_prefix(
-    trial, tmp_path, monkeypatch, version
-):
-    from mentat import project_formal
-
-    project = _lean_project(trial)
-    prefix = tmp_path / "direct"
-    log = tmp_path / "calls"
-    (prefix / "lib/lean").mkdir(parents=True)
-    _script(
-        prefix / "bin/lean",
-        f'echo "$1" >> "{log}"\n'
-        f'case "$1" in --version) echo "Lean (version {version})";; '
-        f'--print-libdir) echo "{prefix}/lib/lean";; --print-prefix) echo "{prefix}";; esac\n',
-    )
-    monkeypatch.setenv("PATH", f"{prefix / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    if version == LEAN_VERSION:
-        selected = project_formal.tool_info(project)["lean"]
-        assert selected["executable"] == str(prefix / "bin/lean")
-        assert "--print-prefix" not in log.read_text()
-    else:
-        with pytest.raises(ValueError, match=f"Lean {LEAN_VERSION} is required"):
-            project_formal.tool_info(project)
-        # It ran, so it is not a launcher and is never asked for a prefix.
-        assert log.read_text().split() == ["--version"]
-
-
-def test_lean_launcher_on_a_relative_path_entry_is_not_resolved(trial, tmp_path, monkeypatch):
-    from mentat import project_formal
-
-    project = _lean_project(trial)
-    _toolchain(tmp_path / "toolchain")
-    home = _launcher(tmp_path, monkeypatch, f"{tmp_path / 'toolchain'}\n")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PATH", "launcher" + os.pathsep + os.environ["PATH"].split(os.pathsep, 1)[1])
-    with pytest.raises(ValueError, match=f"Lean {LEAN_VERSION} is required"):
-        project_formal.tool_info(project)
-    assert not (home / "listing").exists()
+    assert images == [FAKE_IMAGE_ID]
 
 
 def test_empty_selectors_expand_to_no_arguments(trial):

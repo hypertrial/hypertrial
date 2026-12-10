@@ -198,7 +198,7 @@ test('a long input scrolls inside the approval review without moving its actions
     detail: 'Review exact inputs', expiresAt: '2099-01-01T00:00:00Z', artifacts: [
       file,
       { path: '.mentat/contract.json', content: '{}' },
-      { path: 'Execution summary (derived)', content: JSON.stringify({ lean_runs_on_host: false, claims_and_checks: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: [] }] }) },
+      { path: 'Execution summary (derived)', content: JSON.stringify({ claims_and_checks: [{ id: 'c1', statement: 'Clamp respects bounds', assumptions: [] }] }) },
     ],
   } }));
   await page.goto('/projects/p1');

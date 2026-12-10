@@ -46,10 +46,12 @@ catalog, storage, or crash-durability behavior.
 
 Use the [versioned installation instructions](../README.md#install), then run
 this walkthrough from the same tagged Mentat clone. The reference tools are
-Python 3.12, Go 1.26.3, and Lean 4.31.0. Linux x86-64 and Apple Silicon macOS
+Python 3.12 and Go 1.26.3. Lean 4.35.0 runs in the Mentat Lean image, which
+`mentat proof build-image` builds for the Docker runner, so Lean checks need the
+runner (`mentat runner start`) and that image. Linux x86-64 and Apple Silicon macOS
 are the platforms the release checks target. Hosted CI runs only a Python syntax and
 changed-whitespace check; full verification records are in
-[implementation evidence](implementation-evidence.md). No Docker daemon or cloud credentials are required. The pinned source contains
+[implementation evidence](implementation-evidence.md). No cloud credentials are required. The pinned source contains
 a relative `CLAUDE.md` link to `AGENTS.md`; Mentat preserves that link and its
 Git mode in the candidate snapshot without loading host files.
 
@@ -57,7 +59,6 @@ Git mode in the candidate snapshot without loading host files.
 mentat --version
 python3 --version
 go version
-lean --version
 
 PILOT=$(mktemp -d "${TMPDIR:-/tmp}/mentat-iceberg.XXXXXX")
 REPO="$PILOT/iceberg-go"
@@ -78,9 +79,10 @@ both pinned commits. Setup refuses existing repository or cache destinations.
 It binds sibling module/build cache paths into the reviewed contract before
 committing the base. Review the contract, the Go probe, the Python launcher,
 both formal sources, and the pinned candidate source before approval. These
-are trusted host checks and use your local permissions. Lean elaboration also
-runs on the host. Use v0.1.2 for the hardened compiled-model audit, and approve
-the newly displayed verifier-bound digest; older approvals are not reused.
+are trusted host checks and use your local permissions. Lean elaboration runs in
+the Lean image inside the Docker runner, not on the host. Use v0.1.2 for the
+hardened compiled-model audit, and approve the newly displayed verifier-bound
+digest; older approvals are not reused.
 
 ```sh
 DIGEST='paste the reviewed contract digest'

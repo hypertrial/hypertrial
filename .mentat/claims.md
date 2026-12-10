@@ -8,7 +8,7 @@ Mentat is a local CLI for reviewers who need evidence about a committed software
 
 - Reviewers supply and review the requirements, formal models, and behavior checks.
 - Whole-program correctness, automatic repair, merging, and deployment are outside Mentat's scope. Acceptance records a local decision.
-- Behavior checks run in a local, prepared Docker runner. Lean source executes on the host with the operator's permissions.
+- Behavior checks and Lean checks run in a local, prepared Docker runner.
 
 ## Examples
 
@@ -65,7 +65,7 @@ Claim `formal.z3-vacuity` · Behavior `check.formal.z3-vacuity`
 
 ### 8. Check the named Lean theorem and its axioms
 
-Mentat checks that the named theorem is declared by the approved Lean source and audits its transitive axioms. Approval discloses that Lean runs on the host.
+Mentat checks that the named theorem is declared by the approved Lean source and audits its transitive axioms, inside the pinned Lean image in the Docker runner.
 
 Claim `formal.lean-audit` · Behavior `check.formal.lean-audit`
 

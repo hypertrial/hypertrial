@@ -4,18 +4,19 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+import time
+from pathlib import PurePosixPath
 
-from . import process
+from . import image_templates, process
 
 _TIMEOUT = 15
 _OUTPUT_LIMIT = 16_384
-LEAN_VERSION = "4.31.0"
-# Match Lean 4.31's isIdFirst/isIdRest in Init.Meta.Defs before interpolating a name.
+_LEAN_LIBDIR = PurePosixPath("/opt/lean/lib/lean")  # the image's Lean standard library
+_OLEAN_LIMIT = 128 * 1024**2  # the same cap the proof checker gives a compiled module
+# Match Lean 4.35's isIdFirst/isIdRest (Init.Meta) before interpolating a name; checked against the 4.35 image.
 _LEAN_FIRST = (
     r"A-Za-z_\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u017f"
     r"\u0391-\u039f\u03a1-\u03a2\u03a4-\u03a9\u03b1-\u03ba\u03bc-\u03fb"
@@ -59,49 +60,6 @@ def _run(args, *, input=None, cwd=None, timeout=_TIMEOUT, env=None):
     )
 
 
-_LAUNCHER_ENV = ("HOME", "ELAN_HOME", "ELAN_TOOLCHAIN")
-
-
-def _probe_lean(executable: str) -> tuple[dict, bool]:
-    """Check one Lean binary under the clean environment used for every formal run.
-
-    The second value is False when `--version` exited with an error.
-    """
-    p = _run([executable, "--version"], timeout=5)
-    match = re.search(r"\bversion (\d+\.\d+\.\d+)\b", p.stdout)
-    if p.returncode or not match or match.group(1) != LEAN_VERSION:
-        return {
-            "error": f"Lean {LEAN_VERSION} is required; check the Lean executable. "
-            f"With elan, select it with ELAN_TOOLCHAIN=leanprover/lean4:v{LEAN_VERSION}."
-        }, not p.returncode
-    lib = _run([executable, "--print-libdir"], timeout=5)
-    if lib.returncode or not Path(lib.stdout.strip()).is_dir():
-        return {"error": "Could not locate Lean's standard library."}, True
-    return {
-        "version": match.group(1),
-        "executable": executable,
-        "libdir": lib.stdout.strip(),
-    }, True
-
-
-def _toolchain_lean(launcher: str) -> str | None:
-    """Ask a toolchain launcher such as elan where the selected Lean is installed."""
-    with tempfile.TemporaryDirectory(prefix="mentat-lean-", ignore_cleanup_errors=True) as empty:
-        # The launcher finds its toolchains through the operator's HOME, so pass only the
-        # variables it needs. A fresh directory keeps the project's toolchain file out of
-        # the lookup.
-        env = {
-            **_env(empty),
-            **{name: os.environ[name] for name in _LAUNCHER_ENV if name in os.environ},
-        }
-        p = _run([launcher, "--print-prefix"], cwd=empty, timeout=5, env=env)
-    prefix = p.stdout.strip()
-    if p.returncode or not prefix or "\n" in prefix or not os.path.isabs(prefix):
-        return None
-    candidate = Path(prefix, "bin", "lean")
-    return str(candidate) if candidate.is_file() else None
-
-
 def tool_info(project) -> dict:
     """Find selected tools without evaluating any project-controlled input."""
     result = {}
@@ -121,24 +79,12 @@ def tool_info(project) -> dict:
         except ImportError:
             result["z3"] = {"error": "Install the project's z3-solver dependency."}
     if "lean" in engines:
-        executable = shutil.which("lean")
-        if not executable:
-            result["lean"] = {
-                "error": f"Install Lean {LEAN_VERSION} and put its bin directory on PATH."
-            }
-        else:
-            found, executable = executable, os.path.abspath(executable)
-            try:
-                info, ran = _probe_lean(executable)
-                if not ran and os.path.isabs(found):
-                    # A launcher such as elan cannot run without the operator's HOME. Use
-                    # the binary it selects only if that binary passes the same clean probe.
-                    resolved = _toolchain_lean(executable)
-                    if resolved:
-                        info, _ = _probe_lean(resolved)
-                result["lean"] = info
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                result["lean"] = {"error": f"Could not run Lean: {exc}"}
+        from .proof_checker import lean_image
+
+        try:
+            result["lean"] = {"version": image_templates.LEAN_VERSION, "image_id": lean_image()}
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result["lean"] = {"error": str(exc)}
     errors = [info["error"] for info in result.values() if "error" in info]
     if errors:
         raise ValueError(" ".join(errors))
@@ -291,7 +237,13 @@ def _run_z3(check, files, tools):
     return result
 
 
+def _output(files) -> str:
+    return (files["out"] + files["err"]).decode("utf-8", "replace")
+
+
 def _run_lean(check, files, tools):
+    from . import proof_checker
+
     tool = tools.get("lean", {})
     result = {
         "id": check.id,
@@ -302,80 +254,66 @@ def _run_lean(check, files, tools):
         "version": tool.get("version"),
         "evidence": {},
     }
-    if "error" in tool or tool.get("version") != LEAN_VERSION or not tool.get("executable"):
-        result["detail"] = tool.get("error", f"Lean {LEAN_VERSION} tool information is missing")
-        return result
-    checker = Path(tool["executable"]).with_name("leanchecker")
-    if not checker.is_file():
-        result["detail"] = f"leanchecker was not found next to Lean {LEAN_VERSION}"
+    if "error" in tool or tool.get("version") != image_templates.LEAN_VERSION or not tool.get("image_id"):
+        result["detail"] = tool.get("error", "Lean image information is missing")
         return result
     if not LEAN_NAME_PATTERN.fullmatch(check.theorem):
         result["detail"] = "The theorem must be a plain qualified Lean identifier"
         return result
+
+    def step(argv, inputs, outputs=None):
+        # Each step is a fresh container that sees only its inputs and returns only its outputs.
+        return proof_checker.run_step(tool["image_id"], argv, inputs, outputs or {}, time.monotonic() + _TIMEOUT)
+
+    lean = ["env", "LEAN_PATH=/work", "lean"]
     try:
         source = files[check.source]
         result["evidence"] = {
             "source": check.source,
             "source_sha256": hashlib.sha256(source).hexdigest(),
             "theorem": check.theorem,
+            "image_id": tool["image_id"],
         }
-        with tempfile.TemporaryDirectory(
-            prefix="mentat-project-lean-", ignore_cleanup_errors=True
-        ) as tmp:
-            root = Path(tmp)
-            (root / "Model.lean").write_bytes(source)
-            home = root / "home"
-            home.mkdir(mode=0o700)
-            env = _env(str(home))
-            env["LEAN_PATH"] = str(root)
-            deps = _run([tool["executable"], "--deps", str(root / "Model.lean")], cwd=root, env=env)
-            libdir = Path(tool.get("libdir", "")).resolve()
-            dependencies = deps.stdout.splitlines()
+        deps_code, deps = step([*lean, "--deps", "Model.lean"], {"Model.lean": source})
+        dependencies = deps["out"].decode("utf-8", "replace").splitlines()
 
-            def standard(dep):
-                try:
-                    relative = Path(dep).resolve().relative_to(libdir)
-                except ValueError:
-                    return False
-                return relative.suffix == ".olean" and relative.parts[0].split(".")[0] in {
-                    "Init",
-                    "Lean",
-                    "Std",
-                }
+        def standard(dep):
+            try:
+                relative = PurePosixPath(dep).relative_to(_LEAN_LIBDIR)
+            except ValueError:
+                return False
+            return relative.suffix == ".olean" and relative.parts[0].split(".")[0] in {
+                "Init",
+                "Lean",
+                "Std",
+            }
 
-            if deps.returncode or not all(standard(dep) for dep in dependencies):
-                result["detail"] = "Lean source must import only Lean standard library modules"
-                result["evidence"]["dependency_output"] = (deps.stdout + deps.stderr)[
-                    -_OUTPUT_LIMIT:
-                ]
-                return result
-            result["evidence"]["dependencies"] = [
-                str(Path(dep).resolve().relative_to(libdir)) for dep in dependencies
-            ]
-            compile_result = _run(
-                [tool["executable"], "-o", str(root / "Model.olean"), str(root / "Model.lean")],
-                cwd=root,
-                env=env,
-            )
-            result["evidence"]["compile_output"] = (compile_result.stdout + compile_result.stderr)[
-                -_OUTPUT_LIMIT:
-            ]
-            if compile_result.returncode:
-                result["detail"] = "Lean source did not compile"
-                return result
-            # The compiler can be told to skip kernel checks, so re-check every declaration
-            # in the compiled module. leanchecker re-runs `lean` from PATH to find its sysroot,
-            # so put the toolchain's own directory first to avoid an elan proxy under HOME.
-            checker_env = {**env, "PATH": f"{checker.parent}{os.pathsep}{env['PATH']}"}
-            kernel_result = _run([str(checker), "Model"], cwd=root, env=checker_env)
-            result["evidence"]["kernel_output"] = (kernel_result.stdout + kernel_result.stderr)[
-                -_OUTPUT_LIMIT:
-            ]
-            if kernel_result.returncode:
-                result["detail"] = "Lean kernel re-check failed"
-                return result
-            # Parse trusted audit code before loading any model-defined syntax or extensions.
-            audit = f"""import Lean.CoreM
+        if deps_code or not all(standard(dep) for dep in dependencies):
+            result["detail"] = "Lean source must import only Lean standard library modules"
+            result["evidence"]["dependency_output"] = _output(deps)[-_OUTPUT_LIMIT:]
+            return result
+        result["evidence"]["dependencies"] = [
+            str(PurePosixPath(dep).relative_to(_LEAN_LIBDIR)) for dep in dependencies
+        ]
+        # The olean is declared even when compilation fails, so the diagnostics come back; the exit status decides.
+        compile_code, compiled = step(
+            ["sh", "-c", "env LEAN_PATH=/work lean -o Model.olean Model.lean; status=$?; touch Model.olean; exit $status"],
+            {"Model.lean": source},
+            {"Model.olean": _OLEAN_LIMIT},
+        )
+        result["evidence"]["compile_output"] = _output(compiled)[-_OUTPUT_LIMIT:]
+        if compile_code:
+            result["detail"] = "Lean source did not compile"
+            return result
+        olean = compiled["Model.olean"]
+        # The compiler can be told to skip kernel checks, so re-check every declaration in the compiled module.
+        kernel_code, kernel = step(["env", "LEAN_PATH=/work", "leanchecker", "Model"], {"Model.olean": olean})
+        result["evidence"]["kernel_output"] = _output(kernel)[-_OUTPUT_LIMIT:]
+        if kernel_code:
+            result["detail"] = "Lean kernel re-check failed"
+            return result
+        # Parse trusted audit code before loading any model-defined syntax or extensions.
+        audit = f"""import Lean.CoreM
 import Lean.Util.CollectAxioms
 open Lean
 
@@ -395,37 +333,38 @@ def main : IO Unit := do
   else
     IO.println s!"'{{decl}}' depends on axioms: [{{String.intercalate ", " (axioms.toList.map toString)}}]"
 """
-            (root / "Audit.lean").write_text(audit)
-            p = _run([tool["executable"], "--run", str(root / "Audit.lean")], cwd=root, env=env)
-            output = p.stdout + p.stderr
-            result["evidence"]["audit_output"] = output[-_OUTPUT_LIMIT:]
-            if p.returncode:
-                result["detail"] = "Lean theorem audit failed"
+        audit_code, audited = step(
+            [*lean, "--run", "Audit.lean"], {"Audit.lean": audit.encode(), "Model.olean": olean}
+        )
+        output = _output(audited)
+        result["evidence"]["audit_output"] = output[-_OUTPUT_LIMIT:]
+        if audit_code:
+            result["detail"] = "Lean theorem audit failed"
+            return result
+        prefix = f"'{check.theorem}' "
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        allowed = {"propext", "Classical.choice", "Quot.sound"}
+        if len(lines) != 1:
+            result["detail"] = "Lean did not produce an unambiguous theorem axiom audit"
+            return result
+        line = lines[0]
+        if line == prefix + "does not depend on any axioms":
+            axioms = []
+        else:
+            match = re.fullmatch(re.escape(prefix) + r"depends on axioms: \[([^\]]*)\]", line)
+            if not match:
+                result["detail"] = "Lean produced an unrecognized theorem axiom audit"
                 return result
-            prefix = f"'{check.theorem}' "
-            lines = [line.strip() for line in output.splitlines() if line.strip()]
-            allowed = {"propext", "Classical.choice", "Quot.sound"}
-            if len(lines) != 1:
-                result["detail"] = "Lean did not produce an unambiguous theorem axiom audit"
+            axioms = [name.strip() for name in match.group(1).split(",")]
+            if not all(axioms):
+                result["detail"] = "Lean produced an unrecognized theorem axiom audit"
                 return result
-            line = lines[0]
-            if line == prefix + "does not depend on any axioms":
-                axioms = []
-            else:
-                match = re.fullmatch(re.escape(prefix) + r"depends on axioms: \[([^\]]*)\]", line)
-                if not match:
-                    result["detail"] = "Lean produced an unrecognized theorem axiom audit"
-                    return result
-                axioms = [name.strip() for name in match.group(1).split(",")]
-                if not all(axioms):
-                    result["detail"] = "Lean produced an unrecognized theorem axiom audit"
-                    return result
-            result["evidence"]["axioms"] = axioms
-            if set(axioms) - allowed:
-                result["detail"] = "The theorem uses disallowed axioms"
-                return result
-            result.update(status="pass", detail="Lean checked the theorem and its axioms")
-    except (KeyError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        result["evidence"]["axioms"] = axioms
+        if set(axioms) - allowed:
+            result["detail"] = "The theorem uses disallowed axioms"
+            return result
+        result.update(status="pass", detail="Lean checked the theorem and its axioms")
+    except (KeyError, OSError, ValueError) as exc:
         result["detail"] = f"Lean check incomplete: {exc}"
     return result
 
