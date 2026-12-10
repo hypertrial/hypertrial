@@ -103,6 +103,7 @@
 .audit-steps [data-state=done] a { color: var(--text); }
 .audit-steps [data-state=done] a::before { content: "✓ "; }
 .audit-steps a[aria-current=step] { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
+.audit-steps a.selected { background: var(--soft); color: var(--text); font-weight: 650; }
 .console-more {
   display: flex;
   flex-wrap: wrap;

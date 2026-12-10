@@ -1,4 +1,4 @@
-import type { ApprovalRequest, AuditResult, AuditStep, AuditSummary, AutonomyList, CampaignGetResult, CohortList, DecisionKind, DryRunRecord, NeedItem, NeedKind, NeedsList, Project, ReadinessCheck, ScopeSnapshot, Task } from '@hypertrial/contracts';
+import type { ApprovalRequest, AuditPage, AuditResult, AuditStep, AuditSummary, AutonomyList, CampaignGetResult, CohortList, DecisionKind, DryRunRecord, NeedItem, NeedKind, NeedsList, Project, ReadinessCheck, ScopeSnapshot, Task } from '@hypertrial/contracts';
 import { canReviewAcceptance, evidenceFreshness } from '@hypertrial/contracts';
 
 // Duke reads these from Mentat and its own records; deriveNeeds decides nothing and only names who is next.
@@ -18,13 +18,13 @@ export interface NeedsInput {
 }
 
 const kindOrder: NeedKind[] = ['agent-question', 'decision-unconfirmed', 'task-interrupted', 'audit-stopped', 'approve-scope', 'review-results', 'accept-change', 'approve-rules', 'checks-failed', 'autonomy-blocked', 'blind-test-stopped', 'setup'];
-const unconfirmed: Record<DecisionKind, { view: string; what: string }> = {
+const unconfirmed: Record<DecisionKind, { view: string; step?: AuditPage; what: string }> = {
   'contract.approval': { view: 'contract', what: 'a rules approval' },
   'acceptance': { view: 'assurance', what: 'a task acceptance' },
   'review': { view: 'assurance', what: 'a task review' },
-  'scope.approval': { view: 'scope', what: 'a scope approval' },
-  'rule.decision': { view: 'results', what: 'an audit rule decision' },
-  'intent.answers': { view: 'results', what: 'an audit question answer' },
+  'scope.approval': { view: 'audit', step: 'rules', what: 'a scope approval' },
+  'rule.decision': { view: 'audit', step: 'results', what: 'an audit rule decision' },
+  'intent.answers': { view: 'audit', step: 'results', what: 'an audit question answer' },
 };
 const count = (value: number, singular: string, plural = `${singular}s`) => `${value} ${value === 1 ? singular : plural}`;
 const newest = <T extends { createdAt: string }>(list: T[]) => list.reduce<T | undefined>((best, item) => !best || item.createdAt > best.createdAt ? item : best, undefined);
@@ -64,17 +64,17 @@ function auditItems(project: Project, audit: Extract<AuditReads, { copy: true }>
   const { scope, campaign } = audit;
   const stopped = newest(audit.audits);
   if (stopped && (stopped.status === 'failed' || stopped.status === 'interrupted')) {
-    items.push({ id: `audit-stopped:${project.id}:${stopped.auditId}`, kind: 'audit-stopped', projectId: project.id, title: `Audit stopped in ${project.name}`, detail: stopped.status === 'failed' ? 'The audit failed before it finished.' : 'The audit was interrupted before it finished.', action: 'Inspect', view: 'run' });
+    items.push({ id: `audit-stopped:${project.id}:${stopped.auditId}`, kind: 'audit-stopped', projectId: project.id, title: `Audit stopped in ${project.name}`, detail: stopped.status === 'failed' ? 'The audit failed before it finished.' : 'The audit was interrupted before it finished.', action: 'Inspect', view: 'audit', step: 'run' });
   }
   const record = trialRun(scope);
   if (scope.status === 'saved' && scope.approval.status === 'needs-approval' && !scope.unknownDecision && record && !scope.running.dryRun) {
     const passed = record.checks.filter(check => check.status === 'passed').length;
     const rules = scope.manifest ? count(scope.manifest.obligations.length, 'rule') + ' · ' : '';
-    items.push({ id: `approve-scope:${project.id}`, kind: 'approve-scope', projectId: project.id, title: `Approve scope for ${project.name}`, detail: `${rules}trial run passed ${passed} of ${record.checks.length}`, action: 'Review', view: 'scope' });
+    items.push({ id: `approve-scope:${project.id}`, kind: 'approve-scope', projectId: project.id, title: `Approve scope for ${project.name}`, detail: `${rules}trial run passed ${passed} of ${record.checks.length}`, action: 'Review', view: 'audit', step: 'rules' });
   }
   const results = latestResults(campaign, audit.result);
   if (results && (results.undecided || results.questions)) {
-    items.push({ id: `review-results:${project.id}`, kind: 'review-results', projectId: project.id, title: `Review results for ${project.name}`, detail: `${results.passed} passed · ${count(results.violations, 'violation')} · ${results.incomplete} could not finish · ${count(results.questions, 'question')}`, action: 'Review', view: 'results' });
+    items.push({ id: `review-results:${project.id}`, kind: 'review-results', projectId: project.id, title: `Review results for ${project.name}`, detail: `${results.passed} passed · ${count(results.violations, 'violation')} · ${results.incomplete} could not finish · ${count(results.questions, 'question')}`, action: 'Review', view: 'audit', step: 'results' });
   }
   return items;
 }
@@ -117,8 +117,8 @@ export function deriveNeeds(input: NeedsInput): NeedsList {
     }
   }
   for (const decision of input.unknownDecisions) {
-    const { view, what } = unconfirmed[decision.kind];
-    items.push({ id: `decision-unconfirmed:${decision.requestId}`, kind: 'decision-unconfirmed', projectId: decision.projectId, taskId: decision.taskId, title: 'A decision needs checking', detail: `Duke sent ${what}, but Mentat has not confirmed whether it was recorded. Check it before deciding again.`, action: 'Check', view });
+    const { view, step, what } = unconfirmed[decision.kind];
+    items.push({ id: `decision-unconfirmed:${decision.requestId}`, kind: 'decision-unconfirmed', projectId: decision.projectId, taskId: decision.taskId, title: 'A decision needs checking', detail: `Duke sent ${what}, but Mentat has not confirmed whether it was recorded. Check it before deciding again.`, action: 'Check', view, step });
   }
   for (const check of input.readiness) if (check.status === 'missing' || check.status === 'error') items.push({ id: `setup:${check.id}`, kind: 'setup', title: check.label, detail: check.detail, action: 'Open Settings' });
   // Stable sort keeps the order each kind was built in; projects and tasks keep their list order.

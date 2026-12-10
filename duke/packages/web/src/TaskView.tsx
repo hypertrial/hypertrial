@@ -347,7 +347,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
       {pending ? 'Submitting…' : approval ? 'Approve Contract' : scopeApproval ? 'Approve Scope' : ruleDecision ? 'Record Decision' : intentAnswer ? 'Record Answer' : review.kind === 'review' ? review.choice === 'reject' ? 'Reject' : review.choice === 'defer' ? 'Defer' : 'Resume Review' : 'Accept Candidate'}
     </button>
   </div>;
-  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Audit Scope' : intentAnswer ? 'Review Answer' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
+  return <Dialog title={approval ? 'Review Contract' : scopeApproval ? 'Approve Scope' : intentAnswer ? 'Review Answer' : review.kind === 'review' || ruleDecision ? 'Review Decision' : 'Review Candidate Acceptance'} close={close}
     returnFocus={returnFocus} className="approval-dialog">
     {approval ? <>
       <div className="approval-body">

@@ -46,9 +46,9 @@ describe('deriveNeeds', () => {
 
   it('derives approve-scope and review-results with counts', () => {
     const scopeItem = deriveNeeds({ ...empty, projects: [project('p')], reads: { p: { audit: { copy: true, scope: scope(), audits: [] } } } }).items;
-    expect(scopeItem).toEqual([expect.objectContaining({ kind: 'approve-scope', projectId: 'p', view: 'scope', action: 'Review', detail: '5 rules · trial run passed 2 of 2' })]);
+    expect(scopeItem).toEqual([expect.objectContaining({ kind: 'approve-scope', projectId: 'p', view: 'audit', step: 'rules', action: 'Review', detail: '5 rules · trial run passed 2 of 2' })]);
     const review = deriveNeeds({ ...empty, projects: [project('p')], reads: { p: { audit: approved([run('r1', 1, 'completed', [rule('o1', 'pass'), rule('o2', 'violation', 'none'), rule('o3', 'incomplete')])], {}) } } }).items;
-    expect(review).toEqual([expect.objectContaining({ kind: 'review-results', view: 'results', detail: '1 passed · 1 violation · 1 could not finish · 0 questions' })]);
+    expect(review).toEqual([expect.objectContaining({ kind: 'review-results', view: 'audit', step: 'results', detail: '1 passed · 1 violation · 1 could not finish · 0 questions' })]);
   });
 
   it('counts an answer given on an earlier run as unanswered for the latest run', () => {
@@ -121,7 +121,7 @@ describe('deriveNeeds', () => {
       ],
     };
     const items = deriveNeeds(input).items;
-    expect(items.filter(item => item.kind === 'decision-unconfirmed').map(item => [item.view, item.action])).toEqual([['scope', 'Check'], ['results', 'Check'], ['assurance', 'Check']]);
+    expect(items.filter(item => item.kind === 'decision-unconfirmed').map(item => [item.view, item.step, item.action])).toEqual([['audit', 'rules', 'Check'], ['audit', 'results', 'Check'], ['assurance', undefined, 'Check']]);
     expect(items.filter(item => item.kind === 'setup')).toEqual([expect.objectContaining({ id: 'setup:mentat', title: 'Mentat Bridge', action: 'Open Settings' })]);
     expect(items.find(item => item.kind === 'setup')).not.toHaveProperty('projectId');
   });
@@ -133,7 +133,7 @@ describe('deriveNeeds', () => {
       cohorts: { cohorts: [{ cohortId: 'c1', status: 'stopped', createdAt: T, cases: 2 }] } as never,
     };
     const items = deriveNeeds({ ...empty, projects: [project('p')], reads: { p: reads } }).items;
-    expect(items.map(item => [item.kind, item.view])).toEqual([['audit-stopped', 'run'], ['autonomy-blocked', 'autonomy'], ['blind-test-stopped', 'cohort']]);
+    expect(items.map(item => [item.kind, item.view, item.step])).toEqual([['audit-stopped', 'audit', 'run'], ['autonomy-blocked', 'autonomy', undefined], ['blind-test-stopped', 'cohort', undefined]]);
   });
 
   it('raises review-results after a stop while a rule is undecided or a question is unanswered', () => {
@@ -142,7 +142,7 @@ describe('deriveNeeds', () => {
     (unanswered as { result: unknown }).result = { auditId: 'r1', questions: [{ questionId: 'Q-0000000001', answer: { status: 'open' } }] };
     for (const audit of [undecided, unanswered]) {
       const items = deriveNeeds({ ...empty, projects: [project('p')], reads: { p: { audit } } }).items;
-      expect(items.map(item => [item.kind, item.view])).toEqual([['review-results', 'results']]);
+      expect(items.map(item => [item.kind, item.view, item.step])).toEqual([['review-results', 'audit', 'results']]);
     }
   });
 

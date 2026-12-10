@@ -54,7 +54,7 @@ export default function Inbox({ data, needs, queue, demo, add, newTask, busy, er
             <strong>{item.title}</strong>
             <small>{item.detail}</small>
           </div>
-          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId) : '/settings'} aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
+          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId, false, item.step) : '/settings'} aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
         </div>;
       })}
       {unavailable.map(id => {

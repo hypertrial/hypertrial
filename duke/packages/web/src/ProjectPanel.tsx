@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import type { AuditList, AuditStep, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
+import type { AuditList, AuditPage, AuditStep, CampaignGetResult, DecisionAttempt, DecisionScope, IntentAnswersSubject, NeedsList, PreparedDecision, Project, ProjectRequirements as RequirementData, RuleDecisionSubject, ScopeSnapshot, Snapshot, Task, TaskDetail, TaskEvidence, WorkspaceRecord } from '@hypertrial/contracts';
 import { getTask, request } from './api';
 import ClaimsSpec from './ClaimsSpec';
 import ContractClaims from './ContractClaims';
@@ -15,14 +15,12 @@ import { Cohort, EvidenceExport } from './Cohort';
 import { Autonomy } from './Autonomy';
 import { ResultsView, type QuestionAnswerRequest, type RuleDecisionRequest } from './AuditResults';
 import { ScopeView, WorkspaceView } from './WorkspaceScope';
+import { AuditStepper, auditPage, requestedAuditPage } from './AuditStepper';
 import { taskPhase } from './taskPresentation';
 import { date, Empty, ErrorNotice } from './ui';
 
 const views = [
- ['workspace', 'Private Copy'],
- ['scope', 'Scope'],
- ['run', 'Run'],
- ['results', 'Results'],
+ ['audit', 'Audit'],
  ['cohort', 'Blind Test'],
  ['autonomy', 'Autonomy'],
  ['operations', 'Operations'],
@@ -34,23 +32,18 @@ const views = [
  ['history', 'History'],
 ] as const;
 export type View = typeof views[number][0];
-const exchangeViews: View[] = ['workspace', 'scope', 'run', 'results', 'cohort'];
+const exchangeViews: View[] = ['audit', 'cohort'];
 type ProjectWorkspace = { workspace: WorkspaceRecord | null; creating: { operationId: string } | null };
 type ScopeState = ScopeSnapshot & { unknownDecision?: { requestId: string } };
 const assuranceLabel = { unconfigured: 'Unconfigured', pending: 'Pending', running: 'Running', pass: 'Pass', fail: 'Violation', incomplete: 'Incomplete' } as const;
 const rulesLabel: Record<Project['contract']['status'], string> = { approved: 'Rules approved', 'needs-approval': 'Rules changed and need your approval', unconfigured: 'No rules yet', error: 'Rules could not be read' };
-const auditSteps = [
- ['copy', 'Private Copy', 'workspace'], ['rules', 'Rules', 'scope'], ['trial-run', 'Trial Run', 'scope'],
- ['approve', 'Approve Scope', 'scope'], ['run', 'Run Audit', 'run'], ['results', 'Review Results', 'results'],
-] as const;
-// The index of the step in progress; 'done' is past the last step, so every step is complete.
-const auditIndex: Record<AuditStep, number> = { copy: 0, rules: 1, 'trial-run': 2, approve: 3, run: 4, running: 4, results: 5, done: 6 };
 
-export function projectHref(id: string, view?: View, taskId?: string, fixture = false) {
+export function projectHref(id: string, view?: View, taskId?: string, fixture = false, page?: AuditPage) {
  const path = (fixture ? '/design-preview/' : '/projects/') + encodeURIComponent(id);
  const search = new URLSearchParams();
  if (view) search.set('view', view);
  if (taskId) search.set('task', taskId);
+ if (page) search.set('step', page);
  const query = search.toString();
  return query ? path + '?' + query : path;
 }
@@ -85,13 +78,15 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
  if (!project) return <Empty title="Project Not Found"><Link to="/">Return to Needs You</Link></Empty>;
  const stale = !!data.observation && !connected;
  const readOnly = !!fixture || stale;
- const pageHref = (destination?: View, selection?: string) => projectHref(project.id, destination, selection, !!fixture);
- const taskHref = (destination: View, selection = taskId) => pageHref(destination, selection);
+ const pageHref = (destination?: View, selection?: string, page?: AuditPage) => projectHref(project.id, destination, selection, !!fixture, page);
+ const stepHref = (page: AuditPage) => pageHref('audit', undefined, page);
  const hasProofTargets = proofTargets(project).length > 0;
  const viewTitle = views.find(([key]) => key === view)?.[1];
  const needing = needs?.items.find(item => item.projectId === project.id);
  const unavailable = !!needs?.unavailable.includes(project.id);
  const step: AuditStep | undefined = needs?.audit[project.id];
+ // The Audit page opens the step named in the URL, else the step the needs list says is current.
+ const page = requestedAuditPage(params.get('step')) ?? auditPage(step);
  const active = tasks.filter(item => !item.archived);
  const archived = tasks.filter(item => item.archived);
  const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small><span className="console-task-links"><Link to={pageHref('assurance', item.id)} aria-label={`Checks: ${item.title}`}>Checks</Link><Link to={pageHref('changes', item.id)} aria-label={`Changes: ${item.title}`}>Changes</Link></span></li>;
@@ -105,7 +100,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
    {!view && <>
     <h1>{project.name}</h1>
     {needsFailed && <p className="project-status" role="status">Couldn’t load what needs you. <button className="button ghost" onClick={retryNeeds}>Retry</button></p>}
-    {needing ? <p className="project-status">{needing.title}<Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId)} aria-label={`${needing.action}: ${needing.title}`}>{needing.action}</Link></p>
+    {needing ? <p className="project-status">{needing.title}<Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId, needing.step)} aria-label={`${needing.action}: ${needing.title}`}>{needing.action}</Link></p>
      : needs && !needsFailed && <p className="project-status">{unavailable ? 'Some of this project’s state could not be read.' : step ? 'Nothing needs you here.' : 'Checking…'}</p>}
     <details className="console-disclosure">
      <summary>Details</summary>
@@ -123,11 +118,8 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
   {!view ? <div className="console-content">
    <section className="project-section" aria-labelledby="audit-title">
     <h2 id="audit-title">Audit</h2>
-    {step ? <nav aria-label="Audit steps"><ol className="audit-steps">{auditSteps.map(([key, label, destination], index) => {
-     const state = index < auditIndex[step] ? 'done' : index === auditIndex[step] ? 'current' : 'plain';
-     return <li key={key} data-state={state}><Link to={pageHref(destination)} aria-current={state === 'current' ? 'step' : undefined}>{label}</Link></li>;
-    })}</ol></nav>
-     : needs || needsFailed ? <p className="page-description">Audit status is unavailable. <Link to={pageHref('workspace')}>Open Private Copy</Link></p>
+    {step ? <AuditStepper step={step} href={stepHref}/>
+     : needs || needsFailed ? <p className="page-description">Audit status is unavailable. <Link to={stepHref('copy')}>Open Private Copy</Link></p>
      : <p className="page-description" role="status">Checking…</p>}
    </section>
    <section className="project-section" aria-labelledby="tasks-title">
@@ -158,7 +150,8 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
    </div>
    <ErrorNotice error={error}/>
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
-   {exchangeViews.includes(view) && <ExchangeViews view={view} project={project} href={taskHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
+   {view === 'audit' && step && <AuditStepper step={step} page={page} href={stepHref}/>}
+   {exchangeViews.includes(view) && <ExchangeViews view={view} page={page} project={project} href={stepHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
    {view === 'autonomy' && <Autonomy projectId={project.id} readOnly={readOnly}/>}
    {view === 'proofs' && <ProofsView project={project} readOnly={readOnly}/>}
    {view === 'operations' && (task ? <>
@@ -310,11 +303,12 @@ function ProjectContract({project, tasks, selectedTask, busy, error, act, readOn
  </>;
 }
 
-// Workspace, Scope, Run and Results. Gate A (scope approval) and Gate B (rule decision) reviews open here.
-function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
+// Audit (Private Copy, Rules, Run, Results) and Blind Test. Gate A (scope approval) and Gate B (rule decision) reviews open here.
+function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: {
  view: View;
+ page: AuditPage;
  project: Project;
- href: (destination: View) => string;
+ href: (page: AuditPage) => string;
  busy: boolean;
  error: unknown;
  act: <T>(path: string, body?: unknown) => Promise<T | undefined>;
@@ -355,24 +349,25 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
  };
  const decideRule = (decision: RuleDecisionRequest) => prepareAudit({kind: 'rule.decision', ...decision});
  const answerQuestion = (answer: QuestionAnswerRequest) => prepareAudit({kind: 'intent.answers', ...answer});
- const noAuditCopy = <Empty title="No Audit Copy Yet">Create the private copy first in <Link to={href('workspace')}>Private Copy</Link>, then return here.</Empty>;
- const body = view === 'workspace' ? <WorkspaceView project={project}/>
-  : view === 'scope' ? <>
+ const noAuditCopy = <Empty title="No Private Copy Yet">Create one on <Link to={href('copy')}>Private Copy</Link> first, then return here.</Empty>;
+ const body = view === 'audit' && page === 'copy' ? <WorkspaceView project={project}/>
+  : view === 'audit' && page === 'rules' ? <>
    {unknownScope && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this scope approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknownScope.requestId})}>Check Decision</button></div>}
    <ScopeView project={project} onReviewScope={reviewScope}/>
   </>
   : workspace.isError ? <>
    <ErrorNotice error={workspace.error}/>
-   <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Workspace</button>
+   <button className="button secondary" onClick={() => void workspace.refetch()}>Retry Loading Private Copy</button>
   </>
-  : !workspace.data ? <p className="page-description" role="status">Checking the Audit Copy…</p>
+  : !workspace.data ? <p className="page-description" role="status">Checking the Private Copy…</p>
   : !workspaceId ? noAuditCopy
   : scope.isError ? <>
    <ErrorNotice error={scope.error}/>
-   <button className="button secondary" onClick={() => void scope.refetch()}>Retry Loading Scope</button>
+   <button className="button secondary" onClick={() => void scope.refetch()}>Retry Loading Rules</button>
   </>
-  : scope.isPending ? <p className="page-description" role="status">Loading the scope…</p>
-  : view === 'results' ? (!campaignId ? <Empty title="No Results Yet">Approve the scope before auditing.</Empty>
+  : scope.isPending ? <p className="page-description" role="status">Loading the rules…</p>
+  : view === 'cohort' ? <Cohort workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} readOnly={readOnly}/>
+  : page === 'results' ? (!campaignId ? <Empty title="No Results Yet">Approve Scope before auditing.</Empty>
    : campaign.isError ? <>
     <ErrorNotice error={campaign.error}/>
     <button className="button secondary" onClick={() => void campaign.refetch()}>Retry Loading Results</button>
@@ -382,7 +377,6 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
     <ResultsView workspaceId={workspaceId} campaign={campaign.data} onDecideRule={decideRule} onAnswerQuestion={answerQuestion} onRunAgain={() => navigate(href('run'))}/>
     <EvidenceExport campaignId={campaignId}/>
    </>)
-  : view === 'cohort' ? <Cohort workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} readOnly={readOnly}/>
   : <>
    {campaign.isError && <ErrorNotice error={campaign.error}/>}
    <RunView workspaceId={workspaceId} approved={scopeData?.approval.status === 'approved'} hasResults={!!campaign.data?.runs.some(run => run.status === 'completed')} onViewResults={() => navigate(href('results'))}/>
