@@ -167,6 +167,16 @@ def run(tmp_path, purpose="generator", agent=None, timeout=30):
     return (agent or ClaudeAgent()).run(tmp_path, job, tmp_path / "out", timeout_seconds=timeout)
 
 
+def test_audits_run_at_high_effort_and_other_efforts_are_refused(fake_messages, fake_ant, tmp_path):
+    fake_messages.reply(message_stream())
+    result = run(tmp_path, agent=ClaudeAgent("high"))
+    assert result["status"] == "succeeded", result
+    assert fake_messages.requests[0]["body"]["output_config"]["effort"] == "high"
+    assert json.loads((tmp_path / "out" / "claude-events.jsonl").read_text())["effort"] == "high"
+    with pytest.raises(ValueError, match="unsupported Claude effort"):
+        ClaudeAgent("low")
+
+
 def artifacts(tmp_path):
     out = tmp_path / "out"
     return sorted(path.name for path in out.iterdir()) if out.exists() else []

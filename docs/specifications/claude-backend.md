@@ -72,8 +72,10 @@ scope drafts always use Claude.
   min(30 s, the remaining deadline) and is skipped once cancelled. One streamed
   `messages.stream(...)` call, final message via `get_final_message()`:
   model `claude-haiku-5-5`, `max_tokens` 128000 (`MAX_TOKENS`), `thinking={"type":
-  "adaptive"}`, `output_config={"effort": "xhigh", "format": {"type":
-  "json_schema", "schema": AGENT_SCHEMA}}`, one user message holding the job
+  "adaptive"}`, `output_config={"effort": <effort>, "format": {"type":
+  "json_schema", "schema": AGENT_SCHEMA}}`, where `<effort>` is `high` for audits and
+  checks (`local_command.run`) and `xhigh` for everything else (autonomy sessions,
+  scope drafts). Owner decision 2026-12-10 (option 2 after the 3600 s probe run). One user message holding the job
   prompt, no tools, no system prompt, no `fallbacks`, no betas.
 - Client: `base_url` from the module constant `_BASE_URL`
   (`https://api.anthropic.com`; tests monkeypatch it, as `claims_notion.API`
@@ -149,7 +151,14 @@ scope drafts always use Claude.
 ## Open (reported, not changed by the review fixes)
 - The live audit's attempt 2 was all thinking (64,000 thinking tokens of 64,000
   output). `MAX_TOKENS` is now the model maximum, but a call can still run out
-  during thinking at `xhigh`; the next live audit decides whether 128K is enough.
+  during thinking at `xhigh`. Run 2 at 128K completed its spec drafts but hit 1800 s; the 3600 s probe
+  (Run 3) ended in 801 s with the spec draft rejected three times ("scoped Audit cannot map an undeclared
+  source surface"). Audits now run at `high` (Owner option 2).
+- Root cause of that rejection, fixed: the generate_spec prompt never stated the scoped mapping boundary, so
+  the model mapped the OpenSpec notes file and `.mentat` files, and the rejection named no path. A scoped
+  Audit's generator prompt now says to map only `audit_scope.components[].paths` and to leave the notes
+  document, `.mentat/workspace.json` and `.mentat/fas.json` unmapped. The rejection names the offending path,
+  so retry feedback is actionable. Test: `test_scoped_audit_rejects_new_mapping_outside_scope`.
 - Autonomy sessions on `claude` still record the attested policy's model
   `gpt-6.1-terra` at `high` (`autonomy_policy` schema 4 and
   `autonomy_config.validate_config`, which `check_policy` compares). The real

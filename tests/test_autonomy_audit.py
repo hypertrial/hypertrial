@@ -1217,10 +1217,13 @@ def test_scoped_audit_projects_reviewed_components_from_real_ledger(tmp_path, mo
 def test_scoped_audit_rejects_new_mapping_outside_scope(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    prompts = []
+
     class OutsideMappingAgent(MappingAgent):
         def run(self, repo, job, output, *, timeout_seconds):
             result = super().run(repo, job, output, timeout_seconds=timeout_seconds)
             if job["payload"]["kind"] == "generate_spec":
+                prompts.append(job["payload"]["prompt"])
                 path = repo / ".mentat/fas.json"
                 fas = json.loads(path.read_text())
                 for surface in fas["surfaces"]:
@@ -1237,8 +1240,12 @@ def test_scoped_audit_rejects_new_mapping_outside_scope(tmp_path, monkeypatch):
     )
     snapshot = coordinator.run()
     assert not [event for event in snapshot["events"] if event["kind"] == "fas_reviewed"]
-    assert any("scoped Audit cannot map an undeclared source surface" in finding["summary"]
+    # the rejection names the path, so a retry's feedback says what to fix
+    assert any("scoped Audit cannot map an undeclared source surface: src/file2.py" in finding["summary"]
                for finding in snapshot["findings"])
+    # the generator is told the boundary the validator enforces
+    assert prompts and all("Map a surface (status mapped) only for a path listed in "
+                           "SOURCE_CONTEXT_JSON.audit_scope.components[].paths" in prompt for prompt in prompts)
 
 
 def test_scoped_audit_rejects_changes_to_approved_source_before_running_checks(tmp_path, monkeypatch):
