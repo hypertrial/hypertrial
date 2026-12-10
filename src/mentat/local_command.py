@@ -674,7 +674,8 @@ class Progress(Protocol):
 
 def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: bool, keep_snapshot: bool = False,
              backend: str = "claude", audit_scope: Path | None = None,
-             run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None) -> int:
+             run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None,
+             repair_paths: tuple[str, ...] = ()) -> int:
     if progress is not None:
         progress.phase("preflight")
     toplevel = _toplevel()
@@ -685,6 +686,8 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
         raise ValueError(f"--state must be outside the repository; choose a directory outside {toplevel}")
     if run_id is not None and _RUN_ID.fullmatch(run_id) is None:
         raise ValueError("run_id must be 1 to 128 letters, digits, '.', '_', '~' or '-', starting with a letter or digit")
+    if repair_paths and (owner is not None or audit_scope is not None):
+        raise ValueError("--repair-path applies to a local analysis, not an audit; audits are read-only")
     if backend == "codex":  # the one check before the snapshot; the API key is neither read nor required
         try:
             codex_ready()
@@ -747,7 +750,7 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
             shutil.rmtree(run)
         raise
     typer.echo(f"Analyzing {snapshot['files']} files, {snapshot['bytes']} bytes, from the working tree")
-    identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": ()}
+    identity = {"base": snapshot["base"], "request_id": request_id, "repair_paths": repair_paths}
     agent = CodexAgent() if backend == "codex" else ClaudeAgent("high") if backend == "claude" else ResponsesAgent()
     meter = CostCap(agent, cost_cap, lambda: coordinator.stop.set(), lambda: coordinator.stop.is_set(), backend)
     timed_out = threading.Event()
@@ -868,6 +871,9 @@ def _analyze(state: Path, cost_cap: float | None, seconds: int, open_report: boo
     if report["reason"]:
         typer.echo(f"Stopped: {report['reason']}")
     typer.echo(f"Checks: {snapshot['checks']}")
+    if repair_paths:
+        typer.echo(f"Repair paths: {', '.join(repair_paths)}")
+        typer.echo("Read-only audit checks and defect reproduction do not run in repair mode.")
     for gap in snapshot["gaps"]:
         typer.echo(f"Gap: {gap}")
     typer.echo(f"State: {run}")
@@ -977,14 +983,16 @@ def _describe(exc: BaseException) -> str:
 
 def run(state: Path, *, cost_cap: float | None, seconds: int, open_report: bool = False, keep_snapshot: bool = False,
         backend: str = "claude", audit_scope: Path | None = None,
-        run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None) -> int:
+        run_id: str | None = None, progress: Progress | None = None, owner: OwnerContext | None = None,
+        repair_paths: tuple[str, ...] = ()) -> int:
     """Analyze the current repository and return the process exit code. Codex runs have no cost cap.
     run_id names the run directory (default: a generated local-... id); progress records the phases.
-    owner (audits only) replaces intent.md with the journal's answers, and adds the owner's feedback and overlay."""
+    owner (audits only) replaces intent.md with the journal's answers, and adds the owner's feedback and overlay.
+    repair_paths is the local trial's repair allowlist; empty (default) means read-only."""
     try:
         return _analyze(state, cost_cap, seconds, open_report, keep_snapshot=keep_snapshot,
                         backend=backend, audit_scope=audit_scope,
-                        run_id=run_id, progress=progress, owner=owner)
+                        run_id=run_id, progress=progress, owner=owner, repair_paths=repair_paths)
     except _ERRORS as exc:  # a TimeoutExpired from git names its argv, so it is shown by class only
         typer.echo(f"mentat: {_describe(exc)}", err=True)
         return 2

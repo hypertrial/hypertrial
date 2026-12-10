@@ -36,7 +36,7 @@ from .command import emit, finish, operator_confirm, visible_text
 from .decision import approval as _approval
 from .decision import saved_run as _saved_run
 from .decision import scope as _scope
-from .project import Project, load_project
+from .project import Project, load_project, safe_relative_path
 from .project_formal import run_formal, tool_info
 from .runner import run_behavior, runner_info
 from .showcases.polaris.cli import app as polaris_app
@@ -176,8 +176,28 @@ NoOpen = Annotated[bool, typer.Option("--no-open", help="Do not open the local a
 KeepSnapshot = Annotated[bool, typer.Option("--keep-snapshot", help="Keep this local snapshot.")]
 
 
+def _repair_path_values(values: list[str] | None) -> list[str] | None:
+    if values and len(values) > 128:
+        raise typer.BadParameter("at most 128 --repair-path values")
+    for value in values or ():
+        try:
+            safe_relative_path(value)
+        except ValueError as exc:
+            raise typer.BadParameter(f"{exc}; use a path relative to the repository root, such as src/app.py") from exc
+    if values and len(set(values)) != len(values):
+        raise typer.BadParameter("each --repair-path must be given once")
+    return values
+
+
+RepairPath = Annotated[
+    list[str] | None,
+    typer.Option("--repair-path", callback=_repair_path_values,
+                 help="Repository-relative file a local analysis may repair (files only; protected files are refused); repeat for several. Default: none, read-only."),
+]
+
+
 def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open: bool, keep_snapshot: bool,
-                  agent_backend: str | None) -> int:
+                  agent_backend: str | None, repair_path: list[str] | None) -> int:
     """Run the local analysis on the selected backend; Codex is a plan with no dollar cap, so --cost-cap is refused."""
     try:
         backend = selected_backend(agent_backend)
@@ -189,7 +209,8 @@ def _analyze_here(ctx: typer.Context, cost_cap: float, time_limit: int, no_open:
         raise typer.BadParameter("--cost-cap must be at least 1 for --agent-backend claude; one call reserves up to $0.82")
     with queue_turn("audit", "mentat check", evidence.resolve_state(ctx.obj["state"]), os.getcwd()):
         return local_command.run(ctx.obj["state"], cost_cap=None if backend == "codex" else cost_cap, seconds=time_limit,
-                                 open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot)
+                                 open_report=not no_open, backend=backend, keep_snapshot=keep_snapshot,
+                                 repair_paths=tuple(repair_path or ()))
 
 
 @app.callback(invoke_without_command=True)
@@ -205,6 +226,7 @@ def configure(
     no_open: NoOpen = False,
     keep_snapshot: KeepSnapshot = False,
     agent_backend: AgentBackend = None,
+    repair_path: RepairPath = None,
 ) -> None:
     """Analyze this Git repository when no subcommand is given."""
     if version_json and not version_option:
@@ -221,10 +243,10 @@ def configure(
         or (xdg_state if xdg_state.is_absolute() else Path.home() / ".local/state") / "mentat",
     }
     if ctx.invoked_subcommand is None:
-        raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
+        raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend, repair_path))
     if (_given(ctx, "cost_cap") or _given(ctx, "time_limit") or _given(ctx, "no_open") or _given(ctx, "keep_snapshot")
-            or _given(ctx, "agent_backend")):
-        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand; also pass --keep-snapshot and --agent-backend after `check`")
+            or _given(ctx, "agent_backend") or _given(ctx, "repair_path")):
+        raise typer.BadParameter("pass --cost-cap/--time/--no-open after `check`, or with no subcommand; also pass --keep-snapshot, --agent-backend and --repair-path after `check`")
 
 
 def _given(ctx: typer.Context, name: str) -> bool:
@@ -235,9 +257,9 @@ def _given(ctx: typer.Context, name: str) -> bool:
 @app.command("check")
 def check_repository(ctx: typer.Context, cost_cap: CostCap = 2.0, time_limit: TimeLimit = 1800,
                      no_open: NoOpen = False, keep_snapshot: KeepSnapshot = False,
-                     agent_backend: AgentBackend = None) -> None:
+                     agent_backend: AgentBackend = None, repair_path: RepairPath = None) -> None:
     """Analyze this Git repository, as bare mentat does."""
-    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend))
+    raise typer.Exit(_analyze_here(ctx, cost_cap, time_limit, no_open, keep_snapshot, agent_backend, repair_path))
 
 
 def _state(ctx: typer.Context, project: Project, *, create: bool = True) -> Path:

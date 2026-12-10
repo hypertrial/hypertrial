@@ -1722,6 +1722,84 @@ def test_no_open_turns_the_browser_off_for_bare_mentat_and_check(home, recorded,
                         (tmp_path, 2.0, 1800, False, "claude")]
 
 
+@pytest.mark.parametrize(("args", "expected"), [
+    (["check"], ()),
+    (["check", "--repair-path", "src/app.py", "--repair-path", "tests_extra/x.py"], ("src/app.py", "tests_extra/x.py")),
+    (["--repair-path", "app.py"], ("app.py",)),
+])
+def test_repair_path_flags_reach_the_run_and_default_to_read_only(home, monkeypatch, args, expected):
+    seen = []
+    monkeypatch.setattr(local_command, "run", lambda *a, **kwargs: seen.append(kwargs["repair_paths"]) or 0)
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert seen == [expected]
+
+
+@pytest.mark.parametrize("path", ["/etc/passwd", "../outside.py", "src/../../x.py", ".git/config", ".GIT/config",
+                                  "./app.py", "app.py/", "src//app.py", "src\\app.py", ""])
+def test_unsafe_repair_path_is_refused_before_any_analysis(home, monkeypatch, path):
+    seen = []
+    monkeypatch.setattr(local_command, "run", lambda *a, **kwargs: seen.append(kwargs) or 0)
+    result = runner.invoke(app, ["check", "--repair-path", path])
+    assert result.exit_code == 2
+    assert "Invalid value for '--repair-path': unsafe relative path" in result.output
+    assert seen == []
+
+
+def test_repair_path_duplicates_and_excess_are_refused_before_analysis(home, monkeypatch):
+    seen = []
+    monkeypatch.setattr(local_command, "run", lambda *a, **kwargs: seen.append(kwargs) or 0)
+    result = runner.invoke(app, ["check", "--repair-path", "app.py", "--repair-path", "app.py"])
+    assert result.exit_code == 2
+    assert "each --repair-path must be given once" in result.output
+    too_many = [arg for n in range(129) for arg in ("--repair-path", f"src/f{n}.py")]
+    result = runner.invoke(app, ["check", *too_many])
+    assert result.exit_code == 2
+    assert "at most 128 --repair-path values" in result.output
+    assert seen == []
+
+
+def test_default_run_pins_an_empty_repair_allowlist(project, home, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    pinned = []
+    pin = local_command.pin_local_trial_policy
+
+    def capture(store, repo, identity, **options):
+        policy = pin(store, repo, identity, **options)
+        pinned.append(policy)
+        return policy
+
+    monkeypatch.setattr(local_command, "pin_local_trial_policy", capture)
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, backend="responses") == 0
+    assert pinned[0]["local_trial"]["repair_paths"] == []
+    assert "Repair paths:" not in capsys.readouterr().out
+
+
+def test_repair_paths_are_refused_for_audits(home, tmp_path, capsys):
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, audit_scope=tmp_path / "scope.json",
+                             repair_paths=("app.py",)) == 2
+    assert "--repair-path applies to a local analysis, not an audit" in capsys.readouterr().err
+
+
+def test_repair_paths_are_pinned_in_the_local_trial_policy(project, home, monkeypatch, capsys):
+    use_agent(monkeypatch, lambda: succeeded(SMALL))
+    pinned = []
+    pin = local_command.pin_local_trial_policy
+
+    def capture(store, repo, identity, **options):
+        policy = pin(store, repo, identity, **options)
+        pinned.append(policy)
+        return policy
+
+    monkeypatch.setattr(local_command, "pin_local_trial_policy", capture)
+    assert local_command.run(home / "state", cost_cap=2.0, seconds=1800, backend="responses",
+                             repair_paths=("app.py",)) == 0
+    assert pinned[0]["local_trial"]["repair_paths"] == ["app.py"]
+    output = capsys.readouterr().out
+    assert "Repair paths: app.py" in output
+    assert "Read-only audit checks and defect reproduction do not run in repair mode." in output
+
+
 def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
     monkeypatch.setattr(local_command, "run", lambda *args, **kwargs: 3)
     assert runner.invoke(app, ["check"]).exit_code == 3
@@ -1734,6 +1812,7 @@ def test_analysis_exit_code_is_the_command_exit_code(home, monkeypatch):
     ["--no-open", "spec", "--help"],
     ["--agent-backend", "codex", "check"],
     ["--agent-backend", "responses", "claims", "--help"],
+    ["--repair-path", "app.py", "check"],
 ])
 def test_run_flags_with_a_subcommand_are_rejected(home, recorded, args):
     result = runner.invoke(app, args)
