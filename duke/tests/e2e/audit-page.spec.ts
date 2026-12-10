@@ -336,9 +336,9 @@ test('an answered question whose outcome is unknown shows Decision Unconfirmed a
 test('questions name their source, and violation and passing reasons are plain', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: resultWithQuestions(decisionRules()) });
   await page.goto(resultsRoute);
-  await expect(page.locator('li').filter({ hasText: 'Should a cancel that races a fill' }).locator('small')).toHaveText('Deferred requirement');
+  await expect(page.locator('li').filter({ hasText: 'Should a cancel that races a fill' }).locator('.audit-note').first()).toHaveText('Deferred requirement');
   await openDisclosure(page.getByText('Answered (1)', { exact: true }));
-  await expect(page.locator('li').filter({ hasText: 'Is this intended?' }).locator('small')).toContainText('Uncertain requirement');
+  await expect(page.locator('li').filter({ hasText: 'Is this intended?' }).locator('.audit-note').first()).toContainText('Uncertain requirement');
   await expect(violated(page).locator('p.audit-note')).toHaveText('The check failed: x002: accepted quantity 4, filled 3, cancelled 0, remaining 0');
   await expect(passed(page).filter({ hasText: 'Cancel leaves no open orders.' }).locator('p.audit-note')).toHaveText('No check ran for this rule.');
 });

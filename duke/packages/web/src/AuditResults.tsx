@@ -158,7 +158,7 @@ export function ResultsView({ workspaceId, campaign, readOnly, busy, onDecideRul
       <summary>{`Answered (${answered.length})`}</summary>
       <ul className="console-list">{answered.map(question => <li key={`${data.auditId}:${question.questionId}`}>
         <strong>{question.question}</strong>
-        <small>{sourceLine(question, affects(question))}</small>
+        <p className="audit-note">{sourceLine(question, affects(question))}</p>
         {question.answer.status === 'answered' && <p>{question.answer.entry.reason}</p>}
         {question.unknownDecision && <UnknownOutcome requestId={question.unknownDecision.requestId} label={question.question} disabled={locked || reconcile.isPending} onCheck={requestId => reconcile.mutate(requestId)}/>}
       </li>)}</ul>
@@ -237,7 +237,7 @@ function QuestionCard({ question, auditId, affects, earlier, locked, reconciling
   };
   return <li>
     <strong>{question.question}</strong>
-    <small>{sourceLine(question, affects)}</small>
+    <p className="audit-note">{sourceLine(question, affects)}</p>
     {earlier && <p className="audit-note">{`Answered${earlier.run ? ` in Round ${earlier.run}` : ''}: ${earlier.reason}`}</p>}
     {unknown ? <UnknownOutcome requestId={unknown.requestId} label={question.question} disabled={locked || reconciling} onCheck={onCheck}/> : <>
       <label htmlFor={fieldId}>Your Answer</label>
