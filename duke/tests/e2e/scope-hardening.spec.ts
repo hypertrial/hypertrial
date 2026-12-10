@@ -146,11 +146,11 @@ test('Changed Since Last Approval lists each approved change under a readable la
   await mockScope(page, approvedWithChanges(approvedChanges));
   await page.goto(rulesRoute);
   const changed = page.getByRole('region', { name: 'Changed Since Last Approval', exact: true });
-  await expect(changed.locator('li')).toHaveText(['Obligation XCHG-002 · Statement', 'Check Plan Item 1', 'Summary']);
+  await expect(changed.locator('li')).toHaveText(['Rule XCHG-002 · Statement', 'Check Plan Item 1', 'Summary']);
   await openDisclosure(detailsToggle(page));
   const table = page.getByRole('region', { name: 'Changes Since Last Approval', exact: true });
   await expect(table.getByRole('columnheader')).toHaveText(['Field', 'Before', 'After']);
-  await expect(table.getByRole('row').nth(1)).toContainText('Obligation XCHG-002 · Statement');
+  await expect(table.getByRole('row').nth(1)).toContainText('Rule XCHG-002 · Statement');
   await expect(table.getByRole('row').nth(2)).toContainText('Check Plan Item 1');
   await expect(table.getByRole('row').nth(2)).toContainText('None');
   await expect(table.getByRole('row').nth(3)).toContainText('Summary');

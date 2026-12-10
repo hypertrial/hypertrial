@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUp, Check, Square, ShieldCheck } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -174,7 +174,8 @@ const sourceLines = /^lines (\d+-\d+), blob ([0-9a-f]+)$/;
 const areaLabels: Record<string, string> = { product: 'Product', functional: 'Functional', nonfunctional: 'Nonfunctional', architecture: 'Architecture', 'data-api': 'Data API', acceptance: 'Acceptance' };
 
 // Gate A tables come from the attached inputs, found by path. A missing, truncated or unparseable input gets a note and keeps its disclosure.
-function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['artifacts']> }) {
+// First sight is the rule statements and the trial outcome in words; the tables, digests and inputs are in Details.
+function ScopeReadout({ artifacts, digests }: { artifacts: NonNullable<PreparedDecision['artifacts']>; digests: ReactNode }) {
   const notes: string[] = [];
   const read = (path: string): Json | undefined => {
     const file = artifacts.find(item => item.path === path);
@@ -204,13 +205,24 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
       predicted: verdicts.includes('violation') ? 'violation' : verdicts.includes('incomplete') ? 'incomplete' : verdicts.length ? 'pass' : undefined,
     };
   });
+  const passedChecks = dryChecks?.filter(check => check.status === 'passed').length ?? 0;
+  const couldNotRun = dryChecks?.filter(check => check.status === 'incomplete').length ?? 0;
+  const failedChecks = (dryChecks?.length ?? 0) - passedChecks - couldNotRun;
   return <>
     {notes.map(note => <p className="notice" key={note}>{note}</p>)}
     {obligations && <section>
-      <h3>Obligations</h3>
-      <div className="audit-scroll">
-        <table className="audit-table" aria-label="Obligations">
-          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Witness</th><th scope="col">Dry Run</th></tr></thead>
+      <h3>Rules</h3>
+      <ul className="audit-list">{obligations.map(item => <li key={item.id}>{item.statement}</li>)}</ul>
+    </section>}
+    {dryChecks && <p>{`Trial run: ${passedChecks} of ${dryChecks.length} checks pass${failedChecks ? `, ${failedChecks} fail` : ''}${couldNotRun ? `, ${couldNotRun} could not run` : ''}.`}</p>}
+    <details className="approval-disclosure">
+      <summary>Details</summary>
+      {digests}
+      {obligations && <section>
+        <h3>Rule Details</h3>
+        <div className="audit-scroll">
+          <table className="audit-table" aria-label="Rules">
+          <thead><tr><th scope="col">ID</th><th scope="col">Statement</th><th scope="col">Source Lines</th><th scope="col">Components</th><th scope="col">Checks</th><th scope="col">Check Shown to Fail</th><th scope="col">Dry Run</th></tr></thead>
           <tbody>{obligations.map(item => <tr key={item.id}>
             <td><code>{item.id}</code></td>
             <td>{item.statement}</td>
@@ -263,6 +275,7 @@ function ScopeReadout({ artifacts }: { artifacts: NonNullable<PreparedDecision['
         </table>
       </div>
     </section>}
+    </details>
   </>;
 }
 
@@ -325,6 +338,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     <pre>{file.content}</pre>
     {file.truncated && <p>This input is truncated.</p>}
   </details>);
+  const inputsSection = inputs.length > 0 ? <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section> : null;
   const filesInScope = review.files?.length ? <>
     <h3>Files in Scope</h3>
     <ul>{review.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>
@@ -375,11 +389,11 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     </> : <>
       <div className="approval-body">
        <p className="dialog-copy">{review.detail}</p>
-       {scope}
+       {scopeSubject && <p>{`These rules apply to the Private Copy at ${scopeSubject.copy}.`}</p>}
+       {!scopeApproval && scope}
        {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
        {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
-       {scopeApproval && <ScopeReadout artifacts={artifacts}/>}
-       {inputs.length > 0 && <section className="review-artifacts"><h3>{scopeApproval ? 'Exact Scope Inputs' : 'Exact Committed Verification Inputs'}</h3>{inputFiles}</section>}
+       {scopeApproval ? <ScopeReadout artifacts={artifacts} digests={<>{scope}{inputsSection}</>}/> : inputsSection}
        {filesInScope}
       </div>
       <div className="approval-footer">

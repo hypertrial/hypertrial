@@ -75,7 +75,7 @@ for (const theme of ['light', 'dark'] as const) {
     await page.keyboard.press('Enter');
     await expect(page.getByRole('heading', { name: 'Clamp', exact: true })).toBeVisible();
 
-    await tabTo(page, page.getByRole('link', { name: 'Open Rules', exact: true }));
+    await tabTo(page, page.getByRole('link', { name: 'Open Project Rules', exact: true }));
     await page.keyboard.press('Enter');
     await tabTo(page, page.getByRole('button', { name: 'Review Contract' }));
     await page.keyboard.press('Enter');

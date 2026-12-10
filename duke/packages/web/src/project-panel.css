@@ -102,7 +102,7 @@
 .audit-steps a { display: block; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); text-decoration: none; }
 .audit-steps [data-state=done] a { color: var(--text); }
 .audit-steps [data-state=done] a::before { content: "✓ " / "Done: "; }
-.audit-steps a[aria-current=step] { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
+.audit-steps [data-state=current] a { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
 .audit-steps a.selected { background: var(--soft); color: var(--text); font-weight: 650; }
 .console-more {
   display: flex;
@@ -114,6 +114,7 @@
 }
 .console-more a { color: var(--console-accent, var(--blue)); }
 .console-content { padding-block: 16px 40px; min-width: 0; }
+.console-content > nav[aria-label="Audit steps"] { margin-bottom: 28px; }
 .console-view-header { margin-bottom: 12px; }
 .console-view-header h1 { margin: 0; font-size: var(--type-heading); }
 .console-task-picker { margin: 0; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }

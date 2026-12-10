@@ -34,3 +34,4 @@
 .status-violation .status-dot{background:#d97970}
 .status-unconfirmed{color:var(--warning)}
 .status-unconfirmed .status-dot{background:#dfa854}
+.audit-batch{margin-block:8px}

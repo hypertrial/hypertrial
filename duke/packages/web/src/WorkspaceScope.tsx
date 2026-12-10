@@ -1,7 +1,7 @@
 // The Private Copy and Rules steps of the Audit page. WorkspaceView creates the copy; ScopeView drafts, edits, trial-runs and approves the rules.
 // onReviewScope opens the Gate A dialog ("Approve Scope") for the saved rules. Both views render inside the Audit page, so they add no h1.
 // The Rules step shows one status line with one primary action, then the rules, the changes since approval, and disclosures for editing and details.
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import type { DryRunRecord, NextAction, OperationReceipt, Project, ScopeComponent, ScopeForm, ScopeManifest, ScopeObligation, ScopeRequirement, ScopeSaveResult, ScopeSnapshot, WorkspaceRecord, WorkspaceTemplate } from '@hypertrial/contracts';
@@ -84,7 +84,7 @@ function coverage(rule: ScopeObligation, components: ScopeComponent[]) {
   }).join('; ');
 }
 
-export function WorkspaceView({ project }: { project: Project }) {
+export function WorkspaceView({ project, readOnly }: { project: Project; readOnly: boolean }) {
   const client = useQueryClient();
   const workspace = useProjectWorkspace(project);
   const [template, setTemplate] = useState<WorkspaceTemplate>('rust');
@@ -143,7 +143,7 @@ export function WorkspaceView({ project }: { project: Project }) {
           {Object.entries(templates).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
-      <button className="button primary" disabled={starting} onClick={() => void create()}>Create Private Copy</button>
+      <button className="button primary" disabled={starting || readOnly} onClick={() => void create()}>Create Private Copy</button>
     </div>
   </div>;
 }
@@ -269,6 +269,9 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
   }, [client, workspaceId, draftDone, dryRunDone]);
   // Drafting spends model credit, so it asks first.
   const [confirmDraft, setConfirmDraft] = useState(false);
+  // Stale and unavailable rules send the person to Edit Rules, opened and focused.
+  const editRef = useRef<HTMLDetailsElement>(null);
+  const editRules = () => { if (!editRef.current) return; editRef.current.open = true; editRef.current.scrollIntoView({ block: 'start' }); editRef.current.querySelector('summary')?.focus(); };
   const start = async (kind: 'draft' | 'dryRun', path: string) => {
     setStartFailure(current => ({ ...current, [kind]: undefined }));
     try {
@@ -329,23 +332,31 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
   const components = scope.manifest?.components ?? [];
   const couldNotRun = rules.filter(rule => ruleOutcome(rule, trial)[0] === 'incomplete');
   const passed = trial?.checks.filter(check => check.status === 'passed').length ?? 0;
-  const runTrial = <button className="button primary" onClick={() => void start('dryRun', 'dry-run')}>Run Trial</button>;
+  const runTrial = <button className="button primary" disabled={readOnly} onClick={() => void start('dryRun', 'dry-run')}>Run Trial</button>;
+  const editButton = <button className="button secondary" onClick={editRules}>Edit Rules</button>;
   // One status line and at most one primary action. Earlier states win: the draft, then the saved rules, then the trial run, then approval.
   let message: ReactNode = null;
   let action: ReactNode = null;
+  let hint: ReactNode = null;
   if (draftRun.running) {
     // The proposal below shows the draft in progress.
   } else if (scope.status === 'empty') {
     message = 'No rules yet. Draft them from the Private Copy, or write them in Edit Rules.';
-    action = <button className="button primary" onClick={() => setConfirmDraft(true)}>Draft Rules</button>;
+    action = <button className="button primary" disabled={readOnly} onClick={() => setConfirmDraft(true)}>Draft Rules</button>;
   }
-  else if (scope.status === 'stale') message = 'The copy changed since these rules were saved. Save the rules again in Edit Rules.';
+  else if (scope.status === 'stale') {
+    message = 'The copy changed since these rules were saved. Save the rules again in Edit Rules.';
+    action = editButton;
+  }
   else if (approved) {
     message = 'Scope approved.';
     action = <Link className="button primary" to={`/projects/${encodeURIComponent(projectId)}?view=audit&step=run`}>Continue to Run Audit</Link>;
   }
   else if (dryRunRun.running) message = 'Running the trial… Each check builds in a fresh container.';
-  else if (scope.approval.status === 'unavailable') message = `Approval is unavailable for these rules${scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the rules again in Edit Rules.`;
+  else if (scope.approval.status === 'unavailable') {
+    message = `Approval is unavailable for these rules${scope.approval.detail ? `: ${scope.approval.detail}` : '.'} Save the rules again in Edit Rules.`;
+    action = editButton;
+  }
   else if (!trial) {
     message = 'Run the trial to see whether each check passes on current code.';
     action = runTrial;
@@ -355,30 +366,34 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
       <p>Checks could not run for these rules:</p>
       <ul className="scope-assist-list">{couldNotRun.map(rule => <li key={rule.id}>{rule.statement}</li>)}</ul>
     </> : 'Some checks could not run. Run the trial again.';
-    action = runTrial;
+    // Approval stays open here: the server and the inbox allow it, so the person can decide with the list above in view.
+    action = <>
+      {runTrial}
+      <button className="button secondary" disabled={readOnly || !!scope.unknownDecision} onClick={onReviewScope}>Approve Scope</button>
+    </>;
   }
   else {
     message = scope.unknownDecision ? 'A scope decision has an unknown outcome. Check it before approving again.'
       : `${passed} of ${trial.checks.length} checks pass on current code. Approve the rules before the audit starts.`;
+    hint = 'On healthy code every check should pass.';
     action = <>
       <button className="button primary" disabled={readOnly || !!scope.unknownDecision} onClick={onReviewScope}>Approve Scope</button>
-      <button className="button secondary" onClick={() => void start('dryRun', 'dry-run')}>Run Trial Again</button>
+      <button className="button secondary" disabled={readOnly} onClick={() => void start('dryRun', 'dry-run')}>Run Trial Again</button>
     </>;
   }
   return <div className="scope-view">
     {(message || action || !!trialFailure || edited) && <div className="scope-status">
       <Failure error={trialFailure} next={dryRunRun.next}/>
       {message && <div role="status">{message}</div>}
+      {hint && <p className="scope-hint">{hint}</p>}
       {edited && !approved && <p className="scope-hint">Unsaved rule edits are not part of this status. Save them in Edit Rules.</p>}
       {action && <div className="section-actions">{action}</div>}
     </div>}
-    {(scope.status !== 'empty' || scope.draft || draftRun.running || !!draftFailure) && <DraftPanel draft={scope.draft} changes={scope.changes.draft} running={draftRun.running} failure={draftFailure} next={draftRun.next}
-      onDraft={() => setConfirmDraft(true)} onLoad={loadDraft}/>}
     {confirmDraft && <Dialog title="Draft Rules?" close={() => setConfirmDraft(false)}>
       <p className="dialog-copy">Mentat’s agent reads the private copy and proposes rules. This spends model credit and usually takes a few minutes. Nothing is saved or approved until you do it.</p>
       <div className="dialog-actions">
-        <button className="button secondary" onClick={() => setConfirmDraft(false)}>Cancel</button>
-        <button className="button primary" data-autofocus onClick={() => { setConfirmDraft(false); void start('draft', 'draft'); }}>Draft Rules</button>
+        <button className="button secondary" data-autofocus onClick={() => setConfirmDraft(false)}>Cancel</button>
+        <button className="button primary" disabled={readOnly} onClick={() => { setConfirmDraft(false); void start('draft', 'draft'); }}>Draft Rules</button>
       </div>
     </Dialog>}
     {rules.length > 0 && <section aria-labelledby="rules-list-title">
@@ -399,8 +414,13 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
       <h2 id="changed-rules-title">Changed Since Last Approval</h2>
       <ChangeList changes={scope.changes.approved}/>
     </section>}
-    <details className="console-disclosure">
+    {(scope.draft || draftRun.running || !!draftFailure) && <DraftPanel draft={scope.draft} changes={scope.changes.draft} running={draftRun.running} failure={draftFailure} next={draftRun.next} readOnly={readOnly}
+      onDraft={() => setConfirmDraft(true)} onLoad={loadDraft}/>}
+    <details className="console-disclosure" ref={editRef}>
       <summary>Edit Rules</summary>
+      {rules.length > 0 && !scope.draft && <div className="section-actions">
+        <button type="button" className="button secondary" disabled={readOnly || draftRun.running} onClick={() => setConfirmDraft(true)}>Draft Rules Again</button>
+      </div>}
       <form className="scope-form" onSubmit={save} aria-busy={saving}>
         <p className="page-description">Save Rules writes these rules into the Private Copy. Review them before the audit starts.</p>
         <details className="scope-disclosure">
@@ -429,12 +449,12 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
             <small className="scope-hint">One JSON argument list per line, such as ["cargo", "test"]</small>
           </label>
           <fieldset className="scope-obligations">
-            <legend>Obligations</legend>
+            <legend>Rules</legend>
             {draft.obligations.map((item, index) => {
               const checkOptions = [...new Set([...planKeys, ...item.checks])];
               const witnessOptions = [...new Set([...planKeys, ...(item.witness ? [item.witness] : [])])];
               return <fieldset key={index} className="scope-obligation">
-                <legend>Obligation {index + 1}</legend>
+                <legend>{`Rule ${index + 1}`}</legend>
                 <div className="scope-grid">
                   <Field label="ID"><input required value={item.id} onChange={event => patch(index, () => ({ id: event.target.value }))}/></Field>
                   <Field label="Requirement ID (Optional)"><input value={item.requirementId} onChange={event => patch(index, () => ({ requirementId: event.target.value }))}/></Field>
@@ -451,22 +471,22 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
                   </label>) : <p className="scope-hint">Add checks to the check plan first.</p>}
                 </fieldset>
                 <div className="scope-grid">
-                  <Field label="Witness Check"><select value={item.witness} onChange={event => patch(index, () => ({ witness: event.target.value }))}>
-                    <option value="">No Witness</option>
+                  <Field label="Check Shown to Fail"><select value={item.witness} onChange={event => patch(index, () => ({ witness: event.target.value }))}>
+                    <option value="">No Check Shown to Fail</option>
                     {witnessOptions.map(key => <option key={key} value={key}>{display(key)}</option>)}
                   </select></Field>
                   {item.witness && <>
-                    <Field label="Witness Exit Code"><input type="number" min={1} max={125} required value={item.exitCode} onChange={event => patch(index, () => ({ exitCode: event.target.value }))}/></Field>
-                    <Field label="Witness FAILED Line"><input required value={item.stdoutLine} onChange={event => patch(index, () => ({ stdoutLine: event.target.value }))}/></Field>
+                    <Field label="Expected Exit Code"><input type="number" min={1} max={125} required value={item.exitCode} onChange={event => patch(index, () => ({ exitCode: event.target.value }))}/></Field>
+                    <Field label="Expected Failure Line"><input required value={item.stdoutLine} onChange={event => patch(index, () => ({ stdoutLine: event.target.value }))}/></Field>
                   </>}
                 </div>
                 <div className="section-actions">
-                  <button type="button" className="button secondary" aria-label={`Remove Obligation ${index + 1}`} onClick={() => setDraft({ ...draft, obligations: draft.obligations.filter((_, position) => position !== index) })}>Remove Obligation</button>
+                  <button type="button" className="button secondary" aria-label={`Remove Rule ${index + 1}`} onClick={() => setDraft({ ...draft, obligations: draft.obligations.filter((_, position) => position !== index) })}>Remove Rule</button>
                 </div>
               </fieldset>;
             })}
             <div className="section-actions">
-              <button type="button" className="button secondary" onClick={() => setDraft({ ...draft, obligations: [...draft.obligations, blankObligation] })}>Add Obligation</button>
+              <button type="button" className="button secondary" onClick={() => setDraft({ ...draft, obligations: [...draft.obligations, blankObligation] })}>Add Rule</button>
             </div>
           </fieldset>
           <RequirementsEditor
@@ -479,7 +499,7 @@ function ScopeSections({ projectId, workspaceId, scope, readOnly, onReviewScope 
         {errors.length > 0 && <div role="alert" className="error scope-errors"><p>The rules were not saved.</p><ul>{errors.map((message, index) => <li key={index}>{message}</li>)}</ul></div>}
         <ErrorNotice error={failure}/>
         {saved && <p role="status">Saved · {saved.fas.records} requirements seeded across {saved.fas.areas} areas</p>}
-        <div className="section-actions"><button className="button primary" type="submit" disabled={saving}>Save Rules</button></div>
+        <div className="section-actions"><button className="button primary" type="submit" disabled={saving || readOnly}>Save Rules</button></div>
       </form>
     </details>
     <details className="console-disclosure">

@@ -131,8 +131,8 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
     {archived.length > 0 && <details className="console-disclosure"><summary>Archived</summary><ul className="console-list">{archived.map(taskRow)}</ul></details>}
    </section>
    <section className="project-section" aria-labelledby="rules-title">
-    <h2 id="rules-title">Rules</h2>
-    <p>{rulesLabel[project.contract.status]}. <Link to={pageHref('contract')}>Open Rules</Link></p>
+    <h2 id="rules-title">Project Rules</h2>
+    <p>{rulesLabel[project.contract.status]}. <Link to={pageHref('contract')}>Open Project Rules</Link></p>
    </section>
    <nav className="console-more" aria-label="More">
     <Link to={pageHref('autonomy')}>Autonomy</Link>
@@ -150,7 +150,7 @@ export default function ProjectPanel({data, needs, needsFailed, retryNeeds, act,
    </div>
    <ErrorNotice error={error}/>
    {view === 'contract' && <ProjectContract project={project} tasks={tasks} selectedTask={taskId} busy={busy} error={error} act={act} readOnly={readOnly} fixture={!!fixture}/>}
-   {view === 'audit' && step && <AuditStepper step={step} page={page} href={stepHref}/>}
+   {view === 'audit' && <AuditStepper step={step} page={page} href={stepHref}/>}
    {exchangeViews.includes(view) && <ExchangeViews view={view} page={page} project={project} href={stepHref} busy={busy} error={error} act={act} readOnly={readOnly}/>}
    {view === 'autonomy' && <Autonomy projectId={project.id} readOnly={readOnly}/>}
    {view === 'proofs' && <ProofsView project={project} readOnly={readOnly}/>}
@@ -348,7 +348,7 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
   if (result && 'token' in result) setAuditReview(result);
  };
  const noAuditCopy = <Empty title="No Private Copy Yet">Create one on <Link to={href('copy')}>Private Copy</Link> first, then return here.</Empty>;
- const body = view === 'audit' && page === 'copy' ? <WorkspaceView project={project}/>
+ const body = view === 'audit' && page === 'copy' ? <WorkspaceView project={project} readOnly={readOnly}/>
   : view === 'audit' && page === 'rules' ? <>
    {unknownScope && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this scope approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknownScope.requestId})}>Check Decision</button></div>}
    <ScopeView project={project} readOnly={readOnly} onReviewScope={reviewScope}/>

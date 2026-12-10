@@ -137,7 +137,7 @@ test('a delayed contract review stays scoped to the project that opened it', asy
   await page.getByRole('link', { name: 'Second project', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Second project', exact: true })).toBeVisible();
   release();
-  await page.getByRole('link', {name:'Open Rules', exact:true}).click();
+  await page.getByRole('link', {name:'Open Project Rules', exact:true}).click();
   await expect(page.getByRole('button', { name: 'Review Contract', exact: true })).toBeEnabled();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });

@@ -1,5 +1,5 @@
-// The Audit steps, shared by the project page and the Audit page. `step` is where the audit stands (marks done and current);
-// `page` is the step the Audit page is showing (selected). Each pill links to the Audit page step that handles it.
+// The Audit steps, shared by the project page and the Audit page. `step` is where the audit stands (marks done and current), or
+// unknown when the needs list has none; `page` is the step the Audit page is showing (selected). Each pill links to the Audit page step that handles it.
 import { Link } from 'react-router-dom';
 import type { AuditPage, AuditStep } from '@hypertrial/contracts';
 
@@ -21,9 +21,14 @@ export function requestedAuditPage(value: string | null): AuditPage | undefined 
   return pages.find(page => page === value);
 }
 
-export function AuditStepper({ step, page, href }: { step: AuditStep; page?: AuditPage; href: (page: AuditPage) => string }) {
+// One pill is the viewed page: on the Rules page it is the audit's step when that is a rules step, else Rules.
+export function AuditStepper({ step, page, href }: { step?: AuditStep; page?: AuditPage; href: (page: AuditPage) => string }) {
+  const rulesStep = step === 'rules' || step === 'trial-run' || step === 'approve';
+  const viewed = page === 'rules' ? (rulesStep ? step : 'rules') : page === 'copy' ? 'copy' : page === 'run' ? 'run' : page === 'results' ? 'results' : undefined;
+  const current = step ? index[step] : -1;
   return <nav aria-label="Audit steps"><ol className="audit-steps">{steps.map(([key, label, destination], position) => {
-    const state = position < index[step] ? 'done' : position === index[step] ? 'current' : 'plain';
-    return <li key={key} data-state={state}><Link to={href(destination)} className={destination === page ? 'selected' : undefined} aria-current={state === 'current' ? 'step' : undefined}>{label}</Link></li>;
+    const state = position < current ? 'done' : position === current ? 'current' : 'plain';
+    const selected = key === viewed;
+    return <li key={key} data-state={state}><Link to={href(destination)} className={selected ? 'selected' : undefined} aria-current={selected ? 'page' : state === 'current' ? 'step' : undefined}>{label}</Link></li>;
   })}</ol></nav>;
 }

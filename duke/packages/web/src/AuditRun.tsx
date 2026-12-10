@@ -54,12 +54,18 @@ export function RunView({ workspaceId, approved, hasResults, rules, readOnly, hr
 
 // A round is the campaign's run number; an audit without one is named as the audit.
 const roundOf = (audit: AuditSnapshot) => audit.run != null ? `Round ${audit.run} of ${campaignCap}` : 'This audit';
+// A duration in words for the status sentence: "1 minute 35 seconds", "30 minutes".
+const duration = (seconds: number) => {
+  const minutes = Math.floor(seconds / 60), rest = Math.floor(seconds % 60);
+  const words = (value: number, noun: string) => `${value} ${noun}${value === 1 ? '' : 's'}`;
+  return [minutes ? words(minutes, 'minute') : '', rest || !minutes ? words(rest, 'second') : ''].filter(Boolean).join(' ');
+};
 // The meter in one sentence: elapsed time against the limit, then spend (or tokens for Codex) so far.
 function progress(audit: AuditSnapshot): string {
   const usage = audit.usage;
   if (!usage) return 'Usage is not reported yet';
   const spend = audit.backend === 'codex' ? (usage.tokens === null ? 'tokens not reported' : `${usage.tokens.toLocaleString()} tokens`) : usage.spent === null ? 'spend not reported' : `${dollars(usage.spent)} spent`;
-  return `${clock(usage.elapsedSeconds)} elapsed of ${clock(audit.seconds)}, ${spend} so far`;
+  return `${duration(usage.elapsedSeconds)} of ${duration(audit.seconds)} elapsed, ${spend} so far`;
 }
 
 function RunStatus({ workspaceId, approved, hasResults, rules, readOnly, href, audit, logBytes, onStarted }: { workspaceId: string; approved: boolean; hasResults: boolean; rules: number; readOnly: boolean; href: (page: AuditPage) => string; audit?: AuditSnapshot; logBytes?: number; onStarted: (auditId: string) => void }) {
@@ -104,27 +110,27 @@ function RunStatus({ workspaceId, approved, hasResults, rules, readOnly, href, a
     case 'completed': return <div className="audit-progress">
       <h2>Audit Finished</h2>
       {stopNote}
-      {logDetails}
       {after}
+      {logDetails}
     </div>;
     case 'failed': return <div className="audit-progress">
       <h2>Audit Failed</h2>
       <ErrorNotice error={audit.error ?? 'The audit failed.'}/>
       {stopNote}
-      {logDetails}
       {after}
+      {logDetails}
     </div>;
     case 'interrupted': return <div className="audit-progress">
       <p role="status">Mentat stopped unexpectedly. Start a new audit.</p>
       {stopNote}
-      {logDetails}
       {after}
+      {logDetails}
     </div>;
     case 'canceled': return <div className="audit-progress">
       <p role="status">Canceled. Start a new audit when ready.</p>
       {stopNote}
-      {logDetails}
       {after}
+      {logDetails}
     </div>;
   }
 }
@@ -210,7 +216,9 @@ function StartAudit({ workspaceId, disabled, rules, last, onStarted }: { workspa
     onError: error => { if (error instanceof RequestError && error.status < 500) setAuditId(newAuditId()); },
   });
   const backend = backends.find(choice => choice.value === settings.backend)?.label;
-  const spend = settings.backend === 'codex' ? `Up to ${settings.seconds / 60} minutes on ${backend}. The plan has no cost cap here; its own plan limit applies.`
+  // When the chosen backend cannot run, the sentence says so instead of promising a spend it cannot make.
+  const spend = known && unavailable ? (settings.backend === 'claude' ? 'Claude is not signed in. Choose another backend or sign in in Settings.' : 'The OpenAI API Key backend needs a saved key. Choose another backend or set the key in Settings.')
+    : settings.backend === 'codex' ? `Up to ${settings.seconds / 60} minutes on ${backend}. The plan has no cost cap here; its own plan limit applies.`
     : `Up to ${settings.seconds / 60} minutes and up to $${settings.costCap} on ${backend}.`;
   return <div className="audit-start-form">
     <p>{`Mentat will check ${rules} ${rules === 1 ? 'rule' : 'rules'} on the Private Copy.`}</p>

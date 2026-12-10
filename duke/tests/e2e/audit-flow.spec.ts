@@ -17,11 +17,16 @@ const decisionCommit = { method: 'POST', path: '/decisions/commit', body: { requ
 const group = (page: Page, name: string) => page.getByRole('region', { name, exact: true }).locator('ul.console-list > li');
 const editRules = (page: Page) => openDisclosure(page.getByText('Edit Rules', { exact: true }));
 const detailsToggle = (scope: Page | Locator) => scope.locator('summary').filter({ hasText: /^Details$/ }).first();
+// Row buttons are named by their action and the rule or question they act on, as in "Approve: Cancel leaves no open orders."
+const rowButton = (scope: Page | Locator, name: string) => scope.getByRole('button', { name: new RegExp(`^${name}: `) });
 
+// The Approve Scope dialog shows plain facts first; the digests, tables and inputs are in its Details, which these tests read.
 async function openScopeReview(page: Page) {
   await page.goto(rulesRoute);
   await button(page, 'Approve Scope').click();
-  return page.getByRole('dialog', { name: 'Approve Scope' });
+  const dialog = page.getByRole('dialog', { name: 'Approve Scope' });
+  await openDisclosure(detailsToggle(dialog));
+  return dialog;
 }
 
 async function fillScopeForm(page: Page) {
@@ -108,7 +113,7 @@ test('a valid scope posts the exact save body and reports the seeded requirement
   const mock = await mockAudit(page, { scope: emptyScope() });
   await page.goto(rulesRoute);
   await fillScopeForm(page);
-  await button(page, 'Add Obligation').click();
+  await button(page, 'Add Rule').click();
   const obligation = page.locator('fieldset.scope-obligation').first();
   await obligation.getByLabel('ID', { exact: true }).fill('XCHG-002');
   await obligation.getByLabel('Requirement ID (Optional)').fill(manifest.obligations[0].requirement_id);
@@ -183,6 +188,10 @@ test('a stale scope asks to be saved again', async ({ page }) => {
   await page.goto(rulesRoute);
   await expect(statusText(page)).toHaveText('The copy changed since these rules were saved. Save the rules again in Edit Rules.');
   await expect(button(page, 'Approve Scope')).toHaveCount(0);
+  // Edit Rules opens and takes focus from the status line.
+  await button(page.locator('.scope-status'), 'Edit Rules').click();
+  await expect(page.getByLabel('Summary')).toBeVisible();
+  await expect(page.locator('summary').filter({ hasText: /^Edit Rules$/ })).toBeFocused();
 });
 
 test('an unavailable approval asks to be saved again', async ({ page }) => {
@@ -225,7 +234,7 @@ test('a queued audit can be canceled, and then shows that it is stopping', async
 test('a running audit shows its progress sentence, and its meter and job table in Details', async ({ page }) => {
   await mockAudit(page, { scope: approvedScope(), audits: [audits.running] });
   await page.goto(runRoute);
-  await expect(statusText(page)).toContainText('Round 1 of 3 is running. 1:35 elapsed of 30:00, $0.42 spent so far.');
+  await expect(statusText(page)).toContainText('Round 1 of 3 is running. 1 minute 35 seconds of 30 minutes elapsed, $0.42 spent so far.');
   await openDisclosure(detailsToggle(page));
   const meter = page.locator('.audit-meter');
   await expect(meter.getByText('Agent Session')).toBeVisible();
@@ -322,7 +331,7 @@ test('results come from the newest completed audit, with the reason, the decisio
   await expect(page.getByRole('heading', { name: 'Round 1 of 3', exact: true })).toBeVisible();
   const row = group(page, 'Violated').first();
   await expect(row).toContainText('Unmapped: src/engine.rs');
-  await expect(button(row, 'Approve')).toBeEnabled();
+  await expect(rowButton(row, 'Approve')).toBeEnabled();
   await openDisclosure(row.locator('summary').filter({ hasText: /^Details$/ }));
   await expect(row).toContainText('Rule ID');
   await expect(row).toContainText('XCHG-002');
@@ -331,7 +340,7 @@ test('results come from the newest completed audit, with the reason, the decisio
   await expect(row).toContainText('sh scripts/run-suite.sh x002 --locked');
   const passRow = group(page, 'Passed').first();
   await expect(passRow).toContainText('Approved');
-  await expect(passRow.getByRole('button', { name: /^(Approve|Suggest a Change|Leave Unresolved)$/ })).toHaveCount(0);
+  await expect(passRow.getByRole('button', { name: /^(Approve|Suggest a Change|Leave Unresolved): / })).toHaveCount(0);
   await openDisclosure(page.locator('.audit-results > details > summary'));
   await expect(page.locator('.audit-results').getByText(ex.auditResult.compositionDigest, { exact: true })).toBeVisible();
   await expect(page.locator('.audit-results').getByText(scopeDigest, { exact: true })).toBeVisible();
@@ -342,7 +351,7 @@ test('an unknown rule decision offers Check Decision, which reconciles it', asyn
   await page.goto(resultsRoute);
   const row = group(page, 'Violated').first();
   await expect(row).toContainText('Decision Unconfirmed');
-  await button(row, 'Check Decision').click();
+  await rowButton(row, 'Check Decision').click();
   await expect.poll(() => mock.bodies).toEqual([{ method: 'POST', path: '/decisions/reconcile', body: { requestId: 'rule-decision-2' } }]);
   await expect(row).toContainText('Suggested a Change');
   await expect(row).not.toContainText('Decision Unconfirmed');
@@ -352,7 +361,7 @@ test('Suggest a Change needs non-blank feedback, then Record Decision posts the 
   const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: resultWith([rule({ decision: { status: 'none' } })]) });
   await page.goto(resultsRoute);
   const row = group(page, 'Violated').first();
-  await button(row, 'Suggest a Change').click();
+  await rowButton(row, 'Suggest a Change').click();
   const feedback = row.getByLabel('Feedback', { exact: true });
   const review = button(row, 'Review Suggestion');
   await expect(review).toBeDisabled();
@@ -379,7 +388,7 @@ for (const [label, action, outcome] of [['Approve', 'approve', 'Approved'], ['Le
     const mock = await mockAudit(page, { scope: approvedScope(), audits: [audits.completed], campaign: ex.campaignOpen, result: resultWith([rule({ decision: { status: 'none' } })]) });
     await page.goto(resultsRoute);
     const row = group(page, 'Violated').first();
-    await button(row, label).click();
+    await rowButton(row, label).click();
     await expect(page.getByRole('dialog')).toHaveCount(1);
     await expect.poll(() => mock.bodies).toEqual([decisionPrepare(action)]);
     const record = page.getByRole('dialog', { name: 'Review Decision' });
@@ -432,7 +441,21 @@ test('an unknown scope outcome offers Check Decision and blocks a new review unt
 test('the Gate A dialog lists each obligation in a table', async ({ page }) => {
   await mockAudit(page);
   const dialog = await openScopeReview(page);
-  await expect(dialog.getByRole('table', { name: 'Obligations' })).toContainText('XCHG-002');
+  await expect(dialog.getByRole('table', { name: 'Rules' })).toContainText('XCHG-002');
+});
+
+// Plain facts first: the rule statements and the trial outcome; the digests and tables are in Details.
+test('the Approve Scope dialog shows the rules and the trial outcome first, and keeps the digests in Details', async ({ page }) => {
+  await mockAudit(page);
+  await page.goto(rulesRoute);
+  await button(page, 'Approve Scope').click();
+  const dialog = page.getByRole('dialog', { name: 'Approve Scope' });
+  await expect(dialog.getByRole('heading', { name: 'Rules', exact: true }).locator('xpath=following-sibling::ul[1]/li')).toHaveText([manifest.obligations[0].statement]);
+  await expect(dialog.getByText('Trial run: 2 of 2 checks pass.', { exact: true })).toBeVisible();
+  await expect(dialog.getByText(ex.scopeApprovalReview.subject.scopeDigest, { exact: true })).toBeHidden();
+  await openDisclosure(detailsToggle(dialog));
+  await expect(dialog.getByText(ex.scopeApprovalReview.subject.scopeDigest, { exact: true })).toBeVisible();
+  await expect(dialog.getByRole('table', { name: 'Rules' })).toContainText('XCHG-002');
 });
 
 // The Gate A dialog's sections are found by their headings, since the same commands also appear in the Dry Run table.
@@ -466,7 +489,7 @@ test('an uncertain requirement is labelled Unknown in the Requirements table', a
 test('the Gate A dialog predicts each obligation and lists each dry-run check', async ({ page }) => {
   await mockAudit(page);
   const dialog = await openScopeReview(page);
-  const obligation = dialog.getByRole('table', { name: 'Obligations' }).getByRole('row', { name: /XCHG-002/ });
+  const obligation = dialog.getByRole('table', { name: 'Rules' }).getByRole('row', { name: /XCHG-002/ });
   await expect(obligation.getByRole('cell').last()).toContainText(/pass/i);
   await expect(obligation.getByRole('cell').last()).toContainText('Healthy: Pass');
   const dryRun = gateSection(dialog, 'Dry Run');
@@ -491,7 +514,7 @@ test('a failed check shows the FAILED line Mentat recorded', async ({ page }) =>
   await expect(row.getByRole('cell').nth(2)).toHaveText('1');
   await expect(row.getByRole('cell').nth(3)).toContainText('FAILED XCHG-002 accepted quantity');
   await expect(row.locator('pre')).toContainText('FAILED XCHG-002 accepted quantity');
-  await expect(dialog.getByRole('table', { name: 'Obligations' }).getByRole('row', { name: /XCHG-002/ }).getByRole('cell').last()).toContainText(/violation/i);
+  await expect(dialog.getByRole('table', { name: 'Rules' }).getByRole('row', { name: /XCHG-002/ }).getByRole('cell').last()).toContainText(/violation/i);
 });
 
 test('the FAILED Line column names the stored reason when the output tail cuts the FAILED line off', async ({ page }) => {
@@ -519,7 +542,7 @@ test('scope approval, a run and a rule decision complete with only Tab, Enter an
   await tabTo(page, link(page.locator('.audit-progress'), 'Review Results'));
   await page.keyboard.press('Enter');
   const row = group(page, 'Violated').first();
-  await tabTo(page, button(row, 'Approve'));
+  await tabTo(page, rowButton(row, 'Approve'));
   await page.keyboard.press('Enter');
   const record = page.getByRole('dialog', { name: 'Review Decision' });
   await tabTo(page, button(record, 'Record Decision'));

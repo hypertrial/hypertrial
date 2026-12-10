@@ -2,6 +2,8 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { approvedScope, audits, auditId, ex, mockAudit, resultWithQuestions, rule, tabTo, workspaceId } from '../fixtures/audit';
 
 const button = (scope: Page | Locator, name: string) => scope.getByRole('button', { name, exact: true });
+// Answer is named by its action and the question it answers, as in "Answer: Should a cancel that races a fill be covered?".
+const rowButton = (scope: Page | Locator, name: string) => scope.getByRole('button', { name: new RegExp(`^${name}: `) });
 const resultsRoute = '/projects/p1?view=audit&step=results';
 const runStep = /step=run/;
 const idPattern = /^[0-9a-f]{32}$/;
@@ -24,7 +26,7 @@ test('an open question is answered inline, in one step with no review dialog, an
   await expect(page.getByText('Answered (1)', { exact: true })).toBeVisible();
   const open = openQuestion(page);
   await expect(open.getByLabel('Your Answer', { exact: true })).toBeVisible();
-  const answer = button(open, 'Answer');
+  const answer = rowButton(open, 'Answer');
   await expect(answer).toBeDisabled();
   await open.getByLabel('Your Answer', { exact: true }).fill('   ');
   await expect(answer).toBeDisabled();
@@ -43,7 +45,7 @@ test('a suggested change makes Run Another Round available, Round shows the new 
   await expect(status(page).filter({ hasText: 'Decide every rule above to run another round.' })).toBeVisible();
   await expect(button(page, 'Run Another Round')).toBeDisabled();
   const row = violated(page);
-  await button(row, 'Suggest a Change').click();
+  await rowButton(row, 'Suggest a Change').click();
   await row.getByLabel('Feedback', { exact: true }).fill('Add a case where a cancel races a fill.');
   await button(row, 'Review Suggestion').click();
   await button(page.getByRole('dialog', { name: 'Review Decision' }), 'Record Decision').click();
@@ -151,7 +153,7 @@ test('a keyboard-only pass answers a question and records it, with no dialog', a
   const open = openQuestion(page);
   await tabTo(page, open.getByLabel('Your Answer', { exact: true }));
   await page.keyboard.type('Yes. Add a fill case.');
-  await tabTo(page, button(open, 'Answer'));
+  await tabTo(page, rowButton(open, 'Answer'));
   await page.keyboard.press('Enter');
   await expect.poll(() => mock.bodies).toEqual([answerPrepare, answerCommit]);
   await expect(page.getByRole('dialog')).toHaveCount(0);

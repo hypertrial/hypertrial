@@ -9,8 +9,8 @@ import './scope-assist.css';
 export type Tone = 'pass' | 'fail' | 'incomplete' | 'violation' | '';
 const checkResults: Record<DryRunRecord['checks'][number]['status'], [Tone, string]> = { passed: ['pass', 'Passed'], failed: ['fail', 'Failed'], incomplete: ['incomplete', 'Incomplete'] };
 const predictions: Record<DryRunRecord['obligations'][number]['checks'][number]['predicted'], [Tone, string]> = { pass: ['pass', 'Pass'], violation: ['violation', 'Violation'], incomplete: ['incomplete', 'Incomplete'] };
-const fieldLabels: Record<string, string> = { area: 'Area', origin: 'Origin', source: 'Source', statement: 'Statement', requirement_id: 'Requirement ID', components: 'Components', depends_on: 'Depends On', assumptions: 'Assumptions', checks: 'Checks', witness: 'Witness' };
-const pathNames: Record<string, string> = { components: 'Component', obligations: 'Obligation', requirements: 'Requirement' };
+const fieldLabels: Record<string, string> = { area: 'Area', origin: 'Origin', source: 'Source', statement: 'Statement', requirement_id: 'Requirement ID', components: 'Components', depends_on: 'Depends On', assumptions: 'Assumptions', checks: 'Checks', witness: 'Check Shown to Fail' };
+const pathNames: Record<string, string> = { components: 'Component', obligations: 'Rule', requirements: 'Requirement' };
 
 // Readable labels for the diff paths in h1-spec §1.1. Plan indexes are zero-based.
 export function changeLabel(path: string): string {
@@ -52,8 +52,8 @@ export function ChangeList({ changes }: { changes: ScopeChange[] }) {
   return <ul className="scope-assist-list">{changes.map(change => <li key={change.path}>{changeLabel(change.path)}</li>)}</ul>;
 }
 
-export function DraftPanel({ draft, changes, running, failure, next, onDraft, onLoad }: {
-  draft?: ScopeDraft; changes: ScopeChange[] | null; running: boolean; failure?: unknown; next?: NextAction;
+export function DraftPanel({ draft, changes, running, failure, next, readOnly, onDraft, onLoad }: {
+  draft?: ScopeDraft; changes: ScopeChange[] | null; running: boolean; failure?: unknown; next?: NextAction; readOnly: boolean;
   onDraft: () => void; onLoad: (form: ScopeForm) => void;
 }) {
   return <section className="scope-panel" aria-labelledby="proposed-rules-title">
@@ -75,7 +75,7 @@ export function DraftPanel({ draft, changes, running, failure, next, onDraft, on
         </>}
       </>
       : !failure && <p>Mentat's agent reads the copy and proposes rules. Nothing is saved or approved until you do it.</p>}
-    <div className="section-actions"><button className="button secondary" disabled={running} onClick={onDraft}>{draft ? 'Draft Rules Again' : 'Draft Rules'}</button></div>
+    <div className="section-actions"><button className="button secondary" disabled={running || readOnly} onClick={onDraft}>{draft ? 'Draft Rules Again' : 'Draft Rules'}</button></div>
   </section>;
 }
 
@@ -96,7 +96,7 @@ export function TrialDetails({ record }: { record: DryRunRecord }) {
     <h3>Predicted Verdicts</h3>
     <div className="scope-scroll" role="region" aria-label="Predicted Verdicts" tabIndex={0}>
       <table className="scope-table">
-        <thead><tr><th scope="col">Obligation</th><th scope="col">Predicted Verdict</th></tr></thead>
+        <thead><tr><th scope="col">Rule</th><th scope="col">Predicted Verdict</th></tr></thead>
         <tbody>{record.obligations.map(obligation => <tr key={obligation.id}>
           <td><code>{obligation.id}</code></td>
           <td>{obligation.checks.length ? <ul className="scope-assist-list">{obligation.checks.map((check, index) => <li key={index}><Verdict tone={predictions[check.predicted][0]}>{predictions[check.predicted][1]}</Verdict> <code>{check.command.join(' ')}</code></li>)}</ul> : 'No checks'}</td>
