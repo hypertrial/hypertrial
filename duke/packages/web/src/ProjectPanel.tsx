@@ -373,7 +373,7 @@ function ExchangeViews({view, page, project, href, busy, error, act, readOnly}: 
    : !campaign.data ? <p className="page-description" role="status">Loading results…</p>
    : <>
     <ResultsView workspaceId={workspaceId} campaign={campaign.data} readOnly={readOnly} busy={busy} onDecideRule={decideRule} onRunAgain={() => navigate(href('run'))}/>
-    <EvidenceExport campaignId={campaignId}/>
+    <EvidenceExport campaignId={campaignId} disabled={readOnly}/>
    </>)
   : <>
    {campaign.isError && <ErrorNotice error={campaign.error}/>}

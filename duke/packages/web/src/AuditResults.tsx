@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient, type UseMutationResult } from '@tanstack/react-query';
 import type { AuditList, AuditQuestion, AuditResult, AuditRule, CampaignGetResult, PreparedDecision } from '@hypertrial/contracts';
 import { post, request, RequestError } from './api';
@@ -49,8 +49,9 @@ function whyRule(rule: AuditRule): string | undefined {
 // Prepares and commits one decision with no review step, for answers and Approve All Passed. A failed commit may be unknown:
 // the refetched results then carry unknownDecision, and that row shows Check Decision.
 async function recordDecision(body: object) {
-  const review = await post<PreparedDecision>('/decisions/prepare', body);
-  await post('/decisions/commit', { requestId: review.requestId, token: review.token });
+  // Time-boxed so a hung request cannot keep the page locked. A commit that times out may still have been recorded.
+  const review = await post<PreparedDecision>('/decisions/prepare', body, { signal: AbortSignal.timeout(30_000) });
+  await post('/decisions/commit', { requestId: review.requestId, token: review.token }, { signal: AbortSignal.timeout(30_000) });
 }
 
 export function ResultsView({ workspaceId, campaign, readOnly, busy, onDecideRule, onRunAgain }: {
@@ -165,7 +166,7 @@ export function ResultsView({ workspaceId, campaign, readOnly, busy, onDecideRul
     </details>}
     {groups.map(([title, rules]) => rules.length > 0 && <section key={title} aria-label={title}>
       <h2>{`${title} (${rules.length})`}</h2>
-      {title === 'Passed' && <AcceptAllPassed auditId={data.auditId} round={selected.run} rules={data.rules} locked={locked} onRunning={setBatchRunning} refresh={refresh}/>}
+      {title === 'Passed' && <AcceptAllPassed auditId={data.auditId} round={selected.run} rules={data.rules} locked={locked} readOnly={readOnly} onRunning={setBatchRunning} refresh={refresh}/>}
       <ul className="console-list">{rules.map(rule => <RuleRow key={`${data.auditId}:${rule.obligationId}`} rule={rule} why={whyRule(rule)} locked={locked} reconciling={reconcile.isPending} onDecide={(action, reason) => onDecideRule({ auditId: data.auditId, obligationId: rule.obligationId, action, ...(reason !== undefined ? { reason } : {}) })} onCheck={requestId => reconcile.mutate(requestId)}/>)}</ul>
     </section>)}
     <RunAgain campaign={campaign} latest={latest} selected={selected} current={current} locked={locked} runAgain={runAgain} setLimit={setLimit}/>
@@ -289,10 +290,14 @@ function RuleRow({ rule, why, locked, reconciling, onDecide, onCheck }: {
 
 // Approve All Passed: one dialog lists the passed rules with no decision, then each is prepared and committed in turn, each as its own
 // journal entry. It stops at the first failure or when Stop is pressed, and reports what was recorded. The dialog cannot be dismissed while it records.
-function AcceptAllPassed({ auditId, round, rules, locked, onRunning, refresh }: { auditId: string; round: number; rules: AuditRule[]; locked: boolean; onRunning: (running: boolean) => void; refresh: () => void }) {
+function AcceptAllPassed({ auditId, round, rules, locked, readOnly, onRunning, refresh }: { auditId: string; round: number; rules: AuditRule[]; locked: boolean; readOnly: boolean; onRunning: (running: boolean) => void; refresh: () => void }) {
   const [batch, setBatch] = useState<Batch>();
   // Read by the loop between rules, so Stop ends the batch after the rule in flight.
   const stop = useRef(false);
+  // The batch also ends after the rule in flight if Duke goes offline or the person leaves the page: nothing records unseen.
+  const offline = useRef(readOnly);
+  offline.current = readOnly;
+  useEffect(() => () => { stop.current = true; }, []);
   const candidates = rules.filter(batchable);
   const open = () => {
     stop.current = false;
@@ -307,7 +312,7 @@ function AcceptAllPassed({ auditId, round, rules, locked, onRunning, refresh }: 
     setBatch({ ...batch, rules: ready, left: batch.rules.length - ready.length, running: true });
     onRunning(true);
     for (const rule of ready) {
-      if (stop.current) break;
+      if (stop.current || offline.current) break;
       try {
         await recordDecision({ kind: 'rule.decision', auditId, obligationId: rule.obligationId, action: 'approve' });
         recorded++;
@@ -318,7 +323,7 @@ function AcceptAllPassed({ auditId, round, rules, locked, onRunning, refresh }: 
       }
     }
     onRunning(false);
-    setBatch(current => current && { ...current, running: false, recorded, failed });
+    setBatch(current => current && { ...current, running: false, recorded, failed, stopping: current.stopping || (!failed && recorded < ready.length) });
     refresh();
   };
   const total = batch?.rules.length ?? 0;

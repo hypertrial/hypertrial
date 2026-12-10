@@ -389,7 +389,7 @@ export function DecisionDialog({ review, error, close, confirm, returnFocus, una
     </> : <>
       <div className="approval-body">
        <p className="dialog-copy">{review.detail}</p>
-       {scopeSubject && <p>{`These rules apply to the Private Copy at ${scopeSubject.copy}.`}</p>}
+       {scopeSubject && <p>{`These rules apply to the Private Copy at ${scopeSubject.copy}, revision ${short(scopeSubject.revision)}.`}</p>}
        {!scopeApproval && scope}
        {scopeApproval && incomplete && <p role="alert" className="error">Complete scope inputs are required to approve this scope.</p>}
        {!ruleDecision && review.reason && <p>Reason: {review.reason}</p>}
