@@ -51,14 +51,19 @@ export async function requestNonce(socket: string, pairSha: string): Promise<Non
   try { reply = await request(socket, { op: 'nonce' }); } catch (error) { if (isNotRunning(error)) return undefined; throw error; }
   if (typeof reply.nonce !== 'string' || typeof reply.pairSha !== 'string') throw new Error('The launch socket sent a reply without a nonce.');
   if (reply.pairSha === pairSha) return reply as unknown as NonceReply;
+  await stopDuke(socket);
+  return undefined;
+}
 
-  await request(socket, { op: 'shutdown' }).catch(error => { if (!isNotRunning(error)) throw error; });
+// Asks the server on this socket to shut down and waits until it has. False means none was running.
+export async function stopDuke(socket: string): Promise<boolean> {
+  try { await request(socket, { op: 'shutdown' }); } catch (error) { if (isNotRunning(error)) return false; throw error; }
   const deadline = Date.now() + SHUTDOWN_WAIT_MS;
   while (await isListening(socket)) {
-    if (Date.now() >= deadline) throw new Error(`The Duke for another pair did not stop within ${SHUTDOWN_WAIT_MS / 1000} s.`);
+    if (Date.now() >= deadline) throw new Error(`Duke did not stop within ${SHUTDOWN_WAIT_MS / 1000} s.`);
     await sleep(POLL_MS);
   }
-  return undefined;
+  return true;
 }
 
 // Polls until a server for this config answers. A child that exited early does not fail it: another click may be
@@ -81,7 +86,7 @@ const logSize = (log: string) => statSync(log, { throwIfNoEntry: false })?.size 
 function startFailure(config: DukeConfig, from: number) {
   let tail = '';
   try { tail = readFileSync(config.log).subarray(from).toString('utf8'); } catch { /* no log yet */ }
-  if (tail.includes('EADDRINUSE')) return `Port ${config.port} is in use by another program. Quit it, then click Duke again.`;
+  if (tail.includes('EADDRINUSE')) return `Port ${config.port} is in use by another program or another Duke. Quit it, then click Duke again.`;
   const last = tail.split('\n').filter(line => line.trim()).pop();
   return `Duke stopped while starting.${last ? ` ${last}` : ''} See ${config.log}.`;
 }

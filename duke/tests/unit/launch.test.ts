@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
-import { loadConfig, type DukeConfig } from '../../packages/server/src/config.js';
-import { launch, openUrl } from '../../packages/server/src/launch.js';
+import { isPort, loadConfig, type DukeConfig } from '../../packages/server/src/config.js';
+import { launch, openUrl, stopDuke } from '../../packages/server/src/launch.js';
 import { listenLaunchSocket, type LaunchControl, type LaunchSocket } from '../../packages/server/src/launch-socket.js';
 
 // execFile is stubbed so the URL test never opens a browser.
@@ -101,6 +101,22 @@ test('shuts down a server on another pair, then starts the right one', async () 
   assert.deepEqual(open.mock.calls, [[`http://127.0.0.1:4310/launch#n=${NONCE}`]]);
 });
 
+test('a port is an integer from 1024 to 65535', () => {
+  for (const port of [1024, 4310, 65535]) assert.equal(isPort(port), true);
+  for (const port of [80, 1023, 65536, 4310.5, Number.NaN, '4310', null, undefined]) assert.equal(isPort(port), false);
+});
+
+test('stopDuke shuts a running server down and reports when none was running', async () => {
+  const { config } = fixture();
+  assert.equal(await stopDuke(config.socket), false);
+  let shutdowns = 0;
+  await serve(config, PAIR, () => { shutdowns++; });
+
+  assert.equal(await stopDuke(config.socket), true);
+  assert.equal(shutdowns, 1);
+  assert.equal(await stopDuke(config.socket), false);
+});
+
 test('a server that never answers fails with a clear error, and the user is alerted', async () => {
   const { configPath } = fixture();
   const alert = vi.fn();
@@ -147,7 +163,7 @@ test('a port clash alerts with the configured port', async () => {
   await assert.rejects(
     launch({ configPath, open: vi.fn(async (_url: string) => {}), alert, spawnServer: failingSpawn(config, 'Error: listen EADDRINUSE: address already in use 127.0.0.1:4310\n'), startTimeoutMs: 300 }),
   );
-  assert.equal(alert.mock.calls[0][0], 'Port 4310 is in use by another program. Quit it, then click Duke again.');
+  assert.equal(alert.mock.calls[0][0], 'Port 4310 is in use by another program or another Duke. Quit it, then click Duke again.');
 });
 
 test('a failed open alerts with a fixed message, with no URL or nonce', async () => {

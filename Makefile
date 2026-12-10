@@ -1,12 +1,15 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup build lint typecheck test check verify hosted-ci ci clean mentat
+.PHONY: help duke duke-stop setup build lint typecheck test check verify hosted-ci ci clean mentat
 
 MENTAT ?= mentat
 
 help:
 	@echo 'Mentat make targets. Run from the repository root; each target wraps a native command.'
-	@echo 'Every target except build and clean runs setup first.'
+	@echo 'Every target except help, build, clean, duke-stop and mentat runs setup first.'
 	@echo ''
+	@echo '  duke        Start Duke (if it is not running) and open it in your browser, signed in. Installs Mentat and Duke dependencies first.'
+	@echo '              DUKE_ROOT=<dir> uses another private data folder (default duke/.dev); PORT=<n> sets a new folder'"'"'s port (default 4310).'
+	@echo '  duke-stop   Stop that Duke.'
 	@echo '  setup       uv sync --locked --extra polaris: creates or updates .venv (idempotent). Needs uv.'
 	@echo '  build       uv build --no-sources: writes an sdist and wheel to dist/.'
 	@echo '  lint        ruff check . (repo rules). Formatting is not a target: ruff format is not configured or gated.'
@@ -24,6 +27,12 @@ help:
 
 setup:
 	uv sync --locked --extra polaris
+
+duke: setup
+	$(MAKE) -C duke open DUKE_ROOT='$(if $(DUKE_ROOT),$(abspath $(DUKE_ROOT)))' PORT='$(PORT)'
+
+duke-stop:
+	$(MAKE) -C duke setup stop DUKE_ROOT='$(if $(DUKE_ROOT),$(abspath $(DUKE_ROOT)))'
 
 build:
 	uv build --no-sources
