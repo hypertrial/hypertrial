@@ -161,8 +161,8 @@ function sdkOptions(paths: TaskPaths, effort: string, canUseTool: CanUseTool, on
   const uid = process.getuid!();
   const tempDirs = [`/tmp/claude-${uid}`, `/private/tmp/claude-${uid}`];
   const mainRoot = dirname(paths.gitDir);
-  // Outside a worktree the main repository is a different folder; a plain repository must keep its own files editable.
-  const mainRules = within(mainRoot, paths.cwd) ? [] : [`Edit(/${mainRoot}/**)`];
+  // Edit of the main repository is denied only when the task folder is outside it; a plain repository or a nested worktree keeps its own files editable.
+  const mainRules = within(paths.cwd, mainRoot) ? [] : [`Edit(/${mainRoot}/**)`];
   // Other tasks' temp folders, the home directory (credentials, Library, other projects) and the data directory are unreadable.
   // The worktree, its repository and this task's temp folder are re-allowed inside them.
   const denyRead = [...new Set(['/tmp', '/private/tmp', realOsTmp(), homedir(), join(homedir(), '.config', 'anthropic'), paths.dataDir])];

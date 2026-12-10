@@ -27,14 +27,14 @@ afterEach(() => {
 });
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
-function worktree() {
+function worktree(nested = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-repo-')));
   dirs.push(root);
   const main = join(root, 'main');
   mkdirSync(main);
   git(main, 'init', '-q');
   git(main, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '--no-gpg-sign', '-m', 'init');
-  const wt = join(root, 'wt');
+  const wt = nested ? join(main, 'nested-wt') : join(root, 'wt');
   git(main, 'worktree', 'add', '-q', wt, '-b', 'task');
   return { root, main: realpathSync(main), wt: realpathSync(wt) };
 }
@@ -61,8 +61,8 @@ function fakeSdk() {
   });
   return { sdk, get last() { return queries.at(-1); } };
 }
-function setup(overrides: Record<string, unknown> = {}) {
-  const { root, main, wt } = worktree();
+function setup(overrides: Record<string, unknown> = {}, nested = false) {
+  const { root, main, wt } = worktree(nested);
   const dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'claude-data-'))); dirs.push(dataDir);
   const callbacks = { onIdentity: vi.fn(), onMessage: vi.fn(), onRequest: vi.fn(), onCompleted: vi.fn() };
   const fake = fakeSdk();
@@ -113,6 +113,12 @@ describe('ClaudeClient options', () => {
       denyRead: ['/tmp', '/private/tmp', realpathSync(tmpdir()), homedir(), join(homedir(), '.config', 'anthropic'), ctx.dataDir],
       allowRead: [...new Set([ctx.wt, join(ctx.main, '.git'), tmp, realpathSync(tmp), ...toolchains])],
     });
+  });
+
+  it('keeps Edit allowed for a worktree nested inside the main repository', async () => {
+    const ctx = setup({}, true);
+    await begin(ctx);
+    expect(ctx.fake.last.options.disallowedTools).toEqual(specList('disallowed-tools'));
   });
 
   it('keeps tokens out of the SDK environment and the helper script', async () => {
