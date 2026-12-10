@@ -1,6 +1,6 @@
 // Draft, Changes and Dry Run panels of the Scope view. Controlled: WorkspaceScope owns the operations, the polling and the
 // form. `running` disables the action and shows progress. `failure` and `next` come from a failed operation; `next` adds
-// Open Setup when Mentat names a setup step. Callbacks start work or load a draft; nothing here saves or approves.
+// Open Settings when Mentat names a setup step. Callbacks start work or load a draft; nothing here saves or approves.
 import { Link } from 'react-router-dom';
 import type { DryRunRecord, NextAction, ScopeChange, ScopeDraft, ScopeForm } from '@hypertrial/contracts';
 import { ErrorNotice } from './ui';
@@ -29,7 +29,7 @@ function Failure({ error, next }: { error: unknown; next?: NextAction }) {
   if (!error) return null;
   return <>
     <ErrorNotice error={error}/>
-    {next && next !== 'none' && <p><Link className="text-button" to="/settings">Open Setup</Link></p>}
+    {next && next !== 'none' && <p><Link className="text-button" to="/settings">Open Settings</Link></p>}
     <p className="scope-hint">Fix the reported error, then try again.</p>
   </>;
 }

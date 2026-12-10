@@ -113,7 +113,7 @@ export function WorkspaceView({ project }: { project: Project }) {
     <p className="page-description">Mentat clones this repository into a private copy. The original is never written.</p>
     {outcome && <>
       <ErrorNotice error={outcome.error ?? 'Mentat did not create the Audit Copy.'}/>
-      {next && next !== 'none' && <p><Link className="text-button" to="/settings">Open Setup</Link></p>}
+      {next && next !== 'none' && <p><Link className="text-button" to="/settings">Open Settings</Link></p>}
       <p>Fix the reported error, then select Create Audit Copy again.</p>
     </>}
     <ErrorNotice error={notice}/>

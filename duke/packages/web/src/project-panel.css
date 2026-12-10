@@ -93,15 +93,16 @@
 .audit-steps {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 20px;
+  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
   font-size: var(--type-small);
 }
-.audit-steps a { color: var(--muted); }
+.audit-steps a { display: block; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); text-decoration: none; }
 .audit-steps [data-state=done] a { color: var(--text); }
-.audit-steps a[aria-current=step] { color: var(--console-accent, var(--blue)); font-weight: 650; }
+.audit-steps [data-state=done] a::before { content: "✓ "; }
+.audit-steps a[aria-current=step] { border-color: var(--console-accent, var(--blue)); color: var(--console-accent, var(--blue)); font-weight: 650; }
 .console-more {
   display: flex;
   flex-wrap: wrap;
@@ -113,7 +114,7 @@
 .console-more a { color: var(--console-accent, var(--blue)); }
 .console-content { padding-block: 16px 40px; min-width: 0; }
 .console-view-header { margin-bottom: 12px; }
-.console-view-header h2 { margin: 0; font-size: var(--type-heading); }
+.console-view-header h1 { margin: 0; font-size: var(--type-heading); }
 .console-task-picker { margin: 0; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 .console-task-picker select { width: min(24rem, 100%); min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; }
 .console-disclosure { margin: 8px 0; border-block: 1px solid var(--console-line, var(--line)); }
@@ -124,6 +125,7 @@
 .console-list > li { border-block-start: 1px solid var(--console-line, var(--line)); padding-block: 12px; overflow-wrap: anywhere; }
 .console-list li > a { display: inline-flex; align-items: center; gap: 8px; color: var(--console-accent, var(--blue)); }
 .console-list small, .console-requirement-meta { color: var(--muted); }
+.console-task { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
 .console-requirement-meta { display: flex; gap: 8px 16px; flex-wrap: wrap; font-size: var(--type-small); margin-bottom: 3px; }
 .project-console .embedded-task > .detail-scroll { padding: 0; overflow: visible; }
 .project-console .embedded-task .inspector-facts, .project-console .embedded-task .assurance-summary {

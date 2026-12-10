@@ -57,7 +57,7 @@ export function projectHref(id: string, view?: View, taskId?: string, fixture = 
 
 export default function ProjectPanel({data, needs, act, busy, error, connected, newTask, fixture}: {
  data: Snapshot;
- needs: NeedsList;
+ needs?: NeedsList; // undefined while the needs query is loading
  act: <T>(path: string, body?: unknown) => Promise<T | undefined>;
  busy: boolean;
  error: unknown;
@@ -87,11 +87,11 @@ export default function ProjectPanel({data, needs, act, busy, error, connected, 
  const taskHref = (destination: View, selection = taskId) => pageHref(destination, selection);
  const hasProofTargets = proofTargets(project).length > 0;
  const viewTitle = views.find(([key]) => key === view)?.[1];
- const needing = needs.items.find(item => item.projectId === project.id);
- const step: AuditStep | undefined = needs.audit[project.id];
+ const needing = needs?.items.find(item => item.projectId === project.id);
+ const step: AuditStep | undefined = needs?.audit[project.id];
  const active = tasks.filter(item => !item.archived);
  const archived = tasks.filter(item => item.archived);
- const taskRow = (item: Task) => <li key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small></li>;
+ const taskRow = (item: Task) => <li className="console-task" key={item.id}><Link to={pageHref('operations', item.id)}>{item.title}</Link><small>{taskPhase(item)}</small></li>;
 
  return <div className="project-console" ref={scroller} onScroll={event => savedScroll.current.set(scrollKey, event.currentTarget.scrollTop)}>
   <header className="console-header">
@@ -101,7 +101,7 @@ export default function ProjectPanel({data, needs, act, busy, error, connected, 
    </div>
    {!view && <>
     <h1>{project.name}</h1>
-    <p className="project-status">{needing ? needing.title : 'Nothing needs you here.'}{needing && <Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId)}>{needing.action}</Link>}</p>
+    {needs && <p className="project-status">{needing ? needing.title : 'Nothing needs you here.'}{needing && <Link className="button primary" to={pageHref(needing.view as View | undefined, needing.taskId)}>{needing.action}</Link>}</p>}
     <details className="console-disclosure">
      <summary>Details</summary>
      <dl className="review-scope">
@@ -122,7 +122,8 @@ export default function ProjectPanel({data, needs, act, busy, error, connected, 
      const state = index < auditIndex[step] ? 'done' : index === auditIndex[step] ? 'current' : 'plain';
      return <li key={key} data-state={state}><Link to={pageHref(destination)} aria-current={state === 'current' ? 'step' : undefined}>{label}</Link></li>;
     })}</ol></nav>
-     : <p className="page-description">Audit status is unavailable. <Link to={pageHref('workspace')}>Open Private copy</Link></p>}
+     : needs ? <p className="page-description">Audit status is unavailable. <Link to={pageHref('workspace')}>Open Private copy</Link></p>
+     : <p className="page-description" role="status">Checking…</p>}
    </section>
    <section className="project-section" aria-labelledby="tasks-title">
     <div className="console-view-header">
@@ -145,7 +146,7 @@ export default function ProjectPanel({data, needs, act, busy, error, connected, 
    </nav>
   </div> : <section className="console-content" aria-labelledby="console-view-title">
    <div className="console-view-header">
-    <h2 id="console-view-title">{viewTitle}</h2>
+    <h1 id="console-view-title">{viewTitle}</h1>
     {view !== 'contract' && view !== 'requirements' && view !== 'autonomy' && view !== 'proofs' && !exchangeViews.includes(view) && tasks.length > 0 && <label className="console-task-picker">Task
      <TaskPicker projectId={project.id} tasks={tasks} view={view} taskId={taskId} fixture={!!fixture}/>
     </label>}
@@ -349,7 +350,7 @@ function ExchangeViews({view, project, href, busy, error, act, readOnly}: {
  };
  const decideRule = (decision: RuleDecisionRequest) => prepareAudit({kind: 'rule.decision', ...decision});
  const answerQuestion = (answer: QuestionAnswerRequest) => prepareAudit({kind: 'intent.answers', ...answer});
- const noAuditCopy = <Empty title="No Audit Copy Yet">Create an Audit Copy in <Link to={href('workspace')}>Workspace</Link>, then return here.</Empty>;
+ const noAuditCopy = <Empty title="No Audit Copy Yet">Create the private copy first in <Link to={href('workspace')}>Private copy</Link>, then return here.</Empty>;
  const body = view === 'workspace' ? <WorkspaceView project={project}/>
   : view === 'scope' ? <>
    {unknownScope && <div className="notice"><strong>Approval Unconfirmed</strong><p>Duke sent this scope approval, but Mentat did not confirm whether it was recorded. Check Decision asks Mentat&rsquo;s journal. It does not approve again; a new review is available once the outcome is known.</p><button className="button secondary" disabled={busy || readOnly} onClick={() => void act('/decisions/reconcile', {requestId: unknownScope.requestId})}>Check Decision</button></div>}

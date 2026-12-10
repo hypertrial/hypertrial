@@ -63,7 +63,7 @@ export default function ClaimsSpec({ project, readOnly }: { project: Project; re
     <div className="claims-spec-notion">
       {system.data && !tokenSet && <div>
         <p>Mentat needs the Notion token to check or publish this spec. Set it, then return here.</p>
-        <Link className="button secondary" to="/settings">Set the Notion Token in Setup</Link>
+        <Link className="button secondary" to="/settings">Set the Notion Token in Settings</Link>
       </div>}
       <label htmlFor={pageId}>Notion Page</label>
       <input id={pageId} type="text" autoComplete="off" spellCheck={false} placeholder="Page URL or ID" value={draft ?? claims.data?.page ?? ''} disabled={notionOff} onChange={event => setDraft(event.target.value)}/>

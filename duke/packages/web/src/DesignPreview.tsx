@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
-import type { Assurance, AttentionItem, ContractClaim, Project, ProjectRequirements, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
+import type { Assurance, AttentionItem, ContractClaim, NeedsList, Project, ProjectRequirements, Snapshot, Task, TaskDetail, TaskEvidence } from '@hypertrial/contracts';
 import ProjectPanel, { projectHref } from './ProjectPanel';
 
 const scenarios = [
@@ -75,7 +75,12 @@ function example(index: number) {
   status:index === 15 ? 'invalid' : !haveRun ? 'unavailable' : 'available',
   assurance, record:haveRun ? {status:checkStatus, recordedAt:stamp, runner:'docker', artifactNames:['synthetic-result.json'], toolVersions:[], omissions:[]} : undefined,
  };
- return {data, connected:!disconnected, fixture:{detail, requirements, evidence}};
+ // Same wording as the server's needs.ts for the items these scenarios raise.
+ const needs: NeedsList = {items: [], audit: {archive: 'approve'}};
+ if (reviewNeeded) needs.items.push({id:'approve-rules:'+project.id, kind:'approve-rules', projectId:project.id, title:'Approve rules for '+project.name, detail:'Review the verification rules before candidates are verified.', action:'Review', view:'contract'});
+ if (assurance.eligible && !assurance.accepted) needs.items.push({id:'accept-change:'+task.id, kind:'accept-change', projectId:project.id, taskId:task.id, title:task.title+' is ready to accept', detail:'Independent checks are complete. Review what they cover before accepting.', action:'Review', view:'assurance'});
+ if (index === 4) needs.items.push({id:'checks-failed:'+task.id, kind:'checks-failed', projectId:project.id, taskId:task.id, title:task.title+' has failed checks', detail:'At least one check reports a violation.', action:'Inspect', view:'assurance'});
+ return {data, connected:!disconnected, needs, fixture:{detail, requirements, evidence}};
 }
 
 export default function DesignPreview() {
@@ -89,7 +94,7 @@ export default function DesignPreview() {
    else delete document.documentElement.dataset.theme;
   };
  }, []);
- const {data, connected, fixture} = example(index);
+ const {data, connected, needs, fixture} = example(index);
  return <div className="app-shell" data-testid="design-preview">
   <main className="main">
    <header className="topbar">
@@ -106,7 +111,7 @@ export default function DesignPreview() {
      <p>With synthetic data only. The preview has no connection to a live workspace.</p>
      <h2>Independent Signals</h2>
      <ul className="console-list">{['Execution', 'Check Activity', 'Check Outcome', 'Applicability', 'Freshness', 'Integrity', 'Telemetry', 'Approval', 'Eligibility', 'Operator Decision'].map(label => <li key={label}>{label}</li>)}</ul>
-    </section> : <ProjectPanel data={data} needs={{items:[], audit:{}}} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}}/>}/>
+    </section> : <ProjectPanel data={data} needs={needs} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}}/>}/>
     <Route path="*" element={<Navigate replace to={projectHref('archive',undefined,undefined,true)}/>}/>
    </Routes>
   </main>
