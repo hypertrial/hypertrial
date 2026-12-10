@@ -106,8 +106,8 @@ export default function DesignPreview() {
      <p>With synthetic data only. The preview has no connection to a live workspace.</p>
      <h2>Independent Signals</h2>
      <ul className="console-list">{['Execution', 'Check Activity', 'Check Outcome', 'Applicability', 'Freshness', 'Integrity', 'Telemetry', 'Approval', 'Eligibility', 'Operator Decision'].map(label => <li key={label}>{label}</li>)}</ul>
-    </section> : <ProjectPanel data={data} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}}/>}/>
-    <Route path="*" element={<Navigate replace to={projectHref('archive','operations',undefined,true)}/>}/>
+    </section> : <ProjectPanel data={data} needs={{items:[], audit:{}}} connected={connected} fixture={fixture} busy={false} error={undefined} act={async () => undefined} newTask={() => {}}/>}/>
+    <Route path="*" element={<Navigate replace to={projectHref('archive',undefined,undefined,true)}/>}/>
    </Routes>
   </main>
  </div>;

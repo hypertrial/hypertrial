@@ -1,7 +1,7 @@
 import type { UseQueryResult } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import type { NeedsList, QueueEntry, Snapshot, Task } from '@hypertrial/contracts';
-import { projectHref } from './ProjectPanel';
+import { projectHref, type View } from './ProjectPanel';
 import { taskPhase } from './taskPresentation';
 import { ErrorNotice } from './ui';
 
@@ -47,7 +47,7 @@ export default function Inbox({ data, needs, queue, demo, add, busy, error }: {
             <strong>{item.title}</strong>
             <small>{item.detail}</small>
           </div>
-          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as Parameters<typeof projectHref>[1], item.taskId) : '/settings'}>{item.action}</Link>
+          <Link className="button primary" to={item.projectId ? projectHref(item.projectId, item.view as View | undefined, item.taskId) : '/settings'}>{item.action}</Link>
         </div>;
       })}
     </div>}

@@ -129,7 +129,7 @@ if (signInError) return <div className="startup"><div className="brand-mark">✳
    </nav>
    <div className="side-section">
     <div className="side-label">Projects<button className="icon-button" title="Add Repository" aria-label="Add Repository" onClick={() => setModal('repo')}><Plus size={15}/></button></div>
-    {data.projects.map(p => <NavLink className="project-link" to={projectHref(p.id, 'operations')} key={p.id}>
+    {data.projects.map(p => <NavLink className="project-link" to={projectHref(p.id)} key={p.id}>
      <span className="project-icon"><FolderGit2 size={15}/></span><span>{p.name}</span>{needingProjects.has(p.id) && <span className="readiness-dot" data-status="missing" aria-hidden="true"/>}<ChevronRight size={14}/>
     </NavLink>)}
    </div>
@@ -148,13 +148,13 @@ if (signInError) return <div className="startup"><div className="brand-mark">✳
    {state.error && <div className="connection-banner" role="status">Workspace data may be stale. <button className="text-button" onClick={() => void state.refetch()}>Refresh</button></div>}
    <Routes>
     <Route path="/" element={<Inbox data={data} needs={needs} queue={queue.data?.entries ?? []} demo={() => act('/demo')} add={() => setModal('repo')} busy={busy} error={error}/>}/>
-    <Route path="/projects/:id" element={<ProjectPanel key={projectRoute?.params.id} data={data} act={act} busy={busy} error={error} connected={connected && !state.error} newTask={() => setModal('task')}/>}/>
+    <Route path="/projects/:id" element={<ProjectPanel key={projectRoute?.params.id} data={data} needs={needs.data ?? {items: [], audit: {}}} act={act} busy={busy} error={error} connected={connected && !state.error} newTask={() => setModal('task')}/>}/>
     <Route path="/settings" element={<SettingsPage settings={data.settings} models={data.models}><SetupView data={data} act={act} busy={busy} error={error}/></SettingsPage>}/>
     <Route path="/setup" element={<Navigate replace to="/settings"/>}/>
     <Route path="*" element={<Empty title="Page Not Found"><Link to="/">Return to Needs you</Link></Empty>}/>
    </Routes>
   </main>
- {modal === 'repo' && <RepoDialog close={() => {setModal(null); setError(undefined);}} error={error} busy={busy} submit={async path => {const result = await act<Project>('/projects',{path}); if(result) {setModal(null); navigate(projectHref(result.id, 'operations'));}}}/>}
+ {modal === 'repo' && <RepoDialog close={() => {setModal(null); setError(undefined);}} error={error} busy={busy} submit={async path => {const result = await act<Project>('/projects',{path}); if(result) {setModal(null); navigate(projectHref(result.id));}}}/>}
  {modal === 'task' && <TaskDialog data={data} close={() => {setModal(null); setError(undefined);}} error={error} busy={busy} submit={async body => {
   const result = await act<{id:string}>('/tasks',body);
   if (result) {
