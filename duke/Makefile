@@ -1,6 +1,6 @@
 # Repository interface. Run `make help` for targets, prerequisites and side effects.
 .DEFAULT_GOAL := help
-.PHONY: help setup build dev open stop typecheck test test-e2e check verify ci clean mentat
+.PHONY: help setup build dev open stop typecheck test test-e2e check verify ci clean
 
 help:
 	@echo 'Hypertrial Duke targets. Run from duke/, where this Makefile lives. Targets wrap the existing pnpm scripts and scripts/verify.'
@@ -20,9 +20,6 @@ help:
 	@echo '  verify       test-e2e: browser acceptance claims. With build and check, covers the scripts/verify completion gate.'
 	@echo '  ci           build, check, verify, each once. Writes packages/web/dist and runs a browser. Needs setup.'
 	@echo '  clean        Removes test-results/, playwright-report/ and packages/*/dist. Keeps source, node_modules, .env and state.'
-	@echo ''
-	@echo 'Spends model credit. Not part of ci.'
-	@echo '  mentat       Run Mentat local analysis on this repo (spends OpenAI API credit; not part of ci)'
 
 setup:
 	pnpm install --frozen-lockfile
@@ -56,8 +53,3 @@ ci: build check verify
 
 clean:
 	rm -rf test-results playwright-report packages/*/dist
-
-MENTAT ?= mentat
-mentat:
-	@command -v "$(MENTAT)" >/dev/null 2>&1 || { echo 'mentat not found; install with: uv tool install <path-to-mentat-wheel>' >&2; exit 127; }
-	"$(MENTAT)" $(MENTAT_ARGS)

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
+import { MentatError } from '../src/bridge';
 
 const HOST = '127.0.0.1:4310', ORIGIN = `http://${HOST}`;
 const pin = { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) };
@@ -59,6 +60,7 @@ describe('local API', () => {
     try {
       const { cookie, csrf } = await login(server, req);
       const { repo, head } = repository();
+      const headNow = () => execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
       const mutate = (method: string, path: string, body?: unknown) => req(path, { method, headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
       const added = await mutate('POST', '/api/v1/projects', { path: repo });
       expect(added.status).toBe(201);
@@ -67,8 +69,45 @@ describe('local API', () => {
       expect((await mutate('POST', '/api/v1/projects', { path: repo })).status).toBe(201);
       expect(((await (await req('/api/v1/state', { headers: { cookie } })).json()) as { projects: unknown[] }).projects).toHaveLength(1);
       expect((await mutate('DELETE', `/api/v1/projects/${project.id}`)).status).toBe(204);
+      expect(headNow()).toBe(head);
+      expect(readFileSync(join(repo, 'file'), 'utf8')).toBe('fixture');
       expect((await mutate('DELETE', `/api/v1/projects/${project.id}`)).status).toBe(404);
       expect(((await (await req('/api/v1/state', { headers: { cookie } })).json()) as { projects: unknown[] }).projects).toEqual([]);
+    } finally { server.close(); }
+  });
+
+  it('refuses a folder that is not a Git repository with a plain message', async () => {
+    const { server, req } = setup();
+    try {
+      const { cookie, csrf } = await login(server, req);
+      const response = await req('/api/v1/projects', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ path: temp() }) });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: 'That folder is not a Git repository.' });
+    } finally { server.close(); }
+  });
+
+  it('maps Mentat refusals to statuses and keeps internal text out of the response', async () => {
+    const { server, req, call } = setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { cookie, csrf } = await login(server, req);
+      const message = 'Mentat failed in /Users/someone/secret';
+      for (const [code, status] of [['conflict', 409], ['invalid_request', 400], ['not_found', 404], ['unsupported', 400], ['internal', 500]] as const) {
+        call.mockRejectedValueOnce(new MentatError(message, code));
+        const response = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' });
+        expect(response.status).toBe(status);
+        expect((await response.json() as { error: string }).error).toBe(status === 500 ? 'The local operation failed.' : message);
+      }
+    } finally { server.close(); }
+  });
+
+  it('refuses a body over 64 KiB, with or without a Content-Length header', async () => {
+    const { server, req } = setup();
+    try {
+      const { cookie, csrf } = await login(server, req);
+      const big = 'x'.repeat(70000);
+      expect((await req('/api/v1/projects', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: big })).status).toBe(413);
+      expect((await req('/api/v1/launch', { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: big })).status).toBe(413);
     } finally { server.close(); }
   });
 
@@ -89,7 +128,7 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('forwards the API key to Mentat without keeping it, and leaves out the removed routes', async () => {
+  it('forwards the API key to Mentat without storing it in any record, and leaves out the removed routes', async () => {
     const { server, req, call } = setup();
     try {
       const { cookie, csrf } = await login(server, req);
@@ -97,9 +136,10 @@ describe('local API', () => {
       const saved = await req('/api/v1/settings/api-key', { method: 'PUT', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ key }) });
       expect(await saved.json()).toEqual({ set: true, last4: 'ab12' });
       expect(call).toHaveBeenCalledWith('settings.setApiKey', { key });
-      expect(JSON.stringify(server.service.all('project'))).not.toContain(key);
+      expect(JSON.stringify(server.service.db.prepare('SELECT * FROM records').all())).not.toContain(key);
       expect((await req('/api/v1/settings/api-key', { method: 'PUT', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ key: 'short' }) })).status).toBe(400);
       expect((await req('/api/v1/demo', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' })).status).toBe(404);
+      expect((await req('/api/v1/projects/x/image', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf } })).status).toBe(404);
     } finally { server.close(); }
   });
 });

@@ -2,7 +2,7 @@
 
 Mentat is the Hypertrial v1 rebuild. This checkout keeps only the reusable plumbing of the previous system, so the analysis workflows are rebuilt on top of a small, tested core rather than carried forward.
 
-The skeleton contains: the Docker runner (Colima VM, one network-less container per command), the sandboxed command worker, the image builder and the Lean proof checker image, the Claude agent client with its cost cap, the Keychain-backed OpenAI key, the hash-chained decision journal, and the stdio bridge that Duke uses (`mentat bridge --stdio`, protocol 2).
+The skeleton contains: the Docker runner (Colima VM, one network-less container per command), the sandboxed command worker, the image builder and the Lean proof checker image, the Claude agent client, the Keychain-backed OpenAI key, and the stdio bridge that Duke uses (`mentat bridge --stdio`, protocol 2). The Claude cost cap and the hash-chained decision journal are kept library code; the CLI and the bridge do not reach them yet.
 
 Duke, the presentation app, lives in [`duke/`](duke/README.md) with its own [AGENTS.md](duke/AGENTS.md).
 

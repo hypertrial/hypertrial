@@ -3,14 +3,18 @@
 import fcntl
 import io
 import json
+import os
+import platform
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from mentat import bridge, cli, colima
+from mentat import bridge, cli, colima, keychain, process, proof_checker
 from mentat.bridge import Bridge, serve
 from mentat.state import state_directory
 
@@ -28,9 +32,7 @@ def state(tmp_path):
 @pytest.fixture
 def quiet_status(monkeypatch):
     """Keep system.status off the real Colima, Claude and Keychain installations."""
-    monkeypatch.setattr(
-        colima, "status", lambda: {"state": "missing", "detail": "x", "next": "start_runner"}
-    )
+    monkeypatch.setattr(colima, "status", lambda: dict(FIXTURE["runnerStatusMissing"]))
     monkeypatch.setattr(
         bridge,
         "claude_status",
@@ -45,14 +47,6 @@ def quiet_status(monkeypatch):
         bridge, "lean_status", lambda: {"state": "missing", "next": "build_lean_image"}
     )
     monkeypatch.setattr(bridge, "secret_status", lambda: {"set": False, "last4": None})
-
-
-def assert_contains(actual, expected):
-    for key, value in expected.items():
-        if isinstance(value, dict):
-            assert_contains(actual[key], value)
-        else:
-            assert actual[key] == value
 
 
 def running(state, operation_id, scope):
@@ -268,19 +262,169 @@ def test_removed_parameters_are_refused_as_invalid_requests(
     assert error["code"] == "invalid_request" and error["message"] == "Unexpected method parameters"
 
 
-def test_system_status_and_runner_snapshot_match_the_wire_fixture(state, quiet_status):
-    owner = running(state, "start-1", RUNNER_SCOPE)
-    image_owner = running(
-        state,
-        "build-1",
-        {"kind": "runner.image.build", "template": "python", "repo": "/repo", "revision": "a" * 40},
-    )
+SYSTEM_EXAMPLES = [
+    "systemStatusWithOperations",
+    "systemStatusWithApiKey",
+    "systemStatusWithApiKeyError",
+    "systemStatusLean",
+]
+
+
+def operations_for(name, state):
+    """The receipts each system.status example reports as in progress, left running as a live bridge does."""
+    if name == "systemStatusWithOperations":
+        return [
+            running(state, "start-1", RUNNER_SCOPE),
+            running(
+                state,
+                "build-1",
+                {
+                    "kind": "runner.image.build",
+                    "template": "python",
+                    "repo": "/repo",
+                    "revision": "a" * 40,
+                },
+            ),
+        ]
+    if name == "systemStatusLean":
+        return [running(state, "lean-image-1", {"kind": "runner.image.build", "template": "lean"})]
+    return []
+
+
+@pytest.mark.parametrize("name", SYSTEM_EXAMPLES)
+def test_system_status_is_exactly_its_fixture_example(state, monkeypatch, name):
+    example = FIXTURE[name]
+    monkeypatch.setattr(bridge, "identity", lambda: example["mentat"])
+    monkeypatch.setattr(bridge, "claude_status", lambda: example["claude"])
+    monkeypatch.setattr(colima, "status", lambda: example["runner"])
+    monkeypatch.setattr(bridge, "secret_status", lambda: example["apiKey"])
+    image_id = example["lean"]["imageId"]
+
+    def lean_image():
+        if image_id is None:
+            raise colima.RunnerError("Lean image is missing", "build_lean_image")
+        return image_id
+
+    monkeypatch.setattr(proof_checker, "lean_image", lean_image)
+    owners = operations_for(name, state)
     try:
-        bridge_ = Bridge(state)
-        assert_contains(bridge_.call("system.status", {}), FIXTURE["systemStatusWithOperations"])
-        assert_contains(
-            bridge_.call("operation.get", {"operationId": "start-1"}), FIXTURE["runnerSnapshot"]
+        assert Bridge(state).call("system.status", {}) == example
+    finally:
+        for owner in owners:
+            owner.close()
+
+
+def test_operation_get_matches_the_running_runner_snapshot(state, quiet_status):
+    owner = running(state, "start-1", RUNNER_SCOPE)
+    try:
+        assert (
+            Bridge(state).call("operation.get", {"operationId": "start-1"})
+            == FIXTURE["runnerSnapshot"]
         )
     finally:
         owner.close()
-        image_owner.close()
+
+
+def test_api_key_settings_answer_exactly_the_fixture_examples(state, monkeypatch):
+    stored = {}
+    monkeypatch.setattr(keychain, "store", lambda item, value: stored.update(value=value))
+    monkeypatch.setattr(keychain, "delete", lambda item: stored.clear())
+    output = io.BytesIO()
+    serve(state, io.BytesIO(json.dumps(FIXTURE["apiKeySetRequest"]).encode() + b"\n"), output)
+    assert json.loads(output.getvalue()) == {"id": 38, "result": FIXTURE["apiKeySet"]}
+    assert Bridge(state).call("settings.clearApiKey", {}) == FIXTURE["apiKeyCleared"]
+
+
+def completed(state, operation_id, status, **outcome):
+    """A receipt that a bridge finished earlier, so no owner lock is held."""
+    directory = state_directory(state) / "bridge-operations" / operation_id
+    directory.mkdir(parents=True)
+    scope = {"kind": "runner.start", "recreate": False, "state": str(state)}
+    (directory / "receipt.json").write_text(
+        json.dumps(
+            {
+                "operationId": operation_id,
+                "kind": "runner.start",
+                "scope": scope,
+                "status": status,
+                **outcome,
+            }
+        )
+    )
+
+
+def test_operation_get_reports_a_completed_and_a_failed_runner_start(state, quiet_status):
+    completed(state, "start-1", "completed", result=FIXTURE["runnerStatusRunning"])
+    completed(
+        state,
+        "start-2",
+        "failed",
+        error="Runner is stopped: mentat runner start",
+        next="start_runner",
+    )
+    bridge_ = Bridge(state)
+    assert (
+        bridge_.call("operation.get", {"operationId": "start-1"})
+        == FIXTURE["runnerSnapshotCompleted"]
+    )
+    assert (
+        bridge_.call("operation.get", {"operationId": "start-2"}) == FIXTURE["runnerSnapshotFailed"]
+    )
+
+
+def test_unknown_operation_is_not_found_and_names_no_path(state, quiet_status):
+    with pytest.raises(bridge.BridgeNotFound, match="Unknown operation") as caught:
+        Bridge(state).call("operation.get", {"operationId": "nope"})
+    assert caught.value.code == "not_found" and str(state) not in str(caught.value)
+
+
+def test_system_status_reads_the_api_key_again_each_time(state, quiet_status, monkeypatch):
+    answers = iter([{"set": False, "last4": None}, {"set": True, "last4": "0001"}])
+    monkeypatch.setattr(bridge, "secret_status", lambda: next(answers))
+    bridge_ = Bridge(state)
+    assert bridge_.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
+    assert bridge_.call("system.status", {})["apiKey"] == {"set": True, "last4": "0001"}
+
+
+def test_lean_status_reports_a_host_without_apple_silicon_as_not_ready(monkeypatch):
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    assert bridge.lean_status() == FIXTURE["leanStatusUnsupportedHost"]
+
+
+def test_close_kills_a_runner_child_before_the_operation_is_marked(
+    state, quiet_status, monkeypatch, tmp_path
+):
+    pid_file = tmp_path / "pid"
+    child = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+
+    def slow_start(recreate=False):
+        code, _, _ = process.run([sys.executable, "-c", child], output_limit=1000, timeout=120)
+        if code:
+            raise colima.RunnerError("Runner start was stopped", "start_runner")
+        return {}
+
+    monkeypatch.setattr(colima, "start", slow_start)
+    bridge_ = Bridge(state)
+    bridge_.call("runner.start", {"operationId": "start-1"})
+    deadline = time.monotonic() + 10
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    pid = int(pid_file.read_text())
+    bridge_.close()
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    receipt = json.loads(
+        (state_directory(state) / "bridge-operations" / "start-1" / "receipt.json").read_text()
+    )
+    assert receipt["status"] == "failed"
+
+
+def test_an_invalid_api_key_answers_the_fixture_error(state):
+    # No store patch: the real validation refuses the key before the Keychain is touched.
+    output = io.BytesIO()
+    serve(
+        state,
+        io.BytesIO(b'{"id":39,"method":"settings.setApiKey","params":{"key":"sk-short"}}' + b"\n"),
+        output,
+    )
+    assert json.loads(output.getvalue()) == FIXTURE["apiKeyInvalidError"]

@@ -28,6 +28,10 @@ describe('system.status contract', () => {
     expect(() => validateBridgeResult('system.status', withoutApiKey)).toThrow();
     expect(() => validateBridgeResult('system.status', withoutRunner)).toThrow();
   });
+  it('accepts a runner whose VM resources Mentat could not read, so recreate guidance still shows', () => {
+    const drifted = { ...status.runner, state: 'drift', next: 'recreate_runner', resources: { cpu: 4 } };
+    expect(validateBridgeResult('system.status', { ...status, runner: drifted }).runner.next).toBe('recreate_runner');
+  });
   it('rejects a runner state Mentat does not report', () => {
     expect(() => validateBridgeResult('system.status', { ...status, runner: { ...status.runner, state: 'booting' } })).toThrow();
   });

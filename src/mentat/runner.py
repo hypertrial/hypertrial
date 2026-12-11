@@ -112,7 +112,7 @@ def inspect_image(context: str, reference: str) -> dict:
 
 
 def isolation_flags(limits: dict, labels: dict[str, str]) -> list[str]:
-    """Flags shared by Build-flow containers and worker containers: no network, no privilege, bounded resources."""
+    """Flags for containers Mentat runs itself (workers, proof steps, image probes): no network, no privilege, bounded resources. `docker build` does not use them and has network access."""
     memory = f"{limits['memory_mib']}m"
     flags = [
         "--network",

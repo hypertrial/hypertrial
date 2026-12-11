@@ -2,11 +2,13 @@
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from mentat import colima
 
+FIXTURE = Path(__file__).parent / "fixtures/duke-bridge-v2.json"
 RUNNING = [{"name": colima.PROFILE, "status": "Running"}]
 DETAIL = {"cpu": 4, "memory": 8 * 2**30, "disk": 60 * 2**30, "docker_socket": "unix:///x.sock"}
 # `findmnt -rn -o FSTYPE,TARGET` on the live mentat-runner VM with no containers.
@@ -278,3 +280,25 @@ def test_a_socket_reached_through_a_linked_home_is_not_drift(monkeypatch, tmp_pa
         endpoint=f"unix://{real}/mentat-runner/docker.sock",
     )
     assert colima.status()["state"] == "drift"
+
+
+def test_status_matches_the_runner_examples_in_the_bridge_fixture(monkeypatch):
+    examples = json.loads(FIXTURE.read_text())["examples"]
+    scripted(monkeypatch, profiles=[])
+    assert colima.status() == examples["runnerStatusMissing"]
+    scripted(monkeypatch)
+    assert colima.status() == examples["runnerStatusRunning"]
+
+
+def test_an_unknown_resource_is_omitted_not_sent_as_null(monkeypatch):
+    scripted(monkeypatch, detail={**DETAIL, "cpu": None})
+    status = colima.status()
+    assert status["resources"] == {"memory": 8, "disk": 60}
+    assert status["state"] == "drift" and status["next"] == "recreate_runner"
+
+
+def test_no_known_resource_reports_none_rather_than_the_pinned_values(monkeypatch):
+    scripted(monkeypatch, detail={"docker_socket": "unix:///x.sock"})
+    status = colima.status()
+    assert status["resources"] == {}
+    assert status["state"] == "drift"

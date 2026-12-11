@@ -28,7 +28,7 @@ export function expectedMentatPin(tree = inTreeMentat): MentatPin {
   return mentatIdentity(tree);
 }
 /** A definite Mentat refusal. Its code distinguishes it from a lost reply. */
-// A runner or image `conflict` names the operation already in progress.
+// A runner `conflict` names the operation already in progress.
 export class MentatError extends Error { constructor(message: string, public code: string, public operationId?: string) { super(message); } }
 /** The request was never written to Mentat, so Mentat cannot have recorded it. */
 export class MentatNotSent extends Error {}

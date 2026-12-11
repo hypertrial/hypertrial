@@ -4,6 +4,7 @@ import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -637,3 +638,16 @@ def test_status_is_checked_again_after_a_minute(fake_ant, ant_status, monkeypatc
     monkeypatch.setattr(agent_claude, "_status_cache", (time.monotonic() - 61, stale))
     ant_status("Credentials\n  (active) * Profile (user_oauth)\n")
     assert agent_claude.claude_status()["signedIn"] is True
+
+
+def test_claude_status_has_the_fixture_keys(monkeypatch):
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
+    monkeypatch.setattr(agent_claude.shutil, "which", lambda name: None)
+    status = agent_claude._check_status()
+    assert set(status) == set(fixture["examples"]["systemStatusWithApiKey"]["claude"])
+    assert status == {
+        "installed": False,
+        "signedIn": False,
+        "model": MODEL,
+        "detail": "ant is not installed",
+    }

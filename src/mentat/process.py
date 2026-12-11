@@ -1,15 +1,20 @@
-"""Bounded child processes for the formal runner, behavior runner, Polaris Docker and Colima helpers.
+"""Bounded child processes for the Docker runner and the Colima helpers.
 
 Each child runs in its own session with stdin closed unless given input. A timeout kills
 the whole process group, and so does the return from a call, so no group member survives it.
-The streamed git tree listing in gitio.py, the proof checker and Polaris formal.py still call subprocess directly.
+kill_all() stops every child still running, for a bridge that closes during a call.
+gitio.py and runtime.py start their own Popen children outside this module.
 """
 
 import os
 import selectors
 import signal
 import subprocess
+import threading
 import time
+
+_live = set()  # Popen objects whose process group run() has not yet killed
+_live_lock = threading.Lock()
 
 
 def run(argv, *, output_limit, timeout, cwd=None, env=None, stdin=None, stderr=True):
@@ -29,6 +34,8 @@ def run(argv, *, output_limit, timeout, cwd=None, env=None, stdin=None, stderr=T
         stderr=subprocess.PIPE if stderr else subprocess.DEVNULL,
         start_new_session=True,
     )
+    with _live_lock:
+        _live.add(process)
     streams = {process.stdout: bytearray()}
     if stderr:
         streams[process.stderr] = bytearray()
@@ -56,8 +63,18 @@ def run(argv, *, output_limit, timeout, cwd=None, env=None, stdin=None, stderr=T
         try:
             _kill(process)
         finally:
+            with _live_lock:
+                _live.discard(process)
             for stream in streams:
                 stream.close()  # pyright: ignore[reportOptionalMemberAccess]  # Popen(stdout/stderr=PIPE) makes these streams non-None
+
+
+def kill_all() -> None:
+    """Kill the process group of every child still running; each run() call then returns."""
+    with _live_lock:
+        children = list(_live)
+    for process in children:
+        _kill(process)
 
 
 def _kill(process):

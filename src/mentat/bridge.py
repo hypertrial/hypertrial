@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 
-from . import colima, image, keychain, package_digest, proof_checker
+from . import colima, image, keychain, package_digest, process, proof_checker
 from .agent_claude import claude_status
 from .canonical import decode_json, json_bytes
 from .state import durable_directory, read_json, state_directory, sync_directory, write_record
@@ -51,6 +51,10 @@ class BridgeInternal(RuntimeError):
     """A failure of the runner itself; it is not the caller's fault, so it is not an invalid request."""
 
     code = "internal"
+
+
+class BridgeNotFound(LookupError):
+    code = "not_found"
 
 
 def _string(params, key, *, maximum=4096):
@@ -143,6 +147,8 @@ def lean_status() -> dict:
             "imageId": None,
             "next": "recreate_runner" if exc.next == "recreate_runner" else "start_runner",
         }
+    except ValueError as exc:  # not Apple silicon: no runner exists and no action creates one
+        return {"version": version_, "imageId": None, "next": "none", "detail": str(exc)}
 
 
 class Bridge:
@@ -155,9 +161,6 @@ class Bridge:
         self.closing = False
         self.defer_notifications = defer_notifications
         self.notification_gates = {}
-        self.api_key = (
-            None  # system.status's apiKey; None until read, and after a change that failed
-        )
 
     def operation_path(self, params):
         operation_id = _string(params, "operationId", maximum=128)
@@ -261,19 +264,6 @@ class Bridge:
             self.ensure_no_runner_operation(state)
             yield
 
-    def api_key_status(self) -> dict:
-        """The Keychain is read once, then kept current by api_key_change, so a status poll never runs security."""
-        if self.api_key is None:
-            self.api_key = secret_status()
-        return self.api_key
-
-    def api_key_change(self, change) -> dict:
-        self.api_key = (
-            None  # unknown until the change returns; a failed change leaves it to be read again
-        )
-        self.api_key = change()
-        return self.api_key
-
     def runner_stop(self):
         with self.runner_change():
             try:
@@ -284,6 +274,8 @@ class Bridge:
 
     def operation_get(self, params):
         operation_id, _, directory = self.operation_path(params)
+        if not directory.is_dir():  # checked first: the lock files below would leak the state path
+            raise BridgeNotFound("Unknown operation")
         with (directory.parent / ".reservation.lock").open("a+b") as reservation:
             fcntl.flock(reservation, fcntl.LOCK_EX)
             with self.worker_lock, _operation_transition(directory):
@@ -434,10 +426,15 @@ class Bridge:
         deadline = time.monotonic() + 2
         for _, worker in workers:
             worker.join(timeout=max(0, deadline - time.monotonic()))
+        # A runner child left running would race the next bridge's runner change, so kill it first.
+        process.kill_all()
+        deadline = time.monotonic() + 2
+        for _, worker in workers:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
         with self.worker_lock:
             for (state, operation_id), worker in workers:
                 if worker.is_alive():
-                    # Runner operations cannot be stopped from here; an operation that outlives the bridge reads as incomplete.
+                    # An operation that outlives the bridge reads as incomplete.
                     path = Path(state) / "bridge-operations" / operation_id / "receipt.json"
                     with _operation_transition(path.parent):
                         receipt = read_json(path)
@@ -464,7 +461,7 @@ class Bridge:
                 "runner": colima.status(),
                 "lean": lean_status(),
                 "operations": self.runner_operations(state_directory(self.state)),
-                "apiKey": self.api_key_status(),
+                "apiKey": secret_status(),
             }
         if method == "runner.status":
             return colima.status()
@@ -475,8 +472,8 @@ class Bridge:
         if method == "operation.get":
             return self.operation_get(params)
         if method == "settings.setApiKey":
-            return self.api_key_change(lambda: set_secret(_string(params, "key", maximum=4096)))
-        return self.api_key_change(clear_secret)  # settings.clearApiKey
+            return set_secret(_string(params, "key", maximum=4096))
+        return clear_secret()  # settings.clearApiKey
 
 
 def serve(state, stdin=None, stdout=None):

@@ -78,7 +78,7 @@ def _state(
 ) -> dict:
     return {
         "state": state,
-        "resources": resources or dict(RESOURCES),
+        "resources": dict(RESOURCES) if resources is None else resources,
         "mounts": mounts,
         "versions": versions,
         "detail": detail,
@@ -142,11 +142,13 @@ def status() -> dict:
             versions,
             next_action="start_runner",
         )
-    resources = {
+    # An unknown value is omitted rather than sent as null; a missing key reads as drift below.
+    observed = {
         "cpu": detail.get("cpu"),
         "memory": _gib(detail.get("memory")),
         "disk": _gib(detail.get("disk")),
     }
+    resources = {key: value for key, value in observed.items() if isinstance(value, int)}
     endpoint = _endpoint()
     mounts = _mounts()
     if endpoint is None or _socket(endpoint) != _socket(detail.get("docker_socket")):

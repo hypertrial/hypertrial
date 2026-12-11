@@ -23,7 +23,6 @@ export function createApp(config: Config) {
   const origin=c.req.header('origin'), mutation=!['GET','HEAD'].includes(c.req.method);
   if(origin && origin!==config.origin) return c.json({error:'Cross-origin requests are forbidden.'},403);
   if(mutation && origin!==config.origin) return c.json({error:'An exact same-origin request is required.'},403);
-  if(Number(c.req.header('content-length') || 0)>65536) return c.json({error:'Request exceeds 64 KiB.'},413);
   if(c.req.path.startsWith('/api/') && c.req.path!=='/api/v1/session' && c.req.path!=='/api/v1/launch') {
    const s=authenticate(c);
    if(!s) return c.json({error:'Not signed in.'},401);
@@ -32,16 +31,32 @@ export function createApp(config: Config) {
   }
   await next();
  });
- // A request Mentat never received can be retried, so it is 503; a Mentat refusal is 409.
-app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e instanceof ServiceError?e.status:e instanceof MentatNotSent?503:e instanceof MentatError?(e.code==='not_found'?404:409):500) as 400));
- async function body<T>(c:any,schema:{safeParse(v:unknown):any}):Promise<T> {
-  const raw=await c.req.text(); if(Buffer.byteLength(raw)>65536) throw new ServiceError('Request exceeds 64 KiB.',413);
+ // Mentat's refusals keep their meaning. Other failures get a generic message, since their text can name host paths.
+ const mentatStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['unsupported',400]]);
+ app.onError((e,c)=>{
+  if(e instanceof ServiceError) return c.json({error:e.message},e.status as 400);
+  // A request Mentat never received can be retried, so it is 503.
+  if(e instanceof MentatNotSent) return c.json({error:'Mentat is not available. Try again in a moment.'},503);
+  const status=e instanceof MentatError?mentatStatus.get(e.code):undefined;
+  if(status) return c.json({error:e.message},status as 400);
+  console.error(e);
+  return c.json({error:'The local operation failed.'},500);
+ });
+ // The one reader for request bodies: it stops at 64 KiB without buffering the rest, whether or not Content-Length is sent.
+ async function readText(c:Context):Promise<string> {
+  const reader=c.req.raw.body?.getReader(); if(!reader) return '';
+  const chunks:Uint8Array[]=[]; let size=0;
+  for(;;){const {done,value}=await reader.read(); if(done) break; size+=value.byteLength; if(size>65536){await reader.cancel(); throw new ServiceError('Request exceeds 64 KiB.',413);} chunks.push(value);}
+  return Buffer.concat(chunks).toString('utf8');
+ }
+ async function body<T>(c:Context,schema:{safeParse(v:unknown):any}):Promise<T> {
+  const raw=await readText(c);
   let value; try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
   const result=schema.safeParse(value); if(!result.success) throw new ServiceError(result.error.issues.map((i:any)=>`${i.path.join('.') || 'input'}: ${i.message}`).join('; ')); return result.data;
  }
  const operationParam=(c:any)=>{const id=c.req.param('id');if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))throw new ServiceError('Provide an operation ID.');return id as string;};
  // The nonce comes from the launch socket and is single use; a malformed body is simply an unknown nonce.
- app.post('/api/v1/launch',async c=>{const value=await c.req.json().catch(()=>null), session=sessions.exchange(typeof value?.nonce==='string'?value.nonce:'');if(!session)return c.json({error:'This sign-in link expired. Click Duke in the Dock again.'},401);setCookie(c,'duke_session',session.id,COOKIE);return c.json({csrfToken:session.csrf});});
+ app.post('/api/v1/launch',async c=>{const raw=await readText(c); let value:any=null; try{value=JSON.parse(raw);}catch{} const session=sessions.exchange(typeof value?.nonce==='string'?value.nonce:'');if(!session)return c.json({error:'This sign-in link expired. Click Duke in the Dock again.'},401);setCookie(c,'duke_session',session.id,COOKIE);return c.json({csrfToken:session.csrf});});
  app.get('/api/v1/session',c=>{const s=authenticate(c);return s?c.json({csrfToken:s.csrf}):c.json({error:'Not signed in.'},401);});
  app.get('/api/v1/state',async c=>c.json(await service.snapshot()));
  app.get('/api/v1/needs',async c=>c.json(await service.needs()));
@@ -66,7 +81,6 @@ app.onError((e,c)=>c.json({error:e.message || 'The local operation failed.'},(e 
  app.get('/api/v1/system',async c=>c.json(await service.system()));
  app.post('/api/v1/runner/start',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{recreate?:boolean}>(c,runnerStartSchema):{};return c.json(await service.startRunner(input.recreate===true),202);});
  app.post('/api/v1/runner/stop',async c=>c.json(await service.stopRunner()));
- app.post('/api/v1/projects/:id/image',async c=>c.json(await service.buildImage(c.req.param('id')),202));
  app.get('/api/v1/operations/:id',async c=>c.json(await service.operation(operationParam(c))));
  app.patch('/api/v1/settings',async c=>c.json(service.updateSettings(await body(c,settingsSchema))));
  app.put('/api/v1/settings/api-key',async c=>c.json(await service.setApiKey((await body<{key:string}>(c,setApiKeyParamsSchema)).key)));

@@ -2,9 +2,9 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { imageBuildResultSchema, validateBridgeResult, type ApiKeyStatus, type NeedsList, type OperationReceipt, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
+import { validateBridgeResult, type ApiKeyStatus, type NeedsList, type OperationReceipt, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
 import { MentatBridge, MentatError } from './bridge.js';
-import { inspectRepository } from './git.js';
+import { inspectRepository, RepositoryError } from './git.js';
 import { deriveNeeds } from './needs.js';
 
 const now = () => new Date().toISOString();
@@ -12,7 +12,7 @@ const runnerReadiness: Record<RunnerStatus['state'], ReadinessCheck['status']> =
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 export interface ServiceOptions { dataDir: string; mentatBin: string; bridge?: MentatBridge }
 
-// Duke stores its own records (projects, settings) in one SQLite table. Mentat owns every runner and image fact.
+// Duke stores its own records (projects, settings) in one SQLite table. Mentat owns every runner fact.
 export class DukeService {
   readonly db: Database.Database;
   readonly bridge: MentatBridge;
@@ -68,29 +68,23 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
-  private async startOperation(method: 'runner.start' | 'runner.image.build', params: { operationId: string } & Record<string, unknown>) {
+  // Mentat refuses a second runner operation and names the one in progress, so Duke attaches to it.
+  async startRunner(recreate: boolean) {
+    const operationId = randomUUID();
     this.systemCache = undefined;
     try {
-      const started = validateBridgeResult(method, await this.bridge.call(method, params));
-      if (started.operationId !== params.operationId) throw new Error('Operation identity changed.');
-      this.followOperation(params.operationId); return started;
+      const started = validateBridgeResult('runner.start', await this.bridge.call('runner.start', { operationId, recreate }));
+      if (started.operationId !== operationId) throw new Error('Operation identity changed.');
+      this.followOperation(operationId); return started;
     } catch (error) {
-      // Mentat refuses a second runner or image operation and names the one in progress, so Duke attaches to it.
       if (error instanceof MentatError && error.code === 'conflict' && error.operationId) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
       throw error;
     }
   }
-  startRunner(recreate: boolean) { return this.startOperation('runner.start', { operationId: randomUUID(), recreate }); }
   async stopRunner() {
     this.systemCache = undefined;
     const status = validateBridgeResult('runner.stop', await this.bridge.call('runner.stop')) as RunnerStatus;
     this.changed(); return status;
-  }
-  // The image is built at the repository's current HEAD, which the project record keeps.
-  async buildImage(id: string) {
-    const project = this.project(id), info = await inspectRepository(project.path);
-    this.put('project', project.id, { ...project, branch: info.branch, baseRevision: info.baseRevision }); this.changed();
-    return this.startOperation('runner.image.build', { operationId: randomUUID(), repo: project.path, revision: info.baseRevision });
   }
   async setApiKey(key: string) {
     const result = validateBridgeResult('settings.setApiKey', await this.bridge.call('settings.setApiKey', { key })) as ApiKeyStatus;
@@ -108,7 +102,6 @@ export class DukeService {
     let receipt: OperationReceipt;
     try {
       receipt = validateBridgeResult('operation.get', raw) as OperationReceipt;
-      if (receipt.kind === 'runner.image.build' && receipt.status === 'completed') receipt.result = imageBuildResultSchema.parse(receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
       return { operationId, kind, status: 'incomplete', error: `Mentat returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
@@ -116,10 +109,10 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Only runner and image operations are answered: those in progress, or receipts of those kinds.
+  // Only runner operations are answered: the one in progress, or receipts of that kind.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
-    const inProgress = this.systemLast?.operations?.runner === operationId || this.systemLast?.operations?.image?.operationId === operationId;
+    const inProgress = this.systemLast?.operations?.runner === operationId;
     if (!inProgress && !receipt.kind?.startsWith('runner.')) throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
@@ -170,7 +163,7 @@ export class DukeService {
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   // Registers a local Git repository by its path. Adding the same repository again returns the existing project.
   async addProject(path: string) {
-    const info = await inspectRepository(path);
+    const info = await inspectRepository(path).catch(error => { if (error instanceof RepositoryError) throw new ServiceError(error.message); throw error; });
     const existing = this.all<Project>('project').find(project => project.path === info.path); if (existing) return existing;
     const project: Project = { id: randomUUID(), ...info, createdAt: now() };
     this.put('project', project.id, project); this.changed(); return project;
