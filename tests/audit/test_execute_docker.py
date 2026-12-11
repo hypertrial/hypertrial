@@ -325,3 +325,72 @@ end Proof
     result = execute.run_lean(check, timeout=120)
     assert result["status"] == "validated", result
     assert result["image"] == lean_image
+
+
+def test_z3_refuses_a_named_false_and_a_define_fun_that_is_literally_true_in_docker(z3_image):
+    for source in (
+        "(declare-const x Int)(check-sat)(assert (! (not false) :named negated_property))",
+        "(declare-const x Int)(define-fun t () Bool true)(check-sat)"
+        "(assert (! (not t) :named negated_property))",
+    ):
+        check = Check.model_validate(
+            {
+                "id": "z3-literal",
+                "kind": "z3",
+                "obligations": ["queue.bound@1"],
+                "body": {
+                    "source": source,
+                    "stated_property": "a literal truth",
+                    "model_of": [],
+                },
+                "depends": [DIGEST],
+            }
+        )
+        result = execute.run_z3(check, timeout=120)
+        assert result["status"] == "rejected", result
+        assert result["image"] is None  # refused before the solver ran
+
+
+def test_z3_validates_a_proof_whose_property_is_named_through_define_fun_in_docker(z3_image):
+    check = Check.model_validate(
+        {
+            "id": "z3-define-fun",
+            "kind": "z3",
+            "obligations": ["queue.bound@1"],
+            "body": {
+                "source": "(declare-const x Int)(define-fun g () Bool (> (+ x 1) x))\n"
+                "(assert (! (not g) :named negated_property))\n(check-sat)\n",
+                "stated_property": "for every Int x, x + 1 > x",
+                "model_of": [],
+            },
+            "depends": [DIGEST],
+        }
+    )
+    result = execute.run_z3(check, timeout=120)
+    assert result["status"] == "validated", result
+
+
+def test_a_package_named_like_a_standard_library_module_is_not_traced_in_docker(queue_repo):
+    shadow = queue_repo.parent / "stdlib-named"
+    subprocess.run(["cp", "-R", str(queue_repo), str(shadow)], check=True)
+    (shadow / "src" / "queue").mkdir()
+    (shadow / "src" / "queue" / "__init__.py").write_text(QUEUE.replace("WaitingQueue", "Queue"))
+    git(shadow, "add", ".")
+    git(shadow, "commit", "-q", "-m", "a package named queue")
+    revision = image.resolve_revision(shadow, "HEAD")
+    image_id = execute.prepare_image(shadow, "HEAD")
+    doc = {
+        "entry_point": "queue.Queue",
+        "steps": [
+            _step(
+                "construct",
+                "mk",
+                {"kind": "returns", "value": None},
+                target="queue.Queue",
+                args=[3],
+            )
+        ],
+    }
+    fields = execute.run_trace(shadow, revision, image_id, trace_check(doc), timeout=120)
+    assert fields["outcome"] is RunOutcome.FAILED
+    assert fields["observations"][0].observed.exception == "PermissionError"

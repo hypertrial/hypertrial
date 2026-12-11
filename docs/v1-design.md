@@ -72,14 +72,16 @@ Check rules:
 - One trace can yield different outcomes for different obligations.
 - A supported bug requires a second, separate Discriminator that reproduces the behavior or evaluates a concrete witness. Only corroborated mismatches against the approved CAS are bugs.
 - Passing results count only within their coverage. Conflicting evidence is preserved.
-- A z3 script asserts exactly one negated property, named `negated_property`. Unsat validates it only when the same script without that assertion is satisfiable; otherwise the result is rejected as vacuous.
-- A Lean statement must state the obligation and may not be a trivial truth. The engine audits an approved statement before any run.
+- A z3 script asserts exactly one negated property, written `(assert (! (not P) :named negated_property))`, where P reaches a declared constant or function directly or through define-fun bodies. Unsat validates it only when the premises alone are satisfiable and the premises with P asserted are satisfiable; otherwise the result is rejected as vacuous.
+- A Lean statement must state the obligation and may not be a trivial truth: one with no binders that names no constant the approved source declares is refused. The engine audits an approved statement before any run. Whether a statement states the obligation rests on the Discriminator, and each proof run records that limit.
 - A proof-evidence obligation is established only by a validated proof and a passing trace that calls into the code its model stands for. A refuted proof is a bug only when a trace reproduces its counterexample; otherwise it is a model result with a gap.
 - A supported finding needs two separate Discriminator confirmations, each judging that the observed steps exercise the obligation. The engine checks that each named step is a matched step tagged to it.
 - An obligation that two rounds have tried without a settling result gets a gap. A gap verdict on one check gaps only obligations that no other qualified check tests.
-- A FAS refinement cannot change an obligation with a corroborated finding. Findings do not carry over to a changed obligation in v1.
+- A refinement of the same CAS keeps an obligation with a corroborated finding as it was; the change is refused and the FAS stays unqualified with the reason. A CAS amendment may replace such an obligation: its finding is marked stale and the report shows it as stale, never dropped.
 - A batch that includes a proof obligation needs both the z3 and the Lean images ready before its round is used, so a missing image holds the audit without spending a round. This is deliberately stricter than a batch that needs only one checker.
-- Expected exceptions are named by their module-qualified class, bare for builtins. The harness allows only names whose defining module is inside the allowed packages.
+- Expected exceptions are named by their module-qualified class, bare for builtins. The harness allows only names whose defining module is inside the allowed packages, and a package's modules must come from its own directory under a target root. A package named like a standard library module is not traced.
+- A call whose returned value JSON cannot carry is not comparable: the step is left unattempted, so the obligation stays open rather than being judged. A construct step still matches on its summary.
+- A trace tests a model only when it constructs an object from the module the model's model_of names.
 
 ## Records
 
@@ -109,7 +111,9 @@ Every record names the digests of the records it depends on. When an input chang
 - The engine checks every step's returned status against a transition table, and entering FAS derivation or publication needs the recorded decision it rests on (CAS approval, review complete). A refused return holds the audit.
 - Agent prompts put the role and the data rule in the system text. The task and one delimited block of untrusted material (artifact, sources, notes) go in the user message. A Discriminator is given only the artifact and its sources.
 - Trust limit: audited code runs in the same process as the trace harness, so a target that deliberately forges its results is out of scope for v1. Every trace run records this limit.
-- Publishing journals the decision first, then stores the published report, head and status, and writes the export files last. A commit that stopped before its files were written is committed again with the same token, which rewrites them.
+- Publishing journals the decision first, then writes the export files, then stores the published report, head and status. A head that names a published report therefore always has its files. A commit that stopped before the head moved is committed again with the same token.
+- The chat reads the sources of the claims its message names, and nothing else. An empty reply is answered with a plain sentence, and both turns are stored or neither is.
+- The repository tree lists the root and the children of each root directory, not the whole tree.
 - Every settled model answer is stored and journaled. A resumed step replays journaled answers instead of paying again, and a call is retried only when provably unbilled.
 
 ## Review, export, chat and re-audit

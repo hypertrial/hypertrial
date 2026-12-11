@@ -149,8 +149,16 @@ def packages(tmp_path_factory):
     for name, source in ESCAPE.items():
         (escape / name).write_text(source, encoding="utf-8")
     sys.path.insert(0, str(root))
+    previous = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = str(
+        root
+    )  # the harness reads the roots of the packages it may judge from here
     yield root
     sys.path.remove(str(root))
+    if previous is None:
+        os.environ.pop("PYTHONPATH", None)
+    else:
+        os.environ["PYTHONPATH"] = previous
     for name in list(sys.modules):
         if name.startswith("harness_"):
             del sys.modules[name]
@@ -368,22 +376,16 @@ def test_a_large_or_non_json_value_is_summarised_not_dropped(packages):
             _call("me", "mk", "me", _returns(None)),
         ],
     }
-    steps = observed_by_step(run_in_process(doc))
+    result = run_in_process(doc)
+    steps = observed_by_step(result)
     big = steps["big"]["observed"]["returned"]
     assert big["type"] == "list" and len(big["repr"]) <= trace_harness.MAX_VALUE
-    assert steps["odd"]["observed"] == {
-        "returned": {"repr": "{1, 2}", "type": "set"},
-        "sha256": None,
-    }
-    assert steps["nan"]["observed"] == {
-        "returned": {"repr": "nan", "type": "float"},
-        "sha256": None,
-    }
+    # A value JSON cannot carry is not comparable with a value expectation: the step is unattempted, never judged.
+    reasons = {item["step"]: item["reason"] for item in result["unattempted"]}
+    assert "not comparable" in reasons["odd"] and "not comparable" in reasons["nan"]
+    assert "odd" not in steps and "nan" not in steps
     assert steps["pair"]["observed"]["returned"] == [1, "two"] and steps["pair"]["matched"]
-    assert steps["me"]["observed"] == {
-        "returned": {"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"},
-        "sha256": None,
-    }
+    assert "not comparable" in reasons["me"] and "me" not in steps
 
 
 def test_target_output_cannot_corrupt_the_document(packages):
@@ -656,3 +658,15 @@ def test_a_target_that_swallows_the_step_timeout_cannot_hold_the_harness(package
         timeout=60,
     )
     assert finished.returncode != 0 or '"outcome":"error"' in finished.stdout
+
+
+def test_a_standard_library_module_named_like_an_allowed_package_is_refused(packages):
+    doc = {
+        "allow": ["json"],
+        "steps": [
+            _construct("mk", "json.JSONDecoder", _returns({"repr": "x", "type": "JSONDecoder"}))
+        ],
+    }
+    steps = observed_by_step(run_in_process(doc))
+    assert steps["mk"]["observed"]["raised"] == "PermissionError"
+    assert steps["mk"]["matched"] is False

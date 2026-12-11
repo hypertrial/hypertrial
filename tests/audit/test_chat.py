@@ -132,3 +132,26 @@ def test_the_history_is_the_thread_in_order(repo, tmp_path):
         ("assistant", "Second."),
     ]
     assert store.get(store.head().report, Report).state.value == "draft"  # the chat changes nothing
+
+
+def test_an_empty_reply_is_said_plainly_and_both_turns_are_kept(repo, tmp_path):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+
+    reply = ask(store, FakeBackend({"chat.answer": {"reply": "   "}}), "anything?")
+
+    assert reply["reply"] == chat.EMPTY_REPLY
+    assert [(turn["role"], turn["text"]) for turn in chat.history(store)] == [
+        ("human", "anything?"),
+        ("assistant", chat.EMPTY_REPLY),
+    ]
+
+
+def test_a_message_that_names_no_claim_reads_no_package_source(repo, tmp_path):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    backend = FakeBackend({"chat.answer": {"reply": "Nothing to cite."}})
+
+    ask(store, backend, "How is the report looking?")
+
+    assert "src/waiting_queue/__init__.py" not in backend.calls[-1].prompt

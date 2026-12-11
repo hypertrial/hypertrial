@@ -511,6 +511,9 @@ class Observed(Record):
     observation: Ident
     expected: Outcome  # the outcome the step's expectation names
     observed: Outcome
+    sha256: Text | None = (
+        None  # the digest of the full canonical returned value, when JSON carries it
+    )
     matched: bool
 
 

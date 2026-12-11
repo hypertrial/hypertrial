@@ -319,22 +319,30 @@ def _refs(repo, namespace):
     ]
 
 
+def _tree_level(repo, commit, path=None):
+    """One level of a tree: the root's entries, or a directory's children, as (path, kind)."""
+    rows = git(repo, "ls-tree", "-z", commit, *([path + "/"] if path else [])).split("\0")
+    entries = []
+    for row in filter(None, rows):
+        meta, name = row.split("\t", 1)
+        entries.append((name, "dir" if meta.split()[1] == "tree" else "file"))
+    return entries
+
+
 def repo_tree(repo, revision):
-    """The top two levels of the tree at a revision, read from its commit, for the scope picker. Never the working tree."""
+    """The top two levels of the tree at a revision, read from its commit, for the scope picker. Never the working tree.
+    Each level is listed on its own, and the second level stops once the listing is at its limit."""
     if revision.startswith("-"):
         raise ValueError("Invalid revision")
     try:
         commit = git(repo, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
-        names = git(repo, "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
+        root = _tree_level(repo, commit)
+        kinds = dict(root)
+        for name, kind in sorted(root):
+            if kind == "dir" and len(kinds) < _TREE_LIMIT:
+                kinds.update(_tree_level(repo, commit, name))
     except RuntimeError as exc:
         raise ValueError("Not a readable Git repository with that revision") from exc
-    kinds = {}
-    for name in filter(None, names):
-        parts = name.split("/")
-        if len(parts) <= 2:
-            kinds[name] = "file"
-        for depth in range(1, min(len(parts) - 1, 2) + 1):
-            kinds["/".join(parts[:depth])] = "dir"
     entries = [{"path": path, "kind": kind} for path, kind in sorted(kinds.items())[:_TREE_LIMIT]]
     return {"commit": commit, "entries": entries}
 
@@ -734,8 +742,9 @@ class Bridge:
         if head.report is not None:
             record = store.get(head.report, Report)
             report = {"digest": head.report, "state": str(record.state)}
-            if record.state is ReportState.PUBLISHED:
-                report["htmlPath"] = str(export.html_path(state, audit.id))
+            page = export.html_path(state, audit.id)
+            if record.state is ReportState.PUBLISHED and page.exists():
+                report["htmlPath"] = str(page)
         prior = None
         if audit.prior is not None:
             prior_store = Store.open(state, audit.prior)

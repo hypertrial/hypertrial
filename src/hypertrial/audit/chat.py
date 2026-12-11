@@ -14,7 +14,6 @@ from . import cas, engine
 from .agents import AgentStop, Backend
 from .cas import Wire
 from .human import citable
-from .ivl import _material
 from .ledger import ref_of
 from .records import (
     DIGEST,
@@ -33,6 +32,9 @@ from .store import Store
 
 TURNS = 10  # the most recent turns the answer is given
 MENTIONS = 8  # the claims whose sources a message may bring in
+EMPTY_REPLY = (
+    "I have no answer to that yet."  # a reply with no text is said plainly, not stored as nothing
+)
 CHAT_TASK = "chat.answer"
 CHAT_SCHEMA = {
     "type": "object",
@@ -123,7 +125,7 @@ def _index(ctx: engine.Context) -> dict:
 
 
 def _mentioned(ctx: engine.Context, message: str) -> list[Claim]:
-    """The claims the message names by ID, or whose obligation it names by ref: their sources are read, bounded."""
+    """The claims the message names by ID: their sources are read, bounded."""
     head = ctx.head()
     if head.cas is None:
         return []
@@ -134,6 +136,14 @@ def _mentioned(ctx: engine.Context, message: str) -> list[Claim]:
         if claim.id.lower() in lowered:
             mentioned.append(claim)
     return mentioned[:MENTIONS]
+
+
+def _sources(ctx: engine.Context, claims: list[Claim]):
+    """The sources the mentioned claims cite, and nothing else: a message reads what it names, not the whole scope."""
+    cited = dict.fromkeys(
+        (source.path, source.lines) for claim in claims for source in claim.sources
+    )
+    return [ctx.source(path, lines) for path, lines in cited]
 
 
 def _link(store: Store, raw: ChatLinkOut) -> ChatLink | None:
@@ -208,13 +218,13 @@ def send(
                 CHAT_TASK,
                 artifact=artifact,
                 schema=CHAT_SCHEMA,
-                sources=_material(ctx, _mentioned(ctx, message)),
+                sources=_sources(ctx, _mentioned(ctx, message)),
                 parse=ChatOut.model_validate,
             )
         except AgentStop as exc:
             raise Refused("conflict", exc.reason) from exc
         links = [kept for raw in answer.links if (kept := _link(store, raw)) is not None]
-        reply = answer.reply
+        reply = answer.reply.strip() or EMPTY_REPLY
         base, edits = None, []
         if answer.edits:
             try:
@@ -229,20 +239,19 @@ def send(
                 reply += f"\n\n(The proposed CAS edits are not valid, so they are not offered: {cas.reason(exc)})"
             else:
                 base, edits = head.cas, answer.edits
+        named = [link.digest for link in links] + ([base] if base else [])
+        # Both turns are validated before either is stored, so a refusal never leaves the question without its answer.
+        assistant_turn = ChatTurn(
+            role="assistant",
+            text=reply,
+            links=links,
+            proposed_base=base,
+            proposed_edits=edits,
+            depends=list(dict.fromkeys(named)),
+        )
         human = store.put(ChatTurn(role="human", text=message))
         store.record_event("chat", human, "human")
-        named = [link.digest for link in links] + ([base] if base else [])
-        depends = list(dict.fromkeys(named))
-        assistant = store.put(
-            ChatTurn(
-                role="assistant",
-                text=reply,
-                links=links,
-                proposed_base=base,
-                proposed_edits=edits,
-                depends=depends,
-            )
-        )
+        assistant = store.put(assistant_turn)
         store.record_event("chat", assistant, "assistant")
     return _reply(store.get(assistant, ChatTurn))
 

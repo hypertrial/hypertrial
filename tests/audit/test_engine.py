@@ -636,10 +636,11 @@ def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_d
         eng._gate(AuditStatus.DERIVING_FAS).reason == "Cannot derive FAS: the CAS version is stale"
     )
     monkeypatch.undo()
+    unapproved = eng._gate(AuditStatus.DERIVING_FAS)
+    assert unapproved.reason.startswith("Cannot derive FAS: the CAS approval is not recorded")
     assert (
-        eng._gate(AuditStatus.DERIVING_FAS).reason
-        == "Cannot derive FAS: the CAS approval is not recorded"
-    )
+        unapproved.action == "edit_specification"
+    )  # resuming would hold again; the CAS review approves it
     subject = {"auditId": store.path.name, "digest": qualified}
     with decision_store.locked(store.path.parent.parent):
         decision_store.append(

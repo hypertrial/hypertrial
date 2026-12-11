@@ -15,6 +15,7 @@ from hypertrial.audit.records import (
     Report,
     ReportState,
 )
+from hypertrial.audit.store import Store
 from hypertrial.bridge import Bridge
 
 SUMMARY_KEYS = {
@@ -75,7 +76,14 @@ def test_completing_the_review_publishes_the_draft_and_exports_it(repo, tmp_path
     }
 
 
-def test_a_commit_that_stops_before_its_files_are_written_writes_them_on_the_next_commit(
+def _stop_at(monkeypatch, owner, name):
+    def interrupted(*args, **kwargs):
+        raise OSError(f"stopped in {name}")
+
+    monkeypatch.setattr(owner, name, interrupted)
+
+
+def test_a_publish_that_stops_while_exporting_leaves_the_head_unpublished_and_commits_again(
     repo, tmp_path, monkeypatch
 ):
     root, revision = repo
@@ -83,25 +91,41 @@ def test_a_commit_that_stops_before_its_files_are_written_writes_them_on_the_nex
     state = state_of(store)
     draft = store.head().report
     token, _, _ = human.prepare_decision(state, store, "review.complete", draft)
-    export_write = human.export.write
+    _stop_at(monkeypatch, human.export, "write")
 
-    def interrupted(*args, **kwargs):
-        raise OSError("the disk filled up while exporting")
-
-    monkeypatch.setattr(human.export, "write", interrupted)
     with pytest.raises(OSError):
         human.commit_decision(state, token, "review-1")
-    head = store.head()
-    audit_id = store.get(head.audit, Audit).id
-    assert store.get(head.audit, Audit).status is AuditStatus.PUBLISHED
-    folder = state / "reports" / audit_id
-    assert not (folder / "report.json").exists()
+    audit_id = store.get(store.head().audit, Audit).id
+    assert store.get(store.head().audit, Audit).status is AuditStatus.AWAITING_REVIEW
+    assert store.head().report == draft
+    assert not (state / "reports" / audit_id / "report.json").exists()
 
-    monkeypatch.setattr(human.export, "write", export_write)
+    monkeypatch.undo()
     assert human.commit_decision(state, token, "review-1") == audit_id
+    assert store.get(store.head().audit, Audit).status is AuditStatus.PUBLISHED
+    assert (state / "reports" / audit_id / "report.json").exists()
 
-    assert (folder / "report.json").exists() and (folder / "report.html").exists()
-    assert store.head().report == head.report
+
+def test_a_publish_killed_after_its_files_are_written_commits_again_without_a_second_publish(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    state = state_of(store)
+    draft = store.head().report
+    token, _, _ = human.prepare_decision(state, store, "review.complete", draft)
+    _stop_at(monkeypatch, Store, "set_head")
+
+    with pytest.raises(OSError):
+        human.commit_decision(state, token, "review-1")
+    audit_id = store.get(store.head().audit, Audit).id
+    assert store.get(store.head().audit, Audit).status is AuditStatus.AWAITING_REVIEW
+    assert (state / "reports" / audit_id / "report.json").exists()
+
+    monkeypatch.undo()
+    assert human.commit_decision(state, token, "review-1") == audit_id
+    head = store.head()
+    assert store.get(head.audit, Audit).status is AuditStatus.PUBLISHED
     assert store.get(head.report, Report).frozen_digest == draft
 
 
@@ -174,3 +198,17 @@ def test_the_publish_gate_accepts_only_a_published_report_whose_review_is_record
             return False
 
     assert engine.publish_refusal(store, NoReview()) == "Cannot publish: the review is not complete"
+
+
+def test_the_html_path_is_reported_only_while_the_page_exists(repo, tmp_path):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    state = state_of(store)
+    token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)
+    audit_id = human.commit_decision(state, token, "review-1")
+    page = state / "reports" / audit_id / "report.html"
+    assert Bridge(state).call("audit.get", {"auditId": audit_id})["report"]["htmlPath"] == str(page)
+
+    page.unlink()
+
+    assert "htmlPath" not in Bridge(state).call("audit.get", {"auditId": audit_id})["report"]

@@ -248,7 +248,7 @@ def _z3_check(source: str) -> Check:
     )
 
 
-NAMED_NEGATION = "(assert (! true :named negated_property))"
+NAMED_NEGATION = "(declare-const x Int)(assert (! (not (> x 0)) :named negated_property))"
 NEGATION = (
     "(declare-const x Int)(assert (! (not (> (+ x 1) x)) :named negated_property))(check-sat)"
 )
@@ -266,7 +266,9 @@ def z3_solver(monkeypatch):
         if "negated_property" in script:
             out = seen.get("out", b"")
         else:  # the premises alone, run without the negated property
-            out = seen.get("premises", b"sat\n")
+            out = seen.get(
+                "premises", b"sat\nsat\n"
+            )  # the premises, then the property asserted positively
         return 0, {"code": b"0\n", "out": out, "err": b""}
 
     monkeypatch.setattr(execute, "z3_image", lambda: "sha256:" + "c" * 64)
@@ -550,3 +552,31 @@ def test_prepare_image_builds_the_pinned_commit_and_returns_its_id(monkeypatch, 
 def test_structurally_wrong_documents_are_value_errors_not_crashes(text):
     with pytest.raises(ValueError):
         execute.parse_output(text, trace_body())
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "(declare-const x Int)(check-sat)(assert (! false :named negated_property))",
+        "(declare-const x Int)(check-sat)(assert (! (not true) :named negated_property))",
+        "(declare-const x Int)(define-fun t () Bool true)(check-sat)"
+        "(assert (! (not t) :named negated_property))",
+        "(check-sat)(assert (! (not (> 1 0)) :named negated_property))",
+    ],
+)
+def test_a_negated_property_that_states_nothing_about_a_declared_symbol_is_refused(script):
+    with pytest.raises(ValueError):
+        execute.check_script(script)
+
+
+def test_a_property_that_contradicts_its_premises_is_rejected_as_vacuous(z3_solver):
+    z3_solver["out"] = b"unsat\n"
+    z3_solver["premises"] = b"sat\nunsat\n"
+    result = execute.run_z3(_z3_check(NEGATION), timeout=30)
+    assert result["status"] == "rejected"
+    assert "contradicts its premises" in result["detail"]
+
+
+def test_a_trace_run_records_that_the_target_shares_the_harness_process():
+    fields = execute.parse_output(document([OK_MK, OK_D, OK_E]), trace_body())
+    assert execute._SAME_PROCESS in fields["limits"]

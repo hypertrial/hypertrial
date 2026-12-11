@@ -112,3 +112,21 @@ def test_a_valid_edit_returns_the_new_version():
     out = apply_edits(content(), edits([{"op": "add_claim", "claim": good}]), CITABLE)
 
     assert [record.id for record in out.claims] == ["c1", "c2", "c3", "c4"]
+
+
+def test_coverage_cannot_map_a_claim_id_that_does_not_exist():
+    with pytest.raises(ValueError, match="do not exist"):
+        apply_edits(
+            content(),
+            edits(
+                [
+                    {
+                        "op": "set_coverage",
+                        "path": "src/queue.py",
+                        "status": "mapped",
+                        "claimIds": ["c99"],
+                    }
+                ]
+            ),
+            CITABLE,
+        )

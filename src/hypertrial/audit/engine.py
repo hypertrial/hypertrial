@@ -720,7 +720,10 @@ class Engine:
             if head.cas in self.store.stale():
                 return Hold("Cannot derive FAS: the CAS version is stale")
             if not self._approvals.has_approval("cas.approval", head.cas):
-                return Hold("Cannot derive FAS: the CAS approval is not recorded")
+                return Hold(
+                    "Cannot derive FAS: the CAS approval is not recorded, so the CAS must be approved again in its review",
+                    HoldAction.EDIT_SPECIFICATION,
+                )
         if status is AuditStatus.VERIFYING:
             if head.fas is None:
                 return Hold("Cannot verify: there is no FAS")

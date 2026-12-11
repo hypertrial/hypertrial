@@ -807,9 +807,23 @@ def derive_fas(ctx: Context) -> Status | Hold:
         if fas is not None
         else frozenset()
     )
+    same_cas = fas is not None and fas.cas == head.approved_cas
     records, merges, reasons, problems = _obligations(
-        answer, content, digests, previous, fas, settled
+        answer, content, digests, previous, fas, settled if same_cas else frozenset()
     )
+    if same_cas and settled:
+        # A refinement of the same CAS keeps each settled obligation as it was, so its finding is not dropped.
+        kept = {obligation.id: obligation for obligation in previous if obligation.id in settled}
+        ids = {record.id for record in records}
+        records = [kept.get(record.id, record) for record in records] + [
+            obligation for oid, obligation in kept.items() if oid not in ids
+        ]
+        merges = {key: into for key, into in merges.items() if _id_of(key) not in settled}
+    elif settled and fas is not None:
+        # An amendment changed the CAS: a settled obligation it replaces leaves its finding stale, shown as such.
+        for digest, obligation in zip(fas.obligations, previous, strict=True):
+            if obligation.id in settled and not any(record is obligation for record in records):
+                ctx.mark_stale(digest)
     version = 1 if fas is None else fas.version + 1
     versions = _versions(fas, records)
     if problems:

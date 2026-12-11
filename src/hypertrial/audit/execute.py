@@ -9,6 +9,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from . import trace_harness
 from .records import (
     Check,
     CheckKind,
+    Construct,
     Controls,
     Observation,
     Observed,
@@ -157,6 +159,14 @@ def parse_output(text: str, body: TraceBody) -> dict:
         if item["observation"] != step.expect.observation or not isinstance(item["matched"], bool):
             raise ValueError(f"observation for step {step.id} disagrees with its expectation")
         observed, comparable = _observed(item["observed"])
+        if (
+            isinstance(observed, Returns)
+            and comparable["sha256"] is None
+            and not isinstance(step, Construct)
+        ):
+            raise ValueError(
+                f"step {step.id} returned a value with no digest, which is not comparable"
+            )
         # The trusted comparator decides the match; the harness's own flag must agree with it.
         matched = trace_harness.matches(_expected(step.expect.outcome), comparable)
         if item["matched"] != matched:
@@ -168,6 +178,7 @@ def parse_output(text: str, body: TraceBody) -> dict:
                 observation=step.expect.observation,
                 expected=step.expect.outcome,
                 observed=observed,
+                sha256=comparable.get("sha256"),
                 matched=matched,
             )
         )
@@ -398,6 +409,47 @@ def _names_negation(words: list[str]) -> bool:
     )
 
 
+_NEGATED = re.compile(
+    r"\(\s*assert\s+\(!\s*\(not(?P<body>.*)\)\s*:named\s+negated_property\s*\)\s*\)\Z", re.DOTALL
+)
+
+
+def _negated_property(assertion: str) -> str | None:
+    """The property P of an assertion written (assert (! (not P) :named negated_property)), or None when it is not."""
+    match = _NEGATED.match(assertion.strip())
+    if match is None:
+        return None
+    depth = 0
+    for text, _, _ in _tokens(match.group("body")):
+        depth += {"(": 1, ")": -1}.get(text, 0)
+        if depth < 0:
+            return None
+    return match.group("body") if depth == 0 else None
+
+
+def _constants_reached(words: list[str], commands: list[tuple[list[str], int, int]]) -> set[str]:
+    """The declared constants and functions a property reaches, directly or through define-fun bodies."""
+    declared: set[str] = set()
+    definitions: dict[str, list[str]] = {}
+    for command, _, _ in commands:
+        if len(command) > 1 and command[0] in ("declare-const", "declare-fun"):
+            declared.add(command[1])
+        elif len(command) > 1 and command[0] == "define-fun":
+            definitions[command[1]] = command[2:]
+    reached: set[str] = set()
+    seen: set[str] = set()
+    pending = list(words)
+    while pending:
+        word = pending.pop()
+        if word in seen:
+            continue
+        seen.add(word)
+        if word in declared:
+            reached.add(word)
+        pending.extend(definitions.get(word, []))
+    return reached
+
+
 def check_script(script: str) -> tuple[int, int]:
     """Refuse an SMT-LIB script unless every top-level command is on the allow-list, it has exactly one check-sat, and
     it asserts its negated property exactly once as (! ... :named negated_property).
@@ -452,7 +504,17 @@ def check_script(script: str) -> tuple[int, int]:
         raise ValueError(
             "a z3 check asserts its negated property exactly once, as (! ... :named negated_property)"
         )
-    return negations[0]
+    begin, finish = negations[0]
+    prop = _negated_property(script[begin:finish])
+    if prop is None:
+        raise ValueError(
+            "the negated property must be written (assert (! (not P) :named negated_property))"
+        )
+    if not _constants_reached([text for text, _, _ in _tokens(prop)], commands):
+        raise ValueError(
+            "the negated property names no declared constant or function, so it says nothing about the code"
+        )
+    return begin, finish
 
 
 def _z3_result(
@@ -515,11 +577,15 @@ def run_z3(check: Check, *, timeout: int) -> dict:
     verdict = lines[0].strip() if lines else ""
     if verdict == "unsat":
         premises = body.source[:begin] + body.source[finish:]
+        # The premises, then the property asserted positively: sat for both, or the proof is vacuous or unknown.
+        positive = (
+            premises + f"\n(assert {_negated_property(body.source[begin:finish])})\n(check-sat)\n"
+        )
         try:
             _, premise_files = proof_checker.run_step(
                 image_id,
                 argv,
-                {"check.smt2": premises.encode()},
+                {"check.smt2": positive.encode()},
                 {},
                 time.monotonic() + timeout,
             )
@@ -527,15 +593,22 @@ def run_z3(check: Check, *, timeout: int) -> dict:
             return _z3_result("incomplete", str(exc), image_id=image_id)
         premise_lines = premise_files["out"].decode("utf-8", "replace").splitlines()
         premise_verdict = premise_lines[0].strip() if premise_lines else ""
-        if premise_verdict == "sat":
-            return _z3_result(
-                "validated", "z3 proved the negation unsatisfiable", image_id=image_id
-            )
+        positive_verdict = premise_lines[1].strip() if len(premise_lines) > 1 else ""
         if premise_verdict == "unsat":
             return _z3_result(
                 "rejected",
                 "the premises are unsatisfiable, so the proof is vacuous",
                 image_id=image_id,
+            )
+        if premise_verdict == "sat" and positive_verdict == "unsat":
+            return _z3_result(
+                "rejected",
+                "the property contradicts its premises, so the proof is vacuous",
+                image_id=image_id,
+            )
+        if premise_verdict == "sat" and positive_verdict == "sat":
+            return _z3_result(
+                "validated", "z3 proved the negation unsatisfiable", image_id=image_id
             )
         return _z3_result(
             "incomplete", "z3 could not show the premises satisfiable", image_id=image_id

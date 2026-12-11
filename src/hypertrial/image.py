@@ -121,6 +121,8 @@ def committed_dockerfile(repo: Path, rev: str) -> bytes:
 
 def resolve_revision(repo: Path, revision: str | None = None) -> str:
     """The full commit ID that `revision` (default HEAD) names."""
+    if revision is not None and revision.startswith("-"):
+        raise ValueError("Invalid revision")  # a leading dash would be read by git as an option
     return gitio.verify_revision(
         repo, git(repo, "rev-parse", "--verify", (revision or "HEAD") + "^{commit}")
     )

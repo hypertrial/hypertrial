@@ -332,6 +332,11 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
                 raise ValueError(
                     f"coverage names {edit.path}, which is not in the pinned inventory"
                 )
+            unknown = [cid for cid in edit.claim_ids if cid not in {claim.id for claim in claims}]
+            if unknown:
+                raise ValueError(
+                    f"coverage of {edit.path} names claims that do not exist: {', '.join(unknown)}"
+                )
             in_scope = edit.path in citable.in_scope
             if in_scope and edit.status is CoverageStatus.OUT_OF_SCOPE:
                 raise ValueError(f"{edit.path} is in scope, so its coverage cannot be out of scope")

@@ -37,18 +37,6 @@ def expecting_steps(check: Check, ref: str) -> list[str]:
     return [step.id for step in check.body.steps if ref in step.expect.obligations]
 
 
-def covers(run: RunRecord, check: Check, ref: str) -> bool:
-    """Whether a run settles an obligation: a proof that validated or refuted it, a trace mismatch on a step that expects
-    it, or every step that expects it observed."""
-    if run.proof is not None:
-        return run.proof.status in (ProofStatus.VALIDATED, ProofStatus.REFUTED)
-    expected = expecting_steps(check, ref)
-    observed = {item.step: item for item in run.observations}
-    if any(step in observed and not observed[step].matched for step in expected):
-        return True
-    return set(expected) <= set(observed)
-
-
 def passes(run: RunRecord, check: Check, ref: str) -> bool:
     """Whether a run passes an obligation: a validated proof of it, or a trace in which every step that expects it ran and
     matched. A run can pass one obligation and fail another, so passing is judged per obligation."""
@@ -64,12 +52,12 @@ def validated(run: RunRecord) -> bool:
     return run.proof is not None and run.proof.status is ProofStatus.VALIDATED
 
 
-def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str]]:
+def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str, str | None]]:
     """The obligation's steps that did not match, as (observation ID, observed outcome): what a reproduction must match
     again, the same observation with the same observed value."""
     steps = set(expecting_steps(check, ref))
     return frozenset(
-        (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode())
+        (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode(), item.sha256)
         for item in run.observations
         if item.step in steps and not item.matched
     )

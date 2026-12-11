@@ -12,6 +12,7 @@ round replays its answers and stores the same records.
 
 import hashlib
 import re
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +68,7 @@ UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap 
 TRACE_SECONDS = 600
 PROOF_SECONDS = 120  # the Lean checker accepts 1 to 120 seconds
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
+STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
 NO_MODEL_LIMIT = "the proof has no model-to-code evidence, so it is a model result"
 
 
@@ -307,13 +309,33 @@ def _claims(ctx: Context, obligations: Sequence[Obligation]) -> list[Claim]:
     return [ctx.get(digest, Claim) for obligation in obligations for digest in obligation.depends]
 
 
-_TRIVIAL = r"\btheorem\s+{name}\s*:\s*\(?\s*(?:True|\u22a4)\s*\)?\s*(?::=|by\b|$)"
+def _top_level_colon(head: str) -> int | None:
+    depth = 0
+    for index, char in enumerate(head):
+        depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(char, 0)
+        if char == ":" and depth == 0:
+            return index
+    return None
 
 
 def _trivial(body: ProofBody) -> bool:
-    """Whether a Lean statement is literally True: it proves nothing about the obligation. Only that is detected here."""
-    pattern = _TRIVIAL.format(name=re.escape(body.theorem or ""))
-    return re.search(pattern, body.stated_property, re.MULTILINE) is not None
+    """Whether a Lean statement states nothing about the code: it has no binders and names no constant the approved
+    source declares, so it is literally True or a truth about no code. Cheap and partial: whether the statement is the
+    obligation rests on the Discriminator."""
+    text = body.stated_property
+    match = re.search(
+        rf"\btheorem\s+{re.escape(body.theorem or '')}\b(?P<head>.*?)(?::=|\bby\b)", text, re.DOTALL
+    )
+    colon = None if match is None else _top_level_colon(match.group("head"))
+    if match is None or colon is None:
+        return False
+    head = match.group("head")
+    if head[:colon].strip():
+        return False
+    declared = set(
+        re.findall(r"\b(?:def|abbrev|structure|inductive|opaque|class)\s+([\w.']+)", text)
+    )
+    return not set(re.findall(r"[A-Za-z_][\w.']*", head[colon + 1 :])) & declared
 
 
 def _packages(inventory: Inventory) -> set[str]:
@@ -398,6 +420,8 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     top = body.entry_point.partition(".")[0]
     if top not in packages:
         return f"the entry point {body.entry_point} is outside the target's packages"
+    if top in sys.stdlib_module_names:
+        return f"the package name {top} collides with a standard library module; v1 cannot trace it"
     for step in body.steps:
         if isinstance(step, Construct) and step.target.partition(".")[0] != top:
             return f"step {step.id} builds {step.target}, outside the entry point's package {top}"
@@ -511,7 +535,7 @@ def _run_record(ctx: Context, digest: str, check: Check, fields: dict) -> RunRec
     if not isinstance(body, ProofBody):
         raise ValueError("a proof run needs a proof check")
     status = ProofStatus(fields["status"])
-    limits = [PROOF_LIMIT, *([] if body.model_of else [NO_MODEL_LIMIT])]
+    limits = [PROOF_LIMIT, STATEMENT_LIMIT, *([] if body.model_of else [NO_MODEL_LIMIT])]
     return RunRecord(
         check=digest,
         revision=ctx.audit.revision,
@@ -656,7 +680,11 @@ def _finding(
             Critique(agent="engine", verdict=CritiqueVerdict.REJECTED, notes="; ".join(problems))
         )
     elif verdict is Verdict.CONTRADICTS:
-        primary = next(d for d in cited if _mismatched(known[d][0], known[d][1], ref))
+        mismatched = [d for d in cited if _mismatched(known[d][0], known[d][1], ref)]
+        # A trace mismatch is the bug; a refuted proof alone is a model result, so the trace is reproduced first.
+        primary = next(
+            (d for d in mismatched if known[d][1].kind is CheckKind.TRACE), mismatched[0]
+        )
         original, check = known[primary]
         again = _run_record(ctx, original.check, check, _execute(ctx, runner, check, image))
         reproduction = ctx.put(again)
@@ -831,6 +859,10 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         _proposal(ctx, batch_digests, [], "\n".join(problems))
         _unqualified_gaps(ctx, Ledger(ctx), batch)
         return _finished(ctx, fas.obligations)
+    # Every proposed checker must be ready before the check is qualified and run, whatever the batch's evidence standard.
+    missing = _checker_missing(runner, {check.kind for check in checks})
+    if missing is not None:
+        return Hold(missing, HoldAction.OPEN_SETTINGS)
 
     touched_refs = {ref for check in checks for ref in check.obligations}
     asked = [obligation for _, obligation in pending if ref_of(obligation) in touched_refs]

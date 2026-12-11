@@ -1,7 +1,7 @@
 """Trace harness: interprets one declarative trace against a Python package.
 
-Stdlib only, Python 3.10 or newer, one file. execute.py copies this file into the sandbox and runs it with the
-target's own interpreter, so it must not import hypertrial. The trace is data: `construct` binds an object from a
+Stdlib only, one file. execute.py copies this file into the sandbox and runs it with the target's own interpreter,
+so it must not import hypertrial and must parse on every version the target may use (the test parses it as 3.10). The trace is data: `construct` binds an object from a
 dotted path under an allow-listed package, and `call` invokes a public method or reads a public attribute on a bound
 object. Each step's expectation is compared with what it returned or raised, and every step runs unless it depends on
 an object that never got built.
@@ -15,12 +15,14 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
     expect: {"observation": <id>, "obligations": [<ref>, ...] (ignored here),
              "outcome": {"kind": "returns", "value": <json>}
                                              | {"kind": "raises", "exception": <class name>}}
+A returned value JSON cannot carry is not comparable: a construct step still matches on its summary, but a call step
+with an expected value is left unattempted rather than judged.
 Output: one JSON document on stdout, with no trailing newline:
     {"observations": [{"step", "observation", "observed", "matched"}], "unattempted": [{"step", "reason"}],
      "outcome": "passed" | "failed" | "stopped" | "error", "interpreter": <version>}, plus "reason" when the outcome
      is "error".
-    observed: {"returned": <json or summary>, "sha256": <digest of the canonical value, or null>}
-              or {"raised": <fully qualified class name>, "message": <text>}
+    observed: {"returned": <json, or the summary of a large value>, "sha256": <digest of the full canonical value, or
+              null when JSON cannot carry it>} or {"raised": <fully qualified class name>, "message": <text>}
 Outcome: failed if any observation mismatched, else stopped if any step is unattempted, else passed. error means the
 trace was refused or the harness failed; no step then counts as attempted.
 """
@@ -219,6 +221,19 @@ def _inside(module: str | None, allowed: set[str]) -> bool:
     )
 
 
+def _from_target(module, package: str) -> None:
+    """Refuse a module of an allowed package that is not in the package's own directory under a target root. A
+    repository package named like a standard library module is shadowed by it, and the trace would judge the wrong code."""
+    roots = [*TARGET_PATHS, *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))]
+    path = os.path.abspath(getattr(module, "__file__", None) or "")
+    if not any(
+        path == os.path.join(root, package + ".py")
+        or path.startswith(os.path.join(root, package) + os.sep)
+        for root in map(os.path.abspath, roots)
+    ):
+        raise PermissionError(f"{package} is not the package in the target's source tree")
+
+
 def _resolve(target: str, allowed: set[str]):
     """The class or function at a dotted path under an allowed package. Imports happen here, inside the step.
 
@@ -229,12 +244,14 @@ def _resolve(target: str, allowed: set[str]):
     if parts[0] not in allowed:
         raise PermissionError(f"{target} is outside the allowed packages")
     obj = importlib.import_module(parts[0])
+    _from_target(obj, parts[0])
     for index in range(2, len(parts) + 1):
         name = parts[index - 1]
         if hasattr(obj, name):
             obj = getattr(obj, name)
         elif inspect.ismodule(obj):
             obj = importlib.import_module(".".join(parts[:index]))
+            _from_target(obj, parts[0])
         else:
             raise AttributeError(f"{'.'.join(parts[: index - 1])} has no attribute {name}")
         if inspect.ismodule(obj) and not _inside(obj.__name__, allowed):
@@ -317,6 +334,19 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                 )
             )
         expect = step["expect"]
+        if (
+            step["op"] == "call"
+            and expect["outcome"]["kind"] == "returns"
+            and "returned" in observed
+            and observed["sha256"] is None
+        ):
+            unattempted.append(
+                {
+                    "step": step["id"],
+                    "reason": "its returned value is not JSON, so it is not comparable",
+                }
+            )
+            continue
         observations.append(
             {
                 "step": step["id"],

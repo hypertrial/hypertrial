@@ -5,6 +5,7 @@ real agent would read them. The fake runner synthesises each trace's observation
 to replay with the defects a test seeds into it, using the same comparison the harness uses."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from builders import audit as make_audit
@@ -19,6 +20,7 @@ from hypertrial.audit.records import (
     CasVersion,
     Check,
     CheckKind,
+    CritiqueVerdict,
     Finding,
     FindingState,
     Gap,
@@ -34,6 +36,7 @@ from hypertrial.audit.records import (
     RunRecord,
     ToolIdentity,
     TraceBody,
+    Verdict,
 )
 from hypertrial.audit.store import Store
 
@@ -941,7 +944,6 @@ BOUND_LEAN = "theorem bound : 0 <= 1 := by decide"
 
 def test_the_real_lean_timeout_is_accepted_by_the_checker_the_loop_calls(monkeypatch):
     """The loop asks for PROOF_SECONDS; the checker accepts 1 to 120 seconds, so the call must not be refused."""
-    from types import SimpleNamespace
 
     from hypertrial import proof_checker
     from hypertrial.audit.records import Check
@@ -1116,3 +1118,180 @@ def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_
     )
 
     assert ivl._reproduces(first, check, second, REJECTS) is False
+
+
+def _findings_of(store):
+    """Every Finding record in the store, read through its digest names."""
+    found = []
+    for name in store._names():
+        try:
+            found.append(store.get(name, Finding))
+        except ValueError:
+            continue
+    return found
+
+
+def test_a_refuted_proof_with_a_passing_trace_is_a_model_result_with_a_gap(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def propose(material):
+        if material["artifact"]["obligation"]["ref"] != BOUND:
+            return finding_for(material)
+        runs = material["artifact"]["runs"]
+        refuted = next(run for run in runs if run["proof"] and run["proof"]["status"] == "refuted")
+        passing = next(run for run in runs if run["kind"] == "trace" and run["outcome"] == "passed")
+        return {
+            "verdict": "contradicts",
+            "runs": [refuted["digest"], passing["digest"]],
+            "cited": [],
+            "statement": "The bound is refuted.",
+        }
+
+    audit = drive(
+        store,
+        Answering(script(**{"checks.propose": [worked_round()], "findings.propose": propose})),
+        FakeRunner(z3="refuted"),
+    )
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert rows(store)[REJECTS].result is ResultKind.ESTABLISHED
+
+
+def test_a_gap_in_the_round_after_a_settled_proof_is_held_when_its_checker_is_missing(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "e"})
+    rounds = []
+
+    def propose(material):
+        rounds.append(material)
+        if len(rounds) == 1:
+            return (
+                worked_round()
+            )  # the checkers are built: BOUND settles, BACKLOG is left open by the stop
+        fake.missing.add("z3")  # the checker goes missing before the second round
+        return proposal({**Z3, "id": "backlog-z3", "obligations": [BACKLOG]})
+
+    audit = drive(store, Answering(script(**{"checks.propose": propose})), fake)
+
+    assert audit.status is AuditStatus.HELD and audit.hold_reason == Z3_MISSING
+    assert "backlog-z3" not in fake.z3_runs
+
+
+def test_a_confirmation_naming_a_step_that_does_not_test_the_obligation_is_rejected(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def confirm_untagged(material):
+        return {"verdict": "confirmed", "exercised": True, "steps": ["no-such-step"], "notes": ""}
+
+    drive(
+        store,
+        Answering(script(**{"findings.confirm": confirm_untagged})),
+        FakeRunner(),
+    )
+
+    rejected = [
+        critique
+        for finding in _findings_of(store)
+        if finding.verdict is Verdict.SUPPORTS
+        for critique in finding.critiques
+        if critique.verdict is CritiqueVerdict.REJECTED
+    ]
+    assert rejected and all("matched steps" in critique.notes for critique in rejected)
+
+
+def test_a_confirmation_that_says_the_steps_do_not_exercise_the_obligation_is_rejected(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def confirm_unexercised(material):
+        return {"verdict": "confirmed", "exercised": False, "steps": [], "notes": ""}
+
+    drive(store, Answering(script(**{"findings.confirm": confirm_unexercised})), FakeRunner())
+
+    notes = [
+        critique.notes
+        for finding in _findings_of(store)
+        if finding.verdict is Verdict.SUPPORTS
+        for critique in finding.critiques
+    ]
+    assert notes and all("do not exercise" in note for note in notes)
+
+
+def test_a_closed_lean_statement_that_names_no_declared_constant_is_refused_before_any_run(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    closed = _lean_check("theorem bound : 0 <= 1 := by decide")
+    fake = FakeRunner()
+
+    drive(store, Answering(script(**{"checks.propose": [proposal(WORKED, closed, TIE)]})), fake)
+
+    assert fake.lean_runs == []
+
+
+def test_a_lean_statement_about_a_declared_constant_is_not_refused_as_trivial():
+    declared = (
+        "def relay (n : Nat) : Nat := n\ntheorem first (n : Nat) : relay n = relay n := by sorry\n"
+    )
+    body = ProofBody.model_validate(_lean_check(declared)["body"] | {"theorem": "first"})
+    assert not ivl._trivial(body)
+    named = ProofBody.model_validate(
+        _lean_check("def relay (n : Nat) : Nat := n\ntheorem bound : relay 0 = 0 := by rfl")["body"]
+    )
+    assert not ivl._trivial(
+        named
+    )  # a closed statement that names the declared relay is about the code
+    unnamed = ProofBody.model_validate(
+        _lean_check("def relay (n : Nat) : Nat := n\ntheorem bound : 0 <= 1 := by decide")["body"]
+    )
+    assert ivl._trivial(
+        unnamed
+    )  # the declared relay is not named, so the statement is about no code
+
+
+def test_a_model_tied_only_to_a_package_above_its_module_is_not_tied(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    # The model stands for the package's __init__.py, so a trace must construct from that module, not from queue.py.
+    deeper = json.loads(
+        json.dumps(TIE).replace("waiting_queue.WaitingQueue", "waiting_queue.queue.WaitingQueue")
+    )
+
+    drive(
+        store, Answering(script(**{"checks.propose": [proposal(WORKED, Z3, deeper)]})), FakeRunner()
+    )
+
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def test_a_package_named_like_a_standard_library_module_cannot_be_traced():
+    body = TraceBody.model_validate({**WORKED["body"], "entry_point": "queue.Queue"})
+
+    problem = ivl._trace_problem(body, [REJECTS, BACKLOG], {"queue"})
+
+    assert problem is not None and "collides with a standard library module" in problem
+
+
+def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(repo, tmp_path):
+    root, revision = repo
+    ctx = SimpleNamespace(audit=SimpleNamespace(revision=revision))
+    check = Check.model_validate({**Z3, "depends": ["a" * 64]})
+    fields = {
+        "status": "validated",
+        "detail": "z3 proved the negation unsatisfiable",
+        "image": IMAGE,
+        "tool": TOOL_Z3,
+    }
+
+    run = ivl._run_record(ctx, "b" * 64, check, fields)
+
+    assert ivl.STATEMENT_LIMIT in run.limits

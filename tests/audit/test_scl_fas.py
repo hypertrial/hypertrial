@@ -507,3 +507,34 @@ def test_a_refinement_that_changes_an_obligation_with_a_corroborated_finding_is_
         answer("the bound holds, and more"), content, digests, [prior], None, frozenset()
     )
     assert not any("corroborated finding" in problem for problem in unsettled)
+
+
+def test_a_settled_obligation_is_kept_by_every_refinement_round_of_the_same_cas(
+    repo, tmp_path, monkeypatch
+):
+    # The ledger's corroboration is stubbed: a real finding needs a whole check chain, and this test is about the FAS.
+    monkeypatch.setattr(scl.Ledger, "corroborated", lambda self, digest, ref: ref == "o1@1")
+    changed = {
+        "obligations": [
+            {**OBLIGATION_1, "statement": "Queue entries are returned in reverse order."},
+            OBLIGATION_2,
+        ]
+    }
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+    backend = FakeBackend(
+        {
+            "fas.derive": FAS,
+            "fas.qualify": [{"verdict": "refine", "notes": "o1 must say more"}] * 3,
+            "fas.refine": [changed, changed, changed],
+        }
+    )
+
+    run(store, backend)
+
+    assert tasks(backend).count("fas.refine") >= 2
+    fas = store.get(store.head().fas, FasVersion)
+    statements = [store.get(digest, Obligation).statement for digest in fas.obligations]
+    assert OBLIGATION_1["statement"] in statements
+    assert changed["obligations"][0]["statement"] not in statements

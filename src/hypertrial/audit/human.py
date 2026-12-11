@@ -137,16 +137,11 @@ def _check_approval(store: Store, digest: str) -> Audit:
     return audit
 
 
-def _check_review(store: Store, digest: str, *, rerun: bool = False) -> Audit:
-    """The conditions a review completion rests on: the draft at head, awaiting review, with nothing it depends on stale.
-    A rerun, a commit of the draft whose publish already moved the head, is accepted only when it asks to be: a commit
-    that stopped before its files were written is committed again with the same token, which writes them."""
+def _check_review(store: Store, digest: str) -> Audit:
+    """The conditions a review completion rests on: the draft at head, awaiting review, with nothing it depends on stale."""
     head = store.head()
     audit = store.get(head.audit, Audit)
     if digest != head.report:
-        if rerun and audit.status is AuditStatus.PUBLISHED and head.report is not None:
-            if store.get(head.report, Report).frozen_digest == digest:
-                return audit
         raise Refused("stale", "The digest is not the report at head; read the report again")
     report = store.get(digest, Report)
     if report.state is not ReportState.DRAFT:
@@ -230,11 +225,7 @@ def commit_decision(state: Path, token: str, request_id: str) -> str:
     try:
         with engine.run_lock(store):
             review = kind == REVIEW
-            audit = (
-                _check_review(store, digest, rerun=True)
-                if review
-                else _check_approval(store, digest)
-            )
+            audit = _check_review(store, digest) if review else _check_approval(store, digest)
             subject = {"auditId": audit.id, "digest": digest}
             with decision_store.locked(state):
                 if not engine.JournalApprovals(state, audit.id).has_approval(kind, digest):
@@ -263,33 +254,29 @@ def commit_decision(state: Path, token: str, request_id: str) -> str:
 
 
 def _publish(state: Path, store: Store, audit: Audit, draft: str) -> None:
-    """Freeze the draft as the published report and move the audit to published, under the run lock, after the review
-    decision is journaled. The files are written last. A rerun finds the head already published and only exports it."""
-    if audit.status is AuditStatus.PUBLISHED:
-        published = store.head().report
-        if published is None:
-            raise RuntimeError("the published audit has no report at head")
-    else:
-        report = store.get(draft, Report)
-        published = store.put(
-            Report.model_validate(
-                {
-                    **report.model_dump(),
-                    "state": ReportState.PUBLISHED,
-                    "frozen_digest": draft,
-                    "depends": [*report.depends, draft],
-                }
-            )
+    """Freeze the draft as the published report, export its files, then move the audit to published, under the run lock
+    after the review decision is journaled. The files come before the head moves, so a published head always has its
+    files; a commit that stops before the head moves is committed again, with the same decision."""
+    report = store.get(draft, Report)
+    published = store.put(
+        Report.model_validate(
+            {
+                **report.model_dump(),
+                "state": ReportState.PUBLISHED,
+                "frozen_digest": draft,
+                "depends": [*report.depends, draft],
+            }
         )
-        moved = store.put(_with_status(audit, AuditStatus.PUBLISHED))
-        store.set_head(audit=moved, report=published)
-        store.record_event("published", published, REVIEW)
+    )
+    export.write(state, store, audit.id, store.get(published, Report), published)
+    moved = store.put(_with_status(audit, AuditStatus.PUBLISHED))
+    store.set_head(audit=moved, report=published)
+    store.record_event("published", published, REVIEW)
     refusal = engine.publish_refusal(store, engine.JournalApprovals(state, audit.id))
     if (
         refusal is not None
     ):  # the journal was just written, so the gate can only refuse if the store is inconsistent
         raise RuntimeError(refusal)
-    export.write(state, store, audit.id, store.get(published, Report), published)
 
 
 def _approve(store: Store, audit: Audit, digest: str) -> None:

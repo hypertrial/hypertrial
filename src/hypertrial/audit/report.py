@@ -8,8 +8,9 @@ an established result. Publishing, review and export are not here.
 from collections import Counter
 from typing import TYPE_CHECKING
 
-from .ledger import Ledger, passes, ref_of, validated
+from .ledger import Ledger, passes, ref_of, unmatched, validated
 from .records import (
+    Check,
     CheckKind,
     Construct,
     Evidence,
@@ -24,6 +25,7 @@ from .records import (
     ReportState,
     ResultKind,
     ResultRow,
+    RunRecord,
     TraceBody,
     Verdict,
 )
@@ -59,7 +61,8 @@ def build_draft(ctx: "Context") -> Report:
     rows: list[ResultRow] = []
     findings: list[str] = []
     rejected = 0
-    gaps = _gap_digests(ctx)
+    current = {ref_of(ctx.get(digest, Obligation)) for digest in fas.obligations}
+    gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current]
     for digest in fas.obligations:
         obligation = ctx.get(digest, Obligation)
         ref = ref_of(obligation)
@@ -104,14 +107,21 @@ def build_draft(ctx: "Context") -> Report:
             )
             continue
         if bugs:
+            # A bug is a trace whose observation did not match and was reproduced; a refuted proof alone is a model result.
             trace_bug = any(
-                runs[run][1].kind is CheckKind.TRACE for _, finding in bugs for run in finding.runs
+                runs[run][1].kind is CheckKind.TRACE and bool(unmatched(*runs[run], ref))
+                for _, finding in bugs
+                for run in finding.runs
             )
             kind = ResultKind.BUG if trace_bug else ResultKind.MODEL_RESULT_WITH_GAP
         else:
-            tied = _tied(ledger, digest, ref)
+            tie = _tying(runs, ref, replay)
+            if tie is not None and tie not in replay:
+                replay.append(tie)
             kind = (
-                ResultKind.ESTABLISHED if tied or not proofs else ResultKind.MODEL_RESULT_WITH_GAP
+                ResultKind.ESTABLISHED
+                if tie is not None or not proofs
+                else ResultKind.MODEL_RESULT_WITH_GAP
             )
         applicability = "model" if kind is ResultKind.MODEL_RESULT_WITH_GAP else "implementation"
         inputs = {
@@ -194,33 +204,29 @@ def _module(path: str) -> str:
 
 
 def _reaches(body: TraceBody, modules: set[str]) -> bool:
-    """Whether a trace constructs an object from one of the modules, so it calls into the code a model stands for."""
+    """Whether a trace constructs an object from a module of the set: the class's own module, not a package above it."""
     return any(
-        isinstance(step, Construct)
-        and any(step.target == module or step.target.startswith(module + ".") for module in modules)
+        isinstance(step, Construct) and step.target.rpartition(".")[0] in modules
         for step in body.steps
     )
 
 
-def _tied(ledger: Ledger, digest: str, ref: str) -> bool:
-    """Whether a proof's model is tied to the code: a proof names the code its model stands for, and a passing trace that
-    calls into that code tests the same obligation."""
-    checks = ledger.checks(digest)
-    modules = {
-        _module(source.path)
-        for _, check in checks
-        if isinstance(check.body, ProofBody)
-        for source in check.body.model_of
-    }
-    return (
-        any(
+def _tying(runs: dict[str, tuple[RunRecord, Check]], ref: str, replay: list[str]) -> str | None:
+    """The obligation's passing trace that calls into the code the replayed proofs' models stand for, or None. A proof
+    names its model's code in model_of; a trace reaches it when it constructs an object from that module."""
+    modules: set[str] = set()
+    for run in replay:
+        body = runs[run][1].body
+        if isinstance(body, ProofBody):
+            modules.update(_module(source.path) for source in body.model_of)
+    if not modules:
+        return None
+    for digest, (run, check) in runs.items():
+        if (
             check.kind is CheckKind.TRACE
             and isinstance(check.body, TraceBody)
             and _reaches(check.body, modules)
             and passes(run, check, ref)
-            for name, check in checks
-            for _, run in ledger.runs(name)
-        )
-        if modules
-        else False
-    )
+        ):
+            return digest
+    return None
