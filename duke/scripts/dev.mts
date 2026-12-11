@@ -1,17 +1,16 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../packages/server/src/config.js';
 import { awaitNonce, openUrl } from '../packages/server/src/launch.js';
 
-// Dev runs the server from the monorepo HEAD, with its own private root under duke/.dev (gitignored).
+// Dev runs the server from this checkout, with its own private root under duke/.dev (gitignored).
 const duke = fileURLToPath(new URL('..', import.meta.url));
 const root = join(duke, '.dev'), configPath = join(root, 'config.json');
-const pairSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: duke, encoding: 'utf8' }).trim();
 mkdirSync(root, { recursive: true, mode: 0o700 });
 chmodSync(root, 0o700);
-writeFileSync(configPath, `${JSON.stringify({ schemaVersion: 1, pairSha, port: 4310 })}\n`, { mode: 0o600 });
+writeFileSync(configPath, `${JSON.stringify({ schemaVersion: 1, port: 4310 })}\n`, { mode: 0o600 });
 chmodSync(configPath, 0o600);
 const config = loadConfig(configPath);
 

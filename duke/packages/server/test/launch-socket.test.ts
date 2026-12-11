@@ -7,9 +7,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listenLaunchSocket, type LaunchSocket } from '../src/launch-socket';
 
-const PAIR = '0123456789abcdef0123456789abcdef01234567';
 const NONCE = 'n'.repeat(43);
-// The pair's venv Python, which the real peer check runs.
+// The in-tree venv Python, which the real peer check runs.
 const python = fileURLToPath(new URL('../../../../.venv/bin/python', import.meta.url));
 const directories: string[] = [];
 const handles: LaunchSocket[] = [];
@@ -31,7 +30,7 @@ function control() {
 async function start(options: { peerUid?: (socket: import('node:net').Socket) => Promise<number> } = {}) {
   const path = join(temp(), 'run', 'launch.sock');
   const ctl = control();
-  const handle = await listenLaunchSocket({ path, pairSha: PAIR, python, control: ctl, ...options });
+  const handle = await listenLaunchSocket({ path, python, control: ctl, ...options });
   handles.push(handle);
   return { path, ctl };
 }
@@ -60,24 +59,24 @@ describe('launch socket', () => {
     const root = temp();
     mkdirSync(join(root, 'run'), { mode: 0o700 });
     chmodSync(join(root, 'run'), 0o755);
-    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
+    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), python, control: control() })).rejects.toThrow(/Unsafe/);
   });
 
   it('refuses a run/ directory that is group-writable', async () => {
     const root = temp();
     mkdirSync(join(root, 'run'), { mode: 0o700 });
     chmodSync(join(root, 'run'), 0o770);
-    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
+    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), python, control: control() })).rejects.toThrow(/Unsafe/);
   });
 
   it('refuses a run/ directory owned by another user', async () => {
     const root = temp();
     mkdirSync(join(root, 'run'), { mode: 0o700 });
-    // Changing the real owner needs root, so this process claims another uid for the ownership check only.
+    // Changing the real owner needs root, so this process reports another uid to the ownership check only.
     const uid = process.getuid!();
     const spy = vi.spyOn(process as NodeJS.Process & { getuid: () => number }, 'getuid').mockReturnValue(uid + 1);
     try {
-      await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
+      await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), python, control: control() })).rejects.toThrow(/Unsafe/);
     } finally {
       spy.mockRestore();
     }
@@ -88,12 +87,12 @@ describe('launch socket', () => {
     const target = join(root, 'elsewhere');
     mkdirSync(target, { mode: 0o700 });
     symlinkSync(target, join(root, 'run'));
-    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), pairSha: PAIR, python, control: control() })).rejects.toThrow(/Unsafe/);
+    await expect(listenLaunchSocket({ path: join(root, 'run', 'launch.sock'), python, control: control() })).rejects.toThrow(/Unsafe/);
   });
 
   it('refuses a socket path over 103 bytes', async () => {
     const path = join(temp(), 'x'.repeat(100), 'launch.sock');
-    await expect(listenLaunchSocket({ path, pairSha: PAIR, python, control: control() })).rejects.toThrow(/103 bytes/);
+    await expect(listenLaunchSocket({ path, python, control: control() })).rejects.toThrow(/103 bytes/);
   });
 
   it.skipIf(!existsSync(python))('replaces a stale socket file left by a dead process', async () => {
@@ -102,7 +101,7 @@ describe('launch socket', () => {
     // A bind without a close leaves the socket file behind, as a crashed server would.
     execFileSync(python, ['-I', '-c', 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])', path]);
     const ctl = control();
-    const handle = await listenLaunchSocket({ path, pairSha: PAIR, python, control: ctl });
+    const handle = await listenLaunchSocket({ path, python, control: ctl });
     handles.push(handle);
     expect(JSON.parse(await ask(path, '{"op":"nonce"}\n')).nonce).toBe(NONCE);
   });
@@ -115,13 +114,13 @@ describe('launch socket', () => {
 
   it.skipIf(process.platform !== 'darwin' || !existsSync(python))('accepts this process with the real peer check', async () => {
     const { path, ctl } = await start();
-    expect(JSON.parse(await ask(path, '{"op":"nonce"}\n'))).toEqual({ nonce: NONCE, pairSha: PAIR, expiresInMs: 15000 });
+    expect(JSON.parse(await ask(path, '{"op":"nonce"}\n'))).toEqual({ nonce: NONCE, expiresInMs: 15000 });
     expect(ctl.issueNonce).toHaveBeenCalledTimes(1);
   });
 
   it('answers nonce with what the issuer gives', async () => {
     const { path, ctl } = await start({ peerUid: async () => process.getuid!() });
-    expect(JSON.parse(await ask(path, '{"op":"nonce"}\n'))).toEqual({ nonce: NONCE, pairSha: PAIR, expiresInMs: 15000 });
+    expect(JSON.parse(await ask(path, '{"op":"nonce"}\n'))).toEqual({ nonce: NONCE, expiresInMs: 15000 });
     expect(ctl.issueNonce).toHaveBeenCalledTimes(1);
   });
 

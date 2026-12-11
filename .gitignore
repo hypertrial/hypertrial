@@ -1,13 +1,4 @@
 /.cache/
-/.mentat/*
-!/.mentat/contract.json
-!/.mentat/claims.md
-!/.mentat/selfcheck.py
-!/.mentat/acceptance.smt2
-!/.mentat/acceptance-counterexample.smt2
-!/.mentat/workspace.json
-!/.mentat/fas.json
-!/.mentat/verification/
 /.venv/
 /dist/
 /duke/.dev/

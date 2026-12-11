@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { validateBridgeResult } from '../../packages/contracts/src/index.js';
+
+// The bridge fixture at the repository root is shared with Mentat's tests, so every example must match Duke's schemas.
+type Example = { id?: number; result?: unknown; error?: { code: unknown; message: unknown } } & Record<string, unknown>;
+const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url)), 'utf8')) as { examples: Record<string, Example> };
+
+// The method whose result each example is, for the results Duke reads. A JSON-RPC reply (id and result) is checked by its result.
+const resultMethods: Record<string, string> = {
+  startResponse: 'runner.start',
+  runnerSnapshot: 'operation.get',
+  runnerSnapshotCompleted: 'operation.get',
+  runnerSnapshotFailed: 'operation.get',
+  interrupted: 'operation.get',
+  systemStatusWithOperations: 'system.status',
+  systemStatusWithApiKey: 'system.status',
+  systemStatusWithApiKeyError: 'system.status',
+  systemStatusLean: 'system.status',
+  // A RunnerStatus, the shape system.status carries in runner and runner.stop returns.
+  runnerStatusMissing: 'runner.stop',
+  runnerStatusRunning: 'runner.stop',
+  apiKeySet: 'settings.setApiKey',
+  apiKeyCleared: 'settings.clearApiKey',
+};
+const errorExamples = ['conflictError', 'apiKeyInvalidError'];
+// Requests, and lean results Duke no longer reads.
+const notReadByDuke = ['apiKeySetRequest', 'leanImageBuilt', 'leanStatusUnsupportedHost'];
+const valueOf = (example: Example) => 'id' in example && 'result' in example ? example.result : example;
+
+describe('shared Mentat bridge fixture', () => {
+  for (const [name, method] of Object.entries(resultMethods)) {
+    it(`validates ${name} as a ${method} result`, () => {
+      expect(() => validateBridgeResult(method, valueOf(fixture.examples[name]))).not.toThrow();
+    });
+  }
+  it('gives every error example a code and a message', () => {
+    for (const name of errorExamples) expect(fixture.examples[name].error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
+  });
+  it('classifies every example, so a new one cannot go unvalidated', () => {
+    const classified = [...Object.keys(resultMethods), ...errorExamples, ...notReadByDuke];
+    expect(Object.keys(fixture.examples).filter(name => !classified.includes(name))).toEqual([]);
+  });
+});

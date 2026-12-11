@@ -1,0 +1,5 @@
+/* Settings: the API key form. Colors come from the theme variables in styles.css, so both themes apply. */
+.keychain-section .button{margin:0}
+.keychain-form{display:grid;gap:8px;max-width:28rem;margin-top:14px}
+.keychain-form input{width:100%;min-height:2.375rem;padding:.375rem .625rem;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:var(--type-control)}
+.keychain-form .section-actions{margin-top:4px}

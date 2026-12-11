@@ -14,10 +14,9 @@ export interface LaunchControl {
 }
 export interface LaunchSocketOptions {
   path: string;
-  pairSha: string;
   python: string;
   control: LaunchControl;
-  // Injectable for tests. The default asks the pair's venv Python for the peer's uid.
+  // Injectable for tests. The default asks the in-tree venv Python for the peer's uid.
   peerUid?: (socket: Socket) => Promise<number>;
 }
 export interface LaunchSocket { close(): Promise<void> }
@@ -46,7 +45,7 @@ function prepareRunDir(dir: string) {
 
 // Call only after the TCP listen on the port succeeds: owning the port proves no other Duke is live, so a stale socket is removed.
 export async function listenLaunchSocket(options: LaunchSocketOptions): Promise<LaunchSocket> {
-  const { path, pairSha, control, python } = options;
+  const { path, control, python } = options;
   const peerUid = options.peerUid ?? peerUidFromPython(python);
   if (Buffer.byteLength(path) > SOCKET_PATH_MAX) throw new Error(`The launch socket path is longer than ${SOCKET_PATH_MAX} bytes: ${path}`);
   prepareRunDir(dirname(path));
@@ -87,7 +86,7 @@ export async function listenLaunchSocket(options: LaunchSocketOptions): Promise<
     let request: unknown;
     try { request = JSON.parse(line); } catch { request = undefined; }
     const op = typeof request === 'object' && request !== null ? (request as { op?: unknown }).op : undefined;
-    if (op === 'nonce') return reply(socket, { nonce: control.issueNonce(), pairSha, expiresInMs: NONCE_TTL_MS });
+    if (op === 'nonce') return reply(socket, { nonce: control.issueNonce(), expiresInMs: NONCE_TTL_MS });
     if (op === 'shutdown') {
       await reply(socket, { ok: true });
       socket.destroy();

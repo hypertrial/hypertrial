@@ -1,17 +1,41 @@
-"""Bounded child processes for the formal runner, behavior runner, Polaris Docker and Colima helpers.
+"""Bounded child processes for the Docker runner, the Colima helpers and the Git listing.
 
 Each child runs in its own session with stdin closed unless given input. A timeout kills
 the whole process group, and so does the return from a call, so no group member survives it.
-The streamed git tree listing in gitio.py, the proof checker and Polaris formal.py still call subprocess directly.
+Every child is registered from spawn() until it is reaped. kill_all() closes the gate against
+new children and kills the groups still registered, for a bridge that closes during a call.
+runtime.py starts its own Popen children outside this module.
 """
 
+import contextlib
 import os
-import resource
 import selectors
 import signal
 import subprocess
-import tempfile
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+_live = set()  # Popen objects from spawn() until they are reaped
+_live_lock = threading.Lock()
+_closed = False  # set by kill_all(); no child starts while it is set
+
+
+@contextmanager
+def spawn(argv, **popen) -> Iterator[subprocess.Popen]:
+    """Start a registered child in its own session and reap it on exit. Refused once closed."""
+    with _live_lock:
+        if _closed:
+            raise OSError("bridge is closing; no new child process is started")
+        child = subprocess.Popen(argv, start_new_session=True, **popen)
+        _live.add(child)
+    try:
+        with child:
+            yield child
+    finally:
+        with _live_lock:
+            _live.discard(child)
 
 
 def run(argv, *, output_limit, timeout, cwd=None, env=None, stdin=None, stderr=True):
@@ -22,74 +46,70 @@ def run(argv, *, output_limit, timeout, cwd=None, env=None, stdin=None, stderr=T
     subprocess.TimeoutExpired if the child outlives its closed pipes. `stderr=False`
     discards stderr without capturing it.
     """
-    process = subprocess.Popen(
+    with spawn(
         argv,
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL if stdin is None else stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if stderr else subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    streams = {process.stdout: bytearray()}
-    if stderr:
-        streams[process.stderr] = bytearray()
-    deadline = time.monotonic() + timeout
-    try:
-        with selectors.DefaultSelector() as selector:
-            for stream in streams:
-                selector.register(stream, selectors.EVENT_READ)  # pyright: ignore[reportArgumentType]  # Popen(stdout/stderr=PIPE) makes these streams non-None
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("execution timed out")
-                for key, _ in selector.select(remaining):
-                    chunk = os.read(key.fileobj.fileno(), 65536)  # pyright: ignore[reportAttributeAccessIssue]  # selector keys are the pipe objects registered above
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                    else:
-                        data = streams[key.fileobj]  # pyright: ignore[reportArgumentType]  # selector keys are the pipe objects registered above
-                        data.extend(chunk)
-                        if len(data) > output_limit:
-                            raise RuntimeError("execution output exceeded limit")
-            code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
-            return code, bytes(streams[process.stdout]), bytes(streams.get(process.stderr, b""))
-    finally:
+    ) as process:
+        streams = {process.stdout: bytearray()}
+        if stderr:
+            streams[process.stderr] = bytearray()
+        deadline = time.monotonic() + timeout
         try:
-            _kill(process)
+            with selectors.DefaultSelector() as selector:
+                for stream in streams:
+                    selector.register(stream, selectors.EVENT_READ)  # pyright: ignore[reportArgumentType]  # Popen(stdout/stderr=PIPE) makes these streams non-None
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("execution timed out")
+                    for key, _ in selector.select(remaining):
+                        chunk = os.read(key.fileobj.fileno(), 65536)  # pyright: ignore[reportAttributeAccessIssue]  # selector keys are the pipe objects registered above
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                        else:
+                            data = streams[key.fileobj]  # pyright: ignore[reportArgumentType]  # selector keys are the pipe objects registered above
+                            data.extend(chunk)
+                            if len(data) > output_limit:
+                                raise RuntimeError("execution output exceeded limit")
+                code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+                return code, bytes(streams[process.stdout]), bytes(streams.get(process.stderr, b""))
         finally:
-            for stream in streams:
-                stream.close()  # pyright: ignore[reportOptionalMemberAccess]  # Popen(stdout/stderr=PIPE) makes these streams non-None
+            try:
+                _kill(process)
+            finally:
+                for stream in streams:
+                    stream.close()  # pyright: ignore[reportOptionalMemberAccess]  # Popen(stdout/stderr=PIPE) makes these streams non-None
 
 
-def run_to_files(argv, *, file_size_limit, timeout, cwd=None, env=None, stdin=None):
-    """Return (returncode, stdout, stderr) as bytes, with output written to temporary files.
+def kill_all(timeout: float = 2.0) -> None:
+    """Close the gate, then SIGKILL each registered group until none is left or `timeout` passes.
 
-    Writes past `file_size_limit` bytes (RLIMIT_FSIZE) fail inside the child, and the run
-    still returns what was written. Timeouts raise subprocess.TimeoutExpired.
+    Never waits on a child or raises: run() and spawn() reap the children they started.
     """
+    global _closed
+    with _live_lock:
+        _closed = True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _live_lock:
+            children = list(_live)
+        if not children:
+            return
+        for child in children:
+            with contextlib.suppress(OSError):
+                os.killpg(child.pid, signal.SIGKILL)
+        time.sleep(0.02)
 
-    def limit():
-        resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
 
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL if stdin is None else stdin,
-            stdout=out,
-            stderr=err,
-            preexec_fn=limit,
-            start_new_session=True,
-        )
-        try:
-            process.communicate(timeout=timeout)
-        finally:
-            _kill(process)
-        out.seek(0)
-        err.seek(0)
-        return process.returncode, out.read(), err.read()
+def reopen() -> None:
+    """Let children start again. Tests share one process, so each test reopens the gate first."""
+    global _closed
+    with _live_lock:
+        _closed = False
 
 
 def _kill(process):

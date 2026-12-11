@@ -14,7 +14,14 @@ PROFILE = "mentat-runner"
 CONTEXT = "colima-mentat-runner"
 RESOURCES = {"cpu": 4, "memory": 8, "disk": 60}  # GiB, as passed to colima start
 # The operator's next action, for Duke to key on; detail text is for people only.
-NEXT_ACTIONS = ("install_colima", "start_runner", "recreate_runner", "build_image", "build_lean_image", "install_codex", "sign_in_codex", "none")
+NEXT_ACTIONS = (
+    "install_colima",
+    "start_runner",
+    "recreate_runner",
+    "build_image",
+    "build_lean_image",
+    "none",
+)
 _LABELS = ("org.hypertrial.mentat.worker", "org.hypertrial.mentat.run")
 _OUTPUT_LIMIT = 1024 * 1024
 # Allowlist of the VM's own filesystem types (checked on the live runner). Any other type is a host share
@@ -30,7 +37,7 @@ _MOUNT_PROBE = (
     "overlay) case $m in /var/lib/docker/* | /mnt/lima-colima-mentat-runner/docker/* | /tmp/containerd-mount*) ;; *) bad=1 ;; esac ;; "
     "nsfs) case $m in /run/docker/netns/*) ;; *) bad=1 ;; esac ;; "
     "*) bad=1 ;; esac; done <<EOF\n$out\nEOF\n"
-    "if [ -n \"$bad\" ]; then printf mounted; else printf unshared; fi"
+    'if [ -n "$bad" ]; then printf mounted; else printf unshared; fi'
 )
 
 
@@ -61,10 +68,22 @@ class RunnerError(ValueError):
         self.next = next_action
 
 
-def _state(detail: str, state: str, mounts: str, versions: dict, resources: dict | None = None,
-           next_action: str = "none") -> dict:
-    return {"state": state, "resources": resources or dict(RESOURCES), "mounts": mounts,
-            "versions": versions, "detail": detail, "next": next_action}
+def _state(
+    detail: str,
+    state: str,
+    mounts: str,
+    versions: dict,
+    resources: dict | None = None,
+    next_action: str = "none",
+) -> dict:
+    return {
+        "state": state,
+        "resources": dict(RESOURCES) if resources is None else resources,
+        "mounts": mounts,
+        "versions": versions,
+        "detail": detail,
+        "next": next_action,
+    }
 
 
 def _profiles() -> list[dict] | None:
@@ -86,31 +105,82 @@ def status() -> dict:
     }
     profiles = _profiles()
     if profiles is None:
-        return _state("Colima is unavailable: run scripts/install", "error", "unknown", versions, next_action="install_colima")
+        return _state(
+            "Colima is unavailable: install Colima and the Docker CLI",
+            "error",
+            "unknown",
+            versions,
+            next_action="install_colima",
+        )
     entry = next((item for item in profiles if item.get("name") == PROFILE), None)
     if entry is None:
-        return _state("Runner is not created: mentat runner start", "missing", "unknown", versions, next_action="start_runner")
+        return _state(
+            "Runner is not created: mentat runner start",
+            "missing",
+            "unknown",
+            versions,
+            next_action="start_runner",
+        )
     if entry.get("status") != "Running":
-        return _state("Runner is stopped: mentat runner start", "stopped", "unknown", versions, next_action="start_runner")
+        return _state(
+            "Runner is stopped: mentat runner start",
+            "stopped",
+            "unknown",
+            versions,
+            next_action="start_runner",
+        )
     code, out, _ = _run(["colima", "status", PROFILE, "--json"], 15)
     try:
         detail = json.loads(out) if code == 0 else None
     except ValueError:
         detail = None
     if not isinstance(detail, dict):
-        return _state("Runner status could not be read: mentat runner start", "error", "unknown", versions, next_action="start_runner")
-    resources = {"cpu": detail.get("cpu"), "memory": _gib(detail.get("memory")), "disk": _gib(detail.get("disk"))}
+        return _state(
+            "Runner status could not be read: mentat runner start",
+            "error",
+            "unknown",
+            versions,
+            next_action="start_runner",
+        )
+    # An unknown value is omitted rather than sent as null; a missing key reads as drift below.
+    observed = {
+        "cpu": detail.get("cpu"),
+        "memory": _gib(detail.get("memory")),
+        "disk": _gib(detail.get("disk")),
+    }
+    resources = {key: value for key, value in observed.items() if isinstance(value, int)}
     endpoint = _endpoint()
     mounts = _mounts()
     if endpoint is None or _socket(endpoint) != _socket(detail.get("docker_socket")):
-        return _state("Docker context does not match the runner VM: mentat runner start --recreate",
-                      "drift", mounts, versions, resources, next_action="recreate_runner")
-    if resources != RESOURCES or mounts == "mounted":
-        return _state("Runner configuration differs from the pinned resources or has host mounts: "
-                      "mentat runner start --recreate", "drift", mounts, versions, resources, next_action="recreate_runner")
+        return _state(
+            "Docker context does not match the runner VM: mentat runner start --recreate",
+            "drift",
+            mounts,
+            versions,
+            resources,
+            next_action="recreate_runner",
+        )
+    # Only a known value that differs from the pin is drift; an unknown one is not grounds to recreate.
+    differs = any(resources.get(key, pinned) != pinned for key, pinned in RESOURCES.items())
+    if differs or mounts == "mounted":
+        return _state(
+            "Runner configuration differs from the pinned resources or has host mounts: "
+            "mentat runner start --recreate",
+            "drift",
+            mounts,
+            versions,
+            resources,
+            next_action="recreate_runner",
+        )
     if mounts != "unshared":
-        return _state("Runner host mounts could not be verified: mentat runner start",
-                      "error", mounts, versions, resources, next_action="start_runner")
+        return _state(
+            "Runner host mounts could not be verified: mentat runner start",
+            "error",
+            mounts,
+            versions,
+            resources,
+            next_action="start_runner",
+        )
     return _state("Runner is running and unshared", "running", "unshared", versions, resources)
 
 
@@ -119,8 +189,17 @@ def _gib(value: object) -> int | None:
 
 
 def _endpoint() -> str | None:
-    code, out, _ = _run(["docker", "context", "inspect", CONTEXT, "--format",
-                          '{{(index .Endpoints "docker").Host}}'], 10)
+    code, out, _ = _run(
+        [
+            "docker",
+            "context",
+            "inspect",
+            CONTEXT,
+            "--format",
+            '{{(index .Endpoints "docker").Host}}',
+        ],
+        10,
+    )
     value = out.decode("utf-8", "replace").strip()
     return value if code == 0 and value.startswith("unix:///") else None
 
@@ -142,10 +221,28 @@ def start(*, recreate: bool = False) -> dict:
     if recreate and current["state"] != "missing":
         _colima("delete", "--force", PROFILE)
     if current["state"] in ("missing", "drift", "error") or recreate:
-        _colima("start", PROFILE, "--runtime", "docker", "--vm-type", "vz", "--arch", "aarch64",
-                "--cpu", str(RESOURCES["cpu"]), "--memory", str(RESOURCES["memory"]),
-                "--disk", str(RESOURCES["disk"]), "--mount", "none", "--port-forwarder", "none",
-                "--activate=false", timeout=1800)
+        _colima(
+            "start",
+            PROFILE,
+            "--runtime",
+            "docker",
+            "--vm-type",
+            "vz",
+            "--arch",
+            "aarch64",
+            "--cpu",
+            str(RESOURCES["cpu"]),
+            "--memory",
+            str(RESOURCES["memory"]),
+            "--disk",
+            str(RESOURCES["disk"]),
+            "--mount",
+            "none",
+            "--port-forwarder",
+            "none",
+            "--activate=false",
+            timeout=1800,
+        )
     elif current["state"] == "stopped":
         _colima("start", PROFILE, "--activate=false", timeout=1800)
     result = status()
@@ -158,14 +255,25 @@ def stop() -> dict:
     current = status()
     if current["state"] in ("running", "drift", "error"):
         for label in _LABELS:
-            code, out, err = _run(["docker", "--context", CONTEXT, "ps", "-aq", "--filter", f"label={label}"], 30)
+            code, out, err = _run(
+                ["docker", "--context", CONTEXT, "ps", "-aq", "--filter", f"label={label}"], 30
+            )
             if code:
-                raise ValueError("runner containers could not be listed: " + err.decode("utf-8", "replace")[-400:])
+                raise ValueError(
+                    "runner containers could not be listed: "
+                    + err.decode("utf-8", "replace")[-400:]
+                )
             ids = out.split()
             if ids:
-                code, _, err = _run(["docker", "--context", CONTEXT, "rm", "-f", "-v", *(i.decode() for i in ids)], 60)
+                code, _, err = _run(
+                    ["docker", "--context", CONTEXT, "rm", "-f", "-v", *(i.decode() for i in ids)],
+                    60,
+                )
                 if code and b"No such container" not in err:
-                    raise ValueError("runner containers could not be removed: " + err.decode("utf-8", "replace")[-400:])
+                    raise ValueError(
+                        "runner containers could not be removed: "
+                        + err.decode("utf-8", "replace")[-400:]
+                    )
         _colima("stop", PROFILE, timeout=300)
     elif current["state"] == "stopped":
         return current

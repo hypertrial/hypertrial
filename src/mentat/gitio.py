@@ -2,7 +2,6 @@
 
 import functools
 import hashlib
-import itertools
 import os
 import re
 import selectors
@@ -59,7 +58,7 @@ def run(
     timeout, and ValueError when stdout exceeds `limit`.
     """
     command = argv(root, *args)
-    with (tempfile.TemporaryFile() if data is not None else nullcontext()) as source:
+    with tempfile.TemporaryFile() if data is not None else nullcontext() as source:
         if source is not None:
             source.write(data)  # pyright: ignore[reportArgumentType]  # data is not None whenever source is opened
             source.seek(0)
@@ -96,7 +95,7 @@ def ls_tree(
     # Match the stored path bytes even on filesystems where Git normally precomposes Unicode.
     try:
         with (
-            subprocess.Popen(
+            process.spawn(
                 argv(
                     root,
                     "-c",
@@ -139,12 +138,6 @@ def ls_tree(
                     child.kill()
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("git command failed: ls-tree") from exc
-
-
-def repo_root(repo: Path) -> Path:
-    return Path(
-        os.fsdecode(_git(repo, "rev-parse", "--show-toplevel", limit=_LINE).removesuffix(b"\n"))
-    ).resolve()
 
 
 def _objects(
@@ -410,63 +403,3 @@ def read_file_entry(root: Path, revision: str, path: str) -> tuple[str, str, byt
 def read_file(root: Path, revision: str, path: str) -> bytes:
     """Return one committed regular file, read through its verified parent tree."""
     return read_file_entry(root, revision, path)[2]
-
-
-def read_file_entries(
-    root: Path, revision: str, paths: Iterable[str]
-) -> Generator[tuple[str, tuple[str, str, bytes] | ValueError], None, None]:
-    """Read optional committed file identities and bytes, isolating individual failures."""
-    selected = list(paths)
-    if not selected:
-        return
-    try:
-        tree = _commit_tree(root, revision)
-        directories = {path.rpartition("/")[0].encode() for path in selected}
-        verified_trees = _load_trees(root, tree, directories, {})
-    except (ValueError, OSError, subprocess.SubprocessError):
-        # A corrupt or oversized set of trees must not hide valid neighbors.
-        verified_trees = None
-
-    for batch in itertools.batched(selected, 16):
-        try:
-            loaded = verified_trees
-            if loaded is None:
-                directories = {path.rpartition("/")[0].encode() for path in batch}
-                loaded = _load_trees(root, _commit_tree(root, revision), directories, {})
-            entries = {}
-            errors = {}
-            for path in batch:
-                directory, _, name = path.rpartition("/")
-                entry = loaded.get(directory.encode(), {}).get(name.encode())
-                if entry is None or entry[0] not in (b"100644", b"100755"):
-                    errors[path] = ValueError(f"missing Git file: {path}")
-                else:
-                    entries[path] = (int(entry[0], 8) & 0o777, entry[2])
-            try:
-                blobs = read_blobs(root, entries)
-            except (ValueError, OSError, subprocess.SubprocessError):
-                blobs = {}
-                for path, entry in entries.items():
-                    try:
-                        blobs.update(read_blobs(root, {path: entry}))
-                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                        errors[path] = exc if isinstance(exc, ValueError) else ValueError("git blob read failed")
-            for path in batch:
-                yield path, errors[path] if path in errors else (
-                    f"{entries[path][0] | 0o100000:06o}", entries[path][1].decode(), blobs[path][1]
-                )
-        except (ValueError, OSError, subprocess.SubprocessError):
-            # A corrupt tree may affect only one path; retry each through its own ancestry.
-            for path in batch:
-                try:
-                    yield path, read_file_entry(root, revision, path)
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    yield path, exc if isinstance(exc, ValueError) else ValueError("git blob read failed")
-
-
-def read_files(
-    root: Path, revision: str, paths: Iterable[str]
-) -> Generator[tuple[str, bytes | ValueError], None, None]:
-    """Read optional committed files in bounded batches, isolating individual failures."""
-    for path, entry in read_file_entries(root, revision, paths):
-        yield path, entry if isinstance(entry, ValueError) else entry[2]

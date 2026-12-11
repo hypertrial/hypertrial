@@ -1,4 +1,4 @@
-"""Mentat's secrets in the macOS Keychain, as generic passwords: the OpenAI API key and the Notion token.
+"""Mentat's OpenAI API key in the macOS Keychain, as a generic password.
 
 Every access goes through /usr/bin/security. The secret reaches it only on stdin, never in argv.
 """
@@ -24,22 +24,32 @@ class Item(NamedTuple):
     message: str  # refusal text for a value that does not match the pattern
 
 
-OPENAI = Item("org.hypertrial.mentat.openai", "api-key", re.compile(r"sk-[A-Za-z0-9_-]{20,200}"),
-              "The key must be sk- followed by 20 to 200 letters, digits, - or _")
-NOTION = Item("org.hypertrial.mentat.notion", "token", re.compile(r"(?:ntn|secret)_[A-Za-z0-9]{20,200}"),
-              "The token must be ntn_ or secret_ followed by 20 to 200 letters or digits")
+OPENAI = Item(
+    "org.hypertrial.mentat.openai",
+    "api-key",
+    re.compile(r"sk-[A-Za-z0-9_-]{20,200}"),
+    "The key must be sk- followed by 20 to 200 letters, digits, - or _",
+)
 
 
 def _run(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run([SECURITY, *args], input=stdin, capture_output=True, text=True,
-                              timeout=_TIMEOUT_SECONDS, check=False)
+        return subprocess.run(
+            [SECURITY, *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT_SECONDS,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise KeychainError(f"macOS Keychain access failed ({type(exc).__name__})") from exc
 
 
 def _failed(result: subprocess.CompletedProcess) -> KeychainError:
-    return KeychainError(f"macOS Keychain access failed (security exited {result.returncode}); unlock your login keychain")
+    return KeychainError(
+        f"macOS Keychain access failed (security exited {result.returncode}); unlock your login keychain"
+    )
 
 
 def _checked(result: subprocess.CompletedProcess) -> None:
@@ -51,7 +61,12 @@ def _checked(result: subprocess.CompletedProcess) -> None:
 def store(item: Item, value: str) -> None:
     if not item.pattern.fullmatch(value):
         raise ValueError(item.message)
-    _checked(_run(["-i"], stdin=f"add-generic-password -U -s {item.service} -a {item.account} -w {value}\n"))
+    _checked(
+        _run(
+            ["-i"],
+            stdin=f"add-generic-password -U -s {item.service} -a {item.account} -w {value}\n",
+        )
+    )
     if read(item) != value:
         raise KeychainError("macOS Keychain did not keep the secret; unlock your login keychain")
 
@@ -66,19 +81,12 @@ def delete(item: Item) -> None:
 
 def read(item: Item) -> str | None:
     result = _run(["find-generic-password", "-s", item.service, "-a", item.account, "-w"])
-    if result.returncode == _NOT_FOUND:  # security also prints a diagnostic here; that is the expected answer
+    if (
+        result.returncode == _NOT_FOUND
+    ):  # security also prints a diagnostic here; that is the expected answer
         return None
     _checked(result)
     return result.stdout.rstrip("\n") or None
-
-
-def present(item: Item) -> bool:
-    """Whether the item exists. find without -w never prints the secret."""
-    result = _run(["find-generic-password", "-s", item.service, "-a", item.account])
-    if result.returncode == _NOT_FOUND:
-        return False
-    _checked(result)
-    return True
 
 
 def status(item: Item) -> dict[str, Any]:

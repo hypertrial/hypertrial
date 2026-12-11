@@ -22,11 +22,18 @@ def test_version_json_is_the_pairing_identity_the_bridge_reports(tmp_path):
     result = CliRunner().invoke(app, ["--version", "--json"])
     assert result.exit_code == 0, result.output
     identity = json.loads(result.stdout)
-    assert set(identity) == {"codex", "packageDigest", "version"}
+    assert set(identity) == {"packageDigest", "version"}
     assert identity["version"] == "0.1.3.dev0"
     out = io.BytesIO()
-    serve(tmp_path / "state", io.BytesIO(b'{"id":1,"method":"initialize","params":{"protocol":2}}\n'), out)
+    serve(
+        tmp_path / "state",
+        io.BytesIO(b'{"id":1,"method":"initialize","params":{"protocol":2}}\n'),
+        out,
+    )
     assert json.loads(out.getvalue())["result"]["mentat"] == identity
-    fresh = subprocess.run([sys.executable, "-P", "-c", "from mentat.cli import app; app()", "--version", "--json"],
-                           capture_output=True, check=True).stdout
+    fresh = subprocess.run(
+        [sys.executable, "-P", "-c", "from mentat.cli import app; app()", "--version", "--json"],
+        capture_output=True,
+        check=True,
+    ).stdout
     assert json.loads(fresh) == identity

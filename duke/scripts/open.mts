@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,17 +22,16 @@ if (existsSync(configPath)) {
 const port = isPort(savedPort) ? savedPort : Number(process.env.PORT || 4310);
 if (!isPort(port)) fail(`PORT must be an integer from 1024 to 65535 (got ${process.env.PORT}).`);
 
-const pairSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: duke, encoding: 'utf8' }).trim();
 for (const dir of [root, join(root, 'logs')]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
-writeFileSync(configPath, `${JSON.stringify({ schemaVersion: 1, pairSha, port })}\n`, { mode: 0o600 });
+writeFileSync(configPath, `${JSON.stringify({ schemaVersion: 1, port })}\n`, { mode: 0o600 });
 chmodSync(configPath, 0o600);
 
 await launch({
   configPath,
   open: openUrl,
   alert: message => console.error(message),
-  // Detached so Duke outlives make; `make duke-stop` ends it. The same small environment as the installed app,
-  // with the full PATH so Codex and Docker are found. Output goes to the folder's log.
+  // Detached so Duke outlives make; `make duke-stop` ends it. A small environment with the full PATH so Docker is found.
+  // Output goes to the folder's log.
   spawnServer: config => {
     const log = openSync(config.log, 'a', 0o600);
     try {

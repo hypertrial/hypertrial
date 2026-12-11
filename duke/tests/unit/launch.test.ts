@@ -15,7 +15,7 @@ vi.mock('node:child_process', async importOriginal => ({
   execFile: vi.fn((_file: string, _args: string[], callback: (error: Error | null) => void) => callback(null)),
 }));
 
-const PAIR = 'a'.repeat(40), OLD_PAIR = 'b'.repeat(40), NONCE = 'n'.repeat(43);
+const NONCE = 'n'.repeat(43);
 const dirs: string[] = [], sockets: LaunchSocket[] = [];
 afterEach(async () => {
   for (const socket of sockets.splice(0)) await socket.close();
@@ -27,19 +27,19 @@ afterEach(async () => {
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'dl-')); dirs.push(root);
   const configPath = join(root, 'config.json');
-  writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, pairSha: PAIR, port: 4310 }), { mode: 0o600 });
+  writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, port: 4310 }), { mode: 0o600 });
   mkdirSync(join(root, 'logs'), { mode: 0o700 });
   return { configPath, config: loadConfig(configPath) };
 }
 
 // The real launch socket from launch-socket.ts, with the peer check passed by stub. Returns the number of nonces it issued.
-async function serve(config: DukeConfig, pairSha: string, onShutdown = () => {}) {
+async function serve(config: DukeConfig, onShutdown = () => {}) {
   const counter = { issued: 0 };
   const control: LaunchControl = {
     issueNonce: () => { counter.issued++; return NONCE; },
     shutdown: async () => onShutdown(),
   };
-  const socket = await listenLaunchSocket({ path: config.socket, pairSha, python: 'unused', control, peerUid: async () => process.getuid!() });
+  const socket = await listenLaunchSocket({ path: config.socket, python: 'unused', control, peerUid: async () => process.getuid!() });
   sockets.push(socket);
   return counter;
 }
@@ -62,7 +62,7 @@ function failingSpawn(config: DukeConfig, line: string) {
 test('starts a server that is not running, then asks it for a nonce', async () => {
   const { configPath, config } = fixture();
   let counter = { issued: 0 };
-  const spawnServer = vi.fn(spawnLater(async () => { counter = await serve(config, PAIR); }));
+  const spawnServer = vi.fn(spawnLater(async () => { counter = await serve(config); }));
   const open = vi.fn(async (_url: string) => {});
 
   await launch({ configPath, open, alert: vi.fn(), spawnServer });
@@ -72,31 +72,15 @@ test('starts a server that is not running, then asks it for a nonce', async () =
   assert.deepEqual(open.mock.calls, [[`http://127.0.0.1:4310/launch#n=${NONCE}`]]);
 });
 
-test('reuses a running server on the same pair', async () => {
+test('reuses a running server', async () => {
   const { configPath, config } = fixture();
-  const counter = await serve(config, PAIR);
+  const counter = await serve(config);
   const spawnServer = vi.fn(spawnLater(() => {}));
   const open = vi.fn(async (_url: string) => {});
 
   await launch({ configPath, open, alert: vi.fn(), spawnServer });
 
   assert.equal(spawnServer.mock.calls.length, 0);
-  assert.equal(counter.issued, 1);
-  assert.deepEqual(open.mock.calls, [[`http://127.0.0.1:4310/launch#n=${NONCE}`]]);
-});
-
-test('shuts down a server on another pair, then starts the right one', async () => {
-  const { configPath, config } = fixture();
-  let shutdowns = 0;
-  await serve(config, OLD_PAIR, () => { shutdowns++; });
-  let counter = { issued: 0 };
-  const spawnServer = vi.fn(spawnLater(async () => { counter = await serve(config, PAIR); }));
-  const open = vi.fn(async (_url: string) => {});
-
-  await launch({ configPath, open, alert: vi.fn(), spawnServer });
-
-  assert.equal(shutdowns, 1);
-  assert.equal(spawnServer.mock.calls.length, 1);
   assert.equal(counter.issued, 1);
   assert.deepEqual(open.mock.calls, [[`http://127.0.0.1:4310/launch#n=${NONCE}`]]);
 });
@@ -110,7 +94,7 @@ test('stopDuke shuts a running server down and reports when none was running', a
   const { config } = fixture();
   assert.equal(await stopDuke(config.socket), false);
   let shutdowns = 0;
-  await serve(config, PAIR, () => { shutdowns++; });
+  await serve(config, () => { shutdowns++; });
 
   assert.equal(await stopDuke(config.socket), true);
   assert.equal(shutdowns, 1);
@@ -132,7 +116,7 @@ test('a server that never answers fails with a clear error, and the user is aler
 test('a child that exits early does not alert while a second click is still starting the server', async () => {
   const { configPath, config } = fixture();
   const spawnServer = vi.fn(() => {
-    setTimeout(() => { void serve(config, PAIR); }, 200);
+    setTimeout(() => { void serve(config); }, 200);
     return failingSpawn(config, 'Error: listen EADDRINUSE: address already in use 127.0.0.1:4310\n')();
   });
   const alert = vi.fn();
@@ -168,7 +152,7 @@ test('a port clash alerts with the configured port', async () => {
 
 test('a failed open alerts with a fixed message, with no URL or nonce', async () => {
   const { configPath, config } = fixture();
-  await serve(config, PAIR);
+  await serve(config);
   const alert = vi.fn();
   const open = vi.fn(async (url: string) => { throw new Error(`Command failed: /usr/bin/open ${url}`); });
 

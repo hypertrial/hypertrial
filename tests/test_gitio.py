@@ -1,21 +1,10 @@
-import json
 import os
-import subprocess
 import time
 
 import pytest
-from helpers import cat_object, git, replaced_loose_object
+from helpers import cat_object, git
 
-from mentat import evidence, gitio, project
-
-CONTRACT = {
-    "version": 1,
-    "claims": [{"id": "alpha", "statement": "Primary claim"}],
-    "formal": [
-        {"id": "proof", "claim": "alpha", "engine": "z3", "source": "model.smt2", "expected": "sat"}
-    ],
-    "behavior": [{"id": "native", "claim": "alpha", "argv": ["python3", "{checks}/check.py"]}],
-}
+from mentat import gitio
 
 
 def _commit_all(root):
@@ -33,81 +22,9 @@ def _fixed_repo(root):
     (root / "dir").mkdir()
     (root / "dir/b.py").write_bytes(b"print(1)\n")
     os.chmod(root / "dir/b.py", 0o755)
-    (root / ".mentat").mkdir()
-    (root / ".mentat/contract.json").write_text(json.dumps(CONTRACT))
-    (root / ".mentat/model.smt2").write_text("(assert true)\n")
-    (root / ".mentat/check.py").write_text("pass\n")
     git(root, "add", ".")
     git(root, "commit", "-qm", "base")
     return git(root, "rev-parse", "HEAD")
-
-
-def test_snapshot_and_approved_file_digests_are_pinned(tmp_path):
-    revision = _fixed_repo(tmp_path)
-    snapshot = project.snapshot(tmp_path, revision)
-    assert snapshot.files == {"a.txt": (0o644, b"alpha\n"), "dir/b.py": (0o755, b"print(1)\n")}
-    assert snapshot.digest == "dd2df11186ee11201b0356c60463461c1499211c90c697a837bded841a41c3b1"
-    assert project.tree_digest({"a.txt": (0o644, b"alpha\n")}) == (
-        "b7a1aedec12278ccae22e2a55eb0998a7fd0b63888822232983a7e00bf1611cb"
-    )
-    _, _, _, files = project.contract_inputs(tmp_path, revision)
-    assert sorted(files) == ["check.py", "contract.json", "model.smt2"]
-    approved = project.tree_digest({path: (0o644, data) for path, data in files.items()})
-    assert approved == "eba5b724c32e111f8268d48fb69990588322a21e781c5f8ed744dcad12cbe499"
-
-
-def test_canonical_json_bytes_and_digest_are_pinned():
-    value = {"b": [1, 2.5, None, True], "a": "é", "c": {"z": 0, "y": "x\n"}}
-    raw = evidence.json_bytes(value)
-    assert raw == b'{"a":"\\u00e9","b":[1,2.5,null,true],"c":{"y":"x\\n","z":0}}\n'
-    assert evidence.digest(raw) == (
-        "07c3469cad6bf3f7759d697bbb96dad4c06f3adb91a4b121bef36c30572814d7"
-    )
-    assert evidence.decode_json(raw) == value
-
-
-def test_every_git_invocation_carries_both_no_replace_protections(tmp_path, monkeypatch):
-    from mentat.showcases.polaris import evaluation, replay
-    from mentat.showcases.polaris.cli import candidate_repo
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    git(repo, "config", "user.name", "Test")
-    git(repo, "config", "user.email", "test@example.test")
-    files = {
-        ".mentat/contract.json": json.dumps(CONTRACT),
-        ".mentat/model.smt2": "(assert true)\n",
-        ".mentat/check.py": "pass\n",
-        f"{replay._PREFIX}command/setup.py": "setup\n",
-        "client/python/tests/test_setup_command.py": "# Frozen test\n",
-    }
-    for name, content in files.items():
-        (repo / name).parent.mkdir(parents=True, exist_ok=True)
-        (repo / name).write_text(content)
-    git(repo, "add", ".")
-    git(repo, "commit", "-qm", "base")
-    revision = git(repo, "rev-parse", "HEAD")
-    monkeypatch.setattr(evaluation, "BEFORE", revision)
-
-    invocations = []
-    real_popen = subprocess.Popen
-
-    def recording(argv, *args, **kwargs):
-        if argv[0] == "git":
-            invocations.append((argv, kwargs.get("env") or {}))
-        return real_popen(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", recording)
-    project.snapshot(repo, revision)
-    project.contract_inputs(repo, revision)
-    replay.snapshot(repo, revision)
-    assert evaluation._upstream_test(repo, "test_setup_command.py") == "# Frozen test\n"
-    assert candidate_repo(repo, tmp_path / "state") == repo.resolve()
-    assert len(invocations) >= 10
-    for argv, env in invocations:
-        assert argv[1] == "--no-replace-objects", argv
-        assert env.get("GIT_NO_REPLACE_OBJECTS") == "1", argv
 
 
 @pytest.fixture
@@ -182,47 +99,6 @@ def _substituted_object(root, revision, target):
     return git(root, "rev-parse", f"{revision}:a.txt"), "blob", b"omega\n"
 
 
-@pytest.mark.parametrize(
-    ("object_format", "target"),
-    [("sha1", "blob"), ("sha1", "tree"), ("sha1", "commit"), ("sha256", "blob")],
-)
-def test_snapshot_refuses_loose_object_whose_content_does_not_match_its_id(
-    object_repos, object_format, target
-):
-    root, revision = object_repos[object_format]
-    oid, kind, substituted = _substituted_object(root, revision, target)
-    with replaced_loose_object(root, oid, kind, substituted):
-        with pytest.raises(ValueError, match="integrity"):
-            project.snapshot(root, revision)
-
-
-@pytest.mark.parametrize("edit", ["retarget", "omit", "omit-scope"])
-def test_listing_that_disagrees_with_verified_trees_is_refused(tmp_path, monkeypatch, edit):
-    revision = _fixed_repo(tmp_path)
-    blob = git(tmp_path, "rev-parse", f"{revision}:dir/b.py")
-    other = git(tmp_path, "rev-parse", f"{revision}:a.txt")
-    real_ls_tree = project.ls_tree
-
-    def altered(root, rev, flags, scope, deadline):
-        records = list(real_ls_tree(root, rev, flags, scope, deadline))
-        if flags != "-rtz":
-            return records
-        if edit == "omit":
-            return [record for record in records if not record.endswith(b"\tdir/b.py")]
-        if edit == "omit-scope":
-            # Git omits the scope's own record and one child; the child list must still be checked.
-            return [
-                record
-                for record in records
-                if not record.endswith((b"\tdir", b"\tdir/b.py"))
-            ]
-        return [record.replace(blob.encode(), other.encode()) for record in records]
-
-    monkeypatch.setattr(project, "ls_tree", altered)
-    with pytest.raises(ValueError, match="integrity"):
-        project.snapshot(tmp_path, revision)
-
-
 @pytest.mark.parametrize("mode", [b"+100644", b"100_44", b"1006\t4", b"1006448", b""])
 def test_tree_modes_outside_octal_digits_fail_integrity(mode):
     with pytest.raises(ValueError, match="integrity"):
@@ -239,15 +115,6 @@ def test_read_file_refuses_symlink(tmp_path):
     with pytest.raises(ValueError, match="missing Git file"):
         gitio.read_file(tmp_path, revision, "link.py")
     assert gitio.read_file(tmp_path, revision, "target.py") == b"x = 1\n"
-
-
-@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
-def test_unmodified_snapshot_matches_committed_bytes(object_repos, object_format):
-    root, revision = object_repos[object_format]
-    snapshot = project.snapshot(root, revision)
-    assert snapshot.files == (
-        {"a.txt": (0o644, b"alpha\n"), "dir/b.py": (0o644, b"print(1)\n")}
-    )
 
 
 def _counted_runs(monkeypatch):
@@ -359,103 +226,3 @@ def test_batch_output_past_the_limit_is_a_size_error(tmp_path, monkeypatch):
     monkeypatch.setattr(gitio, "run", overflow)
     with pytest.raises(ValueError, match="^Git objects exceed size limit$"):
         gitio.read_blobs(tmp_path, {"a.txt": (0o644, blob.encode())})
-
-
-def test_read_files_isolates_missing_paths(tmp_path):
-    revision = _fixed_repo(tmp_path)
-    results = list(gitio.read_files(tmp_path, revision, ["a.txt", "missing", "dir/b.py"]))
-    assert [path for path, _ in results] == ["a.txt", "missing", "dir/b.py"]
-    assert results[0][1] == b"alpha\n"
-    assert isinstance(results[1][1], ValueError)
-    assert results[2][1] == b"print(1)\n"
-
-
-def test_project_listing_stops_at_file_limit(tmp_path, monkeypatch):
-    consumed = []
-    closed = []
-
-    def listing(root, revision, flags, scope, deadline):
-        try:
-            for index in range(10):
-                consumed.append(index)
-                yield f"100644 blob {'a' * 40}\tfile{index}".encode()
-        finally:
-            closed.append(True)
-
-    monkeypatch.setattr(project, "ls_tree", listing)
-    monkeypatch.setattr(project, "MAX_FILES", 2)
-    with pytest.raises(ValueError, match="too many files"):
-        project._tree_records(tmp_path, "unused", approved=True)
-    assert consumed == [0, 1, 2]
-    assert closed == [True]
-
-
-def test_read_files_isolates_failed_batch(tmp_path, monkeypatch):
-    revision = _fixed_repo(tmp_path)
-    real_read = gitio.read_blobs
-
-    def fail_one(root, entries, **kwargs):
-        if "a.txt" in entries:
-            raise OSError("unavailable")
-        return real_read(root, entries, **kwargs)
-
-    monkeypatch.setattr(gitio, "read_blobs", fail_one)
-    results = dict(gitio.read_files(tmp_path, revision, ["a.txt", "dir/b.py"]))
-    assert isinstance(results["a.txt"], ValueError)
-    assert results["dir/b.py"] == b"print(1)\n"
-
-
-def test_read_files_limits_blob_batches_to_sixteen(tmp_path, monkeypatch):
-    _fixed_repo(tmp_path)
-    for index in range(17):
-        (tmp_path / f"source{index}.txt").write_bytes(b"alpha\n")
-    revision = _commit_all(tmp_path)
-    sizes = []
-    real_read = gitio.read_blobs
-
-    def record(root, entries, **kwargs):
-        sizes.append(len(entries))
-        return real_read(root, entries, **kwargs)
-
-    monkeypatch.setattr(gitio, "read_blobs", record)
-    results = list(gitio.read_files(tmp_path, revision, [f"source{i}.txt" for i in range(17)]))
-    assert all(value == b"alpha\n" for _, value in results)
-    assert sizes == [16, 1]
-
-
-def test_read_file_entries_preserve_identity_order_and_revisions(tmp_path):
-    first = _fixed_repo(tmp_path)
-    os.symlink('a.txt', tmp_path / 'link')
-    (tmp_path / 'a.txt').write_bytes(b'changed\x00bytes\n')
-    second = _commit_all(tmp_path)
-    paths = ['dir/b.py', 'missing', 'a.txt', 'dir', 'link', 'dir/b.py']
-    results = list(gitio.read_file_entries(tmp_path, second, paths))
-    assert [path for path, _ in results] == paths
-    for index in (1, 3, 4):
-        assert isinstance(results[index][1], ValueError)
-    executable_oid = git(tmp_path, 'rev-parse', f'{second}:dir/b.py')
-    ordinary_oid = git(tmp_path, 'rev-parse', f'{second}:a.txt')
-    assert results[0][1] == ('100755', executable_oid, b'print(1)\n')
-    assert results[5][1] == results[0][1]
-    assert results[2][1] == ('100644', ordinary_oid, b'changed\x00bytes\n')
-    old_oid = git(tmp_path, 'rev-parse', f'{first}:a.txt')
-    assert gitio.read_file_entry(tmp_path, first, 'a.txt') == ('100644', old_oid, b'alpha\n')
-    assert gitio.read_file_entry(tmp_path, second, 'a.txt') == results[2][1]
-    assert gitio.read_file(tmp_path, first, 'a.txt') == b'alpha\n'
-    assert list(gitio.read_files(tmp_path, second, ['a.txt'])) == [('a.txt', b'changed\x00bytes\n')]
-    for path in ('missing', 'dir', 'link'):
-        with pytest.raises(ValueError, match='missing Git file'):
-            gitio.read_file_entry(tmp_path, second, path)
-    assert list(gitio.read_file_entries(tmp_path, second, [])) == []
-
-
-def test_read_file_entries_groups_nested_files_into_fewer_git_processes(tmp_path, monkeypatch):
-    revision = _fixed_repo(tmp_path)
-    paths = ['a.txt', 'dir/b.py', '.mentat/model.smt2', '.mentat/check.py']
-    calls = _counted_runs(monkeypatch)
-    individual = [gitio.read_file_entry(tmp_path, revision, path) for path in paths]
-    single_count = len(calls)
-    calls.clear()
-    grouped = list(gitio.read_file_entries(tmp_path, revision, paths))
-    assert grouped == list(zip(paths, individual, strict=True))
-    assert len(calls) < single_count

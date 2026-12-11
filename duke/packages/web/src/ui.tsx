@@ -10,5 +10,3 @@ export function Dialog({ title, children, close, returnFocus, className, locked 
 export function Status({ value }: { value: string }) { return <span className={'status status-' + value}><span className="status-dot"/>{value.replaceAll('-', ' ')}</span>; }
 export function ErrorNotice({ error, tabIndex }: { error: unknown; tabIndex?: number }) { return error ? <div role="alert" className="error" tabIndex={tabIndex}>{error instanceof Error ? error.message : String(error)}</div> : null; }
 export function Empty({ title, children }: { title: string; children: ReactNode }) { return <div className="empty"><div className="empty-mark">✳</div><h3>{title}</h3><p>{children}</p></div>; }
-export function short(value?: string) { return value ? value.slice(0, 9) : 'Not captured'; }
-export function date(value: string) { return new Date(value).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }

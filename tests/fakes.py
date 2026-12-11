@@ -11,9 +11,7 @@ import tempfile
 from pathlib import Path
 
 from mentat import colima, gitio
-from mentat.autonomy_config import default_config
-from mentat.autonomy_policy import worker_profile
-from mentat.autonomy_runtime import source_tree
+from mentat.runtime import source_tree
 
 
 class FakeWorker:
@@ -23,14 +21,15 @@ class FakeWorker:
         self._cancelled = False
         self.expected_profile = None
 
-    def diagnostics(self) -> dict:
-        return {"status": "ready", "runner": {"state": "fake"}}
-
     def cancel_all(self) -> None:
         self._cancelled = True
 
     def run(self, repo: Path, rev: str, argv: list[str], *, timeout_seconds: int = 600) -> dict:
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a and "\0" not in a for a in argv):
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(a, str) and a and "\0" not in a for a in argv)
+        ):
             raise ValueError("argv must contain nonempty strings")
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 7200:
             raise ValueError("invalid worker timeout")
@@ -60,32 +59,29 @@ class FakeWorker:
                 return {"status": "incomplete", "reason": str(exc)}
         stdout = done.stdout.decode("utf-8", "replace")
         if done.returncode == 0:
-            return {"status": "succeeded", "returncode": 0, "stdout": stdout, "stderr": "",
-                    "revision": rev, "tools": tools}
-        return {"status": "failed", "returncode": done.returncode, "stdout": stdout,
-                "stderr": done.stderr.decode("utf-8", "replace"), "revision": rev, "tools": tools}
+            return {
+                "status": "succeeded",
+                "returncode": 0,
+                "stdout": stdout,
+                "stderr": "",
+                "revision": rev,
+                "tools": tools,
+            }
+        return {
+            "status": "failed",
+            "returncode": done.returncode,
+            "stdout": stdout,
+            "stderr": done.stderr.decode("utf-8", "replace"),
+            "revision": rev,
+            "tools": tools,
+        }
 
 
 PINNED_IMAGE = "sha256:" + "a" * 64
 
 
-def pinned(config: dict) -> dict:
-    """A workspace config with the runner image pinned, as `mentat image build --pin` writes it."""
-    return {**config, "runner": {**config["runner"], "image": PINNED_IMAGE}}
-
-
-# The worker_profile that pin_policy stores for the pinned runner; check_policy refuses any other.
-DOCKER_PROFILE = worker_profile(pinned(default_config(Path("/nonexistent"))))
-
-
-def stored_policy(policy: dict) -> dict:
-    """A hand-written policy as pin_policy stores it, with the pinned Docker worker profile."""
-    return {**policy, "worker_profile": DOCKER_PROFILE}
-
-
 FAKE_CONTEXT = "fake-runner"
 FAKE_IMAGE_ID = "sha256:" + "b" * 64
-FAKE_DOCKER_IMAGE = "example/test@sha256:" + "0" * 64
 
 
 class FakeEngine:
@@ -102,7 +98,9 @@ class FakeEngine:
             return 0, b"linux/arm64 29.0.0 true true true", b""
         if args[:2] == ("image", "inspect"):
             return 0, f"{FAKE_IMAGE_ID} linux/arm64 {{}}".encode(), b""
-        if args[0] == "ps":  # the worker sweeps orphans at start; the fake keeps no labelled containers
+        if (
+            args[0] == "ps"
+        ):  # the worker sweeps orphans at start; the fake keeps no labelled containers
             return 0, b"", b""
         if args[0] == "create":
             return self._create(args)
@@ -127,7 +125,12 @@ class FakeEngine:
             return self._start(args[-1], timeout)
         if args[0] == "inspect":
             container = self.containers[args[-1]]
-            state = {"Status": "exited", "ExitCode": container["code"], "OOMKilled": False, "Error": ""}
+            state = {
+                "Status": "exited",
+                "ExitCode": container["code"],
+                "OOMKilled": False,
+                "Error": "",
+            }
             return 0, json.dumps(state).encode(), b""
         if args[0] == "rm":
             container = self.containers.pop(args[-1], None)

@@ -30,7 +30,9 @@ def _colima_not_installed(argv, timeout):
 @pytest.fixture(autouse=True)
 def fake_runner(request, tmp_path_factory, monkeypatch):
     """Unit tests never reach a Docker engine or colima: every module that imports the engine gets fakes.FakeEngine."""
-    if request.node.get_closest_marker("docker") or request.node.get_closest_marker("unfaked_docker"):
+    if request.node.get_closest_marker("docker") or request.node.get_closest_marker(
+        "unfaked_docker"
+    ):
         return
     from fakes import FAKE_CONTEXT, FakeEngine
 
