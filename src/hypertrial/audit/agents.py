@@ -104,15 +104,20 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "step invokes a public method on it. Each step and expected observation has an id, and each expected observation "
         "names the obligation refs it tests, which must be listed in the check's obligations. Use only the public API of the "
         "listed packages, and one stateful trace may serve several obligations. Give known-good and known-bad expected "
-        "observation sequences as controls. An obligation whose evidence is proof needs a z3 check (an SMT-LIB2 script that "
-        "asserts the negation of the stated property; unsat validates it) or a lean check, plus a trace that ties the model "
-        "to the code, and model_of names the code the model stands for. Never write code to be executed.",
+        "observation sequences as controls. An expected raises names the exception by its class name: module-qualified for a "
+        "package class (pkg.mod.QueueFull), bare for a builtin (ValueError). An obligation whose evidence is proof needs a z3 "
+        "check or a lean check. A z3 script asserts exactly one negated property, named negated_property with :named, and "
+        "unsat validates it only if the same premises without that assertion are satisfiable. A lean statement must state "
+        "the obligation, not a trivial truth. A proof also needs a trace that calls into the code, and model_of names the "
+        "code the model stands for. Never write code to be executed.",
     ),
     "checks.qualify": (
         "discriminator",
         "Qualify each proposed check against these obligations and the sources. Check its coverage, that its expected "
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
-        "API, and that the check applies to the obligation as written. Answer each check qualified, revise with notes, or "
+        "API, and that the check applies to the obligation as written. Reject a step tagged to an obligation it does not "
+        "exercise. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states "
+        "the obligation itself. Answer each check qualified, revise with notes, or "
         "gap when the obligation cannot be checked this way. Report fas_issue when an obligation is not atomic or not "
         "accurate to its claims, and cas_issue with the approved claim IDs when the specification itself is wrong or "
         "incomplete. An implementation defect alone is neither.",
@@ -121,20 +126,24 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "generator",
         "Read the runs of this obligation and say what they show. Answer supports when every cited run passed or validated "
         "and the cited steps matched; contradicts when a cited observation did not match or a cited proof was refuted; "
-        "open when the runs do not settle it. Cite the run digests and the step and observation ids you rely on, and give "
-        "a one-paragraph plain statement.",
+        "open when the runs do not settle it. A supports finding on an obligation whose evidence is proof must cite a "
+        "validated proof. Cite the run digests and the step and observation ids you rely on, and give a one-paragraph "
+        "plain statement. Each observation shows its step, the outcome that step expected, and what it observed.",
     ),
     "findings.corroborate": (
         "discriminator",
-        "Critique this contradiction from its observations and the sources. Answer reproduced when the observations show the "
+        "Critique this contradiction from its observations, each with the outcome its step expected, and the sources. Answer "
+        "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
         "claims, or rejected when it is not.",
     ),
     "findings.confirm": (
         "discriminator",
         "Confirm that this supports finding meets its obligation's evidence standard: a behavioral obligation needs trace runs "
-        "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Answer "
-        "confirmed, or rejected with the reason.",
+        "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Judge whether "
+        "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the matched step ids "
+        "that test it. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
+        "and is exercised, else rejected with the reason.",
     ),
 }
 

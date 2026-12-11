@@ -146,7 +146,13 @@ def run(**changes) -> RunRecord:
         },
         "entry_point": "queue.Queue",
         "observations": [
-            {"step": "s1", "observation": "obs1", "observed": _outcome(None), "matched": True}
+            {
+                "step": "s1",
+                "observation": "obs1",
+                "expected": _outcome(None),
+                "observed": _outcome(None),
+                "matched": True,
+            }
         ],
         "unattempted": ["s2"],
         "outcome": "stopped",

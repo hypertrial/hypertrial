@@ -10,6 +10,8 @@ settled, the draft report is built. Each agent call goes through ctx.ask and eac
 round replays its answers and stores the same records.
 """
 
+import hashlib
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,10 +24,12 @@ from .agents import Source
 from .cas import Wire, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
-from .ledger import Ledger, covers, expecting_steps, passes, ref_of, unmatched
+from .ledger import Ledger, expecting_steps, passes, ref_of, unmatched, validated
 from .records import (
+    CONFIRMING,
     CORROBORATING,
     PROOF_OUTCOMES,
+    Call,
     CasVersion,
     Check,
     CheckKind,
@@ -61,7 +65,7 @@ from .records import AuditStatus as Status
 MAX_BATCH = 4  # obligations one round proposes checks for
 UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap is recorded
 TRACE_SECONDS = 600
-PROOF_SECONDS = 300
+PROOF_SECONDS = 120  # the Lean checker accepts 1 to 120 seconds
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 NO_MODEL_LIMIT = "the proof has no model-to-code evidence, so it is a model result"
 
@@ -74,6 +78,7 @@ class Runner:
     run_trace: Callable[..., dict]
     run_z3: Callable[..., dict]
     run_lean: Callable[..., dict]
+    audit_lean: Callable[[ProofBody], dict]
     z3_image: Callable[[], str]
     lean_image: Callable[[], str]
 
@@ -83,6 +88,7 @@ DOCKER = Runner(
     run_trace=execute.run_trace,
     run_z3=execute.run_z3,
     run_lean=execute.run_lean,
+    audit_lean=execute.audit_lean,
     z3_image=execute.z3_image,
     lean_image=proof_checker.lean_image,
 )
@@ -168,7 +174,20 @@ FINDING_SCHEMA = _object(
 CORROBORATE_SCHEMA = _object(
     {"verdict": _choice("reproduced", "witness_confirmed", "rejected"), "notes": STRING}
 )
-CONFIRM_SCHEMA = _object({"verdict": _choice("confirmed", "rejected"), "notes": STRING})
+CONFIRM_SCHEMA = _object(
+    {
+        "verdict": _choice("confirmed", "rejected"),
+        "exercised": {
+            "type": "boolean",
+            "description": "whether the observed steps exercise the obligation's statement",
+        },
+        "steps": {
+            **STRINGS,
+            "description": "the step IDs that exercise it: matched steps that test this obligation",
+        },
+        "notes": STRING,
+    }
+)
 
 
 class CheckOut(Wire):
@@ -221,6 +240,8 @@ class CorroborateOut(Wire):
 
 class ConfirmOut(Wire):
     verdict: Literal["confirmed", "rejected"]
+    exercised: bool = False
+    steps: list[str] = []
     notes: str = ""
 
 
@@ -246,9 +267,20 @@ def _check_wire(check: Check) -> dict[str, Any]:
     }
 
 
+def _step_wire(step: Construct | Call) -> dict[str, Any]:
+    """A step as the agents read it: its operation, what it names, and its arguments."""
+    if isinstance(step, Construct):
+        return {"op": "construct", "target": step.target, "args": step.args}
+    return {"op": "call", "receiver": step.receiver, "method": step.method, "args": step.args}
+
+
 def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, Any]:
-    """A run as the Generator and the Discriminators read it: the observations of the steps that expect the obligation."""
+    """A run as the Generator and the Discriminators read it: the observations of the steps that expect the obligation,
+    each with its step, the outcome the step expected, and what it observed."""
     steps = set(expecting_steps(check, ref))
+    by_id = (
+        {step.id: step for step in check.body.steps} if isinstance(check.body, TraceBody) else {}
+    )
     return {
         "digest": digest,
         "kind": check.kind,
@@ -258,6 +290,8 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
             {
                 "step": item.step,
                 "observation": item.observation,
+                **_step_wire(by_id[item.step]),
+                "expected": item.expected.model_dump(mode="json"),
                 "observed": item.observed.model_dump(mode="json"),
                 "matched": item.matched,
             }
@@ -267,6 +301,19 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
         "unattempted": [step for step in run.unattempted if step in steps],
         "proof": run.proof.model_dump(mode="json") if run.proof is not None else None,
     }
+
+
+def _claims(ctx: Context, obligations: Sequence[Obligation]) -> list[Claim]:
+    return [ctx.get(digest, Claim) for obligation in obligations for digest in obligation.depends]
+
+
+_TRIVIAL = r"\btheorem\s+{name}\s*:\s*\(?\s*(?:True|\u22a4)\s*\)?\s*(?::=|by\b|$)"
+
+
+def _trivial(body: ProofBody) -> bool:
+    """Whether a Lean statement is literally True: it proves nothing about the obligation. Only that is detected here."""
+    pattern = _TRIVIAL.format(name=re.escape(body.theorem or ""))
+    return re.search(pattern, body.stated_property, re.MULTILINE) is not None
 
 
 def _packages(inventory: Inventory) -> set[str]:
@@ -324,17 +371,6 @@ def _probe(probe: Callable[[], str]) -> str | None:
     return None
 
 
-def _no_prover(runner: Runner) -> str | None:
-    """None when a proof checker is ready for proof obligations; both reasons when neither is."""
-    z3 = _probe(runner.z3_image)
-    if z3 is None:
-        return None
-    lean = _probe(runner.lean_image)
-    if lean is None:
-        return None
-    return f"No proof checker is ready for the proof obligations: {z3}. {lean}"
-
-
 def _checker_missing(runner: Runner, kinds: set[CheckKind]) -> str | None:
     """The reason a proposed check's checker is not ready, or None."""
     if CheckKind.Z3 in kinds:
@@ -377,7 +413,9 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     return None
 
 
-def _check(ctx: Context, row: CheckOut, digests: dict[str, str], packages: set[str]) -> Check | str:
+def _check(
+    ctx: Context, row: CheckOut, digests: dict[str, str], packages: set[str], runner: Runner
+) -> Check | str:
     """The Check record a proposed check becomes, or the engine's reason for refusing it."""
     try:
         refs = list(dict.fromkeys(row.obligations))
@@ -398,6 +436,12 @@ def _check(ctx: Context, row: CheckOut, digests: dict[str, str], packages: set[s
             body = ProofBody.model_validate(row.body)
             if row.kind == "z3":
                 execute.check_script(body.source)
+            else:
+                if _trivial(body):
+                    return f"check {row.id} is refused: its Lean statement is literally True, so it proves nothing"
+                audited = runner.audit_lean(body)
+                if audited["status"] != "accepted":
+                    return f"check {row.id}: the approved Lean statement failed its audit: {audited['detail'][:300]}"
             for source in body.model_of:
                 ctx.source(source.path, source.lines)  # the code a model stands for must be pinned
         return Check(
@@ -504,11 +548,11 @@ def _reproduces(run: RunRecord, check: Check, again: RunRecord, ref: str) -> boo
 
 
 def _cited_problems(
-    out: FindingOut, runs: dict[str, tuple[RunRecord, Check]], ref: str
+    out: FindingOut, runs: dict[str, tuple[RunRecord, Check]], ref: str, proof_required: bool
 ) -> tuple[list[str], list[str], list[Cite]]:
     """The engine's checks on a proposed finding, before any Discriminator sees it: the runs it cites, the observations
-    it cites (only steps that expect the obligation count), and its verdict's rule. Returns the problems, the cited run
-    digests and the valid citations."""
+    it cites (only steps that expect the obligation count), and its verdict's rule. A supports finding on an obligation
+    whose evidence is proof must cite a validated proof. Returns the problems, the cited run digests and the citations."""
     problems: list[str] = []
     if not out.statement.strip():
         problems.append("it has no statement")
@@ -548,7 +592,26 @@ def _cited_problems(
             problems.append("a supports finding cites a run that did not pass the obligation")
         if any(not item.matched for item in observed):
             problems.append("a supports finding cites a step that did not match")
+        if proof_required and not any(validated(runs[digest][0]) for digest in cited):
+            problems.append("this obligation needs a validated proof, and the finding cites none")
     return problems, cited, [] if problems else citations
+
+
+def _exercise_problem(judged: ConfirmOut, known, cited: list[str], ref: str) -> str | None:
+    """The engine's check on a confirmation: the observed steps must exercise the obligation. A validated proof exercises
+    its statement by itself; otherwise each step the confirmation names must be a matched step that tests it."""
+    if not judged.exercised:
+        return "the observed steps do not exercise the obligation's statement"
+    proven = any(validated(known[digest][0]) for digest in cited)
+    testing = {step for digest in cited for step in expecting_steps(known[digest][1], ref)}
+    matched = {
+        item.step for digest in cited for item in known[digest][0].observations if item.matched
+    }
+    named_bad = [step for step in judged.steps if step not in testing or step not in matched]
+    if named_bad or (not judged.steps and not proven):
+        named = ", ".join(named_bad) or "none was named"
+        return f"the steps named do not test the obligation as matched steps: {named}"
+    return None
 
 
 def _finding(
@@ -559,11 +622,12 @@ def _finding(
     digest: str,
     obligation: Obligation,
     fresh: list[tuple[str, RunRecord, Check]],
-    material: list[Source],
 ) -> None:
     """Propose a finding on one obligation from its runs, then corroborate it: a contradiction is reproduced in a fresh
-    run and judged twice, a supports finding is confirmed once. Its verdict and its state are stored as a Finding."""
+    run and judged twice, a supports finding is confirmed twice by separate Discriminators. Its verdict and its state are
+    stored as a Finding. The sources are the obligation's own claims."""
     ref = ref_of(obligation)
+    material = _material(ctx, _claims(ctx, [obligation]))
     history = ledger.runs_of(digest, ref)
     known = {run_digest: (run, check) for run_digest, run, check in history}
     answer = ctx.ask(
@@ -579,7 +643,9 @@ def _finding(
     )
     if answer.verdict == "open":
         return
-    problems, cited, citations = _cited_problems(answer, known, ref)
+    problems, cited, citations = _cited_problems(
+        answer, known, ref, obligation.evidence is Evidence.PROOF
+    )
     runs = list(dict.fromkeys(cited or [run_digest for run_digest, _, _ in fresh]))
     critiques: list[Critique] = []
     reproduction: str | None = None
@@ -632,30 +698,41 @@ def _finding(
             if all(critique.verdict in CORROBORATING for critique in critiques):
                 state = FindingState.CORROBORATED
     else:  # supports
-        judged = ctx.ask(
-            "discriminator",
-            "findings.confirm",
-            artifact={
-                "obligation": _obligation_wire(obligation),
-                "finding": {"statement": answer.statement, "verdict": verdict},
-                "runs": [_run_wire(d, known[d][0], known[d][1], ref) for d in cited],
-            },
-            schema=CONFIRM_SCHEMA,
-            sources=material,
-            parse=ConfirmOut.model_validate,
-        )
-        critiques.append(
-            Critique(
-                agent="findings.confirm",
-                verdict=CritiqueVerdict(judged.verdict),
-                notes=judged.notes,
+        shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
+        for index in (1, 2):  # two separate Discriminator calls, each in a fresh context
+            judged = ctx.ask(
+                "discriminator",
+                "findings.confirm",
+                artifact={
+                    "review": index,
+                    "obligation": _obligation_wire(obligation),
+                    "finding": {"statement": answer.statement, "verdict": verdict},
+                    "runs": shown,
+                },
+                schema=CONFIRM_SCHEMA,
+                sources=material,
+                parse=ConfirmOut.model_validate,
             )
-        )
-        if judged.verdict == "confirmed":
+            trouble = (
+                _exercise_problem(judged, known, cited, ref)
+                if judged.verdict == "confirmed"
+                else None
+            )
+            critiques.append(
+                Critique(
+                    agent=f"findings.confirm.{index}",
+                    verdict=CritiqueVerdict.REJECTED
+                    if trouble
+                    else CritiqueVerdict(judged.verdict),
+                    notes=trouble or judged.notes,
+                )
+            )
+        if all(critique.verdict in CONFIRMING for critique in critiques):
             state = FindingState.CORROBORATED
     ctx.put(
         Finding(
-            id=f"finding-{runs[0][:16]}",
+            id=f"finding-{ctx.meter.rounds['ivl']}-"
+            + hashlib.sha256(json_bytes({"obligation": ref, "runs": runs})).hexdigest()[:12],
             obligation=ref,
             verdict=verdict,
             state=state,
@@ -698,7 +775,8 @@ def _finished(ctx: Context, obligations: Sequence[str]) -> Status:
 
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
-    open obligations. A round ends in another round, a returned FAS or CAS issue, or the draft report."""
+    open obligations. A round ends in another round, a returned FAS or CAS issue, or the draft report. The checkers a
+    proof needs are probed before the round is used, so a missing one holds without spending a round."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         return Hold("There is no qualified FAS to verify")
@@ -716,13 +794,11 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     if isinstance(image, Hold):
         return image
     if any(obligation.evidence is Evidence.PROOF for _, obligation in batch):
-        no_prover = _no_prover(runner)
-        if no_prover is not None:
-            return Hold(no_prover)
-    claims = [ctx.get(digest, Claim) for _, obligation in batch for digest in obligation.depends]
-    material = _material(ctx, claims)
-    inventory = _inventory(ctx)
-    packages = _packages(inventory)
+        # Both checkers are required: the Generator chooses the kind after this probe.
+        missing = _checker_missing(runner, {CheckKind.Z3, CheckKind.LEAN})
+        if missing is not None:
+            return Hold(missing, HoldAction.OPEN_SETTINGS)
+    packages = _packages(_inventory(ctx))
     notes = _notes(ledger, batch)
     ctx.use_round()
     answer = ctx.ask(
@@ -733,7 +809,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             "obligations": [_obligation_wire(obligation) for _, obligation in batch],
         },
         schema=PROPOSE_SCHEMA,
-        sources=material,
+        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in batch])),
         notes=notes,
         parse=ProposeOut.model_validate,
     )
@@ -742,7 +818,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     checks: list[Check] = []
     problems: list[str] = []
     for row in answer.checks:
-        built = _check(ctx, row, open_refs, packages)
+        built = _check(ctx, row, open_refs, packages, runner)
         if isinstance(built, str):
             problems.append(built)
         elif any(built.id == other.id for other in checks):
@@ -756,23 +832,17 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         _unqualified_gaps(ctx, Ledger(ctx), batch)
         return _finished(ctx, fas.obligations)
 
-    missing = _checker_missing(runner, {check.kind for check in checks})
-    if missing is not None:
-        return Hold(missing, HoldAction.OPEN_SETTINGS)
     touched_refs = {ref for check in checks for ref in check.obligations}
+    asked = [obligation for _, obligation in pending if ref_of(obligation) in touched_refs]
     qualified = ctx.ask(
         "discriminator",
         "checks.qualify",
         artifact={
-            "obligations": [
-                _obligation_wire(obligation)
-                for _, obligation in pending
-                if ref_of(obligation) in touched_refs
-            ],
+            "obligations": [_obligation_wire(obligation) for obligation in asked],
             "checks": [_check_wire(check) for check in checks],
         },
         schema=QUALIFY_SCHEMA,
-        sources=material,
+        sources=_material(ctx, _claims(ctx, asked)),
         parse=QualifyOut.model_validate,
     )
     cas_issues = [issue for issue in qualified.issues if issue.kind == "cas_issue"]
@@ -791,14 +861,6 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 for issue in cas_issues
             ],
         )
-    fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
-    if fas_issues:
-        note = "; ".join(
-            f"{', '.join(issue.obligations) or 'an obligation'} is not atomic or accurate: "
-            f"{issue.reason or 'see the sources'}"
-            for issue in fas_issues
-        )
-        return _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
 
     rows = {row.id: row for row in qualified.verdicts}
     notes_out: list[str] = []
@@ -807,19 +869,13 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             "A cas_issue must name the approved claims it concerns; it was treated as a revision."
         )
     stored: list[tuple[str, Check]] = []  # the qualified checks, with their digests
+    gapped: list[tuple[Check, str]] = []  # a gap verdict settles nothing by itself: see below
     for check in checks:
         row = rows.get(check.id)
         if row is None:
             notes_out.append(f"check {check.id} got no verdict")
         elif row.verdict == "gap":
-            for ref in check.obligations:
-                _gap(
-                    ctx,
-                    open_refs[ref],
-                    ref,
-                    GapLabel.UNSUPPORTED,
-                    row.notes or "not checkable this way",
-                )
+            gapped.append((check, row.notes or "not checkable this way"))
         elif row.verdict == "revise":
             notes_out.append(f"check {check.id}: {row.notes or 'revise it'}")
         else:
@@ -830,8 +886,23 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             )
             stored.append((ctx.put(qualified_check), qualified_check))
     stored = list({digest: (digest, check) for digest, check in stored}.values())
+    # A gap verdict gaps an obligation only when no qualified check, this round or earlier, tests it.
+    stored_refs = {ref for _, check in stored for ref in check.obligations}
+    current = Ledger(ctx)
+    for check, reason_text in gapped:
+        for ref in check.obligations:
+            if ref not in stored_refs and not current.checks(open_refs[ref]):
+                _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
     _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out))
     _unqualified_gaps(ctx, Ledger(ctx), batch)
+    fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
+    if fas_issues:
+        note = "; ".join(
+            f"{', '.join(issue.obligations) or 'an obligation'} is not atomic or accurate: "
+            f"{issue.reason or 'see the sources'}"
+            for issue in fas_issues
+        )
+        return _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
 
     round_runs: list[tuple[str, RunRecord, Check]] = []
     for check_digest, check in stored:
@@ -840,14 +911,20 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         round_runs.append((ctx.put(run), run, check))
 
     ledger = Ledger(ctx)
-    touched = {ref for _, check in stored for ref in check.obligations}
     for digest, obligation in pending:
         ref = ref_of(obligation)
-        if ref not in touched or ledger.settled(digest, ref):
+        fresh = [entry for entry in round_runs if ref in entry[2].obligations]
+        if not fresh or ledger.corroborated(digest, ref):
+            continue
+        _finding(ctx, runner, image, ledger, digest, obligation, fresh)
+    # An obligation that rounds have tried without settling stays open until the attempt limit, then gets its gap.
+    ledger = Ledger(ctx)
+    for digest, obligation in pending:
+        ref = ref_of(obligation)
+        tries = ledger.tried(digest, ref)
+        if ledger.settled(digest, ref) or len(tries) < UNQUALIFIED_LIMIT:
             continue
         runs = ledger.runs_of(digest, ref)
-        if any(covers(run, check, ref) for _, run, check in runs):
-            continue
         label = (
             GapLabel.INCONCLUSIVE
             if any(run.outcome is RunOutcome.ERROR for _, run, _ in runs)
@@ -859,14 +936,6 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             digest,
             ref,
             label,
-            f"No run settled {ref}: {'; '.join(limits) or 'no run reached it'}",
+            f"No run settled {ref} in {len(tries)} rounds: {'; '.join(limits) or 'no run reached it'}",
         )
-
-    ledger = Ledger(ctx)
-    for digest, obligation in pending:
-        ref = ref_of(obligation)
-        fresh = [entry for entry in round_runs if ref in entry[2].obligations]
-        if not fresh or ledger.settled(digest, ref):
-            continue
-        _finding(ctx, runner, image, ledger, digest, obligation, fresh, material)
     return _finished(ctx, fas.obligations)

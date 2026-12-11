@@ -22,7 +22,7 @@ WORKDIR /src
 COPY pyproject.toml uv.lock ./
 RUN UV_PROJECT_ENVIRONMENT=/opt/hypertrial/link/.venv uv sync --locked --no-install-project
 # UV_NO_SYNC: `uv run` uses the linked environment as built; a sync would try to build the project offline and fail.
-ENV PYTHONPATH=/work/src:/work UV_OFFLINE=1 UV_NO_SYNC=1
+ENV UV_OFFLINE=1 UV_NO_SYNC=1
 """.replace("__DEBIAN__", _DEBIAN_PYTHON)
 
 # The Hypertrial-owned Lean image, built by runner.image.build with template lean.

@@ -39,7 +39,7 @@ def trace_body() -> TraceBody:
                 step(
                     "call",
                     "d",
-                    _outcome("raises", "QueueFull"),
+                    _outcome("raises", f"{PACKAGE}.QueueFull"),
                     receiver="mk",
                     method="enqueue",
                     args=["A"],
@@ -53,6 +53,12 @@ def trace_body() -> TraceBody:
 
 
 def observation(sid, observed, matched):
+    """An observed item as the harness writes it: a returned value carries the digest of its canonical JSON."""
+    if "returned" in observed:
+        observed = {
+            "returned": observed["returned"],
+            "sha256": trace_harness.digest(observed["returned"]),
+        }
     return {"step": sid, "observation": f"{sid}.o", "observed": observed, "matched": matched}
 
 
@@ -61,18 +67,20 @@ def document(observations, unattempted=(), outcome="passed", **extra):
         "observations": observations,
         "unattempted": list(unattempted),
         "outcome": outcome,
+        "interpreter": "3.12.0",
         **extra,
     }
     return json.dumps(doc)
 
 
 OK_MK = observation("mk", {"returned": None}, True)
-OK_D = observation("d", {"raised": "QueueFull", "message": "full"}, True)
+OK_D = observation("d", {"raised": f"{PACKAGE}.QueueFull", "message": "full"}, True)
 OK_E = observation("e", {"returned": "A"}, True)
 
 
 def test_a_passed_document_becomes_observed_records_and_a_valid_run_record():
     fields = execute.parse_output(document([OK_MK, OK_D, OK_E]), trace_body())
+    assert fields.pop("interpreter") == "3.12.0"
     assert fields["outcome"] is RunOutcome.PASSED
     assert fields["unattempted"] == []
     assert [item.matched for item in fields["observations"]] == [True, True, True]
@@ -191,7 +199,14 @@ def test_a_document_with_a_non_json_observed_value_is_a_value_error_not_a_crash(
     ],
 )
 def test_the_allow_list_accepts_the_commands_a_check_needs(script):
-    execute.check_script(script)
+    execute.check_script(script + NAMED_NEGATION)
+
+
+def test_a_script_must_assert_its_negated_property_once_and_named():
+    with pytest.raises(ValueError, match="negated_property"):
+        execute.check_script("(declare-const x Int)(check-sat)")
+    with pytest.raises(ValueError, match="negated_property"):
+        execute.check_script("(declare-const x Int)(check-sat)" + NAMED_NEGATION * 2)
 
 
 @pytest.mark.parametrize(
@@ -233,7 +248,10 @@ def _z3_check(source: str) -> Check:
     )
 
 
-NEGATION = "(declare-const x Int)(assert (not (> (+ x 1) x)))(check-sat)"
+NAMED_NEGATION = "(assert (! true :named negated_property))"
+NEGATION = (
+    "(declare-const x Int)(assert (! (not (> (+ x 1) x)) :named negated_property))(check-sat)"
+)
 
 
 @pytest.fixture
@@ -242,8 +260,14 @@ def z3_solver(monkeypatch):
     seen = {}
 
     def fake_run(image_id, argv, inputs, outputs, deadline):
-        seen["argv"], seen["script"] = argv, inputs["check.smt2"].decode()
-        return 0, {"code": b"0\n", "out": seen.get("out", b""), "err": b""}
+        script = inputs["check.smt2"].decode()
+        seen.setdefault("argv", argv)
+        seen.setdefault("script", script)  # the first run is the proof; later runs are the premises
+        if "negated_property" in script:
+            out = seen.get("out", b"")
+        else:  # the premises alone, run without the negated property
+            out = seen.get("premises", b"sat\n")
+        return 0, {"code": b"0\n", "out": out, "err": b""}
 
     monkeypatch.setattr(execute, "z3_image", lambda: "sha256:" + "c" * 64)
     monkeypatch.setattr(proof_checker, "run_step", fake_run)
@@ -279,6 +303,28 @@ def test_z3_runs_the_negation_with_get_model_and_a_solver_timeout(z3_solver):
     execute.run_z3(_z3_check(NEGATION), timeout=30)
     assert z3_solver["script"] == NEGATION + "\n(get-model)\n"
     assert z3_solver["argv"][:3] == ["z3", "-smt2", "-T:29"]
+
+
+def test_an_unsat_negation_with_satisfiable_premises_validates(z3_solver):
+    z3_solver["out"] = b"unsat\n"
+    assert execute.run_z3(_z3_check(NEGATION), timeout=30)["status"] == "validated"
+
+
+def test_an_unsat_negation_whose_premises_are_contradictory_is_rejected_as_vacuous(z3_solver):
+    z3_solver["out"] = b"unsat\n"
+    z3_solver["premises"] = b"unsat\n"
+    vacuous = NEGATION.replace("(declare-const x Int)", "(declare-const x Int)(assert false)")
+    result = execute.run_z3(_z3_check(vacuous), timeout=30)
+    assert result["status"] == "rejected"
+    assert "vacuous" in result["detail"]
+
+
+def test_a_z3_proof_must_name_its_negated_property_once(z3_solver):
+    z3_solver["out"] = b"unsat\n"
+    unnamed = "(declare-const x Int)(assert (not (> (+ x 1) x)))(check-sat)"
+    result = execute.run_z3(_z3_check(unnamed), timeout=30)
+    assert result["status"] == "rejected"
+    assert "negated_property" in result["detail"]
 
 
 def test_a_rejected_z3_script_never_reaches_the_solver(z3_solver):

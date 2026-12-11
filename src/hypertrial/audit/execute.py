@@ -46,6 +46,11 @@ _OUTCOMES = {
     "error": RunOutcome.ERROR,
 }
 _BEHAVIORAL = "behavioral: covers only the steps of this trace"
+_SAME_PROCESS = (
+    "the audited code runs in the same process as the harness; a target that deliberately forges "
+    "its results is out of scope for v1"
+)
+TRACE_LIMITS_TEXT = [_BEHAVIORAL, _SAME_PROCESS]
 
 
 def prepare_image(repo: Path, revision: str) -> str:
@@ -53,12 +58,15 @@ def prepare_image(repo: Path, revision: str) -> str:
     return image.build(repo, image.resolve_revision(repo, revision))["imageId"]
 
 
-def _tool(source: bytes) -> ToolIdentity:
-    """The identity of a trace run: the package, and the harness bytes that run in the sandbox."""
+def _tool(source: bytes, image: str, interpreter: str | None) -> ToolIdentity:
+    """The identity of a trace run: the package, the harness bytes that run in the sandbox, the image and the target's
+    interpreter version."""
     return ToolIdentity(
         package_version=identity()["version"],
         package_digest=package_digest(),
         harness_sha256=hashlib.sha256(source).hexdigest(),
+        image_id=image,
+        interpreter=interpreter,
     )
 
 
@@ -76,19 +84,27 @@ def _expected(outcome: Returns | Raises) -> dict:
 
 
 def _comparable(outcome: Returns | Raises) -> dict:
+    """A record's outcome as the harness's matcher reads it: the digest of a returned value, computed here."""
     if isinstance(outcome, Returns):
-        return {"returned": outcome.value}
+        return {"returned": outcome.value, "sha256": trace_harness.digest(outcome.value)}
     return {"raised": outcome.exception}
 
 
-def _observed(value: object) -> Returns | Raises:
-    """An observed outcome from the harness document; ValueError unless exactly one known shape."""
+def _observed(value: object) -> tuple[Returns | Raises, dict]:
+    """An observed outcome from the harness document, and the comparable form the matcher reads; ValueError unless it
+    has exactly one known shape. A returned value carries the digest of its full canonical JSON, or null when JSON
+    cannot carry it."""
     if not isinstance(value, dict):
         raise ValueError("observed outcome is not an object")
-    if set(value) == {"returned"}:
-        return Returns(value=value["returned"])
+    if set(value) == {"returned", "sha256"} and (
+        value["sha256"] is None or isinstance(value["sha256"], str)
+    ):
+        return Returns(value=value["returned"]), {
+            "returned": value["returned"],
+            "sha256": value["sha256"],
+        }
     if set(value) == {"raised", "message"} and isinstance(value["message"], str):
-        return Raises(exception=value["raised"])
+        return Raises(exception=value["raised"]), {"raised": value["raised"]}
     raise ValueError("observed outcome is neither returned nor raised")
 
 
@@ -117,11 +133,13 @@ def parse_output(text: str, body: TraceBody) -> dict:
     if doc["outcome"] not in _OUTCOMES:
         raise ValueError("output has an unknown outcome")
     outcome = doc["outcome"]
-    fields = {"observations", "unattempted", "outcome"} | (
+    fields = {"observations", "unattempted", "outcome", "interpreter"} | (
         {"reason"} if outcome == "error" else set()
     )
     if set(doc) != fields:
         raise ValueError("output has unexpected fields")
+    if not isinstance(doc["interpreter"], str):
+        raise ValueError("output has no interpreter version")
     steps = {step.id: step for step in body.steps}
     observations: list[Observed] = []
     matched_all = True
@@ -138,9 +156,9 @@ def parse_output(text: str, body: TraceBody) -> dict:
             raise ValueError("an observation names no step of the trace, or names one twice")
         if item["observation"] != step.expect.observation or not isinstance(item["matched"], bool):
             raise ValueError(f"observation for step {step.id} disagrees with its expectation")
-        observed = _observed(item["observed"])
+        observed, comparable = _observed(item["observed"])
         # The trusted comparator decides the match; the harness's own flag must agree with it.
-        matched = trace_harness.matches(_expected(step.expect.outcome), _comparable(observed))
+        matched = trace_harness.matches(_expected(step.expect.outcome), comparable)
         if item["matched"] != matched:
             raise ValueError(f"step {step.id} reports a match the trusted comparator does not")
         matched_all = matched_all and matched
@@ -148,6 +166,7 @@ def parse_output(text: str, body: TraceBody) -> dict:
             Observed(
                 step=step.id,
                 observation=step.expect.observation,
+                expected=step.expect.outcome,
                 observed=observed,
                 matched=matched,
             )
@@ -180,7 +199,8 @@ def parse_output(text: str, body: TraceBody) -> dict:
         "observations": observations,
         "unattempted": unattempted,
         "outcome": _OUTCOMES[outcome],
-        "limits": [*limits, _BEHAVIORAL],
+        "limits": [*limits, *TRACE_LIMITS_TEXT],
+        "interpreter": doc["interpreter"],
     }
 
 
@@ -190,7 +210,7 @@ def _errored(body: TraceBody, reason: str) -> dict:
         "observations": [],
         "unattempted": [step.id for step in body.steps],
         "outcome": RunOutcome.ERROR,
-        "limits": [reason[:512], _BEHAVIORAL],
+        "limits": [reason[:512], *TRACE_LIMITS_TEXT],
     }
 
 
@@ -240,15 +260,11 @@ def run_trace(repo: Path, revision: str, image: str, check: Check, *, timeout: i
         raise ValueError("run_trace needs a trace check")
     proof_checker.checkpoint()
     source = HARNESS.read_bytes()
-    base = {
-        "revision": revision,
-        "image": image,
-        "tool": _tool(source),
-        "entry_point": body.entry_point,
-    }
+    base = {"revision": revision, "image": image, "entry_point": body.entry_point}
     payload = _payload(body)
     if len(payload) > MAX_TRACE_ARGUMENT:
-        return {**base, **_errored(body, "trace input exceeds the argument limit")}
+        errored = _errored(body, "trace input exceeds the argument limit")
+        return {**base, **errored, "tool": _tool(source, image, None)}
     worker = DockerWorker(
         {"runner": "docker", "context": colima.CONTEXT, "image_id": image, "limits": TRACE_LIMITS}
     )
@@ -257,12 +273,15 @@ def run_trace(repo: Path, revision: str, image: str, check: Check, *, timeout: i
     proof_checker.checkpoint()  # a cancel that arrived during the run discards its result
     if result["status"] != "succeeded":
         reason = result.get("reason") or f"harness exited with code {result.get('returncode')}"
-        return {**base, **_errored(body, f"harness run did not complete: {reason}"[:512])}
+        errored = _errored(body, f"harness run did not complete: {reason}"[:512])
+        return {**base, **errored, "tool": _tool(source, image, None)}
     try:
         fields = parse_output(result["stdout"], body)
     except ValueError as exc:
-        return {**base, **_errored(body, f"harness output rejected: {exc}")}
-    return {**base, **fields}
+        errored = _errored(body, f"harness output rejected: {exc}")
+        return {**base, **errored, "tool": _tool(source, image, None)}
+    interpreter = fields.pop("interpreter")
+    return {**base, **fields, "tool": _tool(source, image, interpreter)}
 
 
 def controls_ok(body: TraceBody, controls: Controls) -> tuple[bool, list[str]]:
@@ -307,7 +326,7 @@ def _sequence_problem(body: TraceBody, sequence: list[Observation]) -> str | Non
     return None
 
 
-_Z3_NO_SOLVER = "the z3 image is missing: build it with runner.image.build template z3"
+_Z3_NO_SOLVER = "The Z3 image is not built. Build it in Settings."
 
 
 def z3_image() -> str:
@@ -329,9 +348,10 @@ def z3_image() -> str:
     raise colima.RunnerError(_Z3_NO_SOLVER, "build_z3_image")
 
 
-def _tokens(script: str) -> list[str]:
-    """SMT-LIB tokens: parentheses, symbols, |quoted| symbols and "strings"; comments are dropped. ValueError if unterminated."""
-    tokens: list[str] = []
+def _tokens(script: str) -> list[tuple[str, int, int]]:
+    """SMT-LIB tokens with their character spans: parentheses, symbols, |quoted| symbols and "strings"; comments are
+    dropped. ValueError if unterminated."""
+    tokens: list[tuple[str, int, int]] = []
     i = 0
     while i < len(script):
         char = script[i]
@@ -341,7 +361,7 @@ def _tokens(script: str) -> list[str]:
             end = script.find("\n", i)
             i = len(script) if end < 0 else end
         elif char in "()":
-            tokens.append(char)
+            tokens.append((char, i, i + 1))
             i += 1
         elif char == '"':
             j = i + 1
@@ -353,49 +373,60 @@ def _tokens(script: str) -> list[str]:
                         break
                     j += 1  # an escaped quote
                 j += 1
-            tokens.append(script[i : j + 1])
+            tokens.append((script[i : j + 1], i, j + 1))
             i = j + 1
         elif char == "|":
             end = script.find("|", i + 1)
             if end < 0:
                 raise ValueError("unterminated quoted symbol")
-            tokens.append(script[i : end + 1])
+            tokens.append((script[i : end + 1], i, end + 1))
             i = end + 1
         else:
             j = i
             while j < len(script) and not (script[j].isspace() or script[j] in '();"|'):
                 j += 1
-            tokens.append(script[i:j])
+            tokens.append((script[i:j], i, j))
             i = j
     return tokens
 
 
-def check_script(script: str) -> None:
-    """Refuse an SMT-LIB script unless every top-level command is on the allow-list and it has exactly one check-sat.
+def _names_negation(words: list[str]) -> bool:
+    """Whether an assert's words are (! ... :named negated_property)."""
+    return "!" in words and any(
+        words[i] == ":named" and words[i + 1 : i + 2] == ["negated_property"]
+        for i in range(len(words))
+    )
+
+
+def check_script(script: str) -> tuple[int, int]:
+    """Refuse an SMT-LIB script unless every top-level command is on the allow-list, it has exactly one check-sat, and
+    it asserts its negated property exactly once as (! ... :named negated_property).
 
     The allow-list is declare-*, define-*, assert, push, pop, set-logic, check-sat and set-option with a few options.
-    File output, include, echo and model or proof requests are refused. ValueError with the reason.
+    File output, include, echo and model or proof requests are refused. Returns the character span of the named
+    assertion, which run_z3 leaves out to test the premises. ValueError with the reason.
     """
     if len(script.encode("utf-8")) > MAX_SCRIPT:
         raise ValueError("script exceeds the size limit")
     tokens = _tokens(script)
-    commands: list[list[str]] = []
+    commands: list[tuple[list[str], int, int]] = []
     i = 0
     while i < len(tokens):
-        if tokens[i] != "(":
+        if tokens[i][0] != "(":
             raise ValueError("a script holds only parenthesised commands")
         depth, j = 0, i
         while True:
             if j == len(tokens):
                 raise ValueError("unbalanced parentheses")
-            depth += {"(": 1, ")": -1}.get(tokens[j], 0)
+            depth += {"(": 1, ")": -1}.get(tokens[j][0], 0)
             if depth == 0:
                 break
             j += 1
-        commands.append(tokens[i + 1 : j])
+        commands.append(([text for text, _, _ in tokens[i + 1 : j]], tokens[i][1], tokens[j][2]))
         i = j + 1
     checks = 0
-    for command in commands:
+    negations: list[tuple[int, int]] = []
+    for command, begin, finish in commands:
         if not command or command[0] in ("(", ")") or command[0][0] in '"|':
             raise ValueError("every command starts with a plain symbol")
         head, args = command[0], command[1:]
@@ -409,13 +440,19 @@ def check_script(script: str) -> None:
         elif head in ("push", "pop") and len(args) <= 1 and atoms:
             pass
         elif head == "assert" and args:
-            pass
+            if _names_negation(args):
+                negations.append((begin, finish))
         elif head.startswith(("declare-", "define-")):
             pass
         else:
             raise ValueError(f"command {head} is not allowed in a z3 check")
     if checks != 1:
         raise ValueError("a z3 check has exactly one check-sat")
+    if len(negations) != 1:
+        raise ValueError(
+            "a z3 check asserts its negated property exactly once, as (! ... :named negated_property)"
+        )
+    return negations[0]
 
 
 def _z3_result(
@@ -442,21 +479,26 @@ def run_z3(check: Check, *, timeout: int) -> dict:
     """Validate a z3 check. The script asserts the negation of the stated property, so `unsat` validates the property,
     and `sat` refutes it with the model text as the counterexample.
 
-    Returns status validated, refuted, unknown, rejected (a script that fails check_script or z3 reports an error) or
-    incomplete (the run did not finish). Runs in the Hypertrial z3 image with no network, never on the host.
+    An `unsat` is only a validation when the premises are satisfiable: the script is run again without the negated
+    property, and a premise set that is itself unsatisfiable makes the proof vacuous, so it is rejected.
+
+    Returns status validated, refuted, unknown, rejected (a script that fails check_script, z3 reports an error, or the
+    proof is vacuous) or incomplete (the run did not finish). Runs in the Hypertrial z3 image with no network, never on
+    the host.
     """
     body = check.body
     if check.kind is not CheckKind.Z3 or not isinstance(body, ProofBody):
         raise ValueError("run_z3 needs a z3 check")
     try:
-        check_script(body.source)
+        begin, finish = check_script(body.source)
     except ValueError as exc:
         return _z3_result("rejected", str(exc))
     try:
         image_id = z3_image()
+        argv = ["z3", "-smt2", f"-T:{max(1, timeout - 1)}", "check.smt2"]
         _, files = proof_checker.run_step(
             image_id,
-            ["z3", "-smt2", f"-T:{max(1, timeout - 1)}", "check.smt2"],
+            argv,
             {"check.smt2": (body.source + "\n(get-model)\n").encode()},
             {},
             time.monotonic() + timeout,
@@ -472,7 +514,32 @@ def run_z3(check: Check, *, timeout: int) -> dict:
         return _z3_result("rejected", errors[0][:512], image_id=image_id)
     verdict = lines[0].strip() if lines else ""
     if verdict == "unsat":
-        return _z3_result("validated", "z3 proved the negation unsatisfiable", image_id=image_id)
+        premises = body.source[:begin] + body.source[finish:]
+        try:
+            _, premise_files = proof_checker.run_step(
+                image_id,
+                argv,
+                {"check.smt2": premises.encode()},
+                {},
+                time.monotonic() + timeout,
+            )
+        except ValueError as exc:
+            return _z3_result("incomplete", str(exc), image_id=image_id)
+        premise_lines = premise_files["out"].decode("utf-8", "replace").splitlines()
+        premise_verdict = premise_lines[0].strip() if premise_lines else ""
+        if premise_verdict == "sat":
+            return _z3_result(
+                "validated", "z3 proved the negation unsatisfiable", image_id=image_id
+            )
+        if premise_verdict == "unsat":
+            return _z3_result(
+                "rejected",
+                "the premises are unsatisfiable, so the proof is vacuous",
+                image_id=image_id,
+            )
+        return _z3_result(
+            "incomplete", "z3 could not show the premises satisfiable", image_id=image_id
+        )
     if verdict == "sat":
         model = "\n".join(lines[1:]).strip()
         return _z3_result(
@@ -516,3 +583,14 @@ def run_lean(check: Check, *, timeout: int) -> dict:
         "image": result["identity"]["image_id"],
         "tool": _checker_tool(result["identity"]),
     }
+
+
+def audit_lean(body: ProofBody) -> dict:
+    """Audit an approved Lean statement with the Lean checker before a Discriminator relies on it: its theorem and its
+    import and axiom policy must be well formed. Returns the checker's result: status accepted, rejected or incomplete."""
+    return proof_checker.audit_approved(
+        body.stated_property.encode("utf-8"),
+        theorems=[body.theorem],
+        allowed_imports=body.allowed_imports,
+        permitted_axioms=body.permitted_axioms,
+    )

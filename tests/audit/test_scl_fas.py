@@ -2,11 +2,12 @@
 amends the approved CAS, the engine's gate on a stale approval, and the round cap inside the FAS loop."""
 
 import json
+from types import SimpleNamespace
 
 from builders import audit as make_audit
 from helpers import commit, git
 
-from hypertrial.audit import engine, human
+from hypertrial.audit import engine, human, scl
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.engine import Engine, read_meter
 from hypertrial.audit.records import (
@@ -14,6 +15,7 @@ from hypertrial.audit.records import (
     AuditStatus,
     Budget,
     CasVersion,
+    Evidence,
     FasVersion,
     Gap,
     GapLabel,
@@ -463,3 +465,45 @@ def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
 
     judge = next(call for call in backend.calls if call.task == "cas.amendment.judge")
     assert "EXTRA_MARKER" in judge.prompt
+
+
+def test_a_refinement_that_changes_an_obligation_with_a_corroborated_finding_is_refused():
+    prior = Obligation(
+        id="o1",
+        version=1,
+        statement="the bound holds",
+        claim_ids=["c1"],
+        assumptions=[],
+        cornerstone=True,
+        evidence=Evidence.BEHAVIORAL,
+        depends=["b" * 64],
+    )
+    digests = {"c1": "b" * 64}
+    content = SimpleNamespace(claims=[])
+
+    def answer(statement):
+        return scl.FasOut(
+            obligations=[
+                scl.ObligationOut(
+                    id="o1",
+                    statement=statement,
+                    claim_ids=["c1"],
+                    evidence=Evidence.BEHAVIORAL,
+                    cornerstone=True,
+                )
+            ]
+        )
+
+    _, _, _, changed = scl._obligations(
+        answer("the bound holds, and more"), content, digests, [prior], None, frozenset({"o1"})
+    )
+    assert any("corroborated finding" in problem for problem in changed)
+
+    _, _, _, unchanged = scl._obligations(
+        answer("the bound holds"), content, digests, [prior], None, frozenset({"o1"})
+    )
+    assert not any("corroborated finding" in problem for problem in unchanged)
+    _, _, _, unsettled = scl._obligations(
+        answer("the bound holds, and more"), content, digests, [prior], None, frozenset()
+    )
+    assert not any("corroborated finding" in problem for problem in unsettled)

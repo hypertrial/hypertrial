@@ -7,6 +7,7 @@ import pytest
 from helpers import commit, git
 
 from hypertrial.audit.agents import FakeBackend
+from hypertrial.audit.store import Store
 from hypertrial.bridge import _TREE_LIMIT, Bridge, serve
 
 BUDGET = {"dollars": 5, "wallClockSeconds": 3600, "sclRounds": 3, "ivlRounds": 5}
@@ -145,6 +146,41 @@ def test_a_decision_with_an_unknown_token_is_refused_as_invalid_request_on_the_w
     reply = over_the_wire(state, "decision.commit", {"token": "no-such-token", "requestId": "r-1"})
 
     assert reply["error"]["code"] == "invalid_request"
+
+
+def prepared_approval(state, audit_id):
+    digest = Store.open(state, audit_id).head().cas
+    reply = over_the_wire(
+        state, "decision.prepare", {"auditId": audit_id, "kind": "cas.approval", "digest": digest}
+    )
+    return reply["result"]["token"]
+
+
+def test_a_used_decision_token_is_refused_as_invalid_request_on_the_wire(repo, state):
+    root, _ = repo
+    _, audit_id = audit_at_approval(state, root)
+    token = prepared_approval(state, audit_id)
+    first = over_the_wire(state, "decision.commit", {"token": token, "requestId": "r-1"})
+    assert "result" in first, first
+
+    reply = over_the_wire(state, "decision.commit", {"token": token, "requestId": "r-2"})
+
+    assert reply["error"]["code"] == "invalid_request"
+
+
+def test_an_expired_decision_token_is_refused_as_invalid_request_on_the_wire(
+    repo, state, monkeypatch
+):
+    root, _ = repo
+    _, audit_id = audit_at_approval(state, root)
+    monkeypatch.setattr("hypertrial.decision_store.TOKEN_SECONDS", -60)
+    token = prepared_approval(state, audit_id)
+    monkeypatch.undo()
+
+    reply = over_the_wire(state, "decision.commit", {"token": token, "requestId": "r-1"})
+
+    assert reply["error"]["code"] == "invalid_request"
+    assert Store.open(state, audit_id).head().approved_cas is None
 
 
 def test_an_approval_of_a_digest_that_is_not_the_head_is_refused_as_stale_on_the_wire(repo, state):

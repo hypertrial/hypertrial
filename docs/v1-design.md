@@ -72,6 +72,14 @@ Check rules:
 - One trace can yield different outcomes for different obligations.
 - A supported bug requires a second, separate Discriminator that reproduces the behavior or evaluates a concrete witness. Only corroborated mismatches against the approved CAS are bugs.
 - Passing results count only within their coverage. Conflicting evidence is preserved.
+- A z3 script asserts exactly one negated property, named `negated_property`. Unsat validates it only when the same script without that assertion is satisfiable; otherwise the result is rejected as vacuous.
+- A Lean statement must state the obligation and may not be a trivial truth. The engine audits an approved statement before any run.
+- A proof-evidence obligation is established only by a validated proof and a passing trace that calls into the code its model stands for. A refuted proof is a bug only when a trace reproduces its counterexample; otherwise it is a model result with a gap.
+- A supported finding needs two separate Discriminator confirmations, each judging that the observed steps exercise the obligation. The engine checks that each named step is a matched step tagged to it.
+- An obligation that two rounds have tried without a settling result gets a gap. A gap verdict on one check gaps only obligations that no other qualified check tests.
+- A FAS refinement cannot change an obligation with a corroborated finding. Findings do not carry over to a changed obligation in v1.
+- A batch that includes a proof obligation needs both the z3 and the Lean images ready before its round is used, so a missing image holds the audit without spending a round. This is deliberately stricter than a batch that needs only one checker.
+- Expected exceptions are named by their module-qualified class, bare for builtins. The harness allows only names whose defining module is inside the allowed packages.
 
 ## Records
 
@@ -100,6 +108,8 @@ Every record names the digests of the records it depends on. When an input chang
 - The Duke chat is scoped to the audit's records. It can propose CAS edits and answer questions with links to evidence. It cannot run checks or change findings.
 - The engine checks every step's returned status against a transition table, and entering FAS derivation or publication needs the recorded decision it rests on (CAS approval, review complete). A refused return holds the audit.
 - Agent prompts put the role and the data rule in the system text. The task and one delimited block of untrusted material (artifact, sources, notes) go in the user message. A Discriminator is given only the artifact and its sources.
+- Trust limit: audited code runs in the same process as the trace harness, so a target that deliberately forges its results is out of scope for v1. Every trace run records this limit.
+- Publishing journals the decision first, then stores the published report, head and status, and writes the export files last. A commit that stopped before its files were written is committed again with the same token, which rewrites them.
 - Every settled model answer is stored and journaled. A resumed step replays journaled answers instead of paying again, and a call is retried only when provably unbilled.
 
 ## Review, export, chat and re-audit

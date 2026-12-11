@@ -2,24 +2,18 @@
 
 import json
 import stat
-from types import SimpleNamespace
 
 import pytest
 from test_ivl import Answering, FakeRunner, drive, finding_for, make_repo, new_store, script
 
 from hypertrial.audit import engine, human
-from hypertrial.audit import report as report_module
 from hypertrial.audit.engine import AuditBusy
 from hypertrial.audit.human import Refused
-from hypertrial.audit.ledger import ref_of
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
-    FasVersion,
-    Obligation,
     Report,
     ReportState,
-    ResultKind,
 )
 from hypertrial.bridge import Bridge
 
@@ -79,6 +73,36 @@ def test_completing_the_review_publishes_the_draft_and_exports_it(repo, tmp_path
         "state": "published",
         "htmlPath": str(folder / "report.html"),
     }
+
+
+def test_a_commit_that_stops_before_its_files_are_written_writes_them_on_the_next_commit(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    state = state_of(store)
+    draft = store.head().report
+    token, _, _ = human.prepare_decision(state, store, "review.complete", draft)
+    export_write = human.export.write
+
+    def interrupted(*args, **kwargs):
+        raise OSError("the disk filled up while exporting")
+
+    monkeypatch.setattr(human.export, "write", interrupted)
+    with pytest.raises(OSError):
+        human.commit_decision(state, token, "review-1")
+    head = store.head()
+    audit_id = store.get(head.audit, Audit).id
+    assert store.get(head.audit, Audit).status is AuditStatus.PUBLISHED
+    folder = state / "reports" / audit_id
+    assert not (folder / "report.json").exists()
+
+    monkeypatch.setattr(human.export, "write", export_write)
+    assert human.commit_decision(state, token, "review-1") == audit_id
+
+    assert (folder / "report.json").exists() and (folder / "report.html").exists()
+    assert store.head().report == head.report
+    assert store.get(head.report, Report).frozen_digest == draft
 
 
 def test_the_export_is_self_contained_and_escapes_text_an_agent_wrote(repo, tmp_path):
@@ -150,21 +174,3 @@ def test_the_publish_gate_accepts_only_a_published_report_whose_review_is_record
             return False
 
     assert engine.publish_refusal(store, NoReview()) == "Cannot publish: the review is not complete"
-
-
-def test_a_re_audit_carries_a_prior_result_as_a_gap_row_that_is_not_fresh_and_not_established(
-    repo, tmp_path
-):
-    root, revision = repo
-    prior = reviewable(tmp_path, root, revision)
-    prior_head = prior.head()
-    fas = prior.get(prior_head.fas, FasVersion)
-    obligation = prior.get(fas.obligations[0], Obligation)
-    ctx = SimpleNamespace(
-        audit=SimpleNamespace(revision="later-revision"), prior_store=lambda: prior
-    )
-
-    row = report_module._carried(ctx, obligation, ref_of(obligation))
-
-    assert row.result is ResultKind.GAP and row.fresh is False
-    assert "Carried over from audit" in row.limits and "later-revision" in row.limits

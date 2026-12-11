@@ -500,11 +500,16 @@ class ToolIdentity(Record):
     checker: dict[str, JsonValue] | None = (
         None  # a proof run: the z3 or Lean checker identity, with its image
     )
+    image_id: Text | None = None  # a trace run: the target image the harness ran in
+    interpreter: Text | None = (
+        None  # a trace run: the target's Python version, as the harness reports it
+    )
 
 
 class Observed(Record):
     step: Ident
     observation: Ident
+    expected: Outcome  # the outcome the step's expectation names
     observed: Outcome
     matched: bool
 
@@ -611,8 +616,12 @@ class Finding(Record):
                     "a corroborated contradiction needs its reproduction and two positive critiques from separate agents"
                 )
         elif self.verdict is Verdict.SUPPORTS:
-            if not any(critique.verdict in CONFIRMING for critique in self.critiques):
-                raise ValueError("a corroborated supports finding needs a confirming critique")
+            # An ESTABLISHED result needs two confirmations from separate agents, as a contradiction needs two reproductions.
+            confirming = [critique for critique in self.critiques if critique.verdict in CONFIRMING]
+            if len(confirming) < 2 or len({critique.agent for critique in confirming}) < 2:
+                raise ValueError(
+                    "a corroborated supports finding needs two confirming critiques from separate agents"
+                )
         else:
             raise ValueError("only a supports or contradicts finding is corroborated")
         return self

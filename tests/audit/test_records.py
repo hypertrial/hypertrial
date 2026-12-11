@@ -50,6 +50,7 @@ def _observed(matched: bool) -> list[dict]:
         {
             "step": "s1",
             "observation": "obs1",
+            "expected": {"kind": "returns", "value": None},
             "observed": {"kind": "returns", "value": None},
             "matched": matched,
         }
@@ -71,7 +72,10 @@ def _observed(matched: bool) -> list[dict]:
         finding(
             verdict="supports",
             state="corroborated",
-            critiques=[{"agent": "d2", "verdict": "confirmed"}],
+            critiques=[
+                {"agent": "findings.confirm.1", "verdict": "confirmed"},
+                {"agent": "findings.confirm.2", "verdict": "confirmed"},
+            ],
         ),
         finding(state="rejected", critiques=[{"agent": "engine", "verdict": "rejected"}]),
         proof_run(),
@@ -245,7 +249,18 @@ def test_result_rows_default_to_not_fresh():
         lambda: finding(
             verdict="supports",
             state="corroborated",
-            critiques=[{"agent": "d2", "verdict": "rejected"}],
+            critiques=[
+                {"agent": "findings.confirm.1", "verdict": "confirmed"},
+                {"agent": "findings.confirm.2", "verdict": "rejected"},
+            ],
+        ),
+        lambda: finding(
+            verdict="supports",
+            state="corroborated",
+            critiques=[
+                {"agent": "findings.confirm.1", "verdict": "confirmed"},
+                {"agent": "findings.confirm.1", "verdict": "confirmed"},
+            ],
         ),
         lambda: finding(verdict="open"),  # an open verdict is no finding
         lambda: proof_run(outcome="failed"),  # a validated proof passes

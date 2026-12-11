@@ -7,6 +7,7 @@ checks and runs below it. A run covers an obligation when it settles the obligat
 
 from typing import TYPE_CHECKING, TypeVar
 
+from ..canonical import json_bytes
 from .records import (
     Check,
     Finding,
@@ -58,11 +59,19 @@ def passes(run: RunRecord, check: Check, ref: str) -> bool:
     return bool(expected) and expected <= matched
 
 
-def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[str]:
-    """The observation IDs of the obligation's steps that did not match: what a reproduction must match again."""
+def validated(run: RunRecord) -> bool:
+    """Whether the run is a proof the checker validated."""
+    return run.proof is not None and run.proof.status is ProofStatus.VALIDATED
+
+
+def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str]]:
+    """The obligation's steps that did not match, as (observation ID, observed outcome): what a reproduction must match
+    again, the same observation with the same observed value."""
     steps = set(expecting_steps(check, ref))
     return frozenset(
-        item.observation for item in run.observations if item.step in steps and not item.matched
+        (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode())
+        for item in run.observations
+        if item.step in steps and not item.matched
     )
 
 
@@ -112,23 +121,28 @@ class Ledger:
     def proposals(self, obligation: str) -> list[tuple[str, Proposal]]:
         return self._all(obligation, Proposal)
 
-    def settled(self, obligation: str, ref: str) -> bool:
-        """Whether the obligation has a result: a gap, or a corroborated finding."""
-        if self.gaps(obligation, ref):
-            return True
+    def corroborated(self, obligation: str, ref: str) -> bool:
         return any(f.state is FindingState.CORROBORATED for _, f in self.findings(obligation, ref))
 
+    def settled(self, obligation: str, ref: str) -> bool:
+        """Whether the obligation has a result: a gap, or a corroborated finding."""
+        return bool(self.gaps(obligation, ref)) or self.corroborated(obligation, ref)
+
+    def tried(self, obligation: str, ref: str) -> list[Proposal]:
+        """The proposals that stored a check testing the obligation: the rounds that tried it."""
+        return [
+            proposal
+            for _, proposal in self.proposals(obligation)
+            if any(ref in self._refs(digest) for digest in proposal.checks)
+        ]
+
     def unqualified(self, obligation: str, ref: str) -> list[Proposal]:
-        """The proposals that asked about the obligation and left it unqualified: they carry notes and stored no check
-        that tests it."""
-        rounds = []
-        for _, proposal in self.proposals(obligation):
-            if not proposal.notes:
-                continue
-            tested = {ref_name for digest in proposal.checks for ref_name in self._refs(digest)}
-            if ref not in tested:
-                rounds.append(proposal)
-        return rounds
+        """The proposals that asked about the obligation and stored no check that tests it."""
+        return [
+            proposal
+            for _, proposal in self.proposals(obligation)
+            if not any(ref in self._refs(digest) for digest in proposal.checks)
+        ]
 
     def _refs(self, check_digest: str) -> list[str]:
         return list(self._ctx.get(check_digest, Check).obligations)

@@ -5,13 +5,14 @@ and makes it the head's report. A result whose inputs are stale is shown with fr
 an established result. Publishing, review and export are not here.
 """
 
+from collections import Counter
 from typing import TYPE_CHECKING
 
-from .ledger import Ledger, passes, ref_of
+from .ledger import Ledger, passes, ref_of, validated
 from .records import (
-    Audit,
-    Check,
     CheckKind,
+    Construct,
+    Evidence,
     FasVersion,
     FindingState,
     Gap,
@@ -23,6 +24,7 @@ from .records import (
     ReportState,
     ResultKind,
     ResultRow,
+    TraceBody,
     Verdict,
 )
 
@@ -42,20 +44,30 @@ def _gap_digests(ctx: "Context") -> list[str]:
 
 
 def build_draft(ctx: "Context") -> Report:
-    """Store the draft report for the head's FAS and make it the head's report. Every obligation must be settled."""
+    """Store the draft report for the head's FAS and make it the head's report. Every obligation must be settled.
+
+    A result is a corroborated contradiction (a bug) or corroborated support, and only a trace contradiction is a bug. A
+    refuted proof is a model result. Support on an obligation whose evidence is proof needs a validated proof, and it is
+    established only when a passing trace reaches the code the proof's model stands for.
+    """
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         raise ValueError("there is no FAS to report on")
-    audit = ctx.audit
     fas = ctx.get(head.fas, FasVersion)
     ledger = Ledger(ctx)
     stale = ctx.stale()
     rows: list[ResultRow] = []
     findings: list[str] = []
+    rejected = 0
     gaps = _gap_digests(ctx)
     for digest in fas.obligations:
         obligation = ctx.get(digest, Obligation)
         ref = ref_of(obligation)
+        rejected += sum(
+            1
+            for _, finding in ledger.findings(digest, ref)
+            if finding.state is FindingState.REJECTED
+        )
         corroborated = [
             (name, finding)
             for name, finding in ledger.findings(digest, ref)
@@ -68,15 +80,16 @@ def build_draft(ctx: "Context") -> Report:
         chosen = bugs or supports
         obligation_gaps = [name for name, _ in ledger.gaps(digest, ref)]
         if not chosen and not obligation_gaps:
-            carried = _carried(ctx, obligation, ref)
-            if carried is None:
-                raise ValueError(
-                    f"{ref} has no result yet: the report is drafted once every obligation is settled"
-                )
-            rows.append(carried)
-            continue
-        if not chosen:
-            reasons = "; ".join(ctx.get(name, Gap).reason for name in obligation_gaps)
+            raise ValueError(
+                f"{ref} has no result yet: the report is drafted once every obligation is settled"
+            )
+        replay = list(dict.fromkeys(run for _, finding in chosen for run in finding.runs))
+        proofs = [run for run in replay if runs[run][1].kind is not CheckKind.TRACE]
+        proven = any(validated(runs[run][0]) for run in proofs)
+        if not chosen or (obligation.evidence is Evidence.PROOF and not proven and not bugs):
+            reason = "; ".join(ctx.get(name, Gap).reason for name in obligation_gaps) or (
+                f"{ref} needs a validated proof, and its runs show none"
+            )
             rows.append(
                 ResultRow(
                     obligation=ref,
@@ -84,24 +97,23 @@ def build_draft(ctx: "Context") -> Report:
                     result=ResultKind.GAP,
                     evidence=obligation.evidence,
                     coverage="none",
-                    limits=reasons,
+                    limits=reason,
                     applicability="none",
                     fresh=digest not in stale,
                 )
             )
             continue
-        replay = list(dict.fromkeys(run for _, finding in chosen for run in finding.runs))
-        _, check = runs[replay[0]]
-        proof = check.kind is not CheckKind.TRACE
         if bugs:
-            kind = ResultKind.BUG
-            applicability = "model" if proof else "implementation"
-        else:
-            tied = _tied(ledger, digest, ref, check)
-            kind = ResultKind.ESTABLISHED if tied or not proof else ResultKind.MODEL_RESULT_WITH_GAP
-            applicability = (
-                "model" if kind is ResultKind.MODEL_RESULT_WITH_GAP else "implementation"
+            trace_bug = any(
+                runs[run][1].kind is CheckKind.TRACE for _, finding in bugs for run in finding.runs
             )
+            kind = ResultKind.BUG if trace_bug else ResultKind.MODEL_RESULT_WITH_GAP
+        else:
+            tied = _tied(ledger, digest, ref)
+            kind = (
+                ResultKind.ESTABLISHED if tied or not proofs else ResultKind.MODEL_RESULT_WITH_GAP
+            )
+        applicability = "model" if kind is ResultKind.MODEL_RESULT_WITH_GAP else "implementation"
         inputs = {
             digest,
             *(name for name, _ in chosen),
@@ -128,9 +140,9 @@ def build_draft(ctx: "Context") -> Report:
                 cornerstone=obligation.cornerstone,
                 result=kind,
                 evidence=obligation.evidence,
-                coverage=check.coverage or "not stated",
+                coverage=runs[replay[0]][1].coverage or "not stated",
                 limits=limits or "none",
-                applicability=applicability,
+                applicability="none" if kind is ResultKind.GAP else applicability,
                 fresh=fresh,
                 replay=[] if kind is ResultKind.GAP else replay,
             )
@@ -139,21 +151,29 @@ def build_draft(ctx: "Context") -> Report:
     gaps = list(dict.fromkeys(gaps))
     replay_all = [digest for row in rows for digest in row.replay]
     bugs_found = [row.obligation for row in rows if row.result is ResultKind.BUG]
+    counts = Counter(row.result for row in rows)
+    tally = (
+        f"{len(rows)} obligations: {counts[ResultKind.ESTABLISHED]} established, "
+        f"{counts[ResultKind.BUG]} supported bug(s), "
+        f"{counts[ResultKind.MODEL_RESULT_WITH_GAP]} model result(s) with gaps, "
+        f"{counts[ResultKind.GAP]} gap result(s). {len(gaps)} gap record(s) and "
+        f"{rejected} rejected candidate finding(s) are listed."
+    )
     if bugs_found:
         summary = (
-            f"{len(bugs_found)} supported bug(s), each corroborated by a reproduction and two separate Discriminators: "
-            f"{', '.join(bugs_found)}. {len(gaps)} gap record(s) are listed with their labels."
+            f"{len(bugs_found)} supported bug(s), each corroborated by a reproduction and two separate "
+            f"Discriminators: {', '.join(bugs_found)}. {tally}"
         )
     else:
         summary = (
-            "No supported bugs: no obligation has a corroborated mismatch against the approved CAS. Each result holds "
-            "only within its coverage, and every gap is listed with its label."
+            "No supported bugs: no obligation has a corroborated mismatch against the approved CAS. "
+            f"{tally}"
         )
     depends = list(dict.fromkeys([head.approved_cas, head.fas, *findings, *gaps, *replay_all]))
     draft = Report(
-        audit=audit.id,
-        revision=audit.revision,
-        scope=audit.scope,
+        audit=ctx.audit.id,
+        revision=ctx.audit.revision,
+        scope=ctx.audit.scope,
         cas=head.approved_cas,
         fas=head.fas,
         summary=summary,
@@ -167,47 +187,40 @@ def build_draft(ctx: "Context") -> Report:
     return draft
 
 
-def _carried(ctx: "Context", obligation: Obligation, ref: str) -> ResultRow | None:
-    """The prior audit's result for an obligation this audit carries over unchanged: shown as a gap that is not fresh,
-    until it is re-verified at this audit's revision. None when the prior audit has no such result."""
-    prior = ctx.prior_store()
-    if prior is None:
-        return None
-    prior_head = prior.head()
-    if prior_head.fas is None or prior_head.report is None:
-        return None
-    fas = prior.get(prior_head.fas, FasVersion)
-    unchanged = [
-        item
-        for item in (prior.get(digest, Obligation) for digest in fas.obligations)
-        if ref_of(item) == ref and item.statement == obligation.statement
-    ]
-    results = [row for row in prior.get(prior_head.report, Report).results if row.obligation == ref]
-    if not unchanged or not results:
-        return None
-    earlier = prior.get(prior_head.audit, Audit)
-    return ResultRow(
-        obligation=ref,
-        cornerstone=obligation.cornerstone,
-        result=ResultKind.GAP,
-        evidence=obligation.evidence,
-        coverage=results[0].coverage,
-        limits=(
-            f"Carried over from audit {earlier.id} at revision {earlier.revision} "
-            f"(its result was {results[0].result}); not re-verified at revision {ctx.audit.revision}"
-        ),
-        applicability="none",
-        fresh=False,
+def _module(path: str) -> str:
+    """The dotted module a source path names: src/<pkg>/mod.py is pkg.mod, and a package's __init__.py is the package."""
+    name = path[4:] if path.startswith("src/") else path
+    return name.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+
+
+def _reaches(body: TraceBody, modules: set[str]) -> bool:
+    """Whether a trace constructs an object from one of the modules, so it calls into the code a model stands for."""
+    return any(
+        isinstance(step, Construct)
+        and any(step.target == module or step.target.startswith(module + ".") for module in modules)
+        for step in body.steps
     )
 
 
-def _tied(ledger: Ledger, digest: str, ref: str, check: Check) -> bool:
-    """Whether a proof's model is tied to the code: the proof names the code its model stands for, and a trace that tests
-    the same obligation passed."""
-    body = check.body
-    if not isinstance(body, ProofBody) or not body.model_of:
-        return False
-    return any(
-        tracing.kind is CheckKind.TRACE and passes(run, tracing, ref)
-        for _, run, tracing in ledger.runs_of(digest, ref)
+def _tied(ledger: Ledger, digest: str, ref: str) -> bool:
+    """Whether a proof's model is tied to the code: a proof names the code its model stands for, and a passing trace that
+    calls into that code tests the same obligation."""
+    checks = ledger.checks(digest)
+    modules = {
+        _module(source.path)
+        for _, check in checks
+        if isinstance(check.body, ProofBody)
+        for source in check.body.model_of
+    }
+    return (
+        any(
+            check.kind is CheckKind.TRACE
+            and isinstance(check.body, TraceBody)
+            and _reaches(check.body, modules)
+            and passes(run, check, ref)
+            for name, check in checks
+            for _, run in ledger.runs(name)
+        )
+        if modules
+        else False
     )

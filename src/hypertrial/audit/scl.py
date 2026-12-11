@@ -28,6 +28,7 @@ from .cas import (
 )
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
+from .ledger import Ledger, ref_of
 from .records import (
     ID,
     CasVersion,
@@ -623,11 +624,13 @@ def _obligations(
     digests: dict[str, str],
     previous: list[Obligation],
     fas: FasVersion | None,
+    settled: frozenset[str] = frozenset(),
 ) -> tuple[list[Obligation], dict[Ref, list[Ref]], dict[str, str], list[str]]:
     """Obligation records from the Generator's answer, versioned against the audit's FAS versions, with the engine's checks.
 
     Returns the obligations, the merge map (the previous one carried forward, then the answer's), the reasons given for
-    claims with no obligation, and the problems found.
+    claims with no obligation, and the problems found. An obligation in `settled` has a corroborated finding, which does
+    not carry over to a changed obligation, so the answer must keep it unchanged.
     """
     problems: list[str] = []
     old = {obligation.id: obligation for obligation in previous}
@@ -669,6 +672,13 @@ def _obligations(
         else:
             # A removed ID that returns continues from its highest version, so it never restarts at version 1.
             records.append(candidate.model_copy(update={"version": floor.get(row.id, 0) + 1}))
+    for oid in sorted(settled):
+        kept = next((record for record in records if record.id == oid), None)
+        if kept is None or kept is not old[oid]:
+            problems.append(
+                f"obligation {oid} has a corroborated finding, so this FAS must keep it unchanged: a finding does not "
+                "carry over to a changed obligation"
+            )
     refs = {obligation.id: _ref(obligation) for obligation in records}
     merges: dict[Ref, list[Ref]] = {}
     for ref, targets in (fas.merges if fas is not None else {}).items():
@@ -787,7 +797,19 @@ def derive_fas(ctx: Context) -> Status | Hold:
         notes=fas.qualification.notes if refining and fas is not None else None,
         parse=FasOut.model_validate,
     )
-    records, merges, reasons, problems = _obligations(answer, content, digests, previous, fas)
+    ledger = Ledger(ctx)
+    settled = (
+        frozenset(
+            obligation.id
+            for digest, obligation in zip(fas.obligations, previous, strict=True)
+            if ledger.corroborated(digest, ref_of(obligation))
+        )
+        if fas is not None
+        else frozenset()
+    )
+    records, merges, reasons, problems = _obligations(
+        answer, content, digests, previous, fas, settled
+    )
     version = 1 if fas is None else fas.version + 1
     versions = _versions(fas, records)
     if problems:

@@ -17,18 +17,23 @@ from hypertrial.audit.records import (
     AuditStatus,
     Budget,
     CasVersion,
+    Check,
+    CheckKind,
     Finding,
     FindingState,
     Gap,
     GapLabel,
     HoldAction,
     Observed,
+    ProofBody,
     Raises,
     Report,
     ResultKind,
     Returns,
     RunOutcome,
+    RunRecord,
     ToolIdentity,
+    TraceBody,
 )
 from hypertrial.audit.store import Store
 
@@ -54,12 +59,12 @@ class WaitingQueue:
 IMAGE = "sha256:" + "1" * 64
 Z3_IMAGE = "sha256:" + "2" * 64
 LEAN_IMAGE = "sha256:" + "3" * 64
-Z3_MISSING = "the z3 image is missing: build it with runner.image.build template z3"
+Z3_MISSING = "The Z3 image is not built. Build it in Settings."
 REJECTS = "queue.rejects-when-full@1"
 BACKLOG = "queue.backlog-preserved@1"
 BOUND = "queue.bound@1"
 NONE = {"kind": "returns", "value": None}
-REJECTED = {"kind": "raises", "exception": "QueueFull"}
+REJECTED = {"kind": "raises", "exception": "waiting_queue.QueueFull"}
 DROPPED = NONE  # the seeded silent drop: a full queue returns None instead of raising
 TOOL_TRACE = ToolIdentity(
     package_version="1.0.0.dev0", package_digest="a" * 64, harness_sha256="b" * 64
@@ -214,7 +219,7 @@ Z3 = {
     "obligations": [BOUND],
     "coverage": "every integer count",
     "body": {
-        "source": "(declare-const n Int)\n(assert (not (>= (+ n 1) n)))\n(check-sat)\n",
+        "source": "(declare-const n Int)\n(assert (! (not (>= (+ n 1) n)) :named negated_property))\n(check-sat)\n",
         "stated_property": "a count plus one is at least the count",
         "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
     },
@@ -298,7 +303,16 @@ def corroborate(material):
 
 
 def confirm(material):
-    return {"verdict": "confirmed", "notes": "the observations meet the standard"}
+    """Confirms a supports finding: the matched steps the runs show exercise the obligation, and name them."""
+    runs = material["artifact"]["runs"]
+    matched = [item["step"] for run in runs for item in run["observations"] if item["matched"]]
+    proven = any(run["proof"] and run["proof"]["status"] == "validated" for run in runs)
+    return {
+        "verdict": "confirmed",
+        "exercised": bool(matched) or proven,
+        "steps": matched,
+        "notes": "the observations meet the standard",
+    }
 
 
 def script(**overrides):
@@ -360,6 +374,7 @@ def trace_run(revision, check, defects, stop):
             Observed(
                 step=step.id,
                 observation=step.expect.observation,
+                expected=step.expect.outcome,
                 observed=observed,
                 matched=trace_harness.matches(expected, comparable),
             )
@@ -433,12 +448,16 @@ class FakeRunner:
             "tool": TOOL_LEAN,
         }
 
+    def audit_lean(self, body):
+        return {"status": "accepted", "detail": "fake audit"}
+
     def as_runner(self) -> ivl.Runner:
         return ivl.Runner(
             prepare_image=self.prepare_image,
             run_trace=self.run_trace,
             run_z3=self.run_z3,
             run_lean=self.run_lean,
+            audit_lean=self.audit_lean,
             z3_image=self.z3_image,
             lean_image=self.lean_image,
         )
@@ -551,6 +570,8 @@ def test_no_supported_bugs_is_said_plainly_when_every_run_matches(repo, tmp_path
     assert audit.status is AuditStatus.AWAITING_REVIEW
     report = store.get(store.head().report, Report)
     assert report.summary.startswith("No supported bugs")
+    assert "3 obligations: 3 established, 0 supported bug(s)" in report.summary
+    assert "0 gap record(s)" in report.summary
     assert all(row.result is ResultKind.ESTABLISHED for row in report.results)
     assert backend.tasks("findings.corroborate") == []
 
@@ -570,17 +591,6 @@ def test_a_proof_with_a_tying_trace_is_established_and_without_one_it_is_a_model
     assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
     assert row.applicability == "model"
     assert row.replay and row.fresh
-
-
-def test_a_refuted_proof_is_a_candidate_bug(repo, tmp_path):
-    root, revision = repo
-    store = new_store(tmp_path, root, revision)
-    backend = Answering(script(**{"checks.propose": [worked_round(tie=False)]}))
-
-    audit = drive(store, backend, FakeRunner(z3="refuted"))
-
-    assert audit.status is AuditStatus.AWAITING_REVIEW
-    assert rows(store)[BOUND].result is ResultKind.BUG
 
 
 def test_a_check_that_needs_revision_is_revised_with_the_notes_and_then_qualified(repo, tmp_path):
@@ -665,14 +675,19 @@ def test_an_early_stopped_replay_leaves_the_obligation_it_did_not_reach_as_a_gap
     root, revision = repo
     store = new_store(tmp_path, root, revision)
 
+    backend = Answering(script(**{"checks.propose": [worked_round(), proposal(BACKLOG_CHECK)]}))
+
     audit = drive(
-        store, Answering(script()), FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "e"})
+        store,
+        backend,
+        FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "e", "queue-backlog": "dr1"}),
     )
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     gaps = [gap for gap in gaps_of(store) if gap.ref == BACKLOG]
     assert gaps and gaps[0].label is GapLabel.UNATTEMPTED
     assert rows(store)[BACKLOG].result is ResultKind.GAP
+    assert rows(store)[BACKLOG].applicability == "none"
     assert rows(store)[REJECTS].result is ResultKind.BUG
 
 
@@ -902,3 +917,202 @@ def test_a_fas_that_goes_stale_before_verification_holds_the_gate_with_its_reaso
     assert audit.hold_reason == "Cannot verify: the FAS version is stale"
     assert audit.hold_action is HoldAction.RESUME
     assert backend.tasks("checks.propose") == []
+
+
+def _lean_check(stated, source=None, obligations=(BOUND,)):
+    return {
+        "id": "bound-lean",
+        "kind": "lean",
+        "obligations": list(obligations),
+        "coverage": "the bound, as a theorem",
+        "body": {
+            "source": source if source is not None else stated,
+            "stated_property": stated,
+            "theorem": "bound",
+            "allowed_imports": [],
+            "permitted_axioms": [],
+            "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+        },
+    }
+
+
+BOUND_LEAN = "theorem bound : 0 <= 1 := by decide"
+
+
+def test_the_real_lean_timeout_is_accepted_by_the_checker_the_loop_calls(monkeypatch):
+    """The loop asks for PROOF_SECONDS; the checker accepts 1 to 120 seconds, so the call must not be refused."""
+    from types import SimpleNamespace
+
+    from hypertrial import proof_checker
+    from hypertrial.audit.records import Check
+
+    monkeypatch.setattr(
+        proof_checker,
+        "checker_identity",
+        lambda: {"image_id": LEAN_IMAGE, "engine": "lean-comparator"},
+    )
+    monkeypatch.setattr(proof_checker, "_judge", lambda *args: ("accepted", "ok", b""))
+    check = Check(
+        id="bound-lean",
+        kind="lean",
+        obligations=[BOUND],
+        body=ProofBody(
+            source=BOUND_LEAN,
+            stated_property=BOUND_LEAN,
+            theorem="bound",
+            model_of=[],
+        ),
+        depends=["a" * 64],
+    )
+
+    fields = ivl._execute(SimpleNamespace(), ivl.DOCKER, check, LEAN_IMAGE)
+
+    assert fields["status"] == "validated"
+
+
+def test_a_lean_statement_that_is_literally_true_is_refused_before_any_run(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    trivial = _lean_check("theorem bound : True := trivial")
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, trivial, TIE)]}))
+    fake = FakeRunner()
+
+    drive(store, backend, fake)
+
+    assert fake.lean_runs == []
+
+
+def test_a_proof_obligation_supported_only_by_a_trace_is_not_established(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, TIE), proposal(TIE)]})),
+        FakeRunner(),
+    )
+
+    assert rows(store)[BOUND].result is ResultKind.GAP
+
+
+def test_a_refuted_proof_without_a_tying_trace_is_not_a_supported_bug(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [worked_round(tie=False)]})),
+        FakeRunner(z3="refuted"),
+    )
+
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def test_a_trace_that_does_not_reach_the_model_does_not_tie_it(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    untouched = {
+        **Z3,
+        "body": {**Z3["body"], "model_of": [{"path": "src/other/__init__.py", "lines": [1, 1]}]},
+    }
+    (repo[0] / "src" / "other").mkdir()
+    (repo[0] / "src" / "other" / "__init__.py").write_text("X = 1\n")
+    revision = commit(repo[0], "Add another module")
+    store = new_store(tmp_path / "second", root, revision, paths=[QUEUE_PATH])
+
+    audit = drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, untouched, TIE)]})),
+        FakeRunner(),
+    )
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [worked_round()]}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    seen = material(backend.tasks("findings.corroborate")[0].prompt)["artifact"]["runs"]
+    observation = next(item for run in seen for item in run["observations"] if item["step"] == "d")
+    assert observation["expected"] == REJECTED
+    assert observation["op"] == "call" and observation["method"] == "enqueue"
+    assert observation["args"] == ["D"]
+
+
+def test_a_supported_finding_is_confirmed_by_two_separate_discriminators(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [worked_round()]}))
+
+    drive(store, backend, FakeRunner())
+
+    supported = [f for f in stored(store, Finding) if f.verdict.value == "supports"]
+    assert supported
+    for finding in supported:
+        assert {c.agent for c in finding.critiques} == {"findings.confirm.1", "findings.confirm.2"}
+    assert len(backend.tasks("findings.confirm")) == 2 * len(supported)
+
+
+def test_a_gap_verdict_on_one_check_does_not_gap_an_obligation_another_check_tests(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    verdicts = {
+        "verdicts": [
+            {"id": "queue-trace", "verdict": "gap", "notes": "needs a clock"},
+            {"id": "queue-backlog", "verdict": "qualified", "notes": ""},
+            {"id": "bound-z3", "verdict": "qualified", "notes": ""},
+            {"id": "bound-trace", "verdict": "qualified", "notes": ""},
+        ],
+        "issues": [],
+    }
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, TIE)],
+                "checks.qualify": [verdicts],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert not [gap for gap in gaps_of(store) if gap.ref == BACKLOG]
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+
+
+def test_a_stopped_replay_keeps_the_obligation_open_for_another_round(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [worked_round(), proposal(BACKLOG_CHECK)]}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "e"}))
+
+    assert len(backend.tasks("checks.propose")) == 2
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+
+
+def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_ids(repo, tmp_path):
+    check = Check(
+        id="queue-trace",
+        kind=CheckKind.TRACE,
+        obligations=[REJECTS, BACKLOG],
+        body=TraceBody.model_validate(WORKED["body"]),
+        depends=["a" * 64, "b" * 64],
+    )
+    revision = "d" * 40
+    first = RunRecord(
+        check="c" * 64, depends=["c" * 64], **trace_run(revision, check, {"d": DROPPED}, None)
+    )
+    second = RunRecord(
+        check="c" * 64,
+        depends=["c" * 64],
+        **trace_run(revision, check, {"d": {"kind": "returns", "value": "Z"}}, None),
+    )
+
+    assert ivl._reproduces(first, check, second, REJECTS) is False

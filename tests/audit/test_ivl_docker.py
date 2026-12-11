@@ -27,6 +27,9 @@ pytestmark = pytest.mark.docker
 TARGET = Path("/Volumes/Mac SSD/hypertrial/targets/waiting-queue")
 TARGET_REVISION = "246b8b2f94f7004707a42582b1560eba41178ea7"
 QUEUE_FILE = "src/waiting_queue/queue.py"
+QUEUE_FULL = (
+    "waiting_queue.queue.QueueFull"  # the module that defines the exception in the real package
+)
 
 # The real queue's lines: enqueue's capacity check and append, and the class's bounded store.
 DRAFT = {
@@ -58,6 +61,16 @@ DRAFT = {
 REAL_Z3 = {**Z3, "body": {**Z3["body"], "model_of": [{"path": QUEUE_FILE, "lines": [42, 44]}]}}
 
 
+def named_where_defined(value, names: dict[str, str]):
+    """The check with each name replaced by the one the real package reports: the module that defines the class, which
+    for waiting-queue is queue.py, not the package that re-exports it."""
+    if isinstance(value, dict):
+        return {key: named_where_defined(item, names) for key, item in value.items()}
+    if isinstance(value, list):
+        return [named_where_defined(item, names) for item in value]
+    return names.get(value, value) if isinstance(value, str) else value
+
+
 class Docker:
     """The real trusted runner: execute.py's functions, through ivl.DOCKER."""
 
@@ -81,7 +94,21 @@ def test_the_worked_example_on_the_real_target_establishes_every_obligation(
         script(
             **{
                 "cas.draft": DRAFT,
-                "checks.propose": [{"checks": [WORKED, REAL_Z3, TIE]}],
+                "checks.propose": [
+                    {
+                        "checks": [
+                            named_where_defined(WORKED, {"waiting_queue.QueueFull": QUEUE_FULL}),
+                            REAL_Z3,
+                            named_where_defined(
+                                TIE,
+                                {
+                                    "waiting_queue.QueueFull": QUEUE_FULL,
+                                    "waiting_queue.WaitingQueue": "waiting_queue.queue.WaitingQueue",
+                                },
+                            ),
+                        ]
+                    }
+                ],
             }
         )
     )

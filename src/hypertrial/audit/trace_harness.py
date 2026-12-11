@@ -6,6 +6,8 @@ dotted path under an allow-listed package, and `call` invokes a public method or
 object. Each step's expectation is compared with what it returned or raised, and every step runs unless it depends on
 an object that never got built.
 
+The audited code runs in this process: a target that deliberately forges its results is out of scope for v1.
+
 Input: one JSON document, on stdin or as the single argument when run with `-c`:
     {"allow": ["<top-level package>", ...], "steps": [<step>, ...]}
     step: {"op": "construct", "id", "target", "args", "expect"}
@@ -15,8 +17,10 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
                                              | {"kind": "raises", "exception": <class name>}}
 Output: one JSON document on stdout, with no trailing newline:
     {"observations": [{"step", "observation", "observed", "matched"}], "unattempted": [{"step", "reason"}],
-     "outcome": "passed" | "failed" | "stopped" | "error"}, plus "reason" when the outcome is "error".
-    observed: {"returned": <json>} or {"raised": <class name>, "message": <text>}
+     "outcome": "passed" | "failed" | "stopped" | "error", "interpreter": <version>}, plus "reason" when the outcome
+     is "error".
+    observed: {"returned": <json or summary>, "sha256": <digest of the canonical value, or null>}
+              or {"raised": <fully qualified class name>, "message": <text>}
 Outcome: failed if any observation mismatched, else stopped if any step is unattempted, else passed. error means the
 trace was refused or the harness failed; no step then counts as attempted.
 """
@@ -24,6 +28,7 @@ trace was refused or the harness failed; no step then counts as attempted.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import inspect
 import json
@@ -32,6 +37,11 @@ import os
 import re
 import signal
 import sys
+
+# The image's Python does not put the target on its path, so the harness adds the target roots itself, after its own
+# imports: a root-level json.py in the target then cannot shadow the stdlib module the harness already uses.
+TARGET_PATHS = ("/work/src", "/work")
+sys.path.extend(path for path in TARGET_PATHS if path not in sys.path)
 
 MAX_STEPS = 500
 MAX_OUTPUT = 512 * 1024  # bytes of stdout; a larger document is replaced by an error document
@@ -61,9 +71,17 @@ def canonical(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def digest(value) -> str:
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
 def matches(expected: dict, observed: dict) -> bool:
-    """Whether an observed outcome meets an expected one. Returned values compare as canonical JSON, so 1 and true differ."""
+    """Whether an observed outcome meets an expected one. A returned value matches by the digest of its full canonical
+    JSON, so 1 and true differ and a value too large to display still compares. A raise matches by qualified name."""
     if expected["kind"] == "returns":
+        if observed.get("sha256") is not None:
+            return observed["sha256"] == digest(expected["value"])
+        # A value JSON cannot carry is shown by its summary, and matches an expected summary as it always has.
         return "returned" in observed and canonical(observed["returned"]) == canonical(
             expected["value"]
         )
@@ -96,15 +114,29 @@ def _repr(value) -> str:
         return "<unrepresentable>"
 
 
-def normalise(value):
-    """The returned value as JSON. A value JSON cannot carry, or one too large, becomes {"repr", "type"}."""
+def _summary(value) -> dict:
+    return {"repr": _repr(value)[:MAX_VALUE], "type": type(value).__qualname__}
+
+
+def returned(value) -> dict:
+    """The observed return: the value as JSON when it is small, else its summary, with the digest of its full canonical
+    JSON so a large value still matches. A value JSON cannot carry has no digest."""
     try:
         plain = _plain(value)
-        if len(canonical(plain)) <= MAX_VALUE:
-            return plain
+        text = canonical(plain)
     except (_NotJson, RecursionError):
-        pass
-    return {"repr": _repr(value)[:MAX_VALUE], "type": type(value).__qualname__}
+        return {"returned": _summary(value), "sha256": None}
+    shown = plain if len(text) <= MAX_VALUE else _summary(value)
+    return {"returned": shown, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
+def _exception_name(exc: BaseException) -> str:
+    """The class name a raise is matched by: bare for a builtin, else module-qualified, so a class that shadows a builtin
+    name is not mistaken for it."""
+    cls = type(exc)
+    return (
+        cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}"
+    )
 
 
 def _message(exc: BaseException) -> str:
@@ -180,11 +212,22 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
     return allowed, steps
 
 
+def _inside(module: str | None, allowed: set[str]) -> bool:
+    """Whether a module name is an allowed package or one of its submodules."""
+    return module is not None and any(
+        module == name or module.startswith(name + ".") for name in allowed
+    )
+
+
 def _resolve(target: str, allowed: set[str]):
-    """The class or function at a dotted path under an allowed package. Imports happen here, inside the step."""
+    """The class or function at a dotted path under an allowed package. Imports happen here, inside the step.
+
+    A module reached on the way (a package's own import of os or importlib) or a class or function defined outside the
+    allowed packages is refused: the allow-list names where code may come from, not only where the path starts.
+    """
     parts = target.split(".")
     if parts[0] not in allowed:
-        raise RefusedTrace(f"{target} is outside the allowed packages")
+        raise PermissionError(f"{target} is outside the allowed packages")
     obj = importlib.import_module(parts[0])
     for index in range(2, len(parts) + 1):
         name = parts[index - 1]
@@ -194,14 +237,25 @@ def _resolve(target: str, allowed: set[str]):
             obj = importlib.import_module(".".join(parts[:index]))
         else:
             raise AttributeError(f"{'.'.join(parts[: index - 1])} has no attribute {name}")
+        if inspect.ismodule(obj) and not _inside(obj.__name__, allowed):
+            raise PermissionError(f"{target} is outside the allowed packages")
     if not (inspect.isclass(obj) or inspect.isfunction(obj)):
         raise TypeError(f"{target} is not a class or function")
+    if not _inside(obj.__module__, allowed):
+        raise PermissionError(f"{target} is outside the allowed packages")
     return obj
 
 
-def _call(obj, method: str, args: list):
+def _call(obj, method: str, args: list, allowed: set[str]):
+    """Invoke or read a public name on a bound object. A module, or a callable defined outside the allowed packages, is
+    refused; a plain value is read as it is."""
     attribute = getattr(obj, method)
+    if inspect.ismodule(attribute):
+        raise PermissionError(f"{method} is a module, outside the allowed packages")
     if callable(attribute):
+        owner = getattr(attribute, "__module__", None) or type(obj).__module__
+        if not _inside(owner, allowed):
+            raise PermissionError(f"{method} is defined outside the allowed packages")
         return attribute(*args)
     if args:
         raise TypeError(f"{method} is an attribute, not a method, and takes no arguments")
@@ -209,16 +263,24 @@ def _call(obj, method: str, args: list):
 
 
 def _attempt(action) -> tuple[dict, object, bool]:
-    """Run one action under the step alarm; return (observed outcome, its value, whether it returned)."""
+    """Run one action under the step alarm; return (observed outcome, its value, whether it returned).
+
+    The alarm repeats each second once it has fired. A target that catches the timeout and goes on is ended by the second
+    alarm, so a step cannot hold the harness past its limit.
+    """
+    fired: list[bool] = []
 
     def alarm(signum, frame):
+        if fired:
+            os._exit(3)
+        fired.append(True)
         raise _StepTimeout()
 
     previous = signal.signal(signal.SIGALRM, alarm)
-    signal.setitimer(signal.ITIMER_REAL, STEP_SECONDS)
+    signal.setitimer(signal.ITIMER_REAL, STEP_SECONDS, 1)
     try:
         value = action()
-        return {"returned": normalise(value)}, value, True
+        return returned(value), value, True
     except _StepTimeout:
         return (
             {"raised": "StepTimeout", "message": f"step exceeded {STEP_SECONDS} seconds"},
@@ -226,7 +288,7 @@ def _attempt(action) -> tuple[dict, object, bool]:
             False,
         )
     except BaseException as exc:  # a target's failure is an observation, whatever its class
-        return {"raised": type(exc).__name__, "message": _message(exc)}, None, False
+        return {"raised": _exception_name(exc), "message": _message(exc)}, None, False
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
@@ -250,7 +312,9 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
             continue
         else:
             observed, _, _ = _attempt(
-                lambda step=step: _call(bound[step["receiver"]], step["method"], step["args"])
+                lambda step=step: _call(
+                    bound[step["receiver"]], step["method"], step["args"], allowed
+                )
             )
         expect = step["expect"]
         observations.append(
@@ -270,6 +334,7 @@ def _error(reason: str) -> dict:
         "unattempted": [],
         "outcome": "error",
         "reason": reason[:MAX_MESSAGE],
+        "interpreter": sys.version.split()[0],
     }
 
 
@@ -290,7 +355,12 @@ def interpret(payload: str) -> dict:
         outcome = "stopped"
     else:
         outcome = "passed"
-    return {"observations": observations, "unattempted": unattempted, "outcome": outcome}
+    return {
+        "observations": observations,
+        "unattempted": unattempted,
+        "outcome": outcome,
+        "interpreter": sys.version.split()[0],
+    }
 
 
 def harness_output(payload: str) -> str:

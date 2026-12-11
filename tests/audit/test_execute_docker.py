@@ -51,7 +51,9 @@ def _step(op, sid, outcome, **fields):
     }
 
 
-def worked_example(package: str, constructed: dict) -> dict:
+def worked_example(
+    package: str, constructed: dict, exception: str = "waiting_queue.QueueFull"
+) -> dict:
     """fill A, B, C; enqueue D (QueueFull); dequeue A; enqueue E; drain B, C, E."""
     none = {"kind": "returns", "value": None}
     return {
@@ -70,7 +72,7 @@ def worked_example(package: str, constructed: dict) -> dict:
             _step(
                 "call",
                 "d",
-                {"kind": "raises", "exception": "QueueFull"},
+                {"kind": "raises", "exception": exception},
                 receiver="mk",
                 method="enqueue",
                 args=["D"],
@@ -178,6 +180,27 @@ def test_the_template_image_runs_the_worked_example_against_a_waiting_queue_shap
     assert all(item.matched for item in fields["observations"])
 
 
+def test_a_root_level_module_named_like_a_stdlib_module_does_not_shadow_it_in_docker(queue_repo):
+    shadow = queue_repo.parent / "shadowing"
+    subprocess.run(["cp", "-R", str(queue_repo), str(shadow)], check=True)
+    (shadow / "json.py").write_text(
+        'raise RuntimeError("the repository json shadowed the stdlib")\n'
+    )
+    (shadow / "signal.py").write_text(
+        'raise RuntimeError("the repository signal shadowed the stdlib")\n'
+    )
+    git(shadow, "add", ".")
+    git(shadow, "commit", "-q", "-m", "shadowing modules")
+    revision = image.resolve_revision(shadow, "HEAD")
+    image_id = execute.prepare_image(shadow, "HEAD")
+    doc = worked_example(
+        "waiting_queue",
+        {"repr": "<waiting_queue.WaitingQueue object>", "type": "WaitingQueue"},
+    )
+    fields = execute.run_trace(shadow, revision, image_id, trace_check(doc), timeout=120)
+    assert fields["outcome"] is RunOutcome.PASSED, fields["limits"]
+
+
 def test_a_seeded_silent_drop_is_caught_by_the_worked_example_in_docker(queue_repo):
     drop = queue_repo.parent / "dropping"
     subprocess.run(["cp", "-R", str(queue_repo), str(drop)], check=True)
@@ -204,9 +227,11 @@ def test_a_seeded_silent_drop_is_caught_by_the_worked_example_in_docker(queue_re
 def test_the_real_waiting_queue_passes_the_worked_example():
     revision = image.resolve_revision(TARGET, TARGET_REVISION)
     image_id = execute.prepare_image(TARGET, TARGET_REVISION)
+    # The real package defines QueueFull in its queue module and re-exports it, so the defining module is reported.
     doc = worked_example(
         "waiting_queue",
         {"repr": "<waiting_queue.queue.WaitingQueue object>", "type": "WaitingQueue"},
+        exception="waiting_queue.queue.QueueFull",
     )
     fields = execute.run_trace(TARGET, revision, image_id, trace_check(doc), timeout=600)
     assert fields["outcome"] is RunOutcome.PASSED, fields["limits"]
@@ -220,7 +245,7 @@ def test_z3_unsat_validates_the_property(z3_image):
             "kind": "z3",
             "obligations": ["queue.bound@1"],
             "body": {
-                "source": "(declare-const x Int)\n(assert (not (> (+ x 1) x)))\n(check-sat)\n",
+                "source": "(declare-const x Int)\n(assert (! (not (> (+ x 1) x)) :named negated_property))\n(check-sat)\n",
                 "stated_property": "for every Int x, x + 1 > x",
                 "model_of": [],
             },
@@ -232,6 +257,28 @@ def test_z3_unsat_validates_the_property(z3_image):
     assert result["image"] == z3_image
 
 
+def test_z3_unsat_with_unsatisfiable_premises_is_rejected_as_vacuous_in_docker(z3_image):
+    check = Check.model_validate(
+        {
+            "id": "z3-vacuous",
+            "kind": "z3",
+            "obligations": ["queue.bound@1"],
+            "body": {
+                # The premises contradict each other, so the unsat answer holds for any property.
+                "source": "(declare-const x Int)\n(assert (> x 1))\n(assert (< x 0))\n"
+                "(assert (! (not (> x 0)) :named negated_property))\n(check-sat)\n",
+                "stated_property": "for every Int x, x > 0",
+                "model_of": [],
+            },
+            "depends": [DIGEST],
+        }
+    )
+    result = execute.run_z3(check, timeout=120)
+    assert result["status"] == "rejected", result
+    assert "vacuous" in result["detail"]
+    assert result["image"] == z3_image
+
+
 def test_z3_sat_refutes_with_a_model(z3_image):
     check = Check.model_validate(
         {
@@ -239,7 +286,7 @@ def test_z3_sat_refutes_with_a_model(z3_image):
             "kind": "z3",
             "obligations": ["queue.bound@1"],
             "body": {
-                "source": "(declare-const x Int)\n(assert (not (> x 0)))\n(check-sat)\n",
+                "source": "(declare-const x Int)\n(assert (! (not (> x 0)) :named negated_property))\n(check-sat)\n",
                 "stated_property": "for every Int x, x > 0",
                 "model_of": [],
             },
