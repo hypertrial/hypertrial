@@ -12,7 +12,7 @@ describe('runtime owner', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'duke-owner-'));
     try {
       const bridge = Object.assign(new EventEmitter(), { close: async () => {} });
-      const service = new DukeService({ dataDir, mentatBin: '/missing', bridge: bridge as never });
+      const service = new DukeService({ dataDir, coreBin: '/missing', bridge: bridge as never });
       await service.close();
       const db = new Database(join(dataDir, 'duke.sqlite'), { readonly: true });
       try {

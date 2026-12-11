@@ -5,8 +5,8 @@ import sys
 
 from typer.testing import CliRunner
 
-from mentat.bridge import serve
-from mentat.cli import app
+from hypertrial.bridge import serve
+from hypertrial.cli import app
 
 
 def test_version_is_eager_and_does_not_create_state(tmp_path):
@@ -14,7 +14,7 @@ def test_version_is_eager_and_does_not_create_state(tmp_path):
     for args in (["--version"], ["--state", str(state), "--version"]):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 0
-        assert result.stdout == "mentat 0.1.3.dev0\n"
+        assert result.stdout == "hypertrial 1.0.0.dev0\n"
         assert not state.exists()
 
 
@@ -23,16 +23,23 @@ def test_version_json_is_the_pairing_identity_the_bridge_reports(tmp_path):
     assert result.exit_code == 0, result.output
     identity = json.loads(result.stdout)
     assert set(identity) == {"packageDigest", "version"}
-    assert identity["version"] == "0.1.3.dev0"
+    assert identity["version"] == "1.0.0.dev0"
     out = io.BytesIO()
     serve(
         tmp_path / "state",
         io.BytesIO(b'{"id":1,"method":"initialize","params":{"protocol":2}}\n'),
         out,
     )
-    assert json.loads(out.getvalue())["result"]["mentat"] == identity
+    assert json.loads(out.getvalue())["result"]["core"] == identity
     fresh = subprocess.run(
-        [sys.executable, "-P", "-c", "from mentat.cli import app; app()", "--version", "--json"],
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            "from hypertrial.cli import app; app()",
+            "--version",
+            "--json",
+        ],
         capture_output=True,
         check=True,
     ).stdout

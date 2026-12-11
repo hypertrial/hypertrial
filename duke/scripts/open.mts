@@ -6,7 +6,7 @@ import { isPort } from '../packages/server/src/config.js';
 import { launch, openUrl } from '../packages/server/src/launch.js';
 
 // `make duke` (repository root) or `make open` (duke/): starts Duke from this checkout if it is not running,
-// then opens the browser signed in. DUKE_ROOT picks another private folder; its data/assurance is the Mentat state.
+// then opens the browser signed in. DUKE_ROOT picks another private folder; its data/assurance is the Hypertrial state.
 function fail(message: string): never { console.error(message); process.exit(1); }
 
 const duke = fileURLToPath(new URL('..', import.meta.url));

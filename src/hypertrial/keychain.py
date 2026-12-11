@@ -1,4 +1,4 @@
-"""Mentat's OpenAI API key in the macOS Keychain, as a generic password.
+"""Hypertrial's OpenAI API key in the macOS Keychain, as a generic password.
 
 Every access goes through /usr/bin/security. The secret reaches it only on stdin, never in argv.
 """
@@ -25,7 +25,7 @@ class Item(NamedTuple):
 
 
 OPENAI = Item(
-    "org.hypertrial.mentat.openai",
+    "org.hypertrial.openai",
     "api-key",
     re.compile(r"sk-[A-Za-z0-9_-]{20,200}"),
     "The key must be sk- followed by 20 to 200 letters, digits, - or _",

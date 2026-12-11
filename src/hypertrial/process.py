@@ -20,6 +20,7 @@ from contextlib import contextmanager
 _live = set()  # Popen objects from spawn() until they are reaped
 _live_lock = threading.Lock()
 _closed = False  # set by kill_all(); no child starts while it is set
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 @contextmanager
@@ -28,8 +29,16 @@ def spawn(argv, **popen) -> Iterator[subprocess.Popen]:
     with _live_lock:
         if _closed:
             raise OSError("bridge is closing; no new child process is started")
-        child = subprocess.Popen(argv, start_new_session=True, **popen)
-        _live.add(child)
+        # On the main thread, a stop signal must not run its handler between Popen and the registration.
+        blocked = None
+        if threading.current_thread() is threading.main_thread():
+            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        try:
+            child = subprocess.Popen(argv, start_new_session=True, **popen)
+            _live.add(child)
+        finally:
+            if blocked is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
     try:
         with child:
             yield child

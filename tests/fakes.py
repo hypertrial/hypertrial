@@ -10,8 +10,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from mentat import colima, gitio
-from mentat.runtime import source_tree
+from hypertrial import colima, gitio
+from hypertrial.runtime import source_tree
 
 
 class FakeWorker:
@@ -160,7 +160,7 @@ class FakeEngine:
         root = str(container["root"])
 
         def host(value):
-            return value.replace("/mentat/", root + "/mentat/")
+            return value.replace("/hypertrial/", root + "/hypertrial/")
 
         env = {
             "PATH": os.environ["PATH"],

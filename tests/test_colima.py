@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from mentat import colima
+from hypertrial import colima
 
 FIXTURE = Path(__file__).parent / "fixtures/duke-bridge-v2.json"
 RUNNING = [{"name": colima.PROFILE, "status": "Running"}]
 DETAIL = {"cpu": 4, "memory": 8 * 2**30, "disk": 60 * 2**30, "docker_socket": "unix:///x.sock"}
-# `findmnt -rn -o FSTYPE,TARGET` on the live mentat-runner VM with no containers.
+# `findmnt -rn -o FSTYPE,TARGET` on the live hypertrial-runner VM with no containers.
 VM_MOUNTS = [
     "ext4 /",
     "devtmpfs /dev",
@@ -38,7 +38,7 @@ VM_MOUNTS = [
     "binfmt_misc /proc/sys/fs/binfmt_misc",
     "tmpfs /run/user/501",
     "iso9660 /mnt/lima-cidata",
-    "ext4 /mnt/lima-colima-mentat-runner",
+    "ext4 /mnt/lima-colima-hypertrial-runner",
     "ext4 /var/lib/docker",
     "ext4 /var/lib/containerd",
     "ext4 /var/lib/rancher",
@@ -48,7 +48,7 @@ VM_MOUNTS = [
 # Added by Docker while one container runs (`docker run -d --network none ...`); not host sharing.
 DOCKER_RUNTIME = [
     "overlay /var/lib/docker/rootfs/overlayfs/dd567e3502ff",
-    "overlay /mnt/lima-colima-mentat-runner/docker/rootfs/overlayfs/dd567e3502ff",
+    "overlay /mnt/lima-colima-hypertrial-runner/docker/rootfs/overlayfs/dd567e3502ff",
     "nsfs /run/docker/netns/33135dfa9f6a",
 ]
 
@@ -264,20 +264,20 @@ def test_stop_reports_a_failed_container_removal(monkeypatch):
 
 def test_a_socket_reached_through_a_linked_home_is_not_drift(monkeypatch, tmp_path):
     real = tmp_path / "real"
-    (real / "mentat-runner").mkdir(parents=True)
-    (real / "mentat-runner" / "docker.sock").touch()
+    (real / "hypertrial-runner").mkdir(parents=True)
+    (real / "hypertrial-runner" / "docker.sock").touch()
     linked = tmp_path / "linked"
     linked.symlink_to(real, target_is_directory=True)
     scripted(
         monkeypatch,
-        detail={**DETAIL, "docker_socket": f"unix://{linked}/mentat-runner/docker.sock"},
-        endpoint=f"unix://{real}/mentat-runner/docker.sock",
+        detail={**DETAIL, "docker_socket": f"unix://{linked}/hypertrial-runner/docker.sock"},
+        endpoint=f"unix://{real}/hypertrial-runner/docker.sock",
     )
     assert colima.status()["state"] == "running"
     scripted(
         monkeypatch,
         detail={**DETAIL, "docker_socket": f"unix://{linked}/other/docker.sock"},
-        endpoint=f"unix://{real}/mentat-runner/docker.sock",
+        endpoint=f"unix://{real}/hypertrial-runner/docker.sock",
     )
     assert colima.status()["state"] == "drift"
 

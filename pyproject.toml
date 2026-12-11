@@ -1,7 +1,7 @@
 [project]
-name = "hypertrial-mentat"
-version = "0.1.3.dev0"
-description = "Hypertrial Mentat: Docker runner, sandbox and decision-journal plumbing for the v1 audit engine"
+name = "hypertrial"
+version = "1.0.0.dev0"
+description = "Hypertrial: Docker runner, sandbox and decision-journal plumbing for the v1 audit engine"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,12 +13,12 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/hypertrial/mentat"
-Repository = "https://github.com/hypertrial/mentat"
-Issues = "https://github.com/hypertrial/mentat/issues"
+Homepage = "https://github.com/hypertrial/hypertrial"
+Repository = "https://github.com/hypertrial/hypertrial"
+Issues = "https://github.com/hypertrial/hypertrial/issues"
 
 [project.scripts]
-mentat = "mentat.cli:app"
+hypertrial = "hypertrial.cli:app"
 
 [dependency-groups]
 dev = ["hypothesis>=6,<7", "pyright[nodejs]>=1.1.414,<2", "pytest>=9,<10", "pytest-xdist>=3.6,<4", "ruff>=0.11,<1"]
@@ -28,7 +28,7 @@ requires = ["hatchling==1.29.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/mentat"]
+packages = ["src/hypertrial"]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.git", "/duke"]
@@ -56,5 +56,5 @@ select = ["B", "E4", "E7", "E9", "F", "I", "UP"]
 typeCheckingMode = "basic"
 reportUnnecessaryTypeIgnoreComment = "error"
 pythonVersion = "3.12"
-include = ["src/mentat"]
+include = ["src/hypertrial"]
 exclude = ["**/__pycache__"]

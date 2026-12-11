@@ -1,0 +1,100 @@
+# Hypertrial v1 design
+
+Hypertrial audits existing software. Duke is its only human interface. Mentat agents (Generators and Discriminators) work with the user throughout an audit. This document is the specification every change is written against. It mirrors the Notion page "Hypertrial v1 Design" and its workflow diagram, plus the implementation decisions taken on 2026-12-11.
+
+## Audit at a glance
+
+1. In Duke, choose a revision of the target repository and set the audit scope.
+2. **Specification Convergence Loop (SCL).** Agents draft the Comprehensive Application Specification (CAS). The human reviews and approves the exact CAS version and scope. This is the only required human approval.
+3. Agents derive the Formal Atomic Specification (FAS) from the approved CAS. In the **Implementation Verification Loop (IVL)** they check the pinned implementation against those obligations and corroborate bug findings.
+4. The human reviews the draft report in Duke, even when it reports no supported bugs, and selects **Mark Review Complete**. Hypertrial then publishes the report in Duke.
+
+`waiting-queue` is the sole v1 audit and evaluation target. The application source stays read-only: audit state never enters the audited repository.
+
+## Workflow
+
+Each node below is one function of the engine. Edge labels are the diagram's.
+
+### Start
+
+`Choose Revision and Scope in Duke` → **Pin Revision and Inventory Evidence** → `SCL Start`.
+
+The inventory lists every tracked file at the pinned commit, classified as code, test, doc or other, with a content digest.
+
+### SCL
+
+| Node | Role | Outcome edges |
+|---|---|---|
+| Draft / Refine Minimal Hierarchical CAS | Generator | → Qualify CAS |
+| Qualify CAS: check scope coverage and gaps | Discriminator | → CAS Qualified Within Scope?; `Unclear intent` → Infer Intent |
+| CAS Qualified Within Scope? | engine | `Refine CAS` → Draft; `Yes` → Approve CAS in Duke? |
+| Infer Intent: gather evidence, record assumptions | Generator | → Intent Supported? |
+| Intent Supported? | Discriminator | `Supported; refine CAS` → Draft; `Insufficient evidence` → Held |
+| Approve CAS in Duke? | human | `Edit Draft or Use Agent Chat` → Draft (then requalified); `Yes` → Approved CAS |
+| Generate / Refine FAS | Generator | → Qualify FAS |
+| Independently Qualify FAS: fidelity to CAS | Discriminator | → FAS Qualified?; `Approved CAS deficiency` → Draft CAS Amendment |
+| FAS Qualified & Accurate to CAS? | engine | `Refine FAS` → Generate FAS; `Yes` → Qualified FAS |
+| Draft CAS Amendment | Generator | → Amendment Ready? |
+| Amendment Ready? | Discriminator | `Ready; refine and requalify CAS` → Draft CAS (and the same human approval); `Amendment unqualified` → Held |
+| SCL Output → SCL Complete | engine | → IVL Start |
+
+CAS rules:
+- The smallest defensible set of distinct claims for the scope, grouped under a few top-level claims. Each behavior has one canonical claim with a stable ID. Shared requirements and dependencies are linked.
+- Every claim cites sources and is labelled observation, inference or unknown.
+- When claims are merged, the mapping of every prior obligation, assumption and known counterexample to the merged claims is kept.
+- The coverage map marks every in-scope inventory item as mapped (to claim IDs), unresolved, or out of scope. Specification coverage and verification coverage are tracked separately.
+- A hand edit or a chat-proposed edit creates a new CAS version, which must be qualified again before it can be approved.
+- Held intent items are shown at CAS review. The human may resolve one by editing a claim, or approve with them left as recorded gaps.
+- An implementation defect alone cannot justify a CAS amendment. The current CAS stays in force until the amended version is approved. Affected FAS obligations are rederived and requalified before verification resumes.
+
+FAS rules: obligations are atomic, independently assessable, versioned, linked to CAS claim IDs, and carry their assumptions, an evidence standard (behavioral or proof) and a cornerstone flag (reusable invariants, or claims other conclusions depend on).
+
+### IVL
+
+| Node | Role | Outcome edges |
+|---|---|---|
+| Propose Checks and Stateful Traces (start small, cornerstones first) | Generator | `Proposed Checks` → Qualify Checks |
+| Independently Qualify Checks: coverage, controls, FAS applicability | Discriminator | → Checks Qualified? |
+| Checks Qualified? | engine | `Yes` → Run; `Check Needs Revision` → Propose Checks; `Record Gap for This Obligation` → Route |
+| Run Qualified Checks | trusted runner / trusted checker | → Propose Findings |
+| Propose Findings per FAS Obligation | Generator | `Proposed Findings + Evidence` → Corroborate |
+| Critique and Corroborate Findings | Discriminator | → Route |
+| Route Evidence Outcomes | engine | `Weak or Changed Check` → Propose Checks; `Run More Qualified Checks` → Run; `Specification Issue` → Return to SCL; `Report Results` → Draft Report |
+| Prepare Draft Audit Report | engine | `Draft Report and Replay Evidence` → Human Review in Duke |
+| Human Review in Duke | human | `Mark Review Complete` → Publish |
+| Publish Reviewed Audit Report in Duke | engine | → IVL Complete, Audit Complete |
+
+Check rules:
+- A **trace** is declarative data: entry point, initial state and preconditions, ordered steps with inputs, and expected observations. Every step and observation has an ID, and each expected observation names the exact FAS obligation versions it tests. A fixed trusted harness interprets it inside the sandbox against the pinned revision. Agents never write executed code. v1 supports Python targets.
+- A trace is qualified only after its declared known-good and known-bad observation sequences are accepted and rejected by the comparator.
+- A **proof** (Z3 or Lean) establishes its stated model property within its assumptions. An implementation claim also needs model-to-code evidence; without it the result is a model result with a gap.
+- If a step blocks further execution, completed observations are kept, later steps are marked unattempted and the affected obligations stay open.
+- One trace can yield different outcomes for different obligations.
+- A supported bug requires a second, separate Discriminator that reproduces the behavior or evaluates a concrete witness. Only corroborated mismatches against the approved CAS are bugs.
+- Passing results count only within their coverage. Conflicting evidence is preserved.
+
+## Records
+
+| Record | Required contents |
+|---|---|
+| SCL → IVL | Pinned revision and scope, coverage map, approved CAS with claim IDs, exact FAS obligation IDs, versions, statements and assumptions, and gaps |
+| IVL → Duke Review | Qualified check and replay record: FAS and CAS links, captured revision and environment, checker and toolchain identity, entry point, initial state and preconditions, ordered inputs and fixtures, step and observation IDs, expected and observed results, status, output or witness, dependencies, coverage, limits and gaps |
+| Audit Report | Links to scope, revision, coverage map, approved CAS, qualified FAS, supported bugs and established results. Each supported bug links the affected obligation and corroborating evidence. Each cornerstone obligation shows result, evidence type, replay materials, coverage, limits, model or implementation applicability, and freshness |
+
+Every record names the digests of the records it depends on. When an input changes, historical evidence stays pinned and dependent conclusions are marked stale (claim → obligation → check → run → finding).
+
+## Stopping
+
+- Gaps are labelled inconclusive, unsupported or unattempted.
+- Stop or hold the affected work on unresolved intent, unavailable tools, exhausted resources (dollar budget, wall clock, per-loop round cap), cancellation, invalid authority, or lack of justified progress. Partial records and the reason are preserved and the run is marked held or incomplete.
+- Unaffected work continues unless a stop condition applies to the whole run.
+
+## Implementation decisions
+
+- Agents run on the Claude API with a key held in the macOS Keychain. The model is chosen per audit. Codex API and Codex login follow later.
+- A Discriminator receives only the artifact, the sources and its own instructions, never the Generator's reasoning. One Discriminator qualifies an artifact.
+- One audit runs at a time. State is persisted after every step and an interrupted audit can be resumed.
+- A new revision of an audited project starts from the last approved CAS, which is requalified and approved again. Earlier results are shown as stale.
+- Approving the CAS and marking review complete are journaled, digest-bound decisions made through a two-step confirmation.
+- Publishing freezes the report with a digest and writes a self-contained HTML and JSON copy to the data folder.
+- The Duke chat is scoped to the audit's records. It can propose CAS edits and answer questions with links to evidence. It cannot run checks or change findings.

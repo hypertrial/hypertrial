@@ -11,9 +11,9 @@ import pytest
 from fakes import FakeWorker
 from helpers import commit, git
 
-from mentat import colima, worker_docker
-from mentat.worker_docker import DockerWorker, source_archive
-from mentat.worker_docker import runner_unshared as real_runner_unshared
+from hypertrial import colima, worker_docker
+from hypertrial.worker_docker import DockerWorker, source_archive
+from hypertrial.worker_docker import runner_unshared as real_runner_unshared
 
 REV = "a" * 40
 PROFILE = {
@@ -131,7 +131,7 @@ def test_staging_failure_marker_maps_only_for_this_container(repo, monkeypatch):
             "code": 125,
             "stdout": "",
             "abnormal": None,
-            "stderr": "MENTAT_STAGING_FAILED:other\n",
+            "stderr": "HYPERTRIAL_STAGING_FAILED:other\n",
         },
     )
     result = DockerWorker(PROFILE).run(repo, commit_of(repo), ["true"])

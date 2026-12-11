@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { validateBridgeResult } from '../../packages/contracts/src/index.js';
 
-// The bridge fixture at the repository root is shared with Mentat's tests, so every example must match Duke's schemas.
+// The bridge fixture at the repository root is shared with Hypertrial's tests, so every example must match Duke's schemas.
 type Example = { id?: number; result?: unknown; error?: { code: unknown; message: unknown } } & Record<string, unknown>;
 const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url)), 'utf8')) as { examples: Record<string, Example> };
 
@@ -29,7 +29,7 @@ const errorExamples = ['conflictError', 'apiKeyInvalidError'];
 const notReadByDuke = ['apiKeySetRequest', 'leanImageBuilt', 'leanStatusUnsupportedHost'];
 const valueOf = (example: Example) => 'id' in example && 'result' in example ? example.result : example;
 
-describe('shared Mentat bridge fixture', () => {
+describe('shared Hypertrial bridge fixture', () => {
   for (const [name, method] of Object.entries(resultMethods)) {
     it(`validates ${name} as a ${method} result`, () => {
       expect(() => validateBridgeResult(method, valueOf(fixture.examples[name]))).not.toThrow();

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
-import { MentatError, MentatNotSent } from '../src/bridge';
+import { CoreError, CoreNotSent } from '../src/bridge';
 
 const HOST = '127.0.0.1:4310', ORIGIN = `http://${HOST}`;
 const pin = { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) };
@@ -15,10 +15,10 @@ function temp() { const path = mkdtempSync(join(tmpdir(), 'duke-test-')); direct
 
 // The bridge answers the methods Duke keeps, with the paired identity and a stopped runner.
 function setup() {
-  const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, mentatBin: '/missing/mentat' });
+  const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial' });
   const call = vi.spyOn(server.service.bridge, 'call').mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
-    if (method === 'initialize') return { protocol: 2, instanceId: 'test', mentat: pin };
-    if (method === 'system.status') return { mentat: pin, runner, apiKey: { set: false, last4: null } };
+    if (method === 'initialize') return { protocol: 2, instanceId: 'test', core: pin };
+    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null } };
     if (method === 'runner.start') return { operationId: params.operationId };
     if (method === 'operation.get') return { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };
     if (method === 'settings.setApiKey') return { set: true, last4: 'ab12' };
@@ -96,7 +96,7 @@ describe('local API', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const { cookie } = await login(server, req);
-      call.mockRejectedValue(new MentatNotSent('spawn /Users/someone/secret/mentat ENOENT'));
+      call.mockRejectedValue(new CoreNotSent('spawn /Users/someone/secret/hypertrial ENOENT'));
       const state = await (await req('/api/v1/state', { headers: { cookie } })).text();
       const needs = await (await req('/api/v1/needs', { headers: { cookie } })).text();
       expect(state).toContain('could not connect');
@@ -115,14 +115,14 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('maps Mentat refusals to statuses and keeps internal text out of the response', async () => {
+  it('maps Hypertrial refusals to statuses and keeps internal text out of the response', async () => {
     const { server, req, call } = setup();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const { cookie, csrf } = await login(server, req);
-      const message = 'Mentat failed in /Users/someone/secret';
+      const message = 'Hypertrial failed in /Users/someone/secret';
       for (const [code, status] of [['conflict', 409], ['invalid_request', 400], ['not_found', 404], ['unsupported', 400], ['internal', 500]] as const) {
-        call.mockRejectedValueOnce(new MentatError(message, code));
+        call.mockRejectedValueOnce(new CoreError(message, code));
         const response = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' });
         expect(response.status).toBe(status);
         expect((await response.json() as { error: string }).error).toBe(status === 500 ? 'The local operation failed.' : message);
@@ -146,7 +146,7 @@ describe('local API', () => {
     try {
       const { cookie, csrf } = await login(server, req);
       const state = await (await req('/api/v1/state', { headers: { cookie } })).json() as { readiness: { id: string; status: string }[] };
-      expect(state.readiness.map(check => [check.id, check.status])).toEqual([['mentat', 'ready'], ['runner', 'missing']]);
+      expect(state.readiness.map(check => [check.id, check.status])).toEqual([['core', 'ready'], ['runner', 'missing']]);
       const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string; action: string }[] };
       expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:runner', action: 'Open Settings' })]);
       const started = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ recreate: false }) });
@@ -158,7 +158,7 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('forwards the API key to Mentat without storing it in any record, and leaves out the removed routes', async () => {
+  it('forwards the API key to Hypertrial without storing it in any record, and leaves out the removed routes', async () => {
     const { server, req, call } = setup();
     try {
       const { cookie, csrf } = await login(server, req);

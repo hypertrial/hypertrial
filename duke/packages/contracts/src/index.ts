@@ -1,18 +1,18 @@
 import { z } from 'zod';
 
-// Duke's API shapes and the Mentat bridge results Duke reads. Bridge results are checked here as Mentat returns them.
+// Duke's API shapes and the Hypertrial bridge results Duke reads. Bridge results are checked here as Hypertrial returns them.
 export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string }
 export interface Settings { theme: 'system' | 'dark' | 'light' }
-// Mentat names the next runner action; Duke keys guidance on it, never on message text.
+// Hypertrial names the next runner action; Duke keys guidance on it, never on message text.
 export type NextAction = 'install_colima' | 'start_runner' | 'recreate_runner' | 'build_image' | 'build_lean_image' | 'none';
 export interface ReadinessCheck { id: string; label: string; status: 'ready' | 'missing' | 'error' | 'unknown'; detail: string; next?: NextAction }
 export interface Snapshot { projects: Project[]; readiness: ReadinessCheck[]; settings: Settings; revision: number }
 export interface RunnerStatus { state: 'missing' | 'stopped' | 'running' | 'drift' | 'error'; mounts: 'unshared' | 'mounted' | 'unknown'; resources?: { cpu?: number; memory?: number; disk?: number }; versions: Record<string, string | null>; detail: string; next: NextAction }
 export type ApiKeyStatus = { set: true; last4: string; error?: string } | { set: false; last4: null; error?: string };
-export interface SystemStatus { mentat: MentatPin; runner: RunnerStatus; apiKey: ApiKeyStatus; operations?: { runner?: string } }
+export interface SystemStatus { core: CorePin; runner: RunnerStatus; apiKey: ApiKeyStatus; operations?: { runner?: string } }
 // Runner operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; result?: unknown; error?: string; next?: NextAction }
-export type MentatPin = { version: string; packageDigest: string };
+export type CorePin = { version: string; packageDigest: string };
 
 // "Needs you": every moment where a person is the next actor. The server derives it from readiness and decides nothing.
 export type NeedKind = 'setup';
@@ -25,16 +25,16 @@ export const runnerStartSchema = z.object({ recreate: z.boolean().optional() }).
 export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-[A-Za-z0-9_-]{20,200}$/) }).strict();
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
-export const mentatPinSchema = z.object({ version: z.string().min(1).max(64), packageDigest: sha256Schema }).strict();
+export const corePinSchema = z.object({ version: z.string().min(1).max(64), packageDigest: sha256Schema }).strict();
 const nextActionSchema = z.enum(['install_colima', 'start_runner', 'recreate_runner', 'build_image', 'build_lean_image', 'none']);
 const runnerStatusSchema = z.object({ next: nextActionSchema, state: z.enum(['missing', 'stopped', 'running', 'drift', 'error']), mounts: z.enum(['unshared', 'mounted', 'unknown']), resources: z.object({ cpu: z.number().int().optional(), memory: z.number().int().optional(), disk: z.number().int().optional() }).optional(), versions: z.record(z.string(), z.string().nullable()), detail: z.string() });
 const apiKeyLast4Schema = z.string().regex(/^[A-Za-z0-9_-]{4}$/);
 const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
 const apiKeyClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
 const apiKeyStatusSchema = z.union([apiKeySetResultSchema.extend({ error: z.string().min(1).optional() }), apiKeyClearResultSchema.extend({ error: z.string().min(1).optional() })]);
-const initializeSchema = z.object({ protocol: z.literal(2), instanceId: z.string().regex(/\S/), mentat: mentatPinSchema.passthrough() });
+const initializeSchema = z.object({ protocol: z.literal(2), instanceId: z.string().regex(/\S/), core: corePinSchema.passthrough() });
 const systemStatusSchema = z.object({
-  mentat: mentatPinSchema.passthrough(),
+  core: corePinSchema.passthrough(),
   runner: runnerStatusSchema,
   apiKey: apiKeyStatusSchema,
   operations: z.object({ runner: z.string().optional() }).passthrough().optional(),
@@ -49,6 +49,6 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'operation.get') return operationReceiptSchema.parse(value);
   if (method === 'settings.setApiKey') return apiKeySetResultSchema.parse(value);
   if (method === 'settings.clearApiKey') return apiKeyClearResultSchema.parse(value);
-  if (!value || typeof value !== 'object') throw new Error('Mentat returned an invalid result.');
+  if (!value || typeof value !== 'object') throw new Error('Hypertrial returned an invalid result.');
   return value;
 }

@@ -13,7 +13,7 @@ export interface DukeConfig {
   log: string;
   origin: string;
   host: string;
-  mentatBin: string;
+  coreBin: string;
 }
 
 export const isPort = (port: unknown): port is number => typeof port === 'number' && Number.isInteger(port) && port >= 1024 && port <= 65535;
@@ -40,7 +40,7 @@ export function loadConfig(configPath: string): DukeConfig {
     port,
     root, dataDir: join(root, 'data'), socket, log: join(root, 'logs', 'duke.log'),
     origin: `http://127.0.0.1:${port}`, host: `127.0.0.1:${port}`,
-    // The same in-tree build as bridge.ts inTreeMentat; bridge.ts imports contracts, which this file must not.
-    mentatBin: fileURLToPath(new URL('../../../../.venv/bin/mentat', import.meta.url)),
+    // The same in-tree build as bridge.ts inTreeCore; bridge.ts imports contracts, which this file must not.
+    coreBin: fileURLToPath(new URL('../../../../.venv/bin/hypertrial', import.meta.url)),
   };
 }

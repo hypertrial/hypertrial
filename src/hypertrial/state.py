@@ -56,12 +56,12 @@ def state_directory(path: Path, *, create: bool = True) -> Path:
     try:
         path = path.expanduser().resolve()
     except RuntimeError as exc:
-        raise ValueError(f"Could not resolve Mentat state path: {exc}") from exc
+        raise ValueError(f"Could not resolve Hypertrial state path: {exc}") from exc
     if create:
         durable_directory(path)
     elif not path.exists():
         return path  # a read of absent state sees nothing, and creates nothing
     stat = path.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
-        raise ValueError("Mentat state must be an operator-owned directory with mode 0700")
+        raise ValueError("Hypertrial state must be an operator-owned directory with mode 0700")
     return path

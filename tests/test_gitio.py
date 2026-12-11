@@ -4,7 +4,7 @@ import time
 import pytest
 from helpers import cat_object, git
 
-from mentat import gitio
+from hypertrial import gitio
 
 
 def _commit_all(root):

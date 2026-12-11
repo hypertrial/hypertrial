@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from mentat import agent_claude
-from mentat.agent_claude import MODEL, ClaudeAgent
-from mentat.runtime import OUTPUT_LIMIT
+from hypertrial import agent_claude
+from hypertrial.agent_claude import MODEL, ClaudeAgent
+from hypertrial.runtime import OUTPUT_LIMIT
 
 SCHEMA = {
     "type": "object",

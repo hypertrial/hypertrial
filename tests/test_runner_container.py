@@ -6,9 +6,9 @@ import time
 
 import pytest
 
-from mentat import colima, image
-from mentat.runner import docker
-from mentat.worker_docker import DockerWorker
+from hypertrial import colima, image
+from hypertrial.runner import docker
+from hypertrial.worker_docker import DockerWorker
 
 pytestmark = pytest.mark.docker
 
@@ -34,8 +34,8 @@ def git(repo, *args):
 def runner_repo(tmp_path_factory):
     """A committed repository with one untracked file, and the runner image built from it."""
     repo = tmp_path_factory.mktemp("runner") / "repo"
-    (repo / ".mentat").mkdir(parents=True)
-    (repo / ".mentat" / "Dockerfile").write_text(DOCKERFILE)
+    (repo / ".hypertrial").mkdir(parents=True)
+    (repo / ".hypertrial" / "Dockerfile").write_text(DOCKERFILE)
     (repo / "tracked.txt").write_text("tracked\n")
     git(repo, "init", "-q")
     git(repo, "add", ".")
@@ -57,7 +57,7 @@ def worker_for(image_id, **limits):
 
 def containers():
     code, out, _ = docker(
-        colima.CONTEXT, "ps", "-aq", "--filter", "label=org.hypertrial.mentat.worker", timeout=20
+        colima.CONTEXT, "ps", "-aq", "--filter", "label=org.hypertrial.worker", timeout=20
     )
     assert code == 0
     return out.decode().split()

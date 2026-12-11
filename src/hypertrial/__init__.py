@@ -1,4 +1,4 @@
-"""Hypertrial Mentat: the Docker runner, sandbox and decision-journal plumbing for the v1 audit engine."""
+"""Hypertrial: the Docker runner, sandbox and decision-journal plumbing for the v1 audit engine."""
 
 import functools
 import hashlib

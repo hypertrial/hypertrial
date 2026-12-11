@@ -31,7 +31,7 @@ describe('loadConfig', () => {
       origin: 'http://127.0.0.1:4310',
       host: '127.0.0.1:4310',
     });
-    expect(loadConfig(path).mentatBin).toMatch(/\.venv\/bin\/mentat$/);
+    expect(loadConfig(path).coreBin).toMatch(/\.venv\/bin\/hypertrial$/);
   });
 
   it.each([

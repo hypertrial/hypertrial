@@ -1,7 +1,7 @@
 """Dollar cost of one Claude API call, at the pinned Claude Haiku 5.5 rates."""
 
 # Source: claude-api skill, shared/models.md (Claude Haiku 5.5) read 2026-12-09. USD per 1M tokens; the prompt is
-# input_tokens. Mentat sends no cache_control, so cache tokens must be absent or zero (they would be priced differently).
+# input_tokens. Hypertrial sends no cache_control, so cache tokens must be absent or zero (they would be priced differently).
 # Units are twentieths of a microdollar.
 UNITS_PER_DOLLAR = 20_000_000
 CLAUDE_LONG_PROMPT_TOKENS = 100_000

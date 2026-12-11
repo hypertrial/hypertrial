@@ -15,9 +15,9 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from mentat import bridge, cli, colima, keychain, process, proof_checker
-from mentat.bridge import Bridge, serve
-from mentat.state import state_directory
+from hypertrial import bridge, cli, colima, keychain, process, proof_checker
+from hypertrial.bridge import Bridge, serve
+from hypertrial.state import state_directory
 
 RUNNER_SCOPE = {"kind": "runner.start", "recreate": False}
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())[
@@ -174,7 +174,7 @@ def test_colima_status_names_the_next_action(monkeypatch):
 
 def test_a_failed_runner_start_reports_its_next_action(state, quiet_status, monkeypatch):
     def stopped(recreate=False):
-        raise colima.RunnerError("Runner is stopped: mentat runner start", "start_runner")
+        raise colima.RunnerError("Runner is stopped: hypertrial runner start", "start_runner")
 
     monkeypatch.setattr(colima, "start", stopped)
     bridge_ = Bridge(state)
@@ -182,7 +182,7 @@ def test_a_failed_runner_start_reports_its_next_action(state, quiet_status, monk
     bridge_.workers[(str(state), "start-9")].join(timeout=10)
     snapshot = bridge_.operation_get({"operationId": "start-9"})
     assert snapshot["status"] == "failed" and snapshot["next"] == "start_runner"
-    assert snapshot["error"] == "Runner is stopped: mentat runner start"
+    assert snapshot["error"] == "Runner is stopped: hypertrial runner start"
 
 
 def test_runner_stop_failure_is_internal_not_a_refusal(state, quiet_status, monkeypatch):
@@ -295,7 +295,7 @@ def operations_for(name, state):
 @pytest.mark.parametrize("name", SYSTEM_EXAMPLES)
 def test_system_status_is_exactly_its_fixture_example(state, monkeypatch, name):
     example = FIXTURE[name]
-    monkeypatch.setattr(bridge, "identity", lambda: example["mentat"])
+    monkeypatch.setattr(bridge, "identity", lambda: example["core"])
     monkeypatch.setattr(bridge, "claude_status", lambda: example["claude"])
     monkeypatch.setattr(colima, "status", lambda: example["runner"])
     monkeypatch.setattr(bridge, "secret_status", lambda: example["apiKey"])
@@ -360,7 +360,7 @@ def test_operation_get_reports_a_completed_and_a_failed_runner_start(state, quie
         state,
         "start-2",
         "failed",
-        error="Runner is stopped: mentat runner start",
+        error="Runner is stopped: hypertrial runner start",
         next="start_runner",
     )
     bridge_ = Bridge(state)
@@ -445,7 +445,9 @@ def test_close_kills_a_runner_child_before_the_operation_is_marked(
     receipt = json.loads(
         (state_directory(state) / "bridge-operations" / "start-1" / "receipt.json").read_text()
     )
-    assert receipt["status"] == "failed"
+    assert receipt["status"] == "interrupted"
+    assert receipt["error"] == "Bridge closed before the operation stopped"
+    assert "next" not in receipt
 
 
 def test_an_invalid_api_key_answers_the_fixture_error(state):
@@ -459,7 +461,7 @@ def test_an_invalid_api_key_answers_the_fixture_error(state):
     assert json.loads(output.getvalue()) == FIXTURE["apiKeyInvalidError"]
 
 
-def test_ctrl_c_while_waiting_closes_the_bridge_so_its_child_is_killed(state, monkeypatch):
+def test_ctrl_c_while_waiting_exits_130_and_closes_the_bridge_through_kill_all(state, monkeypatch):
     killed = []
     monkeypatch.setattr(process, "kill_all", lambda timeout=2.0: killed.append(True))
     monkeypatch.setattr(

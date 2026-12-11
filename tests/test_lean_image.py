@@ -1,4 +1,4 @@
-"""The Mentat-owned Lean image: its packaged Dockerfile, its build and its probe. Docker is stubbed; no engine runs."""
+"""The Hypertrial-owned Lean image: its packaged Dockerfile, its build and its probe. Docker is stubbed; no engine runs."""
 
 import hashlib
 import re
@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 from helpers import commit, git
 
-from mentat import colima, image, image_templates
-from mentat.image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION
-from mentat.worker_docker import LABEL
+from hypertrial import colima, image, image_templates
+from hypertrial.image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION
+from hypertrial.worker_docker import LABEL
 
 IMAGE_ID = "sha256:" + "c" * 64
 PROBE_OUTPUT = f"65534\nLean (version {LEAN_VERSION}, x86_64-unknown-linux-gnu, commit abc, Release)\n".encode()
@@ -59,7 +59,7 @@ def test_the_only_download_is_the_official_lean_release_with_its_pinned_sha256()
     ]
     assert LEAN_ARCHIVE_SHA256 == "c8f0f8a3920e839718b1343e6781fd80a3e9b1024fbcd7078eb30f54e806b028"
     assert f"LEAN_SHA256={LEAN_ARCHIVE_SHA256}" in LEAN
-    assert LEAN_TAG == "mentat-lean:4.35.0"
+    assert LEAN_TAG == "hypertrial-lean:4.35.0"
 
 
 def test_the_runtime_stage_installs_only_git_from_debian_during_the_build():
@@ -83,10 +83,7 @@ def test_build_argv_has_the_shared_flags_and_no_tag(engine):
     for flag in SHARED_BUILD_FLAGS:
         assert flag in build
     assert "-t" not in build
-    assert (
-        f"org.hypertrial.mentat.dockerfile_sha256={hashlib.sha256(LEAN.encode()).hexdigest()}"
-        in build
-    )
+    assert f"org.hypertrial.dockerfile_sha256={hashlib.sha256(LEAN.encode()).hexdigest()}" in build
     assert "--network" not in build
 
 
@@ -108,7 +105,7 @@ def test_a_failed_probe_leaves_the_lean_tag_where_it_was(engine):
 def test_repository_build_uses_the_same_shared_flags_and_no_tag(engine, tmp_path):
     calls, state = engine
     repo = tmp_path / "repo"
-    (repo / ".mentat").mkdir(parents=True)
+    (repo / ".hypertrial").mkdir(parents=True)
     git(repo, "init", "-q")
     (repo / image.DOCKERFILE).write_text(image_templates.PYTHON, encoding="utf-8")
     (repo / "tracked.txt").write_text("tracked\n")

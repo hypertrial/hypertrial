@@ -9,19 +9,23 @@ async function main(configPath: string | undefined) {
   if (!configPath) throw new Error('Usage: main.ts <config.json>');
   const config = loadConfig(configPath);
   // Refuses here when another Duke holds the data directory.
-  const instance = createApp({ dataDir: config.dataDir, origin: config.origin, host: config.host, mentatBin: config.mentatBin });
+  const instance = createApp({ dataDir: config.dataDir, origin: config.origin, host: config.host, coreBin: config.coreBin });
   let server: ReturnType<typeof serve> | undefined, launch: LaunchSocket | undefined;
   // Stops the bridge (and the runner it owns) before the HTTP server goes away.
   const shutdown = async () => { await instance.close(); const running = server; if (running) await new Promise<void>(resolve => running.close(() => resolve())); };
-  // The socket closes and unlinks before the process exits.
-  const stop = async () => { await shutdown(); await launch?.close(); process.exit(0); };
+  // The socket closes and unlinks before the process exits, even when shutdown fails; the failure sets the exit code.
+  const stop = async () => {
+    try { await shutdown(); } catch (error) { console.error(`Duke shutdown failed: ${(error as Error).message}`); process.exitCode = 1; }
+    await launch?.close();
+    process.exit();
+  };
   try {
     await new Promise<void>((resolve, reject) => {
       server = serve({ fetch: instance.app.fetch, hostname: '127.0.0.1', port: config.port }, () => resolve());
       server.once('error', reject);
     });
     launch = await listenLaunchSocket({
-      path: config.socket, python: join(dirname(config.mentatBin), 'python'),
+      path: config.socket, python: join(dirname(config.coreBin), 'python'),
       control: { issueNonce: () => instance.sessions.issueNonce(), shutdown: stop },
     });
   } catch (error) {

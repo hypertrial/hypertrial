@@ -1,4 +1,4 @@
-"""Runner images: the committed .mentat/Dockerfile and the Mentat-owned Lean image, with their builds and probes."""
+"""Runner images: the committed .hypertrial/Dockerfile and the Hypertrial-owned Lean image, with their builds and probes."""
 
 import hashlib
 import os
@@ -13,12 +13,12 @@ from .runner import docker, inspect_image, isolation_flags, local_context
 from .runtime import git, source_tree
 from .worker_docker import LABEL, OWNER_LABEL, source_archive
 
-DOCKERFILE = ".mentat/Dockerfile"
+DOCKERFILE = ".hypertrial/Dockerfile"
 MAX_DOCKERFILE = 64 * 1024
 BUILD_TIMEOUT = 1800
 _LOG_TAIL = 64 * 1024
 _OUTPUT_LIMIT = 16 * 1024 * 1024
-DOCKERFILE_LABEL = "org.hypertrial.mentat.dockerfile_sha256"
+DOCKERFILE_LABEL = "org.hypertrial.dockerfile_sha256"
 _PROBE_LIMITS = {"cpus": 1, "memory_mib": 512, "pids": 64}
 # The worker runs these in every container: python3 with its stdlib, sh for the entry, tar for staging.
 _PROBE = (
@@ -115,9 +115,9 @@ def resolve_revision(repo: Path, revision: str | None = None) -> str:
 
 
 def _docker_build(context_tar: bytes, dockerfile: str, digest: str) -> tuple[str, str, str]:
-    """Build an untagged image from a USTAR context with the flags every Mentat image shares; return the Docker context, image ID and log tail."""
+    """Build an untagged image from a USTAR context with the flags every Hypertrial image shares; return the Docker context, image ID and log tail."""
     docker_context = local_context()
-    with tempfile.TemporaryDirectory(prefix="mentat-image-") as temp:
+    with tempfile.TemporaryDirectory(prefix="hypertrial-image-") as temp:
         iidfile = Path(temp) / "image-id"
         with tempfile.TemporaryFile() as stdin:
             stdin.write(context_tar)

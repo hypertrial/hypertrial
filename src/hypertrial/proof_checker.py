@@ -1,4 +1,4 @@
-"""Lean proof checks: every Lean step runs in a fresh hardened container of the Mentat Lean image.
+"""Lean proof checks: every Lean step runs in a fresh hardened container of the Hypertrial Lean image.
 
 The host drives the steps and reads the verdict from the exit codes of the parse, audit and comparator steps.
 Only bounded files cross between steps; nothing a step writes can set the status.
@@ -47,10 +47,12 @@ _BUILD_LEAN = "Build the Lean image: runner.image.build with template lean"
 _TIMED_OUT = "Protected proof checker timed out"
 _INCOMPLETE = "Protected proof checker could not complete"
 _CLEANUP = "Protected proof checker cleanup did not complete"
-# Runs as sh -c _STEP mentat-step <argv>; each declared output is appended as a file name. Only the returned tar is read.
+# Runs as sh -c _STEP hypertrial-step <argv>; each declared output is appended as a file name. Only the returned tar is read.
 # The shell is PID 1, so kill -1 spares it; it stops anything the step left running before the exit code is written.
 _STEP = 'tar -x -o -f - -C /work || exit 125; "$@" >out 2>err; s=$?; kill -KILL -1 2>/dev/null; wait; echo $s >code; tar -cf - code out err'
-OPERATION_LABEL = "org.hypertrial.mentat.proof_operation"  # names the proof operation whose step containers these are
+OPERATION_LABEL = (
+    "org.hypertrial.proof_operation"  # names the proof operation whose step containers these are
+)
 # The proof operation running on this thread: its ID labels each step container, and its checkpoint is run before each step.
 _OPERATION: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar(
     "proof_operation", default=None
@@ -197,7 +199,7 @@ def run_step(image_id, argv, inputs, outputs, deadline):
         current[1]()  # raises once the operation is cancelled, before any container starts
         labels[OPERATION_LABEL] = current[0]
     context = local_context()
-    name = "mentat-proof-" + uuid4().hex
+    name = "hypertrial-proof-" + uuid4().hex
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ValueError(_TIMED_OUT)
@@ -235,7 +237,7 @@ def run_step(image_id, argv, inputs, outputs, deadline):
                 image_id,
                 "-c",
                 script,
-                "mentat-step",
+                "hypertrial-step",
                 *argv,
                 timeout=remaining,
                 input_file=stdin,
@@ -279,8 +281,8 @@ def _accept(code, out, rejected, incomplete):
 
 def _comparator_project(policy):
     return {
-        "lakefile.toml": b'name = "mentat_proof"\nversion = "0.0.0"\n',
-        "lake-manifest.json": b'{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"mentat_proof","lakeDir":".lake"}',
+        "lakefile.toml": b'name = "hypertrial_proof"\nversion = "0.0.0"\n',
+        "lake-manifest.json": b'{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"hypertrial_proof","lakeDir":".lake"}',
         "comparator.json": json.dumps(
             {
                 "challenge_module": "Challenge",
