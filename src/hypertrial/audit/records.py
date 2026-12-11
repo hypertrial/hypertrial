@@ -181,6 +181,16 @@ class ReportState(StrEnum):
     PUBLISHED = "published"
 
 
+class HoldAction(StrEnum):
+    """What a person can do about a held, incomplete or interrupted audit; the wire's holdAction."""
+
+    RESUME = "resume"
+    RAISE_BUDGET = "raise_budget"
+    EDIT_SPECIFICATION = "edit_specification"
+    NEW_AUDIT = "new_audit"
+    OPEN_SETTINGS = "open_settings"
+
+
 # Audit statuses that name why work stopped, and so must carry a hold reason.
 STOPPED_STATUSES = frozenset({AuditStatus.HELD, AuditStatus.INCOMPLETE, AuditStatus.INTERRUPTED})
 # Stopped audits that a run continues from the status in resume_from.
@@ -213,6 +223,9 @@ class Audit(Record):
     budget: Budget
     status: AuditStatus
     hold_reason: Text | None = None
+    hold_action: HoldAction | None = (
+        None  # what fixes a stopped audit; set exactly when hold_reason is
+    )
     resume_from: AuditStatus | None = None  # the status a held or interrupted audit continues from
     created: AwareDatetime
     prior: Ident | None = None  # the audit this one re-audits
@@ -222,6 +235,10 @@ class Audit(Record):
         if (self.status in STOPPED_STATUSES) != (self.hold_reason is not None):
             raise ValueError(
                 "a hold reason is required exactly when the audit is held, incomplete or interrupted"
+            )
+        if (self.status in STOPPED_STATUSES) != (self.hold_action is not None):
+            raise ValueError(
+                "a hold action is required exactly when the audit is held, incomplete or interrupted"
             )
         if (self.status in RESUMABLE) != (self.resume_from is not None):
             raise ValueError(
@@ -724,3 +741,32 @@ class Event(Record):
     kind: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9._-]{0,63}$")]
     record: Annotated[str, StringConstraints(pattern=r"^([0-9a-f]{64})?$")] = ""  # empty when none
     note: str = ""
+
+
+class ChatLink(Record):
+    digest: Digest  # a record the reply names; the engine drops names that are not stored
+    kind: Text
+    label: Text
+
+
+class ChatTurn(Record):
+    """One message of an audit's chat. A reply may propose CAS edits against the head it was read at; nothing applies them."""
+
+    role: Literal["human", "assistant"]
+    text: Text
+    links: list[ChatLink] = []
+    proposed_base: Digest | None = None  # the head CAS the proposed edits were validated against
+    proposed_edits: list[dict[str, JsonValue]] = []
+    depends: list[Digest] = []  # the linked records, then the proposal's base
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if (self.proposed_base is None) != (not self.proposed_edits):
+            raise ValueError("proposed edits name the CAS they were validated against")
+        expected = [
+            *(link.digest for link in self.links),
+            *([self.proposed_base] if self.proposed_base else []),
+        ]
+        if self.depends != list(dict.fromkeys(expected)):
+            raise ValueError("depends must list the linked records, then the proposal's base")
+        return self

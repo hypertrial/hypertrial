@@ -69,8 +69,8 @@ def audit_of(store) -> Audit:
 
 def approve(store, digest):
     state = store.path.parent.parent
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest)
-    human.commit_approval(state, token, "approve-1")
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest)
+    human.commit_decision(state, token, "approve-1")
 
 
 def material(prompt):
@@ -133,7 +133,9 @@ def test_an_insufficient_intent_is_held_on_the_cas_and_approval_is_still_possibl
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
     assert tasks(backend) == ["cas.draft", "cas.qualify", "intent.infer", "intent.judge"]
     view = cas.view(store, store.head().cas)
-    assert view["held"] == [{"question": QUESTION, "affectedClaimIds": ["c1"], "resolution": None}]
+    assert view["held"] == [
+        {"question": QUESTION, "affectedClaimIds": ["c1"], "resolution": None, "assumptions": []}
+    ]
     assert view["qualification"]["status"] == "qualified"
     approve(store, store.head().cas)
     assert audit_of(store).status is AuditStatus.DERIVING_FAS

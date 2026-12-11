@@ -39,6 +39,8 @@ def audit(**changes) -> Audit:
         "status": "drafting_cas",
         "created": CREATED,
     }
+    if changes.get("status") in ("held", "incomplete", "interrupted"):
+        fields["hold_action"] = "resume"  # a stopped audit names what fixes it
     return Audit.model_validate({**fields, **changes})
 
 

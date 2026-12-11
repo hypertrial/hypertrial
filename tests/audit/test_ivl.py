@@ -16,10 +16,12 @@ from hypertrial.audit.engine import Engine
 from hypertrial.audit.records import (
     AuditStatus,
     Budget,
+    CasVersion,
     Finding,
     FindingState,
     Gap,
     GapLabel,
+    HoldAction,
     Observed,
     Raises,
     Report,
@@ -65,6 +67,10 @@ TOOL_TRACE = ToolIdentity(
 TOOL_Z3 = ToolIdentity(
     package_version="1.0.0.dev0", package_digest="a" * 64, checker={"engine": "z3"}
 )
+TOOL_LEAN = ToolIdentity(
+    package_version="1.0.0.dev0", package_digest="a" * 64, checker={"engine": "lean-comparator"}
+)
+LEAN_IMAGE = "sha256:" + "3" * 64
 
 DRAFT = {
     "claims": [
@@ -388,6 +394,7 @@ class FakeRunner:
         self.z3_status = z3
         self.trace_runs: list[str] = []
         self.z3_runs: list[str] = []
+        self.lean_runs: list[str] = []
 
     def prepare_image(self, repo, revision):
         return IMAGE
@@ -417,7 +424,14 @@ class FakeRunner:
         }
 
     def run_lean(self, check, *, timeout):
-        raise AssertionError("no Lean check runs in these tests")
+        self.lean_runs.append(check.id)
+        return {
+            "status": "validated",
+            "detail": "fake lean",
+            "counterexample": None,
+            "image": LEAN_IMAGE,
+            "tool": TOOL_LEAN,
+        }
 
     def as_runner(self) -> ivl.Runner:
         return ivl.Runner(
@@ -430,8 +444,7 @@ class FakeRunner:
         )
 
 
-@pytest.fixture
-def repo(tmp_path):
+def make_repo(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
     git(root, "init", "-q")
@@ -440,6 +453,11 @@ def repo(tmp_path):
     (root / "src" / "waiting_queue").mkdir(parents=True)
     (root / QUEUE_PATH).write_text(QUEUE)
     return root, commit(root)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return make_repo(tmp_path)
 
 
 def new_store(tmp_path, root, revision, budget=None, paths=()):
@@ -469,8 +487,8 @@ def drive(store, backend, fake):
     audit = run_engine(store, backend, fake)
     if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
         state = store.path.parent.parent
-        token, _, _ = human.prepare_approval(state, store, "cas.approval", store.head().cas)
-        human.commit_approval(state, token, "approve-1")
+        token, _, _ = human.prepare_decision(state, store, "cas.approval", store.head().cas)
+        human.commit_decision(state, token, "approve-1")
         audit = run_engine(store, backend, fake)
     return audit
 
@@ -737,6 +755,7 @@ def test_a_missing_z3_image_holds_with_its_plain_reason_before_any_check_is_qual
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == Z3_MISSING
+    assert audit.hold_action is HoldAction.OPEN_SETTINGS
     assert backend.tasks("checks.qualify") == []
     assert fake.trace_runs == [] and fake.z3_runs == []
 
@@ -762,6 +781,7 @@ def test_the_round_cap_holds_and_a_raised_budget_lets_the_loop_continue(repo, tm
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason and "round" in audit.hold_reason
+    assert audit.hold_action is HoldAction.RAISE_BUDGET
     undecided["open"] = False
     engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
 
@@ -816,3 +836,69 @@ def test_the_draft_report_depends_on_the_cas_and_fas_it_judges(repo, tmp_path):
     assert report.state.value == "draft"
     assert {row.obligation for row in report.results} == {REJECTS, BACKLOG, BOUND}
     assert store.head().cas in report.depends and store.head().fas in report.depends
+
+
+LEAN = {
+    "id": "bound-lean",
+    "kind": "lean",
+    "obligations": [BOUND],
+    "coverage": "the bound, as a theorem",
+    "body": {
+        "source": "theorem bound : True := trivial",
+        "stated_property": "the queue bound holds",
+        "theorem": "bound",
+        "allowed_imports": [],
+        "permitted_axioms": [],
+        "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+    },
+}
+
+
+def test_a_lean_check_through_the_loop_validates_the_proof_and_is_tied_by_its_trace(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, LEAN, TIE)]}))
+    fake = FakeRunner()
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert fake.lean_runs == ["bound-lean"]
+    assert rows(store)[BOUND].result is ResultKind.ESTABLISHED
+
+
+def test_a_fas_that_goes_stale_before_verification_holds_the_gate_with_its_reason(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+    assert run_engine(store, backend, FakeRunner()).status is AuditStatus.AWAITING_CAS_APPROVAL
+    state = store.path.parent.parent
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", store.head().cas)
+    human.commit_decision(state, token, "approve-1")
+    derive = engine.DEFAULT_STEPS[AuditStatus.DERIVING_FAS]
+
+    def derive_then_stale(ctx):
+        result = derive(ctx)
+        if (
+            result is AuditStatus.VERIFYING
+        ):  # a claim the FAS rests on changes before the verification gate
+            ctx.mark_stale(ctx.get(ctx.head().approved_cas, CasVersion).claims[0])
+        return result
+
+    steps = {
+        **engine.DEFAULT_STEPS,
+        AuditStatus.DERIVING_FAS: derive_then_stale,
+        AuditStatus.VERIFYING: lambda ctx: ivl.verify(ctx, FakeRunner().as_runner()),
+    }
+    audit = engine.Engine(
+        store,
+        clock=lambda: 0.0,
+        cancelled=lambda: None,
+        approvals=engine.JournalApprovals(state, store.path.name),
+        steps=steps,
+    ).run(lambda audit, spent: backend)
+
+    assert audit.status is AuditStatus.HELD
+    assert audit.hold_reason == "Cannot verify: the FAS version is stale"
+    assert audit.hold_action is HoldAction.RESUME
+    assert backend.tasks("checks.propose") == []

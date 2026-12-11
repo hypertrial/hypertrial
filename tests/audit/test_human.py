@@ -89,7 +89,7 @@ def test_prepare_refuses_a_digest_that_is_no_longer_the_head(store, state):
     run(store, FakeBackend({"cas.qualify": QUALIFIED}))  # the edited version is requalified
 
     with pytest.raises(Refused) as caught:
-        human.prepare_approval(state, store, "cas.approval", old)
+        human.prepare_decision(state, store, "cas.approval", old)
 
     assert caught.value.code == "stale"
     assert decision_store.pending_count(state) == 0  # no token was issued
@@ -100,7 +100,7 @@ def test_prepare_refuses_a_cas_version_that_is_not_qualified(store, state):
     edited = human.edit_cas(store, store.head().cas, EDIT)
 
     with pytest.raises(Refused, match="not qualified yet") as caught:
-        human.prepare_approval(state, store, "cas.approval", edited)
+        human.prepare_decision(state, store, "cas.approval", edited)
 
     assert caught.value.code == "conflict"
     assert decision_store.pending_count(state) == 0
@@ -111,24 +111,24 @@ def test_prepare_refuses_a_stale_cas_version(store, state):
     store.mark_stale(store.get(digest_, CasVersion).claims[0])
 
     with pytest.raises(Refused, match="stale") as caught:
-        human.prepare_approval(state, store, "cas.approval", digest_)
+        human.prepare_decision(state, store, "cas.approval", digest_)
 
     assert caught.value.code == "stale"
 
 
 def test_prepare_and_commit_refuse_an_audit_that_has_moved_past_its_approval(store, state):
     digest_ = drafted(store)
-    first = human.prepare_approval(state, store, "cas.approval", digest_)[0]
-    second = human.prepare_approval(state, store, "cas.approval", digest_)[0]
-    human.commit_approval(state, first, "approve-1")
+    first = human.prepare_decision(state, store, "cas.approval", digest_)[0]
+    second = human.prepare_decision(state, store, "cas.approval", digest_)[0]
+    human.commit_decision(state, first, "approve-1")
     assert audit_status(store) is AuditStatus.DERIVING_FAS
 
     with pytest.raises(Refused, match="not awaiting CAS approval") as caught:
-        human.prepare_approval(state, store, "cas.approval", digest_)
+        human.prepare_decision(state, store, "cas.approval", digest_)
     assert caught.value.code == "conflict"
 
     with pytest.raises(Refused) as committed:
-        human.commit_approval(state, second, "approve-2")
+        human.commit_decision(state, second, "approve-2")
     assert committed.value.code == "conflict"
     assert [entry["requestId"] for entry in journal_entries(state)] == ["approve-1"]
 
@@ -139,40 +139,40 @@ def test_a_run_in_progress_refuses_a_prepare_and_a_commit_returns_its_token_to_p
     digest_ = drafted(store)
     with engine.run_lock(store):
         with pytest.raises(AuditBusy):
-            human.prepare_approval(state, store, "cas.approval", digest_)
+            human.prepare_decision(state, store, "cas.approval", digest_)
 
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest_)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest_)
     with engine.run_lock(store):
         with pytest.raises(AuditBusy):
-            human.commit_approval(state, token, "approve-1")
+            human.commit_decision(state, token, "approve-1")
     assert decision_store.pending_record(state, token) is not None  # the token can be used again
     assert journal_entries(state) == []
 
-    human.commit_approval(state, token, "approve-1")
+    human.commit_decision(state, token, "approve-1")
     assert [entry["requestId"] for entry in journal_entries(state)] == ["approve-1"]
 
 
 def test_a_token_is_spent_by_its_commit(store, state):
     digest_ = drafted(store)
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest_)
-    human.commit_approval(state, token, "approve-1")
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest_)
+    human.commit_decision(state, token, "approve-1")
 
     with pytest.raises(DecisionError) as spent:
-        human.commit_approval(state, token, "approve-2")
+        human.commit_decision(state, token, "approve-2")
 
-    assert spent.value.code == "stale"
+    assert spent.value.code == "invalid_request"
     assert len(journal_entries(state)) == 1
 
 
 def test_an_expired_token_is_refused_at_commit_and_journals_nothing(store, state, monkeypatch):
     digest_ = drafted(store)
     monkeypatch.setattr(decision_store, "TOKEN_SECONDS", -1)
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest_)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest_)
 
     with pytest.raises(DecisionError) as expired:
-        human.commit_approval(state, token, "approve-1")
+        human.commit_decision(state, token, "approve-1")
 
-    assert expired.value.code == "stale"
+    assert expired.value.code == "invalid_request"
     assert journal_entries(state) == []
     assert audit_status(store) is AuditStatus.AWAITING_CAS_APPROVAL
 
@@ -180,10 +180,10 @@ def test_an_expired_token_is_refused_at_commit_and_journals_nothing(store, state
 def test_too_many_pending_approvals_refuse_a_new_prepare(store, state, monkeypatch):
     digest_ = drafted(store)
     monkeypatch.setattr(decision_store, "MAX_PENDING", 1)
-    human.prepare_approval(state, store, "cas.approval", digest_)
+    human.prepare_decision(state, store, "cas.approval", digest_)
 
     with pytest.raises(DecisionError, match="Too many decisions are pending") as caught:
-        human.prepare_approval(state, store, "cas.approval", digest_)
+        human.prepare_decision(state, store, "cas.approval", digest_)
 
     assert caught.value.code == "conflict"
 
@@ -191,7 +191,7 @@ def test_too_many_pending_approvals_refuse_a_new_prepare(store, state, monkeypat
 @pytest.mark.parametrize("change", ["edited", "stale"])
 def test_the_conditions_are_checked_again_at_commit(store, state, change):
     digest_ = drafted(store)
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest_)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest_)
     if change == "edited":
         human.edit_cas(store, digest_, EDIT)
     else:
@@ -199,7 +199,7 @@ def test_the_conditions_are_checked_again_at_commit(store, state, change):
     status_before = audit_status(store)
 
     with pytest.raises(Refused) as refused:
-        human.commit_approval(state, token, "approve-1")
+        human.commit_decision(state, token, "approve-1")
 
     assert refused.value.code == "stale"
     assert journal_entries(state) == []  # nothing was journaled
@@ -220,14 +220,14 @@ def test_a_reused_request_id_refuses_the_commit_and_keeps_the_token_pending(stor
             request_id="approve-1",
             actor="duke_local_operator",
         )
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest_)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest_)
 
     with pytest.raises(DecisionError) as reused:
-        human.commit_approval(state, token, "approve-1")
+        human.commit_decision(state, token, "approve-1")
 
     assert reused.value.code == "conflict"
     assert decision_store.pending_record(state, token) is not None
-    human.commit_approval(state, token, "approve-2")
+    human.commit_decision(state, token, "approve-2")
     assert audit_status(store) is AuditStatus.DERIVING_FAS
 
 
@@ -244,9 +244,9 @@ def test_a_commit_finishes_an_approval_the_journal_already_holds(store, state):
             request_id="approve-1",
             actor="duke_local_operator",
         )
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest_)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest_)
 
-    human.commit_approval(state, token, "approve-2")
+    human.commit_decision(state, token, "approve-2")
 
     assert audit_status(store) is AuditStatus.DERIVING_FAS
     assert store.head().approved_cas == digest_
@@ -257,7 +257,7 @@ def test_a_failed_status_move_returns_the_token_and_a_retry_journals_the_approva
     store, state, monkeypatch
 ):
     digest = drafted(store)
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest)
     real_set_head = Store.set_head
 
     def fail_once(self, **changes):
@@ -266,13 +266,13 @@ def test_a_failed_status_move_returns_the_token_and_a_retry_journals_the_approva
 
     monkeypatch.setattr(Store, "set_head", fail_once)
     with pytest.raises(OSError):
-        human.commit_approval(state, token, "approve-1")
+        human.commit_decision(state, token, "approve-1")
     assert [entry["kind"] for entry in journal_entries(state)] == [
         "cas.approval"
     ]  # journaled under the lock
     assert audit_status(store) is AuditStatus.AWAITING_CAS_APPROVAL
 
-    human.commit_approval(
+    human.commit_decision(
         state, token, "approve-2"
     )  # the token is pending again, and the journal is not written twice
     assert len(journal_entries(state)) == 1

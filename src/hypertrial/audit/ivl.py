@@ -41,6 +41,7 @@ from .records import (
     FindingState,
     Gap,
     GapLabel,
+    HoldAction,
     Inventory,
     InventoryKind,
     Obligation,
@@ -305,7 +306,10 @@ def _image(ctx: Context, runner: Runner) -> str | Hold:
         try:
             image = runner.prepare_image(Path(ctx.audit.repo), ctx.audit.revision)
         except (OSError, RuntimeError, ValueError) as exc:
-            return Hold(f"The target's runner image is not ready: {str(exc)[:300]}")
+            return Hold(
+                f"The target's runner image is not ready: {str(exc)[:300]}",
+                HoldAction.OPEN_SETTINGS,
+            )
         ctx.meter.image = image
         ctx.sync()
     return ctx.meter.image
@@ -754,7 +758,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
 
     missing = _checker_missing(runner, {check.kind for check in checks})
     if missing is not None:
-        return Hold(missing)
+        return Hold(missing, HoldAction.OPEN_SETTINGS)
     touched_refs = {ref for check in checks for ref in check.obligations}
     qualified = ctx.ask(
         "discriminator",

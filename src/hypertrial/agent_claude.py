@@ -63,7 +63,7 @@ def claude_status() -> dict:
     if "error" in status:
         return _status(False, status["error"])
     if not status["present"]:
-        return _status(False, "No Claude API key: add one in Settings")
+        return _status(False, NO_KEY)
     return _status(True, "Claude API key is set")
 
 
@@ -75,11 +75,14 @@ def _status(ready: bool, detail: str) -> dict:
     }
 
 
+NO_KEY = "No Claude API key: add one in Settings"  # the hold names the Settings page when this is the failure
+
+
 def _api_key() -> str:
     """The key is read from the Keychain at call time; environment variables are never a source of it."""
     key = keychain.read(keychain.ANTHROPIC)
     if key is None:
-        raise ValueError("No Claude API key: add one in Settings")
+        raise ValueError(NO_KEY)
     return key
 
 

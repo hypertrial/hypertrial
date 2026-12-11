@@ -76,8 +76,8 @@ def run(store, backend):
 
 def approve(store, digest):
     state = store.path.parent.parent
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest)
-    human.commit_approval(state, token, "approve-1")
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest)
+    human.commit_decision(state, token, "approve-1")
 
 
 def kinds(store):

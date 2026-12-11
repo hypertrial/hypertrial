@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .ledger import Ledger, passes, ref_of
 from .records import (
+    Audit,
     Check,
     CheckKind,
     FasVersion,
@@ -67,9 +68,13 @@ def build_draft(ctx: "Context") -> Report:
         chosen = bugs or supports
         obligation_gaps = [name for name, _ in ledger.gaps(digest, ref)]
         if not chosen and not obligation_gaps:
-            raise ValueError(
-                f"{ref} has no result yet: the report is drafted once every obligation is settled"
-            )
+            carried = _carried(ctx, obligation, ref)
+            if carried is None:
+                raise ValueError(
+                    f"{ref} has no result yet: the report is drafted once every obligation is settled"
+                )
+            rows.append(carried)
+            continue
         if not chosen:
             reasons = "; ".join(ctx.get(name, Gap).reason for name in obligation_gaps)
             rows.append(
@@ -160,6 +165,40 @@ def build_draft(ctx: "Context") -> Report:
     )
     ctx.set_report(ctx.put(draft))
     return draft
+
+
+def _carried(ctx: "Context", obligation: Obligation, ref: str) -> ResultRow | None:
+    """The prior audit's result for an obligation this audit carries over unchanged: shown as a gap that is not fresh,
+    until it is re-verified at this audit's revision. None when the prior audit has no such result."""
+    prior = ctx.prior_store()
+    if prior is None:
+        return None
+    prior_head = prior.head()
+    if prior_head.fas is None or prior_head.report is None:
+        return None
+    fas = prior.get(prior_head.fas, FasVersion)
+    unchanged = [
+        item
+        for item in (prior.get(digest, Obligation) for digest in fas.obligations)
+        if ref_of(item) == ref and item.statement == obligation.statement
+    ]
+    results = [row for row in prior.get(prior_head.report, Report).results if row.obligation == ref]
+    if not unchanged or not results:
+        return None
+    earlier = prior.get(prior_head.audit, Audit)
+    return ResultRow(
+        obligation=ref,
+        cornerstone=obligation.cornerstone,
+        result=ResultKind.GAP,
+        evidence=obligation.evidence,
+        coverage=results[0].coverage,
+        limits=(
+            f"Carried over from audit {earlier.id} at revision {earlier.revision} "
+            f"(its result was {results[0].result}); not re-verified at revision {ctx.audit.revision}"
+        ),
+        applicability="none",
+        fresh=False,
+    )
 
 
 def _tied(ledger: Ledger, digest: str, ref: str, check: Check) -> bool:

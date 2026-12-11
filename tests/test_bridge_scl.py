@@ -70,15 +70,13 @@ def test_cas_get_reads_the_head_cas_as_qualified_and_unapproved(repo, state):
         bridge.call("cas.get", {"auditId": audit_id, "digest": "0" * 64})
 
 
-def test_decision_prepare_refuses_any_kind_but_a_cas_approval(repo, state):
+def test_decision_prepare_refuses_any_kind_but_a_cas_approval_or_a_review(repo, state):
     root, _ = repo
     bridge, audit_id = drafted(state, root)
     digest = bridge.call("cas.get", {"auditId": audit_id})["digest"]
 
     with pytest.raises(ValueError, match="Unsupported decision kind"):
-        bridge.call(
-            "decision.prepare", {"auditId": audit_id, "kind": "review.complete", "digest": digest}
-        )
+        bridge.call("decision.prepare", {"auditId": audit_id, "kind": "made.up", "digest": digest})
 
 
 def test_an_approval_is_journaled_once_and_moves_the_audit_to_deriving_fas(repo, state):

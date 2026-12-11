@@ -101,3 +101,13 @@ Every record names the digests of the records it depends on. When an input chang
 - The engine checks every step's returned status against a transition table, and entering FAS derivation or publication needs the recorded decision it rests on (CAS approval, review complete). A refused return holds the audit.
 - Agent prompts put the role and the data rule in the system text. The task and one delimited block of untrusted material (artifact, sources, notes) go in the user message. A Discriminator is given only the artifact and its sources.
 - Every settled model answer is stored and journaled. A resumed step replays journaled answers instead of paying again, and a call is retried only when provably unbilled.
+
+## Review, export, chat and re-audit
+
+- A held or stopped audit records a structured `holdAction`: `resume`, `raise_budget`, `edit_specification`, `new_audit` or `open_settings`. A limit raises the budget, a scope or prompt that is too large starts a new audit, an unqualified amendment or an empty CAS is edited, a missing runner, image or API key opens Settings, and a step failure or cancellation resumes.
+- Review decisions are digest-bound and journaled. A review is refused when its digest is not the head report, the report is not a draft, a dependency is stale, or a run is in progress. Refusals of an expired, used or unknown token are `invalid_request`; a changed or stale version is `stale`.
+- Publishing freezes the reviewed draft as the published report and writes `report.html` (no scripts or external resources, all text escaped) and `report.json` (the report with its linked records inlined), both 0600, under the state folder's `reports/<audit id>/`.
+- Chat is one thread per audit. A reply is one Generator call, metered against the audit's budget and refused while a run is in progress or when the budget is used up. Its links must be stored digests, and proposed CAS edits are validated with the CAS edit rules and offered against the head. Chat never applies an edit.
+- A re-audit seeds its CAS from the prior approved CAS. A prior result for an unchanged obligation is shown as a gap row that is not fresh and is never counted as established.
+- `repo.tree` lists the top two levels of a commit (capped at 500 entries), never the working tree.
+

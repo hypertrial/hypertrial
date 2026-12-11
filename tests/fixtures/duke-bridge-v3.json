@@ -28,7 +28,10 @@
     "cas.get",
     "cas.edit",
     "decision.prepare",
-    "decision.commit"
+    "decision.commit",
+    "repo.tree",
+    "chat.send",
+    "chat.history"
   ],
   "examples": {
     "startResponse": {
@@ -416,7 +419,8 @@
       "holdReason": null,
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
-      "spentDollars": 0
+      "spentDollars": 0,
+      "holdAction": "none"
     },
     "auditList": {
       "audits": [
@@ -428,7 +432,8 @@
           "holdReason": "This step is not built yet",
           "model": "claude-haiku-5-5",
           "created": "2026-12-11T12:00:00+00:00",
-          "spentDollars": 0.42
+          "spentDollars": 0.42,
+          "holdAction": "resume"
         }
       ]
     },
@@ -484,7 +489,10 @@
           "record": "4444444444444444444444444444444444444444444444444444444444444444",
           "note": "This step is not built yet"
         }
-      ]
+      ],
+      "holdAction": "resume",
+      "report": null,
+      "prior": null
     },
     "auditBudgetSet": {
       "id": "audit-0a1b2c3d4e5f6071",
@@ -494,7 +502,8 @@
       "holdReason": "Dollar budget reached: $5.00 of $5.00 spent",
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
-      "spentDollars": 5
+      "spentDollars": 5,
+      "holdAction": "resume"
     },
     "auditRunStarted": {
       "operationId": "run-audit-1"
@@ -508,7 +517,8 @@
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
       "spentDollars": 0.42,
-      "cancelRequested": true
+      "cancelRequested": true,
+      "holdAction": "resume"
     },
     "inventory": {
       "revision": "1111111111111111111111111111111111111111",
@@ -650,6 +660,11 @@
           "mapped": 1,
           "unresolved": 0,
           "outOfScope": 0
+        },
+        "revision": "1111111111111111111111111111111111111111",
+        "scope": {
+          "paths": [],
+          "note": ""
         }
       }
     },
@@ -661,7 +676,225 @@
       "holdReason": null,
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
-      "spentDollars": 0
+      "spentDollars": 0,
+      "holdAction": "none"
+    },
+    "casViewHeld": {
+      "digest": "1111111111111111111111111111111111111111111111111111111111111111",
+      "version": 1,
+      "approved": false,
+      "stale": false,
+      "qualification": {
+        "status": "qualified",
+        "notes": ""
+      },
+      "claims": [
+        {
+          "id": "c1",
+          "parent": null,
+          "text": "Queue entries are ordered by arrival.",
+          "kind": "observation",
+          "sources": [
+            {
+              "path": "src/queue.py",
+              "lines": [
+                1,
+                2
+              ]
+            }
+          ],
+          "acceptance": [],
+          "dependsOn": [],
+          "assumptions": []
+        }
+      ],
+      "coverage": {
+        "src/queue.py": {
+          "status": "mapped",
+          "claimIds": [
+            "c1"
+          ]
+        }
+      },
+      "held": [
+        {
+          "question": "Does arrival order hold across a restart?",
+          "affectedClaimIds": [
+            "c1"
+          ],
+          "resolution": "Arrival order holds only within one process.",
+          "assumptions": [
+            "the queue is in memory only"
+          ]
+        }
+      ],
+      "merges": {}
+    },
+    "repoTree": {
+      "commit": "1111111111111111111111111111111111111111",
+      "entries": [
+        {
+          "path": "README.md",
+          "kind": "file"
+        },
+        {
+          "path": "src",
+          "kind": "dir"
+        },
+        {
+          "path": "src/queue.py",
+          "kind": "file"
+        }
+      ]
+    },
+    "decisionPreparedReview": {
+      "token": "token-0123456789abcdef",
+      "expiresAt": "2026-12-11T12:05:00+00:00",
+      "summary": {
+        "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "revision": "1111111111111111111111111111111111111111",
+        "scope": {
+          "paths": [],
+          "note": ""
+        },
+        "supportedBugs": 0,
+        "establishedResults": 3,
+        "modelResultsWithGaps": 0,
+        "gaps": 0,
+        "stale": 0
+      }
+    },
+    "decisionCommittedReview": {
+      "id": "audit-0a1b2c3d4e5f6071",
+      "repo": "/work/waiting-queue",
+      "revision": "1111111111111111111111111111111111111111",
+      "status": "published",
+      "holdReason": null,
+      "model": "claude-haiku-5-5",
+      "created": "2026-12-11T12:00:00+00:00",
+      "spentDollars": 0.5,
+      "holdAction": "none"
+    },
+    "chatSent": {
+      "reply": "No supported bugs were found: each result holds within its coverage.",
+      "links": [
+        {
+          "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "kind": "report",
+          "label": "Draft report"
+        }
+      ],
+      "proposedEdits": {
+        "baseDigest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "edits": [
+          {
+            "op": "set_coverage",
+            "path": "src/queue.py",
+            "status": "mapped",
+            "claimIds": [
+              "c1"
+            ]
+          }
+        ]
+      }
+    },
+    "chatHistory": {
+      "turns": [
+        {
+          "role": "human",
+          "text": "Is the report clean?",
+          "links": []
+        },
+        {
+          "role": "assistant",
+          "text": "No supported bugs were found: each result holds within its coverage.",
+          "links": [
+            {
+              "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+              "kind": "report",
+              "label": "Draft report"
+            }
+          ]
+        }
+      ]
+    },
+    "auditGetPublished": {
+      "id": "audit-0a1b2c3d4e5f6071",
+      "repo": "/work/waiting-queue",
+      "revision": "1111111111111111111111111111111111111111",
+      "status": "published",
+      "holdReason": null,
+      "model": "claude-haiku-5-5",
+      "created": "2026-12-11T12:00:00+00:00",
+      "spentDollars": 0.42,
+      "head": {
+        "audit": "4444444444444444444444444444444444444444444444444444444444444444",
+        "cas": null,
+        "fas": null,
+        "report": "2222222222222222222222222222222222222222222222222222222222222222",
+        "approvedCas": null
+      },
+      "budget": {
+        "dollars": 5,
+        "wallClockSeconds": 3600,
+        "sclRounds": 3,
+        "ivlRounds": 5
+      },
+      "meter": {
+        "spentDollars": 0.42,
+        "elapsedSeconds": 12.5,
+        "rounds": {
+          "scl": 0,
+          "ivl": 0
+        },
+        "resumeFrom": "drafting_cas",
+        "running": null,
+        "inventory": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "events": [
+        {
+          "at": "2026-12-11T12:00:00Z",
+          "kind": "created",
+          "record": "4444444444444444444444444444444444444444444444444444444444444444",
+          "note": ""
+        },
+        {
+          "at": "2026-12-11T12:00:02Z",
+          "kind": "step",
+          "record": "4444444444444444444444444444444444444444444444444444444444444444",
+          "note": "drafting_cas -> drafting_cas"
+        },
+        {
+          "at": "2026-12-11T12:00:02Z",
+          "kind": "held",
+          "record": "4444444444444444444444444444444444444444444444444444444444444444",
+          "note": "This step is not built yet"
+        }
+      ],
+      "holdAction": "none",
+      "report": {
+        "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "state": "published",
+        "htmlPath": "/work/state/reports/audit-0a1b2c3d4e5f6071/report.html"
+      },
+      "prior": null
+    },
+    "auditGetReaudit": {
+      "id": "audit-0a1b2c3d4e5f6071",
+      "repo": "/work/waiting-queue",
+      "revision": "1111111111111111111111111111111111111111",
+      "status": "drafting_cas",
+      "holdReason": null,
+      "model": "claude-haiku-5-5",
+      "created": "2026-12-11T12:00:00+00:00",
+      "spentDollars": 0,
+      "holdAction": "none",
+      "prior": {
+        "auditId": "audit-1a2b3c4d5e6f7081",
+        "revision": "1111111111111111111111111111111111111111",
+        "reportDigest": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "report": null
     }
   }
 }

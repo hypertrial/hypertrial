@@ -12,10 +12,10 @@ from pathlib import Path
 
 from . import colima, identity, image, image_templates, keychain, process, proof_checker
 from .agent_claude import MODELS, ClaudeAgent, claude_status
-from .audit import cas, engine, execute, human
+from .audit import cas, chat, engine, execute, export, human
 from .audit.agents import Backend, ClaudeBackend
 from .audit.engine import AuditBusy
-from .audit.records import Audit, Budget, Inventory, Scope
+from .audit.records import Audit, Budget, Inventory, Report, ReportState, Scope
 from .audit.store import Store, list_audits
 from .canonical import decode_json, json_bytes
 from .cost import CostCap
@@ -47,11 +47,15 @@ _ALLOWED = {
     "cas.edit": {"auditId", "baseDigest", "edits"},
     "decision.prepare": {"auditId", "kind", "digest"},
     "decision.commit": {"token", "requestId"},
+    "repo.tree": {"repo", "revision"},
+    "chat.send": {"auditId", "message"},
+    "chat.history": {"auditId"},
 }
 _RUNNER_KINDS = ("runner.start", "runner.image.build")
 _LIST_LIMIT = 50  # repo.refs lists, newest first
 _INVENTORY_PAGE = 1000  # inventory.get items per page
 _EVENT_LIMIT = 200  # audit.get returns the last events
+_TREE_LIMIT = 500  # repo.tree entries: the top two levels of a revision's tree
 _BUDGET_KEYS = {"dollars", "wallClockSeconds", "sclRounds", "ivlRounds"}
 _API_KEY_SECONDS = 30  # a key set or cleared by another process shows up within this long
 _TEMPLATES = (
@@ -240,6 +244,7 @@ def _audit_summary(audit, meter):
         "revision": audit.revision,
         "status": audit.status,
         "holdReason": audit.hold_reason,
+        "holdAction": audit.hold_action or "none",
         "model": audit.model,
         "created": audit.created.isoformat(),
         "spentDollars": meter.spent,
@@ -312,6 +317,26 @@ def _refs(repo, namespace):
         {"name": name, "commit": peeled or commit}
         for commit, peeled, name in (row.split("\t", 2) for row in rows if row)
     ]
+
+
+def repo_tree(repo, revision):
+    """The top two levels of the tree at a revision, read from its commit, for the scope picker. Never the working tree."""
+    if revision.startswith("-"):
+        raise ValueError("Invalid revision")
+    try:
+        commit = git(repo, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+        names = git(repo, "ls-tree", "-r", "-z", "--name-only", commit).split("\0")
+    except RuntimeError as exc:
+        raise ValueError("Not a readable Git repository with that revision") from exc
+    kinds = {}
+    for name in filter(None, names):
+        parts = name.split("/")
+        if len(parts) <= 2:
+            kinds[name] = "file"
+        for depth in range(1, min(len(parts) - 1, 2) + 1):
+            kinds["/".join(parts[:depth])] = "dir"
+    entries = [{"path": path, "kind": kind} for path, kind in sorted(kinds.items())[:_TREE_LIMIT]]
+    return {"commit": commit, "entries": entries}
 
 
 def repo_refs(repo):
@@ -704,8 +729,27 @@ class Bridge:
         head = store.head()
         audit = store.get(head.audit, Audit)
         meter = engine.read_meter(store)
+        state = state_directory(self.state)
+        report = None
+        if head.report is not None:
+            record = store.get(head.report, Report)
+            report = {"digest": head.report, "state": str(record.state)}
+            if record.state is ReportState.PUBLISHED:
+                report["htmlPath"] = str(export.html_path(state, audit.id))
+        prior = None
+        if audit.prior is not None:
+            prior_store = Store.open(state, audit.prior)
+            prior_head = prior_store.head()
+            prior = {
+                "auditId": audit.prior,
+                "revision": prior_store.get(prior_head.audit, Audit).revision,
+            }
+            if prior_head.report is not None:
+                prior["reportDigest"] = prior_head.report
         return {
             **_audit_summary(audit, meter),
+            "report": report,
+            "prior": prior,
             "head": {
                 "audit": head.audit,
                 "cas": head.cas,
@@ -809,9 +853,21 @@ class Bridge:
         )
         return cas.view(store, digest)
 
+    def chat_send(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        return chat.send(
+            state_directory(self.state),
+            store,
+            _string(params, "message", maximum=4000),
+            self.audit_backend,
+        )
+
+    def chat_history(self, params):
+        return {"turns": chat.history(_open_audit(self.state, _audit_id(params)))}
+
     def decision_prepare(self, params):
         store = _open_audit(self.state, _audit_id(params))
-        token, expires, summary = human.prepare_approval(
+        token, expires, summary = human.prepare_decision(
             state_directory(self.state),
             store,
             _string(params, "kind", maximum=64),
@@ -820,7 +876,7 @@ class Bridge:
         return {"token": token, "expiresAt": expires.isoformat(), "summary": summary}
 
     def decision_commit(self, params):
-        audit_id = human.commit_approval(
+        audit_id = human.commit_decision(
             state_directory(self.state),
             _string(params, "token", maximum=256),
             _string(params, "requestId", maximum=128),
@@ -862,6 +918,8 @@ class Bridge:
             return self.operation_get(params)
         if method == "repo.refs":
             return repo_refs(_path(params, "repo"))
+        if method == "repo.tree":
+            return repo_tree(_path(params, "repo"), _string(params, "revision", maximum=256))
         if method == "audit.create":
             return self.audit_create(params)
         if method == "audit.list":
@@ -884,6 +942,10 @@ class Bridge:
             return self.decision_prepare(params)
         if method == "decision.commit":
             return self.decision_commit(params)
+        if method == "chat.send":
+            return self.chat_send(params)
+        if method == "chat.history":
+            return self.chat_history(params)
         if method in ("settings.setApiKey", "settings.clearApiKey"):
             self.api_key = None  # the next status reads the Keychain again
             if method == "settings.setApiKey":

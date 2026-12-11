@@ -166,6 +166,8 @@ def held_wire(item: HeldIntent) -> dict[str, Any]:
         "question": item.question,
         "affectedClaimIds": item.affected_claim_ids,
         "resolution": item.resolution,
+        # Only a supported item's assumptions are in force; a held item has none yet.
+        "assumptions": item.assumptions if item.resolution is not None else [],
     }
 
 
@@ -224,6 +226,16 @@ def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
     the version."""
     problems: list[str] = []
     ids = {claim.id for claim in claims}
+    parents = {claim.id: claim.parent for claim in claims}
+    for claim in claims:
+        seen = {claim.id}
+        ancestor = claim.parent
+        while ancestor is not None and ancestor in parents:
+            if ancestor in seen:
+                problems.append(f"claim {claim.id} is its own ancestor through parent links")
+                break
+            seen.add(ancestor)
+            ancestor = parents[ancestor]
     for claim in claims:
         for source in claim.sources:
             if source.path not in citable.known:

@@ -218,7 +218,7 @@ def _absent(claimed: Path) -> DecisionError:
     """A token with no pending file is being committed while its claim exists, and otherwise is unknown, used or expired."""
     if claimed.exists():
         return DecisionError("internal", f"commit in progress; {CHECK}")
-    return DecisionError("stale", INVALID)
+    return DecisionError("invalid_request", INVALID)
 
 
 def claim(state: Path, token: str) -> tuple[dict, Path]:
@@ -236,10 +236,10 @@ def claim(state: Path, token: str) -> tuple[dict, Path]:
     except OSError as exc:
         raise DecisionError("internal", RETRY) from exc
     except (ValueError, KeyError, TypeError):
-        raise DecisionError("stale", INVALID) from None
+        raise DecisionError("invalid_request", INVALID) from None
     if expires <= datetime.now(UTC):
         path.unlink(missing_ok=True)
-        raise DecisionError("stale", INVALID)
+        raise DecisionError("invalid_request", INVALID)
     try:
         os.rename(path, claimed)
     except FileNotFoundError:

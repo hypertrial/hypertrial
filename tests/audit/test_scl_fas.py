@@ -128,8 +128,8 @@ def run(store, backend):
 
 def approve(store, digest, request_id="approve-1"):
     state = store.path.parent.parent
-    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest)
-    human.commit_approval(state, token, request_id)
+    token, _, _ = human.prepare_decision(state, store, "cas.approval", digest)
+    human.commit_decision(state, token, request_id)
 
 
 def approved(store):
@@ -248,7 +248,7 @@ def test_a_cas_deficiency_amends_the_approved_cas_and_the_approval_does_not_carr
     gate = Engine(store, clock=lambda: 0.0, cancelled=lambda: None, approvals=approvals)._gate(
         AuditStatus.DERIVING_FAS
     )
-    assert gate == "Cannot derive FAS: the CAS version is not approved"
+    assert gate.reason == "Cannot derive FAS: the CAS version is not approved"
 
 
 def test_once_the_amendment_is_approved_only_the_obligations_on_the_changed_claim_stay_stale(

@@ -47,6 +47,7 @@ from .records import (
     Event,
     FasVersion,
     Head,
+    HoldAction,
     Inventory,
     InventoryItem,
     QualStatus,
@@ -150,8 +151,12 @@ class Approvals(Protocol):
     def has_approval(self, kind: str, digest: str) -> bool: ...
 
 
+# The choice a decision of each kind journals: an approval of a CAS, or the completion of a review of a report.
+DECISION_CHOICES = {"cas.approval": "approve", "review.complete": "complete"}
+
+
 class JournalApprovals:
-    """Decisions from the decision journal. An approval's subject names its audit and the digest it approves."""
+    """Decisions from the decision journal. A decision's subject names its audit and the digest it is about."""
 
     def __init__(self, state: Path, audit_id: str) -> None:
         self._state = state
@@ -160,7 +165,7 @@ class JournalApprovals:
     def has_approval(self, kind: str, digest: str) -> bool:
         return any(
             entry["kind"] == kind
-            and entry["choice"] == "approve"
+            and entry["choice"] == DECISION_CHOICES.get(kind)
             and entry["subject"] == {"auditId": self._audit_id, "digest": digest}
             for entry in decisions.read(self._state)
         )
@@ -250,7 +255,7 @@ class Context:
     backend: Backend
     audit: Audit
     meter: Meter
-    gate: Callable[[], str | None]  # the stop reason for cancel, dollars and wall clock, or None
+    gate: Callable[[], "Hold | None"]  # the stop for cancel, dollars and wall clock, or None
     seconds_left: Callable[[], float]
     dollars_left: Callable[[], float]
     sync: Callable[[], None]  # persists spend and elapsed time
@@ -310,7 +315,7 @@ class Context:
             raise ValueError(f"{self.audit.status} is not a loop that counts rounds")
         cap = _round_cap(self.audit.budget, loop)
         if self.meter.rounds[loop] >= cap:
-            raise AgentStop(_cap_reason(loop, cap))
+            raise AgentStop(_cap_reason(loop, cap), HoldAction.RAISE_BUDGET)
         self.meter.rounds[loop] += 1
         self.rounded = True
         self.sync()
@@ -361,7 +366,8 @@ class Context:
         if len(system.encode()) + len(prompt.encode()) > MAX_PROMPT_BYTES:
             raise AgentStop(
                 f"The {task} prompt is {len(prompt) // 1000} KB, over the {MAX_PROMPT_BYTES // 1000} KB one call "
-                "may send: start a new audit with a narrower scope"
+                "may send: start a new audit with a narrower scope",
+                HoldAction.NEW_AUDIT,
             )
         key: CallKey = (role, task, digest(prompt.encode()), digest(json_bytes(schema)))
         index = self._asked[key]
@@ -385,15 +391,16 @@ class Context:
     ) -> Any:
         """Make one paid call. Its start and reservation are journaled before the backend is asked, so a process that dies
         mid-call still has the reservation counted. An answer that fails parse is journaled as rejected, never replayed."""
-        reason = self.gate()
-        if reason is not None:
-            raise AgentStop(reason)
+        stop = self.gate()
+        if stop is not None:
+            raise AgentStop(stop.reason, stop.action)
         reserve = self.backend.reservation(system, prompt, schema)
         left = self.dollars_left()
         if reserve > left:
             raise AgentStop(
                 f"One {task} call may cost up to ${reserve:.2f}, more than the ${left:.2f} left of the budget: "
-                "raise the budget or narrow the scope"
+                "raise the budget or narrow the scope",
+                HoldAction.RAISE_BUDGET,
             )
         call = secrets.token_hex(8)
         start = {"call": call, "reserve": reserve, "role": role, "task": task}
@@ -442,16 +449,17 @@ class Context:
             # A billed call is not replayed, so resuming pays for it again: the hold says so.
             if settled.cost > 0:
                 reason += "; resuming sends this call again"
-            raise AgentStop(reason)
+            raise AgentStop(reason, settled.action)
         self.calls.add(key, record)
         return value
 
 
 @dataclass(frozen=True)
 class Hold:
-    """A step's own reason to hold the audit, in plain words."""
+    """A step's own reason to hold the audit, in plain words, and what fixes it."""
 
     reason: str
+    action: HoldAction = HoldAction.RESUME
 
 
 @dataclass(frozen=True)
@@ -473,7 +481,7 @@ def pin_inventory(ctx: Context) -> AuditStatus | Hold:
         return Hold(f"The revision could not be inventoried: {str(exc)[:300]}")
     for path in audit.scope.paths:
         if not any(item.path == path or item.path.startswith(f"{path}/") for item in pinned.items):
-            return Hold(f"Scope path is not in the pinned revision: {path}")
+            return Hold(f"Scope path is not in the pinned revision: {path}", HoldAction.NEW_AUDIT)
     ctx.meter.inventory = ctx.put(pinned)
     return AuditStatus.DRAFTING_CAS
 
@@ -488,6 +496,18 @@ def _with(audit: Audit, **changes: object) -> Audit:
 
 def _key(audit: Audit, meter: Meter) -> str:
     return START if meter.inventory is None else audit.status
+
+
+def publish_refusal(store: Store, approvals: Approvals) -> str | None:
+    """Why the audit cannot be published, or None. Publication is the published report at head, frozen from a draft that
+    the human review completed: the review decision names the draft's digest, not the published one."""
+    head = store.head()
+    report = store.get(head.report, Report) if head.report is not None else None
+    if report is None or report.state is not ReportState.PUBLISHED or report.frozen_digest is None:
+        return "Cannot publish: there is no published report at head"
+    if not approvals.has_approval("review.complete", report.frozen_digest):
+        return "Cannot publish: the review is not complete"
+    return None
 
 
 @contextmanager
@@ -571,6 +591,7 @@ class Engine:
                         audit,
                         status=AuditStatus.INTERRUPTED,
                         hold_reason=reason,
+                        hold_action=HoldAction.RESUME,
                         resume_from=audit.status,
                     ),
                     meter,
@@ -613,9 +634,10 @@ class Engine:
                     try:
                         result = self._steps.get(key, _unbuilt)(ctx)
                     except AgentStop as exc:
-                        reason = self._cancelled() or exc.reason
+                        cancelled = self._cancelled()
+                        reason = Hold(cancelled) if cancelled else Hold(exc.reason, exc.action)
                     except Exception as exc:  # a bug or an I/O error in a step holds the audit; it must not lose the run
-                        reason = f"Step failed: {type(exc).__name__}: {str(exc)[:300]}"
+                        reason = Hold(f"Step failed: {type(exc).__name__}: {str(exc)[:300]}")
                     else:
                         if isinstance(result, Incomplete):
                             return self._commit(
@@ -623,6 +645,7 @@ class Engine:
                                     audit,
                                     status=AuditStatus.INCOMPLETE,
                                     hold_reason=result.reason,
+                                    hold_action=HoldAction.NEW_AUDIT,
                                     resume_from=None,
                                 ),
                                 meter,
@@ -630,14 +653,14 @@ class Engine:
                                 result.reason,
                             )
                         if isinstance(result, Hold):
-                            reason = result.reason
+                            reason = result
                         else:
                             reason = self._refusal(key, audit, result)
                         if reason is None and isinstance(result, AuditStatus):
                             stalls = 0 if ctx.recorded or ctx.rounded else stalls + 1
                             audit = self._advance(audit, meter, result)
                             if stalls >= NO_PROGRESS_LIMIT and audit.status not in REST:
-                                reason = (
+                                reason = Hold(
                                     f"No progress: {NO_PROGRESS_LIMIT} steps in a row recorded "
                                     f"nothing new and used no round, last at {audit.status}"
                                 )
@@ -645,9 +668,19 @@ class Engine:
                     audit = self._hold(audit, meter, reason)
             except Exception as exc:  # the engine's own failure (a checked read, a write) holds the audit with its reason
                 audit = self._hold(
-                    audit, meter, f"Engine failed: {type(exc).__name__}: {str(exc)[:300]}"
+                    audit, meter, Hold(f"Engine failed: {type(exc).__name__}: {str(exc)[:300]}")
                 )
         return audit
+
+    def context_for(self, audit: Audit, meter: Meter, backend: Backend) -> Context:
+        """A context for work outside the loop, such as a chat answer. Its calls are metered and gated like a step's, and
+        the caller holds the run lock while it uses the context."""
+        spent = settled_spend(self.store, meter)
+        self.backend = backend
+        self._calls = CallIndex(self.store)
+        self._spent_base = spent - backend.spent_dollars
+        self._elapsed_base = meter.elapsed - self._clock()
+        return self._context(audit, meter)
 
     def _context(self, audit: Audit, meter: Meter) -> Context:
         assert self.backend is not None
@@ -663,69 +696,69 @@ class Engine:
             calls=self._calls,
         )
 
-    def _refusal(self, key: str, audit: Audit, status: AuditStatus | Hold) -> str | None:
+    def _refusal(self, key: str, audit: Audit, status: AuditStatus | Hold) -> Hold | None:
         """Why a step's status cannot be applied, or None when it can."""
         if (
             not isinstance(status, AuditStatus)
             or status in (AuditStatus.HELD, AuditStatus.INTERRUPTED, AuditStatus.INCOMPLETE)
             or status not in TRANSITIONS.get(key, frozenset())
         ):
-            return INVALID_TRANSITION
+            return Hold(INVALID_TRANSITION)
         return self._gate(status)
 
-    def _gate(self, status: AuditStatus) -> str | None:
+    def _gate(self, status: AuditStatus) -> Hold | None:
         """Entering a status needs the human decisions it rests on, checked against the head at the time."""
         head = self.store.head()
         if status is AuditStatus.DERIVING_FAS:
             if head.cas is None or head.approved_cas != head.cas:
-                return "Cannot derive FAS: the CAS version is not approved"
+                return Hold("Cannot derive FAS: the CAS version is not approved")
             if (
                 self.store.get(head.cas, CasVersion).qualification.status
                 is not QualStatus.QUALIFIED
             ):
-                return "Cannot derive FAS: the CAS version is not qualified"
+                return Hold("Cannot derive FAS: the CAS version is not qualified")
             if head.cas in self.store.stale():
-                return "Cannot derive FAS: the CAS version is stale"
+                return Hold("Cannot derive FAS: the CAS version is stale")
             if not self._approvals.has_approval("cas.approval", head.cas):
-                return "Cannot derive FAS: the CAS approval is not recorded"
+                return Hold("Cannot derive FAS: the CAS approval is not recorded")
         if status is AuditStatus.VERIFYING:
             if head.fas is None:
-                return "Cannot verify: there is no FAS"
+                return Hold("Cannot verify: there is no FAS")
             if head.fas in self.store.stale():
-                return "Cannot verify: the FAS version is stale"
+                return Hold("Cannot verify: the FAS version is stale")
             if self.store.get(head.fas, FasVersion).cas != head.approved_cas:
-                return "Cannot verify: the FAS does not derive from the approved CAS"
+                return Hold("Cannot verify: the FAS does not derive from the approved CAS")
         if status is AuditStatus.PUBLISHED:
-            if (
-                head.report is None
-                or self.store.get(head.report, Report).state is not ReportState.PUBLISHED
-            ):
-                return "Cannot publish: there is no published report at head"
-            if not self._approvals.has_approval("review.complete", head.report):
-                return "Cannot publish: the review is not complete"
+            refusal = publish_refusal(self.store, self._approvals)
+            if refusal is not None:
+                return Hold(refusal)
         return None
 
-    def _limit_reason(self, audit: Audit) -> str | None:
+    def _limit_reason(self, audit: Audit) -> Hold | None:
         """Cancel, dollar and wall-clock limits: the stops that apply at any point in a step."""
         budget: Budget = audit.budget
         cancelled = self._cancelled()
         if cancelled is not None:
-            return cancelled
+            return Hold(cancelled)
         spent = self._spent_base + self.backend_spent()
         if spent >= budget.dollars:
-            return f"Dollar budget reached: ${spent:.2f} of ${budget.dollars:.2f} spent"
+            return Hold(
+                f"Dollar budget reached: ${spent:.2f} of ${budget.dollars:.2f} spent",
+                HoldAction.RAISE_BUDGET,
+            )
         elapsed = self._elapsed()
         if elapsed >= budget.wall_clock_seconds:
-            return (
+            return Hold(
                 f"Wall-clock budget reached: {elapsed:.0f} of "
-                f"{budget.wall_clock_seconds:.0f} seconds used"
+                f"{budget.wall_clock_seconds:.0f} seconds used",
+                HoldAction.RAISE_BUDGET,
             )
         return None
 
-    def _round_reason(self, audit: Audit, meter: Meter, key: str) -> str | None:
+    def _round_reason(self, audit: Audit, meter: Meter, key: str) -> Hold | None:
         loop = LOOPS.get(key)
         if loop is not None and meter.rounds[loop] >= _round_cap(audit.budget, loop):
-            return _cap_reason(loop, _round_cap(audit.budget, loop))
+            return Hold(_cap_reason(loop, _round_cap(audit.budget, loop)), HoldAction.RAISE_BUDGET)
         return None
 
     def backend_spent(self) -> float:
@@ -740,7 +773,13 @@ class Engine:
             audit.resume_from is not None
         )  # the Audit validator requires it for a held or interrupted audit
         return self._commit(
-            _with(audit, status=audit.resume_from, hold_reason=None, resume_from=None),
+            _with(
+                audit,
+                status=audit.resume_from,
+                hold_reason=None,
+                hold_action=None,
+                resume_from=None,
+            ),
             meter,
             "resumed",
             str(audit.resume_from),
@@ -748,7 +787,7 @@ class Engine:
 
     def _advance(self, audit: Audit, meter: Meter, status: AuditStatus) -> Audit:
         advanced = self._commit(
-            _with(audit, status=status, hold_reason=None, resume_from=None),
+            _with(audit, status=status, hold_reason=None, hold_action=None, resume_from=None),
             meter,
             "step",
             f"{audit.status} -> {status}",
@@ -756,12 +795,18 @@ class Engine:
         self._calls.reset()  # a committed status ends the step attempt: its next attempt makes its calls again
         return advanced
 
-    def _hold(self, audit: Audit, meter: Meter, reason: str) -> Audit:
+    def _hold(self, audit: Audit, meter: Meter, hold: Hold) -> Audit:
         return self._commit(
-            _with(audit, status=AuditStatus.HELD, hold_reason=reason, resume_from=audit.status),
+            _with(
+                audit,
+                status=AuditStatus.HELD,
+                hold_reason=hold.reason,
+                hold_action=hold.action,
+                resume_from=audit.status,
+            ),
             meter,
             "held",
-            reason,
+            hold.reason,
         )
 
     def _commit(self, audit: Audit, meter: Meter, kind: str, note: str) -> Audit:

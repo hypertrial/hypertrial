@@ -620,20 +620,25 @@ def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_d
 
     store.set_head(cas=put_cas())
     assert (
-        eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS version is not approved"
+        eng._gate(AuditStatus.DERIVING_FAS).reason
+        == "Cannot derive FAS: the CAS version is not approved"
     )
     digest = store.head().cas
     store.set_head(approved_cas=digest)
     assert (
-        eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS version is not qualified"
+        eng._gate(AuditStatus.DERIVING_FAS).reason
+        == "Cannot derive FAS: the CAS version is not qualified"
     )
     qualified = put_cas(qualification=Qualification(status=QualStatus.QUALIFIED))
     store.set_head(approved_cas=qualified)
     monkeypatch.setattr(Store, "stale", lambda self: frozenset({qualified}))
-    assert eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS version is stale"
+    assert (
+        eng._gate(AuditStatus.DERIVING_FAS).reason == "Cannot derive FAS: the CAS version is stale"
+    )
     monkeypatch.undo()
     assert (
-        eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS approval is not recorded"
+        eng._gate(AuditStatus.DERIVING_FAS).reason
+        == "Cannot derive FAS: the CAS approval is not recorded"
     )
     subject = {"auditId": store.path.name, "digest": qualified}
     with decision_store.locked(store.path.parent.parent):
@@ -652,7 +657,8 @@ def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_d
 def test_publishing_is_refused_without_a_published_report_at_head(store):
     eng = Engine(store, clock=Clock(), cancelled=lambda: None, approvals=approvals_for(store))
     assert (
-        eng._gate(AuditStatus.PUBLISHED) == "Cannot publish: there is no published report at head"
+        eng._gate(AuditStatus.PUBLISHED).reason
+        == "Cannot publish: there is no published report at head"
     )
 
 

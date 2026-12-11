@@ -41,6 +41,7 @@ from .records import (
     GapLabel,
     Handoff,
     HeldIntent,
+    HoldAction,
     Inventory,
     InventoryItem,
     InventoryKind,
@@ -285,7 +286,8 @@ def _material(pinned: _Pinned) -> list[Source] | Hold:
     if total > MATERIAL_LIMIT:
         return Hold(
             f"The in-scope text is {total // 1000} KB, over the 400 KB one round reads: start a new audit "
-            "with a narrower scope"
+            "with a narrower scope",
+            HoldAction.NEW_AUDIT,
         )
     return sources
 
@@ -459,7 +461,10 @@ def draft_cas(ctx: Context) -> Status | Hold:
         parse=QualifyOut.model_validate,
     )
     if qualified.verdict == "qualified" and not content.claims:
-        return Hold("The CAS has no claims, so the Discriminator cannot qualify it")
+        return Hold(
+            "The CAS has no claims, so the Discriminator cannot qualify it",
+            HoldAction.EDIT_SPECIFICATION,
+        )
     held = list(content.held)
     open_questions = {item.question for item in held}
     claim_ids = {claim.id for claim in content.claims}
@@ -940,7 +945,8 @@ def _amend(
         problems.append("it changes no claim")
     if problems:
         return Hold(
-            f"The proposed CAS amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}"
+            f"The proposed CAS amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
+            HoldAction.EDIT_SPECIFICATION,
         )
     amended_claims = [claim for claim in claims if claim.id in changed]
     judged = ctx.ask(
@@ -956,7 +962,10 @@ def _amend(
     )
     if judged.verdict != "ready":
         reason_text = judged.notes.strip() or "the Discriminator found it unjustified"
-        return Hold(f"The proposed CAS amendment did not qualify: {reason_text}. {EDIT_NEXT}")
+        return Hold(
+            f"The proposed CAS amendment did not qualify: {reason_text}. {EDIT_NEXT}",
+            HoldAction.EDIT_SPECIFICATION,
+        )
 
     amended = Content(
         claims=claims, coverage=content.coverage, held=content.held, merges=content.merges

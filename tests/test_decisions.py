@@ -121,7 +121,7 @@ def test_a_prepared_token_is_claimed_once_and_only_while_it_is_pending(state):
     decision_store.discard(claimed)
     with pytest.raises(DecisionError) as gone:
         decision_store.claim(state, token)
-    assert gone.value.code == "stale"
+    assert gone.value.code == "invalid_request"  # expired, used or unknown
 
 
 def test_a_released_claim_returns_its_token_to_pending(state):
@@ -147,7 +147,7 @@ def test_an_expired_token_is_refused_and_its_file_removed(state, monkeypatch):
     assert decision_store.pending_record(state, token) is None
     with pytest.raises(DecisionError) as caught:
         decision_store.claim(state, token)
-    assert caught.value.code == "stale"
+    assert caught.value.code == "invalid_request"
     assert not decision_store._pending_path(state, token).exists()
 
 

@@ -10,8 +10,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from ..agent_claude import NO_KEY
 from ..canonical import decode_json, json_bytes
 from ..cost import CostCap
+from .records import HoldAction
 
 Role = Literal["generator", "discriminator"]
 TIMEOUT_SECONDS = 900
@@ -32,6 +34,12 @@ RULES = (
 )
 # Each task's role and instruction. A Discriminator's tasks judge an artifact from its sources alone.
 TASKS: Mapping[str, tuple[Role, str]] = {
+    "chat.answer": (
+        "generator",
+        "Answer a question about this audit's report and artifacts, in plain words. Use only the material and the index "
+        "given; say when they do not answer it. You may propose CAS edits in the edit vocabulary given, but you do not "
+        "apply them. Name each record you rely on by its digest in links, and only digests from the index.",
+    ),
     "cas.draft": (
         "generator",
         "Draft the Comprehensive Application Specification (CAS) for the in-scope material. If a prior approved CAS is "
@@ -134,9 +142,10 @@ TASKS: Mapping[str, tuple[Role, str]] = {
 class AgentStop(Exception):
     """A call that cannot be made or failed: the engine holds the audit with this plain reason."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, action: HoldAction = HoldAction.RESUME) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.action = action  # what fixes the hold: the audit's holdAction
 
 
 @dataclass(frozen=True)
@@ -157,6 +166,7 @@ class Settled:
     model: str
     answer: str = ""  # the answer's JSON text, as returned
     error: str | None = None  # plain words, for a failed call
+    action: HoldAction = HoldAction.RESUME  # what fixes a failed call, when it is not a retry
 
 
 class Backend(Protocol):
@@ -260,6 +270,7 @@ class ClaudeBackend:
             model=self.model,
             answer=result.get("answer", ""),
             error=result.get("error"),
+            action=HoldAction.OPEN_SETTINGS if result.get("error") == NO_KEY else HoldAction.RESUME,
         )
 
 
