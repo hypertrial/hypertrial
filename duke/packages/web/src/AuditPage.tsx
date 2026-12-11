@@ -4,14 +4,15 @@ import { Link, useParams } from 'react-router-dom';
 import type { AuditBudget, AuditDetail, CasView, Snapshot } from '@hypertrial/contracts';
 import { getAudit, getCas, RequestError, runAudit, setAuditBudget } from './api';
 import { useAuditActions } from './audit-actions';
-import { holdAction, isRunningStatus, money, parseBudget, statusLabels, statusSentence, type BudgetForm } from './audit-model';
+import { isEditedSpecification, isRunningStatus, money, parseBudget, statusLabels, statusSentence, type BudgetForm } from './audit-model';
 import AuditRunning from './AuditRunning';
 import CasReview from './CasReview';
+import ReportView from './ReportView';
 import { projectHref } from './ProjectPanel';
 import { Dialog, Empty, ErrorNotice } from './ui';
 
 // The audit page: one view for each state. The running view, the specification, a hold or interruption with its one action,
-// and a summary of what exists once the audit reaches the report.
+// and the report once the audit reaches it.
 export default function AuditPage({ data }: { data: Snapshot }) {
   const { id, auditId } = useParams();
   const project = data.projects.find(item => item.id === id);
@@ -19,15 +20,20 @@ export default function AuditPage({ data }: { data: Snapshot }) {
     queryKey: ['audit', auditId],
     queryFn: () => getAudit(auditId!),
     enabled: !!auditId,
-    refetchInterval: query => (query.state.data && isRunningStatus(query.state.data.status) ? 2000 : false),
+    // Progress is polled only while a run is live; the revision stream refetches the audit at every other change.
+    refetchInterval: query => (query.state.data?.meter.running ? 2000 : false),
   });
-  const audit = detail.data && project && detail.data.repo === project.path ? detail.data : undefined;
-  const needsSpecification = !!audit && (audit.status === 'awaiting_cas_approval' || audit.status === 'held');
+  const otherProject = !!detail.data && !!project && detail.data.repo !== project.path;
+  const audit = detail.data && project && !otherProject ? detail.data : undefined;
+  const needsSpecification = !!audit && (audit.status === 'awaiting_cas_approval' || audit.status === 'held' || audit.status === 'drafting_cas');
   const cas = useQuery({ queryKey: ['cas', auditId], queryFn: () => getCas(auditId!), enabled: needsSpecification });
   if (!project) return <Empty title="Project Not Found"><Link to="/">Return to Needs You</Link></Empty>;
-  if (detail.error instanceof RequestError && detail.error.status === 404) return <Empty title="Audit Not Found"><Link to={projectHref(project.id)}>Return to the Project</Link></Empty>;
+  if (otherProject || (detail.error instanceof RequestError && detail.error.status === 404)) return <Empty title="Audit Not Found"><Link to={projectHref(project.id)}>Return to the Project</Link></Empty>;
   if (!audit) return <div className="project-console"><div className="console-content">{detail.error ? <ErrorNotice error={detail.error}/> : <p className="page-description" role="status">Loading audit…</p>}</div></div>;
   const back = <div className="console-topline"><Link className="back-link" to={projectHref(project.id)}>‹ {project.name}</Link></div>;
+  // A specification edited by a person leaves the audit drafting, with nothing running; it is checked again from its review.
+  const editing = isEditedSpecification(audit, cas.data);
+  const specification = audit.status === 'awaiting_cas_approval' || editing;
   return <div className="project-console">
     <header className="console-header">
       {back}
@@ -37,38 +43,55 @@ export default function AuditPage({ data }: { data: Snapshot }) {
     <div className="console-content">
       {audit.status === 'held' && <HeldView audit={audit} projectId={project.id} cas={cas.data}/>}
       {audit.status === 'interrupted' && <InterruptedView audit={audit} projectId={project.id}/>}
-      {isRunningStatus(audit.status) && <AuditRunning audit={audit} projectId={project.id}/>}
-      {audit.status === 'awaiting_cas_approval' && cas.data && <CasReview audit={audit} cas={cas.data} projectId={project.id} editable/>}
-      {audit.status === 'awaiting_cas_approval' && !cas.data && <ErrorNotice error={cas.error}/>}
-      {(audit.status === 'awaiting_review' || audit.status === 'published' || audit.status === 'incomplete') && <ReportSummary audit={audit}/>}
+      {audit.status === 'incomplete' && <IncompleteView audit={audit} projectId={project.id}/>}
+      {isRunningStatus(audit.status) && !editing && <AuditRunning audit={audit} projectId={project.id}/>}
+      {specification && cas.data && <CasReview audit={audit} cas={cas.data} projectId={project.id} editable/>}
+      {specification && !cas.data && <ErrorNotice error={cas.error}/>}
+      {(audit.status === 'awaiting_review' || audit.status === 'published') && <ReportView audit={audit} projectId={project.id} published={audit.status === 'published'}/>}
     </div>
   </div>;
 }
+
+// The engine's own reason is shown beneath Duke's sentence, as detail only.
+const reasonLine = (audit: AuditDetail) => audit.holdReason ? <small className="claim-meta">{audit.holdReason}</small> : null;
 
 function InterruptedView({ audit, projectId }: { audit: AuditDetail; projectId: string }) {
   const { run } = useAuditActions(audit.id, projectId);
   return <section className="audit-section" aria-labelledby="state-title">
     <h2 id="state-title">Interrupted</h2>
     <p className="audit-status">{statusSentence(audit)}</p>
+    {reasonLine(audit)}
     <div className="section-actions"><button className="button primary" disabled={run.isPending} onClick={() => run.mutate()}>Resume Audit</button></div>
     <ErrorNotice error={run.error}/>
   </section>;
 }
 
-// A hold shows its reason and the one action that fits it. Editing opens the specification inline.
+// The audit ended before it finished: the way forward is a new audit with the scope corrected.
+function IncompleteView({ audit, projectId }: { audit: AuditDetail; projectId: string }) {
+  return <section className="audit-section" aria-labelledby="state-title">
+    <h2 id="state-title">Incomplete</h2>
+    <p className="audit-status">{statusSentence(audit)}</p>
+    {reasonLine(audit)}
+    <div className="section-actions"><Link className="button primary" to={`${projectHref(projectId)}/audits/new`}>Start New Audit</Link></div>
+  </section>;
+}
+
+// A hold shows the one action Hypertrial named for it. Editing opens the specification inline.
 function HeldView({ audit, projectId, cas }: { audit: AuditDetail; projectId: string; cas?: CasView }) {
   const { run } = useAuditActions(audit.id, projectId);
   const [raising, setRaising] = useState(false);
   const [editing, setEditing] = useState(false);
-  const action = holdAction(audit.holdReason);
+  const action = audit.holdAction ?? 'resume';
   return <section className="audit-section" aria-labelledby="state-title">
     <h2 id="state-title">Held</h2>
     <p className="audit-status">{statusSentence(audit)}</p>
+    {reasonLine(audit)}
     <div className="section-actions">
-      {action === 'raise-budget' && <button className="button primary" onClick={() => setRaising(true)}>Raise Budget</button>}
+      {action === 'raise_budget' && <button className="button primary" onClick={() => setRaising(true)}>Raise Budget</button>}
       {action === 'resume' && <button className="button primary" disabled={run.isPending} onClick={() => run.mutate()}>Resume Audit</button>}
-      {action === 'edit-specification' && <button className="button primary" onClick={() => setEditing(true)}>Edit Specification</button>}
-      {action === 'start-new-audit' && <Link className="button primary" to={`${projectHref(projectId)}/audits/new`}>Start New Audit</Link>}
+      {action === 'edit_specification' && <button className="button primary" onClick={() => setEditing(true)}>Edit Specification</button>}
+      {action === 'new_audit' && <Link className="button primary" to={`${projectHref(projectId)}/audits/new`}>Start New Audit</Link>}
+      {action === 'open_settings' && <Link className="button primary" to="/settings">Open Settings</Link>}
     </div>
     <ErrorNotice error={run.error}/>
     {editing && cas && <CasReview audit={audit} cas={cas} projectId={projectId} editable/>}
@@ -115,22 +138,4 @@ function RaiseBudgetDialog({ audit, projectId, close }: { audit: AuditDetail; pr
       </div>
     </form>
   </Dialog>;
-}
-
-// What exists once the specification is approved: the counts from the audit's own record. The report view comes with the report.
-function ReportSummary({ audit }: { audit: AuditDetail }) {
-  const { head, meter, budget, events } = audit;
-  return <section className="audit-section" aria-labelledby="state-title">
-    <h2 id="state-title">Report</h2>
-    <p className="audit-status">{statusSentence(audit)}</p>
-    <dl className="review-scope">
-      <div><dt>Specification</dt><dd>{head.approvedCas ? 'Approved' : head.cas ? 'Drafted' : 'Not drafted'}</dd></div>
-      <div><dt>Obligations</dt><dd>{head.fas ? 'Derived' : 'Not derived'}</dd></div>
-      <div><dt>Report</dt><dd>{head.report ? 'Draft ready' : 'Not drafted'}</dd></div>
-      <div><dt>Spend</dt><dd>{money(meter.spentDollars)} of {money(budget.dollars)}</dd></div>
-      <div><dt>Specification Rounds</dt><dd>{meter.rounds.scl} of {budget.sclRounds}</dd></div>
-      <div><dt>Verification Rounds</dt><dd>{meter.rounds.ivl} of {budget.ivlRounds}</dd></div>
-      <div><dt>Events</dt><dd>{events.length}</dd></div>
-    </dl>
-  </section>;
 }

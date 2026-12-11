@@ -1,51 +1,76 @@
-import { useEffect, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import type { CasView, DecisionPrepared } from '@hypertrial/contracts';
-import { commitDecision, prepareDecision, runAudit, RequestError } from './api';
-import { approvalFailure } from './audit-model';
+import { useEffect, useRef, useState } from 'react';
+import type { AuditDetail, DecisionPrepared } from '@hypertrial/contracts';
+import { commitDecision, prepareDecision, RequestError, runAudit } from './api';
 import { useAuditActions } from './audit-actions';
-import { Dialog, ErrorNotice } from './ui';
+import { Dialog } from './ui';
 
-// Approving the specification in two steps. Step one prepares the exact version and shows it; step two commits that
-// version with a fresh request ID, then starts the next run. A refused commit prepares again, so the next approval names the current version.
-export default function DecisionDialog({ auditId, projectId, cas, close }: { auditId: string; projectId: string; cas: CasView; close: () => void }) {
+// Two steps: prepare the version the person reviewed, then commit that exact version with a fresh request ID. The digest is
+// captured when the dialog opens. Any refusal closes the dialog, refreshes the audit and reports that it changed.
+export default function DecisionDialog({ kind, audit, projectId, digest, close, refused }: {
+  kind: 'cas.approval' | 'review.complete';
+  audit: AuditDetail;
+  projectId: string;
+  digest: string;
+  close: () => void;
+  refused: (message: string) => void;
+}) {
+  const [reviewed] = useState(digest);
   const [prepared, setPrepared] = useState<DecisionPrepared>();
-  const [message, setMessage] = useState<string>();
-  const { refresh } = useAuditActions(auditId, projectId);
+  const submitting = useRef(false);
+  const { refresh } = useAuditActions(audit.id, projectId);
+  const subject = kind === 'cas.approval' ? 'specification' : 'report';
+  const refuse = (message: string) => { close(); void refresh(); refused(message); };
+  const changed = `The ${subject} changed and must be reviewed again.`;
+  const unfinished = `The ${kind === 'cas.approval' ? 'approval' : 'review'} did not finish. Check the ${subject} again before you continue.`;
   const prepare = useMutation({
-    mutationFn: () => prepareDecision(auditId, { kind: 'cas.approval', digest: cas.digest }),
-    onSuccess: value => setPrepared(value),
-    onError: error => { setPrepared(undefined); setMessage(approvalFailure(error instanceof RequestError ? error.status : undefined)); },
+    mutationFn: () => prepareDecision(audit.id, { kind, digest: reviewed }),
+    onSuccess: value => value.summary.digest === reviewed ? setPrepared(value) : refuse(changed),
+    onError: error => refuse(refusalCopy(error, changed, unfinished)),
   });
   const commit = useMutation({
     mutationFn: async (token: string) => {
-      setMessage(undefined);
       await commitDecision({ token, requestId: crypto.randomUUID() });
-      // An approved audit whose next run does not start waits on its page, which offers Resume Audit.
-      await runAudit(auditId).catch(() => undefined);
+      // An approved specification starts its next run here; a run that does not start waits on the page, which offers Resume Audit.
+      if (kind === 'cas.approval') await runAudit(audit.id).catch(() => undefined);
     },
     onSuccess: () => { void refresh(); close(); },
-    onError: error => { setMessage(approvalFailure(error instanceof RequestError ? error.status : undefined)); setPrepared(undefined); prepare.mutate(); },
+    onError: error => refuse(refusalCopy(error, changed, unfinished)),
   });
   useEffect(() => { prepare.mutate(); }, []);
+  const approve = () => {
+    if (!prepared || submitting.current) return;
+    submitting.current = true;
+    commit.mutate(prepared.token);
+  };
   const summary = prepared?.summary;
-  return <Dialog title="Approve Specification" close={close} locked={commit.isPending}>
-    {!summary && !prepare.isError && <p className="dialog-copy" role="status">Preparing the approval…</p>}
+  const cas = summary && 'version' in summary ? summary : undefined;
+  const scope = audit.scope ? (audit.scope.paths.length ? audit.scope.paths.join(', ') : 'Whole repository') : undefined;
+  return <Dialog title={kind === 'cas.approval' ? 'Approve Specification' : 'Complete Review'} close={close} locked={commit.isPending || prepare.isPending}>
+    {!summary && <p className="dialog-copy" role="status">Preparing…</p>}
     {summary && <>
-      <p className="dialog-copy">You are approving exactly this version.</p>
+      <p className="dialog-copy">{kind === 'cas.approval' ? 'You are approving exactly this version.' : 'You are completing review of exactly this report.'}</p>
       <dl className="review-scope">
-        <div><dt>Version</dt><dd>{summary.version}</dd></div>
-        <div><dt>Version Fingerprint</dt><dd className="fingerprint"><code>{summary.digest}</code></dd></div>
-        <div><dt>Claims</dt><dd>{summary.claims}</dd></div>
-        <div><dt>Held Items</dt><dd>{summary.heldItems}</dd></div>
-        <div><dt>Coverage</dt><dd>{summary.coverage.mapped} mapped · {summary.coverage.unresolved} unresolved · {summary.coverage.outOfScope} out of scope</dd></div>
+        {cas && <>
+          <div><dt>Version</dt><dd>{cas.version}</dd></div>
+          <div><dt>Version Fingerprint</dt><dd className="fingerprint"><code>{cas.digest}</code></dd></div>
+          <div><dt>Claims</dt><dd>{cas.claims}</dd></div>
+          <div><dt>Held Items</dt><dd>{cas.heldItems}</dd></div>
+          <div><dt>Coverage</dt><dd>{cas.coverage.mapped} mapped · {cas.coverage.unresolved} unresolved · {cas.coverage.outOfScope} out of scope</dd></div>
+        </>}
+        {!cas && <div><dt>Report Fingerprint</dt><dd className="fingerprint"><code>{summary.digest}</code></dd></div>}
+        <div><dt>Revision</dt><dd><code>{audit.revision.slice(0, 7)}</code></dd></div>
+        {scope && <div><dt>Scope</dt><dd>{scope}</dd></div>}
       </dl>
     </>}
-    <ErrorNotice error={message}/>
-    {prepare.isError && !summary && <div className="section-actions"><button className="button secondary" onClick={() => prepare.mutate()}>Try Again</button></div>}
     <div className="dialog-actions">
       <button className="button secondary" onClick={close} disabled={commit.isPending}>Cancel</button>
-      {summary && <button className="button primary" data-autofocus disabled={commit.isPending} onClick={() => commit.mutate(prepared!.token)}>Approve Specification</button>}
+      {summary && <button className="button primary" data-autofocus disabled={commit.isPending} onClick={approve}>{kind === 'cas.approval' ? 'Approve Specification' : 'Mark Review Complete'}</button>}
     </div>
   </Dialog>;
+}
+
+// A refusal from Hypertrial is a 4xx; anything else may have reached it, so the person is told to check before going on.
+function refusalCopy(error: unknown, changed: string, unfinished: string) {
+  return error instanceof RequestError && error.status >= 400 && error.status < 500 ? changed : unfinished;
 }

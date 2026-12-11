@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { auditHoldActions } from './constants.js';
+
+export { auditHoldActions, auditHoldSentences, defaultAuditBudget, type AuditHoldAction } from './constants.js';
 
 // Duke's API shapes and the Hypertrial bridge results Duke reads. Bridge results are checked here as Hypertrial returns them.
 export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string }
@@ -61,6 +64,8 @@ const auditSummarySchema = z.object({
   revision: commitIdSchema,
   status: auditStatusSchema,
   holdReason: z.string().min(1).nullable(),
+  // Absent until Hypertrial names the action; Duke then treats a held audit as resumable.
+  holdAction: z.enum(auditHoldActions).optional(),
   model: z.string().min(1),
   created: z.string().min(1),
   spentDollars: z.number().nonnegative(),
@@ -77,6 +82,10 @@ const meterWireSchema = z.object({
 const auditEventSchema = z.object({ at: z.string().min(1), kind: z.string().min(1), record: z.union([sha256Schema, z.literal('')]), note: z.string() }).strict();
 const auditDetailSchema = auditSummarySchema.extend({
   head: z.object({ audit: sha256Schema, cas: sha256Schema.nullable(), fas: sha256Schema.nullable(), report: sha256Schema.nullable(), approvedCas: sha256Schema.nullable() }).strict(),
+  // Optional until Hypertrial returns it. The scope is the paths the audit covers; an empty list is the whole repository.
+  scope: z.object({ paths: z.array(z.string().min(1)), note: z.string() }).strict().optional(),
+  // Optional until Hypertrial returns it; htmlPath is set once the published report is exported.
+  report: z.object({ digest: sha256Schema, state: z.enum(['draft', 'published']), htmlPath: z.string().min(1).optional() }).strict().nullable().optional(),
   budget: budgetWireSchema,
   meter: meterWireSchema,
   events: z.array(auditEventSchema),
@@ -108,23 +117,25 @@ const casViewSchema = z.object({
   held: z.array(z.object({ question: z.string().min(1), affectedClaimIds: z.array(z.string()), resolution: z.string().min(1).nullable() }).strict()),
   merges: z.record(z.string(), z.array(z.string())),
 }).strict();
+const casDecisionSummarySchema = z.object({
+  version: z.number().int().positive(),
+  digest: sha256Schema,
+  claims: z.number().int().nonnegative(),
+  heldItems: z.number().int().nonnegative(),
+  coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
+}).strict();
+// A report decision names only the digest of the report it completes.
+const reportDecisionSummarySchema = z.object({ digest: sha256Schema }).strict();
 const decisionPreparedSchema = z.object({
   token: z.string().min(1),
   expiresAt: z.string().min(1),
-  summary: z.object({
-    version: z.number().int().positive(),
-    digest: sha256Schema,
-    claims: z.number().int().nonnegative(),
-    heldItems: z.number().int().nonnegative(),
-    coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
-  }).strict(),
+  summary: z.union([casDecisionSummarySchema, reportDecisionSummarySchema]),
 }).strict();
 
 // Audit requests. Duke checks shape and bounds at the edge; Hypertrial validates the rest.
 export const digestSchema = sha256Schema;
 export const auditIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 // The defaults for a new audit's budget. The server applies them; the UI shows them.
-export const defaultAuditBudget = { dollars: 10, wallClockSeconds: 3600, sclRounds: 6, ivlRounds: 6 };
 const budgetInputSchema = z.object({ dollars: z.number().positive().optional(), wallClockSeconds: z.number().positive().optional(), sclRounds: z.number().int().min(1).optional(), ivlRounds: z.number().int().min(1).optional() }).strict();
 export const createAuditSchema = z.object({
   revision: commitIdSchema,
@@ -134,7 +145,7 @@ export const createAuditSchema = z.object({
   priorAuditId: auditIdSchema.optional(),
 }).strict();
 export const casEditSchema = z.object({ baseDigest: sha256Schema, edits: z.array(z.record(z.string(), z.unknown())).min(1) }).strict();
-export const prepareDecisionSchema = z.object({ kind: z.literal('cas.approval'), digest: sha256Schema }).strict();
+export const prepareDecisionSchema = z.object({ kind: z.enum(['cas.approval', 'review.complete']), digest: sha256Schema }).strict();
 export const commitDecisionSchema = z.object({ token: z.string().min(1).max(256), requestId: z.string().min(1).max(128) }).strict();
 export const inventoryQuerySchema = z.object({ offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(1000).default(100) }).strict();
 export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).strict();

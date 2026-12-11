@@ -1,34 +1,37 @@
 import type { CasView } from '@hypertrial/contracts';
 import { describe, expect, it } from 'vitest';
-import { approvalFailure, canApprove, claimRows, coverageEdit, coverageGroups, eventSentence, holdAction, nextClaimId, parseBudget, parseScope, parseSources, removeClaimEdit, resolveHeldEdit, statusSentence, updateClaimEdit, type Claim } from './audit-model';
+import { canApprove, claimRows, coverageEdit, coverageGroups, descendantIds, editFailure, eventSentence, isEditedSpecification, nextClaimId, parseBudget, parseScope, parseSources, removeClaimEdit, resolveHeldEdit, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
   id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [],
 });
 
 describe('statusSentence', () => {
-  it('says one plain sentence for each state, and the hold reason for a hold', () => {
-    expect(statusSentence({ status: 'awaiting_cas_approval', holdReason: null })).toBe('The specification is ready for your approval.');
-    expect(statusSentence({ status: 'awaiting_review', holdReason: null })).toBe('The draft report is ready for your review.');
-    expect(statusSentence({ status: 'interrupted', holdReason: null })).toBe('The audit was interrupted. Resume it to continue.');
-    expect(statusSentence({ status: 'held', holdReason: 'This step is not built yet' })).toBe('This step is not built yet.');
-    expect(statusSentence({ status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent.' })).toBe('Dollar budget reached: $5.00 of $5.00 spent.');
+  it('says one plain sentence for each state, and the hold sentence for the hold action', () => {
+    expect(statusSentence({ status: 'awaiting_cas_approval' })).toBe('The specification is ready for your approval.');
+    expect(statusSentence({ status: 'awaiting_review' })).toBe('The draft report is ready for your review.');
+    expect(statusSentence({ status: 'published' })).toBe('This report is published.');
+    expect(statusSentence({ status: 'interrupted' })).toBe('The audit was interrupted. Resume it to continue.');
+    expect(statusSentence({ status: 'held', holdAction: 'raise_budget' })).toBe('The audit reached a limit in its budget. Raise the budget to continue.');
+    expect(statusSentence({ status: 'held', holdAction: 'edit_specification' })).toBe('The audit needs a change to the specification before it can continue. Edit the specification.');
+  });
+  it('resumes a hold that carries no action, since Hypertrial has not named one', () => {
+    expect(statusSentence({ status: 'held' })).toBe('The audit stopped before it finished. Resume it to continue.');
+  });
+  it('labels each status in title case, for headings', () => {
+    expect(statusLabels.drafting_cas).toBe('Drafting Specification');
+    expect(statusLabels.awaiting_review).toBe('Awaiting Review');
   });
 });
 
-describe('holdAction', () => {
-  it('raises the budget for a dollar, time, or round cap', () => {
-    expect(holdAction('Dollar budget reached: $5.00 of $5.00 spent')).toBe('raise-budget');
-    expect(holdAction('Wall-clock budget reached: 3601 of 3600 seconds used')).toBe('raise-budget');
-    expect(holdAction('SCL round cap reached: 3 rounds used')).toBe('raise-budget');
-  });
-  it('edits the specification when the engine says editing is the way forward', () => {
-    expect(holdAction('The proposed CAS amendment did not qualify: it changes no claim. Editing the CAS is the way forward: resuming would replay this same judgment.')).toBe('edit-specification');
-  });
-  it('starts a new audit for a scope the revision does not contain, and resumes otherwise', () => {
-    expect(holdAction('Scope path is not in the pinned revision: docs/')).toBe('start-new-audit');
-    expect(holdAction('Run stopped before it finished (process 42 is gone)')).toBe('resume');
-    expect(holdAction(null)).toBe('resume');
+describe('edited specification', () => {
+  const cas = { qualification: { status: 'unqualified', notes: '' } } as unknown as CasView;
+  it('is a drafting audit with no live run that has a specification', () => {
+    expect(isEditedSpecification({ status: 'drafting_cas', meter: { running: null } } as never, cas)).toBe(true);
+    expect(isEditedSpecification({ status: 'drafting_cas', meter: { running: { pid: 1, since: 'x' } } } as never, cas)).toBe(false);
+    expect(isEditedSpecification({ status: 'drafting_cas', meter: { running: null } } as never, undefined)).toBe(false);
+    expect(isEditedSpecification({ status: 'awaiting_cas_approval', meter: { running: null } } as never, cas)).toBe(false);
+    expect(isEditedSpecification({ status: 'drafting_cas', meter: { running: null } } as never, { ...cas, qualification: { status: 'qualified', notes: '' } } as unknown as CasView)).toBe(true);
   });
 });
 
@@ -37,7 +40,7 @@ describe('eventSentence', () => {
     expect(eventSentence({ kind: 'created', note: '' })).toBe('Audit created.');
     expect(eventSentence({ kind: 'step', note: 'drafting_cas -> awaiting_cas_approval' })).toBe('Moved from drafting specification to awaiting approval.');
     expect(eventSentence({ kind: 'step', note: 'drafting_cas -> drafting_cas' })).toBeNull();
-    expect(eventSentence({ kind: 'held', note: 'This step is not built yet' })).toBe('The audit was held. This step is not built yet.');
+    expect(eventSentence({ kind: 'held', note: 'This step is not built yet' })).toBe('The audit was held.');
     expect(eventSentence({ kind: 'cas.edit', note: 'CAS version 2' })).toBe('Specification changed to version 2.');
     expect(eventSentence({ kind: 'approved', note: '' })).toBe('Specification approved.');
     expect(eventSentence({ kind: 'journal.torn', note: '' })).toBe('A torn journal line was ignored.');
@@ -110,10 +113,19 @@ describe('approval', () => {
     expect(canApprove({ status: 'held' }, cas)).toBe(false);
     expect(canApprove({ status: 'awaiting_cas_approval' }, undefined)).toBe(false);
   });
-  it('says one way forward for each refusal', () => {
-    expect(approvalFailure(409)).toMatch(/Check the specification again/);
-    expect(approvalFailure(400)).toMatch(/expired\. Try again/);
-    expect(approvalFailure(500)).toMatch(/Try again\.$/);
+  it('says what changed when an edit is refused against an old version, without engine text', () => {
+    expect(editFailure(409)).toBe('This specification changed and was reloaded. Review it, then edit again.');
+    expect(editFailure(400)).toBe('The edit did not save. Check the entries and try again.');
+  });
+});
+
+describe('descendantIds', () => {
+  it('returns a claim and every claim beneath it, but not its siblings', () => {
+    const tree = [
+      { id: 'c1', parent: null }, { id: 'c2', parent: 'c1' }, { id: 'c3', parent: 'c2' }, { id: 'c4', parent: null }, { id: 'c5', parent: 'c4' },
+    ] as Claim[];
+    expect([...descendantIds(tree, 'c1')].sort()).toEqual(['c1', 'c2', 'c3']);
+    expect([...descendantIds(tree, 'c3')]).toEqual(['c3']);
   });
 });
 

@@ -31,7 +31,7 @@ export function casView(overrides: Record<string, unknown> = {}) {
 
 export function detail(overrides: Record<string, unknown> = {}) {
   return {
-    id: auditId, repo: project.path, revision: head, status: 'drafting_cas', holdReason: null,
+    id: auditId, repo: project.path, revision: head, status: 'drafting_cas', holdReason: null, scope: { paths: [], note: '' },
     model: 'claude-haiku-5-5', created: '2026-12-11T12:00:00+00:00', spentDollars: 0,
     head: { audit: digest('4'), cas: null, fas: null, report: null, approvedCas: null },
     budget: { ...defaultBudget },
@@ -43,12 +43,55 @@ export function detail(overrides: Record<string, unknown> = {}) {
 
 type Json = Record<string, any>;
 
+// Records of one published-style report: a finding that contradicts an obligation, a trace run that failed at its second step,
+// and a gap. Digests are 64 hex characters; each named role has its own fixed digest so the specs can refer to them.
+export const reportDigest = digest('5');
+export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<string, Json> {
+  const records = new Map<string, Json>();
+  const obligations = [digest('7'), digest('8')];
+  records.set(digest('6'), { version: 1, cas: digest('1'), obligations, merges: {}, versions: {}, qualification: { status: 'qualified', notes: '' }, depends: [digest('1'), ...obligations] });
+  records.set(obligations[0], { id: 'o1', version: 1, statement: 'Dequeue returns the oldest entry.', claim_ids: ['c1'], assumptions: [], cornerstone: true, evidence: 'behavioral', qualification: { status: 'qualified', notes: '' }, depends: [] });
+  records.set(obligations[1], { id: 'o2', version: 1, statement: 'The model keeps arrival order.', claim_ids: ['c2'], assumptions: [], cornerstone: false, evidence: 'proof', qualification: { status: 'qualified', notes: '' }, depends: [] });
+  records.set(digest('c'), {
+    id: 'k1', kind: 'trace', obligations: ['o1@1'], controls: { known_good: [], known_bad: [] }, coverage: 'src/queue.py', qualification: { status: 'qualified', notes: '' }, depends: [obligations[0]],
+    body: { entry_point: 'Queue', initial_state: {}, preconditions: [], steps: [
+      { op: 'construct', id: 's1', target: 'Queue', args: [], expect: { observation: 'e1', obligations: ['o1@1'], outcome: { kind: 'returns', value: null } } },
+      { op: 'call', id: 's2', receiver: 's1', method: 'dequeue', args: [], expect: { observation: 'e2', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'a' } } },
+      { op: 'call', id: 's3', receiver: 's1', method: 'dequeue', args: [], expect: { observation: 'e3', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'c' } } },
+    ] },
+  });
+  records.set(digest('d'), {
+    check: digest('c'), revision: head, image: 'python:3.12', tool: { package_version: '0.1.3', package_digest: digest('9') }, entry_point: 'Queue', outcome: 'failed',
+    observations: [
+      { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
+      { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'b' }, matched: false },
+    ],
+    unattempted: ['s3'], limits: [], proof: null, depends: [digest('c')],
+  });
+  records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: [digest('d')], reproduction: digest('d'), cited: [], critiques: [], depends: [digest('d')] });
+  records.set(digest('f'), { ref: 'o2@1', label: 'unattempted', reason: 'No trace reaches this model yet.', depends: [] });
+  records.set(reportDigest, {
+    audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), summary: 'Draft.',
+    results: [
+      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [digest('d')] },
+      { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', coverage: 'src/model.py', limits: 'Model only.', applicability: 'model', fresh: false, replay: [] },
+    ],
+    findings: bug ? [digest('e')] : [], gaps: [digest('f')], state: 'draft', frozen_digest: null,
+    depends: [],
+  });
+  return records;
+}
+
 export class FakeAudits {
   readonly audits = new Map<string, Json>();
   readonly casViews = new Map<string, Json>();
+  readonly records = new Map<string, Json>();
   readonly requests: { method: string; path: string; body?: Json }[] = [];
   needs: unknown[] = [];
   private created = 0;
+  private issued = 0;
+  // A decision token is single use and names the digest it was prepared for.
+  private readonly tokens = new Map<string, { auditId: string; kind: string; digest: string; used: boolean }>();
   constructor(private readonly page: Page) {}
 
   // Serves every /api/v1 route the audit screens use. Requests are recorded for the spec to assert on.
@@ -67,6 +110,11 @@ export class FakeAudits {
     const audit = this.audits.get(auditId)!;
     Object.assign(audit, { status, ...extra });
     audit.meter.running = null;
+  }
+
+  // Another edit lands after the reviewer opened a dialog: the head moves on, as the engine moves it on every edit.
+  reviseSpecification() {
+    this.revise(auditId, []);
   }
 
   private async handle(route: Route) {
@@ -96,16 +144,24 @@ export class FakeAudits {
       const audit = this.audits.get(id);
       if (!audit) return reply({ error: 'Unknown audit' }, 404);
       if (!action && method === 'GET') return reply(audit);
+      if (action?.startsWith('records/') && method === 'GET') {
+        const record = this.records.get(action.slice('records/'.length));
+        return record ? reply(record) : reply({ error: 'Unknown record' }, 404);
+      }
       if (action === 'run') {
-        if (audit.status === 'held') { audit.status = audit.meter.resumeFrom ?? 'drafting_cas'; audit.holdReason = null; }
+        if (audit.status === 'held') { audit.status = audit.meter.resumeFrom ?? 'drafting_cas'; audit.holdReason = null; delete audit.holdAction; }
         if (audit.status === 'interrupted') audit.status = 'drafting_cas';
         const cas = this.casViews.get(id);
-        if (audit.status === 'awaiting_cas_approval' && cas && cas.qualification.status !== 'qualified') cas.qualification = { status: 'qualified', notes: '' };
+        // Checking a specification qualifies it and asks for approval, as the engine does when its check passes.
+        if ((audit.status === 'awaiting_cas_approval' || audit.status === 'drafting_cas') && cas && cas.qualification.status !== 'qualified') {
+          cas.qualification = { status: 'qualified', notes: '' };
+          audit.status = 'awaiting_cas_approval';
+        }
         audit.meter.running = { pid: 4242, since: '2026-12-11T12:00:01+00:00' };
         return reply({ operationId: `run-${id}` }, 202);
       }
       if (action === 'cancel') {
-        Object.assign(audit, { status: 'held', holdReason: 'Cancelled by the user' });
+        Object.assign(audit, { status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume' });
         audit.meter.resumeFrom = 'drafting_cas';
         audit.meter.running = null;
         return reply({ ...audit, cancelRequested: true });
@@ -117,31 +173,60 @@ export class FakeAudits {
       }
       if (action === 'cas/edits') return this.edit(id, body!, reply);
       if (action === 'decisions') {
+        const head = this.headDigest(audit, body?.kind);
+        if (head === undefined) return reply({ error: 'There is nothing to decide yet.' }, 409);
+        if (body?.digest !== head) return reply({ error: 'This specification changed. Reload it and review it again.' }, 409);
+        const token = `token-${++this.issued}`;
+        this.tokens.set(token, { auditId: id, kind: body!.kind, digest: head, used: false });
+        if (body?.kind === 'review.complete') return reply({ token, expiresAt: '2026-12-11T12:05:00+00:00', summary: { digest: head } });
         const cas = this.casViews.get(id)!;
-        if (body?.digest !== cas.digest) return reply({ error: 'This version is not the current specification.' }, 409);
         return reply({
-          token: 'token-1', expiresAt: '2026-12-11T12:05:00+00:00',
+          token, expiresAt: '2026-12-11T12:05:00+00:00',
           summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.length, coverage: countCoverage(cas) },
         });
       }
     }
-    if (path === '/decisions/commit') {
-      if (body?.token !== 'token-1') return reply({ error: 'The approval expired.' }, 400);
-      const audit = [...this.audits.values()].find(item => item.status === 'awaiting_cas_approval')!;
-      const cas = this.casViews.get(audit.id)!;
-      cas.approved = true;
-      audit.head.approvedCas = cas.digest;
-      audit.status = 'deriving_fas';
+    if (path === '/decisions/commit') return this.commit(body!, reply);
+    return reply({ error: 'Unexpected request' }, 400);
+  }
+
+  // The engine checks a token before it applies it: it must exist and be unused (400), and its digest must still be the head (409).
+  private commit(body: Json, reply: (value: unknown, status?: number) => Promise<void>) {
+    const token = this.tokens.get(body.token);
+    if (!token || token.used) return reply({ error: 'Duke could not accept that request. Check the entries and try again.' }, 400);
+    const audit = this.audits.get(token.auditId)!;
+    if (this.headDigest(audit, token.kind) !== token.digest) return reply({ error: 'This specification changed. Reload it and review it again.' }, 409);
+    token.used = true;
+    if (token.kind === 'review.complete') {
+      audit.status = 'published';
+      audit.report = { digest: token.digest, state: 'published', htmlPath: '/Volumes/Reports/audit-e2e-1.html' };
       return reply(audit);
     }
-    return reply({ error: 'Unexpected request' }, 400);
+    const cas = this.casViews.get(audit.id)!;
+    cas.approved = true;
+    audit.head.approvedCas = cas.digest;
+    audit.status = 'deriving_fas';
+    return reply(audit);
+  }
+
+  private headDigest(audit: Json, kind: string | undefined): string | undefined {
+    if (kind === 'review.complete') return audit.report?.digest ?? audit.head.report ?? undefined;
+    return this.casViews.get(audit.id)?.digest;
   }
 
   // Applies the edits to the specification, moves it to a new version, and asks for a check, as the engine does.
   private edit(id: string, body: Json, reply: (value: unknown, status?: number) => Promise<void>) {
     const cas = this.casViews.get(id)!;
-    if (body.baseDigest !== cas.digest) return reply({ error: 'The specification changed. Reload it and edit again.' }, 409);
-    for (const edit of body.edits as Json[]) {
+    if (body.baseDigest !== cas.digest) return reply({ error: 'This specification changed. Reload it and review it again.' }, 409);
+    this.revise(id, body.edits as Json[]);
+    return reply(this.casViews.get(id));
+  }
+
+  // A specification change: the edits apply, the version moves on, and the run stops in drafting until it is checked again.
+  private revise(id: string, edits: Json[]) {
+    const cas = this.casViews.get(id)!;
+    const audit = this.audits.get(id)!;
+    for (const edit of edits) {
       if (edit.op === 'update_claim') cas.claims = cas.claims.map((claim: Json) => (claim.id === edit.claim.id ? edit.claim : claim));
       if (edit.op === 'add_claim') cas.claims = [...cas.claims, edit.claim];
       if (edit.op === 'remove_claim') cas.claims = cas.claims.filter((claim: Json) => claim.id !== edit.id);
@@ -151,7 +236,12 @@ export class FakeAudits {
     cas.version += 1;
     cas.digest = digest(String(cas.version + 1));
     cas.qualification = { status: 'unqualified', notes: '' };
-    return reply(cas);
+    audit.head.cas = cas.digest;
+    audit.status = 'drafting_cas';
+    audit.holdReason = null;
+    delete audit.holdAction;
+    audit.meter.running = null;
+    audit.events = [...audit.events, { at: '2026-12-11T12:30:00Z', kind: 'cas.edit', record: cas.digest, note: `CAS version ${cas.version}` }];
   }
 }
 

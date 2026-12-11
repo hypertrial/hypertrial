@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { defaultAuditBudget, type Project, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
+import { defaultAuditBudget } from '@hypertrial/contracts/constants';
+import type { Project, Snapshot, SystemStatus } from '@hypertrial/contracts';
 import { createAudit, getRepoRefs, request, runAudit } from './api';
 import { parseBudget, parseScope } from './audit-model';
 import { projectHref } from './ProjectPanel';
@@ -35,6 +36,8 @@ function AuditSetupForm({ project }: { project: Project }) {
   const [budget, setBudget] = useState(() => Object.fromEntries(budgetFields.map(([key]) => [key, String(defaultAuditBudget[key])])) as Record<(typeof budgetFields)[number][0], string>);
   const chosenRevision = revision ?? refs.data?.head ?? '';
   const chosenModel = model ?? models.find(item => item.id === 'claude-haiku-5-5')?.id ?? models[0]?.id ?? '';
+  // A second submit before the first settles would create a second audit, so the form refuses it.
+  const submitting = useRef(false);
   const start = useMutation({
     mutationFn: async () => {
       const scope = parseScope(scopeText);
@@ -58,7 +61,12 @@ function AuditSetupForm({ project }: { project: Project }) {
       <h1>Start Audit</h1>
     </header>
     <div className="console-content">
-      <form className="audit-form" onSubmit={event => { event.preventDefault(); start.mutate(); }}>
+      <form className="audit-form" onSubmit={event => {
+        event.preventDefault();
+        if (submitting.current) return;
+        submitting.current = true;
+        start.mutate(undefined, { onError: () => { submitting.current = false; } });
+      }}>
         <section className="audit-section" aria-labelledby="scope-title">
           <h2 id="scope-title">Revision & Scope</h2>
           <ErrorNotice error={refs.error}/>

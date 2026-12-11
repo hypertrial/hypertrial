@@ -115,18 +115,38 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('maps Hypertrial refusals to statuses and keeps internal text out of the response', async () => {
+  it('maps Hypertrial refusals to statuses; conflict and not_found keep their wording, other refusals get Duke copy', async () => {
     const { server, req, call } = setup();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const { cookie, csrf } = await login(server, req);
       const message = 'Hypertrial failed in /Users/someone/secret';
-      for (const [code, status] of [['conflict', 409], ['invalid_request', 400], ['not_found', 404], ['unsupported', 400], ['internal', 500]] as const) {
+      const cases = [
+        ['conflict', 409, message],
+        ['not_found', 404, message],
+        ['stale', 409, 'This specification changed. Reload it and review it again.'],
+        ['invalid_request', 400, 'Duke could not accept that request. Check the entries and try again.'],
+        ['unsupported', 400, 'Hypertrial cannot do that yet.'],
+        ['internal', 500, 'The local operation failed.'],
+      ] as const;
+      for (const [code, status, error] of cases) {
         call.mockRejectedValueOnce(new CoreError(message, code));
         const response = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: '{}' });
         expect(response.status).toBe(status);
-        expect((await response.json() as { error: string }).error).toBe(status === 500 ? 'The local operation failed.' : message);
+        expect((await response.json() as { error: string }).error).toBe(error);
       }
+    } finally { server.close(); }
+  });
+
+  it('answers a stale decision refusal from the core with 409 and the reload sentence', async () => {
+    const { server, req, call } = setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { cookie, csrf } = await login(server, req);
+      call.mockRejectedValueOnce(new CoreError('The specification moved to version 3.', 'stale'));
+      const response = await req('/api/v1/decisions/commit', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'token-1', requestId: 'request-1' }) });
+      expect(response.status).toBe(409);
+      expect((await response.json() as { error: string }).error).toBe('This specification changed. Reload it and review it again.');
     } finally { server.close(); }
   });
 

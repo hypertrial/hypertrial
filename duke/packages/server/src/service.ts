@@ -2,8 +2,8 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { defaultAuditBudget, validateBridgeResult, type ApiKeyStatus, type AuditBudget, type AuditDetail, type AuditEvent, type AuditSummary, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type NeedsList, type OperationReceipt, type PrepareDecisionInput, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
-import { CoreBridge, CoreError } from './bridge.js';
+import { defaultAuditBudget, validateBridgeResult, type ApiKeyStatus, type AuditBudget, type AuditDetail, type AuditStatus, type AuditEvent, type AuditSummary, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type NeedsList, type OperationReceipt, type PrepareDecisionInput, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
+import { CoreBridge, CoreError, CoreNotSent } from './bridge.js';
 import { inspectRepository, RepositoryError } from './git.js';
 import { deriveNeeds } from './needs.js';
 
@@ -11,6 +11,8 @@ const now = () => new Date().toISOString();
 const runnerReadiness: Record<RunnerStatus['state'], ReadinessCheck['status']> = { running: 'ready', stopped: 'missing', missing: 'missing', drift: 'error', error: 'error' };
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
 const auditBusy = () => new ServiceError('Another audit is already running. Wait for it to finish.', 409);
+// Failed reads are retried this many times, then tracking ends, so a run Hypertrial no longer answers does not hold the reservation forever.
+const MAX_FOLLOW_FAILURES = 10;
 export interface ServiceOptions { dataDir: string; coreBin: string; bridge?: CoreBridge }
 
 // Duke stores its own records (projects, settings) in one SQLite table. Hypertrial owns every runner fact.
@@ -123,8 +125,8 @@ export class DukeService {
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.
-  // A failed read backs off (capped at 30 s) and keeps following, since the bridge may be restarting.
-  private followOperation(operationId: string, status = '', delay = 1000) {
+  // A refusal ends following. Another failure may be a restart: it backs off (capped at 30 s) and is retried up to MAX_FOLLOW_FAILURES.
+  private followOperation(operationId: string, status = '', delay = 1000, failures = 0) {
     if (this.closed || this.polling.has(operationId)) return;
     const timer = setTimeout(async () => {
       this.polling.delete(operationId);
@@ -134,8 +136,10 @@ export class DukeService {
         if (receipt.status !== status) this.changed();
         if (['running', 'cancel_requested'].includes(receipt.status)) this.followOperation(operationId, receipt.status);
         else { this.systemCache = undefined; this.changed(); }
-      } catch {
-        if (!this.closed) { this.systemCache = undefined; this.changed(); this.followOperation(operationId, status, Math.min(delay * 2, 30000)); }
+      } catch (error) {
+        if (this.closed) return;
+        this.systemCache = undefined; this.changed();
+        if (!(error instanceof CoreError) && failures + 1 < MAX_FOLLOW_FAILURES) this.followOperation(operationId, status, Math.min(delay * 2, 30000), failures + 1);
       }
     }, delay);
     this.polling.set(operationId, timer);
@@ -163,12 +167,20 @@ export class DukeService {
     try {
       started = await this.bridge.call('audit.run', { operationId, auditId });
     } catch (error) {
-      this.auditRun = undefined;
-      if (error instanceof CoreError && error.code === 'conflict') throw auditBusy();
+      // A refusal is definite. A conflict names the run that holds the core, so Duke follows that run and stays busy until it ends.
+      if (error instanceof CoreError) {
+        if (error.code === 'conflict' && error.operationId) { this.auditRun = { auditId, operationId: error.operationId }; this.followAudit(auditId, error.operationId, 0, { key: '' }); }
+        else this.auditRun = undefined;
+        if (error.code === 'conflict') throw auditBusy();
+        throw error;
+      }
+      if (error instanceof CoreNotSent) { this.auditRun = undefined; throw error; }
+      // A lost reply may still have started the run, so the reservation stays and the operation is followed.
+      this.followAudit(auditId, operationId, 0, { key: '' });
       throw error;
     }
     if (started.operationId !== operationId) { this.auditRun = undefined; throw new Error('Operation identity changed.'); }
-    this.followAudit(auditId, operationId, 0, '');
+    this.followAudit(auditId, operationId, 0, { key: '' });
     return started;
   }
   async cancelAudit(auditId: string) { const audit = await this.bridge.call('audit.cancel', { auditId }); this.changed(); return audit; }
@@ -183,7 +195,8 @@ export class DukeService {
   subscribeAudit(listener: (event: AuditEvent) => void) { this.auditListeners.add(listener); return () => this.auditListeners.delete(listener); }
   private publishAudit(event: AuditEvent) { for (const listener of this.auditListeners) listener(event); this.changed(); }
   // Polls every two seconds while the run is live. A status or meter change is published, and so is the end of the run.
-  private followAudit(auditId: string, operationId: string, wait: number, last: string) {
+  // A refusal means Hypertrial no longer knows the run. Any other failure may be a restart, so it is retried with backoff; after MAX_FOLLOW_FAILURES tracking ends and listeners refetch.
+  private followAudit(auditId: string, operationId: string, wait: number, last: { key: string; status?: AuditStatus }, failures = 0) {
     if (this.closed) return;
     this.auditTimer = setTimeout(async () => {
       this.auditTimer = undefined;
@@ -193,14 +206,17 @@ export class DukeService {
         const audit = await this.audit(auditId);
         const key = JSON.stringify([audit.status, audit.meter]);
         const live = receipt.status === 'running' || receipt.status === 'cancel_requested';
-        if (key !== last || !live) this.publishAudit({ auditId, status: audit.status });
-        if (live) this.followAudit(auditId, operationId, 2000, key);
+        if (key !== last.key || !live) this.publishAudit({ auditId, status: audit.status });
+        if (live) this.followAudit(auditId, operationId, 2000, { key, status: audit.status });
         else this.endAuditRun(operationId);
       } catch (error) {
         if (this.closed) return;
-        // A refusal means Hypertrial no longer knows the run. Any other failure may be a restart, so the run is followed again with backoff.
-        if (error instanceof CoreError) this.endAuditRun(operationId);
-        else this.followAudit(auditId, operationId, Math.min(Math.max(wait * 2, 1000), 30000), last);
+        if (error instanceof CoreError) { this.endAuditRun(operationId); return; }
+        if (failures + 1 < MAX_FOLLOW_FAILURES) { this.followAudit(auditId, operationId, Math.min(Math.max(wait * 2, 1000), 30000), last, failures + 1); return; }
+        // The last status Duke read is published; a run never read is reported as interrupted.
+        const audit = await this.audit(auditId).catch(() => undefined);
+        this.endAuditRun(operationId);
+        this.publishAudit({ auditId, status: audit?.status ?? last.status ?? 'interrupted' });
       }
     }, wait);
   }
@@ -218,8 +234,13 @@ export class DukeService {
     const readiness = await this.readinessChecks();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     const projects = this.all<Project>('project');
-    // Audits are Hypertrial's, so they are read only while the bridge is connected; a failed read fails the inbox, as a failed snapshot does.
-    const audits = projects.length && readiness.find(check => check.id === 'core')?.status === 'ready' ? (await this.bridge.call('audit.list') as { audits: AuditSummary[] }).audits : [];
+    // Audits are Hypertrial's, so they are read only while the bridge is connected.
+    // A failed read leaves the audit items out and keeps the setup items, which do not depend on audits.
+    let audits: AuditSummary[] = [];
+    if (projects.length && readiness.find(check => check.id === 'core')?.status === 'ready') {
+      try { audits = (await this.bridge.call('audit.list') as { audits: AuditSummary[] }).audits; }
+      catch (error) { console.error(error); }
+    }
     return deriveNeeds({ projects, readiness, audits });
   }
   // Settings' checks. The runner reads its last known status and refreshes it in the background; a first read waits briefly at most.
@@ -233,12 +254,12 @@ export class DukeService {
     const claude: ReadinessCheck = status
       ? { id: 'claude', label: 'Claude API Key', status: status.claude.ready ? 'ready' : 'missing', detail: status.claude.detail }
       : { id: 'claude', label: 'Claude API Key', status: 'unknown', detail: 'Claude API key status is unavailable.' };
-    return [{ id: 'core', label: 'Hypertrial Bridge', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner, claude];
+    return [{ id: 'core', label: 'Hypertrial Connection', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner, claude];
   }
   // Initializes the bridge; a failure is the Hypertrial check's detail, not an error.
   private async coreBridge(): Promise<{ ready: boolean; detail: string }> {
-    try { await this.bridge.call('initialize'); return { ready: true, detail: 'Paired Hypertrial bridge connected.' }; }
-    catch (error) { console.error(error); return { ready: false, detail: 'Duke could not connect to the paired Hypertrial bridge.' }; }
+    try { await this.bridge.call('initialize'); return { ready: true, detail: 'Connected to Hypertrial.' }; }
+    catch (error) { console.error(error); return { ready: false, detail: 'Duke could not connect to Hypertrial.' }; }
   }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   // Registers a local Git repository by its path. Adding the same repository again returns the existing project.

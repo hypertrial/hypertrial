@@ -26,18 +26,20 @@ export const post = <T = unknown>(path: string, body?: unknown, options: Request
 export const patch = <T = unknown>(path: string, body: unknown) => request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
 
 // Audit routes. Each returns what Hypertrial reports; the commit token travels in a request body, never in a URL.
-export const getRepoRefs = (projectId: string) => request<RepoRefs>(`/projects/${projectId}/refs`);
-export const listProjectAudits = (projectId: string) => request<{ audits: AuditSummary[] }>(`/projects/${projectId}/audits`);
-export const createAudit = (projectId: string, input: CreateAuditInput) => post<AuditSummary>(`/projects/${projectId}/audits`, input);
-export const getAudit = (auditId: string) => request<AuditDetail>(`/audits/${auditId}`);
-export const runAudit = (auditId: string) => post<{ operationId: string }>(`/audits/${auditId}/run`);
-export const cancelAudit = (auditId: string) => post<AuditSummary & { cancelRequested: true }>(`/audits/${auditId}/cancel`);
-export const setAuditBudget = (auditId: string, budget: AuditBudget) => request<AuditSummary>(`/audits/${auditId}/budget`, { method: 'PUT', body: JSON.stringify(budget) });
-export const getInventory = (auditId: string, offset: number, limit: number) => request<AuditInventory>(`/audits/${auditId}/inventory?${new URLSearchParams({ offset: String(offset), limit: String(limit) })}`);
-export const getRecord = (auditId: string, digest: string) => request<Record<string, unknown>>(`/audits/${auditId}/records/${digest}`);
-export const getCas = (auditId: string, digest?: string) => request<CasView>(`/audits/${auditId}/cas${digest ? `?digest=${digest}` : ''}`);
-export const editCas = (auditId: string, input: CasEditInput) => post<CasView>(`/audits/${auditId}/cas/edits`, input);
-export const prepareDecision = (auditId: string, input: PrepareDecisionInput) => post<DecisionPrepared>(`/audits/${auditId}/decisions`, input);
+// Ids and digests are path segments, so each one is encoded before it joins a route.
+const segment = encodeURIComponent;
+export const getRepoRefs = (projectId: string) => request<RepoRefs>(`/projects/${segment(projectId)}/refs`);
+export const listProjectAudits = (projectId: string) => request<{ audits: AuditSummary[] }>(`/projects/${segment(projectId)}/audits`);
+export const createAudit = (projectId: string, input: CreateAuditInput) => post<AuditSummary>(`/projects/${segment(projectId)}/audits`, input);
+export const getAudit = (auditId: string) => request<AuditDetail>(`/audits/${segment(auditId)}`);
+export const runAudit = (auditId: string) => post<{ operationId: string }>(`/audits/${segment(auditId)}/run`);
+export const cancelAudit = (auditId: string) => post<AuditSummary & { cancelRequested: true }>(`/audits/${segment(auditId)}/cancel`);
+export const setAuditBudget = (auditId: string, budget: AuditBudget) => request<AuditSummary>(`/audits/${segment(auditId)}/budget`, { method: 'PUT', body: JSON.stringify(budget) });
+export const getInventory = (auditId: string, offset: number, limit: number) => request<AuditInventory>(`/audits/${segment(auditId)}/inventory?${new URLSearchParams({ offset: String(offset), limit: String(limit) })}`);
+export const getRecord = <T = Record<string, unknown>>(auditId: string, digest: string) => request<T>(`/audits/${segment(auditId)}/records/${segment(digest)}`);
+export const getCas = (auditId: string, digest?: string) => request<CasView>(`/audits/${segment(auditId)}/cas${digest ? `?digest=${segment(digest)}` : ''}`);
+export const editCas = (auditId: string, input: CasEditInput) => post<CasView>(`/audits/${segment(auditId)}/cas/edits`, input);
+export const prepareDecision = (auditId: string, input: PrepareDecisionInput) => post<DecisionPrepared>(`/audits/${segment(auditId)}/decisions`, input);
 export const commitDecision = (input: CommitDecisionInput) => post<AuditSummary>('/decisions/commit', input);
 
 // The server sends audit progress as a named event on the stream the app already holds open.

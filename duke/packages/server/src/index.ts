@@ -32,13 +32,15 @@ export function createApp(config: Config) {
   await next();
  });
  // Hypertrial's refusals keep their meaning. Other failures get a generic message, since their text can name host paths.
- const coreStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['too_large',413],['unsupported',400]]);
+ // Conflict and not_found keep Hypertrial's wording, which names the thing that conflicts or is missing. Other refusals get Duke's own sentence.
+ const coreStatus=new Map([['conflict',409],['stale',409],['invalid_request',400],['not_found',404],['too_large',413],['unsupported',400]]);
+ const coreCopy:Record<string,string>={stale:'This specification changed. Reload it and review it again.',invalid_request:'Duke could not accept that request. Check the entries and try again.',too_large:'That is too large for Hypertrial to take.',unsupported:'Hypertrial cannot do that yet.'};
  app.onError((e,c)=>{
   if(e instanceof ServiceError) return c.json({error:e.message},e.status as 400);
   // A request Hypertrial never received can be retried, so it is 503.
   if(e instanceof CoreNotSent) return c.json({error:'Hypertrial is not available. Try again in a moment.'},503);
   const status=e instanceof CoreError?coreStatus.get(e.code):undefined;
-  if(status) return c.json({error:e.message},status as 400);
+  if(status&&e instanceof CoreError) return c.json({error:coreCopy[e.code]??e.message},status as 400);
   console.error(e);
   return c.json({error:'The local operation failed.'},500);
  });

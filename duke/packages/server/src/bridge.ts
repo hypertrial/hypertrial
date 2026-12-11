@@ -22,10 +22,13 @@ export function coreIdentity(bin: string): CorePin {
   return pin.data;
 }
 
-// The exact pair: Duke expects the identity of the in-tree Hypertrial build. Read on every call, so a rebuilt build is seen without restarting Duke.
+// The exact pair: Duke expects the identity of the in-tree Hypertrial build. Read once per process and tree, since running `--version` on every connect blocks the event loop.
+const pinCache = new Map<string, CorePin>();
 export function expectedCorePin(tree = inTreeCore): CorePin {
   if (!existsSync(tree)) throw new Error('The in-tree Hypertrial build is missing at .venv/bin/hypertrial. Run `uv sync --locked` at the repository root.');
-  return coreIdentity(tree);
+  let pin = pinCache.get(tree);
+  if (!pin) { pin = coreIdentity(tree); pinCache.set(tree, pin); }
+  return pin;
 }
 /** A definite Hypertrial refusal. Its code distinguishes it from a lost reply. */
 // A runner `conflict` names the operation already in progress.
@@ -35,6 +38,8 @@ export class CoreNotSent extends Error {}
 
 // The spec's frame limit for one newline-delimited message.
 const MAX_FRAME_BYTES = 1024 * 1024;
+// After a failed connect, calls fail fast for this long instead of spawning the bridge again.
+const RECONNECT_BACKOFF_MS = 5000;
 
 export class CoreBridge extends EventEmitter {
   private process?: ChildProcessWithoutNullStreams;
@@ -46,15 +51,17 @@ export class CoreBridge extends EventEmitter {
   // Bytes of the unfinished frame, counted once per chunk and once per consumed line.
   private pendingBytes = 0;
   private closed = false;
+  private retryAt = 0;
   // Children that failed or closed and are still stopping; close() waits for each.
   private stops = new Set<Promise<void>>();
   constructor(private bin: string, private state: string, private pin: () => CorePin = expectedCorePin) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (this.closed) throw new CoreNotSent('Hypertrial bridge is closed.');
     if (!this.ready) {
+      if (Date.now() < this.retryAt) throw new CoreNotSent('Hypertrial is not available yet. Try again in a moment.');
       const ready = this.connect();
       this.ready = ready;
-      ready.catch(() => { if (this.ready === ready) this.ready = undefined; });
+      ready.catch(() => { if (this.ready === ready) this.ready = undefined; this.retryAt = Date.now() + RECONNECT_BACKOFF_MS; });
     }
     let hello: any;
     try { hello = await this.ready; } catch (error) { throw new CoreNotSent((error as Error).message); }

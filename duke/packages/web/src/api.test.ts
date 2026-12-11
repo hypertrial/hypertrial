@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bootstrap, post, RequestError, setLaunchNonce } from './api';
+import { bootstrap, getAudit, getRecord, post, RequestError, runAudit, setLaunchNonce } from './api';
 
 const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
 
@@ -37,5 +37,20 @@ describe('session bootstrap', () => {
     const error = await bootstrap().catch(e => e);
     expect(error).toBeInstanceOf(RequestError);
     expect(error).toMatchObject({ status: 401, message: 'Click Duke in the Dock to sign in.' });
+  });
+});
+
+describe('audit routes', () => {
+  it('encodes each id and digest as one path segment', async () => {
+    const fetchMock = vi.fn(async (_url: string, _options?: RequestInit) => json({}));
+    vi.stubGlobal('fetch', fetchMock);
+    await getAudit('audit/../x y');
+    await getRecord('audit-1', '1'.repeat(64) + '?x');
+    await runAudit('a#b');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/v1/audits/audit%2F..%2Fx%20y',
+      `/api/v1/audits/audit-1/records/${'1'.repeat(64)}%3Fx`,
+      '/api/v1/audits/a%23b/run',
+    ]);
   });
 });

@@ -4,7 +4,7 @@ import type { Page } from '@playwright/test';
 export const base = 'a'.repeat(40);
 export const project = { id: 'p1', name: 'Clamp', path: '/tmp/clamp', branch: 'main', baseRevision: base, createdAt: '2026-01-01T00:00:00Z' };
 export const readiness = [
-  { id: 'core', label: 'Hypertrial Bridge', status: 'ready', detail: 'Paired Hypertrial bridge connected.' },
+  { id: 'core', label: 'Hypertrial Connection', status: 'ready', detail: 'Connected to Hypertrial.' },
   { id: 'runner', label: 'Runner', status: 'ready', detail: 'Runner is running.', next: 'none' },
 ];
 export const snapshot = { projects: [project], readiness, settings: { theme: 'system' }, revision: 1 };

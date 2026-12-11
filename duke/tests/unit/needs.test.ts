@@ -3,7 +3,7 @@ import { deriveNeeds } from '../../packages/server/src/needs.js';
 import type { AuditSummary, Project, ReadinessCheck } from '../../packages/contracts/src/index.js';
 
 const ready: ReadinessCheck[] = [
-  { id: 'core', label: 'Hypertrial Bridge', status: 'ready', detail: 'Paired Hypertrial bridge connected.' },
+  { id: 'core', label: 'Hypertrial Connection', status: 'ready', detail: 'Connected to Hypertrial.' },
   { id: 'runner', label: 'Runner', status: 'ready', detail: 'Runner is running.' },
 ];
 const project: Project = { id: 'project-1', name: 'Waiting Queue', path: '/work/waiting-queue', branch: 'main', baseRevision: '1'.repeat(40), createdAt: '2026-12-11T12:00:00.000Z' };
@@ -17,11 +17,11 @@ describe('deriveNeeds', () => {
   });
   it('names each setup check that is missing or in error, and opens Settings', () => {
     const readiness: ReadinessCheck[] = [
-      { id: 'core', label: 'Hypertrial Bridge', status: 'missing', detail: 'Start the in-tree build.' },
+      { id: 'core', label: 'Hypertrial Connection', status: 'missing', detail: 'Start the in-tree build.' },
       { id: 'runner', label: 'Runner', status: 'error', detail: 'Runner drifted.' },
     ];
     expect(deriveNeeds({ projects: [], readiness, audits: [] }).items).toEqual([
-      { id: 'setup:core', kind: 'setup', title: 'Hypertrial Bridge', detail: 'Start the in-tree build.', action: 'Open Settings', href: '/settings' },
+      { id: 'setup:core', kind: 'setup', title: 'Hypertrial Connection', detail: 'Start the in-tree build.', action: 'Open Settings', href: '/settings' },
       { id: 'setup:runner', kind: 'setup', title: 'Runner', detail: 'Runner drifted.', action: 'Open Settings', href: '/settings' },
     ]);
   });
@@ -36,7 +36,7 @@ describe('deriveNeeds', () => {
       audits: [
         audit('audit-a', 'awaiting_cas_approval'),
         audit('audit-b', 'awaiting_review'),
-        audit('audit-c', 'held', 'This step is not built yet'),
+        { ...audit('audit-c', 'held', 'This step is not built yet'), holdAction: 'edit_specification' },
         audit('audit-d', 'interrupted'),
       ],
     }).items;
@@ -44,7 +44,7 @@ describe('deriveNeeds', () => {
     expect(items).toEqual([
       { id: 'approve-cas:audit-a', kind: 'approve-cas', title: 'Waiting Queue', detail: 'The specification is ready for your approval.', action: 'Review Specification', href: href('audit-a'), projectId: project.id, auditId: 'audit-a' },
       { id: 'review-report:audit-b', kind: 'review-report', title: 'Waiting Queue', detail: 'The draft report is ready for your review.', action: 'Review Report', href: href('audit-b'), projectId: project.id, auditId: 'audit-b' },
-      { id: 'audit-held:audit-c', kind: 'audit-held', title: 'Waiting Queue', detail: 'This step is not built yet.', action: 'View Audit', href: href('audit-c'), projectId: project.id, auditId: 'audit-c' },
+      { id: 'audit-held:audit-c', kind: 'audit-held', title: 'Waiting Queue', detail: 'The audit needs a change to the specification before it can continue. Edit the specification.', action: 'View Audit', href: href('audit-c'), projectId: project.id, auditId: 'audit-c' },
       { id: 'audit-interrupted:audit-d', kind: 'audit-interrupted', title: 'Waiting Queue', detail: 'The audit was interrupted. Resume it to continue.', action: 'Resume Audit', href: href('audit-d'), projectId: project.id, auditId: 'audit-d' },
     ]);
   });
@@ -61,6 +61,7 @@ describe('deriveNeeds', () => {
     const readiness: ReadinessCheck[] = [{ id: 'claude', label: 'Claude API Key', status: 'missing', detail: 'No Claude API key: add one in Settings' }];
     const items = deriveNeeds({ projects: [project], readiness, audits: [audit('audit-held', 'held', 'Dollar budget reached'), audit('audit-cas', 'awaiting_cas_approval')] }).items;
     expect(items.map(item => item.kind)).toEqual(['setup', 'approve-cas', 'audit-held']);
-    expect(items[2].detail).toBe('Dollar budget reached.');
+    // Without a holdAction from Hypertrial the held item is resumable, whatever its reason says.
+    expect(items[2].detail).toBe('The audit stopped before it finished. Resume it to continue.');
   });
 });

@@ -1,53 +1,49 @@
 import type { AuditBudget, AuditDetail, AuditStatus, AuditSummary, CasView } from '@hypertrial/contracts';
+import { auditHoldSentences } from '@hypertrial/contracts/constants';
 
 // Pure logic behind the audit screens: what each state says, what the one action is, and how edits are built.
 export type Claim = CasView['claims'][number];
 export type Edit = Record<string, unknown>;
 export type Coverage = CasView['coverage'][string]['status'];
-export type HoldAction = 'raise-budget' | 'edit-specification' | 'start-new-audit' | 'resume';
 
 export const runningStatuses: AuditStatus[] = ['drafting_cas', 'deriving_fas', 'verifying'];
 export const isRunningStatus = (status: AuditStatus) => runningStatuses.includes(status);
 
 export const statusLabels: Record<AuditStatus, string> = {
-  drafting_cas: 'Drafting specification',
-  awaiting_cas_approval: 'Awaiting approval',
-  deriving_fas: 'Deriving obligations',
+  drafting_cas: 'Drafting Specification',
+  awaiting_cas_approval: 'Awaiting Approval',
+  deriving_fas: 'Deriving Obligations',
   verifying: 'Verifying',
-  awaiting_review: 'Awaiting review',
+  awaiting_review: 'Awaiting Review',
   published: 'Published',
   held: 'Held',
   incomplete: 'Incomplete',
   interrupted: 'Interrupted',
 };
 
-const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 export const money = (value: number) => `$${value.toFixed(2)}`;
 export const formatDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 export const formatTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-// One plain sentence per state. A hold shows its reason; the audit list and the audit page both use it.
-export function statusSentence(audit: Pick<AuditSummary, 'status' | 'holdReason'>): string {
+// One plain sentence per state. A hold says what it needs, by its action; the engine's reason is shown beneath it, not in place of it.
+export function statusSentence(audit: Pick<AuditSummary, 'status' | 'holdAction'>): string {
   switch (audit.status) {
     case 'drafting_cas': return 'Agents are drafting the specification.';
     case 'deriving_fas': return 'Agents are deriving obligations from the approved specification.';
     case 'verifying': return 'Agents are checking the implementation against the obligations.';
     case 'awaiting_cas_approval': return 'The specification is ready for your approval.';
     case 'awaiting_review': return 'The draft report is ready for your review.';
-    case 'published': return 'The report is published.';
-    case 'held': return sentence(audit.holdReason ?? 'The audit is on hold');
+    case 'published': return 'This report is published.';
+    case 'held': return auditHoldSentences[audit.holdAction ?? 'resume'];
     case 'incomplete': return 'The audit ended before it finished.';
     case 'interrupted': return 'The audit was interrupted. Resume it to continue.';
   }
 }
 
-// The one way forward for a hold, keyed on the reason's wording as the engine words it.
-export function holdAction(reason: string | null): HoldAction {
-  if (reason && /budget reached|round cap reached/.test(reason)) return 'raise-budget';
-  if (reason && reason.includes('Editing the CAS is the way forward')) return 'edit-specification';
-  if (reason && reason.startsWith('Scope path is not in the pinned revision')) return 'start-new-audit';
-  return 'resume';
-}
+// A drafting audit with a specification and no live run: a person's edit stopped it there, so it is checked again from its review.
+// The qualification is not read here, so the view does not swap while the specification is refetched.
+export const isEditedSpecification = (audit: Pick<AuditDetail, 'status' | 'meter'>, cas: CasView | undefined) =>
+  audit.status === 'drafting_cas' && audit.meter.running === null && !!cas;
 
 const roleNames: Record<string, string> = { generator: 'Generator', discriminator: 'Discriminator' };
 const taskVerbs: Record<string, string> = {
@@ -71,7 +67,7 @@ export function eventSentence(event: { kind: string; note: string }): string | n
       if (!from || !to || from === to) return null;
       return `Moved from ${statusLabels[from as AuditStatus]?.toLowerCase() ?? from} to ${statusLabels[to as AuditStatus]?.toLowerCase() ?? to}.`;
     }
-    case 'held': return `The audit was held. ${sentence(event.note)}`;
+    case 'held': return 'The audit was held.';
     case 'cas.edit': {
       const version = /^CAS version (\d+)$/.exec(event.note);
       return version ? `Specification changed to version ${version[1]}.` : 'Specification changed.';
@@ -165,6 +161,17 @@ function pathOk(path: string) {
   return path.length > 0 && !path.startsWith('/') && !path.split('/').includes('..') && !path.includes('\0');
 }
 
+// A claim and every claim beneath it: none of them can be a parent of the claim being edited.
+export function descendantIds(claims: Claim[], id: string): Set<string> {
+  const found = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const claim of claims) if (claim.parent && found.has(claim.parent) && !found.has(claim.id)) { found.add(claim.id); grew = true; }
+  }
+  return found;
+}
+
 export function canApprove(audit: Pick<AuditDetail, 'status'>, cas: CasView | undefined): boolean {
   return audit.status === 'awaiting_cas_approval' && !!cas && cas.qualification.status === 'qualified' && !cas.stale && !cas.approved;
 }
@@ -182,9 +189,8 @@ export function parseBudget(form: BudgetForm, spentDollars = 0): { budget?: Audi
   return { budget: { dollars, wallClockSeconds: wall, sclRounds: scl, ivlRounds: ivl } };
 }
 
-// The approval is refused with 409 when the version moved, and with 400 when the token has expired. Each gets its one way forward.
-export function approvalFailure(status: number | undefined): string {
-  if (status === 409) return 'This version changed before you approved it. Check the specification again, then approve it.';
-  if (status === 400) return 'This approval expired. Try again to get a new one.';
-  return 'The approval did not go through. Try again.';
+// An edit against an old version is refused with 409: the page reloads the specification and says so. Engine text is never shown.
+export function editFailure(status: number | undefined): string {
+  if (status === 409) return 'This specification changed and was reloaded. Review it, then edit again.';
+  return 'The edit did not save. Check the entries and try again.';
 }

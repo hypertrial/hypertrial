@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
-import { editCas } from './api';
+import { editCas, RequestError } from './api';
 import { useAuditActions } from './audit-actions';
-import { canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, nextClaimId, parseSources, removeClaimEdit, resolveHeldEdit, statusSentence, updateClaimEdit, type Claim, type Coverage, type Edit } from './audit-model';
+import { canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, nextClaimId, parseSources, removeClaimEdit, resolveHeldEdit, statusSentence, updateClaimEdit, type Claim, type Coverage, type Edit } from './audit-model';
 import DecisionDialog from './DecisionDialog';
 import { Dialog, ErrorNotice } from './ui';
 
@@ -23,15 +23,22 @@ const sourceText = (claim: Claim) => claim.sources.map(source => source.lines ? 
 export default function CasReview({ audit, cas, projectId, editable }: { audit: AuditDetail; cas: CasView; projectId: string; editable: boolean }) {
   const { run, refresh } = useAuditActions(audit.id, projectId);
   const [open, setOpen] = useState<Open>();
+  const [notice, setNotice] = useState<string>();
   const save = useMutation({
     mutationFn: (edit: Edit) => editCas(audit.id, { baseDigest: cas.digest, edits: [edit] }),
     onSuccess: () => { setOpen(undefined); void refresh(); },
+    // A refused edit means the specification moved on: the page reloads it and says so, and the dialog closes.
+    onError: error => {
+      if (error instanceof RequestError && error.status === 409) { setOpen(undefined); setNotice(editFailure(409)); void refresh(); }
+    },
   });
-  const show = (next: Open) => { save.reset(); setOpen(next); };
+  const show = (next: Open) => { save.reset(); setNotice(undefined); setOpen(next); };
+  const saveProblem = save.error ? editFailure(save.error instanceof RequestError ? save.error.status : undefined) : undefined;
   const rows = claimRows(cas.claims);
   const groups = coverageGroups(cas.coverage);
   const needsCheck = cas.qualification.status !== 'qualified' || cas.stale;
   const approvable = canApprove(audit, cas);
+  const edited = audit.status === 'drafting_cas';
   const heldItems = cas.held.map((item, index) => ({ ...item, index }));
   return <section className="audit-section" aria-labelledby="cas-title">
     <div className="section-head">
@@ -39,7 +46,12 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
       <span className="audit-version">Version {cas.version}</span>
     </div>
     {audit.status === 'awaiting_cas_approval' && <p className="audit-status">{statusSentence(audit)}</p>}
-    {needsCheck && <div className="notice" role="status">
+    {notice && <div className="notice" role="status"><p>{notice}</p></div>}
+    {edited && <div className="notice" role="status">
+      <p>The specification changed. Check it again before approving.</p>
+      <div className="section-actions"><button className="button secondary" disabled={run.isPending} onClick={() => run.mutate()}>Check Specification Again</button></div>
+    </div>}
+    {!edited && needsCheck && <div className="notice" role="status">
       <p>The specification must be checked again before you can approve it.</p>
       {cas.qualification.notes && <p>{cas.qualification.notes}</p>}
       <div className="section-actions"><button className="button secondary" disabled={run.isPending} onClick={() => run.mutate()}>Check Specification Again</button></div>
@@ -51,7 +63,7 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
         <p>{item.question}</p>
         <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
         {item.resolution && <p className="claim-meta">Resolved: {item.resolution}</p>}
-        {editable && <button className="button secondary" aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
+        {editable && !item.resolution && <button className="button secondary" aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
       </div>)}
     </div>}
     <div className="section-head">
@@ -88,23 +100,25 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
       <p className="claim-meta">{approvable ? 'Approval records exactly this version.' : 'Approval opens when the specification is checked and qualified.'}</p>
       <button className="button primary" disabled={!approvable} onClick={() => show({ kind: 'approve' })}>Approve Specification</button>
     </div>}
-    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={cas.claims} pending={save.isPending} error={save.error} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
+    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={cas.claims} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
     {open?.kind === 'remove' && <Dialog title="Remove Claim?" close={() => setOpen(undefined)} locked={save.isPending}>
       <p className="dialog-copy">Claim <code>{open.claim.id}</code> is removed from the specification.</p>
-      <ErrorNotice error={save.error}/>
+      <ErrorNotice error={saveProblem}/>
       <div className="dialog-actions">
         <button className="button secondary" data-autofocus onClick={() => setOpen(undefined)}>Cancel</button>
         <button className="button primary" disabled={save.isPending} onClick={() => save.mutate(removeClaimEdit(open.claim.id))}>Remove Claim</button>
       </div>
     </Dialog>}
-    {open?.kind === 'coverage' && <CoverageDialog cas={cas} path={open.path} pending={save.isPending} error={save.error} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
-    {open?.kind === 'resolve' && <ResolveDialog question={cas.held[open.index].question} index={open.index} pending={save.isPending} error={save.error} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
-    {open?.kind === 'approve' && <DecisionDialog auditId={audit.id} projectId={projectId} cas={cas} close={() => setOpen(undefined)}/>}
+    {open?.kind === 'coverage' && <CoverageDialog cas={cas} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
+    {open?.kind === 'resolve' && <ResolveDialog question={cas.held[open.index].question} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
+    {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} projectId={projectId} digest={cas.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
   </section>;
 }
 
 function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: Claim; claims: Claim[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
   const id = claim?.id ?? nextClaimId(claims);
+  // A claim cannot be its own parent or a parent of one of its descendants, so those are not offered.
+  const excluded = descendantIds(claims, id);
   const [text, setText] = useState(claim?.text ?? '');
   const [kind, setKind] = useState<Claim['kind']>(claim?.kind ?? 'observation');
   const [parent, setParent] = useState(claim?.parent ?? '');
@@ -127,7 +141,7 @@ function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: C
         <option value="observation">Observation</option><option value="inference">Inference</option><option value="unknown">Unknown</option>
       </select></label>
       <label>Parent Claim<select value={parent} onChange={event => setParent(event.target.value)}>
-        <option value="">None</option>{claims.filter(item => item.id !== id).map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+        <option value="">None</option>{claims.filter(item => !excluded.has(item.id)).map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
       </select></label>
       <label>Sources, One Per Line<textarea rows={3} placeholder="src/queue.py:1-2" value={sources} onChange={event => setSources(event.target.value)}/></label>
       <label>Acceptance, One Per Line<textarea rows={2} value={acceptance} onChange={event => setAcceptance(event.target.value)}/></label>

@@ -1,4 +1,4 @@
-import type { AuditStatus, AuditSummary, NeedItem, NeedKind, NeedsList, Project, ReadinessCheck } from '@hypertrial/contracts';
+import { auditHoldSentences, type AuditStatus, type AuditSummary, type NeedItem, type NeedKind, type NeedsList, type Project, type ReadinessCheck } from '@hypertrial/contracts';
 
 // Duke derives "Needs you" from its own state and names who is next; it decides nothing here.
 export interface NeedsInput {
@@ -14,13 +14,10 @@ const kindOrder: NeedKind[] = ['setup', 'approve-cas', 'review-report', 'audit-h
 const auditNeeds: Partial<Record<AuditStatus, { kind: NeedKind; detail: (audit: AuditSummary) => string; action: string }>> = {
   awaiting_cas_approval: { kind: 'approve-cas', detail: () => 'The specification is ready for your approval.', action: 'Review Specification' },
   awaiting_review: { kind: 'review-report', detail: () => 'The draft report is ready for your review.', action: 'Review Report' },
-  held: { kind: 'audit-held', detail: audit => sentence(audit.holdReason ?? 'The audit is on hold'), action: 'View Audit' },
+  // Without a hold action from Hypertrial, a held audit is treated as resumable.
+  held: { kind: 'audit-held', detail: audit => auditHoldSentences[audit.holdAction ?? 'resume'], action: 'View Audit' },
   interrupted: { kind: 'audit-interrupted', detail: () => 'The audit was interrupted. Resume it to continue.', action: 'Resume Audit' },
 };
-
-function sentence(text: string) {
-  return /[.!?]$/.test(text) ? text : `${text}.`;
-}
 
 export function deriveNeeds(input: NeedsInput): NeedsList {
   const items: NeedItem[] = [];

@@ -44,3 +44,15 @@
 .approve-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
 .approve-bar p{margin:0}
 .fingerprint code{word-break:break-all;font-size:var(--type-small)}
+.report-list{list-style:none;margin:0 0 22px;padding:0;border-top:1px solid var(--line)}
+.report-list li{padding:10px 0;border-bottom:1px solid var(--line);font-size:var(--type-control);overflow-wrap:anywhere}
+.report-list p{margin:0}
+.report-item{padding:12px 0;border-bottom:1px solid var(--line);font-size:var(--type-control)}
+.report-item p{margin:0 0 6px}
+.out-of-date{display:inline-block;margin-top:4px;color:var(--warning);font-size:var(--type-caption);font-weight:700}
+.gap-label{color:var(--warning);font-weight:700}
+.replay{margin:10px 0 4px;overflow-x:auto}
+.replay-table{width:100%;border-collapse:collapse;font-size:var(--type-small)}
+.replay-table th,.replay-table td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.replay-table tr.mismatch td{background:var(--soft);color:var(--danger)}
+.mismatch-mark{font-weight:700}

@@ -142,14 +142,14 @@ describe('audit routes', () => {
     } finally { s.server.close(); }
   });
 
-  it('passes a Hypertrial refusal on create through with its status and message', async () => {
+  it('answers a Hypertrial refusal on create with its status and Duke copy, not the engine text', async () => {
     const s = await signIn();
     try {
       const project = await registerProject(s);
       s.handlers['audit.create'] = () => { throw new CoreError('Revision is not in this repository', 'invalid_request'); };
       const response = await s.send('POST', `/api/v1/projects/${project.id}/audits`, { revision, scope: { paths: [], note: '' }, model: 'claude-haiku-5-5' });
       expect(response.status).toBe(400);
-      expect(await response.json()).toEqual({ error: 'Revision is not in this repository' });
+      expect(await response.json()).toEqual({ error: 'Duke could not accept that request. Check the entries and try again.' });
     } finally { s.server.close(); }
   });
 
@@ -186,16 +186,53 @@ describe('audit routes', () => {
     } finally { s.server.close(); }
   });
 
-  it('releases the run when Hypertrial refuses it as busy, so the refusal is plain and retrying works', async () => {
+  it('attaches to the run Hypertrial names when it refuses a second one, stays busy until that run ends, then allows a run again', async () => {
     const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
+      vi.useFakeTimers();
       s.handlers['audit.run'] = () => { throw new CoreError('Audit run run-1 is in progress; attach to it with operation.get', 'conflict', 'run-1'); };
       const refused = await s.send('POST', `/api/v1/audits/${auditId}/run`);
       expect(refused.status).toBe(409);
       expect(await refused.json()).toEqual({ error: busy });
+      let receipt = 'running';
+      s.handlers['operation.get'] = params => ({ operationId: params.operationId, kind: 'audit.run', status: receipt });
+      await tick(0);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(409);
+      receipt = 'completed';
+      await tick(2000);
       s.handlers['audit.run'] = params => ({ operationId: params.operationId });
-      s.handlers['operation.get'] = params => ({ operationId: params.operationId, kind: 'audit.run', status: 'running' });
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+    } finally { s.server.close(); }
+  });
+
+  it('keeps the run reserved when the reply to a run is lost, and releases it once Hypertrial does not know the operation', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
       vi.useFakeTimers();
+      s.handlers['audit.run'] = () => { throw new Error('Hypertrial audit.run timed out; do not replay an uncertain decision.'); };
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(500);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(409);
+      s.handlers['operation.get'] = () => { throw new CoreError('No operation has that ID.', 'not_found'); };
+      await tick(0);
+      s.handlers['audit.run'] = params => ({ operationId: params.operationId });
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+    } finally { s.server.close(); }
+  });
+
+  it('gives up following a run after repeated read failures, releases it, and publishes an audit event so the page refetches', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.useFakeTimers();
+      s.handlers['audit.run'] = params => ({ operationId: params.operationId });
+      s.handlers['operation.get'] = () => { throw new Error('Hypertrial is restarting'); };
+      const events: unknown[] = [];
+      s.server.service.subscribeAudit(event => events.push(event));
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      for (let i = 0; i < 60 && events.length === 0; i++) await tick(30000);
+      expect(events).toEqual([{ auditId, status: examples.auditGet.status }]);
       expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
     } finally { s.server.close(); }
   });
@@ -289,7 +326,7 @@ describe('audit routes', () => {
     } finally { s.server.close(); }
   });
 
-  it('prepares only the CAS approval decision, and commits a prepared token in the body', async () => {
+  it('prepares only the CAS approval and report review decisions, and commits a prepared token in the body', async () => {
     const s = await signIn();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -299,7 +336,7 @@ describe('audit routes', () => {
       expect(prepared.status).toBe(200);
       expect(await prepared.json()).toEqual(examples.decisionPrepared);
       expect(s.call).toHaveBeenLastCalledWith('decision.prepare', { auditId, kind: 'cas.approval', digest });
-      expect((await s.send('POST', `/api/v1/audits/${auditId}/decisions`, { kind: 'review.complete', digest })).status).toBe(400);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/decisions`, { kind: 'cas.reject', digest })).status).toBe(400);
       expect((await s.send('POST', `/api/v1/audits/${auditId}/decisions`, { kind: 'cas.approval', digest: otherDigest, extra: 1 })).status).toBe(400);
       const token = examples.decisionPrepared.token as string;
       const committed = await s.send('POST', '/api/v1/decisions/commit', { token, requestId: 'approve-1' });
@@ -310,6 +347,19 @@ describe('audit routes', () => {
       s.handlers['decision.commit'] = () => { throw new Error('boom'); };
       expect((await s.send('POST', '/api/v1/decisions/commit', { token, requestId: 'approve-2' })).status).toBe(500);
       expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(token);
+    } finally { s.server.close(); }
+  });
+
+  it('still lists the setup items when reading the audits fails', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await registerProject(s);
+      s.handlers['audit.list'] = () => { throw new Error('Hypertrial could not list audits'); };
+      const response = await s.get('/api/v1/needs');
+      expect(response.status).toBe(200);
+      const needs = await response.json() as { items: { kind: string }[] };
+      expect(needs.items.some(item => item.kind === 'setup')).toBe(true);
     } finally { s.server.close(); }
   });
 
