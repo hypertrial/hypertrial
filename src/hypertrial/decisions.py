@@ -106,6 +106,35 @@ class Chain:
         self.request_ids.add(entry["requestId"])
 
 
+def read_journal(data: bytes) -> tuple[list[dict], int, Chain]:
+    """Check the journal's bytes. Return the entries, the length through the last newline and the chain they end in.
+
+    A final line that does not parse is a write that never completed: it is not an entry, and the next append cuts it
+    off. A final line that parses lost only its newline, so it is altered data: it blocks the journal and is never cut.
+    """
+    lines = data.split(b"\n")
+    tail = lines.pop()  # the bytes after the last newline; empty when the journal ends with one
+    entries, chain = [], Chain()
+    for line in lines:
+        try:
+            entry = parse(line + b"\n")
+            chain.check(entry)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError(
+                f"Decision journal is invalid at entry {chain.count + 1}: {exc}"
+            ) from None
+        entries.append(entry)
+    if not tail:
+        return entries, len(data), chain
+    try:
+        decode_json(tail, limit=None)
+    except ValueError:
+        return entries, len(data) - len(tail), chain
+    raise ValueError(
+        f"Decision journal is invalid at entry {chain.count + 1}: the final entry has no newline"
+    )
+
+
 def read(state: Path) -> list[dict]:
     """Return every entry after validating the whole chain. An absent journal is empty."""
     try:
@@ -114,22 +143,11 @@ def read(state: Path) -> list[dict]:
         return []
     except OSError as exc:
         raise ValueError("Decision journal is unreadable") from exc
-    entries, chain = [], Chain()
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Decision journal is not a regular file")
         fcntl.flock(stream, fcntl.LOCK_SH)  # waits for an append in progress
-        for line in stream:
-            if not line.endswith(b"\n"):  # an unterminated tail is a write that never completed
-                break
-            try:
-                entry = parse(line)
-                chain.check(entry)
-            except (ValueError, TypeError, KeyError) as exc:
-                raise ValueError(
-                    f"Decision journal is invalid at entry {chain.count + 1}: {exc}"
-                ) from None
-            entries.append(entry)
+        entries, _, _ = read_journal(stream.read())
     return entries
 
 

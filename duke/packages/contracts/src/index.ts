@@ -85,6 +85,39 @@ const inventoryWireSchema = z.object({
   items: z.array(z.object({ path: z.string().min(1), kind: z.enum(['code', 'test', 'doc', 'other']), blobDigest: commitIdSchema }).strict()),
 }).strict();
 
+const casClaimSchema = z.object({
+  id: z.string().min(1),
+  parent: z.string().min(1).nullable(),
+  text: z.string().min(1),
+  kind: z.enum(['observation', 'inference', 'unknown']),
+  sources: z.array(z.object({ path: z.string().min(1), lines: z.array(z.number().int().positive()).length(2).nullable() }).strict()),
+  acceptance: z.array(z.string()),
+  dependsOn: z.array(z.string()),
+  assumptions: z.array(z.string()),
+}).strict();
+const casViewSchema = z.object({
+  digest: sha256Schema,
+  version: z.number().int().positive(),
+  approved: z.boolean(),
+  stale: z.boolean(),
+  qualification: z.object({ status: z.enum(['unqualified', 'qualified', 'rejected']), notes: z.string() }).strict(),
+  claims: z.array(casClaimSchema),
+  coverage: z.record(z.string(), z.object({ status: z.enum(['mapped', 'unresolved', 'out_of_scope']), claimIds: z.array(z.string()) }).strict()),
+  held: z.array(z.object({ question: z.string().min(1), affectedClaimIds: z.array(z.string()), resolution: z.string().min(1).nullable() }).strict()),
+  merges: z.record(z.string(), z.array(z.string())),
+}).strict();
+const decisionPreparedSchema = z.object({
+  token: z.string().min(1),
+  expiresAt: z.string().min(1),
+  summary: z.object({
+    version: z.number().int().positive(),
+    digest: sha256Schema,
+    claims: z.number().int().nonnegative(),
+    heldItems: z.number().int().nonnegative(),
+    coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
+  }).strict(),
+}).strict();
+
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'initialize') return initializeSchema.parse(value);
   if (method === 'system.status') return systemStatusSchema.parse(value);
@@ -95,6 +128,9 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'audit.create' || method === 'audit.setBudget') return auditSummarySchema.parse(value);
   if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema) }).strict().parse(value);
   if (method === 'audit.get') return auditDetailSchema.parse(value);
+  if (method === 'cas.get' || method === 'cas.edit') return casViewSchema.parse(value);
+  if (method === 'decision.prepare') return decisionPreparedSchema.parse(value);
+  if (method === 'decision.commit') return auditSummarySchema.parse(value);
   if (method === 'inventory.get') return inventoryWireSchema.parse(value);
   if (method === 'record.get') return z.record(z.string(), z.unknown()).parse(value);
   if (method === 'operation.get') return operationReceiptSchema.parse(value);

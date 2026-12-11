@@ -2,6 +2,7 @@
 
 import functools
 import hashlib
+from importlib.metadata import version
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
@@ -17,3 +18,9 @@ def package_digest() -> str:
         name = path.relative_to(PACKAGE).as_posix().encode()
         package.update(name + b"\0" + str(len(data)).encode() + b"\0" + data)
     return package.hexdigest()
+
+
+@functools.cache
+def identity() -> dict:
+    """The Hypertrial identity Duke pins: the package version and the digest of its Python sources."""
+    return {"version": version("hypertrial"), "packageDigest": package_digest()}

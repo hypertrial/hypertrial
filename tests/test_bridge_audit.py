@@ -43,6 +43,24 @@ def repo(tmp_path):
     return root, revision
 
 
+DRAFT = {
+    "claims": [
+        {
+            "id": "c1",
+            "text": "Queue entries are ordered by arrival.",
+            "kind": "observation",
+            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+        }
+    ],
+    "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
+}
+
+
+def drafting_backend(spent=0.0):
+    """Answers the CAS draft and its qualification, so a run reaches the approval gate."""
+    return FakeBackend({"cas.draft": DRAFT, "cas.qualify": {"verdict": "qualified"}}, spent=spent)
+
+
 def make_bridge(state, backend=None):
     backend = backend if backend is not None else FakeBackend({})
     return Bridge(state, audit_backend=lambda audit, spent: backend)
@@ -148,9 +166,9 @@ def test_audit_create_names_an_unknown_prior_audit(repo, state):
         create(make_bridge(state), root, priorAuditId="aud-missing")
 
 
-def test_audit_run_pins_the_inventory_and_holds_at_the_first_unbuilt_step(repo, state):
+def test_audit_run_pins_the_inventory_and_drafts_the_cas_to_the_approval_gate(repo, state):
     root, revision = repo
-    bridge = make_bridge(state)
+    bridge = make_bridge(state, drafting_backend())
     audit_id = create(bridge, root)["id"]
 
     started = bridge.call("audit.run", {"operationId": "run-1", "auditId": audit_id})
@@ -160,8 +178,8 @@ def test_audit_run_pins_the_inventory_and_holds_at_the_first_unbuilt_step(repo, 
     receipt = bridge.call("operation.get", {"operationId": "run-1"})
     assert receipt["status"] == "completed"
     assert set(receipt["result"]) == set(FIXTURE["auditCreated"])
-    assert receipt["result"]["status"] == "held"
-    assert receipt["result"]["holdReason"] == "This step is not built yet"
+    assert receipt["result"]["status"] == "awaiting_cas_approval"
+    assert receipt["result"]["holdReason"] is None
 
     detail = bridge.call("audit.get", {"auditId": audit_id})
     assert set(detail) == set(FIXTURE["auditGet"])
@@ -261,7 +279,7 @@ def test_the_audit_methods_answer_over_the_wire(state):
 
 def record_call(store, cost):
     """What ClaudeBackend journals for a settled call."""
-    note = {"role": "generator", "task": "draft", "model": "claude-haiku-5-5", "cost": cost}
+    note = {"role": "generator", "task": "cas.draft", "model": "claude-haiku-5-5", "cost": cost}
     store.record_event("agent.call", note=json_bytes({**note, "status": "succeeded"}).decode())
 
 
@@ -271,7 +289,7 @@ def test_a_run_held_on_dollars_continues_after_set_budget_raises_the_cap(repo, s
 
     def factory(audit, spent):
         spent_seen.append(spent)
-        return FakeBackend({}, spent=spent)
+        return drafting_backend(spent)
 
     bridge = Bridge(state, audit_backend=factory)
     audit_id = create(bridge, root)["id"]
@@ -292,7 +310,9 @@ def test_a_run_held_on_dollars_continues_after_set_budget_raises_the_cap(repo, s
     bridge.call("audit.run", {"operationId": "run-2", "auditId": audit_id})
     wait(bridge)
     resumed = bridge.call("operation.get", {"operationId": "run-2"})["result"]
-    assert resumed["holdReason"] == "This step is not built yet"  # past the dollar cap
+    assert (
+        resumed["status"] == "awaiting_cas_approval"
+    )  # past the dollar cap, the draft runs to the gate
     assert bridge.call("audit.get", {"auditId": audit_id})["meter"]["inventory"] is not None
 
 

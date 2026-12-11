@@ -321,6 +321,7 @@ class FasVersion(Record):
     # Prior obligation ref to the refs it became, as the CAS merge map does for claims. Assumptions and
     # counterexample findings carry over to the new obligations through this map.
     merges: dict[Ref, list[Ref]] = {}
+    qualification: Qualification = Field(default_factory=Qualification)
     depends: list[Digest]
 
     @model_validator(mode="after")
@@ -557,6 +558,27 @@ class Report(Record):
             )
         if (self.state is ReportState.PUBLISHED) != (self.frozen_digest is not None):
             raise ValueError("a published report names the draft it freezes; a draft names none")
+        return self
+
+
+class Handoff(Record):
+    """What SCL hands to IVL: the approved CAS and the FAS derived from it, with the pinned inputs and the open items."""
+
+    audit: Ident
+    revision: ObjectId
+    inventory: Digest  # the pinned Inventory record
+    cas: Digest  # the approved CAS version
+    fas: Digest  # the qualified FAS version derived from it
+    tool: ToolIdentity
+    unresolved: list[RelPath] = []  # inventory paths whose coverage is unresolved
+    held: list[HeldIntent] = []
+    gaps: list[Digest] = []  # Gap records: claims that no obligation covers, with the reason
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        if self.depends != [self.inventory, self.cas, self.fas, *self.gaps]:
+            raise ValueError("depends must list the inventory, CAS, FAS and gap digests, in order")
         return self
 
 

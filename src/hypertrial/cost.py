@@ -137,6 +137,12 @@ class CostCap:
         if newly_stopped:
             self._stop()
 
+    def worst_case_dollars(
+        self, model: str, system: str, prompt: str, schema: dict, max_tokens: int
+    ) -> float:
+        """The most one call with this prompt can cost, in dollars: what its reservation holds."""
+        return _reservation(model, system, prompt, schema, max_tokens) / pricing.UNITS_PER_DOLLAR
+
     def cancel_all(self) -> None:
         self._stop()  # the stop is recorded first, so a call cut by this cancel is not judged a model failure
         self._agent.cancel_all()

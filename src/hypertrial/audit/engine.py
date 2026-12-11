@@ -12,7 +12,7 @@ import os
 import secrets
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,12 +20,21 @@ from typing import Any, Literal, Protocol
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from .. import gitio
+from .. import decisions, gitio
 from ..canonical import decode_json, digest, json_bytes
 from ..runtime import git
 from ..state import write_record
 from . import inventory
-from .agents import TIMEOUT_SECONDS, AgentStop, Backend, Role, Source, build_prompt, parse_answer
+from .agents import (
+    TASKS,
+    TIMEOUT_SECONDS,
+    AgentStop,
+    Backend,
+    Role,
+    Source,
+    build_prompt,
+    parse_answer,
+)
 from .records import (
     RESUMABLE,
     AgentAnswer,
@@ -34,6 +43,7 @@ from .records import (
     Budget,
     CasVersion,
     Digest,
+    Head,
     Inventory,
     QualStatus,
     Record,
@@ -71,7 +81,9 @@ TRANSITIONS: Mapping[str, frozenset[AuditStatus]] = {
     AuditStatus.DRAFTING_CAS: frozenset(
         {AuditStatus.DRAFTING_CAS, AuditStatus.AWAITING_CAS_APPROVAL}
     ),
-    AuditStatus.DERIVING_FAS: frozenset({AuditStatus.DERIVING_FAS, AuditStatus.VERIFYING}),
+    AuditStatus.DERIVING_FAS: frozenset(
+        {AuditStatus.DERIVING_FAS, AuditStatus.VERIFYING, AuditStatus.DRAFTING_CAS}
+    ),
     AuditStatus.VERIFYING: frozenset({AuditStatus.VERIFYING, AuditStatus.AWAITING_REVIEW}),
 }
 INVALID_TRANSITION = "Step returned an invalid transition"
@@ -124,16 +136,19 @@ class Approvals(Protocol):
     def has_approval(self, kind: str, digest: str) -> bool: ...
 
 
-class StoreApprovals:
-    """Decisions as journal events: kind "approval", the decided digest in record, the decision kind in note."""
+class JournalApprovals:
+    """Decisions from the decision journal. An approval's subject names its audit and the digest it approves."""
 
-    def __init__(self, store: Store) -> None:
-        self._store = store
+    def __init__(self, state: Path, audit_id: str) -> None:
+        self._state = state
+        self._audit_id = audit_id
 
     def has_approval(self, kind: str, digest: str) -> bool:
         return any(
-            event.kind == "approval" and event.record == digest and event.note == kind
-            for event in self._store.events()
+            entry["kind"] == kind
+            and entry["choice"] == "approve"
+            and entry["subject"] == {"auditId": self._audit_id, "digest": digest}
+            for entry in decisions.read(self._state)
         )
 
 
@@ -153,26 +168,100 @@ def _note(text: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+CallKey = tuple[str, str, str, str]  # role, task, prompt digest, schema digest
+
+
+class CallIndex:
+    """The agent calls a step attempt may replay: the answers journaled since the last committed step, each under its role,
+    task, prompt and schema digests. Built once per run from the journal, then kept current as calls settle."""
+
+    def __init__(self, store: Store) -> None:
+        self._answers: list[tuple[CallKey, str]] = []
+        for event in store.events():
+            if event.kind == "step":
+                self._answers = []
+            elif event.kind == "agent.call" and event.record:
+                note = _note(event.note)
+                if note.get("status") == "succeeded":
+                    self._answers.append((_call_key(note), event.record))
+
+    def matches(self, key: CallKey) -> list[str]:
+        return [record for known, record in self._answers if known == key]
+
+    def add(self, key: CallKey, record: str) -> None:
+        self._answers.append((key, record))
+
+    def reset(self) -> None:
+        """A committed step ends its attempt: the next attempt makes its calls again."""
+        self._answers = []
+
+
+def _call_key(note: dict[str, Any]) -> CallKey:
+    return (
+        str(note.get("role")),
+        str(note.get("task")),
+        str(note.get("prompt")),
+        str(note.get("schema")),
+    )
+
+
+def _line_total(text: str) -> int:
+    return text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+
+
 @dataclass
 class Context:
-    """What a step works with. A step counts as progress when it stores a new record or uses a round."""
+    """What a step works with: read access to the audit's records, and the narrow writes a step may make. A step counts
+    as progress when it stores a new record or uses a round. The Store is private: a step cannot move the audit's own
+    pointer or the approved CAS, and only the decision commit sets approval."""
 
-    store: Store
+    _store: Store
     backend: Backend
     audit: Audit
     meter: Meter
     gate: Callable[[], str | None]  # the stop reason for cancel, dollars and wall clock, or None
     seconds_left: Callable[[], float]
     sync: Callable[[], None]  # persists spend and elapsed time
+    calls: CallIndex
     recorded: bool = False
     rounded: bool = False
-    _asked: Counter[tuple[str, str]] = field(default_factory=Counter)
+    _asked: Counter[CallKey] = field(default_factory=Counter)
+    _issued: dict[int, Source] = field(
+        default_factory=dict
+    )  # the sources source() returned, by identity
+
+    def head(self) -> Head:
+        return self._store.head()
+
+    def get[T: Record](self, record_digest: str, kind: type[T]) -> T:
+        return self._store.get(record_digest, kind)
+
+    def stale(self) -> frozenset[str]:
+        return self._store.stale()
+
+    def prior_store(self) -> Store | None:
+        """The store of the audit this one re-audits, read only; None for a first audit."""
+        if self.audit.prior is None:
+            return None
+        return Store.open(self._store.path.parent.parent, self.audit.prior)
 
     def put(self, record: Record) -> str:
-        fresh = not self.store.has(digest(json_bytes(record.model_dump(mode="json"))))
-        name = self.store.put(record)
+        fresh = not self._store.has(digest(json_bytes(record.model_dump(mode="json"))))
+        name = self._store.put(record)
         self.recorded = self.recorded or fresh
         return name
+
+    def set_cas(self, record_digest: str) -> None:
+        self._store.set_head(cas=record_digest)
+
+    def set_fas(self, record_digest: str) -> None:
+        self._store.set_head(fas=record_digest)
+
+    def mark_stale(self, record_digest: str) -> set[str]:
+        return self._store.mark_stale(record_digest)
+
+    def event(self, kind: str, record_digest: str = "", note: str = "") -> None:
+        self._store.record_event(kind, record_digest, note)
 
     def use_round(self) -> None:
         loop = LOOPS.get(self.audit.status)
@@ -186,17 +275,23 @@ class Context:
         self.sync()
 
     def source(self, path: str, lines: tuple[int, int] | None = None) -> Source:
-        """Text of a file at the pinned revision. Only paths in the pinned inventory can be read."""
+        """Text of a file at the pinned revision. Only paths in the pinned inventory can be read, and a line range must lie
+        within the file."""
         if self.meter.inventory is None:
             raise ValueError("the inventory is not pinned")
-        pinned = self.store.get(self.meter.inventory, Inventory)
+        pinned = self._store.get(self.meter.inventory, Inventory)
         if not any(item.path == path for item in pinned.items):
             raise ValueError(f"path is not in the pinned inventory: {path}")
         text = gitio.read_file(Path(self.audit.repo), self.audit.revision, path).decode("utf-8")
         if lines is not None:
             first, last = lines
+            total = _line_total(text)
+            if not 1 <= first <= last <= total:
+                raise ValueError(f"lines {first}-{last} are not in {path}, which has {total} lines")
             text = "\n".join(text.split("\n")[first - 1 : last])
-        return Source(path, text, lines)
+        source = Source(path, text, lines)
+        self._issued[id(source)] = source
+        return source
 
     def ask[T](
         self,
@@ -209,79 +304,90 @@ class Context:
         notes: str | None = None,
         parse: Callable[[dict[str, Any]], T] = dict,
     ) -> T:
-        """One model call. A replayed answer from an earlier attempt of this step costs nothing; a stop raises AgentStop."""
-        if role == "discriminator" and notes is not None:
-            raise ValueError("A discriminator is given only the artifact and its sources")
+        """One model call. A replayed answer from this step attempt costs nothing; a stop raises AgentStop.
+
+        The task must be registered for the role. A Discriminator takes no notes and only sources that source() returned.
+        """
+        if task not in TASKS[role]:
+            raise ValueError(f"{task} is not a {role} task")
+        if role == "discriminator":
+            if notes is not None:
+                raise ValueError("A discriminator is given only the artifact and its sources")
+            if any(self._issued.get(id(source)) is not source for source in sources):
+                raise ValueError("A discriminator is given only sources that the engine read")
         system, prompt = build_prompt(role, task, artifact, sources, notes)
-        prompt_digest = digest(prompt.encode())
-        replayed = self._journaled(role, task, prompt_digest)
-        if replayed is not None:
-            self.store.record_event("agent.replay", replayed[0], task)
-            text = replayed[1].answer
-        else:
-            text = self._send(role, task, system, prompt, prompt_digest, schema)
-        return parse_answer(task, text, parse)
+        key: CallKey = (role, task, digest(prompt.encode()), digest(json_bytes(schema)))
+        index = self._asked[key]
+        self._asked[key] += 1
+        matches = self.calls.matches(key)
+        if index < len(matches):
+            self._store.record_event("agent.replay", matches[index], task)
+            answer = self._store.get(matches[index], AgentAnswer)
+            return parse_answer(task, answer.answer, parse)
+        return self._send(role, task, system, prompt, key, schema, parse)
 
     def _send(
-        self, role: Role, task: str, system: str, prompt: str, prompt_digest: str, schema: dict
-    ) -> str:
+        self,
+        role: Role,
+        task: str,
+        system: str,
+        prompt: str,
+        key: CallKey,
+        schema: dict[str, Any],
+        parse: Callable[[dict[str, Any]], Any],
+    ) -> Any:
+        """Make one paid call. Its start and reservation are journaled before the backend is asked, so a process that dies
+        mid-call still has the reservation counted. An answer that fails parse is journaled as rejected, never replayed."""
         reason = self.gate()
         if reason is not None:
             raise AgentStop(reason)
+        reserve = self.backend.reservation(system, prompt, schema)
+        call = secrets.token_hex(8)
+        start = {"call": call, "reserve": reserve, "role": role, "task": task}
+        self._store.record_event("agent.start", note=json_bytes(start).decode())
+        self.sync()
         timeout = max(1, int(min(TIMEOUT_SECONDS, self.seconds_left())))
         settled = self.backend.send(role, task, system, prompt, schema, timeout)
         self.sync()
-        answer_digest = digest(settled.answer.encode()) if settled.answer else ""
+        status: str = settled.status
+        error = settled.error
+        value: Any = None
         record = ""
         if settled.status == "succeeded":
             record = self.put(
                 AgentAnswer(
                     role=role,
                     task=task,
-                    prompt=prompt_digest,
+                    prompt=key[2],
                     model=settled.model,
                     cost=settled.cost,
                     answer=settled.answer,
                 )
             )
-        note = {
+            try:
+                value = parse_answer(task, settled.answer, parse)
+            except AgentStop as exc:
+                status, error = "rejected", exc.reason
+        note: dict[str, Any] = {
+            "call": call,
             "role": role,
             "task": task,
             "model": settled.model,
             "cost": settled.cost,
-            "status": settled.status,
+            "status": status,
             "system": digest(system.encode()),
-            "prompt": prompt_digest,
-            "answer": answer_digest,
+            "prompt": key[2],
+            "schema": key[3],
+            "answer": digest(settled.answer.encode()) if settled.answer else "",
         }
-        if settled.error is not None:
-            note["error"] = settled.error
-        self.store.record_event("agent.call", record, json_bytes(note).decode())
-        if settled.status != "succeeded":
-            raise AgentStop(settled.error or f"The {task} call failed")
-        return settled.answer
-
-    def _journaled(
-        self, role: Role, task: str, prompt_digest: str
-    ) -> tuple[str, AgentAnswer] | None:
-        """The journaled answer for this step's nth identical ask, where n counts asks in this attempt. Earlier attempts
-        of the step settled those answers, so the journal holds them in the same order."""
-        matches = [
-            event.record
-            for event in self.store.events()
-            if event.kind == "agent.call"
-            and event.record
-            and _note(event.note).get("role") == role
-            and _note(event.note).get("task") == task
-            and _note(event.note).get("prompt") == prompt_digest
-            and _note(event.note).get("status") == "succeeded"
-        ]
-        key = (task, prompt_digest)
-        index = self._asked[key]
-        self._asked[key] += 1
-        if index >= len(matches):
-            return None
-        return matches[index], self.store.get(matches[index], AgentAnswer)
+        if error is not None:
+            note["error"] = error
+        kept = record if status == "succeeded" else ""
+        self._store.record_event("agent.call", kept, json_bytes(note).decode())
+        if status != "succeeded":
+            raise AgentStop(error or f"The {task} call failed")
+        self.calls.add(key, record)
+        return value
 
 
 @dataclass(frozen=True)
@@ -319,9 +425,6 @@ def _unbuilt(ctx: Context) -> Hold:
     return Hold("This step is not built yet")
 
 
-DEFAULT_STEPS: Mapping[str, Step] = {START: pin_inventory}
-
-
 def _with(audit: Audit, **changes: object) -> Audit:
     return Audit.model_validate({**audit.model_dump(), **changes})
 
@@ -331,8 +434,8 @@ def _key(audit: Audit, meter: Meter) -> str:
 
 
 @contextmanager
-def _run_lock(store: Store) -> Iterator[None]:
-    """The one-run-at-a-time lock of a state directory, held by a run and by a budget change."""
+def run_lock(store: Store) -> Iterator[None]:
+    """The one-run-at-a-time lock of a state directory, held by a run and by a human decision on the audit."""
     with (store.path.parent / LOCK).open("a+b") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -342,13 +445,20 @@ def _run_lock(store: Store) -> Iterator[None]:
 
 
 def settled_spend(store: Store, meter: Meter) -> float:
-    """Dollars already spent. A call is journaled as it settles, which can be after the last meter write when a run
-    crashes; the journal then holds the larger total, so the larger figure is the spend."""
+    """Dollars already spent: each journaled call's cost, plus the reservation of every call that started and never
+    settled, since its outcome is unknown. A call is journaled as it settles, which can be after the last meter write
+    when a run crashes; the larger of the meter and the journal is the spend."""
+    open_calls: dict[str, float] = {}
     journaled = 0.0
     for event in store.events():
-        if event.kind == "agent.call":
-            journaled += decode_json(event.note)["cost"]
-    return max(meter.spent, journaled)
+        if event.kind == "agent.start":
+            start = decode_json(event.note)
+            open_calls[start["call"]] = start["reserve"]
+        elif event.kind == "agent.call":
+            note = decode_json(event.note)
+            open_calls.pop(note.get("call"), None)
+            journaled += note["cost"]
+    return max(meter.spent, journaled + sum(open_calls.values()))
 
 
 class Engine:
@@ -358,8 +468,8 @@ class Engine:
         *,
         clock: Callable[[], float],
         cancelled: Callable[[], str | None],
-        steps: Mapping[str, Step] = DEFAULT_STEPS,
-        approvals: Approvals | None = None,
+        approvals: Approvals,
+        steps: Mapping[str, Step] | None = None,
     ) -> None:
         """clock is a monotonic time in seconds. cancelled returns the reason for a request to stop, or None; the run
         checks it before every step and before every model call."""
@@ -367,8 +477,8 @@ class Engine:
         self.backend: Backend | None = None  # set by run, once the run lock is held
         self._clock = clock
         self._cancelled = cancelled
-        self._steps = steps
-        self._approvals: Approvals = approvals or StoreApprovals(store)
+        self._steps = DEFAULT_STEPS if steps is None else steps
+        self._approvals = approvals
         # Spend and time of earlier runs are kept in meter.json; the backend and clock count from this run's start.
         self._spent_base = 0.0
         self._elapsed_base = 0.0
@@ -376,7 +486,7 @@ class Engine:
     def run(self, make_backend: Callable[[Audit, float], Backend]) -> Audit:
         """Run the audit from its current status until it rests. make_backend is called under the run lock with the
         audit as stored and the dollars already spent, so its budget cannot be stale."""
-        with _run_lock(self.store):
+        with run_lock(self.store):
             return self._run(make_backend)
 
     def _run(self, make_backend: Callable[[Audit, float], Backend]) -> Audit:
@@ -386,6 +496,7 @@ class Engine:
         meter = read_meter(self.store)
         spent = settled_spend(self.store, meter)
         audit = self._audit()
+        self._calls = CallIndex(self.store)
         self.backend = make_backend(audit, spent)
         if abs(self.backend.spent_dollars - spent) > 1e-9:
             raise RuntimeError("The backend's spend does not match the journal")
@@ -416,7 +527,14 @@ class Engine:
             return audit
         meter.running = Running(pid=os.getpid(), since=datetime.now(UTC))
         self._sync(meter)
-        audit = self._loop(audit, meter)
+        try:
+            audit = self._loop(audit, meter)
+        except Exception:
+            # A failure the loop could not turn into a hold: the run is over, so its marker must not outlive it.
+            with suppress(Exception):
+                meter.running = None
+                self._sync(meter)
+            raise
         meter.running = None
         self._sync(meter)
         return audit
@@ -424,55 +542,67 @@ class Engine:
     def _loop(self, audit: Audit, meter: Meter) -> Audit:
         stalls = 0
         while audit.status not in REST:
-            key = _key(audit, meter)
-            reason = self._limit_reason(audit) or self._round_reason(audit, meter, key)
-            if reason is None:
-                ctx = self._context(audit, meter)
-                try:
-                    result = self._steps.get(key, _unbuilt)(ctx)
-                except AgentStop as exc:
-                    reason = self._cancelled() or exc.reason
-                except Exception as exc:  # a bug or an I/O error in a step holds the audit; it must not lose the run
-                    reason = f"Step failed: {type(exc).__name__}: {str(exc)[:300]}"
-                else:
-                    if isinstance(result, Incomplete):
-                        return self._commit(
-                            _with(
-                                audit,
-                                status=AuditStatus.INCOMPLETE,
-                                hold_reason=result.reason,
-                                resume_from=None,
-                            ),
-                            meter,
-                            "incomplete",
-                            result.reason,
-                        )
-                    if isinstance(result, Hold):
-                        reason = result.reason
+            try:
+                key = _key(audit, meter)
+                # Every step call is preceded by the checks for its status, so entry, resume, recovery and self-loops all
+                # meet the same gate: a decision the status rests on must still hold.
+                reason = (
+                    self._limit_reason(audit)
+                    or self._round_reason(audit, meter, key)
+                    or self._gate(audit.status)
+                )
+                if reason is None:
+                    ctx = self._context(audit, meter)
+                    try:
+                        result = self._steps.get(key, _unbuilt)(ctx)
+                    except AgentStop as exc:
+                        reason = self._cancelled() or exc.reason
+                    except Exception as exc:  # a bug or an I/O error in a step holds the audit; it must not lose the run
+                        reason = f"Step failed: {type(exc).__name__}: {str(exc)[:300]}"
                     else:
-                        reason = self._refusal(key, audit, result)
-                    if reason is None and isinstance(result, AuditStatus):
-                        stalls = 0 if ctx.recorded or ctx.rounded else stalls + 1
-                        audit = self._advance(audit, meter, result)
-                        if stalls >= NO_PROGRESS_LIMIT and audit.status not in REST:
-                            reason = (
-                                f"No progress: {NO_PROGRESS_LIMIT} steps in a row recorded "
-                                f"nothing new and used no round, last at {audit.status}"
+                        if isinstance(result, Incomplete):
+                            return self._commit(
+                                _with(
+                                    audit,
+                                    status=AuditStatus.INCOMPLETE,
+                                    hold_reason=result.reason,
+                                    resume_from=None,
+                                ),
+                                meter,
+                                "incomplete",
+                                result.reason,
                             )
-            if reason is not None:
-                audit = self._hold(audit, meter, reason)
+                        if isinstance(result, Hold):
+                            reason = result.reason
+                        else:
+                            reason = self._refusal(key, audit, result)
+                        if reason is None and isinstance(result, AuditStatus):
+                            stalls = 0 if ctx.recorded or ctx.rounded else stalls + 1
+                            audit = self._advance(audit, meter, result)
+                            if stalls >= NO_PROGRESS_LIMIT and audit.status not in REST:
+                                reason = (
+                                    f"No progress: {NO_PROGRESS_LIMIT} steps in a row recorded "
+                                    f"nothing new and used no round, last at {audit.status}"
+                                )
+                if reason is not None:
+                    audit = self._hold(audit, meter, reason)
+            except Exception as exc:  # the engine's own failure (a checked read, a write) holds the audit with its reason
+                audit = self._hold(
+                    audit, meter, f"Engine failed: {type(exc).__name__}: {str(exc)[:300]}"
+                )
         return audit
 
     def _context(self, audit: Audit, meter: Meter) -> Context:
         assert self.backend is not None
         return Context(
-            store=self.store,
+            _store=self.store,
             backend=self.backend,
             audit=audit,
             meter=meter,
             gate=lambda: self._limit_reason(audit),
             seconds_left=lambda: audit.budget.wall_clock_seconds - self._elapsed(),
             sync=lambda: self._sync(meter),
+            calls=self._calls,
         )
 
     def _refusal(self, key: str, audit: Audit, status: AuditStatus | Hold) -> str | None:
@@ -483,7 +613,7 @@ class Engine:
             or status not in TRANSITIONS.get(key, frozenset())
         ):
             return INVALID_TRANSITION
-        return self._gate(status) if status != audit.status else None
+        return self._gate(status)
 
     def _gate(self, status: AuditStatus) -> str | None:
         """Entering a status needs the human decisions it rests on, checked against the head at the time."""
@@ -552,12 +682,14 @@ class Engine:
         )
 
     def _advance(self, audit: Audit, meter: Meter, status: AuditStatus) -> Audit:
-        return self._commit(
+        advanced = self._commit(
             _with(audit, status=status, hold_reason=None, resume_from=None),
             meter,
             "step",
             f"{audit.status} -> {status}",
         )
+        self._calls.reset()  # a committed status ends the step attempt: its next attempt makes its calls again
+        return advanced
 
     def _hold(self, audit: Audit, meter: Meter, reason: str) -> Audit:
         return self._commit(
@@ -644,7 +776,7 @@ def create_audit(
 def set_budget(store: Store, budget: Budget) -> Audit:
     """Replace the audit's budget with one that is raised or kept, as a new Audit record. Refused while a run holds
     the lock. A held audit stays held until it is run again, and then it continues past the cap it was held on."""
-    with _run_lock(store):
+    with run_lock(store):
         audit = store.get(store.head().audit, Audit)
         meter = read_meter(store)
         spent = settled_spend(store, meter)
@@ -665,3 +797,13 @@ def set_budget(store: Store, budget: Budget) -> Audit:
         store.set_head(audit=digest_)
         store.record_event("budget", digest_, "budget raised or kept")
         return changed
+
+
+# The SCL steps import this module's Context and Hold, so they are registered only once both are defined.
+from .scl import derive_fas, draft_cas  # noqa: E402
+
+DEFAULT_STEPS: Mapping[str, Step] = {
+    START: pin_inventory,
+    AuditStatus.DRAFTING_CAS: draft_cas,
+    AuditStatus.DERIVING_FAS: derive_fas,
+}

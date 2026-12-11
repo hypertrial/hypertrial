@@ -29,7 +29,9 @@ from .records import (
     FasVersion,
     Finding,
     Gap,
+    Handoff,
     Head,
+    Inventory,
     Obligation,
     Record,
     Report,
@@ -305,6 +307,10 @@ class Store:
                 known = set().union(*(self._keys(dependency) for dependency in record.depends))
                 if record.ref not in known:
                     raise ValueError(f"gap ref {record.ref} is not one of its dependencies")
+            case Handoff():
+                self._load(record.inventory, Inventory)
+                self._load(record.cas, CasVersion)
+                self._load(record.fas, FasVersion)
             case Report():
                 for finding in record.findings:
                     self._load(finding, Finding)

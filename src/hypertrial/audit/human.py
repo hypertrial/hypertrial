@@ -1,0 +1,178 @@
+"""The human gate on an audit's CAS: a person's edit of the head version, and the approval that the FAS derivation rests on.
+
+An approval is a decision in the decision journal, with the audit's ID and the CAS digest as its subject. It is taken in
+two steps. prepare checks the conditions and returns a single-use token; commit checks them again under the audit's run
+lock, journals the decision once, and moves the audit to deriving its FAS. A refusal is a Refused, which names its wire
+code. A refused commit returns its token to pending, unless the journal may already hold the decision.
+"""
+
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .. import decision_store, decisions
+from ..canonical import digest as sha256
+from ..canonical import json_bytes
+from . import cas, engine
+from .records import (
+    Audit,
+    AuditStatus,
+    CasVersion,
+    CoverageStatus,
+    Inventory,
+    Qualification,
+    QualStatus,
+)
+from .store import Store
+
+APPROVAL = "cas.approval"
+APPROVE = "approve"
+ACTOR = "duke_local_operator"  # the actor the bridge journals: the person who acts in Duke
+RESUMABLE_EDITS = frozenset({AuditStatus.DRAFTING_CAS, AuditStatus.AWAITING_CAS_APPROVAL})
+
+
+class Refused(ValueError):
+    """A request the audit's state does not allow. code is the wire error code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _with_status(audit: Audit, status: AuditStatus) -> Audit:
+    return Audit.model_validate(
+        {**audit.model_dump(), "status": status, "hold_reason": None, "resume_from": None}
+    )
+
+
+def _editable(audit: Audit) -> bool:
+    if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
+        return True
+    stopped = audit.status in (AuditStatus.HELD, AuditStatus.INTERRUPTED)
+    return stopped and audit.resume_from in RESUMABLE_EDITS
+
+
+def edit_cas(store: Store, base: str, raw_edits: object) -> str:
+    """Apply a person's edits to the head CAS version and return the new version's digest.
+
+    The new version is unqualified and carries no notes, so the next run qualifies it as it stands and it must be approved
+    again. Refused as a conflict unless base is the head and the audit is neither running nor past its CAS approval.
+    """
+    with engine.run_lock(store):
+        head = store.head()
+        audit = store.get(head.audit, Audit)
+        if head.cas is None or base != head.cas:
+            raise Refused("conflict", "The CAS changed since it was read; read it again")
+        if not _editable(audit):
+            raise Refused(
+                "conflict", "The CAS can be edited only while the audit awaits its CAS approval"
+            )
+        meter = engine.read_meter(store)
+        if meter.inventory is None:
+            raise ValueError("the inventory is not pinned")
+        paths = {item.path for item in store.get(meter.inventory, Inventory).items}
+        current = store.get(head.cas, CasVersion)
+        content = cas.apply_edits(
+            cas.load(store, current), cas.EDITS.validate_python(raw_edits), paths
+        )
+        digest = cas.save(
+            store.put,
+            content,
+            version=current.version + 1,
+            qualification=Qualification(),
+        )
+        moved = store.put(_with_status(audit, AuditStatus.DRAFTING_CAS))
+        store.set_head(audit=moved, cas=digest)
+        store.record_event("cas.edit", digest, f"CAS version {current.version + 1}")
+    return digest
+
+
+def _check_approval(store: Store, digest: str) -> Audit:
+    """The conditions an approval rests on, checked against the head at the time."""
+    head = store.head()
+    audit = store.get(head.audit, Audit)
+    if digest != head.cas:
+        raise Refused("stale", "The digest is not the CAS version at head; read the CAS again")
+    if store.get(digest, CasVersion).qualification.status is not QualStatus.QUALIFIED:
+        raise Refused("conflict", "The CAS version is not qualified yet")
+    if digest in store.stale():
+        raise Refused("stale", "The CAS version is stale; it rests on claims that changed")
+    if audit.status is not AuditStatus.AWAITING_CAS_APPROVAL:
+        raise Refused("conflict", "The audit is not awaiting CAS approval")
+    return audit
+
+
+def _summary(store: Store, digest: str) -> dict[str, Any]:
+    version = store.get(digest, CasVersion)
+    content = cas.load(store, version)
+    counts: Counter[CoverageStatus] = Counter(cover.status for cover in content.coverage.values())
+    return {
+        "version": version.version,
+        "digest": digest,
+        "claims": len(content.claims),
+        "heldItems": sum(1 for item in content.held if item.resolution is None),
+        "coverage": {
+            "mapped": counts[CoverageStatus.MAPPED],
+            "unresolved": counts[CoverageStatus.UNRESOLVED],
+            "outOfScope": counts[CoverageStatus.OUT_OF_SCOPE],
+        },
+    }
+
+
+def prepare_approval(
+    state: Path, store: Store, kind: str, digest: str
+) -> tuple[str, datetime, dict[str, Any]]:
+    """Check that the head CAS can be approved and store a single-use token for the approval.
+
+    Return the token, when it expires, and the summary the person reviews. The run lock is held for the check, so a
+    run cannot start while the token is being issued.
+    """
+    if kind != APPROVAL:
+        raise Refused("invalid_request", f"Unsupported decision kind: {kind}")
+    with engine.run_lock(store):
+        audit = _check_approval(store, digest)
+        summary = _summary(store, digest)
+    token, expires = decision_store.prepare(
+        state, {"auditId": audit.id, "kind": kind, "digest": digest}
+    )
+    return token, expires, summary
+
+
+def commit_approval(state: Path, token: str, request_id: str) -> str:
+    """Journal the approval a token prepared and move its audit to deriving the FAS. Return the audit's ID.
+
+    The journal is written once: when it already holds this approval, the commit only moves the audit. Any refusal before
+    the journal is written returns the token to pending; an unknown write outcome keeps it claimed, as the journal says.
+    """
+    decisions.check_request_id(request_id)
+    record, claimed = decision_store.claim(state, token)
+    digest = record["digest"]
+    store = Store.open(state, record["auditId"])
+    try:
+        with engine.run_lock(store):
+            audit = _check_approval(store, digest)
+            subject = {"auditId": audit.id, "digest": digest}
+            with decision_store.locked(state):
+                if not engine.JournalApprovals(state, audit.id).has_approval(APPROVAL, digest):
+                    decision_store.append(
+                        state,
+                        kind=APPROVAL,
+                        subject=subject,
+                        subject_digest=sha256(json_bytes(subject)),
+                        choice=APPROVE,
+                        request_id=request_id,
+                        actor=ACTOR,
+                    )
+    except decisions.DecisionError as exc:
+        if exc.code != "internal":
+            decision_store.release(claimed)
+        raise
+    except Exception:
+        decision_store.release(claimed)
+        raise
+    decision_store.discard(claimed)
+    moved = store.put(_with_status(audit, AuditStatus.DERIVING_FAS))
+    store.set_head(audit=moved, approved_cas=digest)
+    store.record_event("approved", digest, APPROVAL)
+    return audit.id

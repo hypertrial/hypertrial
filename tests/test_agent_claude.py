@@ -635,7 +635,7 @@ def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(fake_
         return ClaudeBackend(MODEL, cap)
 
     def draft(ctx):
-        ctx.ask("generator", "draft", artifact={}, schema=SCHEMA)
+        ctx.ask("generator", "cas.draft", artifact={}, schema=SCHEMA)
         return AuditStatus.AWAITING_CAS_APPROVAL
 
     def start(ctx):
@@ -643,9 +643,10 @@ def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(fake_
         return AuditStatus.DRAFTING_CAS
 
     steps = {engine.START: start, AuditStatus.DRAFTING_CAS: draft}
-    result = engine.Engine(store, clock=time.monotonic, cancelled=lambda: None, steps=steps).run(
-        backend
-    )
+    approvals = engine.JournalApprovals(tmp_path / "state", "aud-1")
+    result = engine.Engine(
+        store, clock=time.monotonic, cancelled=lambda: None, approvals=approvals, steps=steps
+    ).run(backend)
     assert result.status is AuditStatus.AWAITING_CAS_APPROVAL, result.hold_reason
 
     [call] = [event for event in store.events() if event.kind == "agent.call"]

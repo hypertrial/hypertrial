@@ -1,6 +1,7 @@
 """The audit engine through fake steps and a scripted backend: the stop conditions, resume, crash recovery and the Start node."""
 
 import fcntl
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -8,11 +9,13 @@ from builders import audit as make_audit
 from builders import claim
 from helpers import commit, git
 
+from hypertrial import decision_store
 from hypertrial.audit import engine
-from hypertrial.audit.agents import AgentStop, FakeBackend
+from hypertrial.audit.agents import AgentStop, FakeBackend, Source
 from hypertrial.audit.engine import AuditBusy, Context, Engine, Hold, Meter, Running, read_meter
 from hypertrial.audit.records import Audit, AuditStatus, Budget, Inventory, Scope
 from hypertrial.audit.store import Store
+from hypertrial.canonical import digest as digest_of
 from hypertrial.canonical import json_bytes
 from hypertrial.state import write_record
 
@@ -66,6 +69,11 @@ def store(state, repo):
     return make_store(state, root, revision)
 
 
+def approvals_for(store):
+    """The decision journal of the state directory that holds the store."""
+    return engine.JournalApprovals(store.path.parent.parent, store.path.name)
+
+
 def run_engine(store, clock, *, backend=None, steps=None, cancelled=lambda: False):
     merged = {**engine.DEFAULT_STEPS, **(steps or {})}
     backend = backend or FakeBackend({})
@@ -77,7 +85,10 @@ def run_engine(store, clock, *, backend=None, steps=None, cancelled=lambda: Fals
         return backend
 
     stop = lambda: engine.CANCELLED if cancelled() else None  # noqa: E731
-    return Engine(store, clock=clock, cancelled=stop, steps=merged).run(make_backend)
+    engine_ = Engine(
+        store, clock=clock, cancelled=stop, approvals=approvals_for(store), steps=merged
+    )
+    return engine_.run(make_backend)
 
 
 def _audit(store):
@@ -163,10 +174,10 @@ def test_two_steps_in_a_row_that_record_nothing_new_hold_the_audit_as_no_progres
 
 
 def test_the_dollar_budget_holds_before_the_step_that_would_start_past_it(store):
-    backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
+    backend = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=2.0)
 
     def draft(ctx: Context):
-        ctx.ask("generator", "draft", artifact={"n": len(backend.calls)}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"n": len(backend.calls)}, schema={})
         ctx.put(claim(id=f"c{len(backend.calls)}"))
         return DRAFTING
 
@@ -227,14 +238,14 @@ def test_a_scope_path_the_revision_lacks_holds_the_audit_at_start(state, repo):
     assert read_meter(store).inventory is None
 
 
-def test_a_scope_directory_counts_as_present_and_the_unbuilt_step_holds_the_audit(state, repo):
+def test_a_scope_directory_counts_as_present_and_the_pinned_inventory_is_kept(state, repo):
     root, revision = repo
     store = make_store(state, root, revision, paths=["src"])
 
-    audit = run_engine(store, Clock())
+    audit = run_engine(store, Clock(), steps={DRAFTING: lambda ctx: Hold("stop here")})
 
     assert read_meter(store).inventory is not None
-    assert audit.status is HELD and audit.hold_reason == "This step is not built yet"
+    assert audit.status is HELD and audit.hold_reason == "stop here"
 
 
 def test_a_run_that_never_returned_is_interrupted_and_the_next_run_resumes_it(store):
@@ -261,13 +272,13 @@ def test_spend_and_elapsed_time_persist_across_engine_instances(store):
     flag = {"cancelled": False}
 
     def draft(ctx: Context):
-        ctx.ask("generator", "draft", artifact={"run": 1}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"run": 1}, schema={})
         ctx.put(claim(id="c1"))
         clock.now += 10
         flag["cancelled"] = True
         return DRAFTING
 
-    first = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.5)
+    first = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=1.5)
     run_engine(
         store,
         clock,
@@ -279,13 +290,13 @@ def test_spend_and_elapsed_time_persist_across_engine_instances(store):
     assert read_meter(store).elapsed == pytest.approx(10)
 
     def finish(ctx: Context):
-        ctx.ask("generator", "draft", artifact={"run": 2}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"run": 2}, schema={})
         ctx.put(claim(id="c2"))
         clock.now += 10
         return WAITING
 
     flag["cancelled"] = False
-    second = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.5)
+    second = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=1.5)
     audit = run_engine(
         store,
         clock,
@@ -351,15 +362,15 @@ def test_create_audit_pins_the_commit_even_with_uncommitted_changes(state, repo)
 
 def record_call(store, cost):
     """What ClaudeBackend journals for a settled call."""
-    note = {"role": "generator", "task": "draft", "model": "claude-haiku-5-5", "cost": cost}
+    note = {"role": "generator", "task": "cas.draft", "model": "claude-haiku-5-5", "cost": cost}
     store.record_event("agent.call", note=json_bytes({**note, "status": "succeeded"}).decode())
 
 
 def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
-    backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
+    backend = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=2.0)
 
     def draft(ctx: Context):
-        ctx.ask("generator", "draft", artifact={"n": len(backend.calls)}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"n": len(backend.calls)}, schema={})
         ctx.put(claim(id=f"c{len(backend.calls)}"))
         return DRAFTING
 
@@ -372,13 +383,13 @@ def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
     )
 
     later = FakeBackend(
-        {"draft": {"ok": True}},
+        {"cas.draft": {"ok": True}},
         spent=engine.settled_spend(store, read_meter(store)),
         cost_per_call=2.0,
     )
 
     def finish(ctx: Context):
-        ctx.ask("generator", "draft", artifact={"n": len(backend.calls)}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"n": len(backend.calls)}, schema={})
         ctx.put(claim(id="done"))
         return WAITING
 
@@ -506,11 +517,11 @@ def test_a_step_that_stores_the_same_record_again_is_a_stall(store):
 
 
 def test_a_step_that_asks_stops_before_the_call_that_would_pass_the_dollar_budget(store):
-    backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
+    backend = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=2.0)
 
     def many(ctx: Context):
         for _ in range(4):
-            ctx.ask("generator", "draft", artifact={}, schema={})
+            ctx.ask("generator", "cas.draft", artifact={}, schema={})
         return DRAFTING
 
     audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: many})
@@ -519,22 +530,22 @@ def test_a_step_that_asks_stops_before_the_call_that_would_pass_the_dollar_budge
 
 
 def test_a_crash_after_paid_answers_replays_them_on_resume_and_pays_only_for_new_asks(store):
-    first = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.0)
+    first = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=1.0)
 
     def two_then_crash(ctx: Context):
-        ctx.ask("generator", "draft", artifact={"n": 1}, schema={})
-        ctx.ask("generator", "draft", artifact={"n": 2}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"n": 1}, schema={})
+        ctx.ask("generator", "cas.draft", artifact={"n": 2}, schema={})
         raise Interrupted
 
     with pytest.raises(Interrupted):
         run_engine(store, Clock(), backend=first, steps={DRAFTING: two_then_crash})
     assert len(first.calls) == 2
 
-    second = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.0)
+    second = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=1.0)
 
     def three(ctx: Context):
         for n in (1, 2, 3):
-            ctx.ask("generator", "draft", artifact={"n": n}, schema={})
+            ctx.ask("generator", "cas.draft", artifact={"n": n}, schema={})
         return WAITING
 
     audit = run_engine(store, Clock(), backend=second, steps={DRAFTING: three})
@@ -547,7 +558,9 @@ def test_a_crash_after_paid_answers_replays_them_on_resume_and_pays_only_for_new
 
 def test_discriminators_are_given_only_the_artifact_and_its_sources(store):
     def judge(ctx: Context):
-        ctx.ask("discriminator", "judge", artifact={}, schema={}, notes="a generator's reasoning")
+        ctx.ask(
+            "discriminator", "cas.qualify", artifact={}, schema={}, notes="a generator's reasoning"
+        )
         return WAITING
 
     audit = run_engine(store, Clock(), steps={DRAFTING: judge})
@@ -585,7 +598,7 @@ def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_d
 
     from hypertrial.audit.records import Qualification, QualStatus
 
-    eng = Engine(store, clock=Clock(), cancelled=lambda: None)
+    eng = Engine(store, clock=Clock(), cancelled=lambda: None, approvals=approvals_for(store))
 
     def put_cas(**changes):
         digest = store.put(make_cas(**changes))
@@ -609,12 +622,188 @@ def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_d
     assert (
         eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS approval is not recorded"
     )
-    store.record_event("approval", qualified, "cas.approval")
+    subject = {"auditId": store.path.name, "digest": qualified}
+    with decision_store.locked(store.path.parent.parent):
+        decision_store.append(
+            store.path.parent.parent,
+            kind="cas.approval",
+            subject=subject,
+            subject_digest=digest_of(json_bytes(subject)),
+            choice="approve",
+            request_id="approve-1",
+            actor="duke_local_operator",
+        )
     assert eng._gate(AuditStatus.DERIVING_FAS) is None
 
 
 def test_publishing_is_refused_without_a_published_report_at_head(store):
-    eng = Engine(store, clock=Clock(), cancelled=lambda: None)
+    eng = Engine(store, clock=Clock(), cancelled=lambda: None, approvals=approvals_for(store))
     assert (
         eng._gate(AuditStatus.PUBLISHED) == "Cannot publish: there is no published report at head"
     )
+
+
+class DiesInSend(FakeBackend):
+    """A backend whose process dies while a paid call is in flight."""
+
+    def send(self, *args, **kwargs):
+        raise Interrupted
+
+
+def test_an_answer_that_fails_its_parse_is_rejected_and_never_replayed(store):
+    backend = FakeBackend({"cas.draft": [{"bad": 1}, {"ok": True}]}, cost_per_call=0.5)
+
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={}, schema={}, parse=lambda a: a["ok"])
+        return WAITING
+
+    held = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert held.status is HELD and held.hold_reason == "invalid answer for cas.draft"
+    calls = [json.loads(e.note) for e in store.events() if e.kind == "agent.call"]
+    assert [call["status"] for call in calls] == ["rejected"]
+    assert calls[0]["cost"] == 0.5  # a rejected answer was still paid for
+
+    audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert audit.status is WAITING
+    assert (
+        len(backend.calls) == 2
+    )  # the resume made its own call rather than replaying the rejected answer
+
+
+def test_a_status_is_gated_before_its_step_runs_even_on_resume(store):
+    ran = []
+    base = _audit(store)
+    deriving = make_audit(
+        repo=base.repo,
+        revision=base.revision,
+        scope={"paths": []},
+        budget=BUDGET,
+        status="deriving_fas",
+    )
+    store.set_head(audit=store.put(deriving))
+
+    def derive(ctx: Context):
+        ran.append(True)
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), steps={AuditStatus.DERIVING_FAS: derive})
+    assert ran == []
+    assert audit.status is HELD
+    assert audit.hold_reason == "Cannot derive FAS: the CAS version is not approved"
+
+
+def test_a_call_in_flight_when_the_process_dies_still_counts_its_reservation(store):
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={}, schema={})
+        return WAITING
+
+    with pytest.raises(Interrupted):
+        run_engine(
+            store, Clock(), backend=DiesInSend({}, cost_per_call=2.0), steps={DRAFTING: draft}
+        )
+
+    assert "agent.start" in kinds(store) and "agent.call" not in kinds(store)
+    assert read_meter(store).running is not None  # the run never returned, so its marker stays
+    assert engine.settled_spend(store, read_meter(store)) == pytest.approx(2.0)
+
+
+def test_a_step_run_again_makes_its_calls_again(store):
+    backend = FakeBackend({"cas.draft": [{"n": 1}, {"n": 2}]}, cost_per_call=0.1)
+
+    def draft(ctx: Context):
+        answer = ctx.ask("generator", "cas.draft", artifact={}, schema={})
+        return DRAFTING if answer["n"] == 1 else WAITING
+
+    audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert audit.status is WAITING
+    assert (
+        len(backend.calls) == 2
+    )  # identical prompts in two attempts of the same status are two calls
+
+
+def test_a_held_step_that_resumes_replays_the_answers_it_already_had(store):
+    backend = FakeBackend({"cas.draft": [{"n": 1}, {"n": 2}]}, cost_per_call=0.1)
+    state = {"held": False}
+
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={}, schema={})
+        if not state["held"]:
+            state["held"] = True
+            return Hold("stop here")
+        return WAITING
+
+    assert run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft}).status is HELD
+    audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert audit.status is WAITING
+    assert len(backend.calls) == 1  # the resumed attempt replayed its answer for free
+
+
+def test_a_discriminator_is_given_only_sources_the_engine_read(store):
+    def judge(ctx: Context):
+        ctx.ask(
+            "discriminator",
+            "cas.qualify",
+            artifact={},
+            schema={},
+            sources=[Source("README.md", "# Queue\n")],
+        )
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: judge})
+    assert audit.hold_reason.startswith(
+        "Step failed: ValueError: A discriminator is given only sources"
+    )
+
+
+def test_a_discriminator_is_asked_only_registered_tasks(store):
+    def judge(ctx: Context):
+        ctx.ask("discriminator", "cas.draft", artifact={}, schema={})
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: judge})
+    assert audit.hold_reason.startswith(
+        "Step failed: ValueError: cas.draft is not a discriminator task"
+    )
+
+
+def test_a_line_range_outside_the_file_is_refused(store):
+    def read(ctx: Context):
+        ctx.source("src/queue.py", (1, 9))
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: read})
+    assert audit.hold_reason.startswith(
+        "Step failed: ValueError: lines 1-9 are not in src/queue.py"
+    )
+
+
+def test_a_step_cannot_reach_the_store_or_its_head(store):
+    seen = {}
+
+    def probe(ctx: Context):
+        seen["store"] = hasattr(ctx, "store")
+        return WAITING
+
+    run_engine(store, Clock(), steps={DRAFTING: probe})
+    assert seen == {"store": False}
+
+
+def test_an_engine_failure_holds_the_audit_and_clears_the_run_marker(store, monkeypatch):
+    def broken(self, status):
+        raise ValueError("journal is malformed")
+
+    monkeypatch.setattr(Engine, "_gate", broken)
+    audit = run_engine(store, Clock(), steps={DRAFTING: lambda ctx: WAITING})
+    assert audit.status is HELD
+    assert audit.hold_reason.startswith("Engine failed: ValueError: journal is malformed")
+    assert read_meter(store).running is None
+
+
+def test_a_failure_the_engine_cannot_record_clears_the_run_marker_and_raises(store, monkeypatch):
+    def fail(self, *args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Engine, "_commit", fail)
+    with pytest.raises(OSError):
+        run_engine(store, Clock(), steps={DRAFTING: lambda ctx: WAITING})
+    assert read_meter(store).running is None

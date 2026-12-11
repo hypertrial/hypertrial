@@ -1,8 +1,9 @@
 """The decision journal writer and the single-use pending decision tokens.
 
-The only writer of the journal. Every append holds the directory lock, checks the new entry with
-the same chain rules the reader uses, and rolls the journal back when the write fails. Tokens are
-renamed to claim them, so each one is used once.
+The only writer of the journal. Every append holds the journal's lock, reads the journal from its file and checks the new
+entry with the same chain rules the reader uses, so no caller's copy of the chain can be stale. Tokens are renamed to
+claim them, so each one is used once. A token expires TOKEN_SECONDS after it is prepared, and no more than MAX_PENDING
+may wait at once.
 """
 
 import contextlib
@@ -10,8 +11,9 @@ import errno
 import fcntl
 import logging
 import os
+import secrets
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import decisions
@@ -45,7 +47,7 @@ def _sync(fd: int) -> None:
 
 @contextmanager
 def locked(state: Path):
-    """Hold the journal lock; every append and every pending-token change runs under it."""
+    """Hold the directory lock that serialises pending-token changes, and any check made before an append."""
     directory = decisions.directory(state)
     durable_directory(directory)
     fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -54,27 +56,31 @@ def locked(state: Path):
         yield
 
 
-def _committed_length(fd: int) -> int:
-    """Bytes through the last newline, so an unterminated tail left by a failed write is cut off."""
-    end = os.fstat(fd).st_size
-    while end:
-        start = max(0, end - 65536)
-        index = os.pread(fd, end - start, start).rfind(b"\n")
-        if index != -1:
-            return start + index + 1
-        end = start
-    return 0
-
-
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[os.write(fd, view) :]
 
 
+def _write_entry(state: Path, fd: int, committed: int, line: bytes) -> None:
+    """Write the line after the committed prefix. A write that fails is rolled back, and its outcome is unknown."""
+    try:
+        os.ftruncate(fd, committed)
+        os.lseek(fd, committed, os.SEEK_SET)
+        _write_all(fd, line)
+        _sync(fd)
+        sync_directory(decisions.directory(state))
+    except BaseException as exc:
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, committed)
+            _sync(fd)
+        if not isinstance(exc, Exception):
+            raise
+        raise DecisionError("internal", UNKNOWN) from exc
+
+
 def append(
     state: Path,
-    entries: list[dict],
     *,
     kind: str,
     subject: dict,
@@ -83,39 +89,14 @@ def append(
     request_id: str,
     actor: str,
 ) -> dict:
-    """Append one entry. The caller holds locked(state) and passes the entries it read.
+    """Append one entry and return it. The caller holds locked(state).
 
-    The chain rules run over those entries and the new one before anything is written, so the
-    writer refuses exactly what the reader would refuse. Any failure after the write starts
-    rolls the journal back to its prior length and is reported as internal.
+    The journal is read from its file under the journal's lock, so the chain head is what the file holds at that moment.
+    The chain rules run over that content and the new entry before anything is written, so the writer refuses exactly
+    what the reader would refuse. A torn tail is cut off; a final entry that parses without its newline blocks the write.
     """
     if subject_digest != digest(json_bytes(subject)):
         raise DecisionError("invalid_request", "subject digest mismatch")
-    chain = decisions.Chain()
-    for existing in entries:
-        chain.check(existing)
-    body = {
-        "seq": chain.count + 1,
-        "prev": chain.prev,
-        "at": now(),
-        "kind": kind,
-        "subject": subject,
-        "subjectDigest": subject_digest,
-        "choice": choice,
-        "requestId": request_id,
-        "actor": actor,
-    }
-    line = json_bytes({**body, "digest": digest(json_bytes(body))})
-    try:
-        candidate = decisions.parse(
-            line
-        )  # a line the reader would refuse never reaches the journal
-    except ValueError as exc:
-        raise DecisionError("invalid_request", str(exc)) from None
-    try:
-        chain.check(candidate)
-    except ValueError as exc:
-        raise DecisionError("conflict", str(exc)) from None
     try:
         fd = os.open(
             decisions.directory(state) / decisions.JOURNAL,
@@ -124,31 +105,40 @@ def append(
         )
     except OSError as exc:
         raise DecisionError("internal", UNKNOWN) from exc
-    committed, closing = None, False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        committed = _committed_length(fd)
-        os.ftruncate(fd, committed)
-        os.lseek(fd, committed, os.SEEK_SET)
-        _write_all(fd, line)
-        _sync(fd)
-        sync_directory(decisions.directory(state))
-        closing = True
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = b"".join(iter(lambda: os.read(fd, 65536), b""))
+        try:
+            _, committed, chain = decisions.read_journal(data)
+        except ValueError as exc:
+            raise DecisionError("internal", str(exc)) from None
+        body = {
+            "seq": chain.count + 1,
+            "prev": chain.prev,
+            "at": now(),
+            "kind": kind,
+            "subject": subject,
+            "subjectDigest": subject_digest,
+            "choice": choice,
+            "requestId": request_id,
+            "actor": actor,
+        }
+        line = json_bytes({**body, "digest": digest(json_bytes(body))})
+        try:
+            candidate = decisions.parse(
+                line
+            )  # a line the reader would refuse never reaches the journal
+        except ValueError as exc:
+            raise DecisionError("invalid_request", str(exc)) from None
+        try:
+            chain.check(candidate)
+        except ValueError as exc:
+            raise DecisionError("conflict", str(exc)) from None
+        _write_entry(state, fd, committed, line)
+        return candidate
+    finally:
         os.close(fd)
-    except BaseException as exc:
-        # Roll back a write that was not made durable. A failed close comes after the sync, so the entry is durable.
-        if committed is not None and not closing:
-            with contextlib.suppress(OSError):
-                os.ftruncate(fd, committed)
-                _sync(fd)
-        if not closing:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if not isinstance(exc, Exception):
-            raise
-        # The line may or may not be durable; the journal says which.
-        raise DecisionError("internal", UNKNOWN) from exc
-    return candidate
 
 
 def _pending_path(state: Path, token: str) -> Path:
@@ -157,6 +147,22 @@ def _pending_path(state: Path, token: str) -> Path:
 
 def store_pending(state: Path, token: str, record: dict) -> None:
     write_record(_pending_path(state, token), json_bytes(record), sync=_sync)
+
+
+def prepare(state: Path, record: dict) -> tuple[str, datetime]:
+    """Store a pending decision under a new single-use token. Return the token and when it expires.
+
+    Refused while MAX_PENDING decisions are pending, so an abandoned prepare cannot grow the queue without limit.
+    """
+    with locked(state):
+        if pending_count(state) >= MAX_PENDING:
+            raise DecisionError(
+                "conflict", "Too many decisions are pending; commit or let one expire first"
+            )
+        token = secrets.token_urlsafe(32)
+        expires = datetime.now(UTC) + timedelta(seconds=TOKEN_SECONDS)
+        store_pending(state, token, {**record, "expiresAt": expires.isoformat()})
+    return token, expires
 
 
 def pending_record(state: Path, token: str) -> dict | None:
@@ -215,8 +221,11 @@ def _absent(claimed: Path) -> DecisionError:
     return DecisionError("stale", INVALID)
 
 
-def claim(state: Path, token: str, request_id: str) -> tuple[dict, Path]:
-    """Take a pending decision once. The rename is atomic, so only one commit can win it."""
+def claim(state: Path, token: str) -> tuple[dict, Path]:
+    """Take a pending decision once. The rename is atomic, so only one commit can win it.
+
+    An expired token is removed and refused, as is one that was never prepared or was already claimed.
+    """
     path = _pending_path(state, token)
     claimed = path.with_suffix(".claimed")
     try:
@@ -231,8 +240,6 @@ def claim(state: Path, token: str, request_id: str) -> tuple[dict, Path]:
     if expires <= datetime.now(UTC):
         path.unlink(missing_ok=True)
         raise DecisionError("stale", INVALID)
-    if record["requestId"] != request_id:
-        raise DecisionError("conflict", "requestId differs from the one given at prepare")
     try:
         os.rename(path, claimed)
     except FileNotFoundError:

@@ -32,6 +32,10 @@ const resultMethods: Record<string, string> = {
   auditBudgetSet: 'audit.setBudget',
   inventory: 'inventory.get',
   recordRaw: 'record.get',
+  casView: 'cas.get',
+  casEdited: 'cas.edit',
+  decisionPrepared: 'decision.prepare',
+  decisionCommitted: 'decision.commit',
 };
 const errorExamples = ['conflictError', 'apiKeyInvalidError', 'tooLargeError', 'noRunError'];
 // Requests, and lean results Duke no longer reads.

@@ -1,7 +1,6 @@
 """Local versioned JSONL bridge for Duke: the Docker runner, its image builds, the Claude API key and operation receipts."""
 
 import fcntl
-import functools
 import re
 import secrets
 import subprocess
@@ -9,12 +8,11 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from importlib.metadata import version
 from pathlib import Path
 
-from . import colima, image, keychain, package_digest, process, proof_checker
+from . import colima, identity, image, keychain, process, proof_checker
 from .agent_claude import MODELS, ClaudeAgent, claude_status
-from .audit import engine
+from .audit import cas, engine, human
 from .audit.agents import Backend, ClaudeBackend
 from .audit.engine import AuditBusy
 from .audit.records import Audit, Budget, Inventory, Scope
@@ -45,6 +43,10 @@ _ALLOWED = {
     "audit.setBudget": {"auditId", "budget"},
     "inventory.get": {"auditId", "offset", "limit"},
     "record.get": {"auditId", "digest"},
+    "cas.get": {"auditId", "digest"},
+    "cas.edit": {"auditId", "baseDigest", "edits"},
+    "decision.prepare": {"auditId", "kind", "digest"},
+    "decision.commit": {"token", "requestId"},
 }
 _RUNNER_KINDS = ("runner.start", "runner.image.build")
 _LIST_LIMIT = 50  # repo.refs lists, newest first
@@ -124,12 +126,6 @@ def _reserved(state):
     with (state / "bridge-operations" / ".reservation.lock").open("a+b") as reservation:
         fcntl.flock(reservation, fcntl.LOCK_EX)
         yield
-
-
-@functools.cache
-def identity() -> dict:
-    """The Hypertrial identity Duke pins: the package version and the digest of its Python sources."""
-    return {"version": version("hypertrial"), "packageDigest": package_digest()}
 
 
 def secret_status() -> dict:
@@ -736,9 +732,12 @@ class Bridge:
             return backend
 
         try:
-            engine.Engine(store, clock=time.monotonic, cancelled=lambda: run.reason).run(
-                make_backend
-            )
+            engine.Engine(
+                store,
+                clock=time.monotonic,
+                cancelled=lambda: run.reason,
+                approvals=engine.JournalApprovals(state, audit_id),
+            ).run(make_backend)
         except AuditBusy as exc:
             raise BridgeConflict(str(exc), exc.operation_id) from exc
         return _store_summary(store)
@@ -770,6 +769,41 @@ class Bridge:
             return store.read_json(_string(params, "digest", maximum=64))
         except FileNotFoundError as exc:
             raise BridgeNotFound("Unknown record") from exc
+
+    def cas_get(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest = _string(params, "digest", maximum=64) if "digest" in params else store.head().cas
+        if digest is None:
+            raise BridgeNotFound("The audit has no CAS yet")
+        try:
+            return cas.view(store, digest)
+        except FileNotFoundError as exc:
+            raise BridgeNotFound("Unknown CAS version") from exc
+
+    def cas_edit(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest = human.edit_cas(
+            store, _string(params, "baseDigest", maximum=64), params.get("edits")
+        )
+        return cas.view(store, digest)
+
+    def decision_prepare(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        token, expires, summary = human.prepare_approval(
+            state_directory(self.state),
+            store,
+            _string(params, "kind", maximum=64),
+            _string(params, "digest", maximum=64),
+        )
+        return {"token": token, "expiresAt": expires.isoformat(), "summary": summary}
+
+    def decision_commit(self, params):
+        audit_id = human.commit_approval(
+            state_directory(self.state),
+            _string(params, "token", maximum=256),
+            _string(params, "requestId", maximum=128),
+        )
+        return _store_summary(_open_audit(self.state, audit_id))
 
     def api_key_status(self) -> dict:
         """The key status from a Keychain read at most _API_KEY_SECONDS old; a set or clear drops it."""
@@ -819,6 +853,14 @@ class Bridge:
             return self.inventory_get(params)
         if method == "record.get":
             return self.record_get(params)
+        if method == "cas.get":
+            return self.cas_get(params)
+        if method == "cas.edit":
+            return self.cas_edit(params)
+        if method == "decision.prepare":
+            return self.decision_prepare(params)
+        if method == "decision.commit":
+            return self.decision_commit(params)
         if method in ("settings.setApiKey", "settings.clearApiKey"):
             self.api_key = None  # the next status reads the Keychain again
             if method == "settings.setApiKey":
