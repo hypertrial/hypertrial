@@ -121,6 +121,24 @@ class RunOutcome(StrEnum):
     STOPPED = "stopped"
 
 
+class ProofStatus(StrEnum):
+    VALIDATED = "validated"  # z3 proved the negation unsatisfiable, or the Lean checker accepted the solution
+    REFUTED = "refuted"  # z3 found a model of the negation
+    UNKNOWN = "unknown"  # z3 gave up
+    REJECTED = "rejected"  # the check itself is not acceptable: a script or a solution that does not qualify
+    INCOMPLETE = "incomplete"  # the checker did not finish
+
+
+# How a proof's status reads as a run's outcome: only a validated proof passes, only a refuted one fails.
+PROOF_OUTCOMES = {
+    ProofStatus.VALIDATED: RunOutcome.PASSED,
+    ProofStatus.REFUTED: RunOutcome.FAILED,
+    ProofStatus.UNKNOWN: RunOutcome.ERROR,
+    ProofStatus.REJECTED: RunOutcome.ERROR,
+    ProofStatus.INCOMPLETE: RunOutcome.ERROR,
+}
+
+
 class Verdict(StrEnum):
     SUPPORTS = "supports"
     CONTRADICTS = "contradicts"
@@ -136,11 +154,20 @@ class FindingState(StrEnum):
 class CritiqueVerdict(StrEnum):
     REPRODUCED = "reproduced"
     WITNESS_CONFIRMED = "witness_confirmed"
+    CONFIRMED = "confirmed"  # a supports finding's evidence meets its obligation's standard
     REJECTED = "rejected"
 
 
-# Critique verdicts that count toward corroborating a finding.
+# Critique verdicts that count toward corroborating a contradiction, and toward confirming a supports finding.
 CORROBORATING = frozenset({CritiqueVerdict.REPRODUCED, CritiqueVerdict.WITNESS_CONFIRMED})
+CONFIRMING = frozenset({CritiqueVerdict.CONFIRMED})
+
+
+class ResultKind(StrEnum):
+    ESTABLISHED = "established"
+    BUG = "bug"
+    MODEL_RESULT_WITH_GAP = "model_result_with_gap"  # a proof of a model, with no tying trace or no model-to-code evidence
+    GAP = "gap"
 
 
 class GapLabel(StrEnum):
@@ -410,8 +437,14 @@ class TraceBody(Record):
 
 
 class ProofBody(Record):
-    source: Text
-    stated_property: Text  # the model property the proof establishes
+    source: Text  # z3: the SMT-LIB2 script, which asserts the negation of the property; lean: the submitted solution
+    stated_property: Text  # z3: the model property in words; lean: the approved Lean source with its theorem statements
+    theorem: Ident | None = None  # lean: the approved theorem the solution must prove
+    allowed_imports: list[Text] = []  # lean: the modules the solution may import
+    permitted_axioms: list[Text] = []  # lean: the axioms the theorem may depend on
+    model_of: list[
+        Source
+    ]  # the code this proof's model stands for; empty makes the result a model result
 
 
 class Controls(Record):
@@ -435,13 +468,21 @@ class Check(Record):
             raise ValueError(
                 "a trace check needs a trace body; z3 and lean checks need a proof body"
             )
+        if self.kind is CheckKind.LEAN and getattr(self.body, "theorem", None) is None:
+            raise ValueError("a lean check names the approved theorem it proves")
         _unique(self.obligations, "obligation ref")
         return self
 
 
 class ToolIdentity(Record):
     package_version: Text
-    digest: Digest
+    package_digest: Digest  # the digest of the Hypertrial package's Python sources
+    harness_sha256: Digest | None = (
+        None  # a trace run: the trace harness bytes that ran in the sandbox
+    )
+    checker: dict[str, JsonValue] | None = (
+        None  # a proof run: the z3 or Lean checker identity, with its image
+    )
 
 
 class Observed(Record):
@@ -451,22 +492,47 @@ class Observed(Record):
     matched: bool
 
 
+class ProofResult(Record):
+    status: ProofStatus
+    detail: Text
+    counterexample: str | None = None  # the model z3 found for a refuted property
+
+    @model_validator(mode="after")
+    def _counterexample(self) -> Self:
+        if self.counterexample is not None and self.status is not ProofStatus.REFUTED:
+            raise ValueError("only a refuted proof has a counterexample")
+        return self
+
+
 class RunRecord(Record):
     check: Digest  # digest of the Check record that ran
     revision: ObjectId
-    image: Text
+    image: Text | None = (
+        None  # the image the run executed in: the target's for a trace, the checker's for a proof
+    )
     tool: ToolIdentity
-    entry_point: Text
+    entry_point: Text | None = None  # a trace run names the entry point it ran
     observations: list[Observed] = []
     unattempted: list[Ident] = []  # step IDs never reached
     outcome: RunOutcome
     limits: list[Text] = []  # what the run could not establish, such as a model-only result
+    proof: ProofResult | None = None  # a proof run's result, in place of observations
     depends: list[Digest]
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
         if self.depends != [self.check]:
             raise ValueError("depends must list the check digest")
+        if self.proof is not None:
+            if self.observations or self.unattempted or self.entry_point is not None:
+                raise ValueError(
+                    "a proof run has no observations, unattempted steps or entry point"
+                )
+            if self.outcome is not PROOF_OUTCOMES[self.proof.status]:
+                raise ValueError("a proof run's outcome follows from its proof status")
+            return self
+        if self.image is None or self.entry_point is None:
+            raise ValueError("a trace run names its image and its entry point")
         _unique((item.observation for item in self.observations), "observation ID")
         attempted = {item.step for item in self.observations}
         if attempted & set(self.unattempted):
@@ -495,8 +561,10 @@ class Finding(Record):
     obligation: Ref
     verdict: Verdict
     state: FindingState
+    statement: Text  # the Generator's plain account of the evidence
     proposer: Text  # the agent that proposed the finding
     runs: list[Digest] = Field(min_length=1)  # digests of the RunRecords it rests on
+    reproduction: Digest | None = None  # the fresh run that reproduced a contradiction; one of runs
     cited: list[Cite] = []
     critiques: list[Critique] = []
     depends: list[Digest]
@@ -505,14 +573,31 @@ class Finding(Record):
     def _consistent(self) -> Self:
         if self.depends != self.runs:
             raise ValueError("depends must list the run digests, in order")
+        if self.verdict is Verdict.OPEN:
+            raise ValueError("an open verdict is not a finding: the obligation stays open")
+        if self.reproduction is not None and self.reproduction not in self.runs:
+            raise ValueError("the reproduction is one of the finding's runs")
         if any(critique.agent == self.proposer for critique in self.critiques):
             raise ValueError("a finding's proposer cannot critique it")
-        if self.state is FindingState.CORROBORATED and not any(
-            critique.verdict in CORROBORATING for critique in self.critiques
-        ):
-            raise ValueError(
-                "a corroborated finding needs a reproduced or witness-confirmed critique from another agent"
-            )
+        if self.state is not FindingState.CORROBORATED:
+            return self
+        if self.verdict is Verdict.CONTRADICTS:
+            # A bug needs its reproduction and two separate Discriminators, both of which must be positive.
+            agents = {critique.agent for critique in self.critiques}
+            if (
+                self.reproduction is None
+                or len(self.critiques) < 2
+                or len(agents) != len(self.critiques)
+                or any(critique.verdict not in CORROBORATING for critique in self.critiques)
+            ):
+                raise ValueError(
+                    "a corroborated contradiction needs its reproduction and two positive critiques from separate agents"
+                )
+        elif self.verdict is Verdict.SUPPORTS:
+            if not any(critique.verdict in CONFIRMING for critique in self.critiques):
+                raise ValueError("a corroborated supports finding needs a confirming critique")
+        else:
+            raise ValueError("only a supports or contradicts finding is corroborated")
         return self
 
 
@@ -526,7 +611,7 @@ class Gap(Record):
 class ResultRow(Record):
     obligation: Ref
     cornerstone: bool
-    result: Verdict | GapLabel
+    result: ResultKind
     evidence: Evidence
     coverage: str
     limits: str
@@ -541,6 +626,7 @@ class Report(Record):
     scope: Scope
     cas: Digest
     fas: Digest
+    summary: Text  # a plain statement of the outcome, including when no supported bugs were found
     results: list[ResultRow]
     findings: list[Digest]
     gaps: list[Digest]
@@ -565,6 +651,25 @@ class Report(Record):
             )
         if (self.state is ReportState.PUBLISHED) != (self.frozen_digest is not None):
             raise ValueError("a published report names the draft it freezes; a draft names none")
+        return self
+
+
+class Proposal(Record):
+    """One Implementation Verification Loop round's check proposals for a batch of obligations: the checks that qualified
+    and were stored, and the notes that the next round refines from. Its obligations are the ones it asked about."""
+
+    round: int = Field(ge=1)
+    obligations: list[Digest] = Field(min_length=1)  # digests of the Obligation records asked about
+    checks: list[Digest] = []  # digests of the qualified Check records this round stored
+    notes: str = ""  # the problems the next round refines from; empty when nothing needs refining
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        _unique(self.obligations, "proposal obligation")
+        _unique(self.checks, "proposal check")
+        if self.depends != [*self.obligations, *self.checks]:
+            raise ValueError("depends must list the obligation digests, then the check digests")
         return self
 
 

@@ -16,6 +16,7 @@ import typer
 from typer.testing import CliRunner
 
 from hypertrial import bridge, cli, colima, keychain, process, proof_checker
+from hypertrial.audit import execute
 from hypertrial.bridge import Bridge, serve
 from hypertrial.state import state_directory
 
@@ -306,6 +307,14 @@ def test_system_status_is_exactly_its_fixture_example(state, monkeypatch, name):
         return image_id
 
     monkeypatch.setattr(proof_checker, "lean_image", lean_image)
+    z3_image_id = example["z3"]["imageId"]
+
+    def z3_image():
+        if z3_image_id is None:
+            raise colima.RunnerError("the z3 image is missing", "build_z3_image")
+        return z3_image_id
+
+    monkeypatch.setattr(execute, "z3_image", z3_image)
     owners = operations_for(name, state)
     try:
         assert Bridge(state).call("system.status", {}) == example

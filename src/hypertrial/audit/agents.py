@@ -89,6 +89,45 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "the CAS rules. An implementation defect alone cannot justify a CAS amendment: answer ready only when the "
         "specification itself is wrong or incomplete. Answer ready or unqualified.",
     ),
+    "checks.propose": (
+        "generator",
+        "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. A trace is data: entry_point, "
+        "initial_state, preconditions and ordered steps. A construct step binds an object from a public class path; a call "
+        "step invokes a public method on it. Each step and expected observation has an id, and each expected observation "
+        "names the obligation refs it tests, which must be listed in the check's obligations. Use only the public API of the "
+        "listed packages, and one stateful trace may serve several obligations. Give known-good and known-bad expected "
+        "observation sequences as controls. An obligation whose evidence is proof needs a z3 check (an SMT-LIB2 script that "
+        "asserts the negation of the stated property; unsat validates it) or a lean check, plus a trace that ties the model "
+        "to the code, and model_of names the code the model stands for. Never write code to be executed.",
+    ),
+    "checks.qualify": (
+        "discriminator",
+        "Qualify each proposed check against these obligations and the sources. Check its coverage, that its expected "
+        "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
+        "API, and that the check applies to the obligation as written. Answer each check qualified, revise with notes, or "
+        "gap when the obligation cannot be checked this way. Report fas_issue when an obligation is not atomic or not "
+        "accurate to its claims, and cas_issue with the approved claim IDs when the specification itself is wrong or "
+        "incomplete. An implementation defect alone is neither.",
+    ),
+    "findings.propose": (
+        "generator",
+        "Read the runs of this obligation and say what they show. Answer supports when every cited run passed or validated "
+        "and the cited steps matched; contradicts when a cited observation did not match or a cited proof was refuted; "
+        "open when the runs do not settle it. Cite the run digests and the step and observation ids you rely on, and give "
+        "a one-paragraph plain statement.",
+    ),
+    "findings.corroborate": (
+        "discriminator",
+        "Critique this contradiction from its observations and the sources. Answer reproduced when the observations show the "
+        "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
+        "claims, or rejected when it is not.",
+    ),
+    "findings.confirm": (
+        "discriminator",
+        "Confirm that this supports finding meets its obligation's evidence standard: a behavioral obligation needs trace runs "
+        "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Answer "
+        "confirmed, or rejected with the reason.",
+    ),
 }
 
 

@@ -1,0 +1,98 @@
+"""The Implementation Verification Loop on the real waiting-queue target, with the real trusted runner in Docker. The agents
+are scripted as in test_ivl.py, so this checks the verifier's evidence, not a model's judgement. Run by scripts/verify-docker."""
+
+from pathlib import Path
+
+import pytest
+from test_ivl import (
+    BACKLOG,
+    BOUND,
+    REJECTS,
+    TIE,
+    WORKED,
+    Z3,
+    Answering,
+    drive,
+    new_store,
+    rows,
+    script,
+)
+
+from hypertrial import image
+from hypertrial.audit import ivl
+from hypertrial.audit.records import AuditStatus, Report, ResultKind
+
+pytestmark = pytest.mark.docker
+
+TARGET = Path("/Volumes/Mac SSD/hypertrial/targets/waiting-queue")
+TARGET_REVISION = "246b8b2f94f7004707a42582b1560eba41178ea7"
+QUEUE_FILE = "src/waiting_queue/queue.py"
+
+# The real queue's lines: enqueue's capacity check and append, and the class's bounded store.
+DRAFT = {
+    "claims": [
+        {
+            "id": "c1",
+            "text": "A full queue rejects a new entry with QueueFull.",
+            "kind": "observation",
+            "sources": [{"path": QUEUE_FILE, "lines": [42, 43]}],
+        },
+        {
+            "id": "c2",
+            "text": "Entries already queued stay in order when a new entry is rejected.",
+            "kind": "observation",
+            "sources": [
+                {"path": QUEUE_FILE, "lines": [36, 44]},
+                {"path": QUEUE_FILE, "lines": [46, 53]},
+            ],
+        },
+        {
+            "id": "c3",
+            "text": "The queue never holds more than its capacity.",
+            "kind": "observation",
+            "sources": [{"path": QUEUE_FILE, "lines": [42, 44]}],
+        },
+    ],
+    "coverage": [{"path": QUEUE_FILE, "claimIds": ["c1", "c2", "c3"]}],
+}
+REAL_Z3 = {**Z3, "body": {**Z3["body"], "model_of": [{"path": QUEUE_FILE, "lines": [42, 44]}]}}
+
+
+class Docker:
+    """The real trusted runner: execute.py's functions, through ivl.DOCKER."""
+
+    def as_runner(self) -> ivl.Runner:
+        return ivl.DOCKER
+
+
+@pytest.fixture(scope="session")
+def checker_images():
+    """The z3 and Lean images the loop checks against: built once per session, as the bridge's operations build them."""
+    image.build_z3()
+    image.build_lean()
+
+
+def test_the_worked_example_on_the_real_target_establishes_every_obligation(
+    checker_images, tmp_path
+):
+    assert TARGET.is_dir(), f"the waiting-queue target is missing at {TARGET}"
+    store = new_store(tmp_path, TARGET, TARGET_REVISION, paths=[QUEUE_FILE])
+    backend = Answering(
+        script(
+            **{
+                "cas.draft": DRAFT,
+                "checks.propose": [{"checks": [WORKED, REAL_Z3, TIE]}],
+            }
+        )
+    )
+
+    audit = drive(store, backend, Docker())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    results = rows(store)
+    assert results[REJECTS].result is ResultKind.ESTABLISHED
+    assert results[BACKLOG].result is ResultKind.ESTABLISHED
+    assert results[BOUND].result is ResultKind.ESTABLISHED
+    assert results[BOUND].applicability == "implementation"
+    report = store.get(store.head().report, Report)
+    assert report.summary.startswith("No supported bugs")

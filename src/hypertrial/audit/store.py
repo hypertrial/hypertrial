@@ -33,6 +33,7 @@ from .records import (
     Head,
     Inventory,
     Obligation,
+    Proposal,
     Record,
     Report,
     ReportState,
@@ -243,16 +244,21 @@ class Store:
             return frozenset()
         return frozenset(_StaleIndex.model_validate(decode_json(data)).digests)
 
+    def dependents(self) -> dict[str, list[str]]:
+        """Each stored digest mapped to the digests of the records that list it in depends, in digest order."""
+        dependents: dict[str, list[str]] = {}
+        for name in self._names():
+            for dependency in decode_json(self._read(name), limit=MAX_RECORD).get("depends", []):
+                dependents.setdefault(dependency, []).append(name)
+        return dependents
+
     def mark_stale(self, record_digest: str) -> set[str]:
         """Mark every record downstream of `record_digest` stale and return the digests newly marked.
 
         The input itself is not marked: it is the changed cause, and its dependents are what go stale.
         """
         self._read(record_digest)
-        dependents: dict[str, list[str]] = {}
-        for name in self._names():
-            for dependency in decode_json(self._read(name), limit=MAX_RECORD).get("depends", []):
-                dependents.setdefault(dependency, []).append(name)
+        dependents = self.dependents()
         reached: set[str] = set()
         pending = deque([record_digest])
         while pending:
@@ -305,6 +311,11 @@ class Store:
                 refs = {_ref(self._load(obligation, Obligation)) for obligation in record.depends}
                 if refs != set(record.obligations):
                     raise ValueError("a check depends on exactly the obligations it names")
+            case Proposal():
+                for obligation in record.obligations:
+                    self._load(obligation, Obligation)
+                for check in record.checks:
+                    self._load(check, Check)
             case RunRecord():
                 self._load(record.check, Check)
             case Finding():

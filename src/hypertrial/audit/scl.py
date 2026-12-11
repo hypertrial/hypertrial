@@ -874,7 +874,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
         inventory=pinned.digest,
         cas=head.approved_cas,
         fas=digest,
-        tool=ToolIdentity(package_version=tool["version"], digest=tool["packageDigest"]),
+        tool=ToolIdentity(package_version=tool["version"], package_digest=tool["packageDigest"]),
         unresolved=[
             path
             for path, cover in content.coverage.items()
@@ -890,6 +890,18 @@ def derive_fas(ctx: Context) -> Status | Hold:
 
 
 EDIT_NEXT = "Editing the CAS is the way forward: resuming would replay this same judgment."
+
+
+def amend(ctx: Context, deficiencies: list[DeficiencyOut]) -> Status | Hold:
+    """The amendment entry for a CAS deficiency found outside SCL, such as by a verification check: the approved CAS is
+    amended exactly as a deficiency found while deriving the FAS, and the same judgment applies."""
+    pinned = _pinned(ctx)
+    approved_digest = ctx.head().approved_cas
+    if approved_digest is None:
+        return Hold("The CAS is not approved, so it cannot be amended")
+    approved = ctx.get(approved_digest, CasVersion)
+    content = load(ctx, approved)
+    return _amend(ctx, pinned, content, approved, _cited(ctx, content.claims), deficiencies)
 
 
 def _amend(

@@ -44,6 +44,7 @@ from .records import (
     Budget,
     CasVersion,
     Digest,
+    Event,
     FasVersion,
     Head,
     Inventory,
@@ -87,7 +88,14 @@ TRANSITIONS: Mapping[str, frozenset[AuditStatus]] = {
     AuditStatus.DERIVING_FAS: frozenset(
         {AuditStatus.DERIVING_FAS, AuditStatus.VERIFYING, AuditStatus.DRAFTING_CAS}
     ),
-    AuditStatus.VERIFYING: frozenset({AuditStatus.VERIFYING, AuditStatus.AWAITING_REVIEW}),
+    AuditStatus.VERIFYING: frozenset(
+        {
+            AuditStatus.VERIFYING,
+            AuditStatus.AWAITING_REVIEW,
+            AuditStatus.DERIVING_FAS,  # a fidelity issue in the FAS returns to SCL
+            AuditStatus.DRAFTING_CAS,  # a CAS issue goes through the amendment entry
+        }
+    ),
 }
 INVALID_TRANSITION = "Step returned an invalid transition"
 
@@ -119,6 +127,9 @@ class Meter(BaseModel):
         None  # set while a run is in progress; left set only when a run never returned
     )
     inventory: Digest | None = None  # the pinned Inventory record
+    image: str | None = (
+        None  # the target's runner image ID, prepared once for the verification loop
+    )
 
 
 def read_meter(store: Store) -> Meter:
@@ -277,6 +288,15 @@ class Context:
 
     def set_fas(self, record_digest: str) -> None:
         self._store.set_head(fas=record_digest)
+
+    def set_report(self, record_digest: str) -> None:
+        self._store.set_head(report=record_digest)
+
+    def dependents(self) -> dict[str, list[str]]:
+        return self._store.dependents()
+
+    def events(self) -> list[Event]:
+        return self._store.events()
 
     def mark_stale(self, record_digest: str) -> set[str]:
         return self._store.mark_stale(record_digest)
@@ -844,11 +864,13 @@ def set_budget(store: Store, budget: Budget) -> Audit:
         return changed
 
 
-# The SCL steps import this module's Context and Hold, so they are registered only once both are defined.
+# The SCL and IVL steps import this module's Context and Hold, so they are registered only once both are defined.
+from .ivl import verify  # noqa: E402
 from .scl import derive_fas, draft_cas  # noqa: E402
 
 DEFAULT_STEPS: Mapping[str, Step] = {
     START: pin_inventory,
     AuditStatus.DRAFTING_CAS: draft_cas,
     AuditStatus.DERIVING_FAS: derive_fas,
+    AuditStatus.VERIFYING: verify,
 }

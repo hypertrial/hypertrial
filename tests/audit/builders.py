@@ -16,6 +16,7 @@ from hypertrial.audit.records import (
     Gap,
     Head,
     Obligation,
+    Proposal,
     Report,
     ResultRow,
     RunRecord,
@@ -136,7 +137,11 @@ def run(**changes) -> RunRecord:
         "check": FAKE_DIGEST,
         "revision": REVISION,
         "image": "sha256:abc",
-        "tool": {"package_version": "1.0.0.dev0", "digest": FAKE_DIGEST},
+        "tool": {
+            "package_version": "1.0.0.dev0",
+            "package_digest": FAKE_DIGEST,
+            "harness_sha256": FAKE_DIGEST,
+        },
         "entry_point": "queue.Queue",
         "observations": [
             {"step": "s1", "observation": "obs1", "observed": _outcome(None), "matched": True}
@@ -157,6 +162,7 @@ def finding(**changes) -> Finding:
         "obligation": "o1@1",
         "verdict": "contradicts",
         "state": "candidate",
+        "statement": "The second dequeue returns the wrong entry.",
         "proposer": "p1",
         "runs": [FAKE_DIGEST],
         "depends": [FAKE_DIGEST],
@@ -165,6 +171,47 @@ def finding(**changes) -> Finding:
     if "runs" in changes and "depends" not in changes:
         fields["depends"] = changes["runs"]
     return Finding.model_validate(fields)
+
+
+TWO_POSITIVE = [
+    {"agent": "findings.corroborate.1", "verdict": "reproduced"},
+    {"agent": "findings.corroborate.2", "verdict": "witness_confirmed"},
+]
+
+
+def proof_run(**changes) -> RunRecord:
+    """A proof run that validated its property: no observations, only the proof result."""
+    fields = {
+        "check": FAKE_DIGEST,
+        "revision": REVISION,
+        "image": "sha256:abc",
+        "tool": {
+            "package_version": "1.0.0.dev0",
+            "package_digest": FAKE_DIGEST,
+            "checker": {"engine": "z3"},
+        },
+        "outcome": "passed",
+        "proof": {"status": "validated", "detail": "z3 proved the negation unsatisfiable"},
+        "depends": [FAKE_DIGEST],
+    }
+    fields.update(changes)
+    if "check" in changes and "depends" not in changes:
+        fields["depends"] = [changes["check"]]
+    return RunRecord.model_validate(fields)
+
+
+def proposal(**changes) -> Proposal:
+    fields = {
+        "round": 1,
+        "obligations": [FAKE_DIGEST],
+        "checks": [],
+        "notes": "",
+        "depends": [FAKE_DIGEST],
+    }
+    fields.update(changes)
+    if "checks" in changes and "depends" not in changes:
+        fields["depends"] = [*fields["obligations"], *changes["checks"]]
+    return Proposal.model_validate(fields)
 
 
 def gap(**changes) -> Gap:
@@ -177,7 +224,7 @@ def result_row(**changes) -> ResultRow:
     fields = {
         "obligation": "o1@1",
         "cornerstone": True,
-        "result": "contradicts",
+        "result": "bug",
         "evidence": "behavioral",
         "coverage": "queue",
         "limits": "one queue",
@@ -194,6 +241,7 @@ def report(**changes) -> Report:
         "scope": {"paths": [], "note": ""},
         "cas": FAKE_DIGEST,
         "fas": OTHER_DIGEST,
+        "summary": "No supported bugs.",
         "results": [],
         "findings": [],
         "gaps": [],

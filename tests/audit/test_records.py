@@ -3,6 +3,7 @@ from builders import (
     FAKE_DIGEST,
     OTHER_DIGEST,
     REVISION,
+    TWO_POSITIVE,
     audit,
     cas,
     check,
@@ -12,6 +13,8 @@ from builders import (
     gap,
     head,
     obligation,
+    proof_run,
+    proposal,
     report,
     result_row,
     run,
@@ -64,8 +67,20 @@ def _observed(matched: bool) -> list[dict]:
         run(),
         run(outcome="passed", unattempted=[]),
         run(outcome="failed", unattempted=[], observations=_observed(False)),
-        finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "reproduced"}]),
-        finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "witness_confirmed"}]),
+        finding(state="corroborated", reproduction=FAKE_DIGEST, critiques=TWO_POSITIVE),
+        finding(
+            verdict="supports",
+            state="corroborated",
+            critiques=[{"agent": "d2", "verdict": "confirmed"}],
+        ),
+        finding(state="rejected", critiques=[{"agent": "engine", "verdict": "rejected"}]),
+        proof_run(),
+        proof_run(
+            proof={"status": "refuted", "detail": "z3 found a model", "counterexample": "(x)"},
+            outcome="failed",
+        ),
+        proposal(),
+        proposal(checks=[FAKE_DIGEST]),
         fas(obligations=[FAKE_DIGEST], merges={"o1@1": ["o1@2"]}),
         cas(
             claims=[FAKE_DIGEST],
@@ -219,7 +234,29 @@ def test_result_rows_default_to_not_fresh():
         # A3: a failed run has an observation that did not match.
         lambda: run(outcome="failed", unattempted=[]),
         lambda: finding(depends=[FAKE_DIGEST, FAKE_DIGEST], runs=[FAKE_DIGEST]),
-        lambda: finding(state="corroborated"),  # needs a separate critique
+        lambda: finding(state="corroborated"),  # needs a reproduction and two critiques
+        lambda: finding(state="corroborated", reproduction=FAKE_DIGEST, critiques=TWO_POSITIVE[:1]),
+        lambda: finding(
+            state="corroborated",
+            reproduction=FAKE_DIGEST,
+            critiques=[TWO_POSITIVE[0], {"agent": "d2", "verdict": "rejected"}],
+        ),
+        lambda: finding(state="corroborated", reproduction=OTHER_DIGEST, critiques=TWO_POSITIVE),
+        lambda: finding(
+            verdict="supports",
+            state="corroborated",
+            critiques=[{"agent": "d2", "verdict": "rejected"}],
+        ),
+        lambda: finding(verdict="open"),  # an open verdict is no finding
+        lambda: proof_run(outcome="failed"),  # a validated proof passes
+        lambda: proof_run(proof={"status": "refuted", "detail": "d"}, outcome="passed"),
+        lambda: proof_run(
+            observations=_observed(False), unattempted=["s2"]
+        ),  # a proof has no steps
+        lambda: proof_run(proof={"status": "validated", "detail": "d", "counterexample": "x"}),
+        lambda: proof_run(image="sha256:abc", entry_point="queue.Queue"),
+        lambda: proposal(depends=[FAKE_DIGEST, FAKE_DIGEST]),  # obligations, then checks, in order
+        lambda: proposal(obligations=[]),
         # A7: the proposer cannot critique its own finding, and corroboration needs a confirming critic.
         lambda: finding(critiques=[{"agent": "p1", "verdict": "reproduced"}]),
         lambda: finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "rejected"}]),

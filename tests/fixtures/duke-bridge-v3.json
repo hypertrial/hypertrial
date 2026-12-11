@@ -99,6 +99,11 @@
       "apiKey": {
         "set": false,
         "last4": null
+      },
+      "z3": {
+        "version": "5.5.0",
+        "imageId": null,
+        "next": "build_z3_image"
       }
     },
     "runnerSnapshot": {
@@ -180,6 +185,11 @@
       "apiKey": {
         "set": true,
         "last4": "0001"
+      },
+      "z3": {
+        "version": "5.5.0",
+        "imageId": null,
+        "next": "build_z3_image"
       }
     },
     "systemStatusWithApiKeyError": {
@@ -231,6 +241,11 @@
         "set": false,
         "last4": null,
         "error": "macOS Keychain access failed (security exited 1); unlock your login keychain"
+      },
+      "z3": {
+        "version": "5.5.0",
+        "imageId": null,
+        "next": "build_z3_image"
       }
     },
     "systemStatusLean": {
@@ -283,6 +298,11 @@
       "apiKey": {
         "set": false,
         "last4": null
+      },
+      "z3": {
+        "version": "5.5.0",
+        "imageId": null,
+        "next": "build_z3_image"
       }
     },
     "leanImageBuilt": {

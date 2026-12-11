@@ -10,9 +10,9 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import colima, identity, image, keychain, process, proof_checker
+from . import colima, identity, image, image_templates, keychain, process, proof_checker
 from .agent_claude import MODELS, ClaudeAgent, claude_status
-from .audit import cas, engine, human
+from .audit import cas, engine, execute, human
 from .audit.agents import Backend, ClaudeBackend
 from .audit.engine import AuditBusy
 from .audit.records import Audit, Budget, Inventory, Scope
@@ -57,7 +57,8 @@ _API_KEY_SECONDS = 30  # a key set or cleared by another process shows up within
 _TEMPLATES = (
     "python",
     "lean",
-)  # python builds the committed .hypertrial/Dockerfile; lean builds the Hypertrial Lean image
+    "z3",
+)  # python builds the committed .hypertrial/Dockerfile; lean and z3 build the Hypertrial-owned checker images
 
 
 class BridgeConflict(ValueError):
@@ -101,7 +102,7 @@ def _path(params, key):
 def _template(params) -> str:
     template = params.get("template", "python")
     if template not in _TEMPLATES:
-        raise ValueError("template must be python or lean")
+        raise ValueError("template must be python, lean or z3")
     return template
 
 
@@ -163,6 +164,23 @@ def lean_status() -> dict:
         if exc.next == "build_lean_image":
             return {"version": version_, "imageId": None, "next": "build_lean_image"}
         # The runner is not running, so no image can be read; install_colima is shown as starting the runner.
+        return {
+            "version": version_,
+            "imageId": None,
+            "next": "recreate_runner" if exc.next == "recreate_runner" else "start_runner",
+        }
+    except ValueError as exc:  # not Apple silicon: no runner exists and no action creates one
+        return {"version": version_, "imageId": None, "next": "none", "detail": str(exc)}
+
+
+def z3_status() -> dict:
+    """The z3 version and the current image ID, or the next action that gets one. Reads only."""
+    version_ = image_templates.Z3_VERSION
+    try:
+        return {"version": version_, "imageId": execute.z3_image(), "next": "none"}
+    except colima.RunnerError as exc:
+        if exc.next == "build_z3_image":
+            return {"version": version_, "imageId": None, "next": "build_z3_image"}
         return {
             "version": version_,
             "imageId": None,
@@ -405,6 +423,8 @@ class Bridge:
             elif receipt.get("kind") == "runner.image.build":
                 if receipt["scope"]["template"] == "lean":
                     found["leanImage"] = receipt["operationId"]
+                elif receipt["scope"]["template"] == "z3":
+                    found["z3Image"] = receipt["operationId"]
                 else:
                     found["image"] = {
                         "operationId": receipt["operationId"],
@@ -470,8 +490,8 @@ class Bridge:
             if type(params.get("recreate", False)) is not bool:
                 raise ValueError("recreate must be boolean")
             return {"kind": kind, "state": str(state), "recreate": params.get("recreate", False)}
-        if _template(params) == "lean":
-            return {"kind": kind, "state": str(state), "template": "lean"}
+        if _template(params) in ("lean", "z3"):
+            return {"kind": kind, "state": str(state), "template": _template(params)}
         repo = _path(params, "repo")
         revision = image.resolve_revision(
             repo, _string(params, "revision", maximum=64) if "revision" in params else None
@@ -580,6 +600,8 @@ class Bridge:
                 }
             elif scope["template"] == "lean":
                 outcome = {"status": "completed", "result": image.build_lean()}
+            elif scope["template"] == "z3":
+                outcome = {"status": "completed", "result": image.build_z3()}
             else:
                 outcome = {
                     "status": "completed",
@@ -826,6 +848,7 @@ class Bridge:
                 "claude": claude_status(),
                 "runner": colima.status(),
                 "lean": lean_status(),
+                "z3": z3_status(),
                 "operations": self.runner_operations(state_directory(self.state)),
                 "apiKey": self.api_key_status(),
             }

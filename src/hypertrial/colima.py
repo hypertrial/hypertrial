@@ -20,6 +20,7 @@ NEXT_ACTIONS = (
     "recreate_runner",
     "build_image",
     "build_lean_image",
+    "build_z3_image",
     "none",
 )
 _LABELS = ("org.hypertrial.worker",)
