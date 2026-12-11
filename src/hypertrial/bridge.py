@@ -1,4 +1,4 @@
-"""Local versioned JSONL bridge for Duke: the Docker runner, its image builds, the OpenAI key and operation receipts."""
+"""Local versioned JSONL bridge for Duke: the Docker runner, its image builds, the Claude API key and operation receipts."""
 
 import fcntl
 import functools
@@ -109,9 +109,9 @@ def identity() -> dict:
 
 
 def secret_status() -> dict:
-    """Whether the OpenAI key is set, its last four characters, and the Keychain error when it could not be read.
+    """Whether the Claude API key is set, its last four characters, and the Keychain error when it could not be read.
     The key itself is never returned."""
-    status = keychain.status(keychain.OPENAI)
+    status = keychain.status(keychain.ANTHROPIC)
     value = {"set": status["present"], "last4": status["last4"]}
     if "error" in status:
         value["error"] = status["error"]
@@ -120,7 +120,7 @@ def secret_status() -> dict:
 
 def set_secret(value: str) -> dict:
     try:
-        keychain.store(keychain.OPENAI, value)
+        keychain.store(keychain.ANTHROPIC, value)
     except keychain.KeychainError as exc:
         raise BridgeInternal(str(exc)) from exc
     return {"set": True, "last4": value[-4:]}
@@ -128,7 +128,7 @@ def set_secret(value: str) -> dict:
 
 def clear_secret() -> dict:
     try:
-        keychain.delete(keychain.OPENAI)
+        keychain.delete(keychain.ANTHROPIC)
     except keychain.KeychainError as exc:
         raise BridgeInternal(str(exc)) from exc
     return {"set": False, "last4": None}

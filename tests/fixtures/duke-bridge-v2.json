@@ -38,10 +38,13 @@
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
-        "installed": true,
-        "signedIn": true,
-        "model": "claude-haiku-5-5",
-        "detail": "Signed in to Claude"
+        "ready": false,
+        "detail": "No Claude API key: add one in Settings",
+        "models": [
+          {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
+          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+          {"id": "claude-opus-5-5", "label": "Opus 5.5"}
+        ]
       },
       "runner": {
         "state": "missing",
@@ -89,7 +92,7 @@
       "id": 38,
       "method": "settings.setApiKey",
       "params": {
-        "key": "sk-fixture-not-a-real-key-0001"
+        "key": "sk-ant-fixture-not-a-real-key-0001"
       }
     },
     "apiKeySet": {
@@ -104,7 +107,7 @@
       "id": 39,
       "error": {
         "code": "invalid_request",
-        "message": "The key must be sk- followed by 20 to 200 letters, digits, - or _"
+        "message": "The key must be sk-ant- followed by 20 to 300 letters, digits, - or _"
       }
     },
     "systemStatusWithApiKey": {
@@ -113,10 +116,13 @@
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
-        "installed": true,
-        "signedIn": true,
-        "model": "claude-haiku-5-5",
-        "detail": "Signed in to Claude"
+        "ready": true,
+        "detail": "Claude API key is set",
+        "models": [
+          {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
+          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+          {"id": "claude-opus-5-5", "label": "Opus 5.5"}
+        ]
       },
       "runner": {
         "state": "running",
@@ -151,10 +157,13 @@
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
-        "installed": true,
-        "signedIn": true,
-        "model": "claude-haiku-5-5",
-        "detail": "Signed in to Claude"
+        "ready": false,
+        "detail": "macOS Keychain access failed (security exited 1); unlock your login keychain",
+        "models": [
+          {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
+          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+          {"id": "claude-opus-5-5", "label": "Opus 5.5"}
+        ]
       },
       "runner": {
         "state": "running",
@@ -190,10 +199,13 @@
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
-        "installed": true,
-        "signedIn": true,
-        "model": "claude-haiku-5-5",
-        "detail": "Signed in to Claude"
+        "ready": false,
+        "detail": "No Claude API key: add one in Settings",
+        "models": [
+          {"id": "claude-haiku-5-5", "label": "Haiku 5.5"},
+          {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5"},
+          {"id": "claude-opus-5-5", "label": "Opus 5.5"}
+        ]
       },
       "runner": {
         "state": "running",

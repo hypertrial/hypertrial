@@ -18,7 +18,7 @@ function setup() {
   const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial' });
   const call = vi.spyOn(server.service.bridge, 'call').mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
     if (method === 'initialize') return { protocol: 2, instanceId: 'test', core: pin };
-    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null } };
+    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] } };
     if (method === 'runner.start') return { operationId: params.operationId };
     if (method === 'operation.get') return { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };
     if (method === 'settings.setApiKey') return { set: true, last4: 'ab12' };
@@ -146,9 +146,9 @@ describe('local API', () => {
     try {
       const { cookie, csrf } = await login(server, req);
       const state = await (await req('/api/v1/state', { headers: { cookie } })).json() as { readiness: { id: string; status: string }[] };
-      expect(state.readiness.map(check => [check.id, check.status])).toEqual([['core', 'ready'], ['runner', 'missing']]);
+      expect(state.readiness.map(check => [check.id, check.status])).toEqual([['core', 'ready'], ['runner', 'missing'], ['claude', 'missing']]);
       const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string; action: string }[] };
-      expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:runner', action: 'Open Settings' })]);
+      expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:runner', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:claude', action: 'Open Settings' })]);
       const started = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ recreate: false }) });
       expect(started.status).toBe(202);
       const { operationId } = await started.json() as { operationId: string };
@@ -162,7 +162,7 @@ describe('local API', () => {
     const { server, req, call } = setup();
     try {
       const { cookie, csrf } = await login(server, req);
-      const key = `sk-${'A'.repeat(24)}`;
+      const key = `sk-ant-${'A'.repeat(24)}`;
       const saved = await req('/api/v1/settings/api-key', { method: 'PUT', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ key }) });
       expect(await saved.json()).toEqual({ set: true, last4: 'ab12' });
       expect(call).toHaveBeenCalledWith('settings.setApiKey', { key });

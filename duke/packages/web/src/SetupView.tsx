@@ -25,7 +25,7 @@ function OperationOutcome({ receipt }: { receipt?: OperationReceipt }) {
   return null;
 }
 
-// Settings: the Docker runner and the OpenAI API key. Duke reads both from Hypertrial; Hypertrial owns every runner change.
+// Settings: the Docker runner and the Claude API key. Duke reads both from Hypertrial; Hypertrial owns every runner change.
 export default function SetupView({ act, busy, error }: { act: Act; busy: boolean; error: unknown }) {
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const status = system.data;

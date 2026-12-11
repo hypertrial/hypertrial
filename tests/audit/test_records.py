@@ -1,0 +1,193 @@
+import pytest
+from builders import FAKE_DIGEST, REVISION, audit, cas, check, claim, finding, obligation, run
+from pydantic import ValidationError
+
+from hypertrial.audit.records import (
+    Audit,
+    CasVersion,
+    Check,
+    Claim,
+    Coverage,
+    Finding,
+    Head,
+    Report,
+    RunRecord,
+    Scope,
+    TraceBody,
+)
+from hypertrial.canonical import json_bytes
+
+
+def _wire(record):
+    return json_bytes(record.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        audit(),
+        audit(status="held", hold_reason="unresolved intent"),
+        claim(),
+        obligation(depends=[FAKE_DIGEST]),
+        check(),
+        run(),
+        finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "reproduced"}]),
+        cas(
+            claims=[FAKE_DIGEST],
+            depends=[FAKE_DIGEST],
+            coverage={"src/queue.py": {"status": "mapped", "claim_ids": ["c1"]}},
+        ),
+        Head(audit=FAKE_DIGEST),
+    ],
+)
+def test_round_trip_preserves_the_record(record):
+    again = type(record).model_validate_json(_wire(record))
+    assert again == record
+    assert _wire(again) == _wire(record)
+
+
+def test_equal_content_has_equal_wire_bytes_whatever_the_input_order():
+    first = audit()
+    second = Audit.model_validate(
+        {
+            "created": first.created,
+            "status": "drafting_cas",
+            "scope": {"note": "queue only", "paths": ["src"]},
+            "budget": {
+                "ivl_rounds": 5,
+                "scl_rounds": 3,
+                "wall_clock_seconds": 3600,
+                "dollars": 5.0,
+            },
+            "model": "claude-haiku-5-5",
+            "revision": REVISION,
+            "repo": "/work/repo",
+            "id": "aud-1",
+        }
+    )
+    assert _wire(first) == _wire(second)
+
+
+def test_unknown_fields_are_rejected():
+    data = audit().model_dump(mode="json") | {"stale": True}
+    with pytest.raises(ValidationError):
+        Audit.model_validate(data)
+
+
+def test_records_are_frozen():
+    with pytest.raises(ValidationError):
+        audit().status = "published"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: audit(id="../escape"),
+        lambda: audit(id=""),
+        lambda: audit(repo="relative/repo"),
+        lambda: audit(revision="main"),
+        lambda: audit(status="held"),  # a stopped audit needs a reason
+        lambda: audit(status="drafting_cas", hold_reason="not stopped"),
+        lambda: audit(prior="aud-1"),
+        lambda: audit(created="2026-12-11T12:00:00"),  # naive time
+        lambda: audit(
+            budget={"dollars": 0, "wall_clock_seconds": 1, "scl_rounds": 1, "ivl_rounds": 1}
+        ),
+        lambda: audit(scope={"paths": ["../outside"], "note": ""}),
+        lambda: audit(scope={"paths": ["src", "src"], "note": ""}),
+        lambda: claim(sources=[]),
+        lambda: claim(sources=[{"path": "src/queue.py", "lines": [9, 3]}]),
+        lambda: claim(depends_on=["c1"]),
+        lambda: claim(parent="c1"),
+        lambda: Coverage(status="mapped"),
+        lambda: Coverage(status="unresolved", claim_ids=["c1"]),
+        lambda: obligation(claim_ids=[]),
+        lambda: obligation(id="o 1"),
+        lambda: cas(claims=[FAKE_DIGEST, FAKE_DIGEST], depends=[FAKE_DIGEST, FAKE_DIGEST]),
+        lambda: cas(claims=[FAKE_DIGEST], depends=[]),
+        lambda: check(kind="z3"),  # a z3 check needs a proof body, not trace steps
+        lambda: check(obligations=["o1"]),  # refs are ID@version
+        lambda: check(
+            body={
+                "entry_point": "queue.Queue",
+                "steps": [
+                    {
+                        "op": "call",
+                        "id": "s1",
+                        "receiver": "s0",  # no construct step s0 before it
+                        "method": "put",
+                        "expect": {
+                            "observation": "obs1",
+                            "obligations": ["o1@1"],
+                            "outcome": {"kind": "raises", "exception": "ValueError"},
+                        },
+                    }
+                ],
+            }
+        ),
+        lambda: TraceBody.model_validate(
+            {
+                "entry_point": "queue.Queue",
+                "steps": [
+                    {
+                        "op": "construct",
+                        "id": "s1",
+                        "target": "queue.Queue",
+                        "expect": {
+                            "observation": "obs1",
+                            "obligations": ["o1@1"],
+                            "outcome": {"kind": "returns", "value": None},
+                        },
+                    },
+                    {
+                        "op": "construct",
+                        "id": "s1",  # duplicate step ID
+                        "target": "queue.Queue",
+                        "expect": {
+                            "observation": "obs2",
+                            "obligations": ["o1@1"],
+                            "outcome": {"kind": "returns", "value": None},
+                        },
+                    },
+                ],
+            }
+        ),
+        lambda: run(depends=[FAKE_DIGEST, FAKE_DIGEST]),  # depends must be exactly the check digest
+        lambda: run(unattempted=["s1"]),  # s1 is observed in the default fixture
+        lambda: finding(depends=[FAKE_DIGEST, FAKE_DIGEST], runs=[FAKE_DIGEST]),
+        lambda: finding(state="corroborated"),  # needs a separate critique
+        lambda: Report.model_validate(
+            {
+                "audit": "aud-1",
+                "revision": REVISION,
+                "scope": Scope(paths=[]).model_dump(),
+                "cas": FAKE_DIGEST,
+                "fas": FAKE_DIGEST,
+                "results": [],
+                "findings": [],
+                "gaps": [],
+                "state": "published",  # a published report names its frozen draft
+                "depends": [FAKE_DIGEST, FAKE_DIGEST],
+            }
+        ),
+    ],
+)
+def test_invariants_are_enforced(build):
+    with pytest.raises(ValidationError):
+        build()
+
+
+def test_a_finding_depends_on_its_runs():
+    with pytest.raises(ValidationError):
+        Finding.model_validate(finding().model_dump(mode="json") | {"depends": []})
+
+
+def test_enums_and_bounds_reject_unknown_values():
+    with pytest.raises(ValidationError):
+        Claim.model_validate(claim().model_dump(mode="json") | {"kind": "guess"})
+    with pytest.raises(ValidationError):
+        RunRecord.model_validate(run().model_dump(mode="json") | {"outcome": "ok"})
+    with pytest.raises(ValidationError):
+        CasVersion.model_validate(cas().model_dump(mode="json") | {"version": 0})
+    with pytest.raises(ValidationError):
+        Check.model_validate(check().model_dump(mode="json") | {"kind": "proof"})

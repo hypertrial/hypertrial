@@ -9,7 +9,8 @@ export interface ReadinessCheck { id: string; label: string; status: 'ready' | '
 export interface Snapshot { projects: Project[]; readiness: ReadinessCheck[]; settings: Settings; revision: number }
 export interface RunnerStatus { state: 'missing' | 'stopped' | 'running' | 'drift' | 'error'; mounts: 'unshared' | 'mounted' | 'unknown'; resources?: { cpu?: number; memory?: number; disk?: number }; versions: Record<string, string | null>; detail: string; next: NextAction }
 export type ApiKeyStatus = { set: true; last4: string; error?: string } | { set: false; last4: null; error?: string };
-export interface SystemStatus { core: CorePin; runner: RunnerStatus; apiKey: ApiKeyStatus; operations?: { runner?: string } }
+export interface ClaudeStatus { ready: boolean; detail: string; models: { id: string; label: string }[] }
+export interface SystemStatus { core: CorePin; runner: RunnerStatus; apiKey: ApiKeyStatus; claude: ClaudeStatus; operations?: { runner?: string } }
 // Runner operations report progress through operation.get; `result` is method-specific.
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; result?: unknown; error?: string; next?: NextAction }
 export type CorePin = { version: string; packageDigest: string };
@@ -22,7 +23,7 @@ export interface NeedsList { items: NeedItem[] }
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
 export const settingsSchema = z.object({ theme: z.enum(['system', 'dark', 'light']).optional() }).strict();
 export const runnerStartSchema = z.object({ recreate: z.boolean().optional() }).strict();
-export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-[A-Za-z0-9_-]{20,200}$/) }).strict();
+export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-ant-[A-Za-z0-9_-]{20,300}$/) }).strict();
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 export const corePinSchema = z.object({ version: z.string().min(1).max(64), packageDigest: sha256Schema }).strict();
@@ -32,11 +33,13 @@ const apiKeyLast4Schema = z.string().regex(/^[A-Za-z0-9_-]{4}$/);
 const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast4Schema }).strict();
 const apiKeyClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
 const apiKeyStatusSchema = z.union([apiKeySetResultSchema.extend({ error: z.string().min(1).optional() }), apiKeyClearResultSchema.extend({ error: z.string().min(1).optional() })]);
+const claudeStatusSchema = z.object({ ready: z.boolean(), detail: z.string(), models: z.array(z.object({ id: z.string().min(1), label: z.string().min(1) }).strict()) }).strict();
 const initializeSchema = z.object({ protocol: z.literal(2), instanceId: z.string().regex(/\S/), core: corePinSchema.passthrough() });
 const systemStatusSchema = z.object({
   core: corePinSchema.passthrough(),
   runner: runnerStatusSchema,
   apiKey: apiKeyStatusSchema,
+  claude: claudeStatusSchema,
   operations: z.object({ runner: z.string().optional() }).passthrough().optional(),
 }).passthrough();
 const operationReceiptSchema = z.object({ operationId: z.string(), kind: z.string().optional(), status: z.enum(['running', 'completed', 'failed', 'incomplete', 'cancel_requested', 'interrupted', 'canceled']), result: z.unknown().optional(), error: z.string().optional(), next: nextActionSchema.optional() }).passthrough();

@@ -12,7 +12,7 @@ test('Settings shows the runner status and stops a running runner', async ({ pag
   expect(stops).toEqual(['POST']);
 });
 
-test('the OpenAI API key is set and then shown only by its last four characters', async ({ page }) => {
+test('the Claude API key is set and then shown only by its last four characters', async ({ page }) => {
   let saved: unknown;
   let stored: { set: boolean; last4: string | null } = { set: false, last4: null };
   await mock(page, snapshot, () => ({ ...runningSystem, apiKey: stored }));
@@ -22,10 +22,10 @@ test('the OpenAI API key is set and then shown only by its last four characters'
   });
   await page.goto('/settings');
   await expect(page.getByText('Not Set', { exact: true })).toBeVisible();
-  await page.getByRole('textbox', { name: 'API Key', exact: true }).fill(`sk-${'A'.repeat(24)}`);
+  await page.getByRole('textbox', { name: 'API Key', exact: true }).fill(`sk-ant-${'A'.repeat(24)}`);
   await page.getByRole('button', { name: 'Set', exact: true }).click();
   await expect(page.getByText('Set · Ends in ab12')).toBeVisible();
-  expect(saved).toEqual({ key: `sk-${'A'.repeat(24)}` });
+  expect(saved).toEqual({ key: `sk-ant-${'A'.repeat(24)}` });
 });
 
 test('Settings lists only the runner resources Hypertrial reports', async ({ page }) => {

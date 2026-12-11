@@ -154,7 +154,10 @@ export class DukeService {
     const runner: ReadinessCheck = status
       ? { id: 'runner', label: 'Runner', status: runnerReadiness[status.runner.state], detail: status.runner.detail, next: status.runner.next }
       : { id: 'runner', label: 'Runner', status: 'unknown', detail: 'Runner status is unavailable.' };
-    return [{ id: 'core', label: 'Hypertrial Bridge', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner];
+    const claude: ReadinessCheck = status
+      ? { id: 'claude', label: 'Claude API Key', status: status.claude.ready ? 'ready' : 'missing', detail: status.claude.detail }
+      : { id: 'claude', label: 'Claude API Key', status: 'unknown', detail: 'Claude API key status is unavailable.' };
+    return [{ id: 'core', label: 'Hypertrial Bridge', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner, claude];
   }
   // Initializes the bridge; a failure is the Hypertrial check's detail, not an error.
   private async coreBridge(): Promise<{ ready: boolean; detail: string }> {

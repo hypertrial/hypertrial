@@ -1,4 +1,4 @@
-"""Hypertrial's OpenAI API key in the macOS Keychain, as a generic password.
+"""Hypertrial's Anthropic API key in the macOS Keychain, as a generic password.
 
 Every access goes through /usr/bin/security. The secret reaches it only on stdin, never in argv.
 """
@@ -24,11 +24,11 @@ class Item(NamedTuple):
     message: str  # refusal text for a value that does not match the pattern
 
 
-OPENAI = Item(
-    "org.hypertrial.openai",
+ANTHROPIC = Item(
+    "org.hypertrial.anthropic",
     "api-key",
-    re.compile(r"sk-[A-Za-z0-9_-]{20,200}"),
-    "The key must be sk- followed by 20 to 200 letters, digits, - or _",
+    re.compile(r"sk-ant-[A-Za-z0-9_-]{20,300}"),
+    "The key must be sk-ant- followed by 20 to 300 letters, digits, - or _",
 )
 
 
