@@ -184,8 +184,13 @@ def test_the_dollar_budget_holds_before_the_step_that_would_start_past_it(store)
     audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
 
     assert audit.status is HELD
-    assert audit.hold_reason == "Dollar budget reached: $6.00 of $5.00 spent"
-    assert len(backend.calls) == 3
+    assert (
+        audit.hold_reason
+        == "One cas.draft call may cost up to $2.00, more than the $1.00 left of the budget: raise the budget or narrow the scope"
+    )
+    assert (
+        len(backend.calls) == 2
+    )  # the third call would not fit under the budget, so it is never sent
 
 
 def test_the_wall_clock_budget_holds_once_the_run_has_used_it(state, repo):
@@ -376,7 +381,10 @@ def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
 
     held = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
     assert held.status is HELD
-    assert held.hold_reason == "Dollar budget reached: $6.00 of $5.00 spent"
+    assert (
+        held.hold_reason
+        == "One cas.draft call may cost up to $2.00, more than the $1.00 left of the budget: raise the budget or narrow the scope"
+    )
 
     engine.set_budget(
         store, Budget(dollars=10.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
@@ -395,7 +403,7 @@ def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
 
     audit = run_engine(store, Clock(), backend=later, steps={DRAFTING: finish})
     assert audit.status is WAITING
-    assert read_meter(store).spent == pytest.approx(8.0)
+    assert read_meter(store).spent == pytest.approx(6.0)
 
 
 def test_a_budget_change_only_raises_or_keeps_and_is_refused_while_a_run_holds_the_lock(store):
@@ -525,8 +533,13 @@ def test_a_step_that_asks_stops_before_the_call_that_would_pass_the_dollar_budge
         return DRAFTING
 
     audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: many})
-    assert audit.hold_reason == "Dollar budget reached: $6.00 of $5.00 spent"
-    assert len(backend.calls) == 3
+    assert (
+        audit.hold_reason
+        == "One cas.draft call may cost up to $2.00, more than the $1.00 left of the budget: raise the budget or narrow the scope"
+    )
+    assert (
+        len(backend.calls) == 2
+    )  # the third call would not fit under the budget, so it is never sent
 
 
 def test_a_crash_after_paid_answers_replays_them_on_resume_and_pays_only_for_new_asks(store):
@@ -658,7 +671,10 @@ def test_an_answer_that_fails_its_parse_is_rejected_and_never_replayed(store):
         return WAITING
 
     held = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
-    assert held.status is HELD and held.hold_reason == "invalid answer for cas.draft"
+    assert (
+        held.status is HELD
+        and held.hold_reason == "invalid answer for cas.draft; resuming sends this call again"
+    )
     calls = [json.loads(e.note) for e in store.events() if e.kind == "agent.call"]
     assert [call["status"] for call in calls] == ["rejected"]
     assert calls[0]["cost"] == 0.5  # a rejected answer was still paid for
@@ -807,3 +823,50 @@ def test_a_failure_the_engine_cannot_record_clears_the_run_marker_and_raises(sto
     with pytest.raises(OSError):
         run_engine(store, Clock(), steps={DRAFTING: lambda ctx: WAITING})
     assert read_meter(store).running is None
+
+
+def test_a_billed_call_that_fails_holds_and_says_resuming_sends_it_again(store):
+    backend = FakeBackend({"cas.draft": AgentStop("output limit reached")}, cost_per_call=0.5)
+
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={}, schema={})
+        return WAITING
+
+    held = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert held.status is HELD
+    assert held.hold_reason == "output limit reached; resuming sends this call again"
+    assert read_meter(store).spent == pytest.approx(0.5)  # the failed call was paid for
+
+
+def test_a_prompt_over_the_one_call_limit_holds_before_any_call_is_sent(store):
+    backend = FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=0.5)
+
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={"text": "x" * 400_001}, schema={})
+        return WAITING
+
+    held = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert held.status is HELD
+    assert held.hold_reason.startswith("The cas.draft prompt is ")
+    assert held.hold_reason.endswith(
+        "KB, over the 400 KB one call may send: start a new audit with a narrower scope"
+    )
+    assert backend.calls == []
+
+
+def test_a_source_that_is_not_utf8_text_is_refused_before_it_is_read(state, tmp_path):
+    root = tmp_path / "binary"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.test")
+    (root / "src").mkdir()
+    (root / "src" / "bad.py").write_bytes(b"\xff\xfe\n")
+    store = make_store(state, root, commit(root))
+
+    def read(ctx: Context):
+        ctx.source("src/bad.py")
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: read})
+    assert audit.hold_reason == "Step failed: ValueError: src/bad.py is not UTF-8 text"

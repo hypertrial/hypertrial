@@ -26,6 +26,7 @@ from ..runtime import git
 from ..state import write_record
 from . import inventory
 from .agents import (
+    MAX_PROMPT_BYTES,
     TASKS,
     TIMEOUT_SECONDS,
     AgentStop,
@@ -43,8 +44,10 @@ from .records import (
     Budget,
     CasVersion,
     Digest,
+    FasVersion,
     Head,
     Inventory,
+    InventoryItem,
     QualStatus,
     Record,
     Report,
@@ -209,6 +212,23 @@ def _line_total(text: str) -> int:
     return text.count("\n") + (0 if not text or text.endswith("\n") else 1)
 
 
+def pinned_text(audit: Audit, path: str) -> str:
+    """The text of a file at the pinned revision. Raises ValueError when the file is not UTF-8 text."""
+    try:
+        return gitio.read_file(Path(audit.repo), audit.revision, path).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not UTF-8 text") from exc
+
+
+def in_scope(inventory: Inventory, scope: Sequence[str]) -> list[InventoryItem]:
+    """The inventory items inside the scope paths; an empty scope is the whole revision."""
+    return [
+        item
+        for item in inventory.items
+        if not scope or any(item.path == p or item.path.startswith(f"{p}/") for p in scope)
+    ]
+
+
 @dataclass
 class Context:
     """What a step works with: read access to the audit's records, and the narrow writes a step may make. A step counts
@@ -221,6 +241,7 @@ class Context:
     meter: Meter
     gate: Callable[[], str | None]  # the stop reason for cancel, dollars and wall clock, or None
     seconds_left: Callable[[], float]
+    dollars_left: Callable[[], float]
     sync: Callable[[], None]  # persists spend and elapsed time
     calls: CallIndex
     recorded: bool = False
@@ -282,7 +303,7 @@ class Context:
         pinned = self._store.get(self.meter.inventory, Inventory)
         if not any(item.path == path for item in pinned.items):
             raise ValueError(f"path is not in the pinned inventory: {path}")
-        text = gitio.read_file(Path(self.audit.repo), self.audit.revision, path).decode("utf-8")
+        text = pinned_text(self.audit, path)
         if lines is not None:
             first, last = lines
             total = _line_total(text)
@@ -308,14 +329,20 @@ class Context:
 
         The task must be registered for the role. A Discriminator takes no notes and only sources that source() returned.
         """
-        if task not in TASKS[role]:
+        known = TASKS.get(task)
+        if known is None or known[0] != role:
             raise ValueError(f"{task} is not a {role} task")
         if role == "discriminator":
             if notes is not None:
                 raise ValueError("A discriminator is given only the artifact and its sources")
             if any(self._issued.get(id(source)) is not source for source in sources):
                 raise ValueError("A discriminator is given only sources that the engine read")
-        system, prompt = build_prompt(role, task, artifact, sources, notes)
+        system, prompt = build_prompt(task, artifact, sources, notes)
+        if len(system.encode()) + len(prompt.encode()) > MAX_PROMPT_BYTES:
+            raise AgentStop(
+                f"The {task} prompt is {len(prompt) // 1000} KB, over the {MAX_PROMPT_BYTES // 1000} KB one call "
+                "may send: start a new audit with a narrower scope"
+            )
         key: CallKey = (role, task, digest(prompt.encode()), digest(json_bytes(schema)))
         index = self._asked[key]
         self._asked[key] += 1
@@ -342,6 +369,12 @@ class Context:
         if reason is not None:
             raise AgentStop(reason)
         reserve = self.backend.reservation(system, prompt, schema)
+        left = self.dollars_left()
+        if reserve > left:
+            raise AgentStop(
+                f"One {task} call may cost up to ${reserve:.2f}, more than the ${left:.2f} left of the budget: "
+                "raise the budget or narrow the scope"
+            )
         call = secrets.token_hex(8)
         start = {"call": call, "reserve": reserve, "role": role, "task": task}
         self._store.record_event("agent.start", note=json_bytes(start).decode())
@@ -385,7 +418,11 @@ class Context:
         kept = record if status == "succeeded" else ""
         self._store.record_event("agent.call", kept, json_bytes(note).decode())
         if status != "succeeded":
-            raise AgentStop(error or f"The {task} call failed")
+            reason = error or f"The {task} call failed"
+            # A billed call is not replayed, so resuming pays for it again: the hold says so.
+            if settled.cost > 0:
+                reason += "; resuming sends this call again"
+            raise AgentStop(reason)
         self.calls.add(key, record)
         return value
 
@@ -601,6 +638,7 @@ class Engine:
             meter=meter,
             gate=lambda: self._limit_reason(audit),
             seconds_left=lambda: audit.budget.wall_clock_seconds - self._elapsed(),
+            dollars_left=lambda: audit.budget.dollars - (self._spent_base + self.backend_spent()),
             sync=lambda: self._sync(meter),
             calls=self._calls,
         )
@@ -630,6 +668,13 @@ class Engine:
                 return "Cannot derive FAS: the CAS version is stale"
             if not self._approvals.has_approval("cas.approval", head.cas):
                 return "Cannot derive FAS: the CAS approval is not recorded"
+        if status is AuditStatus.VERIFYING:
+            if head.fas is None:
+                return "Cannot verify: there is no FAS"
+            if head.fas in self.store.stale():
+                return "Cannot verify: the FAS version is stale"
+            if self.store.get(head.fas, FasVersion).cas != head.approved_cas:
+                return "Cannot verify: the FAS does not derive from the approved CAS"
         if status is AuditStatus.PUBLISHED:
             if (
                 head.report is None

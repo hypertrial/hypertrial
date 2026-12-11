@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic.alias_generators import to_camel
 
 from .records import (
@@ -196,11 +196,85 @@ def _index(claims: list[Claim], claim_id: str) -> int:
     raise ValueError(f"no claim {claim_id} in this CAS version")
 
 
-def apply_edits(content: Content, edits: list[Edit], inventory_paths: set[str]) -> Content:
-    """The content after a person's edits, in order. Raises ValueError for an edit the version cannot take.
+@dataclass(frozen=True)
+class Citable:
+    """What a claim may cite and a coverage row may name, at the pinned revision."""
 
-    A removed claim is taken out of coverage, held items and the claims that name it; the merge map records it when the
-    edit names the claims that absorb it. The stored version then checks every remaining reference.
+    known: frozenset[str]  # every path in the pinned inventory
+    in_scope: frozenset[str]
+    lines: Callable[
+        [str], int
+    ]  # the line count of a path; raises ValueError when it has no readable text
+
+
+def line_count(text: str) -> int:
+    return text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+
+
+def reason(exc: ValueError) -> str:
+    """A plain one-line reason for a refused value: the first field's message for a validation error."""
+    if isinstance(exc, ValidationError):
+        first = exc.errors()[0]
+        return f"{'.'.join(str(part) for part in first['loc'])}: {first['msg']}"
+    return str(exc)[:200]
+
+
+def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
+    """The checks on claims: each cited path is pinned, in scope and readable, its lines exist, and named claims are in
+    the version."""
+    problems: list[str] = []
+    ids = {claim.id for claim in claims}
+    for claim in claims:
+        for source in claim.sources:
+            if source.path not in citable.known:
+                problems.append(
+                    f"claim {claim.id} cites {source.path}, which is not in the pinned inventory"
+                )
+                continue
+            if source.path not in citable.in_scope:
+                problems.append(f"claim {claim.id} cites {source.path}, which is out of scope")
+                continue
+            try:
+                count = citable.lines(source.path)
+            except ValueError:
+                problems.append(f"claim {claim.id} cites {source.path}, which is not readable text")
+                continue
+            if source.lines and source.lines[1] > count:
+                problems.append(
+                    f"claim {claim.id} cites lines {source.lines[0]}-{source.lines[1]} of {source.path}, "
+                    f"which has {count} lines"
+                )
+        named = [*([claim.parent] if claim.parent else []), *claim.depends_on]
+        for other in named:
+            if other not in ids:
+                problems.append(
+                    f"claim {claim.id} names {other}, which is not a claim of this version"
+                )
+    return problems
+
+
+def _redirect(merges: dict[str, list[str]], removed: str, into: list[str]) -> dict[str, list[str]]:
+    """The merge map after a claim is removed: merges that named it name the claims that absorb it, or are dropped."""
+    moved: dict[str, list[str]] = {}
+    for prior, targets in merges.items():
+        if prior == removed:
+            continue
+        kept = [cid for cid in targets if cid != removed]
+        if removed in targets:
+            kept += into
+        if kept:
+            moved[prior] = list(dict.fromkeys(kept))
+    if into:
+        moved[removed] = into
+    return moved
+
+
+def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Content:
+    """The content after a person's edits, in order. Raises ValueError with a plain reason for an edit the version cannot
+    take; the result is checked as a whole, so an invalid version is never returned.
+
+    A removed claim is taken out of coverage, held items and the claims that name it; the merge map re-points the merges
+    that named it to the claims that absorb it, or drops them.
     """
     claims = list(content.claims)
     coverage = dict(content.coverage)
@@ -210,6 +284,10 @@ def apply_edits(content: Content, edits: list[Edit], inventory_paths: set[str]) 
         if isinstance(edit, AddClaim):
             if any(claim.id == edit.claim.id for claim in claims):
                 raise ValueError(f"claim {edit.claim.id} already exists")
+            if edit.claim.id in merges:
+                raise ValueError(
+                    f"claim {edit.claim.id} is a merged claim; its ID cannot be reused"
+                )
             claims.append(edit.claim.record())
         elif isinstance(edit, UpdateClaim):
             claims[_index(claims, edit.claim.id)] = edit.claim.record()
@@ -236,12 +314,18 @@ def apply_edits(content: Content, edits: list[Edit], inventory_paths: set[str]) 
                 )
                 for item in held
             ]
-            if edit.merged_into:
-                merges[edit.id] = list(edit.merged_into)
+            merges = _redirect(merges, edit.id, list(edit.merged_into))
         elif isinstance(edit, SetCoverage):
-            if edit.path not in inventory_paths:
+            if edit.path not in citable.known:
                 raise ValueError(
                     f"coverage names {edit.path}, which is not in the pinned inventory"
+                )
+            in_scope = edit.path in citable.in_scope
+            if in_scope and edit.status is CoverageStatus.OUT_OF_SCOPE:
+                raise ValueError(f"{edit.path} is in scope, so its coverage cannot be out of scope")
+            if not in_scope and edit.status is not CoverageStatus.OUT_OF_SCOPE:
+                raise ValueError(
+                    f"{edit.path} is out of scope, so its coverage must be out of scope"
                 )
             coverage[edit.path] = Coverage(status=edit.status, claim_ids=edit.claim_ids)
         else:  # ResolveHeld
@@ -252,6 +336,13 @@ def apply_edits(content: Content, edits: list[Edit], inventory_paths: set[str]) 
             if not edit.resolution.strip():
                 raise ValueError("a held intent item needs a resolution")
             held[edit.index] = held[edit.index].model_copy(update={"resolution": edit.resolution})
+    ids = {claim.id for claim in claims}
+    problems = claim_problems(claims, citable)
+    for prior, into in merges.items():
+        if not set(into) <= ids:
+            problems.append(f"the merge of {prior} names claims that do not exist")
+    if problems:
+        raise ValueError("; ".join(problems))
     return Content(claims=claims, coverage=coverage, held=held, merges=merges)
 
 

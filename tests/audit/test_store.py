@@ -471,3 +471,36 @@ def test_a_report_with_no_gaps_or_findings_still_validates_its_depends(store, ch
     fas_digest = store.put(fas(cas=cas_digest, obligations=[chain["obl"]]))
     draft = store.put(report(cas=cas_digest, fas=fas_digest, depends=[cas_digest, fas_digest]))
     assert isinstance(store.get(draft, Report), Report)
+
+
+def test_a_complete_final_event_that_lost_its_newline_is_kept_and_terminated(store):
+    store.record_event("step", note="first")
+    store.record_event("step", note="second")
+    journal = store.path / "events.jsonl"
+    journal.write_bytes(
+        journal.read_bytes().rstrip(b"\n")
+    )  # the last write completed but lost its newline
+
+    assert [event.note for event in store.events() if event.kind == "step"] == ["first", "second"]
+    assert store.torn_tail() is False
+
+    store.record_event("step", note="third")
+    assert [event.note for event in store.events() if event.kind == "step"] == [
+        "first",
+        "second",
+        "third",
+    ]
+
+
+def test_a_torn_final_event_is_ignored_and_cut_off_by_the_next_event(store):
+    store.record_event("step", note="first")
+    journal = store.path / "events.jsonl"
+    with journal.open("ab") as handle:
+        handle.write(b'{"at": "2026-12-11T12:00:0')  # an interrupted write
+
+    assert [event.note for event in store.events() if event.kind == "step"] == ["first"]
+    assert store.torn_tail() is True
+
+    store.record_event("step", note="next")
+    assert [event.note for event in store.events() if event.kind == "step"] == ["first", "next"]
+    assert store.torn_tail() is False

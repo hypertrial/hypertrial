@@ -157,3 +157,31 @@ def test_the_live_wire_has_the_shapes_the_fixture_names(repo, state):
         "decision.commit", {"token": prepared["token"], "requestId": "approve-1"}
     )
     assert set(committed) == set(FIXTURE["decisionCommitted"])
+
+
+def test_a_refused_approval_reaches_the_wire_with_its_code_and_journals_nothing(repo, state):
+    root, _ = repo
+    bridge, audit_id = drafted(state, root)
+    digest = bridge.call("cas.get", {"auditId": audit_id})["digest"]
+    prepared = bridge.call(
+        "decision.prepare", {"auditId": audit_id, "kind": "cas.approval", "digest": digest}
+    )
+    bridge.call("cas.edit", {"auditId": audit_id, "baseDigest": digest, "edits": []})
+
+    with pytest.raises(
+        ValueError
+    ) as stale:  # the token was prepared for a version that is no longer head
+        bridge.call("decision.commit", {"token": prepared["token"], "requestId": "approve-1"})
+    assert stale.value.code == "stale"
+    assert read(state_directory(state)) == []
+
+    with pytest.raises(ValueError) as unqualified:  # the edited version has not been requalified
+        bridge.call(
+            "decision.prepare",
+            {
+                "auditId": audit_id,
+                "kind": "cas.approval",
+                "digest": bridge.call("cas.get", {"auditId": audit_id})["digest"],
+            },
+        )
+    assert unqualified.value.code == "conflict"

@@ -53,10 +53,19 @@ def classify(path: str) -> InventoryKind:
     return InventoryKind.OTHER
 
 
+def _is_text(repo: Path, revision: str, path: str) -> bool:
+    try:
+        gitio.read_file(repo, revision, path).decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def build(repo: Path, revision: str) -> Inventory:
     """Inventory the tree of `revision`, which must be a full commit ID in `repo`.
 
-    The listing is checked against the tree objects, as runtime.source_tree does, and then no blob is read. Raises
+    The listing is checked against the tree objects, as runtime.source_tree does. A code, test or doc file is read once,
+    to check that it is UTF-8 text: a file that is not is classified other, so the audit never reads it as material. Raises
     ValueError when the revision or the tree fails those checks, and on entries the runner rejects (such as
     submodules and unsafe paths).
     """
@@ -70,6 +79,8 @@ def build(repo: Path, revision: str) -> Inventory:
     for path, (mode, blob) in runtime.tree_entries(records).items():
         symlink = mode == 0o120000  # tree_entries reports a link as this mode
         kind = InventoryKind.OTHER if symlink else classify(path)
+        if kind is not InventoryKind.OTHER and not _is_text(repo, pinned, path):
+            kind = InventoryKind.OTHER
         items.append(
             InventoryItem(path=path, kind=kind, blob_digest=blob.decode("ascii"), symlink=symlink)
         )

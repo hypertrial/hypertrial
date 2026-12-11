@@ -76,11 +76,26 @@ def _ref(obligation: Obligation) -> str:
     return f"{obligation.id}@{obligation.version}"
 
 
-def _committed_length(fd: int) -> int:
-    """Bytes through the last newline. Anything after it is a torn write that a new event must not follow."""
-    os.lseek(fd, 0, os.SEEK_SET)
-    data = b"".join(iter(lambda: os.read(fd, 65536), b""))
-    return data.rfind(b"\n") + 1
+def _parse_events(data: bytes) -> tuple[list[Event], int]:
+    """The events, and the length of the journal through the last one. A final line that parses but lost its newline is
+    kept, since it may record a paid call; an unparseable final line is a torn write, which the next event cuts off."""
+    lines = data.split(b"\n")
+    tail = lines.pop()
+    events = []
+    for line in lines:
+        event = Event.model_validate(decode_json(line))
+        if json_bytes(event.model_dump(mode="json")) != line + b"\n":
+            raise ValueError("event journal line is not canonical")
+        events.append(event)
+    if not tail:
+        return events, len(data)
+    try:
+        event = Event.model_validate(decode_json(tail))
+        if json_bytes(event.model_dump(mode="json")) != tail + b"\n":
+            raise ValueError("event journal line is not canonical")
+    except ValueError:
+        return events, len(data) - len(tail)
+    return [*events, event], len(data)
 
 
 class Store:
@@ -147,7 +162,7 @@ class Store:
             data = (self.path / EVENTS).read_bytes()
         except FileNotFoundError:
             return False
-        return bool(data) and not data.endswith(b"\n")
+        return _parse_events(data)[1] < len(data)
 
     def get[T: Record](self, record_digest: str, kind: type[T]) -> T:
         """Load a record as `kind`. Raises FileNotFoundError for an unknown digest and ValueError when the content
@@ -198,11 +213,14 @@ class Store:
         line = json_bytes(event.model_dump(mode="json"))
         fd = os.open(self.path / EVENTS, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            # Cut off a torn final line from an interrupted write, so the new line starts on its own.
-            committed = _committed_length(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            data = b"".join(iter(lambda: os.read(fd, 65536), b""))
+            # A torn final line from an interrupted write is cut off; a complete one that lost its newline is terminated.
+            _, committed = _parse_events(data)
             os.ftruncate(fd, committed)
             os.lseek(fd, committed, os.SEEK_SET)
-            view = memoryview(line)
+            terminator = b"\n" if committed and not data[:committed].endswith(b"\n") else b""
+            view = memoryview(terminator + line)
             while view:
                 view = view[os.write(fd, view) :]
             full_sync(fd)
@@ -216,15 +234,7 @@ class Store:
             data = (self.path / EVENTS).read_bytes()
         except FileNotFoundError:
             return []
-        # Every write ends with a newline, so the piece after the last one is a torn final write. It is ignored.
-        lines = data.split(b"\n")[:-1]
-        events = []
-        for line in lines:
-            event = Event.model_validate(decode_json(line))
-            if json_bytes(event.model_dump(mode="json")) != line + b"\n":
-                raise ValueError("event journal line is not canonical")
-            events.append(event)
-        return events
+        return _parse_events(data)[0]
 
     def stale(self) -> frozenset[str]:
         try:

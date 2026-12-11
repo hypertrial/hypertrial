@@ -270,9 +270,13 @@ class Coverage(Record):
 
 
 class HeldIntent(Record):
+    """A question about intent that the CAS raised. A supported intent is kept with its resolution and assumptions, so later
+    rounds do not infer it again; an unresolved item is still held at approval."""
+
     question: Text
     affected_claim_ids: list[Ident] = []
     resolution: Text | None = None  # None while the item is still held
+    assumptions: list[Text] = []  # what the resolution rests on
 
 
 class Qualification(Record):
@@ -321,6 +325,9 @@ class FasVersion(Record):
     # Prior obligation ref to the refs it became, as the CAS merge map does for claims. Assumptions and
     # counterexample findings carry over to the new obligations through this map.
     merges: dict[Ref, list[Ref]] = {}
+    # The highest version each obligation ID has reached in this audit's FAS versions, so a removed ID that returns
+    # does not restart at version 1.
+    versions: dict[Ident, int] = {}
     qualification: Qualification = Field(default_factory=Qualification)
     depends: list[Digest]
 
@@ -562,7 +569,11 @@ class Report(Record):
 
 
 class Handoff(Record):
-    """What SCL hands to IVL: the approved CAS and the FAS derived from it, with the pinned inputs and the open items."""
+    """What SCL hands to IVL: the approved CAS and the FAS derived from it, with the pinned inputs and the open items.
+
+    The coverage map is not repeated here: it is the coverage of the CAS version named by cas, which is reachable through
+    that digest. Unresolved held intent items are Gap records, so the open items are in gaps as well as in held.
+    """
 
     audit: Ident
     revision: ObjectId

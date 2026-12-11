@@ -29,7 +29,11 @@ from .store import Store
 APPROVAL = "cas.approval"
 APPROVE = "approve"
 ACTOR = "duke_local_operator"  # the actor the bridge journals: the person who acts in Duke
-RESUMABLE_EDITS = frozenset({AuditStatus.DRAFTING_CAS, AuditStatus.AWAITING_CAS_APPROVAL})
+# A held audit may be edited at any point it could resume from: a CAS that is not yet approved, or a CAS whose
+# amendment was judged unqualified, which resuming would only ask again.
+RESUMABLE_EDITS = frozenset(
+    {AuditStatus.DRAFTING_CAS, AuditStatus.AWAITING_CAS_APPROVAL, AuditStatus.DERIVING_FAS}
+)
 
 
 class Refused(ValueError):
@@ -71,11 +75,19 @@ def edit_cas(store: Store, base: str, raw_edits: object) -> str:
         meter = engine.read_meter(store)
         if meter.inventory is None:
             raise ValueError("the inventory is not pinned")
-        paths = {item.path for item in store.get(meter.inventory, Inventory).items}
-        current = store.get(head.cas, CasVersion)
-        content = cas.apply_edits(
-            cas.load(store, current), cas.EDITS.validate_python(raw_edits), paths
+        inventory = store.get(meter.inventory, Inventory)
+        citable = cas.Citable(
+            known=frozenset(item.path for item in inventory.items),
+            in_scope=frozenset(item.path for item in engine.in_scope(inventory, audit.scope.paths)),
+            lines=lambda path: cas.line_count(engine.pinned_text(audit, path)),
         )
+        current = store.get(head.cas, CasVersion)
+        try:
+            content = cas.apply_edits(
+                cas.load(store, current), cas.EDITS.validate_python(raw_edits), citable
+            )
+        except ValueError as exc:
+            raise Refused("invalid_request", cas.reason(exc)) from exc
         digest = cas.save(
             store.put,
             content,
@@ -125,8 +137,8 @@ def prepare_approval(
 ) -> tuple[str, datetime, dict[str, Any]]:
     """Check that the head CAS can be approved and store a single-use token for the approval.
 
-    Return the token, when it expires, and the summary the person reviews. The run lock is held for the check, so a
-    run cannot start while the token is being issued.
+    Return the token, when it expires, and the summary the person reviews. The run lock is held while the conditions are
+    checked; commit checks them again under the lock, so a change in between refuses the commit.
     """
     if kind != APPROVAL:
         raise Refused("invalid_request", f"Unsupported decision kind: {kind}")
@@ -164,6 +176,7 @@ def commit_approval(state: Path, token: str, request_id: str) -> str:
                         request_id=request_id,
                         actor=ACTOR,
                     )
+            _approve(store, audit, digest)
     except decisions.DecisionError as exc:
         if exc.code != "internal":
             decision_store.release(claimed)
@@ -172,7 +185,21 @@ def commit_approval(state: Path, token: str, request_id: str) -> str:
         decision_store.release(claimed)
         raise
     decision_store.discard(claimed)
+    return audit.id
+
+
+def _approve(store: Store, audit: Audit, digest: str) -> None:
+    """Move the audit to deriving its FAS under the approved CAS digest, under the run lock with the journal check.
+
+    Claims the previously approved CAS had and the new one drops are stale from now on. Until this approval they are in
+    force, so they are not marked earlier: the approved CAS and its FAS keep their freshness while they are in force.
+    """
+    head = store.head()
+    if head.approved_cas is not None and head.approved_cas != digest:
+        kept = set(store.get(digest, CasVersion).claims)
+        for old in store.get(head.approved_cas, CasVersion).claims:
+            if old not in kept:
+                store.mark_stale(old)
     moved = store.put(_with_status(audit, AuditStatus.DERIVING_FAS))
     store.set_head(audit=moved, approved_cas=digest)
     store.record_event("approved", digest, APPROVAL)
-    return audit.id

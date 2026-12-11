@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -171,3 +172,27 @@ def test_too_many_pending_decisions_are_refused_until_one_expires(state, monkeyp
     with pytest.raises(DecisionError, match="Too many decisions are pending") as caught:
         decision_store.prepare(state, {"auditId": "aud-1", "digest": "c" * 64})
     assert caught.value.code == "conflict"
+
+
+def test_two_appenders_running_at_once_write_one_valid_chain(state):
+    """Each append reads the chain head from the file under the journal's lock, so no two appends can share a head."""
+    append(state, "seed")  # creates the state directory before the threads race to use it
+    errors = []
+
+    def writer(name):
+        try:
+            for index in range(25):
+                append(state, f"{name}-{index}", subject={"proposal": f"{name}{index}"})
+        except Exception as exc:  # reported after the join, so a failing thread fails the test
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    entries = decisions.read(state)  # validates every link of the chain
+    assert [entry["seq"] for entry in entries] == list(range(1, 52))
+    assert len({entry["requestId"] for entry in entries}) == 51

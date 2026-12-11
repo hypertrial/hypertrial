@@ -1,0 +1,465 @@
+"""The FAS side of the Specification Convergence Loop: the refine loop and its versions, the handoff, a CAS deficiency that
+amends the approved CAS, the engine's gate on a stale approval, and the round cap inside the FAS loop."""
+
+import json
+
+from builders import audit as make_audit
+from helpers import commit, git
+
+from hypertrial.audit import engine, human
+from hypertrial.audit.agents import FakeBackend
+from hypertrial.audit.engine import Engine, read_meter
+from hypertrial.audit.records import (
+    Audit,
+    AuditStatus,
+    Budget,
+    CasVersion,
+    FasVersion,
+    Gap,
+    GapLabel,
+    Handoff,
+    Obligation,
+    QualStatus,
+)
+from hypertrial.audit.store import Store
+
+BUDGET = {"dollars": 5.0, "wall_clock_seconds": 3600, "scl_rounds": 6, "ivl_rounds": 5}
+DRAFT = {
+    "claims": [
+        {
+            "id": "c1",
+            "text": "Queue entries are returned in arrival order.",
+            "kind": "observation",
+            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+        },
+        {
+            "id": "c2",
+            "text": "Put returns the item it was given.",
+            "kind": "observation",
+            "sources": [{"path": "src/queue.py", "lines": [2, 2]}],
+        },
+    ],
+    "coverage": [{"path": "src/queue.py", "claimIds": ["c1", "c2"]}],
+}
+QUALIFIED = {"verdict": "qualified"}
+OBLIGATION_1 = {
+    "id": "o1",
+    "statement": "Queue entries are returned in arrival order.",
+    "claimIds": ["c1"],
+    "evidence": "behavioral",
+    "cornerstone": True,
+}
+OBLIGATION_2 = {
+    "id": "o2",
+    "statement": "Put returns the item it was given.",
+    "claimIds": ["c2"],
+    "evidence": "behavioral",
+    "cornerstone": False,
+}
+FAS = {"obligations": [OBLIGATION_1, OBLIGATION_2]}
+FAS_REFINED = {
+    "obligations": [
+        OBLIGATION_1,
+        {**OBLIGATION_2, "statement": "Put returns the item it was given, unchanged."},
+    ]
+}
+DEFICIENCY = {"claimIds": ["c1"], "reason": "c1 does not say what an empty queue returns"}
+AMENDED_TEXT = "Queue entries are returned in arrival order, and an empty queue returns nothing."
+AMENDED_C1 = {
+    "id": "c1",
+    "text": AMENDED_TEXT,
+    "kind": "observation",
+    "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+}
+AMEND = {
+    "claims": [AMENDED_C1],
+    "justification": "JUSTIFICATION-MARKER: the sources show an empty queue returns nothing",
+}
+AMEND_JUDGE_READY = {"verdict": "ready", "notes": ""}
+QUESTION = "Does the queue keep arrival order across a restart?"
+INTENT = {
+    "intent": "Arrival order survives a restart because the log is replayed in order.",
+    "assumptions": ["the log is append-only"],
+    "evidence": ["src/queue.py"],
+}
+UNRESOLVED_DRAFT = {
+    **DRAFT,
+    "coverage": [
+        {"path": "src/queue.py", "claimIds": ["c1"]},
+        {"path": "README.md", "claimIds": []},
+    ],
+}
+FAS_AFTER_AMENDMENT = {"obligations": [{**OBLIGATION_1, "statement": AMENDED_TEXT}, OBLIGATION_2]}
+
+
+class Watch(FakeBackend):
+    """A FakeBackend that records the audit's status and head each time it is asked the watched task."""
+
+    def __init__(self, script, *, store, task):
+        super().__init__(script)
+        self.store = store
+        self.task = task
+        self.seen = []
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        if task == self.task:
+            head = self.store.head()
+            self.seen.append((self.store.get(head.audit, Audit).status, head))
+        return super().send(role, task, system, prompt, schema, timeout_seconds)
+
+
+def new_audit(tmp_path, root, revision, budget=None):
+    audit = make_audit(
+        repo=str(root), revision=revision, scope={"paths": []}, budget=budget or BUDGET
+    )
+    return Store.create(tmp_path / "state", audit)
+
+
+def run(store, backend):
+    state = store.path.parent.parent
+    engine_ = Engine(
+        store,
+        clock=lambda: 0.0,
+        cancelled=lambda: None,
+        approvals=engine.JournalApprovals(state, store.path.name),
+    )
+    return engine_.run(lambda audit, spent: backend)
+
+
+def approve(store, digest, request_id="approve-1"):
+    state = store.path.parent.parent
+    token, _, _ = human.prepare_approval(state, store, "cas.approval", digest)
+    human.commit_approval(state, token, request_id)
+
+
+def approved(store):
+    """Draft and qualify the two-claim CAS, approve it, and return its digest."""
+    run(store, FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED}))
+    approve(store, store.head().cas)
+    return store.head().approved_cas
+
+
+def deficient_run(store, judge):
+    """Derive a FAS that refines once, then finds the approved CAS deficient in c1. The amendment is judged by `judge`."""
+    backend = Watch(
+        {
+            "fas.derive": FAS,
+            "fas.refine": FAS,
+            "fas.qualify": [
+                {"verdict": "refine", "notes": "tighten o1"},
+                {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
+            ],
+            "cas.amend": AMEND,
+            "cas.amendment.judge": judge,
+            "cas.qualify": QUALIFIED,
+        },
+        store=store,
+        task="cas.qualify",
+    )
+    return backend, run(store, backend)
+
+
+def material(prompt):
+    """The JSON the engine delimited as untrusted material in a prompt."""
+    body = prompt.split("<<<UNTRUSTED MATERIAL\n", 1)[1].split("\nUNTRUSTED MATERIAL>>>", 1)[0]
+    return json.loads(body)
+
+
+def tasks(backend):
+    return [call.task for call in backend.calls]
+
+
+def kinds(store):
+    return [event.kind for event in store.events()]
+
+
+def obligations_of(store, fas_digest):
+    fas = store.get(fas_digest, FasVersion)
+    return {item.id: item for item in (store.get(d, Obligation) for d in fas.obligations)}
+
+
+def test_a_refined_fas_qualifies_into_a_handoff_and_keeps_the_version_of_unchanged_obligations(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved_cas = approved(store)
+    backend = FakeBackend(
+        {
+            "fas.derive": FAS,
+            "fas.refine": FAS_REFINED,
+            "fas.qualify": [
+                {"verdict": "refine", "notes": "o2 must say the item comes back unchanged"},
+                QUALIFIED,
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.HELD and audit.resume_from is AuditStatus.VERIFYING
+    assert tasks(backend) == ["fas.derive", "fas.qualify", "fas.refine", "fas.qualify"]
+    refine = next(call for call in backend.calls if call.task == "fas.refine")
+    assert "o2 must say the item comes back unchanged" in refine.prompt
+    head = store.head()
+    fas = store.get(head.fas, FasVersion)
+    assert fas.version == 2 and fas.cas == approved_cas
+    assert fas.qualification.status is QualStatus.QUALIFIED
+    versions = {id_: item.version for id_, item in obligations_of(store, head.fas).items()}
+    assert versions == {
+        "o1": 1,
+        "o2": 2,
+    }  # unchanged keeps its version, a changed one gets the next
+    [event] = [event for event in store.events() if event.kind == "handoff"]
+    handoff = store.get(event.record, Handoff)
+    assert handoff.audit == audit.id
+    assert handoff.revision == audit.revision
+    assert handoff.inventory == read_meter(store).inventory
+    assert handoff.cas == approved_cas == head.approved_cas
+    assert handoff.fas == head.fas
+    assert handoff.unresolved == [] and handoff.gaps == [] and handoff.held == []
+    assert "deriving_fas -> verifying" in [e.note for e in store.events() if e.kind == "step"]
+
+
+def test_a_cas_deficiency_amends_the_approved_cas_and_the_approval_does_not_carry_over(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved_cas = approved(store)
+
+    backend, audit = deficient_run(store, AMEND_JUDGE_READY)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    status_then, head_then = backend.seen[0]  # the Discriminator qualifying the amendment
+    assert status_then is AuditStatus.DRAFTING_CAS
+    assert head_then.approved_cas == approved_cas
+    assert head_then.cas != approved_cas
+    amendment = store.get(head_then.cas, CasVersion)
+    assert amendment.version == 2 and amendment.qualification.status is QualStatus.UNQUALIFIED
+
+    # Requalified as the new digest; the old approval names the old digest only.
+    head = store.head()
+    requalified = store.get(head.cas, CasVersion)
+    assert requalified.version == 2 and requalified.qualification.status is QualStatus.QUALIFIED
+    approvals = engine.JournalApprovals(store.path.parent.parent, store.path.name)
+    assert approvals.has_approval("cas.approval", approved_cas) is True
+    assert approvals.has_approval("cas.approval", head.cas) is False
+    gate = Engine(store, clock=lambda: 0.0, cancelled=lambda: None, approvals=approvals)._gate(
+        AuditStatus.DERIVING_FAS
+    )
+    assert gate == "Cannot derive FAS: the CAS version is not approved"
+
+
+def test_once_the_amendment_is_approved_only_the_obligations_on_the_changed_claim_stay_stale(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved_cas = approved(store)
+    deficient_run(store, AMEND_JUDGE_READY)
+    fas_digest = store.head().fas
+    digests = {
+        store.get(d, Obligation).id: d for d in store.get(fas_digest, FasVersion).obligations
+    }
+    # The approved CAS and its FAS are in force until the amendment is approved, so nothing they rest on is stale yet.
+    assert fas_digest not in store.stale() and approved_cas not in store.stale()
+
+    approve(store, store.head().cas, "approve-2")
+    assert store.head().approved_cas == store.head().cas != approved_cas
+    stale = store.stale()
+    assert (
+        digests["o1"] in stale
+    )  # the obligation on the changed claim is stale from the approval on
+    assert digests["o2"] not in stale  # the obligation on an unchanged claim keeps its freshness
+    backend = FakeBackend({"fas.derive": FAS_AFTER_AMENDMENT, "fas.qualify": QUALIFIED})
+    audit = run(store, backend)
+
+    assert audit.resume_from is AuditStatus.VERIFYING
+    derive = next(call for call in backend.calls if call.task == "fas.derive")
+    assert len(material(derive.prompt)["artifact"]["previous"]) == 2
+    head = store.head()
+    assert store.get(head.fas, FasVersion).cas == head.approved_cas
+    after = obligations_of(store, head.fas)
+    assert after["o1"].version == 2  # its claim changed: a new version
+    assert after["o2"].version == 1  # its claim did not: the same version
+
+
+def test_the_amendment_judge_receives_no_run_data_and_no_generator_justification(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+
+    backend, _ = deficient_run(store, AMEND_JUDGE_READY)
+
+    judge = next(call for call in backend.calls if call.task == "cas.amendment.judge")
+    sent = material(judge.prompt)
+    assert set(sent) == {"artifact", "sources"}  # no notes, runs or findings reach the judge
+    assert set(sent["artifact"]) == {"deficiencies", "amendment"}
+    assert sent["artifact"]["deficiencies"] == [
+        {"claimIds": ["c1"], "reason": DEFICIENCY["reason"]}
+    ]
+    assert [claim["id"] for claim in sent["artifact"]["amendment"]["claims"]] == ["c1"]
+    assert "JUSTIFICATION-MARKER" not in judge.prompt  # the Generator's justification stays out
+    assert all(source["path"] == "src/queue.py" for source in sent["sources"])
+    assert judge.role == "discriminator"
+
+
+def test_an_amendment_judged_unqualified_holds_with_its_reason_and_keeps_the_approved_cas(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved_cas = approved(store)
+    reason = "the amendment is not justified by the sources"
+
+    _, audit = deficient_run(store, {"verdict": "unqualified", "notes": reason})
+
+    assert audit.status is AuditStatus.HELD
+    assert (
+        audit.hold_reason
+        == f"The proposed CAS amendment did not qualify: {reason}. Editing the CAS is the way forward: resuming would replay this same judgment."
+    )
+    assert audit.resume_from is AuditStatus.DERIVING_FAS
+    head = store.head()
+    assert head.cas == approved_cas == head.approved_cas  # no amended version is stored
+    assert (
+        store.stale() == frozenset()
+    )  # a rejected amendment changes no claim, so nothing is stale
+
+    resumed = FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED})
+    audit = run(store, resumed)
+
+    assert "resumed" in kinds(store)
+    assert resumed.calls == []  # the journaled answers replay: the resume pays for nothing new
+    assert audit.status is AuditStatus.HELD
+    assert (
+        audit.hold_reason
+        == f"The proposed CAS amendment did not qualify: {reason}. Editing the CAS is the way forward: resuming would replay this same judgment."
+    )
+
+
+def test_an_approved_cas_that_goes_stale_while_deriving_holds_the_next_run_before_any_call(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    approved_cas = approved(store)
+    store.mark_stale(store.get(approved_cas, CasVersion).claims[0])
+
+    backend = FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED})
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.HELD
+    assert audit.hold_reason == "Cannot derive FAS: the CAS version is stale"
+    assert audit.resume_from is AuditStatus.DERIVING_FAS
+    assert backend.calls == []
+    assert store.head().fas is None
+
+
+def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_continue(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 2})
+    approved(store)  # the draft used round 1 of 2
+    refine = {"verdict": "refine", "notes": "tighten o2"}
+
+    held_backend = FakeBackend({"fas.derive": FAS, "fas.qualify": refine, "fas.refine": FAS})
+    audit = run(store, held_backend)
+
+    assert audit.status is AuditStatus.HELD
+    assert audit.hold_reason == "SCL round cap reached: 2 rounds used"
+    assert tasks(held_backend) == ["fas.derive", "fas.qualify"]  # the cap stopped the third round
+    assert read_meter(store).rounds["scl"] == 2
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "scl_rounds": 3}))
+    backend = FakeBackend({"fas.refine": FAS_REFINED, "fas.qualify": QUALIFIED})
+    audit = run(store, backend)
+
+    assert tasks(backend) == ["fas.refine", "fas.qualify"]
+    assert read_meter(store).rounds["scl"] == 3
+    assert audit.resume_from is AuditStatus.VERIFYING
+    assert "handoff" in kinds(store)
+
+
+def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gaps(repo, tmp_path):
+    root, _ = repo
+    (root / "README.md").write_text(
+        "# Queue\n"
+    )  # a second in-scope file, which the draft leaves unresolved
+    store = new_audit(tmp_path, root, commit(root, "Add a README"))
+    run(
+        store,
+        FakeBackend(
+            {
+                "cas.draft": UNRESOLVED_DRAFT,
+                "cas.qualify": {
+                    "verdict": "qualified",
+                    "unclearIntent": [{"question": QUESTION, "claimIds": ["c1"]}],
+                },
+                "intent.infer": INTENT,
+                "intent.judge": {"verdict": "insufficient", "notes": ""},
+            }
+        ),
+    )
+    approve(store, store.head().cas)  # approval is possible with the intent still held
+    backend = FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED})
+
+    audit = run(store, backend)
+
+    assert audit.resume_from is AuditStatus.VERIFYING
+    [event] = [event for event in store.events() if event.kind == "handoff"]
+    handoff = store.get(event.record, Handoff)
+    assert handoff.unresolved == ["README.md"]
+    [gap] = [store.get(digest, Gap) for digest in handoff.gaps]
+    assert (gap.label, gap.reason) == (GapLabel.INCONCLUSIVE, QUESTION)
+    assert [(item.question, item.affected_claim_ids, item.resolution) for item in handoff.held] == [
+        (QUESTION, ["c1"], None)
+    ]
+
+
+def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.test")
+    (root / "src").mkdir()
+    (root / "src" / "queue.py").write_text("def put(item):\n    return item\n")
+    (root / "src" / "extra.py").write_text("EXTRA_MARKER = 1\n")
+    store = new_audit(tmp_path, root, commit(root))
+    approved_draft = {
+        **DRAFT,
+        "coverage": [
+            {"path": "src/queue.py", "claimIds": ["c1", "c2"]},
+            {"path": "src/extra.py", "claimIds": []},
+        ],
+    }
+    run(store, FakeBackend({"cas.draft": approved_draft, "cas.qualify": QUALIFIED}))
+    approve(store, store.head().cas)
+    amend_citing_extra = {
+        "claims": [
+            {
+                **AMENDED_C1,
+                "sources": [{"path": "src/extra.py", "lines": [1, 1]}],
+            }
+        ],
+        "justification": "the extra module fixes the empty-queue return value",
+    }
+    backend = FakeBackend(
+        {
+            "fas.derive": FAS,
+            "fas.refine": FAS,
+            "fas.qualify": [
+                {"verdict": "refine", "notes": "tighten o1"},
+                {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
+            ],
+            "cas.amend": amend_citing_extra,
+            "cas.amendment.judge": AMEND_JUDGE_READY,
+            "cas.qualify": QUALIFIED,
+        }
+    )
+
+    run(store, backend)
+
+    judge = next(call for call in backend.calls if call.task == "cas.amendment.judge")
+    assert "EXTRA_MARKER" in judge.prompt
