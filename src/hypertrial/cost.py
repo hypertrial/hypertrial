@@ -11,10 +11,13 @@ from .agent_claude import ClaudeAgent
 _FRAMING_BYTES = 4096  # the API adds framing and structured-output instructions to the input; a fixed allowance covers them
 
 
-def _reservation(model: str, prompt: str, schema: dict, max_tokens: int) -> int:
-    """The most one call can cost. A token is at least one byte, so the prompt and schema bytes bound the input tokens."""
+def _reservation(model: str, system: str, prompt: str, schema: dict, max_tokens: int) -> int:
+    """The most one call can cost. A token is at least one byte, so the system, prompt and schema bytes bound the input tokens."""
     prompt_bound = (
-        len(prompt.encode("utf-8")) + len(json.dumps(schema).encode("utf-8")) + _FRAMING_BYTES
+        len(system.encode("utf-8"))
+        + len(prompt.encode("utf-8"))
+        + len(json.dumps(schema).encode("utf-8"))
+        + _FRAMING_BYTES
     )
     return pricing.claude_worst_case_units(model, prompt_bound, max_tokens)
 
@@ -30,19 +33,18 @@ def _billed(model: str, result: dict) -> int:
 def _outcome(
     model: str, result: dict, reserve: int, stopping: Callable[[], bool]
 ) -> tuple[int | Fraction, str | None]:
-    """What a finished call costs, and why the run must stop if it must."""
-    # Each earlier attempt that was sent, failed without usage and was retried is billed at the reservation.
-    unknown = reserve * result.get("unknown_attempts", 0)
+    """What a finished call costs, and why the run must stop if it must. A call settles at most one reservation:
+    the agent retries only attempts that are provably unbilled, so an unknown outcome is the call's only attempt."""
     if result.get("usage_unknown"):
         # Billed but not readable, and partial usage is only a lower bound: it settles at the reservation.
         # A call cut short by our own stop ends the run as that stop; it is not an unmetered call.
         if result.get("cancelled") is True and stopping():
-            return reserve + unknown, None
-        return reserve + unknown, "usage unknown"
+            return reserve, None
+        return reserve, "usage unknown"
     try:
-        return _billed(model, result) + unknown, None
+        return _billed(model, result), None
     except ValueError:
-        return reserve + unknown, "usage not reported"
+        return reserve, "usage not reported"
 
 
 class CostCap:
@@ -75,8 +77,10 @@ class CostCap:
         """Whether a reservation fits under the cap beside settled spend and the other in-flight reservations."""
         return self._spent_units + self._reserved_units + reserve <= self._cap_units
 
-    def run(self, prompt: str, schema: dict, *, timeout_seconds: int, max_tokens: int) -> dict:
-        reserve = _reservation(self._agent.model, prompt, schema, max_tokens)
+    def run(
+        self, system: str, prompt: str, schema: dict, *, timeout_seconds: int, max_tokens: int
+    ) -> dict:
+        reserve = _reservation(self._agent.model, system, prompt, schema, max_tokens)
         with self._idle:
             # A call starts only when its reservation fits. Waiting for in-flight calls to settle can make room for it.
             self._idle.wait_for(
@@ -87,11 +91,16 @@ class CostCap:
             )  # nothing in flight can free room: the cap stops the session
             if halted:
                 # With nothing spent yet, the refusal is about this call's size, not about spend.
-                self.reason = (
-                    "cost cap reached"
-                    if self._spent_units
-                    else "this call's worst case does not fit the remaining budget"
-                )
+                if self._spent_units:
+                    self.reason = "cost cap reached"
+                else:
+                    remaining = (
+                        max(0, self._cap_units - self._reserved_units) / pricing.UNITS_PER_DOLLAR
+                    )
+                    self.reason = (
+                        f"The call's worst case (${reserve / pricing.UNITS_PER_DOLLAR:.4f}) "
+                        f"does not fit the remaining budget (${float(remaining):.4f})"
+                    )
             refusal = self.reason
             if refusal is None:
                 self._in_flight += 1
@@ -106,7 +115,7 @@ class CostCap:
         reason: str | None = "agent call raised"
         try:
             result = self._agent.run(
-                prompt, schema, timeout_seconds=timeout_seconds, max_tokens=max_tokens
+                system, prompt, schema, timeout_seconds=timeout_seconds, max_tokens=max_tokens
             )
             cost, reason = _outcome(self._agent.model, result, reserve, self._stopping)
         finally:

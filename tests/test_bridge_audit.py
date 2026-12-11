@@ -11,13 +11,14 @@ from helpers import commit, git
 
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.store import Store
-from hypertrial.bridge import Bridge, BridgeConflict, BridgeNotFound, _AuditRun, serve
+from hypertrial.bridge import _ALLOWED, Bridge, BridgeConflict, BridgeNotFound, _AuditRun, serve
 from hypertrial.canonical import json_bytes
 from hypertrial.state import state_directory
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())[
     "examples"
 ]
+FULL = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())
 BUDGET = {"dollars": 5, "wallClockSeconds": 3600, "sclRounds": 3, "ivlRounds": 5}
 
 
@@ -44,7 +45,7 @@ def repo(tmp_path):
 
 def make_bridge(state, backend=None):
     backend = backend if backend is not None else FakeBackend({})
-    return Bridge(state, audit_backend=lambda store, audit, spent: backend)
+    return Bridge(state, audit_backend=lambda audit, spent: backend)
 
 
 def create(bridge, root, revision="feature", **overrides):
@@ -128,8 +129,8 @@ def test_audit_create_pins_the_revision_and_answers_the_fixture_summary(repo, st
         ({"model": "gpt-9"}, "Unsupported model"),
         ({"budget": {**BUDGET, "sclRounds": 3.0}}, "Invalid budget"),
         ({"budget": {"dollars": 5, "wallClockSeconds": 3600, "sclRounds": 3}}, "Invalid budget"),
-        ({"budget": {**BUDGET, "dollars": 0}}, None),
-        ({"scope": {"paths": [], "note": "", "extra": 1}}, None),
+        ({"budget": {**BUDGET, "dollars": 0}}, "greater than 0"),
+        ({"scope": {"paths": [], "note": "", "extra": 1}}, "Extra inputs"),
         ({"surprise": 1}, "Unexpected method parameters"),
     ],
 )
@@ -217,7 +218,7 @@ def test_cancel_during_a_run_holds_it_before_it_pins_anything(repo, state):
     root, _ = repo
     started, release = threading.Event(), threading.Event()
 
-    def blocked(store, audit, spent):
+    def blocked(audit, spent):
         started.set()
         release.wait(10)  # the run is live here, as it is while a model call is in flight
         return FakeBackend({})
@@ -243,7 +244,7 @@ def test_cancelling_a_run_stops_the_calls_of_its_attached_backend():
 
     run.cancel()
 
-    assert run.cancelled.is_set() and backend.cancelled
+    assert run.reason is not None and backend.cancelled
 
 
 def test_the_audit_methods_answer_over_the_wire(state):
@@ -268,7 +269,7 @@ def test_a_run_held_on_dollars_continues_after_set_budget_raises_the_cap(repo, s
     root, _ = repo
     spent_seen = []
 
-    def factory(store, audit, spent):
+    def factory(audit, spent):
         spent_seen.append(spent)
         return FakeBackend({}, spent=spent)
 
@@ -316,3 +317,61 @@ def test_set_budget_refuses_a_lower_budget_bad_values_and_a_running_audit(repo, 
         assert conflict.value.operation_id == "run-0"
     finally:
         owner.close()
+
+
+def test_the_fixture_names_every_method_the_bridge_accepts():
+    assert set(FULL["methods"]) == set(_ALLOWED)
+
+
+@pytest.mark.parametrize("name", sorted(FULL["examples"]))
+def test_every_fixture_example_is_read_as_a_json_object(name):
+    assert isinstance(FULL["examples"][name], dict)
+
+
+def test_the_audit_head_on_the_wire_has_the_fixture_keys(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    audit_id = create(bridge, root)["id"]
+    detail = bridge.call("audit.get", {"auditId": audit_id})
+    assert set(detail["head"]) == set(FIXTURE["auditGet"]["head"])
+    assert set(detail["meter"]) == set(FIXTURE["auditGet"]["meter"])
+
+
+def test_cancel_without_a_live_run_is_a_conflict_with_a_plain_message(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    audit_id = create(bridge, root)["id"]
+    with pytest.raises(BridgeConflict, match="No audit run is in progress for this audit"):
+        bridge.call("audit.cancel", {"auditId": audit_id})
+
+
+def test_inventory_pages_are_slices_of_the_pinned_items(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    audit_id = create(bridge, root)["id"]
+    bridge.call("audit.run", {"operationId": "run-1", "auditId": audit_id})
+    wait(bridge)
+    whole = bridge.call("inventory.get", {"auditId": audit_id})
+    first = bridge.call("inventory.get", {"auditId": audit_id, "offset": 0, "limit": 1})
+    assert first["total"] == whole["total"] == len(whole["items"]) >= 1
+    assert first["items"] == whole["items"][:1]
+    assert bridge.call("inventory.get", {"auditId": audit_id, "offset": 5000})["items"] == []
+    for params in ({"offset": -1}, {"limit": 0}, {"limit": 1001}, {"offset": True}):
+        with pytest.raises(ValueError):
+            bridge.call("inventory.get", {"auditId": audit_id, **params})
+
+
+def test_an_oversize_response_is_refused_as_too_large_on_the_wire(repo, state, monkeypatch):
+    from hypertrial import bridge as bridge_module
+
+    root, _ = repo
+    bridge = make_bridge(state)
+    create(bridge, root)
+    create(bridge, root)
+    monkeypatch.setattr(
+        bridge_module, "MAX_MESSAGE", 400
+    )  # the request fits; two audit summaries do not
+    output = io.BytesIO()
+    serve(state, io.BytesIO(b'{"id":1,"method":"audit.list","params":{}}\n'), output)
+    error = json.loads(output.getvalue().splitlines()[-1])["error"]
+    assert error["code"] == "too_large"

@@ -74,13 +74,14 @@ const meterWireSchema = z.object({
 }).strict();
 const auditEventSchema = z.object({ at: z.string().min(1), kind: z.string().min(1), record: z.union([sha256Schema, z.literal('')]), note: z.string() }).strict();
 const auditDetailSchema = auditSummarySchema.extend({
-  head: z.object({ audit: sha256Schema, cas: sha256Schema.nullable(), fas: sha256Schema.nullable(), report: sha256Schema.nullable() }).strict(),
+  head: z.object({ audit: sha256Schema, cas: sha256Schema.nullable(), fas: sha256Schema.nullable(), report: sha256Schema.nullable(), approvedCas: sha256Schema.nullable() }).strict(),
   budget: budgetWireSchema,
   meter: meterWireSchema,
   events: z.array(auditEventSchema),
 }).strict();
 const inventoryWireSchema = z.object({
   revision: commitIdSchema,
+  total: z.number().int().nonnegative(),
   items: z.array(z.object({ path: z.string().min(1), kind: z.enum(['code', 'test', 'doc', 'other']), blobDigest: commitIdSchema }).strict()),
 }).strict();
 
@@ -90,7 +91,8 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
   if (method === 'runner.start' || method === 'audit.run') return z.object({ operationId: z.string().min(1) }).parse(value);
   if (method === 'repo.refs') return repoRefsSchema.parse(value);
-  if (method === 'audit.create' || method === 'audit.cancel' || method === 'audit.setBudget') return auditSummarySchema.parse(value);
+  if (method === 'audit.cancel') return auditSummarySchema.extend({ cancelRequested: z.literal(true) }).strict().parse(value);
+  if (method === 'audit.create' || method === 'audit.setBudget') return auditSummarySchema.parse(value);
   if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema) }).strict().parse(value);
   if (method === 'audit.get') return auditDetailSchema.parse(value);
   if (method === 'inventory.get') return inventoryWireSchema.parse(value);

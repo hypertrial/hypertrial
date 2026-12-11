@@ -101,13 +101,13 @@ def _answer(message: anthropic.types.Message) -> str:
     raise ValueError("response must contain a text block")
 
 
-def _stop_error(message: anthropic.types.Message) -> ValueError:
+def _stop_error(message: anthropic.types.Message, max_tokens: int) -> ValueError:
     if message.stop_reason == "refusal":
         # No server-side model fallback: the audit records which model produced each artifact, so a refusal stays a failure.
         category = message.stop_details.category if message.stop_details else None
-        return ValueError(f"refusal: {category or 'none'}")
+        return ValueError(f"Claude refused the request ({category or 'no category given'})")
     if message.stop_reason == "max_tokens":
-        return ValueError("output limit reached")
+        return ValueError(f"The output limit of {max_tokens} tokens was reached")
     return ValueError(f"response stopped without end_turn: {message.stop_reason}")
 
 
@@ -117,8 +117,9 @@ def _connect_failed(exc: anthropic.APIConnectionError) -> bool:
 
 
 def _retryable(exc: anthropic.APIError) -> bool:
+    """Only failures that are provably unbilled: a connect failure, or a 429 or 5xx answered before any message started."""
     if isinstance(exc, anthropic.APIConnectionError):
-        return True
+        return _connect_failed(exc)
     return isinstance(exc, anthropic.APIStatusError) and (
         exc.status_code == 429 or exc.status_code >= 500
     )
@@ -177,18 +178,23 @@ class ClaudeAgent:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
 
-    def run(self, prompt: str, schema: dict, *, timeout_seconds: int, max_tokens: int) -> dict:
+    def run(
+        self, system: str, prompt: str, schema: dict, *, timeout_seconds: int, max_tokens: int
+    ) -> dict:
         # max_tokens bounds the output, thinking included: 64000 ran out during thinking in a live audit.
-        deadline = time.monotonic() + timeout_seconds
+        deadline = (
+            time.monotonic() + timeout_seconds
+        )  # a total bound: _stream checks it before every event
         key: str | None = None
         usage: dict | None = None
-        # unknown_attempts: earlier attempts that were sent, failed without usage, and were retried (each billed unknown).
-        state: dict[str, Any] = {"unknown_attempts": 0}
+        state: dict[str, Any] = {}
         try:
             if self._cancelled.is_set():
                 raise _Cancelled("operation cancelled")
             key = _api_key()
-            message, request_id = self._send(key, prompt, schema, max_tokens, deadline, state)
+            message, request_id = self._send(
+                key, system, prompt, schema, max_tokens, deadline, state
+            )
             usage = message.usage.model_dump(mode="json")
             try:  # billed, but not at the pinned model or with a usage that can be priced: never price it as another model
                 if (
@@ -203,7 +209,7 @@ class ClaudeAgent:
             except ValueError as exc:
                 raise _Unmetered(str(exc)) from exc
             if message.stop_reason != "end_turn":
-                raise _stop_error(message)
+                raise _stop_error(message, max_tokens)
             answer = _answer(message)
             session_id = message.id
             if not session_id:
@@ -226,7 +232,6 @@ class ClaudeAgent:
                 "session_id": session_id,
                 "model": self.model,
                 "backend": "claude",
-                "unknown_attempts": state["unknown_attempts"],
             }
         except (
             anthropic.APIError,
@@ -253,7 +258,6 @@ class ClaudeAgent:
                 "model": self.model,
                 "backend": "claude",
                 "usage": usage,
-                "unknown_attempts": state["unknown_attempts"],
             }
             if (
                 usage is None and state.get("attempt_sent")
@@ -270,6 +274,7 @@ class ClaudeAgent:
     def _send(
         self,
         key: str,
+        system: str,
         prompt: str,
         schema: dict,
         max_tokens: int,
@@ -292,10 +297,16 @@ class ClaudeAgent:
                     raise _Cancelled("operation cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Claude request timed out")
+                    raise TimeoutError("The Claude call timed out")
                 try:
                     return self._stream(
-                        client.with_options(timeout=remaining), prompt, schema, max_tokens, state
+                        client.with_options(timeout=remaining),
+                        system,
+                        prompt,
+                        schema,
+                        max_tokens,
+                        deadline,
+                        state,
                     )
                 except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
                     if self._cancelled.is_set():
@@ -304,26 +315,26 @@ class ClaudeAgent:
                         state["attempt_sent"] = (
                             True  # the request may have been written: billed unless proven otherwise
                         )
+                    # Retried only when provably unbilled. Any other failure after the request was sent is the call's outcome.
                     if state.get("started") or attempt == _MAX_ATTEMPTS - 1 or not _retryable(exc):
                         raise
                     self._pause(_retry_delay(attempt, exc), deadline)
-                    if state[
-                        "attempt_sent"
-                    ]:  # sent, failed without usage, and retried: billed unknown
-                        state["unknown_attempts"] += 1
         raise RuntimeError("Claude retry limit reached")
 
     def _stream(
         self,
         client: anthropic.Anthropic,
+        system: str,
         prompt: str,
         schema: dict,
         max_tokens: int,
+        deadline: float,
         state: dict[str, Any],
     ) -> tuple[anthropic.types.Message, str | None]:
         with client.messages.stream(
             model=self.model,
             max_tokens=max_tokens,
+            system=system,
             messages=[{"role": "user", "content": prompt}],
             thinking={"type": "adaptive"},
             output_config={
@@ -339,6 +350,11 @@ class ClaudeAgent:
                 if self._cancelled.is_set():
                     raise _Cancelled("operation cancelled")
                 for event in stream:
+                    # The per-read timeout does not bound a stream that trickles events: the deadline does.
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("The Claude call timed out")
+                    if self._cancelled.is_set():
+                        raise _Cancelled("operation cancelled")
                     if (
                         event.type == "message_start"
                     ):  # billed from here on: a failure is never retried

@@ -98,3 +98,6 @@ Every record names the digests of the records it depends on. When an input chang
 - Approving the CAS and marking review complete are journaled, digest-bound decisions made through a two-step confirmation.
 - Publishing freezes the report with a digest and writes a self-contained HTML and JSON copy to the data folder.
 - The Duke chat is scoped to the audit's records. It can propose CAS edits and answer questions with links to evidence. It cannot run checks or change findings.
+- The engine checks every step's returned status against a transition table, and entering FAS derivation or publication needs the recorded decision it rests on (CAS approval, review complete). A refused return holds the audit.
+- Agent prompts put the role and the data rule in the system text. The task and one delimited block of untrusted material (artifact, sources, notes) go in the user message. A Discriminator is given only the artifact and its sources.
+- Every settled model answer is stored and journaled. A resumed step replays journaled answers instead of paying again, and a call is retried only when provably unbilled.

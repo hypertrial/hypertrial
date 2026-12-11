@@ -132,9 +132,20 @@ class Store:
         data = json_bytes(record.model_dump(mode="json"))
         name = digest(data)
         self._verify(record)
-        if not self._file(name).exists():
+        if not self.has(name):
             write_record(self._file(name), data)
         return name
+
+    def has(self, record_digest: str) -> bool:
+        return self._file(record_digest).exists()
+
+    def torn_tail(self) -> bool:
+        """True when the journal ends in a torn write. events() ignores it and record_event cuts it off."""
+        try:
+            data = (self.path / EVENTS).read_bytes()
+        except FileNotFoundError:
+            return False
+        return bool(data) and not data.endswith(b"\n")
 
     def get[T: Record](self, record_digest: str, kind: type[T]) -> T:
         """Load a record as `kind`. Raises FileNotFoundError for an unknown digest and ValueError when the content

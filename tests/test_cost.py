@@ -11,6 +11,7 @@ from hypertrial.agent_claude import ClaudeAgent
 MODEL = "claude-haiku-5-5"
 SCHEMA = {"type": "object", "properties": {"findings": {"type": "array"}}}
 SCHEMA_BYTES = len(json.dumps(SCHEMA).encode("utf-8"))
+SYSTEM_BYTES = len(b"system")  # the system text reserved with every prompt
 
 
 def usage(input_tokens, output_tokens):
@@ -42,7 +43,7 @@ class FakeAgent:
         self.calls = 0
         self.lock = threading.Lock()
 
-    def run(self, prompt, schema, *, timeout_seconds, max_tokens):
+    def run(self, system, prompt, schema, *, timeout_seconds, max_tokens):
         with self.lock:
             self.calls += 1
         return self.respond(prompt, max_tokens)
@@ -57,11 +58,11 @@ def make_cap(agent, cap, spent=0, stopping=lambda: False):
 
 
 def reservation_dollars(prompt, max_tokens, model=MODEL):
-    return cost._reservation(model, prompt, SCHEMA, max_tokens) / pricing.UNITS_PER_DOLLAR
+    return cost._reservation(model, "system", prompt, SCHEMA, max_tokens) / pricing.UNITS_PER_DOLLAR
 
 
 def call(cap, prompt="review", max_tokens=1000):
-    return cap.run(prompt, SCHEMA, timeout_seconds=30, max_tokens=max_tokens)
+    return cap.run("system", prompt, SCHEMA, timeout_seconds=30, max_tokens=max_tokens)
 
 
 def test_a_small_cap_allows_a_small_call():
@@ -77,7 +78,7 @@ def test_a_call_whose_reservation_exceeds_the_cap_is_refused_and_stops_the_run()
     cap, stops = make_cap(agent, 0.001)
     result = call(cap, max_tokens=128000)
     assert result["status"] == "failed"
-    assert result["error"] == "this call's worst case does not fit the remaining budget"
+    assert result["error"].startswith("The call's worst case ($")
     assert result["model"] == MODEL
     assert agent.calls == 0 and stops == [1]
     assert call(cap)["error"] == result["error"]
@@ -93,16 +94,17 @@ def test_a_refusal_after_spend_says_the_cap_is_reached():
 
 def test_the_reservation_is_derived_from_the_prompt_bytes_and_the_model():
     assert reservation_dollars("x" * 1000, 500) == pytest.approx(
-        ((1000 + SCHEMA_BYTES + cost._FRAMING_BYTES) * 2 + 500 * 10) / pricing.UNITS_PER_DOLLAR
+        ((1000 + SYSTEM_BYTES + SCHEMA_BYTES + cost._FRAMING_BYTES) * 2 + 500 * 10)
+        / pricing.UNITS_PER_DOLLAR
     )
     assert reservation_dollars("é" * 100, 0) == pytest.approx(
-        (200 + SCHEMA_BYTES + cost._FRAMING_BYTES) * 2 / pricing.UNITS_PER_DOLLAR
+        (200 + SYSTEM_BYTES + SCHEMA_BYTES + cost._FRAMING_BYTES) * 2 / pricing.UNITS_PER_DOLLAR
     )
 
 
 def test_the_reservation_allows_4096_bytes_of_api_framing():
     # Literal: the schema "{}" is 2 bytes, the allowance is 4096, and an input token is priced at 2 units.
-    assert cost._reservation(MODEL, "", {}, 0) == (2 + 4096) * 2
+    assert cost._reservation(MODEL, "", "", {}, 0) == (2 + 4096) * 2
     assert reservation_dollars("x", 1000, model="claude-opus-5-5") > reservation_dollars("x", 1000)
 
 
@@ -146,7 +148,7 @@ def test_settled_spend_plus_reservations_never_exceed_the_cap_under_concurrency(
 def test_a_failed_call_that_was_sent_is_charged_its_reported_usage():
     refused = {
         "status": "failed",
-        "error": "refusal: cyber",
+        "error": "Claude refused the request (cyber)",
         "events": [],
         "session_id": None,
         "model": MODEL,
@@ -240,20 +242,16 @@ def test_a_negative_prior_spend_is_refused():
         make_cap(FakeAgent(lambda prompt, max_tokens: succeeded()), 1.0, spent=-0.01)
 
 
-def test_retried_sent_attempts_are_charged_their_reservation_on_success():
-    def respond(prompt, max_tokens):
-        return {**succeeded(input_tokens=10, output_tokens=10), "unknown_attempts": 2}
-
-    cap, _ = make_cap(FakeAgent(respond), 1.0)
+def test_a_call_settles_at_its_billed_usage_with_no_extra_reservation():
+    cap, _ = make_cap(
+        FakeAgent(lambda prompt, max_tokens: succeeded(input_tokens=10, output_tokens=10)), 1.0
+    )
     assert call(cap, max_tokens=1000)["status"] == "succeeded"
-    expected = (10 * 2 + 10 * 10) + 2 * reservation_dollars(
-        "review", 1000
-    ) * pricing.UNITS_PER_DOLLAR
-    assert cap.spent_dollars == pytest.approx(expected / pricing.UNITS_PER_DOLLAR)
+    assert cap.spent_dollars == pytest.approx((10 * 2 + 10 * 10) / pricing.UNITS_PER_DOLLAR)
 
 
-def test_retried_sent_attempts_are_charged_when_the_final_attempt_fails():
-    failed = {"status": "failed", "error": "overloaded", "events": [], "unknown_attempts": 1}
+def test_a_failed_call_with_unknown_outcome_settles_once_at_its_reservation():
+    failed = {"status": "failed", "error": "overloaded", "events": [], "usage_unknown": True}
     cap, _ = make_cap(FakeAgent(lambda prompt, max_tokens: failed), 1.0)
     assert call(cap, max_tokens=1000)["status"] == "failed"
     assert cap.spent_dollars == pytest.approx(reservation_dollars("review", 1000))
@@ -290,27 +288,25 @@ def test_a_real_call_refused_at_the_request_start_is_not_billed(real_agent, mess
 def test_a_real_call_that_gets_no_reply_is_charged_its_reservation(real_agent, messages):
     messages.reply(HANG)
     cap, stops = make_cap(real_agent, 1.0)
-    result = cap.run("review", SCHEMA, timeout_seconds=2, max_tokens=1000)
+    result = cap.run("system", "review", SCHEMA, timeout_seconds=2, max_tokens=1000)
     assert result["status"] == "failed" and result["error"] == "usage unknown"
     assert cap.spent_dollars == pytest.approx(reservation_dollars("review", 1000))
     assert stops == [1]
     assert len(messages.requests) == 1
 
 
-def test_a_real_sent_attempt_that_is_retried_is_charged_on_top_of_the_success(real_agent, messages):
+def test_a_real_sent_attempt_that_drops_is_not_retried_and_settles_at_its_reservation(
+    real_agent, messages
+):
     messages.reply(DROP)
     messages.reply(message_stream())
     cap, _ = make_cap(real_agent, 1.0)
-    assert call(cap, max_tokens=1000)["status"] == "succeeded"
-    assert cap.spent_dollars == pytest.approx(
-        (3 * 2 + 4 * 10) / pricing.UNITS_PER_DOLLAR + reservation_dollars("review", 1000)
-    )
-    assert len(messages.requests) == 2
+    assert call(cap, max_tokens=1000)["status"] == "failed"
+    assert cap.spent_dollars == pytest.approx(reservation_dollars("review", 1000))
+    assert len(messages.requests) == 1
 
 
 def test_a_real_call_is_not_sent_when_its_reservation_does_not_fit(real_agent, messages):
     cap, _ = make_cap(real_agent, 0.0001)
-    assert call(cap, max_tokens=1000)["error"] == (
-        "this call's worst case does not fit the remaining budget"
-    )
+    assert call(cap, max_tokens=1000)["error"].startswith("The call's worst case ($")
     assert messages.requests == []

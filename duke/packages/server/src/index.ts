@@ -32,7 +32,7 @@ export function createApp(config: Config) {
   await next();
  });
  // Hypertrial's refusals keep their meaning. Other failures get a generic message, since their text can name host paths.
- const coreStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['unsupported',400]]);
+ const coreStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['too_large',413],['unsupported',400]]);
  app.onError((e,c)=>{
   if(e instanceof ServiceError) return c.json({error:e.message},e.status as 400);
   // A request Hypertrial never received can be retried, so it is 503.

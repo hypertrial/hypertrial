@@ -156,6 +156,8 @@ class ReportState(StrEnum):
 
 # Audit statuses that name why work stopped, and so must carry a hold reason.
 STOPPED_STATUSES = frozenset({AuditStatus.HELD, AuditStatus.INCOMPLETE, AuditStatus.INTERRUPTED})
+# Stopped audits that a run continues from the status in resume_from.
+RESUMABLE = frozenset({AuditStatus.HELD, AuditStatus.INTERRUPTED})
 
 
 class Scope(Record):
@@ -184,6 +186,7 @@ class Audit(Record):
     budget: Budget
     status: AuditStatus
     hold_reason: Text | None = None
+    resume_from: AuditStatus | None = None  # the status a held or interrupted audit continues from
     created: AwareDatetime
     prior: Ident | None = None  # the audit this one re-audits
 
@@ -192,6 +195,10 @@ class Audit(Record):
         if (self.status in STOPPED_STATUSES) != (self.hold_reason is not None):
             raise ValueError(
                 "a hold reason is required exactly when the audit is held, incomplete or interrupted"
+            )
+        if (self.status in RESUMABLE) != (self.resume_from is not None):
+            raise ValueError(
+                "a resume point is required exactly when the audit is held or interrupted"
             )
         if self.prior == self.id:
             raise ValueError("an audit cannot re-audit itself")
@@ -561,6 +568,17 @@ class Head(Record):
     approved_cas: Digest | None = (
         None  # the CAS version the human approved, which the FAS derives from
     )
+
+
+class AgentAnswer(Record):
+    """One settled model answer. A resumed step replays it from the journal instead of paying for the call again."""
+
+    role: Literal["generator", "discriminator"]
+    task: Text
+    prompt: Digest  # digest of the prompt text that was sent
+    model: Text
+    cost: float = Field(ge=0)  # dollars
+    answer: str  # the answer's JSON text, as the model returned it
 
 
 class Event(Record):

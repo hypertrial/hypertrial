@@ -33,7 +33,7 @@ const resultMethods: Record<string, string> = {
   inventory: 'inventory.get',
   recordRaw: 'record.get',
 };
-const errorExamples = ['conflictError', 'apiKeyInvalidError'];
+const errorExamples = ['conflictError', 'apiKeyInvalidError', 'tooLargeError', 'noRunError'];
 // Requests, and lean results Duke no longer reads.
 const notReadByDuke = ['apiKeySetRequest', 'leanImageBuilt', 'leanStatusUnsupportedHost'];
 const valueOf = (example: Example) => 'id' in example && 'result' in example ? example.result : example;

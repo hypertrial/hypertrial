@@ -16,6 +16,7 @@ from . import colima, image, keychain, package_digest, process, proof_checker
 from .agent_claude import MODELS, ClaudeAgent, claude_status
 from .audit import engine
 from .audit.agents import Backend, ClaudeBackend
+from .audit.engine import AuditBusy
 from .audit.records import Audit, Budget, Inventory, Scope
 from .audit.store import Store, list_audits
 from .canonical import decode_json, json_bytes
@@ -42,11 +43,12 @@ _ALLOWED = {
     "audit.run": {"operationId", "auditId"},
     "audit.cancel": {"auditId"},
     "audit.setBudget": {"auditId", "budget"},
-    "inventory.get": {"auditId"},
+    "inventory.get": {"auditId", "offset", "limit"},
     "record.get": {"auditId", "digest"},
 }
 _RUNNER_KINDS = ("runner.start", "runner.image.build")
 _LIST_LIMIT = 50  # repo.refs lists, newest first
+_INVENTORY_PAGE = 1000  # inventory.get items per page
 _EVENT_LIMIT = 200  # audit.get returns the last events
 _BUDGET_KEYS = {"dollars", "wallClockSeconds", "sclRounds", "ivlRounds"}
 _API_KEY_SECONDS = 30  # a key set or cleared by another process shows up within this long
@@ -61,7 +63,7 @@ class BridgeConflict(ValueError):
 
     code = "conflict"
 
-    def __init__(self, message: str, operation_id: str) -> None:
+    def __init__(self, message: str, operation_id: str | None = None) -> None:
         super().__init__(message)
         self.operation_id = operation_id
 
@@ -70,6 +72,10 @@ class BridgeInternal(RuntimeError):
     """A failure of the runner itself; it is not the caller's fault, so it is not an invalid request."""
 
     code = "internal"
+
+
+class TooLarge(ValueError):
+    code = "too_large"  # a response over MAX_MESSAGE: the caller asks for a smaller page
 
 
 class BridgeNotFound(LookupError):
@@ -170,8 +176,8 @@ def lean_status() -> dict:
         return {"version": version_, "imageId": None, "next": "none", "detail": str(exc)}
 
 
-def claude_audit_backend(store: Store, audit: Audit, spent: float) -> Backend:
-    """The real agents: Claude at high effort, with every call charged to the audit's dollar budget and journaled."""
+def claude_audit_backend(audit: Audit, spent: float) -> Backend:
+    """The real agents: Claude at high effort, with every call charged to the audit's dollar budget."""
     stopped = threading.Event()
     cost = CostCap(
         ClaudeAgent(audit.model, effort="high"),
@@ -180,26 +186,24 @@ def claude_audit_backend(store: Store, audit: Audit, spent: float) -> Backend:
         stopped.is_set,
         spent=spent,
     )
-    return ClaudeBackend(
-        audit.model,
-        cost,
-        on_call=lambda call: store.record_event("agent.call", note=json_bytes(call).decode()),
-    )
+    return ClaudeBackend(audit.model, cost)
 
 
 class _AuditRun:
-    """A running audit: its cancel flag, and the backend whose in-flight calls cancel_all stops."""
+    """A running audit: why it was asked to stop, and the backend whose in-flight calls cancel_all stops."""
 
     def __init__(self, audit_id):
         self.audit_id = audit_id
-        self.cancelled = threading.Event()
+        self.reason = (
+            None  # the stop reason the engine reports; None while the run is not asked to stop
+        )
         self._backend = None
 
     def attach(self, backend):
         self._backend = backend
 
-    def cancel(self):
-        self.cancelled.set()
+    def cancel(self, reason=engine.CANCELLED):
+        self.reason = self.reason or reason
         if self._backend is not None:
             self._backend.cancel_all()
 
@@ -272,7 +276,6 @@ def _meter_wire(meter):
         "spentDollars": meter.spent,
         "elapsedSeconds": meter.elapsed,
         "rounds": dict(meter.rounds),
-        "resumeFrom": meter.resume_from,
         "running": None
         if running is None
         else {"pid": running.pid, "since": running.since.isoformat()},
@@ -289,11 +292,11 @@ def _refs(repo, namespace):
         # The name comes last: git strips the whole output, so a trailing empty field would be lost.
         "--format=%(objectname)\t%(*objectname)\t%(refname:lstrip=2)",
         namespace,
-    ).splitlines()
+    ).split("\n")
     # An annotated tag names its tagged commit in %(*objectname); a branch or lightweight tag names itself.
     return [
         {"name": name, "commit": peeled or commit}
-        for commit, peeled, name in (row.split("\t", 2) for row in rows)
+        for commit, peeled, name in (row.split("\t", 2) for row in rows if row)
     ]
 
 
@@ -301,7 +304,7 @@ def repo_refs(repo):
     """Branches, tags and recent commits for the revision picker; a repository without a commit is refused."""
     try:
         head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-        recent = git(repo, "log", f"-n{_LIST_LIMIT}", "--format=%H%x00%s%x00%cI").splitlines()
+        recent = git(repo, "log", f"-n{_LIST_LIMIT}", "--format=%H%x00%s%x00%cI").split("\n")
         return {
             "head": head,
             "branches": _refs(repo, "refs/heads"),
@@ -635,7 +638,7 @@ class Bridge:
         for (
             run
         ) in runs:  # an audit's in-flight model calls stop now, so its worker ends with the bridge
-            run.cancel()
+            run.cancel("Hypertrial closed while the audit was running")
         # Kill first: a runner child left running would race the next bridge's runner change.
         process.kill_all()
         deadline = time.monotonic() + 2
@@ -685,9 +688,15 @@ class Bridge:
         meter = engine.read_meter(store)
         return {
             **_audit_summary(audit, meter),
-            "head": head.model_dump(),
+            "head": {
+                "audit": head.audit,
+                "cas": head.cas,
+                "fas": head.fas,
+                "report": head.report,
+                "approvedCas": head.approved_cas,
+            },
             "budget": _budget_wire(audit.budget),
-            "meter": _meter_wire(meter),
+            "meter": {**_meter_wire(meter), "resumeFrom": audit.resume_from},
             "events": [event.model_dump(mode="json") for event in store.events()[-_EVENT_LIMIT:]],
         }
 
@@ -696,30 +705,42 @@ class Bridge:
         store = _open_audit(self.state, audit_id)
         with self.worker_lock:
             runs = [run for run in self.audit_runs.values() if run.audit_id == audit_id]
+        if not runs:
+            raise BridgeConflict("No audit run is in progress for this audit", None)
         for run in runs:
             run.cancel()
-        return _store_summary(store)
+        return {**_store_summary(store), "cancelRequested": True}
 
     def audit_set_budget(self, params):
         audit_id = _audit_id(params)
         store = _open_audit(self.state, audit_id)
         self.ensure_no_audit_run(
-            self.state
-        )  # refuses while any audit run is in progress, and names it
-        engine.set_budget(store, _budget(params))  # refused with a conflict if a run holds the lock
+            state_directory(self.state)
+        )  # refuses while a run is in progress, and names it
+        try:
+            engine.set_budget(store, _budget(params))
+        except AuditBusy as exc:
+            raise BridgeConflict(str(exc), exc.operation_id) from exc
         return _store_summary(store)
 
     def audit_run(self, state, audit_id, operation_id):
         """The audit.run operation's work: run the engine with the audit's backend until the run rests."""
         store = _open_audit(state, audit_id)
         run = self.audit_runs[operation_id]
-        backend = self.audit_backend(
-            store,
-            store.get(store.head().audit, Audit),
-            engine.settled_spend(store, engine.read_meter(store)),
-        )
-        run.attach(backend)
-        engine.Engine(store, backend, clock=time.monotonic, cancelled=run.cancelled.is_set).run()
+
+        def make_backend(
+            audit, spent
+        ):  # called under the run lock, so the budget it reads is current
+            backend = self.audit_backend(audit, spent)
+            run.attach(backend)
+            return backend
+
+        try:
+            engine.Engine(store, clock=time.monotonic, cancelled=lambda: run.reason).run(
+                make_backend
+            )
+        except AuditBusy as exc:
+            raise BridgeConflict(str(exc), exc.operation_id) from exc
         return _store_summary(store)
 
     def inventory_get(self, params):
@@ -728,11 +749,18 @@ class Bridge:
         if digest is None:
             raise BridgeNotFound("The inventory is not pinned yet")
         pinned = store.get(digest, Inventory)
+        offset = params.get("offset", 0)
+        limit = params.get("limit", _INVENTORY_PAGE)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= _INVENTORY_PAGE:
+            raise ValueError(f"limit must be an integer from 1 to {_INVENTORY_PAGE}")
         return {
             "revision": pinned.revision,
+            "total": len(pinned.items),
             "items": [
                 {"path": item.path, "kind": item.kind, "blobDigest": item.blob_digest}
-                for item in pinned.items
+                for item in pinned.items[offset : offset + limit]
             ],
         }
 
@@ -850,7 +878,7 @@ def serve(state, stdin=None, stdout=None):
                 response = {"id": request_id, "result": result}
                 encoded = json_bytes(response)
                 if len(encoded) > MAX_MESSAGE:
-                    raise ValueError("Response exceeds size limit")
+                    raise TooLarge("Response exceeds size limit")
             except Exception as exc:
                 if isinstance(exc, NotImplementedError):
                     code = "unsupported"

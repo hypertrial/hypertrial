@@ -224,7 +224,7 @@ def fake_messages(monkeypatch):
 
 def run(agent=None, timeout=30, max_tokens=MAX_TOKENS):
     return (agent or ClaudeAgent(MODEL)).run(
-        "review the source", SCHEMA, timeout_seconds=timeout, max_tokens=max_tokens
+        "system", "review the source", SCHEMA, timeout_seconds=timeout, max_tokens=max_tokens
     )
 
 
@@ -282,6 +282,7 @@ def test_success_sends_pinned_request_and_returns_the_answer(fake_messages):
         "model": MODEL,
         "max_tokens": 4096,
         "messages": [{"role": "user", "content": "review the source"}],
+        "system": "system",
         "thinking": {"type": "adaptive"},
         "output_config": {
             "effort": "xhigh",
@@ -360,25 +361,14 @@ def test_a_connection_refused_before_the_request_is_not_billed(fake_messages, mo
     monkeypatch.setattr(agent_claude, "_BASE_URL", f"http://127.0.0.1:{port}")
     result = run(timeout=2)
     assert result["status"] == "failed" and "usage_unknown" not in result
-    assert result["unknown_attempts"] == 0
 
 
-def test_a_sent_attempt_that_is_retried_is_counted_then_the_call_succeeds(fake_messages):
+def test_a_dropped_sent_request_is_not_retried_and_is_billed_unknown(fake_messages):
     fake_messages.reply(DROP)
     fake_messages.reply(message_stream())
     result = run()
-    assert result["status"] == "succeeded", result
-    assert result["unknown_attempts"] == 1
-    assert result["events"][0]["usage"]["input_tokens"] == 3
-    assert len(fake_messages.requests) == 2
-
-
-def test_a_sent_attempt_counted_before_a_final_failure_that_was_not_sent(fake_messages):
-    fake_messages.reply(DROP)
-    fake_messages.reply(error_body("invalid_request_error", "bad request"), 400)
-    result = run()
-    assert result["status"] == "failed" and "usage_unknown" not in result
-    assert result["unknown_attempts"] == 1
+    assert result["status"] == "failed" and result["usage_unknown"] is True
+    assert len(fake_messages.requests) == 1
 
 
 def test_refusal_fails_with_category_and_writes_nothing(fake_messages):
@@ -390,19 +380,19 @@ def test_refusal_fails_with_category_and_writes_nothing(fake_messages):
         )
     )
     result = run()
-    assert result["status"] == "failed" and result["error"] == "refusal: cyber"
+    assert result["status"] == "failed" and result["error"] == "Claude refused the request (cyber)"
     assert result["usage"]["input_tokens"] == 3 and "usage_unknown" not in result
 
 
 def test_refusal_without_category_is_recorded_as_none(fake_messages):
     fake_messages.reply(message_stream(text="", stop_reason="refusal"))
-    assert run()["error"] == "refusal: none"
+    assert run()["error"] == "Claude refused the request (no category given)"
 
 
 @pytest.mark.parametrize(
     "stop_reason, error",
     [
-        ("max_tokens", "output limit reached"),
+        ("max_tokens", f"The output limit of {MAX_TOKENS} tokens was reached"),
         ("stop_sequence", "response stopped without end_turn: stop_sequence"),
     ],
 )
@@ -613,3 +603,52 @@ def test_status_makes_no_network_call(monkeypatch):
 def test_claude_status_has_the_fixture_shape():
     fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())
     assert agent_claude.claude_status() == fixture["examples"]["systemStatusWithApiKey"]["claude"]
+
+
+def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(fake_messages, tmp_path):
+    from datetime import UTC, datetime
+
+    from hypertrial.audit import engine
+    from hypertrial.audit.agents import ClaudeBackend
+    from hypertrial.audit.records import Audit, AuditStatus, Budget, Inventory, Scope
+    from hypertrial.audit.store import Store
+    from hypertrial.cost import CostCap
+
+    fake_messages.reply(message_stream())
+    audit = Audit(
+        id="aud-1",
+        repo=str(tmp_path),
+        revision="1" * 40,
+        scope=Scope(),
+        model=MODEL,
+        budget=Budget(dollars=5, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5),
+        status=AuditStatus.DRAFTING_CAS,
+        created=datetime.now(UTC),
+    )
+    store = Store.create(tmp_path / "state", audit)
+
+    def backend(current, spent):
+        stopped = threading.Event()
+        cap = CostCap(
+            ClaudeAgent(MODEL), current.budget.dollars, stopped.set, stopped.is_set, spent=spent
+        )
+        return ClaudeBackend(MODEL, cap)
+
+    def draft(ctx):
+        ctx.ask("generator", "draft", artifact={}, schema=SCHEMA)
+        return AuditStatus.AWAITING_CAS_APPROVAL
+
+    def start(ctx):
+        ctx.meter.inventory = ctx.put(Inventory(revision=audit.revision, items=[]))
+        return AuditStatus.DRAFTING_CAS
+
+    steps = {engine.START: start, AuditStatus.DRAFTING_CAS: draft}
+    result = engine.Engine(store, clock=time.monotonic, cancelled=lambda: None, steps=steps).run(
+        backend
+    )
+    assert result.status is AuditStatus.AWAITING_CAS_APPROVAL, result.hold_reason
+
+    [call] = [event for event in store.events() if event.kind == "agent.call"]
+    cost = json.loads(call.note)["cost"]
+    assert cost > 0 and call.record
+    assert engine.settled_spend(store, engine.read_meter(store)) == pytest.approx(cost)

@@ -68,13 +68,20 @@ def store(state, repo):
 
 def run_engine(store, clock, *, backend=None, steps=None, cancelled=lambda: False):
     merged = {**engine.DEFAULT_STEPS, **(steps or {})}
-    return Engine(
-        store,
-        backend or FakeBackend({}),
-        clock=clock,
-        cancelled=cancelled,
-        steps=merged,
-    ).run()
+    backend = backend or FakeBackend({})
+
+    def make_backend(audit, spent):
+        backend._spent = (
+            spent  # the engine hands the backend the settled spend the run resumes from
+        )
+        return backend
+
+    stop = lambda: engine.CANCELLED if cancelled() else None  # noqa: E731
+    return Engine(store, clock=clock, cancelled=stop, steps=merged).run(make_backend)
+
+
+def _audit(store):
+    return store.get(store.head().audit, Audit)
 
 
 def kinds(store):
@@ -107,7 +114,7 @@ def test_cancel_holds_the_audit_and_a_later_run_resumes_from_the_status_it_held_
 
     audit = run_engine(store, Clock(), steps={DRAFTING: draft}, cancelled=lambda: flag["cancelled"])
     assert audit.status is HELD and audit.hold_reason == "Cancelled by the user"
-    assert read_meter(store).resume_from is DRAFTING
+    assert _audit(store).resume_from is DRAFTING
 
     def finish(ctx: Context):
         ctx.put(claim(id="c2"))
@@ -119,7 +126,7 @@ def test_cancel_holds_the_audit_and_a_later_run_resumes_from_the_status_it_held_
     )
     assert audit.status is WAITING and audit.hold_reason is None
     meter = read_meter(store)
-    assert meter.resume_from is None and meter.running is None
+    assert _audit(store).resume_from is None and meter.running is None
     assert "resumed" in kinds(store)
 
 
@@ -151,7 +158,7 @@ def test_two_steps_in_a_row_that_record_nothing_new_hold_the_audit_as_no_progres
     audit = run_engine(store, Clock(), steps={DRAFTING: idle})
 
     assert audit.status is HELD
-    assert audit.hold_reason.startswith("No progress: 2 steps in a row returned drafting_cas")
+    assert audit.hold_reason.startswith("No progress: 2 steps in a row recorded nothing new")
     assert len(calls) == 2
 
 
@@ -159,7 +166,7 @@ def test_the_dollar_budget_holds_before_the_step_that_would_start_past_it(store)
     backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
 
     def draft(ctx: Context):
-        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.ask("generator", "draft", artifact={"n": len(backend.calls)}, schema={})
         ctx.put(claim(id=f"c{len(backend.calls)}"))
         return DRAFTING
 
@@ -196,7 +203,7 @@ def test_an_agent_stop_from_a_step_holds_the_audit_with_its_reason(store):
     audit = run_engine(store, Clock(), steps={DRAFTING: draft})
 
     assert audit.status is HELD and audit.hold_reason == "The Claude API key is not set"
-    assert read_meter(store).resume_from is DRAFTING
+    assert _audit(store).resume_from is DRAFTING
 
 
 def test_a_hold_returned_by_a_step_keeps_its_plain_reason(store):
@@ -232,9 +239,9 @@ def test_a_scope_directory_counts_as_present_and_the_unbuilt_step_holds_the_audi
 
 def test_a_run_that_never_returned_is_interrupted_and_the_next_run_resumes_it(store):
     def crash(ctx: Context):
-        raise RuntimeError("process killed")  # the run never returns, so its marker stays set
+        raise Interrupted  # the run never returns, so its marker stays set
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(Interrupted):
         run_engine(store, Clock(), steps={DRAFTING: crash})
     assert read_meter(store).running is not None
 
@@ -254,7 +261,7 @@ def test_spend_and_elapsed_time_persist_across_engine_instances(store):
     flag = {"cancelled": False}
 
     def draft(ctx: Context):
-        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.ask("generator", "draft", artifact={"run": 1}, schema={})
         ctx.put(claim(id="c1"))
         clock.now += 10
         flag["cancelled"] = True
@@ -272,7 +279,7 @@ def test_spend_and_elapsed_time_persist_across_engine_instances(store):
     assert read_meter(store).elapsed == pytest.approx(10)
 
     def finish(ctx: Context):
-        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.ask("generator", "draft", artifact={"run": 2}, schema={})
         ctx.put(claim(id="c2"))
         clock.now += 10
         return WAITING
@@ -352,7 +359,7 @@ def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
     backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
 
     def draft(ctx: Context):
-        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.ask("generator", "draft", artifact={"n": len(backend.calls)}, schema={})
         ctx.put(claim(id=f"c{len(backend.calls)}"))
         return DRAFTING
 
@@ -371,7 +378,7 @@ def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
     )
 
     def finish(ctx: Context):
-        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.ask("generator", "draft", artifact={"n": len(backend.calls)}, schema={})
         ctx.put(claim(id="done"))
         return WAITING
 
@@ -441,3 +448,173 @@ def test_create_audit_refuses_an_unknown_prior_audit(state, repo):
         engine.create_audit(
             state, root, "HEAD", scope, "claude-haiku-5-5", budget, prior="aud-missing"
         )
+
+
+class Interrupted(BaseException):
+    """Stands in for a process that dies mid-step: not an Exception, so the engine does not catch it."""
+
+
+def test_a_crash_while_saving_a_resume_keeps_the_resume_point_for_the_next_run(store, monkeypatch):
+    run_engine(store, Clock(), steps={DRAFTING: lambda ctx: Hold("wait")})
+    assert _audit(store).status is HELD and _audit(store).resume_from is DRAFTING
+    real_set_head = Store.set_head
+    failures = iter([OSError("disk full")])
+
+    def flaky_set_head(self, **changes):
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        return real_set_head(self, **changes)
+
+    monkeypatch.setattr(Store, "set_head", flaky_set_head)
+    with pytest.raises(OSError):
+        run_engine(store, Clock(), steps={DRAFTING: lambda ctx: WAITING})
+    audit = run_engine(store, Clock(), steps={DRAFTING: lambda ctx: WAITING})
+    assert audit.status is WAITING and audit.resume_from is None
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [AuditStatus.HELD, AuditStatus.INTERRUPTED, AuditStatus.INCOMPLETE, AuditStatus.PUBLISHED],
+)
+def test_a_step_cannot_return_a_status_its_edges_do_not_allow(store, returned):
+    audit = run_engine(store, Clock(), steps={DRAFTING: lambda ctx: returned})
+    assert audit.status is HELD and audit.hold_reason == "Step returned an invalid transition"
+
+
+def test_a_step_that_raises_holds_the_audit_with_its_type_and_message(store):
+    def broken(ctx: Context):
+        raise KeyError("missing field " + "x" * 400)
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: broken})
+    assert audit.status is HELD
+    assert audit.hold_reason.startswith("Step failed: KeyError: 'missing field ")
+    assert len(audit.hold_reason) <= len("Step failed: KeyError: ") + 300
+
+
+def test_a_step_that_stores_the_same_record_again_is_a_stall(store):
+    calls = []
+
+    def again(ctx: Context):
+        calls.append(ctx.put(claim(id="c1")))
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: again})
+    assert audit.status is HELD
+    assert audit.hold_reason.startswith("No progress: 2 steps in a row recorded nothing new")
+    assert len(calls) == 3  # the first store is progress; the two repeats are the stall
+
+
+def test_a_step_that_asks_stops_before_the_call_that_would_pass_the_dollar_budget(store):
+    backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
+
+    def many(ctx: Context):
+        for _ in range(4):
+            ctx.ask("generator", "draft", artifact={}, schema={})
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: many})
+    assert audit.hold_reason == "Dollar budget reached: $6.00 of $5.00 spent"
+    assert len(backend.calls) == 3
+
+
+def test_a_crash_after_paid_answers_replays_them_on_resume_and_pays_only_for_new_asks(store):
+    first = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.0)
+
+    def two_then_crash(ctx: Context):
+        ctx.ask("generator", "draft", artifact={"n": 1}, schema={})
+        ctx.ask("generator", "draft", artifact={"n": 2}, schema={})
+        raise Interrupted
+
+    with pytest.raises(Interrupted):
+        run_engine(store, Clock(), backend=first, steps={DRAFTING: two_then_crash})
+    assert len(first.calls) == 2
+
+    second = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.0)
+
+    def three(ctx: Context):
+        for n in (1, 2, 3):
+            ctx.ask("generator", "draft", artifact={"n": n}, schema={})
+        return WAITING
+
+    audit = run_engine(store, Clock(), backend=second, steps={DRAFTING: three})
+    assert audit.status is WAITING
+    assert len(second.calls) == 1 and '"n":3' in second.calls[0].prompt  # only n=3 was sent
+
+    assert kinds(store).count("agent.replay") == 2
+    assert read_meter(store).spent == pytest.approx(3.0)
+
+
+def test_discriminators_are_given_only_the_artifact_and_its_sources(store):
+    def judge(ctx: Context):
+        ctx.ask("discriminator", "judge", artifact={}, schema={}, notes="a generator's reasoning")
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: judge})
+    assert audit.hold_reason.startswith("Step failed: ValueError: A discriminator is given only")
+
+
+def test_a_source_must_be_in_the_pinned_inventory(store):
+    seen = {}
+
+    def read(ctx: Context):
+        seen["src"] = ctx.source("src/queue.py", (1, 1)).text
+        with pytest.raises(ValueError, match="not in the pinned inventory"):
+            ctx.source("../../etc/passwd")
+        return WAITING
+
+    run_engine(store, Clock(), steps={DRAFTING: read})
+    assert seen["src"]
+
+
+def test_a_torn_final_journal_line_is_logged_and_not_counted(store):
+    from hypertrial.audit.store import EVENTS
+
+    with (store.path / EVENTS).open("ab") as journal:
+        journal.write(b'{"at":')
+    audit = run_engine(store, Clock(), steps={DRAFTING: lambda ctx: WAITING})
+    assert audit.status is WAITING
+    assert "journal.torn" in kinds(store)
+    assert read_meter(store).spent == 0.0
+
+
+def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_decided(
+    store, monkeypatch
+):
+    from builders import cas as make_cas
+
+    from hypertrial.audit.records import Qualification, QualStatus
+
+    eng = Engine(store, clock=Clock(), cancelled=lambda: None)
+
+    def put_cas(**changes):
+        digest = store.put(make_cas(**changes))
+        store.set_head(cas=digest)
+        return digest
+
+    store.set_head(cas=put_cas())
+    assert (
+        eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS version is not approved"
+    )
+    digest = store.head().cas
+    store.set_head(approved_cas=digest)
+    assert (
+        eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS version is not qualified"
+    )
+    qualified = put_cas(qualification=Qualification(status=QualStatus.QUALIFIED))
+    store.set_head(approved_cas=qualified)
+    monkeypatch.setattr(Store, "stale", lambda self: frozenset({qualified}))
+    assert eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS version is stale"
+    monkeypatch.undo()
+    assert (
+        eng._gate(AuditStatus.DERIVING_FAS) == "Cannot derive FAS: the CAS approval is not recorded"
+    )
+    store.record_event("approval", qualified, "cas.approval")
+    assert eng._gate(AuditStatus.DERIVING_FAS) is None
+
+
+def test_publishing_is_refused_without_a_published_report_at_head(store):
+    eng = Engine(store, clock=Clock(), cancelled=lambda: None)
+    assert (
+        eng._gate(AuditStatus.PUBLISHED) == "Cannot publish: there is no published report at head"
+    )

@@ -57,7 +57,7 @@ def _observed(matched: bool) -> list[dict]:
     "record",
     [
         audit(),
-        audit(status="held", hold_reason="unresolved intent"),
+        audit(status="held", hold_reason="unresolved intent", resume_from="drafting_cas"),
         claim(),
         obligation(depends=[FAKE_DIGEST]),
         check(),
@@ -137,7 +137,14 @@ def test_result_rows_default_to_not_fresh():
         lambda: audit(id=""),
         lambda: audit(repo="relative/repo"),
         lambda: audit(revision="main"),
-        lambda: audit(status="held"),  # a stopped audit needs a reason
+        lambda: audit(status="held", resume_from="drafting_cas"),  # a stopped audit needs a reason
+        lambda: audit(
+            status="held", hold_reason="unresolved intent"
+        ),  # a held audit needs a resume point
+        lambda: audit(status="incomplete", hold_reason="out of scope", resume_from="drafting_cas"),
+        lambda: audit(
+            status="drafting_cas", resume_from="verifying"
+        ),  # only a held or interrupted audit resumes
         lambda: audit(status="drafting_cas", hold_reason="not stopped"),
         lambda: audit(prior="aud-1"),
         lambda: audit(created="2026-12-11T12:00:00"),  # naive time
