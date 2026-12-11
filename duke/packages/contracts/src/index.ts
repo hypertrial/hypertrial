@@ -15,10 +15,12 @@ export interface SystemStatus { core: CorePin; runner: RunnerStatus; apiKey: Api
 export interface OperationReceipt { operationId: string; kind?: string; status: 'running' | 'completed' | 'failed' | 'incomplete' | 'cancel_requested' | 'interrupted' | 'canceled'; result?: unknown; error?: string; next?: NextAction }
 export type CorePin = { version: string; packageDigest: string };
 
-// "Needs you": every moment where a person is the next actor. The server derives it from readiness and decides nothing.
-export type NeedKind = 'setup';
-export interface NeedItem { id: string; kind: NeedKind; title: string; detail: string; action: string }
+// "Needs you": every moment where a person is the next actor. The server derives it from readiness and audit states and decides nothing.
+export type NeedKind = 'setup' | 'approve-cas' | 'review-report' | 'audit-held' | 'audit-interrupted';
+export interface NeedItem { id: string; kind: NeedKind; title: string; detail: string; action: string; href: string; projectId?: string; auditId?: string }
 export interface NeedsList { items: NeedItem[] }
+// The one server-sent event for audits: sent when a run starts, changes status or meter, and ends.
+export interface AuditEvent { auditId: string; status: AuditStatus }
 
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
 export const settingsSchema = z.object({ theme: z.enum(['system', 'dark', 'light']).optional() }).strict();
@@ -63,7 +65,7 @@ const auditSummarySchema = z.object({
   created: z.string().min(1),
   spentDollars: z.number().nonnegative(),
 }).strict();
-const budgetWireSchema = z.object({ dollars: z.number().positive(), wallClockSeconds: z.number().positive(), sclRounds: z.number().int().min(1), ivlRounds: z.number().int().min(1) }).strict();
+export const budgetWireSchema = z.object({ dollars: z.number().positive(), wallClockSeconds: z.number().positive(), sclRounds: z.number().int().min(1), ivlRounds: z.number().int().min(1) }).strict();
 const meterWireSchema = z.object({
   spentDollars: z.number().nonnegative(),
   elapsedSeconds: z.number().nonnegative(),
@@ -117,6 +119,38 @@ const decisionPreparedSchema = z.object({
     coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
   }).strict(),
 }).strict();
+
+// Audit requests. Duke checks shape and bounds at the edge; Hypertrial validates the rest.
+export const digestSchema = sha256Schema;
+export const auditIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+// The defaults for a new audit's budget. The server applies them; the UI shows them.
+export const defaultAuditBudget = { dollars: 10, wallClockSeconds: 3600, sclRounds: 6, ivlRounds: 6 };
+const budgetInputSchema = z.object({ dollars: z.number().positive().optional(), wallClockSeconds: z.number().positive().optional(), sclRounds: z.number().int().min(1).optional(), ivlRounds: z.number().int().min(1).optional() }).strict();
+export const createAuditSchema = z.object({
+  revision: commitIdSchema,
+  scope: z.object({ paths: z.array(z.string().min(1).max(4096)), note: z.string().max(2000) }).strict(),
+  model: z.string().min(1).max(128),
+  budget: budgetInputSchema.optional(),
+  priorAuditId: auditIdSchema.optional(),
+}).strict();
+export const casEditSchema = z.object({ baseDigest: sha256Schema, edits: z.array(z.record(z.string(), z.unknown())).min(1) }).strict();
+export const prepareDecisionSchema = z.object({ kind: z.literal('cas.approval'), digest: sha256Schema }).strict();
+export const commitDecisionSchema = z.object({ token: z.string().min(1).max(256), requestId: z.string().min(1).max(128) }).strict();
+export const inventoryQuerySchema = z.object({ offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(1000).default(100) }).strict();
+export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).strict();
+
+export type AuditStatus = z.infer<typeof auditStatusSchema>;
+export type AuditSummary = z.infer<typeof auditSummarySchema>;
+export type AuditDetail = z.infer<typeof auditDetailSchema>;
+export type AuditBudget = z.infer<typeof budgetWireSchema>;
+export type AuditInventory = z.infer<typeof inventoryWireSchema>;
+export type CasView = z.infer<typeof casViewSchema>;
+export type DecisionPrepared = z.infer<typeof decisionPreparedSchema>;
+export type RepoRefs = z.infer<typeof repoRefsSchema>;
+export type CreateAuditInput = z.input<typeof createAuditSchema>;
+export type CasEditInput = z.input<typeof casEditSchema>;
+export type PrepareDecisionInput = z.input<typeof prepareDecisionSchema>;
+export type CommitDecisionInput = z.input<typeof commitDecisionSchema>;
 
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'initialize') return initializeSchema.parse(value);

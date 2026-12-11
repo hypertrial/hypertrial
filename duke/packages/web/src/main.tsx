@@ -6,6 +6,7 @@ import { setLaunchNonce } from './api';
 import './styles.css';
 import './project-panel.css';
 import './settings.css';
+import './audit.css';
 
 // Keep the nonce out of the router and history: it is read once, then the URL is cleared before render.
 if (location.pathname === '/launch') {

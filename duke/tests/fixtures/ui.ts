@@ -25,6 +25,7 @@ export async function mock(page: Page, state: unknown = snapshot, system: unknow
     if (path.endsWith('/events')) return route.abort();
     if (path.endsWith('/session')) return route.fulfill({ json: { csrfToken: 'test-token' } });
     if (path.endsWith('/needs')) return route.fulfill({ json: needsEmpty });
+    if (path.endsWith('/audits')) return route.fulfill({ json: { audits: [] } });
     if (path.endsWith('/state')) return route.fulfill({ json: typeof state === 'function' ? state() : state });
     if (path.endsWith('/system')) return route.fulfill({ json: typeof system === 'function' ? system() : system });
     return route.fulfill({ status: 400, json: { error: 'Simulated request failure' } });

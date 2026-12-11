@@ -2,7 +2,7 @@ import type { UseQueryResult } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import type { NeedsList, Snapshot } from '@hypertrial/contracts';
 
-// The home route: what needs the person first. Setup items open Settings.
+// The home route: what needs the person first. Each item opens the screen that answers it.
 export default function Inbox({ data, needs, add }: { data: Snapshot; needs: UseQueryResult<NeedsList>; add: () => void }) {
   const items = needs.data?.items ?? [];
   const heading = !needs.isSuccess ? 'Needs You' : items.length === 1 ? '1 Thing Needs You' : items.length ? `${items.length} Things Need You` : 'Nothing Needs You';
@@ -28,7 +28,7 @@ export default function Inbox({ data, needs, add }: { data: Snapshot; needs: Use
           <strong>{item.title}</strong>
           <small>{item.detail}</small>
         </div>
-        <Link className="button primary" to="/settings" aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
+        <Link className="button primary" to={item.href} aria-label={`${item.action}: ${item.title}`}>{item.action}</Link>
       </div>)}
     </div>}
   </section>;

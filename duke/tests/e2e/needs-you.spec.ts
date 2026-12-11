@@ -17,7 +17,7 @@ test('with no repositories, the empty inbox offers Add Repository', async ({ pag
 
 test('a setup need is listed, and its action opens Settings', async ({ page }) => {
   await mock(page, emptySnapshot);
-  await needs(page, { json: { items: [{ id: 'setup:runner', kind: 'setup', title: 'Runner', detail: 'The runner is stopped.', action: 'Open Settings' }] } });
+  await needs(page, { json: { items: [{ id: 'setup:runner', kind: 'setup', title: 'Runner', detail: 'The runner is stopped.', action: 'Open Settings', href: '/settings' }] } });
   await page.goto('/');
   await expect(page.getByRole('heading', { name: '1 Thing Needs You', exact: true })).toBeVisible();
   await expect(page.locator('.count')).toHaveText('1');

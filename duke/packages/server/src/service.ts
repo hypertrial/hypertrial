@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateBridgeResult, type ApiKeyStatus, type NeedsList, type OperationReceipt, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
+import { defaultAuditBudget, validateBridgeResult, type ApiKeyStatus, type AuditBudget, type AuditDetail, type AuditEvent, type AuditSummary, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type NeedsList, type OperationReceipt, type PrepareDecisionInput, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
 import { CoreBridge, CoreError } from './bridge.js';
 import { inspectRepository, RepositoryError } from './git.js';
 import { deriveNeeds } from './needs.js';
@@ -10,6 +10,7 @@ import { deriveNeeds } from './needs.js';
 const now = () => new Date().toISOString();
 const runnerReadiness: Record<RunnerStatus['state'], ReadinessCheck['status']> = { running: 'ready', stopped: 'missing', missing: 'missing', drift: 'error', error: 'error' };
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
+const auditBusy = () => new ServiceError('Another audit is already running. Wait for it to finish.', 409);
 export interface ServiceOptions { dataDir: string; coreBin: string; bridge?: CoreBridge }
 
 // Duke stores its own records (projects, settings) in one SQLite table. Hypertrial owns every runner fact.
@@ -24,6 +25,10 @@ export class DukeService {
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private polling = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
+  // The one audit run Duke follows. Hypertrial also runs one audit at a time.
+  private auditRun?: { auditId: string; operationId: string };
+  private auditTimer?: ReturnType<typeof setTimeout>;
+  private auditListeners = new Set<(event: AuditEvent) => void>();
   private readonly owner = randomUUID();
   constructor(options: ServiceOptions) {
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
@@ -135,6 +140,74 @@ export class DukeService {
     }, delay);
     this.polling.set(operationId, timer);
   }
+  // Audits belong to Hypertrial. Duke passes each request on and keeps no audit state; it follows the one live run to publish its progress.
+  refs(projectId: string) { return this.bridge.call('repo.refs', { repo: this.project(projectId).path }); }
+  // Hypertrial lists every audit, so Duke shows the ones whose repository is this project's.
+  async projectAudits(projectId: string): Promise<{ audits: AuditSummary[] }> {
+    const { path } = this.project(projectId);
+    const { audits } = await this.bridge.call('audit.list') as { audits: AuditSummary[] };
+    return { audits: audits.filter(audit => audit.repo === path) };
+  }
+  async createAudit(projectId: string, input: CreateAuditInput) {
+    const { path } = this.project(projectId);
+    const audit = await this.bridge.call('audit.create', { ...input, repo: path, budget: { ...defaultAuditBudget, ...input.budget } });
+    this.changed(); return audit;
+  }
+  audit(auditId: string) { return this.bridge.call('audit.get', { auditId }) as Promise<AuditDetail>; }
+  // The reservation is taken before the first await, so a second request in the meantime is refused too.
+  async runAudit(auditId: string) {
+    if (this.auditRun) throw auditBusy();
+    const operationId = randomUUID();
+    this.auditRun = { auditId, operationId };
+    let started: { operationId: string };
+    try {
+      started = await this.bridge.call('audit.run', { operationId, auditId });
+    } catch (error) {
+      this.auditRun = undefined;
+      if (error instanceof CoreError && error.code === 'conflict') throw auditBusy();
+      throw error;
+    }
+    if (started.operationId !== operationId) { this.auditRun = undefined; throw new Error('Operation identity changed.'); }
+    this.followAudit(auditId, operationId, 0, '');
+    return started;
+  }
+  async cancelAudit(auditId: string) { const audit = await this.bridge.call('audit.cancel', { auditId }); this.changed(); return audit; }
+  async setAuditBudget(auditId: string, budget: AuditBudget) { const audit = await this.bridge.call('audit.setBudget', { auditId, budget }); this.changed(); return audit; }
+  inventory(auditId: string, offset: number, limit: number) { return this.bridge.call('inventory.get', { auditId, offset, limit }); }
+  record(auditId: string, digest: string) { return this.bridge.call('record.get', { auditId, digest }); }
+  cas(auditId: string, digest?: string) { return this.bridge.call('cas.get', { auditId, digest }); }
+  async editCas(auditId: string, input: CasEditInput) { const view = await this.bridge.call('cas.edit', { auditId, ...input }); this.changed(); return view; }
+  prepareDecision(auditId: string, input: PrepareDecisionInput) { return this.bridge.call('decision.prepare', { auditId, ...input }); }
+  // The commit token is a secret: it goes to Hypertrial and is neither logged nor stored by Duke.
+  async commitDecision(input: CommitDecisionInput) { const audit = await this.bridge.call('decision.commit', input); this.changed(); return audit; }
+  subscribeAudit(listener: (event: AuditEvent) => void) { this.auditListeners.add(listener); return () => this.auditListeners.delete(listener); }
+  private publishAudit(event: AuditEvent) { for (const listener of this.auditListeners) listener(event); this.changed(); }
+  // Polls every two seconds while the run is live. A status or meter change is published, and so is the end of the run.
+  private followAudit(auditId: string, operationId: string, wait: number, last: string) {
+    if (this.closed) return;
+    this.auditTimer = setTimeout(async () => {
+      this.auditTimer = undefined;
+      if (this.closed) return;
+      try {
+        const receipt = await this.receipt(operationId);
+        const audit = await this.audit(auditId);
+        const key = JSON.stringify([audit.status, audit.meter]);
+        const live = receipt.status === 'running' || receipt.status === 'cancel_requested';
+        if (key !== last || !live) this.publishAudit({ auditId, status: audit.status });
+        if (live) this.followAudit(auditId, operationId, 2000, key);
+        else this.endAuditRun(operationId);
+      } catch (error) {
+        if (this.closed) return;
+        // A refusal means Hypertrial no longer knows the run. Any other failure may be a restart, so the run is followed again with backoff.
+        if (error instanceof CoreError) this.endAuditRun(operationId);
+        else this.followAudit(auditId, operationId, Math.min(Math.max(wait * 2, 1000), 30000), last);
+      }
+    }, wait);
+  }
+  private endAuditRun(operationId: string) {
+    if (this.auditRun?.operationId === operationId) this.auditRun = undefined;
+    this.changed();
+  }
   async snapshot(): Promise<Snapshot> {
     const readiness = await this.readinessChecks();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
@@ -144,7 +217,10 @@ export class DukeService {
   async needs(): Promise<NeedsList> {
     const readiness = await this.readinessChecks();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
-    return deriveNeeds({ projects: this.all<Project>('project'), readiness });
+    const projects = this.all<Project>('project');
+    // Audits are Hypertrial's, so they are read only while the bridge is connected; a failed read fails the inbox, as a failed snapshot does.
+    const audits = projects.length && readiness.find(check => check.id === 'core')?.status === 'ready' ? (await this.bridge.call('audit.list') as { audits: AuditSummary[] }).audits : [];
+    return deriveNeeds({ projects, readiness, audits });
   }
   // Settings' checks. The runner reads its last known status and refreshes it in the background; a first read waits briefly at most.
   private async readinessChecks(): Promise<ReadinessCheck[]> {
@@ -181,6 +257,7 @@ export class DukeService {
     if (this.closed) return; this.closed = true;
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     for (const timer of this.polling.values()) clearTimeout(timer);
+    if (this.auditTimer) clearTimeout(this.auditTimer);
     await this.bridge.close();
     if (this.get<{ nonce: string }>('runtime', 'owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime', 'owner');
     this.db.close();
