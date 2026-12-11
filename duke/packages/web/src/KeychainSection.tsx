@@ -3,13 +3,10 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { ApiKeyStatus } from '@hypertrial/contracts';
 import { request } from './api';
 import { Dialog, ErrorNotice } from './ui';
-import './run-hardening.css';
 
-// KeychainSection: a secret Mentat keeps in the macOS Keychain. Duke sees only {set, last4}. The typed value is cleared
-// from the field on submit and is never logged or displayed. `field` is the JSON key the route expects.
-export function KeychainSection({ status, title, copy, label, field, route, removeCopy }: {
-  status: ApiKeyStatus; title: string; copy: string; label: string; field: 'key' | 'token'; route: string; removeCopy: string;
-}) {
+// The OpenAI API key Mentat keeps in the macOS Keychain. Duke sees only {set, last4}. The typed value is cleared
+// from the field on submit and is never logged or displayed.
+export function KeychainSection({ status }: { status: ApiKeyStatus }) {
   const client = useQueryClient();
   const titleId = useId();
   const fieldId = useId();
@@ -18,11 +15,11 @@ export function KeychainSection({ status, title, copy, label, field, route, remo
   const [confirmClear, setConfirmClear] = useState(false);
   const refresh = () => client.invalidateQueries({ queryKey: ['system'] });
   const save = useMutation({
-    mutationFn: (value: string) => request<ApiKeyStatus>(route, { method: 'PUT', body: JSON.stringify({ [field]: value }) }),
+    mutationFn: (value: string) => request<ApiKeyStatus>('/settings/api-key', { method: 'PUT', body: JSON.stringify({ key: value }) }),
     onSuccess: () => { setReplacing(false); void refresh(); },
   });
   const clear = useMutation({
-    mutationFn: () => request<ApiKeyStatus>(route, { method: 'DELETE' }),
+    mutationFn: () => request<ApiKeyStatus>('/settings/api-key', { method: 'DELETE' }),
     onSuccess: () => { setConfirmClear(false); void refresh(); },
   });
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -34,7 +31,7 @@ export function KeychainSection({ status, title, copy, label, field, route, remo
   const showForm = !status.error && (!status.set || replacing);
 
   return <section className="settings-section keychain-section" aria-labelledby={titleId}>
-    <div><h2 id={titleId}>{title}</h2><p>{copy}</p></div>
+    <div><h2 id={titleId}>OpenAI API Key</h2><p>Mentat keeps the key in your macOS Keychain. Duke never stores or shows it.</p></div>
     <div>
       {status.error
         ? <><span className="status status-error"><span className="status-dot"/>{status.error}</span><p>Unlock your login keychain, then select Check Again.</p></>
@@ -44,7 +41,7 @@ export function KeychainSection({ status, title, copy, label, field, route, remo
       <ErrorNotice error={save.error}/>
       {showForm
         ? <form className="keychain-form" onSubmit={submit}>
-          <label htmlFor={fieldId}>{label}</label>
+          <label htmlFor={fieldId}>API Key</label>
           <input id={fieldId} type="password" autoComplete="off" spellCheck={false} required value={secret} disabled={save.isPending} onChange={event => setSecret(event.target.value)}/>
           <div className="section-actions">
             <button className="button primary" type="submit" disabled={save.isPending}>Set</button>
@@ -58,8 +55,8 @@ export function KeychainSection({ status, title, copy, label, field, route, remo
           <button className="button secondary" onClick={() => setConfirmClear(true)}>Clear</button>
         </div>}
     </div>
-    {confirmClear && <Dialog title={`Clear ${title}?`} close={() => setConfirmClear(false)}>
-      <p className="dialog-copy">{removeCopy}</p>
+    {confirmClear && <Dialog title="Clear OpenAI API Key?" close={() => setConfirmClear(false)}>
+      <p className="dialog-copy">Mentat deletes the key from your macOS Keychain. Runs that need it cannot start until you save a key again.</p>
       <ErrorNotice error={clear.error}/>
       <div className="dialog-actions">
         <button className="button secondary" data-autofocus onClick={() => setConfirmClear(false)}>Cancel</button>

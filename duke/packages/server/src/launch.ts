@@ -1,14 +1,12 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, openSync, readFileSync, statSync } from 'node:fs';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { loadConfig, type DukeConfig } from './config.js';
 
 const READ_TIMEOUT_MS = 2_000, SHUTDOWN_WAIT_MS = 10_000, POLL_MS = 100;
 const START_TIMEOUT_MS = 30_000;
 
-export interface NonceReply { nonce: string; pairSha: string; expiresInMs: number }
+export interface NonceReply { nonce: string; expiresInMs: number }
 export interface LaunchDeps {
   configPath: string;
   open(url: string): Promise<void>;
@@ -45,14 +43,12 @@ function isListening(socket: string) {
   });
 }
 
-// Undefined means no server is listening. A server on another pair is shut down first, so the caller starts the right one.
-export async function requestNonce(socket: string, pairSha: string): Promise<NonceReply | undefined> {
+// Undefined means no server is listening.
+export async function requestNonce(socket: string): Promise<NonceReply | undefined> {
   let reply: Record<string, unknown>;
   try { reply = await request(socket, { op: 'nonce' }); } catch (error) { if (isNotRunning(error)) return undefined; throw error; }
-  if (typeof reply.nonce !== 'string' || typeof reply.pairSha !== 'string') throw new Error('The launch socket sent a reply without a nonce.');
-  if (reply.pairSha === pairSha) return reply as unknown as NonceReply;
-  await stopDuke(socket);
-  return undefined;
+  if (typeof reply.nonce !== 'string') throw new Error('The launch socket sent a reply without a nonce.');
+  return reply as unknown as NonceReply;
 }
 
 // Asks the server on this socket to shut down and waits until it has. False means none was running.
@@ -72,7 +68,7 @@ export async function awaitNonce(config: DukeConfig, timeoutMs: number, startFai
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
-      const reply = await requestNonce(config.socket, config.pairSha);
+      const reply = await requestNonce(config.socket);
       if (reply) return reply;
     } catch { /* the socket may not be ready yet; the deadline below bounds the retries */ }
     if (Date.now() >= deadline) throw new Error(startFailed() ?? `Duke did not answer on ${config.socket} within ${timeoutMs / 1000} s.`);
@@ -94,7 +90,7 @@ function startFailure(config: DukeConfig, from: number) {
 export async function launch(deps: LaunchDeps): Promise<void> {
   try {
     const config = loadConfig(deps.configPath);
-    let reply = await requestNonce(config.socket, config.pairSha);
+    let reply = await requestNonce(config.socket);
     if (!reply) {
       let exited = false;
       const logOffset = logSize(config.log);
@@ -116,28 +112,4 @@ export function openUrl(url: string) {
   return new Promise<void>((resolve, reject) => {
     execFile('/usr/bin/open', [url], error => (error ? reject(error) : resolve()));
   });
-}
-
-function alertUser(message: string) {
-  execFile('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'display alert "Duke" message (item 1 of argv)', '-e', 'end run', message], () => {});
-}
-
-// Detached so the server outlives the launcher. Its output goes to the log.
-export function spawnDuke(config: DukeConfig) {
-  const log = openSync(config.log, 'a', 0o600);
-  try {
-    const child = spawn(join(config.env, 'bin', 'node'), ['--import', 'tsx', 'packages/server/src/main.ts', join(config.root, 'config.json')], {
-      cwd: join(config.env, 'src', 'duke'), detached: true, stdio: ['ignore', log, log],
-      env: { PATH: `${join(config.env, 'bin')}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: process.env.HOME ?? '', TMPDIR: process.env.TMPDIR ?? '', LANG: 'en_US.UTF-8' },
-    });
-    child.unref();
-    return child;
-  } finally {
-    closeSync(log);
-  }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  launch({ configPath: process.argv[2] ?? '', open: openUrl, alert: alertUser, spawnServer: spawnDuke })
-    .catch(() => { process.exitCode = 1; });
 }

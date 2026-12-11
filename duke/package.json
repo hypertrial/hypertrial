@@ -13,9 +13,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "check": "sh scripts/verify",
-    "smoke": "tsx scripts/smoke.mts",
-    "smoke:live": "tsx scripts/smoke.mts --live-codex"
+    "check": "sh scripts/verify"
   },
   "devDependencies": {
     "@playwright/test": "^1.56.1",

@@ -11,14 +11,36 @@ RUNNING = [{"name": colima.PROFILE, "status": "Running"}]
 DETAIL = {"cpu": 4, "memory": 8 * 2**30, "disk": 60 * 2**30, "docker_socket": "unix:///x.sock"}
 # `findmnt -rn -o FSTYPE,TARGET` on the live mentat-runner VM with no containers.
 VM_MOUNTS = [
-    "ext4 /", "devtmpfs /dev", "proc /proc", "sysfs /sys", "securityfs /sys/kernel/security",
-    "tmpfs /dev/shm", "devpts /dev/pts", "tmpfs /run", "tmpfs /run/lock", "cgroup2 /sys/fs/cgroup",
-    "pstore /sys/fs/pstore", "efivarfs /sys/firmware/efi/efivars", "bpf /sys/fs/bpf",
-    "autofs /proc/sys/fs/binfmt_misc", "mqueue /dev/mqueue", "debugfs /sys/kernel/debug",
-    "tracefs /sys/kernel/tracing", "hugetlbfs /dev/hugepages", "fusectl /sys/fs/fuse/connections",
-    "configfs /sys/kernel/config", "ext4 /boot", "vfat /boot/efi", "binfmt_misc /proc/sys/fs/binfmt_misc",
-    "tmpfs /run/user/501", "iso9660 /mnt/lima-cidata", "ext4 /mnt/lima-colima-mentat-runner",
-    "ext4 /var/lib/docker", "ext4 /var/lib/containerd", "ext4 /var/lib/rancher", "ext4 /var/lib/cni",
+    "ext4 /",
+    "devtmpfs /dev",
+    "proc /proc",
+    "sysfs /sys",
+    "securityfs /sys/kernel/security",
+    "tmpfs /dev/shm",
+    "devpts /dev/pts",
+    "tmpfs /run",
+    "tmpfs /run/lock",
+    "cgroup2 /sys/fs/cgroup",
+    "pstore /sys/fs/pstore",
+    "efivarfs /sys/firmware/efi/efivars",
+    "bpf /sys/fs/bpf",
+    "autofs /proc/sys/fs/binfmt_misc",
+    "mqueue /dev/mqueue",
+    "debugfs /sys/kernel/debug",
+    "tracefs /sys/kernel/tracing",
+    "hugetlbfs /dev/hugepages",
+    "fusectl /sys/fs/fuse/connections",
+    "configfs /sys/kernel/config",
+    "ext4 /boot",
+    "vfat /boot/efi",
+    "binfmt_misc /proc/sys/fs/binfmt_misc",
+    "tmpfs /run/user/501",
+    "iso9660 /mnt/lima-cidata",
+    "ext4 /mnt/lima-colima-mentat-runner",
+    "ext4 /var/lib/docker",
+    "ext4 /var/lib/containerd",
+    "ext4 /var/lib/rancher",
+    "ext4 /var/lib/cni",
     "ext4 /var/lib/ramalama",
 ]
 # Added by Docker while one container runs (`docker run -d --network none ...`); not host sharing.
@@ -29,8 +51,15 @@ DOCKER_RUNTIME = [
 ]
 
 
-def scripted(monkeypatch, *, colima_installed=True, profiles=RUNNING, detail=DETAIL,
-             endpoint="unix:///x.sock", mounts="unshared"):
+def scripted(
+    monkeypatch,
+    *,
+    colima_installed=True,
+    profiles=RUNNING,
+    detail=DETAIL,
+    endpoint="unix:///x.sock",
+    mounts="unshared",
+):
     def run(argv, timeout):
         if argv[0] in ("colima", "docker") and not colima_installed:
             return 127, b"", b"not found"
@@ -60,7 +89,17 @@ def scripted(monkeypatch, *, colima_installed=True, profiles=RUNNING, detail=DET
         ({"mounts": "mounted"}, "drift", "recreate_runner"),
         ({"mounts": "unknown"}, "error", "start_runner"),
     ],
-    ids=["running", "no-colima", "missing", "stopped", "unreadable", "endpoint", "resources", "mounted", "unverified"],
+    ids=[
+        "running",
+        "no-colima",
+        "missing",
+        "stopped",
+        "unreadable",
+        "endpoint",
+        "resources",
+        "mounted",
+        "unverified",
+    ],
 )
 def test_status_names_the_next_action(monkeypatch, kwargs, state, next_action):
     scripted(monkeypatch, **kwargs)
@@ -141,8 +180,12 @@ def mount_probe(tmp_path, findmnt_table: str) -> str:
     table.write_text(findmnt_table)
     (tools / "findmnt").write_text(f"#!/bin/sh\n/bin/cat '{table}'\n")
     (tools / "findmnt").chmod(0o755)
-    result = subprocess.run(["/bin/sh", "-c", colima._MOUNT_PROBE], env={"PATH": str(tools)},
-                            capture_output=True, text=True)
+    result = subprocess.run(
+        ["/bin/sh", "-c", colima._MOUNT_PROBE],
+        env={"PATH": str(tools)},
+        capture_output=True,
+        text=True,
+    )
     return result.stdout
 
 
@@ -158,8 +201,16 @@ def mount_probe(tmp_path, findmnt_table: str) -> str:
         (VM_MOUNTS + ["nsfs /proc/1/ns/net"], "mounted"),
         ([], "unshared"),
     ],
-    ids=["no-containers", "one-container", "virtiofs-share", "sshfs", "unknown-fuse", "overlay-outside-docker",
-         "nsfs-outside-docker", "empty"],
+    ids=[
+        "no-containers",
+        "one-container",
+        "virtiofs-share",
+        "sshfs",
+        "unknown-fuse",
+        "overlay-outside-docker",
+        "nsfs-outside-docker",
+        "empty",
+    ],
 )
 def test_mount_probe_judges_host_sharing_not_docker_runtime_mounts(tmp_path, table, expected):
     assert mount_probe(tmp_path, "\n".join(table) + "\n" if table else "") == expected
@@ -169,7 +220,10 @@ def test_mount_probe_judges_host_sharing_not_docker_runtime_mounts(tmp_path, tab
     ("extra", "expected"),
     [
         (["overlay /tmp/containerd-mount2857381562"], "unshared"),
-        (["overlay /tmp/containerd-mount2857381562", "virtiofs /Users/example /Users/example"], "mounted"),
+        (
+            ["overlay /tmp/containerd-mount2857381562", "virtiofs /Users/example /Users/example"],
+            "mounted",
+        ),
     ],
     ids=["containerd-build-mount", "containerd-build-mount-with-host-share"],
 )
@@ -178,8 +232,12 @@ def test_mount_probe_allows_containerd_build_mounts_but_not_host_shares(tmp_path
 
 
 def test_mount_probe_is_unknown_when_findmnt_is_unavailable(tmp_path):
-    result = subprocess.run(["/bin/sh", "-c", colima._MOUNT_PROBE], env={"PATH": str(tmp_path)},
-                            capture_output=True, text=True)
+    result = subprocess.run(
+        ["/bin/sh", "-c", colima._MOUNT_PROBE],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
     assert result.stdout == "unknown"
 
 
@@ -208,9 +266,15 @@ def test_a_socket_reached_through_a_linked_home_is_not_drift(monkeypatch, tmp_pa
     (real / "mentat-runner" / "docker.sock").touch()
     linked = tmp_path / "linked"
     linked.symlink_to(real, target_is_directory=True)
-    scripted(monkeypatch, detail={**DETAIL, "docker_socket": f"unix://{linked}/mentat-runner/docker.sock"},
-             endpoint=f"unix://{real}/mentat-runner/docker.sock")
+    scripted(
+        monkeypatch,
+        detail={**DETAIL, "docker_socket": f"unix://{linked}/mentat-runner/docker.sock"},
+        endpoint=f"unix://{real}/mentat-runner/docker.sock",
+    )
     assert colima.status()["state"] == "running"
-    scripted(monkeypatch, detail={**DETAIL, "docker_socket": f"unix://{linked}/other/docker.sock"},
-             endpoint=f"unix://{real}/mentat-runner/docker.sock")
+    scripted(
+        monkeypatch,
+        detail={**DETAIL, "docker_socket": f"unix://{linked}/other/docker.sock"},
+        endpoint=f"unix://{real}/mentat-runner/docker.sock",
+    )
     assert colima.status()["state"] == "drift"

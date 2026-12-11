@@ -6,11 +6,9 @@ The streamed git tree listing in gitio.py, the proof checker and Polaris formal.
 """
 
 import os
-import resource
 import selectors
 import signal
 import subprocess
-import tempfile
 import time
 
 
@@ -60,36 +58,6 @@ def run(argv, *, output_limit, timeout, cwd=None, env=None, stdin=None, stderr=T
         finally:
             for stream in streams:
                 stream.close()  # pyright: ignore[reportOptionalMemberAccess]  # Popen(stdout/stderr=PIPE) makes these streams non-None
-
-
-def run_to_files(argv, *, file_size_limit, timeout, cwd=None, env=None, stdin=None):
-    """Return (returncode, stdout, stderr) as bytes, with output written to temporary files.
-
-    Writes past `file_size_limit` bytes (RLIMIT_FSIZE) fail inside the child, and the run
-    still returns what was written. Timeouts raise subprocess.TimeoutExpired.
-    """
-
-    def limit():
-        resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
-
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL if stdin is None else stdin,
-            stdout=out,
-            stderr=err,
-            preexec_fn=limit,
-            start_new_session=True,
-        )
-        try:
-            process.communicate(timeout=timeout)
-        finally:
-            _kill(process)
-        out.seek(0)
-        err.seek(0)
-        return process.returncode, out.read(), err.read()
 
 
 def _kill(process):

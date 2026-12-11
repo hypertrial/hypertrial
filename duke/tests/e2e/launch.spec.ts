@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { snapshot , needsEmpty } from '../fixtures/ui';
+import { snapshot, needsEmpty } from '../fixtures/ui';
 
 // The launcher opens /launch#n=<nonce>. The nonce is posted once and the URL is cleared before the app renders.
 test('a launch nonce is exchanged once and the fragment is cleared', async ({ page }) => {

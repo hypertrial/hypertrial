@@ -35,8 +35,15 @@ _LOG_LIMIT = 128_000
 _EXPORT_LIMIT = 64 * 1024**2
 _OLEAN_LIMIT = 128 * 1024**2
 _LIMITS = {"cpus": 2, "memory_mib": 3072, "pids": 128}
-_CHECKER_MODULES = ("proof_checker.py", "proof_lean.py", "canonical.py", "runner.py", "worker_docker.py", "process.py")
-_BUILD_LEAN = "Build the Lean image: mentat proof build-image"
+_CHECKER_MODULES = (
+    "proof_checker.py",
+    "proof_lean.py",
+    "canonical.py",
+    "runner.py",
+    "worker_docker.py",
+    "process.py",
+)
+_BUILD_LEAN = "Build the Lean image: runner.image.build with template lean"
 _TIMED_OUT = "Protected proof checker timed out"
 _INCOMPLETE = "Protected proof checker could not complete"
 _CLEANUP = "Protected proof checker cleanup did not complete"
@@ -45,7 +52,9 @@ _CLEANUP = "Protected proof checker cleanup did not complete"
 _STEP = 'tar -x -o -f - -C /work || exit 125; "$@" >out 2>err; s=$?; kill -KILL -1 2>/dev/null; wait; echo $s >code; tar -cf - code out err'
 OPERATION_LABEL = "org.hypertrial.mentat.proof_operation"  # names the proof operation whose step containers these are
 # The proof operation running on this thread: its ID labels each step container, and its checkpoint is run before each step.
-_OPERATION: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar("proof_operation", default=None)
+_OPERATION: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar(
+    "proof_operation", default=None
+)
 
 
 class Cancelled(BaseException):
@@ -81,7 +90,9 @@ def lean_image() -> str:
     context = local_context()
     try:
         image_id = inspect_image(context, LEAN_TAG)["image_id"]
-        code, labels, _ = docker(context, "image", "inspect", "--format", "{{json .Config.Labels}}", image_id, timeout=20)
+        code, labels, _ = docker(
+            context, "image", "inspect", "--format", "{{json .Config.Labels}}", image_id, timeout=20
+        )
         if not code and (json.loads(labels) or {}).get(DOCKERFILE_LABEL) == _hash(LEAN.encode()):
             return image_id
     except ValueError:
@@ -122,7 +133,10 @@ def checker_identity() -> dict:
             "diagnostic_bytes": _DIAGNOSTIC_LIMIT,
         },
         "network": "none",
-        "runner": {"context": colima.CONTEXT, "engine_version": engine_info(colima.CONTEXT)["engine_version"]},
+        "runner": {
+            "context": colima.CONTEXT,
+            "engine_version": engine_info(colima.CONTEXT)["engine_version"],
+        },
     }
 
 
@@ -144,7 +158,12 @@ def _unpack(stream, outputs):
         with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as archive:
             for member in archive:
                 limit = caps.get(member.name)
-                if not member.isreg() or limit is None or member.name in files or member.size > limit:
+                if (
+                    not member.isreg()
+                    or limit is None
+                    or member.name in files
+                    or member.size > limit
+                ):
                     raise ValueError("Protected proof step returned an unexpected file")
                 files[member.name] = archive.extractfile(member).read()  # pyright: ignore[reportOptionalMemberAccess]  # isreg() is checked above
     except (tarfile.TarError, EOFError) as exc:
@@ -189,19 +208,38 @@ def run_step(image_id, argv, inputs, outputs, deadline):
         stop = threading.Event()
         watcher = None
         if current is not None:
-            watcher = threading.Thread(target=_remove_when_cancelled, args=(current[1], context, name, stop),
-                                       daemon=True)
+            watcher = threading.Thread(
+                target=_remove_when_cancelled, args=(current[1], context, name, stop), daemon=True
+            )
             watcher.start()
         try:
             code, stream, _ = docker(
-                context, "run", "--rm", "-i", "--name", name,
+                context,
+                "run",
+                "--rm",
+                "-i",
+                "--name",
+                name,
                 *isolation_flags(_LIMITS, labels),
                 "--read-only",
-                "--tmpfs", "/work:rw,exec,nosuid,nodev,size=384m,mode=1777",
-                "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
-                "--ulimit", "fsize=134217728", "--workdir", "/work", "--entrypoint", "/bin/sh",
-                image_id, "-c", script, "mentat-step", *argv,
-                timeout=remaining, input_file=stdin, output_limit=_OLEAN_LIMIT + _DIAGNOSTIC_LIMIT + 64 * 1024,
+                "--tmpfs",
+                "/work:rw,exec,nosuid,nodev,size=384m,mode=1777",
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
+                "--ulimit",
+                "fsize=134217728",
+                "--workdir",
+                "/work",
+                "--entrypoint",
+                "/bin/sh",
+                image_id,
+                "-c",
+                script,
+                "mentat-step",
+                *argv,
+                timeout=remaining,
+                input_file=stdin,
+                output_limit=_OLEAN_LIMIT + _DIAGNOSTIC_LIMIT + 64 * 1024,
             )
         except ValueError as exc:
             if not _removed(context, name):
@@ -215,7 +253,9 @@ def run_step(image_id, argv, inputs, outputs, deadline):
             if watcher is not None:
                 watcher.join()
     if current is not None:
-        current[1]()  # a cancel that arrived while the container ran: the step's result is discarded
+        current[
+            1
+        ]()  # a cancel that arrived while the container ran: the step's result is discarded
     if code:
         raise ValueError(_INCOMPLETE)
     files = _unpack(stream, outputs)
@@ -241,13 +281,15 @@ def _comparator_project(policy):
     return {
         "lakefile.toml": b'name = "mentat_proof"\nversion = "0.0.0"\n',
         "lake-manifest.json": b'{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"mentat_proof","lakeDir":".lake"}',
-        "comparator.json": json.dumps({
-            "challenge_module": "Challenge",
-            "solution_module": "Solution",
-            "theorem_names": [policy["theorem"]],
-            "definition_names": [],
-            "permitted_axioms": policy["permitted_axioms"],
-        }).encode(),
+        "comparator.json": json.dumps(
+            {
+                "challenge_module": "Challenge",
+                "solution_module": "Solution",
+                "theorem_names": [policy["theorem"]],
+                "definition_names": [],
+                "permitted_axioms": policy["permitted_axioms"],
+            }
+        ).encode(),
     }
 
 
@@ -267,26 +309,41 @@ def _judge(image_id, approved, solution, policy, deadline):
             ["lean", "--run", "Parser.lean", name, "policy.json", parse_mode],
             {"Parser.lean": PARSER_SOURCE.encode(), name: source, "policy.json": policy_file},
         )
-        _accept(code, files["out"], "Lean source does not satisfy the approved source policy",
-                "Lean source policy could not be established")
+        _accept(
+            code,
+            files["out"],
+            "Lean source does not satisfy the approved source policy",
+            "Lean source policy could not be established",
+        )
 
     def build(module, source):
         code, files = step(
             ["lean", "-o", module + ".olean", module + ".lean"],
-            {module + ".lean": source}, {module + ".olean": _OLEAN_LIMIT},
+            {module + ".lean": source},
+            {module + ".olean": _OLEAN_LIMIT},
         )
         if code:
             raise ValueError("Lean source compilation did not complete")
         # The exporter writes its export to a file, so the export is not limited by the diagnostic budget.
         code, files = step(
-            ["sh", "-c", f"env LEAN_PATH=/work/stage lean --run Exporter.lean {module} >{module}.ndjson"],
-            {"Exporter.lean": EXPORTER_SOURCE.encode(), f"stage/{module}.olean": files[module + ".olean"]},
+            [
+                "sh",
+                "-c",
+                f"env LEAN_PATH=/work/stage lean --run Exporter.lean {module} >{module}.ndjson",
+            ],
+            {
+                "Exporter.lean": EXPORTER_SOURCE.encode(),
+                f"stage/{module}.olean": files[module + ".olean"],
+            },
             {module + ".ndjson": _EXPORT_LIMIT},
         )
         if code:
             raise ValueError("Lean source export did not complete")
         export = files[module + ".ndjson"]
-        code, _ = step(["leanchecker", "--silent", "--from-export", module + ".ndjson"], {module + ".ndjson": export})
+        code, _ = step(
+            ["leanchecker", "--silent", "--from-export", module + ".ndjson"],
+            {module + ".ndjson": export},
+        )
         if code:
             raise ValueError("Lean kernel export validation did not complete")
         return export
@@ -299,22 +356,51 @@ def _judge(image_id, approved, solution, policy, deadline):
         if mode != "approved":
             exports["Solution.ndjson"] = build("Solution", solution)
             solution_module = "Solution"
-        args = ["lean", "--run", "Audit.lean", "Challenge.ndjson", solution_module + ".ndjson", "policy.json"]
+        args = [
+            "lean",
+            "--run",
+            "Audit.lean",
+            "Challenge.ndjson",
+            solution_module + ".ndjson",
+            "policy.json",
+        ]
         if mode == "approved":
             args.append("approved")
-        code, files = step(args, {"Audit.lean": AUDIT_SOURCE.encode(), "policy.json": policy_file, **exports})
-        _accept(code, files["out"], "Lean target, definition or axiom policy did not match",
-                "Lean environment audit could not establish the policy")
+        code, files = step(
+            args, {"Audit.lean": AUDIT_SOURCE.encode(), "policy.json": policy_file, **exports}
+        )
+        _accept(
+            code,
+            files["out"],
+            "Lean target, definition or axiom policy did not match",
+            "Lean environment audit could not establish the policy",
+        )
         if mode == "approved":
-            return "accepted", "Approved Lean declarations and theorem holes passed the environment audit", bytes(logs)
+            return (
+                "accepted",
+                "Approved Lean declarations and theorem holes passed the environment audit",
+                bytes(logs),
+            )
         # Safe because the step container is the sandbox: no network, read-only root, no host mounts.
         code, _ = step(
-            ["lake", "comparator", "--inadvisably-no-sandbox", "--challenge-from-export", "Challenge.ndjson", "--solution-from-export", "Solution.ndjson"],
+            [
+                "lake",
+                "comparator",
+                "--inadvisably-no-sandbox",
+                "--challenge-from-export",
+                "Challenge.ndjson",
+                "--solution-from-export",
+                "Solution.ndjson",
+            ],
             {**exports, **_comparator_project(policy)},
         )
         if code:
             raise ValueError("Pinned comparator or kernel check did not complete")
-        return "accepted", "Pinned comparator and kernel accepted the frozen target proof", bytes(logs)
+        return (
+            "accepted",
+            "Pinned comparator and kernel accepted the frozen target proof",
+            bytes(logs),
+        )
     except _Rejected as exc:
         return "rejected", str(exc), bytes(logs)
     except ValueError as exc:
@@ -341,7 +427,9 @@ def _check(approved, solution, policy, timeout_seconds):
             raise ValueError("Proof checker timeout must be between 1 and 120 seconds")
         identity = checker_identity()
         result["identity"] = identity
-        status, detail, logs = _judge(identity["image_id"], approved, solution, policy, start + timeout_seconds)
+        status, detail, logs = _judge(
+            identity["image_id"], approved, solution, policy, start + timeout_seconds
+        )
         if checker_identity() != identity:
             raise ValueError("Proof checker environment changed during checking")
         result.update(status=status, detail=detail, logs={"checker.txt": logs})

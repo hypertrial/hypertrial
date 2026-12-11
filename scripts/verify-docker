@@ -9,15 +9,10 @@ if ! printf '%s' "$runner" | python3 -c 'import json, sys; sys.exit(0 if json.lo
 fi
 docker_tmp=$(mktemp -d "${TMPDIR:-/tmp}/mentat-docker.XXXXXXXX")
 trap 'rm -rf -- "$docker_tmp"' EXIT HUP INT TERM
-# Naming the acceptance file makes a missing file fail the gate; `tests` keeps every other docker test in the run.
-if ! MENTAT_REQUIRE_DOCKER=1 uv run --locked --no-sync pytest -q -rs -n 0 -m docker tests tests/test_proof_docker.py "$@" --junitxml="$docker_tmp/pytest.xml"; then
+if ! MENTAT_REQUIRE_DOCKER=1 uv run --locked --no-sync pytest -q -rs -n 0 -m docker tests "$@" --junitxml="$docker_tmp/pytest.xml"; then
   exit 1
 fi
 if ! python3 scripts/check-pytest-result.py "$docker_tmp/pytest.xml"; then
   echo 'A required Docker test was skipped' >&2
   exit 1
 fi
-# Duke's integration tests drive the same Docker runner through the in-tree Mentat build. The run-integration test
-# covers the H2 real-bridge restart, reattach and queue; the pytest queue test is collected by the docker marker above.
-(cd duke && pnpm install --frozen-lockfile)
-(cd duke && DUKE_DOCKER_TESTS=1 pnpm exec vitest run tests/unit/mentat-integration.test.ts tests/unit/mentat-audit-integration.test.ts tests/unit/mentat-run-integration.test.ts tests/unit/mentat-cohort-integration.test.ts tests/unit/mentat-autonomy-integration.test.ts tests/unit/mentat-m10-integration.test.ts tests/unit/mentat-proof-integration.test.ts)

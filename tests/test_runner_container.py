@@ -24,7 +24,9 @@ DOCKERFILE = (
 def git(repo, *args):
     return subprocess.run(
         ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
 
 
@@ -44,13 +46,19 @@ def runner_repo(tmp_path_factory):
 
 
 def worker_for(image_id, **limits):
-    profile = {"runner": "docker", "context": colima.CONTEXT, "image_id": image_id,
-               "limits": {**LIMITS, **limits}}
+    profile = {
+        "runner": "docker",
+        "context": colima.CONTEXT,
+        "image_id": image_id,
+        "limits": {**LIMITS, **limits},
+    }
     return DockerWorker(profile)
 
 
 def containers():
-    code, out, _ = docker(colima.CONTEXT, "ps", "-aq", "--filter", "label=org.hypertrial.mentat.worker", timeout=20)
+    code, out, _ = docker(
+        colima.CONTEXT, "ps", "-aq", "--filter", "label=org.hypertrial.mentat.worker", timeout=20
+    )
     assert code == 0
     return out.decode().split()
 
@@ -64,7 +72,8 @@ def test_no_network(runner_repo):
 def test_root_is_read_only_and_work_and_tmp_are_writable(runner_repo):
     repo, rev, image_id = runner_repo
     result = worker_for(image_id).run(
-        repo, rev, ["sh", "-c", "touch /x 2>&1; touch /work/w && touch /tmp/t && echo writable"])
+        repo, rev, ["sh", "-c", "touch /x 2>&1; touch /work/w && touch /tmp/t && echo writable"]
+    )
     assert result["status"] == "succeeded"
     assert "Read-only file system" in result["stdout"] and "writable" in result["stdout"]
 
@@ -72,7 +81,8 @@ def test_root_is_read_only_and_work_and_tmp_are_writable(runner_repo):
 def test_runs_unprivileged_with_no_capabilities(runner_repo):
     repo, rev, image_id = runner_repo
     result = worker_for(image_id).run(
-        repo, rev, ["sh", "-c", "id -u; grep -E '^(CapEff|NoNewPrivs)' /proc/self/status"])
+        repo, rev, ["sh", "-c", "id -u; grep -E '^(CapEff|NoNewPrivs)' /proc/self/status"]
+    )
     assert result["status"] == "succeeded"
     uid, cap_eff, no_new_privs = result["stdout"].splitlines()
     assert uid == "65534"
@@ -82,14 +92,20 @@ def test_runs_unprivileged_with_no_capabilities(runner_repo):
 
 def test_memory_limit_is_reported_as_incomplete(runner_repo):
     repo, rev, image_id = runner_repo
-    result = worker_for(image_id, memory_mib=128).run(repo, rev, ["sh", "-c", "tail /dev/zero"], timeout_seconds=120)
-    assert result["status"] == "incomplete" and result["reason"] == "candidate exceeded its memory limit"
+    result = worker_for(image_id, memory_mib=128).run(
+        repo, rev, ["sh", "-c", "tail /dev/zero"], timeout_seconds=120
+    )
+    assert (
+        result["status"] == "incomplete"
+        and result["reason"] == "candidate exceeded its memory limit"
+    )
 
 
 def test_process_limit_refuses_forks(runner_repo):
     repo, rev, image_id = runner_repo
     result = worker_for(image_id, pids=32).run(
-        repo, rev, ["sh", "-c", "for i in $(seq 64); do sleep 5 & done; wait"], timeout_seconds=120)
+        repo, rev, ["sh", "-c", "for i in $(seq 64); do sleep 5 & done; wait"], timeout_seconds=120
+    )
     assert result["status"] == "failed" and result["returncode"] != 0
 
 
@@ -98,7 +114,8 @@ def test_cancel_returns_promptly_and_leaves_no_container(runner_repo):
     worker = worker_for(image_id)
     results = []
     thread = threading.Thread(
-        target=lambda: results.append(worker.run(repo, rev, ["sleep", "600"], timeout_seconds=600)))
+        target=lambda: results.append(worker.run(repo, rev, ["sleep", "600"], timeout_seconds=600))
+    )
     thread.start()
     time.sleep(5)
     started = time.monotonic()
@@ -112,7 +129,8 @@ def test_cancel_returns_promptly_and_leaves_no_container(runner_repo):
 def test_untracked_files_and_git_metadata_are_absent(runner_repo):
     repo, rev, image_id = runner_repo
     result = worker_for(image_id).run(
-        repo, rev, ["sh", "-c", "test ! -e untracked.txt && test ! -e /work/.git && echo clean"])
+        repo, rev, ["sh", "-c", "test ! -e untracked.txt && test ! -e /work/.git && echo clean"]
+    )
     assert result["status"] == "succeeded" and result["stdout"].strip() == "clean"
 
 

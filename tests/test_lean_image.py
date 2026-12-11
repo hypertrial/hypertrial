@@ -8,13 +8,21 @@ from pathlib import Path
 import pytest
 from helpers import commit, git
 
-from mentat import colima, image
-from mentat.image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION, TEMPLATES
+from mentat import colima, image, image_templates
+from mentat.image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION
 from mentat.worker_docker import LABEL
 
 IMAGE_ID = "sha256:" + "c" * 64
 PROBE_OUTPUT = f"65534\nLean (version {LEAN_VERSION}, x86_64-unknown-linux-gnu, commit abc, Release)\n".encode()
-SHARED_BUILD_FLAGS = ["--builder", colima.CONTEXT, "--platform", "linux/arm64", "--pull", "--provenance=false", "--sbom=false"]
+SHARED_BUILD_FLAGS = [
+    "--builder",
+    colima.CONTEXT,
+    "--platform",
+    "linux/arm64",
+    "--pull",
+    "--provenance=false",
+    "--sbom=false",
+]
 
 
 @pytest.fixture
@@ -36,11 +44,6 @@ def engine(monkeypatch):
     monkeypatch.setattr(image, "local_context", lambda: colima.CONTEXT)
     monkeypatch.setattr(image, "inspect_image", lambda context, reference: {"image_id": reference})
     return calls, state
-
-
-def test_lean_is_a_constant_outside_the_templates():
-    assert LEAN not in TEMPLATES.values()
-    assert "lean" not in TEMPLATES
 
 
 def test_lean_dockerfile_passes_the_validator_and_every_from_is_digest_pinned():
@@ -80,7 +83,10 @@ def test_build_argv_has_the_shared_flags_and_no_tag(engine):
     for flag in SHARED_BUILD_FLAGS:
         assert flag in build
     assert "-t" not in build
-    assert f"org.hypertrial.mentat.dockerfile_sha256={hashlib.sha256(LEAN.encode()).hexdigest()}" in build
+    assert (
+        f"org.hypertrial.mentat.dockerfile_sha256={hashlib.sha256(LEAN.encode()).hexdigest()}"
+        in build
+    )
     assert "--network" not in build
 
 
@@ -104,7 +110,7 @@ def test_repository_build_uses_the_same_shared_flags_and_no_tag(engine, tmp_path
     repo = tmp_path / "repo"
     (repo / ".mentat").mkdir(parents=True)
     git(repo, "init", "-q")
-    (repo / image.DOCKERFILE).write_text(TEMPLATES["python"], encoding="utf-8")
+    (repo / image.DOCKERFILE).write_text(image_templates.PYTHON, encoding="utf-8")
     (repo / "tracked.txt").write_text("tracked\n")
     rev = commit(repo)
     state["probe"] = b"65534\n"

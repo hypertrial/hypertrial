@@ -1,7 +1,6 @@
-"""Runner images: the committed .mentat/Dockerfile, the Mentat-owned Lean image, their builds, probes and the workspace pin."""
+"""Runner images: the committed .mentat/Dockerfile and the Mentat-owned Lean image, with their builds and probes."""
 
 import hashlib
-import json
 import os
 import re
 import tempfile
@@ -9,10 +8,9 @@ import uuid
 from pathlib import Path
 
 from . import gitio
-from .autonomy_config import default_config, validate_config
-from .autonomy_runtime import git, source_tree
-from .image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION, TEMPLATES
+from .image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION
 from .runner import docker, inspect_image, isolation_flags, local_context
+from .runtime import git, source_tree
 from .worker_docker import LABEL, OWNER_LABEL, source_archive
 
 DOCKERFILE = ".mentat/Dockerfile"
@@ -22,9 +20,11 @@ _LOG_TAIL = 64 * 1024
 _OUTPUT_LIMIT = 16 * 1024 * 1024
 DOCKERFILE_LABEL = "org.hypertrial.mentat.dockerfile_sha256"
 _PROBE_LIMITS = {"cpus": 1, "memory_mib": 512, "pids": 64}
-# The worker runs these in every container: python3 with the stdlib REPRODUCE imports, sh for the entry, tar for staging.
-_PROBE = ('for c in python3 sh tar; do command -v "$c" >/dev/null || exit 3; done; '
-          'python3 -I -S -c "import ast, base64, hashlib, json, operator" || exit 3; id -u')
+# The worker runs these in every container: python3 with its stdlib, sh for the entry, tar for staging.
+_PROBE = (
+    'for c in python3 sh tar; do command -v "$c" >/dev/null || exit 3; done; '
+    'python3 -I -S -c "import ast, base64, hashlib, json, operator" || exit 3; id -u'
+)
 
 
 def validate_dockerfile(data: bytes) -> None:
@@ -46,7 +46,7 @@ def validate_dockerfile(data: bytes) -> None:
         if instruction in ("COPY", "ADD"):
             for word in words[1:]:
                 if word.lower().startswith("--from="):
-                    if word[len("--from="):].lower() not in stages:
+                    if word[len("--from=") :].lower() not in stages:
                         raise ValueError("COPY and ADD --from must name an earlier stage")
             continue
         if instruction == "RUN":
@@ -54,7 +54,7 @@ def validate_dockerfile(data: bytes) -> None:
                 if not word.startswith("--"):
                     break
                 if word.lower().startswith("--mount="):
-                    for option in word[len("--mount="):].split(","):
+                    for option in word[len("--mount=") :].split(","):
                         key, _, value = option.partition("=")
                         if key.lower() == "from" and value.lower() not in stages:
                             raise ValueError("RUN --mount from must name an earlier stage")
@@ -68,8 +68,12 @@ def validate_dockerfile(data: bytes) -> None:
             reference, alias = args[0], None
         else:
             raise ValueError("FROM must be `FROM <image> [AS <name>]`")
-        if reference.lower() not in stages and not re.fullmatch(r"[^\s@$]+@sha256:[0-9a-f]{64}", reference):
-            raise ValueError("every FROM must pin an image by sha256 digest or name an earlier stage")
+        if reference.lower() not in stages and not re.fullmatch(
+            r"[^\s@$]+@sha256:[0-9a-f]{64}", reference
+        ):
+            raise ValueError(
+                "every FROM must pin an image by sha256 digest or name an earlier stage"
+            )
         if alias:
             stages.add(alias.lower())
         froms += 1
@@ -103,23 +107,11 @@ def committed_dockerfile(repo: Path, rev: str) -> bytes:
     return data
 
 
-def init(repo: Path, template: str) -> Path:
-    """Write a template Dockerfile into the working tree; an existing Dockerfile is never replaced."""
-    if template not in TEMPLATES:
-        raise ValueError("template must be rust, python or node")
-    text = TEMPLATES[template]
-    validate_dockerfile(text.encode())
-    path = repo / DOCKERFILE
-    if path.is_symlink() or path.exists():
-        raise ValueError(f"{DOCKERFILE} already exists")
-    path.parent.mkdir(exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
 def resolve_revision(repo: Path, revision: str | None = None) -> str:
     """The full commit ID that `revision` (default HEAD) names."""
-    return gitio.verify_revision(repo, git(repo, "rev-parse", "--verify", (revision or "HEAD") + "^{commit}"))
+    return gitio.verify_revision(
+        repo, git(repo, "rev-parse", "--verify", (revision or "HEAD") + "^{commit}")
+    )
 
 
 def _docker_build(context_tar: bytes, dockerfile: str, digest: str) -> tuple[str, str, str]:
@@ -133,14 +125,20 @@ def _docker_build(context_tar: bytes, dockerfile: str, digest: str) -> tuple[str
             code, out, err = docker(
                 docker_context,
                 "build",
-                "--builder", docker_context,
-                "--platform", "linux/arm64",
+                "--builder",
+                docker_context,
+                "--platform",
+                "linux/arm64",
                 "--pull",
                 # Without attestations the image ID is the image manifest itself, so it stays stable while the config and layers are unchanged.
-                "--provenance=false", "--sbom=false",
-                "-f", dockerfile,
-                "--label", f"{DOCKERFILE_LABEL}={digest}",
-                "--iidfile", str(iidfile),
+                "--provenance=false",
+                "--sbom=false",
+                "-f",
+                dockerfile,
+                "--label",
+                f"{DOCKERFILE_LABEL}={digest}",
+                "--iidfile",
+                str(iidfile),
                 "-",
                 input_file=stdin,
                 timeout=BUILD_TIMEOUT,
@@ -161,18 +159,33 @@ def build(repo: Path, rev: str) -> dict:
     """Build the committed Dockerfile with the committed tree as context; probe it; return its ID."""
     dockerfile = committed_dockerfile(repo, rev)
     digest = hashlib.sha256(dockerfile).hexdigest()
-    docker_context, image_id, log = _docker_build(source_archive(source_tree(repo, rev)), DOCKERFILE, digest)
+    docker_context, image_id, log = _docker_build(
+        source_archive(source_tree(repo, rev)), DOCKERFILE, digest
+    )
     code, out, _ = docker(
         docker_context,
         # Labelled like worker containers so stop, cancel and the orphan sweep remove it if the probe times out.
-        "run", "--rm", *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
-        "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",
-        "--env", "HOME=/tmp", "--workdir", "/tmp",
-        "--entrypoint", "/bin/sh", image_id, "-c", _PROBE,
+        "run",
+        "--rm",
+        *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",
+        "--env",
+        "HOME=/tmp",
+        "--workdir",
+        "/tmp",
+        "--entrypoint",
+        "/bin/sh",
+        image_id,
+        "-c",
+        _PROBE,
         timeout=120,
     )
     if code or out.strip() != b"65534":
-        raise ValueError("runner image must provide python3 with its stdlib, sh and tar and run as user 65534")
+        raise ValueError(
+            "runner image must provide python3 with its stdlib, sh and tar and run as user 65534"
+        )
     return {"imageId": image_id, "dockerfileSha256": digest, "revision": rev, "logTail": log}
 
 
@@ -180,33 +193,41 @@ def build_lean() -> dict:
     """Build the packaged Lean Dockerfile, which fetches only during the build; probe the image ID with no network, then tag it."""
     text = LEAN.encode()
     digest = hashlib.sha256(text).hexdigest()
-    docker_context, image_id, _ = _docker_build(source_archive({"Dockerfile": (0o644, text)}), "Dockerfile", digest)
+    docker_context, image_id, _ = _docker_build(
+        source_archive({"Dockerfile": (0o644, text)}), "Dockerfile", digest
+    )
     code, out, _ = docker(
         docker_context,
-        "run", "--rm", *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
-        "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777", "--workdir", "/tmp",
-        "--entrypoint", "/bin/sh", image_id, "-c", "id -u; lean --version",
+        "run",
+        "--rm",
+        *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",
+        "--workdir",
+        "/tmp",
+        "--entrypoint",
+        "/bin/sh",
+        image_id,
+        "-c",
+        "id -u; lean --version",
         timeout=120,
     )
     lines = out.decode("utf-8", "replace").splitlines()
-    if code or len(lines) < 2 or lines[0] != "65534" or not lines[1].startswith(f"Lean (version {LEAN_VERSION},"):
+    if (
+        code
+        or len(lines) < 2
+        or lines[0] != "65534"
+        or not lines[1].startswith(f"Lean (version {LEAN_VERSION},")
+    ):
         raise ValueError(f"Lean image must run Lean {LEAN_VERSION} as user 65534")
     # Tagged only after the probe, so a failed build never moves the tag that lean_image() reads.
     code, _, _ = docker(docker_context, "tag", image_id, LEAN_TAG, timeout=20)
     if code:
         raise ValueError("Lean image could not be tagged")
-    return {"imageId": image_id, "version": LEAN_VERSION, "archiveSha256": LEAN_ARCHIVE_SHA256, "dockerfileSha256": digest}
-
-
-def pin(repo: Path, image_id: str) -> Path:
-    """Write runner.image into the working tree's workspace.json; the Owner commits the change."""
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-        raise ValueError("pinned image must be a sha256 image ID")
-    path = repo / ".mentat" / "workspace.json"
-    if path.is_symlink():
-        raise ValueError(".mentat/workspace.json must be a regular file")
-    config = validate_config(json.loads(path.read_text())) if path.exists() else default_config(repo)
-    config["runner"]["image"] = image_id
-    path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(validate_config(config), indent=2) + "\n", encoding="utf-8")
-    return path
+    return {
+        "imageId": image_id,
+        "version": LEAN_VERSION,
+        "archiveSha256": LEAN_ARCHIVE_SHA256,
+        "dockerfileSha256": digest,
+    }

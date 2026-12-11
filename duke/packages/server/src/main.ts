@@ -4,7 +4,7 @@ import { loadConfig } from './config.js';
 import { createApp } from './index.js';
 import { listenLaunchSocket, type LaunchSocket } from './launch-socket.js';
 
-// `main.ts <config.json>`: the production entry. The launcher starts it and signs the browser in through the launch socket.
+// `main.ts <config.json>`: the entry scripts/open.mts starts. The launcher signs the browser in through the launch socket.
 async function main(configPath: string | undefined) {
   if (!configPath) throw new Error('Usage: main.ts <config.json>');
   const config = loadConfig(configPath);
@@ -20,7 +20,7 @@ async function main(configPath: string | undefined) {
       server.once('error', reject);
     });
     launch = await listenLaunchSocket({
-      path: config.socket, pairSha: config.pairSha, python: join(dirname(config.mentatBin), 'python'),
+      path: config.socket, python: join(dirname(config.mentatBin), 'python'),
       control: { issueNonce: () => instance.sessions.issueNonce(), shutdown: stop },
     });
   } catch (error) {

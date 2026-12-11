@@ -2,15 +2,10 @@
 
 Repository: `hypertrial/mentat`
 
-Visibility: public
-
 ## Verification
 
-- Development tests: `scripts/test-dev` runs lint, claims, and a smoke suite. Pass one or more test files or node IDs for a serial, fail-fast run.
-- Fast: `uv run --locked --no-sync ruff check . && sh -c 'uv run --locked --no-sync mentat claims check --repo . --base "$(git rev-parse HEAD)"'`
-- Completion: `uv run --locked --no-sync ruff check . && sh -c 'uv run --locked --no-sync mentat claims check --repo . --base "$(git rev-parse HEAD)"' && uv run --locked --no-sync pytest -q -rs`
+- Development: `scripts/verify-fast` (ruff check, ruff format check, pyright, pytest, then Duke typecheck and tests). `scripts/test-dev <test files>` runs a serial, fail-fast pytest run.
+- Completion: `scripts/verify` (the same Mentat checks, then `duke/scripts/verify`). Duke's notes are in `duke/AGENTS.md`.
+- Docker: `scripts/verify-docker` is required for changes listed in [CONTRIBUTING.md](CONTRIBUTING.md#docker-runner). It refuses to run unless the runner is up, and rejects skipped tests.
 
-The fast and completion checks are wrapped by `scripts/verify-fast` and `scripts/verify`. `scripts/verify-fast` also runs Duke's typecheck and unit tests, and `scripts/verify` runs `duke/scripts/verify`. Duke's notes are in `duke/AGENTS.md` and `duke/PROJECT_AGENT.md`.
-`scripts/verify-docker` is required for changes to the five checker inputs (`src/mentat/proof_checker.py`, `src/mentat/proof_lean.py`, `src/mentat/canonical.py`, `tests/test_proof_checker.py` and `tests/conftest.py`), because the Lean checker runs in the Docker runner. It is also required for changes to the worker, runner, Colima and runtime code (`worker_docker.py`, `runner.py`, `colima.py`, `image.py`, `autonomy_runtime.py`, `src/mentat/project_formal.py`, `src/mentat/showcases/polaris/formal.py`). It runs the docker-marked tests against the running runner, with no skipped tests; `scripts/verify` skips them.
-An unavailable worker or runner leaves the change incomplete and unmerged. Record each required gate result against the exact revision.
-The required hosted check only parses tracked Python and checks commit whitespace. Run local verification as the source of truth. Before release, run `scripts/verify-release` on Apple Silicon macOS with the prerequisites in CONTRIBUTING; it rejects skipped tests. Read README and CONTRIBUTING before changing behavior.
+An unavailable runner leaves a Docker-affected change incomplete. Record each required gate result against the exact revision.

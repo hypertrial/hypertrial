@@ -1,8 +1,0 @@
-.claims-spec { display: grid; gap: 14px; margin-top: 28px; border-top: 1px solid var(--line); padding-top: 24px; }
-.claims-spec h4 { font-size: var(--type-body); margin-bottom: 4px; }
-.claims-spec p { color: var(--muted); font-size: var(--type-control); margin-top: 6px; }
-.claims-spec pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 10px; font-size: var(--type-small); }
-.claims-spec-notion { display: grid; gap: 8px; max-width: 36rem; }
-.claims-spec-notion label { font-size: var(--type-caption); color: var(--muted); }
-.claims-spec-notion input { width: 100%; min-height: 2.375rem; padding: .375rem .625rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font-size: var(--type-control); }
-.claims-spec-notion .section-actions { margin-top: 4px; }

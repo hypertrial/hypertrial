@@ -17,21 +17,15 @@ export function mentatIdentity(bin: string): MentatPin {
     throw error;
   }
   const report = JSON.parse(output);
-  const pin = mentatPinSchema.safeParse({ version: report.version, packageDigest: report.packageDigest, codex: report.codex });
-  if (!pin.success) throw new Error(`${bin} did not report a Mentat version, a SHA-256 packageDigest and a Codex version.`);
+  const pin = mentatPinSchema.safeParse({ version: report.version, packageDigest: report.packageDigest });
+  if (!pin.success) throw new Error(`${bin} did not report a Mentat version and a SHA-256 packageDigest.`);
   return pin.data;
 }
 
-const sameIdentity = (a: MentatPin, b: MentatPin) => a.version === b.version && a.packageDigest === b.packageDigest && a.codex === b.codex;
 // The exact pair: Duke expects the identity of the in-tree Mentat build. Read on every call, so a rebuilt build is seen without restarting Duke.
 export function expectedMentatPin(tree = inTreeMentat): MentatPin {
   if (!existsSync(tree)) throw new Error('The in-tree Mentat build is missing at .venv/bin/mentat. Run `uv sync --locked` at the repository root.');
   return mentatIdentity(tree);
-}
-// Checks a Mentat executable before Duke runs it directly. The bridge checks its identity during initialize instead.
-export function assertPairedMentat(bin: string): void {
-  const expected = expectedMentatPin(), actual = mentatIdentity(bin);
-  if (!sameIdentity(actual, expected)) throw new Error(`${bin} is not the paired Mentat build. It reports Mentat ${actual.version} (${actual.packageDigest}) with Codex ${actual.codex}, but Duke expects Mentat ${expected.version} (${expected.packageDigest}) with Codex ${expected.codex}.`);
 }
 /** A definite Mentat refusal. Its code distinguishes it from a lost reply. */
 // A runner or image `conflict` names the operation already in progress.
@@ -108,8 +102,8 @@ export class MentatBridge extends EventEmitter {
       let hello: { instanceId: string; mentat: MentatPin };
       try { hello = validateBridgeResult('initialize', response); }
       catch { throw new Error('Mentat bridge returned an invalid protocol 2 initialize response. Use a bridge-enabled Mentat build.'); }
-      if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest || hello.mentat.codex !== pin.codex) {
-        throw new Error(`Mentat bridge is not the paired build. Duke expects Mentat ${pin.version} (${pin.packageDigest}) with Codex ${pin.codex}, but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}) with Codex ${hello.mentat.codex}. Start the in-tree build (uv sync --locked at the repository root) or the paired release build.`);
+      if (hello.mentat.version !== pin.version || hello.mentat.packageDigest !== pin.packageDigest) {
+        throw new Error(`Mentat bridge is not the paired build. Duke expects Mentat ${pin.version} (${pin.packageDigest}), but the bridge reports ${hello.mentat.version} (${hello.mentat.packageDigest}). Start the in-tree build (uv sync --locked at the repository root).`);
       }
       if (this.process !== child) throw new Error('Mentat bridge disconnected during initialization.');
       this.emit('connected');

@@ -1,19 +1,19 @@
-"""Specification-driven verification of changes in Git repositories."""
+"""Hypertrial Mentat: the Docker runner, sandbox and decision-journal plumbing for the v1 audit engine."""
 
-# Capture source identity before any verifier submodule loads. Project loading checks the
-# classified verifier files against this snapshot before binding their bytes to approvals.
+import functools
 import hashlib
 from pathlib import Path
 
-_SOURCE_IDENTITIES = {}
-for _path in Path(__file__).parent.glob("*.py"):
-    try:
-        _SOURCE_IDENTITIES[_path.name] = hashlib.sha256(_path.read_bytes()).digest()
-    except OSError:
-        # A missing or unreadable verifier is rejected when a project is loaded.
-        pass
+PACKAGE = Path(__file__).resolve().parent
 
 
-def verifier_source_matches(filename: str, content: bytes) -> bool:
-    """Check that the verifier source still matches the package startup identity."""
-    return hashlib.sha256(content).digest() == _SOURCE_IDENTITIES.get(filename)
+@functools.cache
+def package_digest() -> str:
+    """A digest of every Python source file in the package, in path order: the identity Duke pins."""
+    files = sorted(PACKAGE.rglob("*.py"), key=lambda path: path.relative_to(PACKAGE).as_posix())
+    package = hashlib.sha256()
+    for path in files:
+        data = path.read_bytes()
+        name = path.relative_to(PACKAGE).as_posix().encode()
+        package.update(name + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return package.hexdigest()

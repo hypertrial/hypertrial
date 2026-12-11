@@ -1,1 +1,0 @@
-(assert (not (= published source)))
