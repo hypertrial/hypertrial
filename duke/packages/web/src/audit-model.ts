@@ -34,7 +34,7 @@ export function statusSentence(audit: Pick<AuditSummary, 'status' | 'holdAction'
     case 'awaiting_cas_approval': return 'The specification is ready for your approval.';
     case 'awaiting_review': return 'The draft report is ready for your review.';
     case 'published': return 'This report is published.';
-    case 'held': return auditHoldSentences[audit.holdAction ?? 'resume'];
+    case 'held': return auditHoldSentences[audit.holdAction];
     case 'incomplete': return 'The audit ended before it finished.';
     case 'interrupted': return 'The audit was interrupted. Resume it to continue.';
   }
@@ -149,16 +149,21 @@ export function parseSources(text: string): { sources: { path: string; lines: [n
   return { sources };
 }
 
-// Scope: one path prefix per line. Empty means the whole repository, as the engine reads it.
-export function parseScope(text: string): { paths: string[]; error?: string } {
-  const lines = text.split('\n').map(line => line.trim().replace(/\/$/, '')).filter(Boolean);
-  const bad = lines.find(path => !pathOk(path));
-  if (bad) return { paths: [], error: `Use a path inside the repository: ${bad}` };
-  return { paths: [...new Set(lines)] };
-}
-
 function pathOk(path: string) {
   return path.length > 0 && !path.startsWith('/') && !path.split('/').includes('..') && !path.includes('\0');
+}
+
+// One proposed edit in plain words, for the chat's Proposed Changes card. The edit has already been checked by Hypertrial.
+export function editSentence(edit: Edit): string {
+  const claim = edit.claim as Claim | undefined;
+  switch (edit.op) {
+    case 'add_claim': return `Add claim ${claim?.id}: ${claim?.text}`;
+    case 'update_claim': return `Change claim ${claim?.id}: ${claim?.text}`;
+    case 'remove_claim': return `Remove claim ${String(edit.id)}`;
+    case 'set_coverage': return `Set the coverage of ${String(edit.path)} to ${coverageLabels[edit.status as Coverage]?.toLowerCase() ?? String(edit.status)}`;
+    case 'resolve_held': return `Resolve held item ${Number(edit.index) + 1}: ${String(edit.resolution)}`;
+    default: return 'Change the specification.';
+  }
 }
 
 // A claim and every claim beneath it: none of them can be a parent of the claim being edited.

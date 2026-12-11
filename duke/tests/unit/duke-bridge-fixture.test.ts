@@ -36,6 +36,14 @@ const resultMethods: Record<string, string> = {
   casEdited: 'cas.edit',
   decisionPrepared: 'decision.prepare',
   decisionCommitted: 'decision.commit',
+  decisionPreparedReview: 'decision.prepare',
+  decisionCommittedReview: 'decision.commit',
+  repoTree: 'repo.tree',
+  chatSent: 'chat.send',
+  chatHistory: 'chat.history',
+  auditGetPublished: 'audit.get',
+  auditGetReaudit: 'audit.get',
+  casViewHeld: 'cas.get',
 };
 const errorExamples = ['conflictError', 'apiKeyInvalidError', 'tooLargeError', 'noRunError'];
 // Requests, and lean results Duke no longer reads.
@@ -45,7 +53,9 @@ const valueOf = (example: Example) => 'id' in example && 'result' in example ? e
 describe('shared Hypertrial bridge fixture', () => {
   for (const [name, method] of Object.entries(resultMethods)) {
     it(`validates ${name} as a ${method} result`, () => {
-      expect(() => validateBridgeResult(method, valueOf(fixture.examples[name]))).not.toThrow();
+      // auditGetReaudit names only the audit's own fields; its head, budget, meter and events are those of auditGet.
+      const value = name === 'auditGetReaudit' ? { ...fixture.examples.auditGet, ...valueOf(fixture.examples[name]) } : valueOf(fixture.examples[name]);
+      expect(() => validateBridgeResult(method, value)).not.toThrow();
     });
   }
   it('gives every error example a code and a message', () => {

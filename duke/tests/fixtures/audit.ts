@@ -31,7 +31,7 @@ export function casView(overrides: Record<string, unknown> = {}) {
 
 export function detail(overrides: Record<string, unknown> = {}) {
   return {
-    id: auditId, repo: project.path, revision: head, status: 'drafting_cas', holdReason: null, scope: { paths: [], note: '' },
+    id: auditId, repo: project.path, revision: head, status: 'drafting_cas', holdReason: null, holdAction: 'none', report: null, prior: null,
     model: 'claude-haiku-5-5', created: '2026-12-11T12:00:00+00:00', spentDollars: 0,
     head: { audit: digest('4'), cas: null, fas: null, report: null, approvedCas: null },
     budget: { ...defaultBudget },
@@ -42,6 +42,18 @@ export function detail(overrides: Record<string, unknown> = {}) {
 }
 
 type Json = Record<string, any>;
+
+// The repository's top two levels, as Hypertrial lists them for the scope picker.
+const tree = {
+  commit: head,
+  entries: [
+    { path: 'README.md', kind: 'file' },
+    { path: 'docs', kind: 'dir' },
+    { path: 'docs/guide.md', kind: 'file' },
+    { path: 'src', kind: 'dir' },
+    { path: 'src/queue.py', kind: 'file' },
+  ],
+};
 
 // Records of one published-style report: a finding that contradicts an obligation, a trace run that failed at its second step,
 // and a gap. Digests are 64 hex characters; each named role has its own fixed digest so the specs can refer to them.
@@ -71,7 +83,7 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
   records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: [digest('d')], reproduction: digest('d'), cited: [], critiques: [], depends: [digest('d')] });
   records.set(digest('f'), { ref: 'o2@1', label: 'unattempted', reason: 'No trace reaches this model yet.', depends: [] });
   records.set(reportDigest, {
-    audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), summary: 'Draft.',
+    audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), summary: bug ? 'One supported bug was found: the second entry comes back last.' : 'No supported bugs were found: each result holds within its coverage.',
     results: [
       { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [digest('d')] },
       { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', coverage: 'src/model.py', limits: 'Model only.', applicability: 'model', fresh: false, replay: [] },
@@ -86,13 +98,17 @@ export class FakeAudits {
   readonly audits = new Map<string, Json>();
   readonly casViews = new Map<string, Json>();
   readonly records = new Map<string, Json>();
+  readonly chats = new Map<string, Json[]>();
   readonly requests: { method: string; path: string; body?: Json }[] = [];
   needs: unknown[] = [];
   private created = 0;
   private issued = 0;
   // A decision token is single use and names the digest it was prepared for.
   private readonly tokens = new Map<string, { auditId: string; kind: string; digest: string; used: boolean }>();
-  constructor(private readonly page: Page) {}
+  constructor(private readonly page: Page) {
+    // The claim c1 as a record, so a chat link to it can find the claim in the specification.
+    this.records.set(digest('a'), { id: 'c1', text: 'Queue entries are ordered by arrival.' });
+  }
 
   // Serves every /api/v1 route the audit screens use. Requests are recorded for the spec to assert on.
   async install() {
@@ -130,11 +146,16 @@ export class FakeAudits {
     if (path === '/system') return reply(runningSystem);
     if (path === '/needs') return reply({ items: this.needs });
     if (path === `/projects/${project.id}/refs`) return reply(refs);
+    if (path === `/projects/${project.id}/tree`) return reply(tree);
     if (path === `/projects/${project.id}/audits`) {
       if (method === 'GET') return reply({ audits: [...this.audits.values()].filter(audit => audit.repo === project.path) });
       this.created += 1;
       const id = this.created === 1 ? auditId : `audit-e2e-${this.created}`;
-      const audit = detail({ id, revision: body?.revision, model: body?.model, budget: body?.budget, repo: project.path });
+      const prior = body?.priorAuditId ? this.audits.get(body.priorAuditId) : undefined;
+      const audit = detail({
+        id, revision: body?.revision, model: body?.model, budget: body?.budget, repo: project.path,
+        prior: prior ? { auditId: prior.id, revision: prior.revision, reportDigest: prior.report?.digest } : null,
+      });
       this.audits.set(id, audit);
       return reply(audit, 201);
     }
@@ -144,6 +165,18 @@ export class FakeAudits {
       const audit = this.audits.get(id);
       if (!audit) return reply({ error: 'Unknown audit' }, 404);
       if (!action && method === 'GET') return reply(audit);
+      if (action === 'chat') {
+        const turns = this.chats.get(id) ?? [];
+        if (method === 'GET') return reply({ turns });
+        if (audit.meter.running || audit.meter.spentDollars >= audit.budget.dollars) return reply({ error: 'Chat is refused while the audit runs' }, 409);
+        const cas = this.casViews.get(id)!;
+        const answer = body!.message.includes('propose')
+          ? { reply: 'Map the guide to the queue claim.', links: [], proposedEdits: { baseDigest: cas.digest, edits: [{ op: 'set_coverage', path: 'docs/guide.md', status: 'mapped', claimIds: ['c1'] }] } }
+          : { reply: 'Queue entries are ordered by arrival.', links: [{ digest: digest('a'), kind: 'claim', label: 'Claim c1' }, { digest: digest('e'), kind: 'finding', label: 'Finding f1' }] };
+        const assistant = { role: 'assistant', text: answer.reply, links: answer.links, ...('proposedEdits' in answer ? { proposedEdits: answer.proposedEdits } : {}) };
+        this.chats.set(id, [...turns, { role: 'human', text: body!.message, links: [] }, assistant]);
+        return reply(answer);
+      }
       if (action?.startsWith('records/') && method === 'GET') {
         const record = this.records.get(action.slice('records/'.length));
         return record ? reply(record) : reply({ error: 'Unknown record' }, 404);
@@ -178,11 +211,12 @@ export class FakeAudits {
         if (body?.digest !== head) return reply({ error: 'This specification changed. Reload it and review it again.' }, 409);
         const token = `token-${++this.issued}`;
         this.tokens.set(token, { auditId: id, kind: body!.kind, digest: head, used: false });
-        if (body?.kind === 'review.complete') return reply({ token, expiresAt: '2026-12-11T12:05:00+00:00', summary: { digest: head } });
+        const scope = { paths: [], note: '' };
+        if (body?.kind === 'review.complete') return reply({ token, expiresAt: '2026-12-11T12:05:00+00:00', summary: { digest: head, revision: audit.revision, scope, ...reportCounts(this.records.get(reportDigest)!, this.records) } });
         const cas = this.casViews.get(id)!;
         return reply({
           token, expiresAt: '2026-12-11T12:05:00+00:00',
-          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.length, coverage: countCoverage(cas) },
+          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.length, coverage: countCoverage(cas), revision: audit.revision, scope },
         });
       }
     }
@@ -210,7 +244,7 @@ export class FakeAudits {
   }
 
   private headDigest(audit: Json, kind: string | undefined): string | undefined {
-    if (kind === 'review.complete') return audit.report?.digest ?? audit.head.report ?? undefined;
+    if (kind === 'review.complete') return audit.report?.digest;
     return this.casViews.get(audit.id)?.digest;
   }
 
@@ -243,6 +277,18 @@ export class FakeAudits {
     audit.meter.running = null;
     audit.events = [...audit.events, { at: '2026-12-11T12:30:00Z', kind: 'cas.edit', record: cas.digest, note: `CAS version ${cas.version}` }];
   }
+}
+
+// The counts the completing-review dialog shows, read from the report's own records.
+function reportCounts(report: Json, records: Map<string, Json>) {
+  const results = report.results as Json[];
+  return {
+    supportedBugs: results.filter(row => row.result === 'bug').length,
+    establishedResults: results.filter(row => row.result === 'established').length,
+    modelResultsWithGaps: results.filter(row => row.result === 'model_result_with_gap').length,
+    gaps: (report.gaps as string[]).filter(digest => records.has(digest)).length,
+    stale: results.filter(row => !row.fresh).length,
+  };
 }
 
 function countCoverage(cas: Json) {

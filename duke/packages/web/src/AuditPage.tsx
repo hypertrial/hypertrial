@@ -5,6 +5,7 @@ import type { AuditBudget, AuditDetail, CasView, Snapshot } from '@hypertrial/co
 import { getAudit, getCas, RequestError, runAudit, setAuditBudget } from './api';
 import { useAuditActions } from './audit-actions';
 import { isEditedSpecification, isRunningStatus, money, parseBudget, statusLabels, statusSentence, type BudgetForm } from './audit-model';
+import AuditChat from './AuditChat';
 import AuditRunning from './AuditRunning';
 import CasReview from './CasReview';
 import ReportView from './ReportView';
@@ -39,6 +40,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
       {back}
       <h1>Audit</h1>
       <p className="audit-label"><code>{audit.revision.slice(0, 7)}</code> · {statusLabels[audit.status]}</p>
+      {audit.prior && <p className="audit-label">Based on the audit of <code>{audit.prior.revision.slice(0, 7)}</code></p>}
     </header>
     <div className="console-content">
       {audit.status === 'held' && <HeldView audit={audit} projectId={project.id} cas={cas.data}/>}
@@ -48,6 +50,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
       {specification && cas.data && <CasReview audit={audit} cas={cas.data} projectId={project.id} editable/>}
       {specification && !cas.data && <ErrorNotice error={cas.error}/>}
       {(audit.status === 'awaiting_review' || audit.status === 'published') && <ReportView audit={audit} projectId={project.id} published={audit.status === 'published'}/>}
+      {(specification || audit.status === 'awaiting_review' || audit.status === 'published') && <AuditChat audit={audit} projectId={project.id}/>}
     </div>
   </div>;
 }
@@ -81,7 +84,7 @@ function HeldView({ audit, projectId, cas }: { audit: AuditDetail; projectId: st
   const { run } = useAuditActions(audit.id, projectId);
   const [raising, setRaising] = useState(false);
   const [editing, setEditing] = useState(false);
-  const action = audit.holdAction ?? 'resume';
+  const action = audit.holdAction;
   return <section className="audit-section" aria-labelledby="state-title">
     <h2 id="state-title">Held</h2>
     <p className="audit-status">{statusSentence(audit)}</p>

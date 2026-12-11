@@ -7,8 +7,8 @@ const ready: ReadinessCheck[] = [
   { id: 'runner', label: 'Runner', status: 'ready', detail: 'Runner is running.' },
 ];
 const project: Project = { id: 'project-1', name: 'Waiting Queue', path: '/work/waiting-queue', branch: 'main', baseRevision: '1'.repeat(40), createdAt: '2026-12-11T12:00:00.000Z' };
-const audit = (id: string, status: AuditSummary['status'], holdReason: string | null = null, repo = project.path): AuditSummary => ({
-  id, repo, revision: '1'.repeat(40), status, holdReason, model: 'claude-haiku-5-5', created: '2026-12-11T12:00:00+00:00', spentDollars: 0,
+const audit = (id: string, status: AuditSummary['status'], holdReason: string | null = null, repo = project.path, holdAction: AuditSummary['holdAction'] = 'none'): AuditSummary => ({
+  id, repo, revision: '1'.repeat(40), status, holdReason, holdAction, model: 'claude-haiku-5-5', created: '2026-12-11T12:00:00+00:00', spentDollars: 0,
 });
 
 describe('deriveNeeds', () => {
@@ -36,7 +36,7 @@ describe('deriveNeeds', () => {
       audits: [
         audit('audit-a', 'awaiting_cas_approval'),
         audit('audit-b', 'awaiting_review'),
-        { ...audit('audit-c', 'held', 'This step is not built yet'), holdAction: 'edit_specification' },
+        audit('audit-c', 'held', 'This step is not built yet', project.path, 'edit_specification'),
         audit('audit-d', 'interrupted'),
       ],
     }).items;
@@ -59,7 +59,7 @@ describe('deriveNeeds', () => {
   });
   it('lists setup first, then audits in inbox order', () => {
     const readiness: ReadinessCheck[] = [{ id: 'claude', label: 'Claude API Key', status: 'missing', detail: 'No Claude API key: add one in Settings' }];
-    const items = deriveNeeds({ projects: [project], readiness, audits: [audit('audit-held', 'held', 'Dollar budget reached'), audit('audit-cas', 'awaiting_cas_approval')] }).items;
+    const items = deriveNeeds({ projects: [project], readiness, audits: [audit('audit-held', 'held', 'Dollar budget reached', project.path, 'resume'), audit('audit-cas', 'awaiting_cas_approval')] }).items;
     expect(items.map(item => item.kind)).toEqual(['setup', 'approve-cas', 'audit-held']);
     // Without a holdAction from Hypertrial the held item is resumable, whatever its reason says.
     expect(items[2].detail).toBe('The audit stopped before it finished. Resume it to continue.');

@@ -1,4 +1,4 @@
-import type { AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditSummary, CasEditInput, CasView, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, RepoRefs, Snapshot } from '@hypertrial/contracts';
+import type { AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
 let csrf = '';
 let pendingNonce: string | null = null;
 // The launch nonce is single use: it is posted once and then dropped.
@@ -29,6 +29,7 @@ export const patch = <T = unknown>(path: string, body: unknown) => request<T>(pa
 // Ids and digests are path segments, so each one is encoded before it joins a route.
 const segment = encodeURIComponent;
 export const getRepoRefs = (projectId: string) => request<RepoRefs>(`/projects/${segment(projectId)}/refs`);
+export const getRepoTree = (projectId: string, revision: string) => request<RepoTree>(`/projects/${segment(projectId)}/tree?${new URLSearchParams({ revision })}`);
 export const listProjectAudits = (projectId: string) => request<{ audits: AuditSummary[] }>(`/projects/${segment(projectId)}/audits`);
 export const createAudit = (projectId: string, input: CreateAuditInput) => post<AuditSummary>(`/projects/${segment(projectId)}/audits`, input);
 export const getAudit = (auditId: string) => request<AuditDetail>(`/audits/${segment(auditId)}`);
@@ -41,6 +42,8 @@ export const getCas = (auditId: string, digest?: string) => request<CasView>(`/a
 export const editCas = (auditId: string, input: CasEditInput) => post<CasView>(`/audits/${segment(auditId)}/cas/edits`, input);
 export const prepareDecision = (auditId: string, input: PrepareDecisionInput) => post<DecisionPrepared>(`/audits/${segment(auditId)}/decisions`, input);
 export const commitDecision = (input: CommitDecisionInput) => post<AuditSummary>('/decisions/commit', input);
+export const getChat = (auditId: string) => request<{ turns: ChatTurn[] }>(`/audits/${segment(auditId)}/chat`);
+export const sendChat = (auditId: string, message: string) => post<ChatSent>(`/audits/${segment(auditId)}/chat`, { message });
 
 // The server sends audit progress as a named event on the stream the app already holds open.
 export const auditEventName = 'audit';

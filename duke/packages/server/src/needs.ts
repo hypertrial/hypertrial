@@ -14,8 +14,7 @@ const kindOrder: NeedKind[] = ['setup', 'approve-cas', 'review-report', 'audit-h
 const auditNeeds: Partial<Record<AuditStatus, { kind: NeedKind; detail: (audit: AuditSummary) => string; action: string }>> = {
   awaiting_cas_approval: { kind: 'approve-cas', detail: () => 'The specification is ready for your approval.', action: 'Review Specification' },
   awaiting_review: { kind: 'review-report', detail: () => 'The draft report is ready for your review.', action: 'Review Report' },
-  // Without a hold action from Hypertrial, a held audit is treated as resumable.
-  held: { kind: 'audit-held', detail: audit => auditHoldSentences[audit.holdAction ?? 'resume'], action: 'View Audit' },
+  held: { kind: 'audit-held', detail: audit => auditHoldSentences[audit.holdAction], action: 'View Audit' },
   interrupted: { kind: 'audit-interrupted', detail: () => 'The audit was interrupted. Resume it to continue.', action: 'Resume Audit' },
 };
 

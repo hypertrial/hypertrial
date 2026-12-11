@@ -1,5 +1,5 @@
-import { useMutation } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
+import { useMutation } from '@tanstack/react-query';
 import type { AuditDetail, DecisionPrepared } from '@hypertrial/contracts';
 import { commitDecision, prepareDecision, RequestError, runAudit } from './api';
 import { useAuditActions } from './audit-actions';
@@ -45,7 +45,7 @@ export default function DecisionDialog({ kind, audit, projectId, digest, close, 
   };
   const summary = prepared?.summary;
   const cas = summary && 'version' in summary ? summary : undefined;
-  const scope = audit.scope ? (audit.scope.paths.length ? audit.scope.paths.join(', ') : 'Whole repository') : undefined;
+  const review = summary && 'supportedBugs' in summary ? summary : undefined;
   return <Dialog title={kind === 'cas.approval' ? 'Approve Specification' : 'Complete Review'} close={close} locked={commit.isPending || prepare.isPending}>
     {!summary && <p className="dialog-copy" role="status">Preparing…</p>}
     {summary && <>
@@ -58,9 +58,16 @@ export default function DecisionDialog({ kind, audit, projectId, digest, close, 
           <div><dt>Held Items</dt><dd>{cas.heldItems}</dd></div>
           <div><dt>Coverage</dt><dd>{cas.coverage.mapped} mapped · {cas.coverage.unresolved} unresolved · {cas.coverage.outOfScope} out of scope</dd></div>
         </>}
-        {!cas && <div><dt>Report Fingerprint</dt><dd className="fingerprint"><code>{summary.digest}</code></dd></div>}
-        <div><dt>Revision</dt><dd><code>{audit.revision.slice(0, 7)}</code></dd></div>
-        {scope && <div><dt>Scope</dt><dd>{scope}</dd></div>}
+        {review && <>
+          <div><dt>Report Fingerprint</dt><dd className="fingerprint"><code>{review.digest}</code></dd></div>
+          <div><dt>Supported Bugs</dt><dd>{review.supportedBugs}</dd></div>
+          <div><dt>Established Results</dt><dd>{review.establishedResults}</dd></div>
+          <div><dt>Model Results with Gaps</dt><dd>{review.modelResultsWithGaps}</dd></div>
+          <div><dt>Gaps</dt><dd>{review.gaps}</dd></div>
+          <div><dt>Out of Date</dt><dd>{review.stale}</dd></div>
+        </>}
+        <div><dt>Revision</dt><dd><code>{summary.revision.slice(0, 7)}</code></dd></div>
+        <div><dt>Scope</dt><dd>{summary.scope.paths.length ? summary.scope.paths.join(', ') : 'Whole repository'}</dd></div>
       </dl>
     </>}
     <div className="dialog-actions">

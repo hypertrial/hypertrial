@@ -64,8 +64,7 @@ const auditSummarySchema = z.object({
   revision: commitIdSchema,
   status: auditStatusSchema,
   holdReason: z.string().min(1).nullable(),
-  // Absent until Hypertrial names the action; Duke then treats a held audit as resumable.
-  holdAction: z.enum(auditHoldActions).optional(),
+  holdAction: z.enum(auditHoldActions),
   model: z.string().min(1),
   created: z.string().min(1),
   spentDollars: z.number().nonnegative(),
@@ -82,10 +81,10 @@ const meterWireSchema = z.object({
 const auditEventSchema = z.object({ at: z.string().min(1), kind: z.string().min(1), record: z.union([sha256Schema, z.literal('')]), note: z.string() }).strict();
 const auditDetailSchema = auditSummarySchema.extend({
   head: z.object({ audit: sha256Schema, cas: sha256Schema.nullable(), fas: sha256Schema.nullable(), report: sha256Schema.nullable(), approvedCas: sha256Schema.nullable() }).strict(),
-  // Optional until Hypertrial returns it. The scope is the paths the audit covers; an empty list is the whole repository.
-  scope: z.object({ paths: z.array(z.string().min(1)), note: z.string() }).strict().optional(),
-  // Optional until Hypertrial returns it; htmlPath is set once the published report is exported.
-  report: z.object({ digest: sha256Schema, state: z.enum(['draft', 'published']), htmlPath: z.string().min(1).optional() }).strict().nullable().optional(),
+  // htmlPath is set once the published report is exported.
+  report: z.object({ digest: sha256Schema, state: z.enum(['draft', 'published']), htmlPath: z.string().min(1).optional() }).strict().nullable(),
+  // The audit this one re-audits: its revision, and its report when it has one.
+  prior: z.object({ auditId: z.string().min(1), revision: commitIdSchema, reportDigest: sha256Schema.optional() }).strict().nullable(),
   budget: budgetWireSchema,
   meter: meterWireSchema,
   events: z.array(auditEventSchema),
@@ -114,23 +113,53 @@ const casViewSchema = z.object({
   qualification: z.object({ status: z.enum(['unqualified', 'qualified', 'rejected']), notes: z.string() }).strict(),
   claims: z.array(casClaimSchema),
   coverage: z.record(z.string(), z.object({ status: z.enum(['mapped', 'unresolved', 'out_of_scope']), claimIds: z.array(z.string()) }).strict()),
-  held: z.array(z.object({ question: z.string().min(1), affectedClaimIds: z.array(z.string()), resolution: z.string().min(1).nullable() }).strict()),
+  held: z.array(z.object({ question: z.string().min(1), affectedClaimIds: z.array(z.string()), resolution: z.string().min(1).nullable(), assumptions: z.array(z.string()) }).strict()),
   merges: z.record(z.string(), z.array(z.string())),
 }).strict();
+const scopeWireSchema = z.object({ paths: z.array(z.string().min(1)), note: z.string() }).strict();
 const casDecisionSummarySchema = z.object({
   version: z.number().int().positive(),
   digest: sha256Schema,
   claims: z.number().int().nonnegative(),
   heldItems: z.number().int().nonnegative(),
   coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
+  revision: commitIdSchema,
+  scope: scopeWireSchema,
 }).strict();
-// A report decision names only the digest of the report it completes.
-const reportDecisionSummarySchema = z.object({ digest: sha256Schema }).strict();
+// What completing review records: the report's digest and what it says, with the counts the reviewer sees.
+const reviewDecisionSummarySchema = z.object({
+  digest: sha256Schema,
+  revision: commitIdSchema,
+  scope: scopeWireSchema,
+  supportedBugs: z.number().int().nonnegative(),
+  establishedResults: z.number().int().nonnegative(),
+  modelResultsWithGaps: z.number().int().nonnegative(),
+  gaps: z.number().int().nonnegative(),
+  stale: z.number().int().nonnegative(),
+}).strict();
 const decisionPreparedSchema = z.object({
   token: z.string().min(1),
   expiresAt: z.string().min(1),
-  summary: z.union([casDecisionSummarySchema, reportDecisionSummarySchema]),
+  summary: z.union([casDecisionSummarySchema, reviewDecisionSummarySchema]),
 }).strict();
+
+// The scope picker's entries: the top two levels of a revision's tree.
+const repoTreeSchema = z.object({
+  commit: commitIdSchema,
+  entries: z.array(z.object({ path: z.string().min(1), kind: z.enum(['file', 'dir']) }).strict()),
+}).strict();
+// Chat: a reply's links name stored records, and its proposed edits are against the head CAS they were made for.
+const chatLinkSchema = z.object({ digest: sha256Schema, kind: z.string().min(1), label: z.string().min(1) }).strict();
+const chatProposalSchema = z.object({ baseDigest: sha256Schema, edits: z.array(z.record(z.string(), z.unknown())).min(1) }).strict();
+const chatSentSchema = z.object({ reply: z.string(), links: z.array(chatLinkSchema), proposedEdits: chatProposalSchema.optional() }).strict();
+const chatHistorySchema = z.object({
+  turns: z.array(z.object({ role: z.enum(['human', 'assistant']), text: z.string(), links: z.array(chatLinkSchema), proposedEdits: chatProposalSchema.optional() }).strict()),
+}).strict();
+export const chatMessageSchema = z.object({ message: z.string().min(1).max(4000) }).strict();
+export const treeQuerySchema = z.object({ revision: z.string().min(1).max(256) }).strict();
+export type ChatTurn = z.infer<typeof chatHistorySchema>['turns'][number];
+export type ChatSent = z.infer<typeof chatSentSchema>;
+export type RepoTree = z.infer<typeof repoTreeSchema>;
 
 // Audit requests. Duke checks shape and bounds at the edge; Hypertrial validates the rest.
 export const digestSchema = sha256Schema;
@@ -173,6 +202,9 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'audit.create' || method === 'audit.setBudget') return auditSummarySchema.parse(value);
   if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema) }).strict().parse(value);
   if (method === 'audit.get') return auditDetailSchema.parse(value);
+  if (method === 'repo.tree') return repoTreeSchema.parse(value);
+  if (method === 'chat.send') return chatSentSchema.parse(value);
+  if (method === 'chat.history') return chatHistorySchema.parse(value);
   if (method === 'cas.get' || method === 'cas.edit') return casViewSchema.parse(value);
   if (method === 'decision.prepare') return decisionPreparedSchema.parse(value);
   if (method === 'decision.commit') return auditSummarySchema.parse(value);

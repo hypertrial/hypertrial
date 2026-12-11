@@ -158,6 +158,11 @@ export class DukeService {
     this.changed(); return audit;
   }
   audit(auditId: string) { return this.bridge.call('audit.get', { auditId }) as Promise<AuditDetail>; }
+  // The top two levels of the revision's tree, for the scope picker.
+  tree(projectId: string, revision: string) { return this.bridge.call('repo.tree', { repo: this.project(projectId).path, revision }); }
+  // Questions about the audit. Hypertrial refuses one while a run is live or the budget is used up, with a conflict.
+  chat(auditId: string, message: string) { return this.bridge.call('chat.send', { auditId, message }); }
+  chatHistory(auditId: string) { return this.bridge.call('chat.history', { auditId }); }
   // The reservation is taken before the first await, so a second request in the meantime is refused too.
   async runAudit(auditId: string) {
     if (this.auditRun) throw auditBusy();

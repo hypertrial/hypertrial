@@ -63,6 +63,7 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
         <p>{item.question}</p>
         <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
         {item.resolution && <p className="claim-meta">Resolved: {item.resolution}</p>}
+        {item.resolution && item.assumptions.length > 0 && <p className="claim-meta">Assumes: {item.assumptions.join('; ')}</p>}
         {editable && !item.resolution && <button className="button secondary" aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
       </div>)}
     </div>}
@@ -72,7 +73,7 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
     </div>
     {rows.length === 0 && <p className="page-description">The specification has no claims.</p>}
     <ol className="claim-tree">
-      {rows.map(({ claim, depth }) => <li className="claim" key={claim.id} style={{ paddingInlineStart: depth * 22 }}>
+      {rows.map(({ claim, depth }) => <li className="claim" id={`claim-${claim.id}`} key={claim.id} style={{ paddingInlineStart: depth * 22 }}>
         <div className="claim-head"><code>{claim.id}</code><span className={`kind kind-${claim.kind}`}>{claim.kind}</span></div>
         <p>{claim.text}</p>
         {claim.sources.length > 0 && <p className="claim-meta">Sources: {claim.sources.map(source => source.lines ? `${source.path}:${source.lines[0]}-${source.lines[1]}` : source.path).join(', ')}</p>}

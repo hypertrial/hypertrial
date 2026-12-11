@@ -54,6 +54,7 @@ export interface ResultLine { obligation: string; statement: string; fresh: bool
 export interface BugLine { id: string; obligation: string; finding: string; runs: string[] }
 export interface GapLine { ref: string; label: GapRecord['label']; reason: string; outOfDate: boolean }
 export interface ReportView {
+  summary: string;
   bugs: BugLine[];
   established: ResultLine[];
   modelGaps: ResultLine[];
@@ -74,6 +75,7 @@ export function buildReportView(report: ReportRecord, data: { obligations: Recor
   const stale = new Set(report.results.filter(row => !row.fresh).map(row => row.obligation));
   const line = (row: ResultRecord): ResultLine => ({ obligation: row.obligation, statement: statement(row.obligation), fresh: row.fresh, limits: row.limits });
   return {
+    summary: report.summary,
     bugs: data.findings
       .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated')
       .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),

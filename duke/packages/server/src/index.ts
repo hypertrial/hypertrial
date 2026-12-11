@@ -3,7 +3,7 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { auditIdSchema, budgetWireSchema, casEditSchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
+import { auditIdSchema, budgetWireSchema, casEditSchema, chatMessageSchema, treeQuerySchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
 import { CoreError, CoreNotSent } from './bridge.js';
 import { Sessions, secretEqual } from './auth.js';
@@ -97,6 +97,7 @@ export function createApp(config: Config) {
  const digestParam=(c:Context)=>{const digest=c.req.param('digest'); if(!digestSchema.safeParse(digest).success) throw new ServiceError('Provide a digest of 64 lowercase hex characters.'); return digest as string;};
  app.get('/api/v1/projects/:id/refs',async c=>c.json(await service.refs(c.req.param('id'))));
  app.get('/api/v1/projects/:id/audits',async c=>c.json(await service.projectAudits(c.req.param('id'))));
+ app.get('/api/v1/projects/:id/tree',async c=>c.json(await service.tree(c.req.param('id'),check<{revision:string}>(treeQuerySchema,c.req.query()).revision)));
  app.post('/api/v1/projects/:id/audits',async c=>c.json(await service.createAudit(c.req.param('id'),await body<CreateAuditInput>(c,createAuditSchema)),201));
  app.get('/api/v1/audits/:auditId',async c=>c.json(await service.audit(auditParam(c))));
  app.post('/api/v1/audits/:auditId/run',async c=>c.json(await service.runAudit(auditParam(c)),202));
@@ -107,6 +108,8 @@ export function createApp(config: Config) {
  app.get('/api/v1/audits/:auditId/cas',async c=>c.json(await service.cas(auditParam(c),check<{digest?:string}>(casQuerySchema,c.req.query()).digest)));
  app.post('/api/v1/audits/:auditId/cas/edits',async c=>c.json(await service.editCas(auditParam(c),await body<CasEditInput>(c,casEditSchema))));
  app.post('/api/v1/audits/:auditId/decisions',async c=>c.json(await service.prepareDecision(auditParam(c),await body<PrepareDecisionInput>(c,prepareDecisionSchema))));
+ app.post('/api/v1/audits/:auditId/chat',async c=>c.json(await service.chat(auditParam(c),(await body<{message:string}>(c,chatMessageSchema)).message)));
+ app.get('/api/v1/audits/:auditId/chat',async c=>c.json(await service.chatHistory(auditParam(c))));
  app.post('/api/v1/decisions/commit',async c=>c.json(await service.commitDecision(await body<CommitDecisionInput>(c,commitDecisionSchema))));
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=fileURLToPath(new URL('../../web/dist',import.meta.url));

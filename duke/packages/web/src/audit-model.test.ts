@@ -1,6 +1,6 @@
 import type { CasView } from '@hypertrial/contracts';
 import { describe, expect, it } from 'vitest';
-import { canApprove, claimRows, coverageEdit, coverageGroups, descendantIds, editFailure, eventSentence, isEditedSpecification, nextClaimId, parseBudget, parseScope, parseSources, removeClaimEdit, resolveHeldEdit, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
+import { canApprove, claimRows, coverageEdit, coverageGroups, descendantIds, editFailure, editSentence, eventSentence, isEditedSpecification, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
   id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [],
@@ -8,15 +8,16 @@ const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): 
 
 describe('statusSentence', () => {
   it('says one plain sentence for each state, and the hold sentence for the hold action', () => {
-    expect(statusSentence({ status: 'awaiting_cas_approval' })).toBe('The specification is ready for your approval.');
-    expect(statusSentence({ status: 'awaiting_review' })).toBe('The draft report is ready for your review.');
-    expect(statusSentence({ status: 'published' })).toBe('This report is published.');
-    expect(statusSentence({ status: 'interrupted' })).toBe('The audit was interrupted. Resume it to continue.');
+    expect(statusSentence({ status: 'awaiting_cas_approval', holdAction: 'none' })).toBe('The specification is ready for your approval.');
+    expect(statusSentence({ status: 'awaiting_review', holdAction: 'none' })).toBe('The draft report is ready for your review.');
+    expect(statusSentence({ status: 'published', holdAction: 'none' })).toBe('This report is published.');
+    expect(statusSentence({ status: 'interrupted', holdAction: 'none' })).toBe('The audit was interrupted. Resume it to continue.');
     expect(statusSentence({ status: 'held', holdAction: 'raise_budget' })).toBe('The audit reached a limit in its budget. Raise the budget to continue.');
     expect(statusSentence({ status: 'held', holdAction: 'edit_specification' })).toBe('The audit needs a change to the specification before it can continue. Edit the specification.');
   });
-  it('resumes a hold that carries no action, since Hypertrial has not named one', () => {
-    expect(statusSentence({ status: 'held' })).toBe('The audit stopped before it finished. Resume it to continue.');
+  it('resumes a hold that needs only a resume, and says the plain sentence when no action is offered', () => {
+    expect(statusSentence({ status: 'held', holdAction: 'resume' })).toBe('The audit stopped before it finished. Resume it to continue.');
+    expect(statusSentence({ status: 'held', holdAction: 'none' })).toBe('The audit is on hold.');
   });
   it('labels each status in title case, for headings', () => {
     expect(statusLabels.drafting_cas).toBe('Drafting Specification');
@@ -98,11 +99,6 @@ describe('edit construction', () => {
     expect(parseSources('../secret.py').error).toMatch(/inside the repository/);
     expect(parseSources('/etc/passwd').error).toMatch(/inside the repository/);
   });
-  it('parses a scope of path prefixes, where empty is the whole repository', () => {
-    expect(parseScope('')).toEqual({ paths: [] });
-    expect(parseScope('src/\nsrc\n tests/unit ')).toEqual({ paths: ['src', 'tests/unit'] });
-    expect(parseScope('src/../etc').error).toMatch(/inside the repository/);
-  });
 });
 
 describe('approval', () => {
@@ -136,5 +132,14 @@ describe('parseBudget', () => {
     expect(parseBudget({ ...form, dollars: '5' }, 5).error).toMatch(/above the \$5\.00 already spent/);
     expect(parseBudget({ ...form, sclRounds: '1.5' }).error).toMatch(/whole number/);
     expect(parseBudget({ ...form, wallClockSeconds: '0' }).error).toMatch(/time limit/);
+  });
+});
+
+describe('editSentence', () => {
+  it('says each proposed edit in plain words', () => {
+    expect(editSentence({ op: 'add_claim', claim: { id: 'c3', text: 'Items are kept.' } })).toBe('Add claim c3: Items are kept.');
+    expect(editSentence({ op: 'remove_claim', id: 'c2', mergedInto: [] })).toBe('Remove claim c2');
+    expect(editSentence({ op: 'set_coverage', path: 'src/queue.py', status: 'mapped', claimIds: ['c1'] })).toBe('Set the coverage of src/queue.py to mapped');
+    expect(editSentence({ op: 'resolve_held', index: 0, resolution: 'Yes.' })).toBe('Resolve held item 1: Yes.');
   });
 });

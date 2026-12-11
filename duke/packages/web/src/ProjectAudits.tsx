@@ -4,6 +4,9 @@ import { listProjectAudits } from './api';
 import { formatDate, money, statusLabels, statusSentence } from './audit-model';
 import { ErrorNotice } from './ui';
 
+// Once a specification is approved, a new revision of the repository can be audited from it.
+const approvedStatuses: string[] = ['deriving_fas', 'verifying', 'awaiting_review', 'published'];
+
 // The Audit section of a project: its audits, newest first as Hypertrial lists them, and the way to start one.
 export default function ProjectAudits({ projectId }: { projectId: string }) {
   const audits = useQuery({ queryKey: ['audits', projectId], queryFn: () => listProjectAudits(projectId) });
@@ -21,6 +24,7 @@ export default function ProjectAudits({ projectId }: { projectId: string }) {
         <h3><Link to={`${base}/audits/${encodeURIComponent(audit.id)}`}><code>{audit.revision.slice(0, 7)}</code></Link> <span className="audit-label">{statusLabels[audit.status]}</span></h3>
         <p>{statusSentence(audit)}</p>
         <small>{money(audit.spentDollars)} spent · Created {formatDate(audit.created)}</small>
+        {approvedStatuses.includes(audit.status) && <Link className="button secondary" to={`${base}/audits/new?prior=${encodeURIComponent(audit.id)}`}>Audit a New Revision</Link>}
       </li>)}
     </ul>}
   </section>;

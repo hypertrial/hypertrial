@@ -379,4 +379,54 @@ describe('audit routes', () => {
       expect(s.call).not.toHaveBeenCalledWith('audit.list', expect.anything());
     } finally { s.server.close(); }
   });
+
+  it('gives the top two levels of the project repository at a revision, for the scope picker', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      s.handlers['repo.tree'] = () => examples.repoTree;
+      const response = await s.get(`/api/v1/projects/${project.id}/tree?revision=${revision}`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(examples.repoTree);
+      expect(s.call).toHaveBeenCalledWith('repo.tree', { repo: project.path, revision });
+      expect((await s.get(`/api/v1/projects/${project.id}/tree`)).status).toBe(400);
+    } finally { s.server.close(); }
+  });
+
+  it('passes a re-audit its prior audit, so the new audit starts from the last approved specification', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      s.handlers['audit.create'] = params => ({ ...examples.auditCreated, prior: params.priorAuditId });
+      const created = await s.send('POST', `/api/v1/projects/${project.id}/audits`, { revision, scope: { paths: [], note: '' }, model: 'claude-haiku-5-5', priorAuditId: 'audit-1a2b3c4d5e6f7081' });
+      expect(created.status).toBe(201);
+      expect(s.call).toHaveBeenCalledWith('audit.create', expect.objectContaining({ priorAuditId: 'audit-1a2b3c4d5e6f7081' }));
+    } finally { s.server.close(); }
+  });
+
+  it('sends a chat message to the audit, reads its history, and refuses a message over 4000 characters without asking Hypertrial', async () => {
+    const s = await signIn();
+    try {
+      s.handlers['chat.send'] = params => ({ ...examples.chatSent, echoed: params.message });
+      s.handlers['chat.history'] = () => examples.chatHistory;
+      const sent = await s.send('POST', `/api/v1/audits/${auditId}/chat`, { message: 'Is the report clean?' });
+      expect(sent.status).toBe(200);
+      expect(s.call).toHaveBeenCalledWith('chat.send', { auditId, message: 'Is the report clean?' });
+      expect(await (await s.get(`/api/v1/audits/${auditId}/chat`)).json()).toEqual(examples.chatHistory);
+      s.call.mockClear();
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/chat`, { message: 'x'.repeat(4001) })).status).toBe(400);
+      expect(s.call).not.toHaveBeenCalledWith('chat.send', expect.anything());
+    } finally { s.server.close(); }
+  });
+
+  it('answers a chat refused by Hypertrial as a conflict, with its plain reason', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.handlers['chat.send'] = () => { throw new CoreError("The audit's dollar budget is used up; raise the budget to ask a question", 'conflict'); };
+      const refused = await s.send('POST', `/api/v1/audits/${auditId}/chat`, { message: 'Hello?' });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ error: "The audit's dollar budget is used up; raise the budget to ask a question" });
+    } finally { s.server.close(); }
+  });
 });

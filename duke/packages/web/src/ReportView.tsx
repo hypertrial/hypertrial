@@ -33,7 +33,7 @@ const outcomeLabels: Record<RunRecord['outcome'], string> = { passed: 'Passed', 
 
 // The report: a draft to review, or the published one, read-only. Completing review is the one action, in two steps.
 export default function ReportView({ audit, projectId, published }: { audit: AuditDetail; projectId: string; published: boolean }) {
-  const digest = audit.report?.digest ?? audit.head.report;
+  const digest = audit.report?.digest;
   const report = useQuery({ queryKey: ['report', audit.id, digest], queryFn: () => loadReport(audit.id, digest!), enabled: !!digest });
   const [completing, setCompleting] = useState(false);
   const [notice, setNotice] = useState<string>();
@@ -42,6 +42,7 @@ export default function ReportView({ audit, projectId, published }: { audit: Aud
   return <section className="audit-section" aria-labelledby="report-title">
     <h2 id="report-title">Report</h2>
     <p className="audit-status">{statusSentence(audit)}</p>
+    {view && <p className="page-description">{view.summary}</p>}
     {published && <dl className="review-scope">
       <div><dt>Report Fingerprint</dt><dd className="fingerprint"><code>{digest}</code></dd></div>
       {audit.report?.htmlPath && <div><dt>Exported HTML</dt><dd><code>{audit.report.htmlPath}</code></dd></div>}
