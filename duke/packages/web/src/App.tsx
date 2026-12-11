@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useNavigate } from 'react-router-dom';
 import { ChevronRight, FolderGit2, Inbox as InboxIcon, Plus, Settings as SettingsIcon } from 'lucide-react';
-import type { NeedsList, Project, Settings } from '@hypertrial/contracts';
+import type { NeedsList, Project, Settings, SystemStatus } from '@hypertrial/contracts';
 import { bootstrap, getState, onAuditEvent, patch, post, request, RequestError } from './api';
 import AuditPage from './AuditPage';
 import AuditSetup from './AuditSetup';
@@ -23,6 +23,8 @@ export default function App() {
  useEffect(connect, [connect]);
  const state = useQuery({ queryKey: ['state'], enabled: session, refetchInterval: connected ? 15000 : 10000, queryFn: ({ signal }) => getState(signal) });
  const needs = useQuery({ queryKey: ['needs'], enabled: session, refetchInterval: connected ? 15000 : 10000, queryFn: () => request<NeedsList>('/needs') });
+ // The sidebar shows the Hypertrial version; Settings reads the same query.
+ const system = useQuery({ queryKey: ['system'], enabled: session, queryFn: () => request<SystemStatus>('/system'), retry: false });
  // The stream names a new revision; every query on screen refetches what it shows.
  useEffect(() => {
   if (!session) return;
@@ -48,7 +50,7 @@ export default function App() {
   <aside className="sidebar">
    <div className="brand">
     <div className="brand-wordmark"><span aria-hidden="true">{'{'}</span> Hypertrial<span aria-hidden="true">{'}'}</span></div>
-    <span className="brand-product">Duke <small>v0.1</small></span>
+    <span className="brand-product">Duke {system.data && <small>v{system.data.core.version}</small>}</span>
    </div>
    <nav className="main-nav" aria-label="Workspace">
     <NavLink to="/" end><InboxIcon size={17}/> Needs You{needsItems.length > 0 && <span className="count">{needsItems.length}</span>}</NavLink>

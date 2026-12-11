@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { defaultAuditBudget, validateBridgeResult, type ApiKeyStatus, type AuditBudget, type AuditDetail, type AuditStatus, type AuditEvent, type AuditSummary, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type NeedsList, type OperationReceipt, type PrepareDecisionInput, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
+import { defaultAuditBudget, validateBridgeResult, type ApiKeyStatus, type AuditBudget, type AuditDetail, type AuditStatus, type AuditEvent, type AuditSummary, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type NeedsList, type OperationReceipt, type PrepareDecisionInput, type ProofTemplate, type ProofToolStatus, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
 import { CoreBridge, CoreError, CoreNotSent } from './bridge.js';
 import { inspectRepository, RepositoryError } from './git.js';
 import { deriveNeeds } from './needs.js';
@@ -10,6 +10,13 @@ import { deriveNeeds } from './needs.js';
 const now = () => new Date().toISOString();
 const runnerReadiness: Record<RunnerStatus['state'], ReadinessCheck['status']> = { running: 'ready', stopped: 'missing', missing: 'missing', drift: 'error', error: 'error' };
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
+// A proof tool's checker image is a setup item until it is built; its Settings row builds it.
+const proofImageCheck = (name: string, tool?: ProofToolStatus): ReadinessCheck => {
+  const id = `${name.toLowerCase()}-image`, label = `${name} Image`;
+  if (!tool) return { id, label, status: 'unknown', detail: `${name} image status is unavailable.` };
+  if (tool.imageId) return { id, label, status: 'ready', detail: `${name} image is built.`, next: tool.next };
+  return { id, label, status: 'missing', detail: tool.detail ?? `The ${name} image is not built. Build it in Settings.`, next: tool.next };
+};
 const auditBusy = () => new ServiceError('Another audit is already running. Wait for it to finish.', 409);
 // Failed reads are retried this many times, then tracking ends, so a run Hypertrial no longer answers does not hold the reservation forever.
 const MAX_FOLLOW_FAILURES = 10;
@@ -75,12 +82,14 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
+  async startRunner(recreate: boolean) { return this.startOperation('runner.start', { recreate }); }
+  async buildImage(template: ProofTemplate) { return this.startOperation('runner.image.build', { template }); }
   // Hypertrial refuses a second runner operation and names the one in progress, so Duke attaches to it.
-  async startRunner(recreate: boolean) {
+  private async startOperation(method: 'runner.start' | 'runner.image.build', params: Record<string, unknown>) {
     const operationId = randomUUID();
     this.systemCache = undefined;
     try {
-      const started = validateBridgeResult('runner.start', await this.bridge.call('runner.start', { operationId, recreate }));
+      const started = validateBridgeResult(method, await this.bridge.call(method, { ...params, operationId }));
       if (started.operationId !== operationId) throw new Error('Operation identity changed.');
       this.followOperation(operationId); return started;
     } catch (error) {
@@ -111,6 +120,7 @@ export class DukeService {
       receipt = validateBridgeResult('operation.get', raw) as OperationReceipt;
       // A completed runner.start carries the runner status, the shape runner.stop returns.
       if (receipt.kind === 'runner.start' && receipt.status === 'completed') receipt.result = validateBridgeResult('runner.stop', receipt.result);
+      if (receipt.kind === 'runner.image.build' && receipt.status === 'completed') receipt.result = validateBridgeResult('image.build', receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
       return { operationId, kind, status: 'incomplete', error: `Hypertrial returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
@@ -118,10 +128,10 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Duke starts only runner.start, so only its receipts are answered.
+  // Duke starts only runner.start and runner.image.build, so only their receipts are answered.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
-    if (receipt.kind !== 'runner.start') throw new ServiceError('Operation not found.', 404);
+    if (receipt.kind !== 'runner.start' && receipt.kind !== 'runner.image.build') throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.
@@ -259,7 +269,7 @@ export class DukeService {
     const claude: ReadinessCheck = status
       ? { id: 'claude', label: 'Claude API Key', status: status.claude.ready ? 'ready' : 'missing', detail: status.claude.detail }
       : { id: 'claude', label: 'Claude API Key', status: 'unknown', detail: 'Claude API key status is unavailable.' };
-    return [{ id: 'core', label: 'Hypertrial Connection', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner, claude];
+    return [{ id: 'core', label: 'Hypertrial Connection', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner, claude, proofImageCheck('Lean', status?.lean), proofImageCheck('Z3', status?.z3)];
   }
   // Initializes the bridge; a failure is the Hypertrial check's detail, not an error.
   private async coreBridge(): Promise<{ ready: boolean; detail: string }> {

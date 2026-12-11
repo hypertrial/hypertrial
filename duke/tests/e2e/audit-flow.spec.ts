@@ -29,7 +29,7 @@ test('Start Audit from the project page starts a run, then the specification wai
   await page.getByRole('link', { name: 'Start Audit', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Start Audit', exact: true })).toBeVisible();
   await expect(page.getByLabel('Whole Repository')).toBeChecked();
-  await page.getByLabel('src/', { exact: true }).check();
+  await page.getByRole('checkbox', { name: 'src', exact: true }).check();
   await expect(page.getByLabel('Whole Repository')).not.toBeChecked();
   await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
@@ -274,7 +274,12 @@ test('the scope picker opens a directory to pick one of its entries, and the aud
   await fake.install();
   await page.goto(`/projects/${project.id}/audits/new`);
   await page.getByRole('button', { name: 'Expand src', exact: true }).click();
-  await page.getByLabel('queue.py', { exact: true }).check();
+  await page.getByRole('checkbox', { name: 'src/queue.py', exact: true }).check();
+  // The checkboxes line up: Whole Repository and a top-level row share a left edge, and a checkbox is not stretched to the field width.
+  const whole = await page.getByRole('checkbox', { name: 'Whole Repository', exact: true }).boundingBox();
+  const src = await page.getByRole('checkbox', { name: 'src', exact: true }).boundingBox();
+  expect(Math.abs(whole!.x - src!.x)).toBeLessThan(1);
+  expect(whole!.width).toBeLessThan(40);
   await page.getByLabel('Note').fill('Queue only.');
   await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));

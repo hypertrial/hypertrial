@@ -3,8 +3,9 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { auditIdSchema, budgetWireSchema, casEditSchema, chatMessageSchema, treeQuerySchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
+import { auditIdSchema, budgetWireSchema, imageBuildSchema, casEditSchema, chatMessageSchema, treeQuerySchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
+import type { ProofTemplate } from '@hypertrial/contracts';
 import { CoreError, CoreNotSent } from './bridge.js';
 import { Sessions, secretEqual } from './auth.js';
 // The cookie's Max-Age matches the 12 h idle window in auth.ts.
@@ -88,6 +89,7 @@ export function createApp(config: Config) {
  app.get('/api/v1/system',async c=>c.json(await service.system()));
  app.post('/api/v1/runner/start',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{recreate?:boolean}>(c,runnerStartSchema):{};return c.json(await service.startRunner(input.recreate===true),202);});
  app.post('/api/v1/runner/stop',async c=>c.json(await service.stopRunner()));
+ app.post('/api/v1/images',async c=>c.json(await service.buildImage((await body<{template:ProofTemplate}>(c,imageBuildSchema)).template),202));
  app.get('/api/v1/operations/:id',async c=>c.json(await service.operation(operationParam(c))));
  app.patch('/api/v1/settings',async c=>c.json(service.updateSettings(await body(c,settingsSchema))));
  app.put('/api/v1/settings/api-key',async c=>c.json(await service.setApiKey((await body<{key:string}>(c,setApiKeyParamsSchema)).key)));

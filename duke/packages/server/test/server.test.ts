@@ -9,6 +9,8 @@ import { CoreError, CoreNotSent } from '../src/bridge';
 const HOST = '127.0.0.1:4310', ORIGIN = `http://${HOST}`;
 const pin = { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) };
 const runner = { state: 'stopped', mounts: 'unshared', versions: {}, detail: 'The runner is stopped.', next: 'start_runner' };
+const lean = { version: '4.35.0', imageId: null, next: 'build_lean_image' }, z3 = { version: '5.5.0', imageId: null, next: 'build_z3_image' };
+const builtImage = { imageId: `sha256:${'8'.repeat(64)}`, version: '5.5.0', archiveSha256: 'c'.repeat(64), dockerfileSha256: 'd'.repeat(64) };
 const directories: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }); });
 function temp() { const path = mkdtempSync(join(tmpdir(), 'duke-test-')); directories.push(path); return path; }
@@ -16,16 +18,18 @@ function temp() { const path = mkdtempSync(join(tmpdir(), 'duke-test-')); direct
 // The bridge answers the methods Duke keeps, with the paired identity and a stopped runner.
 function setup() {
   const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial' });
+  // Receipts a test sets by operation ID; other operations are completed runner starts.
+  const receipts = new Map<string, unknown>();
   const call = vi.spyOn(server.service.bridge, 'call').mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
     if (method === 'initialize') return { protocol: 3, instanceId: 'test', core: pin };
-    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] } };
-    if (method === 'runner.start') return { operationId: params.operationId };
-    if (method === 'operation.get') return { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };
+    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] }, lean, z3 };
+    if (method === 'runner.start' || method === 'runner.image.build') return { operationId: params.operationId };
+    if (method === 'operation.get') return receipts.get(String(params.operationId)) ?? { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };
     if (method === 'settings.setApiKey') return { set: true, last4: 'ab12' };
     throw new Error(`Unexpected ${method}`);
   });
   const req = (path: string, init: RequestInit & { headers?: Record<string, string> } = {}) => server.app.request(path, { ...init, headers: { host: HOST, ...init.headers } });
-  return { server, call, req };
+  return { server, call, req, receipts };
 }
 async function login(server: ReturnType<typeof setup>['server'], req: ReturnType<typeof setup>['req']) {
   const response = await req('/api/v1/launch', { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: JSON.stringify({ nonce: server.sessions.issueNonce() }) });
@@ -166,15 +170,42 @@ describe('local API', () => {
     try {
       const { cookie, csrf } = await login(server, req);
       const state = await (await req('/api/v1/state', { headers: { cookie } })).json() as { readiness: { id: string; status: string }[] };
-      expect(state.readiness.map(check => [check.id, check.status])).toEqual([['core', 'ready'], ['runner', 'missing'], ['claude', 'missing']]);
+      expect(state.readiness.map(check => [check.id, check.status])).toEqual([['core', 'ready'], ['runner', 'missing'], ['claude', 'missing'], ['lean-image', 'missing'], ['z3-image', 'missing']]);
+      // No project exists here, and the setup items still list: a missing key or image never depends on a project.
       const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string; action: string }[] };
-      expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:runner', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:claude', action: 'Open Settings' })]);
+      expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:runner', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:claude', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:lean-image', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:z3-image', action: 'Open Settings' })]);
       const started = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ recreate: false }) });
       expect(started.status).toBe(202);
       const { operationId } = await started.json() as { operationId: string };
       expect(call).toHaveBeenCalledWith('runner.start', expect.objectContaining({ operationId, recreate: false }));
       expect((await req(`/api/v1/operations/${operationId}`, { headers: { cookie } })).status).toBe(200);
       expect((await req('/api/v1/operations/not-a-uuid', { headers: { cookie } })).status).toBe(400);
+    } finally { server.close(); }
+  });
+
+  it('builds the Z3 or Lean image through the runner, refuses any other template, and answers the build receipt', async () => {
+    const { server, req, call, receipts } = setup();
+    try {
+      const { cookie, csrf } = await login(server, req);
+      const post = (body: unknown) => req('/api/v1/images', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect((await post({ template: 'python' })).status).toBe(400);
+      const started = await post({ template: 'z3' });
+      expect(started.status).toBe(202);
+      const { operationId } = await started.json() as { operationId: string };
+      expect(call).toHaveBeenCalledWith('runner.image.build', { operationId, template: 'z3' });
+      receipts.set(operationId, { operationId, kind: 'runner.image.build', status: 'completed', result: builtImage });
+      expect(await (await req(`/api/v1/operations/${operationId}`, { headers: { cookie } })).json()).toEqual(expect.objectContaining({ status: 'completed', result: builtImage }));
+    } finally { server.close(); }
+  });
+
+  it('lists the setup items while the first status read is still pending, rather than listing nothing', async () => {
+    const { server, req, call } = setup();
+    try {
+      const { cookie } = await login(server, req);
+      const original = call.getMockImplementation()!;
+      call.mockImplementation(async (method: string, params: Record<string, unknown> = {}) => (method === 'system.status' ? new Promise<never>(() => undefined) : original(method, params)));
+      const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string }[] };
+      expect(needs.items.map(item => item.id)).toEqual(['setup:runner', 'setup:claude', 'setup:lean-image', 'setup:z3-image']);
     } finally { server.close(); }
   });
 

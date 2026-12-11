@@ -20,8 +20,9 @@ const auditNeeds: Partial<Record<AuditStatus, { kind: NeedKind; detail: (audit: 
 
 export function deriveNeeds(input: NeedsInput): NeedsList {
   const items: NeedItem[] = [];
+  // A check Duke could not read is unknown, not ready: it is shown as a setup item rather than dropped.
   for (const check of input.readiness) {
-    if (check.status === 'missing' || check.status === 'error') items.push({ id: `setup:${check.id}`, kind: 'setup', title: check.label, detail: check.detail, action: 'Open Settings', href: '/settings' });
+    if (check.status !== 'ready') items.push({ id: `setup:${check.id}`, kind: 'setup', title: check.label, detail: check.detail, action: 'Open Settings', href: '/settings' });
   }
   // An audit belongs to the project whose repository it names; audits of removed projects are not shown.
   for (const audit of input.audits) {

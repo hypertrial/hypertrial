@@ -15,6 +15,8 @@ export const runningSystem = {
   runner: { state: 'running', mounts: 'mounted', resources: { cpu: 4, memory: 8, disk: 60 }, versions: { colima: '0.10.3', docker: '29.5.2', buildx: '0.36.1' }, detail: 'The runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
   claude: { ready: true, detail: 'Claude API key is set', models: [{ id: 'claude-haiku-5-5', label: 'Haiku 5.5' }] },
+  lean: { version: '4.35.0', imageId: `sha256:${'8'.repeat(64)}`, next: 'none' },
+  z3: { version: '5.5.0', imageId: `sha256:${'8'.repeat(64)}`, next: 'none' },
 };
 
 // Answers every /api/v1 request the pages make. `state` may be a function, so a test can change what the next read returns.

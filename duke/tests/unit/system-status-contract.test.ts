@@ -6,6 +6,8 @@ const status = {
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
   claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [{ id: 'claude-haiku-5-5', label: 'Haiku 5.5' }] },
+  lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' },
+  z3: { version: '5.5.0', imageId: null, next: 'build_z3_image' },
 };
 
 describe('system.status contract', () => {
@@ -40,6 +42,12 @@ describe('system.status contract', () => {
     const drifted = { ...status.runner, state: 'drift', next: 'recreate_runner', resources: { cpu: 4 } };
     expect(validateBridgeResult('system.status', { ...status, runner: drifted }).runner.next).toBe('recreate_runner');
   });
+  it('requires the Lean and Z3 image status and rejects a field Hypertrial does not report in it', () => {
+    const { z3: _z3, ...withoutZ3 } = status;
+    expect(() => validateBridgeResult('system.status', withoutZ3)).toThrow();
+    expect(() => validateBridgeResult('system.status', { ...status, z3: { ...status.z3, built: true } })).toThrow();
+    expect(validateBridgeResult('system.status', { ...status, lean: { ...status.lean, imageId: `sha256:${'8'.repeat(64)}`, next: 'none' } }).lean.imageId).toBe(`sha256:${'8'.repeat(64)}`);
+  });
   it('rejects a runner state Hypertrial does not report', () => {
     expect(() => validateBridgeResult('system.status', { ...status, runner: { ...status.runner, state: 'booting' } })).toThrow();
   });
@@ -54,6 +62,11 @@ describe('settings and operation results', () => {
     expect(validateBridgeResult('settings.setApiKey', { set: true, last4: 'ab12' })).toEqual({ set: true, last4: 'ab12' });
     expect(validateBridgeResult('settings.clearApiKey', { set: false, last4: null })).toEqual({ set: false, last4: null });
     expect(() => validateBridgeResult('settings.setApiKey', { set: true })).toThrow();
+  });
+  it('accepts a completed proof image build and rejects one without its image ID', () => {
+    const built = { imageId: `sha256:${'8'.repeat(64)}`, version: '5.5.0', archiveSha256: 'c'.repeat(64), dockerfileSha256: 'd'.repeat(64) };
+    expect(validateBridgeResult('image.build', built)).toEqual(built);
+    expect(() => validateBridgeResult('image.build', { ...built, imageId: undefined })).toThrow();
   });
   it('accepts an operation receipt with a known status and rejects an unknown one', () => {
     expect(validateBridgeResult('operation.get', { operationId: 'op', kind: 'runner.start', status: 'running' }).status).toBe('running');

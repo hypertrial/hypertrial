@@ -18,6 +18,7 @@ const resultMethods: Record<string, string> = {
   systemStatusWithApiKey: 'system.status',
   systemStatusWithApiKeyError: 'system.status',
   systemStatusLean: 'system.status',
+  leanImageBuilt: 'image.build',
   // A RunnerStatus, the shape system.status carries in runner and runner.stop returns.
   runnerStatusMissing: 'runner.stop',
   runnerStatusRunning: 'runner.stop',
@@ -46,8 +47,8 @@ const resultMethods: Record<string, string> = {
   casViewHeld: 'cas.get',
 };
 const errorExamples = ['conflictError', 'apiKeyInvalidError', 'tooLargeError', 'noRunError'];
-// Requests, and lean results Duke no longer reads.
-const notReadByDuke = ['apiKeySetRequest', 'leanImageBuilt', 'leanStatusUnsupportedHost'];
+// Requests, and a proof-tool status Duke reads only as the lean field of system.status (tested below).
+const notReadByDuke = ['apiKeySetRequest', 'leanStatusUnsupportedHost'];
 const valueOf = (example: Example) => 'id' in example && 'result' in example ? example.result : example;
 
 describe('shared Hypertrial bridge fixture', () => {
@@ -58,6 +59,9 @@ describe('shared Hypertrial bridge fixture', () => {
       expect(() => validateBridgeResult(method, value)).not.toThrow();
     });
   }
+  it('validates the unsupported-host lean status as the lean field of system.status', () => {
+    expect(() => validateBridgeResult('system.status', { ...valueOf(fixture.examples.systemStatusLean), lean: fixture.examples.leanStatusUnsupportedHost })).not.toThrow();
+  });
   it('gives every error example a code and a message', () => {
     for (const name of errorExamples) expect(fixture.examples[name].error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
   });

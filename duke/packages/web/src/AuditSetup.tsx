@@ -75,8 +75,10 @@ function AuditSetupForm({ project }: { project: Project }) {
       const isOpen = expanded.has(entry.path);
       return <li key={entry.path}>
         <div className="scope-row">
-          {hasChildren && <button type="button" className="button ghost" aria-expanded={isOpen} aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${entry.path}`} onClick={() => setExpanded(set => toggleSet(set, entry.path))}>{isOpen ? '▾' : '▸'}</button>}
-          <label><input type="checkbox" checked={picked.has(entry.path)} onChange={() => pick(entry.path)}/> {nameOf(entry.path)}{entry.kind === 'dir' ? '/' : ''}</label>
+          {hasChildren
+            ? <button type="button" className="button ghost scope-toggle" aria-expanded={isOpen} aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${entry.path}`} onClick={() => setExpanded(set => toggleSet(set, entry.path))}>{isOpen ? '▾' : '▸'}</button>
+            : <span className="scope-toggle" aria-hidden="true"/>}
+          <label><input type="checkbox" aria-label={entry.path} checked={picked.has(entry.path)} onChange={() => pick(entry.path)}/> {nameOf(entry.path)}{entry.kind === 'dir' ? '/' : ''}</label>
         </div>
         {hasChildren && isOpen && renderLevel(entry.path, entries)}
       </li>;
@@ -108,7 +110,10 @@ function AuditSetupForm({ project }: { project: Project }) {
           <p className="page-description">Resolved commit <code className="resolved-commit">{chosenRevision || 'Loading…'}</code></p>
           <fieldset className="scope-picker">
             <legend>Scope</legend>
-            <label><input type="checkbox" checked={whole} onChange={event => setWhole(event.target.checked)}/> Whole Repository</label>
+            <div className="scope-row">
+              <span className="scope-toggle" aria-hidden="true"/>
+              <label><input type="checkbox" aria-label="Whole Repository" checked={whole} onChange={event => setWhole(event.target.checked)}/> Whole Repository</label>
+            </div>
             <ErrorNotice error={tree.error}/>
             {entries.length > 0 && renderLevel('', entries)}
           </fieldset>

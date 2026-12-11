@@ -28,7 +28,7 @@ function setup() {
   const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial' });
   const handlers: Record<string, Handler> = {
     initialize: () => ({ protocol: 3, instanceId: 'test', core: pin }),
-    'system.status': () => ({ core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] } }),
+    'system.status': () => ({ core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] }, lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' }, z3: { version: '5.5.0', imageId: null, next: 'build_z3_image' } }),
     'audit.list': () => ({ audits: [] }),
     'audit.get': () => examples.auditGet,
   };

@@ -25,9 +25,9 @@ describe('deriveNeeds', () => {
       { id: 'setup:runner', kind: 'setup', title: 'Runner', detail: 'Runner drifted.', action: 'Open Settings', href: '/settings' },
     ]);
   });
-  it('does not name a check whose status is unknown', () => {
-    const readiness: ReadinessCheck[] = [{ id: 'runner', label: 'Runner', status: 'unknown', detail: 'Runner status is unavailable.' }];
-    expect(deriveNeeds({ projects: [], readiness, audits: [] }).items).toEqual([]);
+  it('names a check whose status is unknown as a setup item, so an unread check never reads as ready', () => {
+    const readiness: ReadinessCheck[] = [{ id: 'claude', label: 'Claude API Key', status: 'unknown', detail: 'Claude API key status is unavailable.' }];
+    expect(deriveNeeds({ projects: [], readiness, audits: [] }).items).toEqual([expect.objectContaining({ id: 'setup:claude', kind: 'setup', action: 'Open Settings' })]);
   });
   it('names each audit status that needs a person, with one sentence and one action', () => {
     const items = deriveNeeds({
