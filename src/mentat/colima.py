@@ -160,7 +160,9 @@ def status() -> dict:
             resources,
             next_action="recreate_runner",
         )
-    if resources != RESOURCES or mounts == "mounted":
+    # Only a known value that differs from the pin is drift; an unknown one is not grounds to recreate.
+    differs = any(resources.get(key, pinned) != pinned for key, pinned in RESOURCES.items())
+    if differs or mounts == "mounted":
         return _state(
             "Runner configuration differs from the pinned resources or has host mounts: "
             "mentat runner start --recreate",

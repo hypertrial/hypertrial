@@ -18,7 +18,7 @@ export class DukeService {
   readonly bridge: MentatBridge;
   readonly dataDir: string;
   private systemCache?: { at: number; value: Promise<SystemStatus> };
-  private systemLast?: SystemStatus; private systemError?: string;
+  private systemLast?: SystemStatus;
   private listeners = new Set<(revision: number) => void>();
   private revision = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
@@ -60,11 +60,11 @@ export class DukeService {
     if (!this.systemCache || Date.now() - this.systemCache.at >= 5000) {
       const value = this.bridge.call('system.status').then(result => {
         const status = validateBridgeResult('system.status', result) as SystemStatus;
-        this.systemLast = status; this.systemError = undefined;
+        this.systemLast = status;
         return status;
       });
       this.systemCache = { at: Date.now(), value };
-      value.catch(error => { this.systemError = (error as Error).message; if (this.systemCache?.value === value) this.systemCache = undefined; });
+      value.catch(error => { console.error(error); if (this.systemCache?.value === value) this.systemCache = undefined; });
     }
     return this.systemCache.value;
   }
@@ -102,6 +102,8 @@ export class DukeService {
     let receipt: OperationReceipt;
     try {
       receipt = validateBridgeResult('operation.get', raw) as OperationReceipt;
+      // A completed runner.start carries the runner status, the shape runner.stop returns.
+      if (receipt.kind === 'runner.start' && receipt.status === 'completed') receipt.result = validateBridgeResult('runner.stop', receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
       return { operationId, kind, status: 'incomplete', error: `Mentat returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
@@ -109,11 +111,10 @@ export class DukeService {
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
   }
-  // Only runner operations are answered: the one in progress, or receipts of that kind.
+  // Duke starts only runner.start, so only its receipts are answered.
   async operation(operationId: string) {
     const receipt = await this.receipt(operationId);
-    const inProgress = this.systemLast?.operations?.runner === operationId;
-    if (!inProgress && !receipt.kind?.startsWith('runner.')) throw new ServiceError('Operation not found.', 404);
+    if (receipt.kind !== 'runner.start') throw new ServiceError('Operation not found.', 404);
     return receipt;
   }
   // Progress is published as revisions, so open browsers refresh the Setup view when an operation advances.
@@ -152,13 +153,13 @@ export class DukeService {
     const status = this.systemLast ?? await Promise.race([pending, new Promise<undefined>(resolve => setTimeout(resolve, 500))]);
     const runner: ReadinessCheck = status
       ? { id: 'runner', label: 'Runner', status: runnerReadiness[status.runner.state], detail: status.runner.detail, next: status.runner.next }
-      : { id: 'runner', label: 'Runner', status: 'unknown', detail: `Runner status is unavailable. ${this.systemError ?? ''}`.trim() };
+      : { id: 'runner', label: 'Runner', status: 'unknown', detail: 'Runner status is unavailable.' };
     return [{ id: 'mentat', label: 'Mentat Bridge', status: mentat.ready ? 'ready' : 'missing', detail: mentat.detail }, runner];
   }
   // Initializes the bridge; a failure is the Mentat check's detail, not an error.
   private async mentatBridge(): Promise<{ ready: boolean; detail: string }> {
     try { await this.bridge.call('initialize'); return { ready: true, detail: 'Paired Mentat bridge connected.' }; }
-    catch (error) { return { ready: false, detail: (error as Error).message }; }
+    catch (error) { console.error(error); return { ready: false, detail: 'Duke could not connect to the paired Mentat bridge.' }; }
   }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   // Registers a local Git repository by its path. Adding the same repository again returns the existing project.
@@ -173,11 +174,11 @@ export class DukeService {
     this.project(id);
     this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('project', id); this.changed();
   }
-  close() {
+  async close() {
     if (this.closed) return; this.closed = true;
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     for (const timer of this.polling.values()) clearTimeout(timer);
-    this.bridge.close();
+    await this.bridge.close();
     if (this.get<{ nonce: string }>('runtime', 'owner')?.nonce === this.owner) this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run('runtime', 'owner');
     this.db.close();
   }

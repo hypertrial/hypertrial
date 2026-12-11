@@ -11,7 +11,8 @@ async function main(configPath: string | undefined) {
   // Refuses here when another Duke holds the data directory.
   const instance = createApp({ dataDir: config.dataDir, origin: config.origin, host: config.host, mentatBin: config.mentatBin });
   let server: ReturnType<typeof serve> | undefined, launch: LaunchSocket | undefined;
-  const shutdown = () => new Promise<void>(resolve => { instance.close(); if (server) server.close(() => resolve()); else resolve(); });
+  // Stops the bridge (and the runner it owns) before the HTTP server goes away.
+  const shutdown = async () => { await instance.close(); const running = server; if (running) await new Promise<void>(resolve => running.close(() => resolve())); };
   // The socket closes and unlinks before the process exits.
   const stop = async () => { await shutdown(); await launch?.close(); process.exit(0); };
   try {

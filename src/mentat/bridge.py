@@ -31,6 +31,7 @@ _ALLOWED = {
     "settings.clearApiKey": set(),
 }
 _RUNNER_KINDS = ("runner.start", "runner.image.build")
+_API_KEY_SECONDS = 30  # a key set or cleared by another process shows up within this long
 _TEMPLATES = (
     "python",
     "lean",
@@ -161,6 +162,7 @@ class Bridge:
         self.closing = False
         self.defer_notifications = defer_notifications
         self.notification_gates = {}
+        self.api_key = None  # (monotonic time of the read, status) of the last Keychain read
 
     def operation_path(self, params):
         operation_id = _string(params, "operationId", maximum=128)
@@ -423,10 +425,7 @@ class Bridge:
             for gate in self.notification_gates.values():
                 gate.set()
             workers = list(self.workers.items())
-        deadline = time.monotonic() + 2
-        for _, worker in workers:
-            worker.join(timeout=max(0, deadline - time.monotonic()))
-        # A runner child left running would race the next bridge's runner change, so kill it first.
+        # Kill first: a runner child left running would race the next bridge's runner change.
         process.kill_all()
         deadline = time.monotonic() + 2
         for _, worker in workers:
@@ -445,6 +444,12 @@ class Bridge:
                             )
                             write_record(path, json_bytes(receipt))
 
+    def api_key_status(self) -> dict:
+        """The key status from a Keychain read at most _API_KEY_SECONDS old; a set or clear drops it."""
+        if self.api_key is None or time.monotonic() - self.api_key[0] >= _API_KEY_SECONDS:
+            self.api_key = (time.monotonic(), secret_status())
+        return self.api_key[1]
+
     def call(self, method, params):
         if method not in _ALLOWED:
             raise NotImplementedError("Unsupported method")
@@ -461,7 +466,7 @@ class Bridge:
                 "runner": colima.status(),
                 "lean": lean_status(),
                 "operations": self.runner_operations(state_directory(self.state)),
-                "apiKey": secret_status(),
+                "apiKey": self.api_key_status(),
             }
         if method == "runner.status":
             return colima.status()
@@ -471,9 +476,11 @@ class Bridge:
             return self.operation_start(params, method)
         if method == "operation.get":
             return self.operation_get(params)
-        if method == "settings.setApiKey":
-            return set_secret(_string(params, "key", maximum=4096))
-        return clear_secret()  # settings.clearApiKey
+        if method in ("settings.setApiKey", "settings.clearApiKey"):
+            self.api_key = None  # the next status reads the Keychain again
+            if method == "settings.setApiKey":
+                return set_secret(_string(params, "key", maximum=4096))
+            return clear_secret()
 
 
 def serve(state, stdin=None, stdout=None):

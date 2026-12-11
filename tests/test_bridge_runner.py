@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from mentat import bridge, cli, colima, keychain, process, proof_checker
@@ -378,12 +379,40 @@ def test_unknown_operation_is_not_found_and_names_no_path(state, quiet_status):
     assert caught.value.code == "not_found" and str(state) not in str(caught.value)
 
 
-def test_system_status_reads_the_api_key_again_each_time(state, quiet_status, monkeypatch):
-    answers = iter([{"set": False, "last4": None}, {"set": True, "last4": "0001"}])
-    monkeypatch.setattr(bridge, "secret_status", lambda: next(answers))
+def test_system_status_reuses_one_keychain_read_for_thirty_seconds(
+    state, quiet_status, monkeypatch
+):
+    reads = []
+    monkeypatch.setattr(
+        bridge, "secret_status", lambda: reads.append(1) or {"set": False, "last4": None}
+    )
+    bridge_ = Bridge(state)
+    bridge_.call("system.status", {})
+    bridge_.call("system.status", {})
+    assert len(reads) == 1
+    bridge_.api_key = (
+        bridge_.api_key[0] - 31,
+        bridge_.api_key[1],
+    )  # the cached read is now 31 seconds old
+    bridge_.call("system.status", {})
+    assert len(reads) == 2
+
+
+def test_a_key_set_or_cleared_on_the_bridge_shows_on_the_next_status(
+    state, quiet_status, monkeypatch
+):
+    current = {"set": False, "last4": None}
+    monkeypatch.setattr(bridge, "secret_status", lambda: dict(current))
+    monkeypatch.setattr(
+        keychain, "store", lambda item, value: current.update(set=True, last4=value[-4:])
+    )
+    monkeypatch.setattr(keychain, "delete", lambda item: current.update(set=False, last4=None))
     bridge_ = Bridge(state)
     assert bridge_.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
-    assert bridge_.call("system.status", {})["apiKey"] == {"set": True, "last4": "0001"}
+    bridge_.call("settings.setApiKey", {"key": "sk-test-1234567890abcdef"})
+    assert bridge_.call("system.status", {})["apiKey"] == {"set": True, "last4": "cdef"}
+    bridge_.call("settings.clearApiKey", {})
+    assert bridge_.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
 
 
 def test_lean_status_reports_a_host_without_apple_silicon_as_not_ready(monkeypatch):
@@ -428,3 +457,23 @@ def test_an_invalid_api_key_answers_the_fixture_error(state):
         output,
     )
     assert json.loads(output.getvalue()) == FIXTURE["apiKeyInvalidError"]
+
+
+def test_ctrl_c_while_waiting_closes_the_bridge_so_its_child_is_killed(state, monkeypatch):
+    killed = []
+    monkeypatch.setattr(process, "kill_all", lambda timeout=2.0: killed.append(True))
+    monkeypatch.setattr(
+        Bridge, "operation_start", lambda self, params, kind: {"operationId": params["operationId"]}
+    )
+
+    def interrupted(self, params):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Bridge, "operation_get", interrupted)
+
+    class Ctx:
+        obj = {"state": state}
+
+    with pytest.raises(typer.Exit) as exit_:
+        cli._operation(Ctx(), "runner.start", {"recreate": False})
+    assert exit_.value.exit_code == 130 and killed == [True]

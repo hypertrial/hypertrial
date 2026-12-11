@@ -8,8 +8,8 @@ const dirs: string[] = [], bridges: MentatBridge[] = [];
 const identity = { version: '0.2.0', packageDigest: 'a'.repeat(64) };
 const absent = join(tmpdir(), 'duke-no-in-tree-mentat', 'mentat');
 const hasTree = existsSync(inTreeMentat);
-afterEach(() => {
-  for (const bridge of bridges.splice(0)) bridge.close();
+afterEach(async () => {
+  for (const bridge of bridges.splice(0)) await bridge.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 

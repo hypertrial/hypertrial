@@ -12,7 +12,7 @@ const COOKIE = { httpOnly: true, sameSite: 'Strict', path: '/', maxAge: 43200 } 
 export interface Config extends ServiceOptions { origin:string; host:string }
 export function createApp(config: Config) {
  const service=new DukeService(config), app=new Hono(), sessions=new Sessions();
- const eventStreams=new Set<()=>void>(); let closed=false;
+ const eventStreams=new Set<()=>void>(); let closed=false, closing:Promise<void>|undefined;
  // Slides the idle expiry and re-sets the cookie when auth.ts asks, at most once a minute.
  const authenticate=(c:Context)=>{const id=getCookie(c,'duke_session'), touched=id?sessions.touch(id):undefined; if(touched?.renewCookie) setCookie(c,'duke_session',id!,COOKIE); return touched;};
  app.use('*',async(c,next)=>{
@@ -92,5 +92,5 @@ export function createApp(config: Config) {
   try{if(!(await stat(file)).isFile())throw new Error('Not file');}catch{if(extname(c.req.path)&&!c.req.header('accept')?.includes('text/html'))return c.text('Not found',404);file=join(dist,'index.html');}
   try{const actual=await realpath(file);if(!actual.startsWith((await realpath(dist))+sep))return c.text('Not found',404);const mime:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.png':'image/png','.svg':'image/svg+xml','.woff2':'font/woff2','.ico':'image/x-icon'};return new Response(await readFile(actual),{headers:{'Content-Type':mime[extname(actual)] ?? 'application/octet-stream'}});}catch{return c.text('Build the browser app with pnpm build, then restart Duke.',503);}
  });
- return {app,service,sessions,close:()=>{if(closed)return;closed=true;for(const closeStream of eventStreams)closeStream();service.close();}};
+ return {app,service,sessions,close:()=>{closed=true;return closing??=(async()=>{for(const closeStream of eventStreams)closeStream();await service.close();})();}};
 }

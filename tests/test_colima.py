@@ -294,11 +294,17 @@ def test_an_unknown_resource_is_omitted_not_sent_as_null(monkeypatch):
     scripted(monkeypatch, detail={**DETAIL, "cpu": None})
     status = colima.status()
     assert status["resources"] == {"memory": 8, "disk": 60}
-    assert status["state"] == "drift" and status["next"] == "recreate_runner"
+    assert status["state"] == "running" and status["next"] == "none"  # unknown is not drift
 
 
-def test_no_known_resource_reports_none_rather_than_the_pinned_values(monkeypatch):
+def test_no_known_resource_reports_no_resources_and_is_not_drift(monkeypatch):
     scripted(monkeypatch, detail={"docker_socket": "unix:///x.sock"})
     status = colima.status()
     assert status["resources"] == {}
-    assert status["state"] == "drift"
+    assert status["state"] == "running" and status["next"] == "none"
+
+
+def test_a_known_resource_that_differs_is_drift(monkeypatch):
+    scripted(monkeypatch, detail={**DETAIL, "cpu": 2})
+    status = colima.status()
+    assert status["state"] == "drift" and status["next"] == "recreate_runner"

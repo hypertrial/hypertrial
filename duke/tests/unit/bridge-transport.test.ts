@@ -91,6 +91,29 @@ describe('Mentat bridge transport', () => {
     expect(error).toBeInstanceOf(MentatNotSent);
     expect(error).toMatchObject({ message: expect.stringMatching(/closed/) });
   });
+  // A fake bridge that answers initialize, records stdin end as 'eof' and SIGTERM as 'signal'. It exits on stdin end only when exitOnEof is set.
+  async function lifecycle(exitOnEof: boolean) {
+    const dir = mkdtempSync(join(tmpdir(), 'duke-transport-life-')); dirs.push(dir);
+    const bin = join(dir, 'bridge');
+    const mark = (name: string) => `require('node:fs').writeFileSync(${JSON.stringify(join(dir, name))}, ${JSON.stringify(name)})`;
+    writeFileSync(bin, `#!${process.execPath}\nconst readline = require('node:readline');\nreadline.createInterface({ input: process.stdin }).on('line', line => console.log(JSON.stringify({ id: JSON.parse(line).id, result: ${JSON.stringify(hello)} }))).on('close', () => { ${mark('eof')}; ${exitOnEof ? 'process.exit(0);' : 'setInterval(() => {}, 1000);'} });\nprocess.on('SIGTERM', () => { ${mark('signal')}; process.exit(0); });\n`);
+    chmodSync(bin, 0o755);
+    const bridge = new MentatBridge(bin, join(dir, 'state'), () => pin); bridges.push(bridge);
+    await bridge.call('initialize');
+    return { bridge, eof: join(dir, 'eof'), signal: join(dir, 'signal') };
+  }
+  it('closing ends stdin and waits for a bridge that exits on its own, without signalling it', async () => {
+    const { bridge, eof, signal } = await lifecycle(true);
+    await bridge.close();
+    expect(existsSync(eof)).toBe(true);
+    expect(existsSync(signal)).toBe(false);
+  });
+  it('closing signals a bridge that ignores stdin end, after it has had time to exit', async () => {
+    const { bridge, eof, signal } = await lifecycle(false);
+    await bridge.close();
+    expect(existsSync(eof)).toBe(true);
+    expect(existsSync(signal)).toBe(true);
+  }, 15000);
   it('fails the bridge, without crashing, when Mentat exits while a request is being written', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'duke-transport-exit-')); dirs.push(dir);
     const bin = join(dir, 'bridge');

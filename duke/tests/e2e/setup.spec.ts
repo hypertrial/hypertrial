@@ -27,3 +27,10 @@ test('the OpenAI API key is set and then shown only by its last four characters'
   await expect(page.getByText('Set · Ends in ab12')).toBeVisible();
   expect(saved).toEqual({ key: `sk-${'A'.repeat(24)}` });
 });
+
+test('Settings lists only the runner resources Mentat reports', async ({ page }) => {
+  await mock(page, snapshot, { ...runningSystem, runner: { ...runningSystem.runner, resources: { cpu: 4 } } });
+  await page.goto('/settings');
+  await expect(page.getByText('CPUs 4', { exact: true })).toBeVisible();
+  await expect(page.getByText(/undefined/)).toHaveCount(0);
+});

@@ -2,6 +2,7 @@
 
 import getpass
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -61,11 +62,19 @@ def configure(
         raise typer.Exit()
 
 
+def _exit_on_signal(signum, frame) -> None:
+    # Raise through serve() so its close() kills the runner children; a second signal is ignored meanwhile.
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 @app.command("bridge")
 def bridge_command(ctx: typer.Context, stdio: bool = typer.Option(False, "--stdio")) -> None:
     """Serve the local versioned JSONL protocol on standard input and output."""
     if not stdio:
         raise typer.BadParameter("--stdio is required")
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _exit_on_signal)
     serve(ctx.obj["state"])
 
 
@@ -85,20 +94,19 @@ def _operation(ctx: typer.Context, kind: str, params: dict) -> dict:
     """Run one runner change as a bridge operation receipt, as Duke does, and wait for its result."""
     bridge = Bridge(ctx.obj["state"])
     operation_id = uuid4().hex
-    bridge.operation_start({"operationId": operation_id, **params}, kind)
     try:
+        bridge.operation_start({"operationId": operation_id, **params}, kind)
         snapshot = bridge.operation_get({"operationId": operation_id})
         while snapshot["status"] == "running":
             time.sleep(1)
             snapshot = bridge.operation_get({"operationId": operation_id})
-    except (
-        KeyboardInterrupt
-    ):  # the receipt reconciles to interrupted once nothing holds its owner lock
+    except KeyboardInterrupt:
         typer.echo(
-            f"Stopped waiting; operation {operation_id} is abandoned and will read as interrupted.",
-            err=True,
+            f"Stopped waiting; operation {operation_id} was stopped with the bridge.", err=True
         )
         raise typer.Exit(130) from None
+    finally:
+        bridge.close()  # kills a runner child still running, so Ctrl-C does not leave it behind
     if snapshot["status"] != "completed":
         raise colima.RunnerError(
             snapshot.get("error", f"Operation {snapshot['status']}"), snapshot.get("next", "none")

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createApp } from '../src/index';
-import { MentatError } from '../src/bridge';
+import { MentatError, MentatNotSent } from '../src/bridge';
 
 const HOST = '127.0.0.1:4310', ORIGIN = `http://${HOST}`;
 const pin = { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) };
@@ -20,7 +20,7 @@ function setup() {
     if (method === 'initialize') return { protocol: 2, instanceId: 'test', mentat: pin };
     if (method === 'system.status') return { mentat: pin, runner, apiKey: { set: false, last4: null } };
     if (method === 'runner.start') return { operationId: params.operationId };
-    if (method === 'operation.get') return { operationId: params.operationId, kind: 'runner.start', status: 'completed' };
+    if (method === 'operation.get') return { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };
     if (method === 'settings.setApiKey') return { set: true, last4: 'ab12' };
     throw new Error(`Unexpected ${method}`);
   });
@@ -32,10 +32,11 @@ async function login(server: ReturnType<typeof setup>['server'], req: ReturnType
   return { cookie: response.headers.get('set-cookie')!.split(';')[0], csrf: (await response.json() as { csrfToken: string }).csrfToken };
 }
 // A real repository with one commit, so the registration reads a branch and a HEAD.
-function repository() {
+function repository({ commit = true } = {}) {
   const repo = temp();
   const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, stdio: 'pipe' });
   git('init'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.com');
+  if (!commit) return { repo, head: '' };
   writeFileSync(join(repo, 'file'), 'fixture'); git('add', '.'); git('commit', '-m', 'init');
   return { repo, head: execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() };
 }
@@ -76,13 +77,41 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('refuses a folder that is not a Git repository with a plain message', async () => {
+  it('refuses a folder that is not a Git repository, and a repository without commits, with plain messages', async () => {
     const { server, req } = setup();
     try {
       const { cookie, csrf } = await login(server, req);
-      const response = await req('/api/v1/projects', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ path: temp() }) });
-      expect(response.status).toBe(400);
-      expect(await response.json()).toEqual({ error: 'That folder is not a Git repository.' });
+      const add = (path: string) => req('/api/v1/projects', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ path }) });
+      const plain = await add(temp());
+      expect(plain.status).toBe(400);
+      expect(await plain.json()).toEqual({ error: 'That folder is not a Git repository.' });
+      const empty = await add(repository({ commit: false }).repo);
+      expect(empty.status).toBe(400);
+      expect(await empty.json()).toEqual({ error: 'That repository has no commits yet.' });
+    } finally { server.close(); }
+  });
+
+  it('never shows a bridge error path in the readiness details', async () => {
+    const { server, req, call } = setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { cookie } = await login(server, req);
+      call.mockRejectedValue(new MentatNotSent('spawn /Users/someone/secret/mentat ENOENT'));
+      const state = await (await req('/api/v1/state', { headers: { cookie } })).text();
+      const needs = await (await req('/api/v1/needs', { headers: { cookie } })).text();
+      expect(state).toContain('could not connect');
+      expect(state).toContain('Runner status is unavailable.');
+      expect(state).not.toContain('/Users/someone');
+      expect(needs).not.toContain('/Users/someone');
+    } finally { server.close(); }
+  });
+
+  it('answers only runner.start receipts', async () => {
+    const { server, req, call } = setup();
+    try {
+      const { cookie } = await login(server, req);
+      call.mockResolvedValueOnce({ operationId: '11111111-1111-4111-8111-111111111111', kind: 'runner.stop', status: 'completed', result: runner });
+      expect((await req('/api/v1/operations/11111111-1111-4111-8111-111111111111', { headers: { cookie } })).status).toBe(404);
     } finally { server.close(); }
   });
 
@@ -101,11 +130,12 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('refuses a body over 64 KiB, with or without a Content-Length header', async () => {
+  it('refuses a body over 64 KiB, both when Content-Length declares it and when it is absent', async () => {
     const { server, req } = setup();
     try {
       const { cookie, csrf } = await login(server, req);
       const big = 'x'.repeat(70000);
+      expect((await req('/api/v1/projects', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json', 'content-length': String(big.length) }, body: big })).status).toBe(413);
       expect((await req('/api/v1/projects', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: big })).status).toBe(413);
       expect((await req('/api/v1/launch', { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: big })).status).toBe(413);
     } finally { server.close(); }

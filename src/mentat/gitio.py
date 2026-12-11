@@ -95,7 +95,7 @@ def ls_tree(
     # Match the stored path bytes even on filesystems where Git normally precomposes Unicode.
     try:
         with (
-            subprocess.Popen(
+            process.spawn(
                 argv(
                     root,
                     "-c",

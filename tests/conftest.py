@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mentat import keychain
+from mentat import keychain, process
 
 # Tool homes that real runs read from the operator's home. Read at import, before any test moves HOME.
 _REAL_TOOL_HOMES = {
@@ -23,6 +23,12 @@ def private_home(tmp_path_factory, monkeypatch):
     for name, default in _REAL_TOOL_HOMES.items():
         monkeypatch.setenv(name, os.environ.get(name, str(default)))
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
+def open_child_gate():
+    """kill_all() closes the child gate for the whole process; every test starts with children allowed."""
+    process.reopen()
 
 
 # A stand-in for /usr/bin/security: it logs argv and stdin, keeps items in a JSON store keyed by service/account,

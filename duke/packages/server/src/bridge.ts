@@ -124,12 +124,23 @@ export class MentatBridge extends EventEmitter {
       child.stdin.write(JSON.stringify({ id, method, params }) + '\n', error => { if (error && this.process === child) this.fail(error); });
     });
   }
-  private fail(error: Error) {
+  private fail(error: Error): Promise<void> {
     const child = this.process; this.process = undefined; this.ready = undefined;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear(); this.timedOut.clear();
     this.emit('disconnected', error.message);
-    if (child && !child.killed) child.kill('SIGTERM');
+    return child ? this.stop(child) : Promise.resolve();
   }
-  close() { this.closed = true; this.fail(new Error('Mentat bridge closed')); }
+  // Ends stdin first so the bridge can stop its own runner child. It is signalled only if it has not exited within 3 s, and killed 2 s after that.
+  private stop(child: ChildProcessWithoutNullStreams): Promise<void> {
+    // A child that never spawned (no pid) emits no exit, so there is nothing to wait for.
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise(resolve => {
+      const term = setTimeout(() => child.kill('SIGTERM'), 3000);
+      const kill = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 5000);
+      child.once('exit', () => { clearTimeout(term); clearTimeout(kill); resolve(); });
+      child.stdin.end();
+    });
+  }
+  async close() { this.closed = true; await this.fail(new Error('Mentat bridge closed')); }
 }

@@ -35,6 +35,8 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
   const receipt = useQuery({ queryKey: ['operation', operationId], queryFn: () => request<OperationReceipt>('/operations/' + encodeURIComponent(operationId!)), enabled: !!operationId, retry: false });
   const [confirmRecreate, setConfirmRecreate] = useState(false);
   const runner = status?.runner;
+  // Mentat omits a resource it cannot read, so only the reported ones are shown.
+  const resources = [['CPUs', runner?.resources?.cpu], ['Memory', runner?.resources?.memory], ['Disk', runner?.resources?.disk]].filter(([, value]) => value !== undefined);
   const runnerBusy = !!status?.operations?.runner || active(receipt.data);
   const startRunner = async (recreate: boolean) => {
     const result = await act<{ operationId: string }>('/runner/start', { recreate });
@@ -53,7 +55,7 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
         <p>{runner.detail}</p>
         <dl className="review-scope">
           <div><dt>Mounts</dt><dd>{mounts[runner.mounts]}</dd></div>
-          {runner.resources && <div><dt>Resources</dt><dd>{`CPUs ${runner.resources.cpu} · Memory ${runner.resources.memory} · Disk ${runner.resources.disk}`}</dd></div>}
+          {resources.length > 0 && <div><dt>Resources</dt><dd>{resources.map(([name, value]) => `${name} ${value}`).join(' · ')}</dd></div>}
           {Object.entries(runner.versions).map(([name, version]) => <div key={name}><dt>{versionNames[name] ?? name}</dt><dd>{version ?? 'Unknown'}</dd></div>)}
         </dl>
         {nextAction[runner.next] && <p>{nextAction[runner.next]}</p>}

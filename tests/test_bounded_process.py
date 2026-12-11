@@ -5,11 +5,12 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
 
-from mentat import process, runner
+from mentat import gitio, process, runner
 
 # A grandchild that outlives its parent unless the whole process group is killed.
 GRANDCHILD_SH = "sleep 60 >/dev/null 2>&1 & echo $! > '{pidfile}'; wait"
@@ -286,3 +287,25 @@ def test_docker_real_timeout_is_value_error(bin_dir, grandchild):
         runner.docker("ctx", "info", timeout=1)
     assert str(caught.value) == "Docker command failed: execution timed out"
     assert gone_soon(read_pid(grandchild))
+
+
+def test_kill_all_stops_a_running_child_and_refuses_new_ones(tmp_path):
+    results = {}
+
+    def call():
+        results["code"] = process.run(
+            [sys.executable, "-c", "import time; time.sleep(60)"], output_limit=1000, timeout=120
+        )[0]
+
+    worker = threading.Thread(target=call)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while not process._live and time.monotonic() < deadline:
+        time.sleep(0.02)
+    process.kill_all()
+    worker.join(timeout=10)
+    assert not worker.is_alive() and results["code"] != 0
+    with pytest.raises(OSError, match="bridge is closing"):
+        process.run([sys.executable, "-c", "pass"], output_limit=100, timeout=10)
+    with pytest.raises(ValueError):
+        list(gitio.ls_tree(tmp_path, "HEAD", "-r", [], time.monotonic() + 5))
