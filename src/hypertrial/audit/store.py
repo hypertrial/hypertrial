@@ -6,15 +6,36 @@ Records are never rewritten. Every file is created with owner-only permissions a
 """
 
 import os
+import secrets
+import shutil
 from collections import deque
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
 from ..canonical import decode_json, digest, json_bytes
-from ..state import durable_directory, state_directory, sync_directory, write_record
-from .records import DIGEST, ID, Audit, CasVersion, Digest, Event, FasVersion, Head, Record, Report
+from ..state import durable_directory, full_sync, state_directory, sync_directory, write_record
+from .records import (
+    DIGEST,
+    ID,
+    Audit,
+    CasVersion,
+    Check,
+    Claim,
+    Digest,
+    Event,
+    FasVersion,
+    Finding,
+    Gap,
+    Head,
+    Obligation,
+    Record,
+    Report,
+    ReportState,
+    RunRecord,
+)
 
 AUDITS = "audits"
 RECORDS = "records"
@@ -22,11 +43,42 @@ EVENTS = "events.jsonl"
 HEAD = "head.json"
 STALE = "stale.json"
 MAX_RECORD = 16_000_000  # bytes; a report can hold many rows
+# Head pointers and the record kind each must name. The audit pointer is always set.
+POINTERS = (
+    ("audit", Audit),
+    ("cas", CasVersion),
+    ("fas", FasVersion),
+    ("report", Report),
+    ("approved_cas", CasVersion),
+)
 
 
 class _StaleIndex(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     digests: list[Digest]
+
+
+def _distinct(values: Iterable[str], what: str) -> None:
+    listed = list(values)
+    if len(set(listed)) != len(listed):
+        raise ValueError(f"duplicate {what}")
+
+
+def _within(names: Iterable[str], known: set[str], what: str) -> None:
+    unknown = sorted(set(names) - known)
+    if unknown:
+        raise ValueError(f"{what} names {unknown}, which this version does not contain")
+
+
+def _ref(obligation: Obligation) -> str:
+    return f"{obligation.id}@{obligation.version}"
+
+
+def _committed_length(fd: int) -> int:
+    """Bytes through the last newline. Anything after it is a torn write that a new event must not follow."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    data = b"".join(iter(lambda: os.read(fd, 65536), b""))
+    return data.rfind(b"\n") + 1
 
 
 class Store:
@@ -37,15 +89,30 @@ class Store:
 
     @classmethod
     def create(cls, state: Path, audit: Audit) -> "Store":
-        path = state_directory(state) / AUDITS / audit.id
-        if path.exists():
+        """Build the audit's directory under a staging name, then rename it into place."""
+        if not ID.fullmatch(audit.id):
+            raise ValueError(f"invalid audit ID: {audit.id!r}")
+        audits = state_directory(state) / AUDITS
+        final = audits / audit.id
+        if final.exists():
             raise FileExistsError(f"audit already exists: {audit.id}")
-        durable_directory(path / RECORDS)
-        store = cls(path)
-        audit_digest = store.put(audit)
-        store.record_event("created", audit_digest)
-        store.set_head(audit=audit_digest)
-        return store
+        staging = (
+            audits / f".create-{secrets.token_hex(8)}"
+        )  # not an audit ID, so list_audits skips it
+        durable_directory(staging / RECORDS)
+        try:
+            store = cls(staging)
+            audit_digest = store.put(audit)
+            store.record_event("created", audit_digest)
+            store.set_head(audit=audit_digest)
+            if final.exists():
+                raise FileExistsError(f"audit already exists: {audit.id}")
+            staging.rename(final)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        sync_directory(audits)
+        return cls(final)
 
     @classmethod
     def open(cls, state: Path, audit_id: str) -> "Store":
@@ -57,12 +124,14 @@ class Store:
         return cls(path)
 
     def put(self, record: Record) -> str:
-        """Store a record and return its digest. Every digest it depends on must already be stored."""
+        """Store a record and return its digest.
+
+        The record's dependencies must already be stored, be the kinds the record rests on, and agree with
+        the record's own names (see _verify). Nothing is written when a check fails.
+        """
         data = json_bytes(record.model_dump(mode="json"))
         name = digest(data)
-        for dependency in getattr(record, "depends", []):
-            if not self._file(dependency).is_file():
-                raise ValueError(f"record depends on an unknown digest: {dependency}")
+        self._verify(record)
         if not self._file(name).exists():
             write_record(self._file(name), data)
         return name
@@ -72,8 +141,19 @@ class Store:
         does not match its digest or does not validate."""
         return kind.model_validate(decode_json(self._read(record_digest), limit=MAX_RECORD))
 
+    def read_json(self, record_digest: str) -> dict:
+        """The raw record as a JSON object, after the digest check. Raises FileNotFoundError for an unknown digest
+        and ValueError when the content does not match its digest or is not a JSON object."""
+        value = decode_json(self._read(record_digest), limit=MAX_RECORD)
+        if not isinstance(value, dict):
+            raise ValueError(f"record is not a JSON object: {record_digest}")
+        return value
+
     def head(self) -> Head:
-        return Head.model_validate(decode_json((self.path / HEAD).read_bytes()))
+        """The current pointers. Raises FileNotFoundError when a pointer names a record that is not stored."""
+        head = Head.model_validate(decode_json((self.path / HEAD).read_bytes()))
+        self._check_pointers(head)
+        return head
 
     def set_head(
         self,
@@ -82,35 +162,37 @@ class Store:
         cas: str | None = None,
         fas: str | None = None,
         report: str | None = None,
+        approved_cas: str | None = None,
     ) -> Head:
         """Move the named pointers; a pointer passed as None keeps its current value."""
         current = self.head().model_dump() if (self.path / HEAD).exists() else {}
-        changes = {"audit": audit, "cas": cas, "fas": fas, "report": report}
+        changes = {
+            "audit": audit,
+            "cas": cas,
+            "fas": fas,
+            "report": report,
+            "approved_cas": approved_cas,
+        }
         head = Head.model_validate(
             {**current, **{k: v for k, v in changes.items() if v is not None}}
         )
-        self.get(head.audit, Audit)
-        for pointer, kind in (
-            (head.cas, CasVersion),
-            (head.fas, FasVersion),
-            (head.report, Report),
-        ):
-            if pointer is not None:
-                self.get(pointer, kind)
+        self._check_pointers(head)
         write_record(self.path / HEAD, json_bytes(head.model_dump(mode="json")))
         return head
 
     def record_event(self, kind: str, record_digest: str = "", note: str = "") -> Event:
         event = Event(at=datetime.now(UTC), kind=kind, record=record_digest, note=note)
         line = json_bytes(event.model_dump(mode="json"))
-        fd = os.open(
-            self.path / EVENTS, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600
-        )
+        fd = os.open(self.path / EVENTS, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
+            # Cut off a torn final line from an interrupted write, so the new line starts on its own.
+            committed = _committed_length(fd)
+            os.ftruncate(fd, committed)
+            os.lseek(fd, committed, os.SEEK_SET)
             view = memoryview(line)
             while view:
                 view = view[os.write(fd, view) :]
-            os.fsync(fd)
+            full_sync(fd)
         finally:
             os.close(fd)
         sync_directory(self.path)
@@ -121,11 +203,8 @@ class Store:
             data = (self.path / EVENTS).read_bytes()
         except FileNotFoundError:
             return []
-        lines = data.split(b"\n")
-        if (
-            lines.pop()
-        ):  # the journal ends with a newline; anything after the last one is a torn write
-            raise ValueError("event journal ends in a partial line")
+        # Every write ends with a newline, so the piece after the last one is a torn final write. It is ignored.
+        lines = data.split(b"\n")[:-1]
         events = []
         for line in lines:
             event = Event.model_validate(decode_json(line))
@@ -164,6 +243,93 @@ class Store:
             index = _StaleIndex(digests=sorted(already | fresh))
             write_record(self.path / STALE, json_bytes(index.model_dump(mode="json")))
         return fresh
+
+    def _verify(self, record: Record) -> None:
+        """Check a record's dependencies against what they are and against the names the record states.
+
+        Staleness walks `depends`, so the two must agree: a claim's obligation depends on exactly the claims it names,
+        a check on exactly the obligations it names, a finding's obligation must be tested by one of its runs' checks,
+        and a gap's ref must name one of its dependencies.
+        """
+        dependencies = getattr(record, "depends", [])
+        _distinct(dependencies, "dependency digest")
+        for dependency in dependencies:
+            if not self._file(dependency).is_file():
+                raise ValueError(f"record depends on an unknown digest: {dependency}")
+        match record:
+            case CasVersion():
+                ids = [self._load(claim, Claim).id for claim in record.claims]
+                _distinct(ids, "claim ID")
+                known = set(ids)
+                for coverage in record.coverage.values():
+                    _within(coverage.claim_ids, known, "coverage")
+                for intent in record.held:
+                    _within(intent.affected_claim_ids, known, "held intent")
+                for targets in record.merges.values():
+                    _within(targets, known, "claim merge")
+            case Obligation():
+                named = {self._load(claim, Claim).id for claim in record.depends}
+                if named != set(record.claim_ids):
+                    raise ValueError("an obligation depends on exactly the claims it names")
+            case FasVersion():
+                self._load(record.cas, CasVersion)
+                refs = {
+                    _ref(self._load(obligation, Obligation)) for obligation in record.obligations
+                }
+                for targets in record.merges.values():
+                    _within(targets, refs, "obligation merge")
+            case Check():
+                refs = {_ref(self._load(obligation, Obligation)) for obligation in record.depends}
+                if refs != set(record.obligations):
+                    raise ValueError("a check depends on exactly the obligations it names")
+            case RunRecord():
+                self._load(record.check, Check)
+            case Finding():
+                covered: set[str] = set()
+                for run in record.runs:
+                    covered.update(self._load(self._load(run, RunRecord).check, Check).obligations)
+                if record.obligation not in covered:
+                    raise ValueError(f"no check of the finding's runs tests {record.obligation}")
+            case Gap():
+                known = set().union(*(self._keys(dependency) for dependency in record.depends))
+                if record.ref not in known:
+                    raise ValueError(f"gap ref {record.ref} is not one of its dependencies")
+            case Report():
+                for finding in record.findings:
+                    self._load(finding, Finding)
+                for gap in record.gaps:
+                    self._load(gap, Gap)
+                self._load(record.cas, CasVersion)
+                self._load(record.fas, FasVersion)
+                for row in record.results:
+                    for run in row.replay:
+                        self._load(run, RunRecord)
+                if record.frozen_digest is not None:
+                    frozen = self._load(record.frozen_digest, Report)
+                    if frozen.state is not ReportState.DRAFT:
+                        raise ValueError("a published report freezes a draft report")
+            case _:
+                pass
+
+    def _keys(self, dependency: str) -> set[str]:
+        """The claim ID or obligation ref that a gap's dependency is known by."""
+        try:
+            return {self._load(dependency, Claim).id}
+        except ValueError:
+            return {_ref(self._load(dependency, Obligation))}
+
+    def _load[T: Record](self, record_digest: str, kind: type[T]) -> T:
+        """Load a dependency as `kind`, reporting a missing or wrong-kind record as a ValueError."""
+        try:
+            return self.get(record_digest, kind)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{record_digest} is not a stored {kind.__name__}") from exc
+
+    def _check_pointers(self, head: Head) -> None:
+        for field, kind in POINTERS:
+            pointer = getattr(head, field)
+            if pointer is not None:
+                self.get(pointer, kind)
 
     def _file(self, record_digest: str) -> Path:
         if not DIGEST.fullmatch(record_digest):

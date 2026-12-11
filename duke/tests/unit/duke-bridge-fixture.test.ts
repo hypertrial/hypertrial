@@ -5,7 +5,7 @@ import { validateBridgeResult } from '../../packages/contracts/src/index.js';
 
 // The bridge fixture at the repository root is shared with Hypertrial's tests, so every example must match Duke's schemas.
 type Example = { id?: number; result?: unknown; error?: { code: unknown; message: unknown } } & Record<string, unknown>;
-const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url)), 'utf8')) as { examples: Record<string, Example> };
+const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../tests/fixtures/duke-bridge-v3.json', import.meta.url)), 'utf8')) as { examples: Record<string, Example> };
 
 // The method whose result each example is, for the results Duke reads. A JSON-RPC reply (id and result) is checked by its result.
 const resultMethods: Record<string, string> = {
@@ -23,6 +23,15 @@ const resultMethods: Record<string, string> = {
   runnerStatusRunning: 'runner.stop',
   apiKeySet: 'settings.setApiKey',
   apiKeyCleared: 'settings.clearApiKey',
+  repoRefs: 'repo.refs',
+  auditCreated: 'audit.create',
+  auditList: 'audit.list',
+  auditGet: 'audit.get',
+  auditRunStarted: 'audit.run',
+  auditCancelled: 'audit.cancel',
+  auditBudgetSet: 'audit.setBudget',
+  inventory: 'inventory.get',
+  recordRaw: 'record.get',
 };
 const errorExamples = ['conflictError', 'apiKeyInvalidError'];
 // Requests, and lean results Duke no longer reads.

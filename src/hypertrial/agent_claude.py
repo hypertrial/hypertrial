@@ -111,6 +111,11 @@ def _stop_error(message: anthropic.types.Message) -> ValueError:
     return ValueError(f"response stopped without end_turn: {message.stop_reason}")
 
 
+def _connect_failed(exc: anthropic.APIConnectionError) -> bool:
+    """True only for a failure to connect: the request was never written. Any other connection error may have been sent."""
+    return isinstance(exc.__cause__, (httpx2.ConnectError, httpx2.ConnectTimeout))
+
+
 def _retryable(exc: anthropic.APIError) -> bool:
     if isinstance(exc, anthropic.APIConnectionError):
         return True
@@ -177,7 +182,8 @@ class ClaudeAgent:
         deadline = time.monotonic() + timeout_seconds
         key: str | None = None
         usage: dict | None = None
-        state: dict[str, Any] = {}
+        # unknown_attempts: earlier attempts that were sent, failed without usage, and were retried (each billed unknown).
+        state: dict[str, Any] = {"unknown_attempts": 0}
         try:
             if self._cancelled.is_set():
                 raise _Cancelled("operation cancelled")
@@ -220,6 +226,7 @@ class ClaudeAgent:
                 "session_id": session_id,
                 "model": self.model,
                 "backend": "claude",
+                "unknown_attempts": state["unknown_attempts"],
             }
         except (
             anthropic.APIError,
@@ -246,9 +253,10 @@ class ClaudeAgent:
                 "model": self.model,
                 "backend": "claude",
                 "usage": usage,
+                "unknown_attempts": state["unknown_attempts"],
             }
             if (
-                usage is None and state.get("sent")
+                usage is None and state.get("attempt_sent")
             ):  # the request was sent: billed unless proven otherwise, with no final message to price
                 failure["usage_unknown"] = True
                 if state.get("started"):  # message_start arrived: its partial usage is billed
@@ -271,8 +279,15 @@ class ClaudeAgent:
         # shortcut: the SDK still reads ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_LOG and ANTHROPIC_WEBHOOK_SIGNING_KEY from the environment; other headers from it go out with every request. Upgrade by passing extra_headers per request if that variable can come from untrusted input.
         # An explicit api_key and base_url stop the SDK reading ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL.
         # max_retries=0: the SDK would sleep through an uncapped retry-after outside cancel_all, so _send retries itself.
-        with anthropic.Anthropic(api_key=key, base_url=_BASE_URL, max_retries=0) as client:
+        # The key is a client default, so it is the header an env X-Api-Key cannot replace and no per-request log carries it.
+        with anthropic.Anthropic(
+            api_key=key,
+            base_url=_BASE_URL,
+            max_retries=0,
+            default_headers={"X-Api-Key": key},
+        ) as client:
             for attempt in range(_MAX_ATTEMPTS):
+                state["attempt_sent"] = False
                 if self._cancelled.is_set():
                     raise _Cancelled("operation cancelled")
                 remaining = deadline - time.monotonic()
@@ -280,25 +295,27 @@ class ClaudeAgent:
                     raise TimeoutError("Claude request timed out")
                 try:
                     return self._stream(
-                        client.with_options(timeout=remaining),
-                        key,
-                        prompt,
-                        schema,
-                        max_tokens,
-                        state,
+                        client.with_options(timeout=remaining), prompt, schema, max_tokens, state
                     )
                 except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
                     if self._cancelled.is_set():
                         raise _Cancelled("operation cancelled") from exc
+                    if isinstance(exc, anthropic.APIConnectionError) and not _connect_failed(exc):
+                        state["attempt_sent"] = (
+                            True  # the request may have been written: billed unless proven otherwise
+                        )
                     if state.get("started") or attempt == _MAX_ATTEMPTS - 1 or not _retryable(exc):
                         raise
                     self._pause(_retry_delay(attempt, exc), deadline)
+                    if state[
+                        "attempt_sent"
+                    ]:  # sent, failed without usage, and retried: billed unknown
+                        state["unknown_attempts"] += 1
         raise RuntimeError("Claude retry limit reached")
 
     def _stream(
         self,
         client: anthropic.Anthropic,
-        key: str,
         prompt: str,
         schema: dict,
         max_tokens: int,
@@ -313,11 +330,8 @@ class ClaudeAgent:
                 "effort": self.effort,
                 "format": {"type": "json_schema", "schema": _supported_schema(schema)},
             },
-            extra_headers={
-                "X-Api-Key": key
-            },  # the last header layer: an env X-Api-Key cannot replace the Keychain key
         ) as stream:
-            state.update(stream=stream, sent=True)  # entering the stream sent the request
+            state.update(stream=stream, attempt_sent=True)  # entering the stream sent the request
             with self._lock:
                 self._streams.add(stream)
             try:

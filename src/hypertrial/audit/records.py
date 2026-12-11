@@ -133,6 +133,16 @@ class FindingState(StrEnum):
     REJECTED = "rejected"
 
 
+class CritiqueVerdict(StrEnum):
+    REPRODUCED = "reproduced"
+    WITNESS_CONFIRMED = "witness_confirmed"
+    REJECTED = "rejected"
+
+
+# Critique verdicts that count toward corroborating a finding.
+CORROBORATING = frozenset({CritiqueVerdict.REPRODUCED, CritiqueVerdict.WITNESS_CONFIRMED})
+
+
 class GapLabel(StrEnum):
     INCONCLUSIVE = "inconclusive"
     UNSUPPORTED = "unsupported"
@@ -192,6 +202,13 @@ class InventoryItem(Record):
     path: RelPath
     kind: InventoryKind
     blob_digest: ObjectId  # Git object ID of the blob at the pinned revision
+    symlink: bool = False  # the blob is a link target, which is never classified as code or tests
+
+    @model_validator(mode="after")
+    def _symlink_is_other(self) -> Self:
+        if self.symlink and self.kind is not InventoryKind.OTHER:
+            raise ValueError("a symlink is classified other")
+        return self
 
 
 class Inventory(Record):
@@ -294,6 +311,9 @@ class FasVersion(Record):
     version: int = Field(ge=1)
     cas: Digest  # the CAS version this FAS derives from
     obligations: list[Digest]
+    # Prior obligation ref to the refs it became, as the CAS merge map does for claims. Assumptions and
+    # counterexample findings carry over to the new obligations through this map.
+    merges: dict[Ref, list[Ref]] = {}
     depends: list[Digest]
 
     @model_validator(mode="after")
@@ -301,6 +321,8 @@ class FasVersion(Record):
         _unique(self.obligations, "obligation digest")
         if self.depends != [self.cas, *self.obligations]:
             raise ValueError("depends must list the CAS digest, then the obligation digests")
+        for targets in self.merges.values():
+            _unique(targets, "merge target")
         return self
 
 
@@ -393,11 +415,12 @@ class Check(Record):
     depends: list[Digest]  # digests of the Obligation records it tests
 
     @model_validator(mode="after")
-    def _body_matches_kind(self) -> Self:
+    def _consistent(self) -> Self:
         if isinstance(self.body, TraceBody) != (self.kind is CheckKind.TRACE):
             raise ValueError(
                 "a trace check needs a trace body; z3 and lean checks need a proof body"
             )
+        _unique(self.obligations, "obligation ref")
         return self
 
 
@@ -422,6 +445,7 @@ class RunRecord(Record):
     observations: list[Observed] = []
     unattempted: list[Ident] = []  # step IDs never reached
     outcome: RunOutcome
+    limits: list[Text] = []  # what the run could not establish, such as a model-only result
     depends: list[Digest]
 
     @model_validator(mode="after")
@@ -432,12 +456,17 @@ class RunRecord(Record):
         attempted = {item.step for item in self.observations}
         if attempted & set(self.unattempted):
             raise ValueError("a step cannot be both observed and unattempted")
+        all_matched = all(item.matched for item in self.observations)
+        if self.outcome is RunOutcome.PASSED and (self.unattempted or not all_matched):
+            raise ValueError("a passed run has no unattempted steps and every observation matched")
+        if self.outcome is RunOutcome.FAILED and all_matched:
+            raise ValueError("a failed run has at least one unmatched observation")
         return self
 
 
 class Critique(Record):
     agent: Text  # the Discriminator that qualified or reproduced the finding
-    verdict: Text
+    verdict: CritiqueVerdict
     notes: str = ""
 
 
@@ -451,6 +480,7 @@ class Finding(Record):
     obligation: Ref
     verdict: Verdict
     state: FindingState
+    proposer: Text  # the agent that proposed the finding
     runs: list[Digest] = Field(min_length=1)  # digests of the RunRecords it rests on
     cited: list[Cite] = []
     critiques: list[Critique] = []
@@ -460,8 +490,14 @@ class Finding(Record):
     def _consistent(self) -> Self:
         if self.depends != self.runs:
             raise ValueError("depends must list the run digests, in order")
-        if self.state is FindingState.CORROBORATED and not self.critiques:
-            raise ValueError("a corroborated finding needs a separate Discriminator's critique")
+        if any(critique.agent == self.proposer for critique in self.critiques):
+            raise ValueError("a finding's proposer cannot critique it")
+        if self.state is FindingState.CORROBORATED and not any(
+            critique.verdict in CORROBORATING for critique in self.critiques
+        ):
+            raise ValueError(
+                "a corroborated finding needs a reproduced or witness-confirmed critique from another agent"
+            )
         return self
 
 
@@ -480,6 +516,7 @@ class ResultRow(Record):
     coverage: str
     limits: str
     applicability: Text  # model or implementation
+    fresh: bool = False  # the result was produced against the current inputs
     replay: list[Digest] = []  # run digests that replay the result
 
 
@@ -496,11 +533,20 @@ class Report(Record):
     frozen_digest: Digest | None = None  # the draft this published report freezes
     depends: list[Digest]
 
+    @property
+    def expected_depends(self) -> list[str]:
+        """The digests this report rests on, in order: CAS, FAS, findings, gaps, replay runs, then the draft."""
+        replay = [digest for row in self.results for digest in row.replay]
+        expected = [self.cas, self.fas, *self.findings, *self.gaps, *replay]
+        if self.frozen_digest is not None:
+            expected.append(self.frozen_digest)
+        return list(dict.fromkeys(expected))
+
     @model_validator(mode="after")
     def _consistent(self) -> Self:
-        if self.depends != [self.cas, self.fas, *self.findings, *self.gaps]:
+        if self.depends != self.expected_depends:
             raise ValueError(
-                "depends must list the CAS, FAS, finding and gap digests, in that order"
+                "depends must list the report's digests: " + ", ".join(self.expected_depends)
             )
         if (self.state is ReportState.PUBLISHED) != (self.frozen_digest is not None):
             raise ValueError("a published report names the draft it freezes; a draft names none")
@@ -512,6 +558,9 @@ class Head(Record):
     cas: Digest | None = None
     fas: Digest | None = None
     report: Digest | None = None
+    approved_cas: Digest | None = (
+        None  # the CAS version the human approved, which the FAS derives from
+    )
 
 
 class Event(Record):

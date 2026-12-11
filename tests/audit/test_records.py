@@ -1,5 +1,21 @@
 import pytest
-from builders import FAKE_DIGEST, REVISION, audit, cas, check, claim, finding, obligation, run
+from builders import (
+    FAKE_DIGEST,
+    OTHER_DIGEST,
+    REVISION,
+    audit,
+    cas,
+    check,
+    claim,
+    fas,
+    finding,
+    gap,
+    head,
+    obligation,
+    report,
+    result_row,
+    run,
+)
 from pydantic import ValidationError
 
 from hypertrial.audit.records import (
@@ -8,8 +24,10 @@ from hypertrial.audit.records import (
     Check,
     Claim,
     Coverage,
+    FasVersion,
     Finding,
     Head,
+    InventoryItem,
     Report,
     RunRecord,
     Scope,
@@ -17,9 +35,22 @@ from hypertrial.audit.records import (
 )
 from hypertrial.canonical import json_bytes
 
+THIRD_DIGEST = "d" * 64
+
 
 def _wire(record):
     return json_bytes(record.model_dump(mode="json"))
+
+
+def _observed(matched: bool) -> list[dict]:
+    return [
+        {
+            "step": "s1",
+            "observation": "obs1",
+            "observed": {"kind": "returns", "value": None},
+            "matched": matched,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -31,13 +62,29 @@ def _wire(record):
         obligation(depends=[FAKE_DIGEST]),
         check(),
         run(),
+        run(outcome="passed", unattempted=[]),
+        run(outcome="failed", unattempted=[], observations=_observed(False)),
         finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "reproduced"}]),
+        finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "witness_confirmed"}]),
+        fas(obligations=[FAKE_DIGEST], merges={"o1@1": ["o1@2"]}),
         cas(
             claims=[FAKE_DIGEST],
-            depends=[FAKE_DIGEST],
             coverage={"src/queue.py": {"status": "mapped", "claim_ids": ["c1"]}},
         ),
+        gap(depends=[FAKE_DIGEST]),
+        report(),
+        report(
+            results=[result_row(replay=[THIRD_DIGEST])],
+            depends=[FAKE_DIGEST, OTHER_DIGEST, THIRD_DIGEST],
+        ),
+        report(
+            state="published",
+            frozen_digest=THIRD_DIGEST,
+            depends=[FAKE_DIGEST, OTHER_DIGEST, THIRD_DIGEST],
+        ),
         Head(audit=FAKE_DIGEST),
+        head(approved_cas=FAKE_DIGEST),
+        InventoryItem(path="src/link.py", kind="other", blob_digest="a" * 40, symlink=True),
     ],
 )
 def test_round_trip_preserves_the_record(record):
@@ -79,6 +126,10 @@ def test_records_are_frozen():
         audit().status = "published"
 
 
+def test_result_rows_default_to_not_fresh():
+    assert result_row().fresh is False
+
+
 @pytest.mark.parametrize(
     "build",
     [
@@ -107,6 +158,7 @@ def test_records_are_frozen():
         lambda: cas(claims=[FAKE_DIGEST], depends=[]),
         lambda: check(kind="z3"),  # a z3 check needs a proof body, not trace steps
         lambda: check(obligations=["o1"]),  # refs are ID@version
+        lambda: check(obligations=["o1@1", "o1@1"]),
         lambda: check(
             body={
                 "entry_point": "queue.Queue",
@@ -154,8 +206,29 @@ def test_records_are_frozen():
         ),
         lambda: run(depends=[FAKE_DIGEST, FAKE_DIGEST]),  # depends must be exactly the check digest
         lambda: run(unattempted=["s1"]),  # s1 is observed in the default fixture
+        # A3: a passed run attempted every step and matched every observation.
+        lambda: run(outcome="passed"),  # s2 is unattempted
+        lambda: run(outcome="passed", unattempted=[], observations=_observed(False)),
+        # A3: a failed run has an observation that did not match.
+        lambda: run(outcome="failed", unattempted=[]),
         lambda: finding(depends=[FAKE_DIGEST, FAKE_DIGEST], runs=[FAKE_DIGEST]),
         lambda: finding(state="corroborated"),  # needs a separate critique
+        # A7: the proposer cannot critique its own finding, and corroboration needs a confirming critic.
+        lambda: finding(critiques=[{"agent": "p1", "verdict": "reproduced"}]),
+        lambda: finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "rejected"}]),
+        lambda: finding(state="corroborated", critiques=[{"agent": "p1", "verdict": "reproduced"}]),
+        lambda: finding(critiques=[{"agent": "d2", "verdict": "maybe"}]),  # not a verdict
+        # A4: merge targets are distinct refs.
+        lambda: fas(obligations=[FAKE_DIGEST], merges={"o1@1": ["o1@2", "o1@2"]}),
+        lambda: InventoryItem(path="a.py", kind="code", blob_digest="a" * 40, symlink=True),
+        lambda: gap(ref="", depends=[FAKE_DIGEST]),
+        # A2: depends must name the replay runs, and a published report its frozen draft.
+        lambda: report(results=[result_row(replay=[THIRD_DIGEST])]),
+        lambda: report(state="published"),
+        lambda: report(state="draft", frozen_digest=THIRD_DIGEST),
+        lambda: report(
+            state="published", frozen_digest=THIRD_DIGEST, depends=[FAKE_DIGEST, OTHER_DIGEST]
+        ),
         lambda: Report.model_validate(
             {
                 "audit": "aud-1",
@@ -182,6 +255,13 @@ def test_a_finding_depends_on_its_runs():
         Finding.model_validate(finding().model_dump(mode="json") | {"depends": []})
 
 
+def test_a_finding_needs_a_proposer():
+    data = finding().model_dump(mode="json")
+    del data["proposer"]
+    with pytest.raises(ValidationError):
+        Finding.model_validate(data)
+
+
 def test_enums_and_bounds_reject_unknown_values():
     with pytest.raises(ValidationError):
         Claim.model_validate(claim().model_dump(mode="json") | {"kind": "guess"})
@@ -191,3 +271,5 @@ def test_enums_and_bounds_reject_unknown_values():
         CasVersion.model_validate(cas().model_dump(mode="json") | {"version": 0})
     with pytest.raises(ValidationError):
         Check.model_validate(check().model_dump(mode="json") | {"kind": "proof"})
+    with pytest.raises(ValidationError):
+        FasVersion.model_validate(fas().model_dump(mode="json") | {"version": 0})

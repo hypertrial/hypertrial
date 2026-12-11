@@ -1,12 +1,30 @@
-"""Valid sample records for the audit tests. Each builder takes keyword overrides for the fields a test changes."""
+"""Valid sample records for the audit tests. Each builder takes keyword overrides for the fields a test changes.
+
+The builders return records only, with `depends` set to placeholder digests. Tests that store records build real chains
+with Store.put, so each dependency is a stored record (see test_store.py).
+"""
 
 from datetime import UTC, datetime
 
-from hypertrial.audit.records import Audit, CasVersion, Check, Claim, Finding, Obligation, RunRecord
+from hypertrial.audit.records import (
+    Audit,
+    CasVersion,
+    Check,
+    Claim,
+    FasVersion,
+    Finding,
+    Gap,
+    Head,
+    Obligation,
+    Report,
+    ResultRow,
+    RunRecord,
+)
 
 REVISION = "1" * 40
 CREATED = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 FAKE_DIGEST = "f" * 64
+OTHER_DIGEST = "e" * 64
 
 
 def audit(**changes) -> Audit:
@@ -35,7 +53,10 @@ def claim(**changes) -> Claim:
 
 def cas(**changes) -> CasVersion:
     fields = {"version": 1, "claims": [], "coverage": {}, "depends": []}
-    return CasVersion.model_validate({**fields, **changes})
+    fields.update(changes)
+    if "claims" in changes and "depends" not in changes:
+        fields["depends"] = changes["claims"]
+    return CasVersion.model_validate(fields)
 
 
 def obligation(**changes) -> Obligation:
@@ -49,6 +70,14 @@ def obligation(**changes) -> Obligation:
         "depends": [],
     }
     return Obligation.model_validate({**fields, **changes})
+
+
+def fas(**changes) -> FasVersion:
+    fields = {"version": 1, "cas": FAKE_DIGEST, "obligations": [], "depends": []}
+    fields.update(changes)
+    if "obligations" in changes and "depends" not in changes:
+        fields["depends"] = [fields["cas"], *changes["obligations"]]
+    return FasVersion.model_validate(fields)
 
 
 def _outcome(value) -> dict:
@@ -97,10 +126,12 @@ def check(**changes) -> Check:
         "body": trace_body(),
         "depends": [FAKE_DIGEST],
     }
-    return Check.model_validate({**fields, **changes})
+    fields.update(changes)
+    return Check.model_validate(fields)
 
 
 def run(**changes) -> RunRecord:
+    """A stopped run: s1 observed and matched, s2 unattempted."""
     fields = {
         "check": FAKE_DIGEST,
         "revision": REVISION,
@@ -126,6 +157,7 @@ def finding(**changes) -> Finding:
         "obligation": "o1@1",
         "verdict": "contradicts",
         "state": "candidate",
+        "proposer": "p1",
         "runs": [FAKE_DIGEST],
         "depends": [FAKE_DIGEST],
     }
@@ -133,3 +165,44 @@ def finding(**changes) -> Finding:
     if "runs" in changes and "depends" not in changes:
         fields["depends"] = changes["runs"]
     return Finding.model_validate(fields)
+
+
+def gap(**changes) -> Gap:
+    fields = {"ref": "o1@1", "label": "unattempted", "reason": "no trace reached it", "depends": []}
+    fields.update(changes)
+    return Gap.model_validate(fields)
+
+
+def result_row(**changes) -> ResultRow:
+    fields = {
+        "obligation": "o1@1",
+        "cornerstone": True,
+        "result": "contradicts",
+        "evidence": "behavioral",
+        "coverage": "queue",
+        "limits": "one queue",
+        "applicability": "implementation",
+    }
+    return ResultRow.model_validate({**fields, **changes})
+
+
+def report(**changes) -> Report:
+    """A draft report over placeholder CAS and FAS digests. Pass `depends` when rows or findings add digests."""
+    fields = {
+        "audit": "aud-1",
+        "revision": REVISION,
+        "scope": {"paths": [], "note": ""},
+        "cas": FAKE_DIGEST,
+        "fas": OTHER_DIGEST,
+        "results": [],
+        "findings": [],
+        "gaps": [],
+        "state": "draft",
+        "depends": [FAKE_DIGEST, OTHER_DIGEST],
+    }
+    fields.update(changes)
+    return Report.model_validate(fields)
+
+
+def head(**changes) -> Head:
+    return Head.model_validate({"audit": FAKE_DIGEST} | changes)

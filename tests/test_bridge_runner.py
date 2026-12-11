@@ -20,7 +20,7 @@ from hypertrial.bridge import Bridge, serve
 from hypertrial.state import state_directory
 
 RUNNER_SCOPE = {"kind": "runner.start", "recreate": False}
-FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())[
+FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())[
     "examples"
 ]
 

@@ -8,10 +8,14 @@ from fractions import Fraction
 from . import pricing
 from .agent_claude import ClaudeAgent
 
+_FRAMING_BYTES = 4096  # the API adds framing and structured-output instructions to the input; a fixed allowance covers them
+
 
 def _reservation(model: str, prompt: str, schema: dict, max_tokens: int) -> int:
     """The most one call can cost. A token is at least one byte, so the prompt and schema bytes bound the input tokens."""
-    prompt_bound = len(prompt.encode("utf-8")) + len(json.dumps(schema).encode("utf-8"))
+    prompt_bound = (
+        len(prompt.encode("utf-8")) + len(json.dumps(schema).encode("utf-8")) + _FRAMING_BYTES
+    )
     return pricing.claude_worst_case_units(model, prompt_bound, max_tokens)
 
 
@@ -27,16 +31,18 @@ def _outcome(
     model: str, result: dict, reserve: int, stopping: Callable[[], bool]
 ) -> tuple[int | Fraction, str | None]:
     """What a finished call costs, and why the run must stop if it must."""
+    # Each earlier attempt that was sent, failed without usage and was retried is billed at the reservation.
+    unknown = reserve * result.get("unknown_attempts", 0)
     if result.get("usage_unknown"):
         # Billed but not readable, and partial usage is only a lower bound: it settles at the reservation.
         # A call cut short by our own stop ends the run as that stop; it is not an unmetered call.
         if result.get("cancelled") is True and stopping():
-            return reserve, None
-        return reserve, "usage unknown"
+            return reserve + unknown, None
+        return reserve + unknown, "usage unknown"
     try:
-        return _billed(model, result), None
+        return _billed(model, result) + unknown, None
     except ValueError:
-        return reserve, "usage not reported"
+        return reserve + unknown, "usage not reported"
 
 
 class CostCap:
@@ -80,7 +86,12 @@ class CostCap:
                 reserve
             )  # nothing in flight can free room: the cap stops the session
             if halted:
-                self.reason = "cost cap reached"
+                # With nothing spent yet, the refusal is about this call's size, not about spend.
+                self.reason = (
+                    "cost cap reached"
+                    if self._spent_units
+                    else "this call's worst case does not fit the remaining budget"
+                )
             refusal = self.reason
             if refusal is None:
                 self._in_flight += 1

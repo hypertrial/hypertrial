@@ -1,11 +1,26 @@
+import errno
 import hashlib
 import stat
 from pathlib import Path
 
 import pytest
-from builders import FAKE_DIGEST, audit, cas, check, claim, finding, obligation, run
+from builders import (
+    FAKE_DIGEST,
+    audit,
+    cas,
+    check,
+    claim,
+    fas,
+    finding,
+    gap,
+    obligation,
+    report,
+    result_row,
+    run,
+)
 
-from hypertrial.audit.records import Audit, Claim, Finding
+from hypertrial import state as state_module
+from hypertrial.audit.records import Audit, Claim, Finding, Report
 from hypertrial.audit.store import Store, list_audits
 from hypertrial.canonical import json_bytes
 
@@ -72,9 +87,172 @@ def test_unknown_and_malformed_digests_are_refused(store):
         store.get("../head", Claim)
 
 
+def test_read_json_returns_the_raw_record_and_refuses_tampering_and_unknown_digests(store):
+    digest = store.put(claim())
+    assert store.read_json(digest) == claim().model_dump(mode="json")
+    path = _record_path(store, digest)
+    path.write_bytes(path.read_bytes().replace(b"arrival", b"departure"))
+    with pytest.raises(ValueError, match="does not match its digest"):
+        store.read_json(digest)
+    with pytest.raises(FileNotFoundError):
+        store.read_json("0" * 64)
+
+
 def test_put_refuses_a_dependency_that_is_not_stored(store):
     with pytest.raises(ValueError, match="unknown digest"):
         store.put(obligation(depends=[FAKE_DIGEST]))
+
+
+def test_put_refuses_a_duplicate_dependency(store, chain):
+    with pytest.raises(ValueError, match="duplicate dependency"):
+        store.put(obligation(id="o2", depends=[chain["c1"], chain["c1"]]))
+
+
+# A1: staleness edges agree with the names each record states.
+
+
+def test_an_obligation_depends_on_exactly_the_claims_it_names(store, chain):
+    with pytest.raises(ValueError, match="exactly the claims it names"):
+        store.put(obligation(id="o2", claim_ids=["c1"], depends=[chain["c2"]]))
+    with pytest.raises(ValueError, match="exactly the claims it names"):
+        store.put(obligation(id="o2", claim_ids=["c1", "c2"], depends=[chain["c1"]]))
+    with pytest.raises(ValueError, match="not a stored Claim"):
+        store.put(obligation(id="o2", depends=[chain["chk"]]))
+
+
+def test_a_check_depends_on_exactly_the_obligations_it_names(store, chain):
+    second = store.put(obligation(id="o2", depends=[chain["c1"]]))
+    with pytest.raises(ValueError, match="exactly the obligations it names"):
+        store.put(check(id="chk2", obligations=["o1@1", "o2@1"], depends=[chain["obl"]]))
+    with pytest.raises(ValueError, match="exactly the obligations it names"):
+        store.put(check(id="chk2", obligations=["o1@1"], depends=[second]))
+    with pytest.raises(ValueError, match="not a stored Obligation"):
+        store.put(check(id="chk2", depends=[chain["c1"]]))
+    store.put(check(id="chk2", obligations=["o1@1", "o2@1"], depends=[chain["obl"], second]))
+
+
+def test_a_run_depends_on_a_stored_check(store, chain):
+    with pytest.raises(ValueError, match="not a stored Check"):
+        store.put(run(check=chain["c1"]))
+
+
+def test_a_finding_needs_its_obligation_tested_by_one_of_its_runs(store, chain):
+    with pytest.raises(ValueError, match="no check of the finding's runs tests o9@1"):
+        store.put(finding(id="f2", obligation="o9@1", runs=[chain["run"]]))
+    store.put(finding(id="f2", obligation="o1@1", runs=[chain["run"]]))
+
+
+def test_a_gap_ref_must_name_one_of_its_dependencies(store, chain):
+    with pytest.raises(ValueError, match="not one of its dependencies"):
+        store.put(gap(ref="o9@1", depends=[chain["obl"]]))
+    with pytest.raises(ValueError, match="not one of its dependencies"):
+        store.put(gap(ref="o1@1", depends=[]))
+    assert store.put(gap(ref="o1@1", depends=[chain["obl"]]))
+    assert store.put(gap(ref="c1", depends=[chain["c1"]]))
+
+
+def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chain):
+    other_c1 = store.put(claim(id="c1", text="Another claim with the same ID."))
+    with pytest.raises(ValueError, match="duplicate claim ID"):
+        store.put(cas(claims=[chain["c1"], other_c1]))
+    with pytest.raises(ValueError, match="coverage names"):
+        store.put(
+            cas(
+                claims=[chain["c1"]],
+                coverage={"src/queue.py": {"status": "mapped", "claim_ids": ["c9"]}},
+            )
+        )
+    with pytest.raises(ValueError, match="held intent names"):
+        store.put(
+            cas(
+                claims=[chain["c1"]],
+                held=[{"question": "is it FIFO?", "affected_claim_ids": ["c9"]}],
+            )
+        )
+    with pytest.raises(ValueError, match="claim merge names"):
+        store.put(cas(claims=[chain["c1"]], merges={"c0": ["c9"]}))
+    store.put(
+        cas(
+            claims=[chain["c1"]],
+            coverage={"src/queue.py": {"status": "mapped", "claim_ids": ["c1"]}},
+            held=[{"question": "is it FIFO?", "affected_claim_ids": ["c1"]}],
+            merges={"c0": ["c1"]},
+        )
+    )
+
+
+def test_a_fas_version_derives_from_a_stored_cas_and_its_merges_resolve(store, chain):
+    cas_digest = store.put(cas(claims=[chain["c1"]]))
+    with pytest.raises(ValueError, match="not a stored CasVersion"):
+        store.put(fas(cas=chain["c1"], obligations=[chain["obl"]]))
+    with pytest.raises(ValueError, match="obligation merge names"):
+        store.put(fas(cas=cas_digest, obligations=[chain["obl"]], merges={"o0@1": ["o9@1"]}))
+    store.put(fas(cas=cas_digest, obligations=[chain["obl"]], merges={"o0@1": ["o1@1"]}))
+
+
+def test_a_report_depends_on_stored_findings_gaps_and_replay_runs(store, chain):
+    cas_digest = store.put(cas(claims=[chain["c1"]]))
+    fas_digest = store.put(fas(cas=cas_digest, obligations=[chain["obl"]]))
+    gap_digest = store.put(gap(ref="o1@1", depends=[chain["obl"]]))
+    row = result_row(replay=[chain["run"]])
+    with pytest.raises(ValueError, match="not a stored Finding"):
+        store.put(
+            report(
+                cas=cas_digest,
+                fas=fas_digest,
+                findings=[chain["c1"]],
+                results=[row],
+                depends=[cas_digest, fas_digest, chain["c1"], chain["run"]],
+            )
+        )
+    with pytest.raises(ValueError, match="unknown digest"):
+        unknown = "0" * 64
+        store.put(
+            report(
+                cas=cas_digest,
+                fas=fas_digest,
+                results=[result_row(replay=[unknown])],
+                depends=[cas_digest, fas_digest, unknown],
+            )
+        )
+    draft = store.put(
+        report(
+            cas=cas_digest,
+            fas=fas_digest,
+            findings=[chain["fnd"]],
+            gaps=[gap_digest],
+            results=[row],
+            depends=[cas_digest, fas_digest, chain["fnd"], gap_digest, chain["run"]],
+        )
+    )
+    published = store.put(
+        report(
+            cas=cas_digest,
+            fas=fas_digest,
+            findings=[chain["fnd"]],
+            gaps=[gap_digest],
+            results=[row],
+            state="published",
+            frozen_digest=draft,
+            depends=[cas_digest, fas_digest, chain["fnd"], gap_digest, chain["run"], draft],
+        )
+    )
+    with pytest.raises(ValueError, match="freezes a draft"):
+        store.put(
+            report(
+                cas=cas_digest,
+                fas=fas_digest,
+                findings=[chain["fnd"]],
+                gaps=[gap_digest],
+                results=[row],
+                state="published",
+                frozen_digest=published,
+                depends=[cas_digest, fas_digest, chain["fnd"], gap_digest, chain["run"], published],
+            )
+        )
+
+
+# A5 and A9: head pointers name stored records of the right kind, and are checked on read.
 
 
 def test_head_names_the_audit_and_moves_pointers_independently(store):
@@ -87,6 +265,16 @@ def test_head_names_the_audit_and_moves_pointers_independently(store):
     assert moved.fas is None and moved.report is None
 
 
+def test_head_records_the_approved_cas_separately(store):
+    cas_digest = store.put(cas())
+    assert store.head().approved_cas is None
+    approved = store.set_head(approved_cas=cas_digest)
+    assert approved.approved_cas == cas_digest
+    assert store.head() == approved
+    with pytest.raises(ValueError):
+        store.set_head(approved_cas=store.put(claim()))
+
+
 def test_head_refuses_a_pointer_to_a_record_of_another_kind(store):
     with pytest.raises(ValueError):
         store.set_head(cas=store.put(claim()))
@@ -95,6 +283,14 @@ def test_head_refuses_a_pointer_to_a_record_of_another_kind(store):
 def test_head_refuses_an_unknown_record(store):
     with pytest.raises(FileNotFoundError):
         store.set_head(report="0" * 64)
+
+
+def test_head_reads_fail_when_a_pointer_is_no_longer_stored(store):
+    cas_digest = store.put(cas())
+    store.set_head(cas=cas_digest)
+    _record_path(store, cas_digest).unlink()
+    with pytest.raises(FileNotFoundError):
+        store.head()
 
 
 def test_failed_head_write_keeps_the_previous_head(store, monkeypatch):
@@ -122,6 +318,49 @@ def test_directories_are_owner_only_and_files_are_owner_read_write(store):
         *(store.path / "records").iterdir(),
     ]:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+
+
+def test_full_sync_uses_the_full_flush_and_falls_back_to_fsync(monkeypatch):
+    synced = []
+    monkeypatch.setattr(state_module.os, "fsync", lambda fd: synced.append(("fsync", fd)))
+    monkeypatch.setattr(state_module.fcntl, "F_FULLFSYNC", 51, raising=False)
+
+    def refuse(fd, command):
+        raise OSError(errno.ENOTSUP, "volume refuses full sync")
+
+    monkeypatch.setattr(state_module.fcntl, "fcntl", refuse)
+    state_module.full_sync(7)
+    assert synced == [("fsync", 7)]
+
+    synced.clear()
+    monkeypatch.setattr(state_module.fcntl, "fcntl", lambda fd, command: 0)
+    state_module.full_sync(8)
+    assert synced == []  # the full flush succeeded, so fsync is not needed
+
+    def broken(fd, command):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(state_module.fcntl, "fcntl", broken)
+    with pytest.raises(OSError):
+        state_module.full_sync(9)
+    assert synced == []
+
+
+def test_create_builds_under_a_staging_name_and_leaves_none_behind(state):
+    Store.create(state, audit())
+    assert [path.name for path in (state / "audits").iterdir()] == ["aud-1"]
+
+
+def test_a_failed_create_leaves_no_audit_directory(state, monkeypatch):
+    def fail(self, target):
+        raise OSError("rename refused")
+
+    monkeypatch.setattr(Path, "rename", fail)
+    with pytest.raises(OSError):
+        Store.create(state, audit())
+    monkeypatch.undo()
+    assert list((state / "audits").iterdir()) == []
+    assert list_audits(state) == []
 
 
 def test_create_refuses_an_existing_audit(state):
@@ -155,10 +394,26 @@ def test_events_are_appended_in_order(store):
     assert events[2].note == "second"
 
 
-def test_a_torn_event_line_is_reported(store):
+# A10: a torn final event line is ignored, and the next event starts on its own line.
+
+
+def test_a_torn_final_event_line_is_ignored(store):
     with (store.path / "events.jsonl").open("ab") as stream:
         stream.write(b'{"at":')
-    with pytest.raises(ValueError, match="partial line"):
+    assert [event.kind for event in store.events()] == ["created"]
+
+
+def test_recording_an_event_after_a_torn_line_cuts_the_line_off(store):
+    with (store.path / "events.jsonl").open("ab") as stream:
+        stream.write(b'{"at":')
+    store.record_event("draft", note="after the tear")
+    assert [event.kind for event in store.events()] == ["created", "draft"]
+
+
+def test_a_torn_line_before_the_last_is_reported(store):
+    path = store.path / "events.jsonl"
+    path.write_bytes(b"garbage\n" + path.read_bytes())
+    with pytest.raises(ValueError):
         store.events()
 
 
@@ -209,3 +464,10 @@ def test_mark_stale_refuses_an_unknown_digest(store):
 def test_stale_index_persists_across_store_instances(store, chain):
     fresh = store.mark_stale(chain["obl"])
     assert Store(store.path).stale() == fresh
+
+
+def test_a_report_with_no_gaps_or_findings_still_validates_its_depends(store, chain):
+    cas_digest = store.put(cas(claims=[chain["c1"]]))
+    fas_digest = store.put(fas(cas=cas_digest, obligations=[chain["obl"]]))
+    draft = store.put(report(cas=cas_digest, fas=fas_digest, depends=[cas_digest, fas_digest]))
+    assert isinstance(store.get(draft, Report), Report)

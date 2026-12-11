@@ -1,6 +1,6 @@
 """Dollar cost of one Claude API call, at the pinned rates of each Claude 5.5 model."""
 
-# Source: Haiku 5.5 from the claude-api skill, shared/models.md, read 2026-12-09; Sonnet and Opus 5.5 from the project spec.
+# Source: the claude-api skill model table (shared/models.md), read 2026-12-11, for all three models.
 # USD per 1M tokens, input and output. Hypertrial sends no cache_control, so cache tokens must be absent or zero
 # (they would be priced differently). Haiku 5.5 is priced higher for a prompt over CLAUDE_LONG_PROMPT_TOKENS.
 # Units are twentieths of a microdollar: USD per 1M tokens times 20 is units per token.

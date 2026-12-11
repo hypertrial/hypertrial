@@ -1,0 +1,443 @@
+"""The audit engine through fake steps and a scripted backend: the stop conditions, resume, crash recovery and the Start node."""
+
+import fcntl
+from datetime import UTC, datetime
+
+import pytest
+from builders import audit as make_audit
+from builders import claim
+from helpers import commit, git
+
+from hypertrial.audit import engine
+from hypertrial.audit.agents import AgentStop, FakeBackend
+from hypertrial.audit.engine import AuditBusy, Context, Engine, Hold, Meter, Running, read_meter
+from hypertrial.audit.records import Audit, AuditStatus, Budget, Inventory, Scope
+from hypertrial.audit.store import Store
+from hypertrial.canonical import json_bytes
+from hypertrial.state import write_record
+
+DRAFTING = AuditStatus.DRAFTING_CAS
+WAITING = AuditStatus.AWAITING_CAS_APPROVAL
+HELD = AuditStatus.HELD
+BUDGET = {"dollars": 5.0, "wall_clock_seconds": 3600, "scl_rounds": 3, "ivl_rounds": 5}
+
+
+class Clock:
+    """A monotonic clock that a test advances; the engine reads it in seconds."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def state(tmp_path):
+    return tmp_path / "state"
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.test")
+    (root / "src").mkdir()
+    (root / "src" / "queue.py").write_text("def put(item):\n    return item\n")
+    (root / "README.md").write_text("# Queue\n")
+    return root, commit(root)
+
+
+def make_store(state, root, revision, *, paths=(), budget=None):
+    audit = make_audit(
+        repo=str(root),
+        revision=revision,
+        scope={"paths": list(paths)},
+        budget=budget or BUDGET,
+    )
+    return Store.create(state, audit)
+
+
+@pytest.fixture
+def store(state, repo):
+    root, revision = repo
+    return make_store(state, root, revision)
+
+
+def run_engine(store, clock, *, backend=None, steps=None, cancelled=lambda: False):
+    merged = {**engine.DEFAULT_STEPS, **(steps or {})}
+    return Engine(
+        store,
+        backend or FakeBackend({}),
+        clock=clock,
+        cancelled=cancelled,
+        steps=merged,
+    ).run()
+
+
+def kinds(store):
+    return [event.kind for event in store.events()]
+
+
+def test_start_pins_the_inventory_and_a_fake_step_rests_the_audit_at_a_waiting_status(store):
+    def draft(ctx: Context):
+        ctx.put(claim())
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: draft})
+
+    assert audit.status is WAITING and audit.hold_reason is None
+    assert store.get(store.head().audit, Audit) == audit
+    meter = read_meter(store)
+    assert meter.running is None and meter.inventory is not None
+    pinned = store.get(meter.inventory, Inventory)
+    assert {item.path for item in pinned.items} == {"README.md", "src/queue.py"}
+    assert kinds(store) == ["created", "step", "step"]
+
+
+def test_cancel_holds_the_audit_and_a_later_run_resumes_from_the_status_it_held_from(store):
+    flag = {"cancelled": False}
+
+    def draft(ctx: Context):
+        ctx.put(claim(id="c1"))
+        flag["cancelled"] = True  # the cancel lands during this step
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: draft}, cancelled=lambda: flag["cancelled"])
+    assert audit.status is HELD and audit.hold_reason == "Cancelled by the user"
+    assert read_meter(store).resume_from is DRAFTING
+
+    def finish(ctx: Context):
+        ctx.put(claim(id="c2"))
+        return WAITING
+
+    flag["cancelled"] = False
+    audit = run_engine(
+        store, Clock(), steps={DRAFTING: finish}, cancelled=lambda: flag["cancelled"]
+    )
+    assert audit.status is WAITING and audit.hold_reason is None
+    meter = read_meter(store)
+    assert meter.resume_from is None and meter.running is None
+    assert "resumed" in kinds(store)
+
+
+def test_the_round_cap_holds_the_loop_once_its_rounds_are_used(state, repo):
+    root, revision = repo
+    store = make_store(state, root, revision, budget={**BUDGET, "scl_rounds": 2})
+    calls = []
+
+    def again(ctx: Context):
+        calls.append(1)
+        ctx.put(claim(id=f"c{len(calls)}"))
+        ctx.use_round()
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: again})
+
+    assert audit.status is HELD
+    assert audit.hold_reason == "SCL round cap reached: 2 rounds used"
+    assert len(calls) == 2
+
+
+def test_two_steps_in_a_row_that_record_nothing_new_hold_the_audit_as_no_progress(store):
+    calls = []
+
+    def idle(ctx: Context):
+        calls.append(1)
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: idle})
+
+    assert audit.status is HELD
+    assert audit.hold_reason.startswith("No progress: 2 steps in a row returned drafting_cas")
+    assert len(calls) == 2
+
+
+def test_the_dollar_budget_holds_before_the_step_that_would_start_past_it(store):
+    backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
+
+    def draft(ctx: Context):
+        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.put(claim(id=f"c{len(backend.calls)}"))
+        return DRAFTING
+
+    audit = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+
+    assert audit.status is HELD
+    assert audit.hold_reason == "Dollar budget reached: $6.00 of $5.00 spent"
+    assert len(backend.calls) == 3
+
+
+def test_the_wall_clock_budget_holds_once_the_run_has_used_it(state, repo):
+    root, revision = repo
+    store = make_store(state, root, revision, budget={**BUDGET, "wall_clock_seconds": 100})
+    clock = Clock()
+    calls = []
+
+    def slow(ctx: Context):
+        calls.append(1)
+        clock.now += 40
+        ctx.put(claim(id=f"c{len(calls)}"))
+        return DRAFTING
+
+    audit = run_engine(store, clock, steps={DRAFTING: slow})
+
+    assert audit.status is HELD
+    assert audit.hold_reason == "Wall-clock budget reached: 120 of 100 seconds used"
+    assert len(calls) == 3
+
+
+def test_an_agent_stop_from_a_step_holds_the_audit_with_its_reason(store):
+    def draft(ctx: Context):
+        raise AgentStop("The Claude API key is not set")
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: draft})
+
+    assert audit.status is HELD and audit.hold_reason == "The Claude API key is not set"
+    assert read_meter(store).resume_from is DRAFTING
+
+
+def test_a_hold_returned_by_a_step_keeps_its_plain_reason(store):
+    def draft(ctx: Context):
+        return Hold("The Discriminator found no evidence for the intent")
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: draft})
+
+    assert audit.status is HELD
+    assert audit.hold_reason == "The Discriminator found no evidence for the intent"
+
+
+def test_a_scope_path_the_revision_lacks_holds_the_audit_at_start(state, repo):
+    root, revision = repo
+    store = make_store(state, root, revision, paths=["nope"])
+
+    audit = run_engine(store, Clock())
+
+    assert audit.status is HELD
+    assert audit.hold_reason == "Scope path is not in the pinned revision: nope"
+    assert read_meter(store).inventory is None
+
+
+def test_a_scope_directory_counts_as_present_and_the_unbuilt_step_holds_the_audit(state, repo):
+    root, revision = repo
+    store = make_store(state, root, revision, paths=["src"])
+
+    audit = run_engine(store, Clock())
+
+    assert read_meter(store).inventory is not None
+    assert audit.status is HELD and audit.hold_reason == "This step is not built yet"
+
+
+def test_a_run_that_never_returned_is_interrupted_and_the_next_run_resumes_it(store):
+    def crash(ctx: Context):
+        raise RuntimeError("process killed")  # the run never returns, so its marker stays set
+
+    with pytest.raises(RuntimeError):
+        run_engine(store, Clock(), steps={DRAFTING: crash})
+    assert read_meter(store).running is not None
+
+    def finish(ctx: Context):
+        ctx.put(claim())
+        return WAITING
+
+    audit = run_engine(store, Clock(), steps={DRAFTING: finish})
+
+    assert audit.status is WAITING
+    assert "interrupted" in kinds(store)
+    assert read_meter(store).running is None
+
+
+def test_spend_and_elapsed_time_persist_across_engine_instances(store):
+    clock = Clock()
+    flag = {"cancelled": False}
+
+    def draft(ctx: Context):
+        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.put(claim(id="c1"))
+        clock.now += 10
+        flag["cancelled"] = True
+        return DRAFTING
+
+    first = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.5)
+    run_engine(
+        store,
+        clock,
+        backend=first,
+        steps={DRAFTING: draft},
+        cancelled=lambda: flag["cancelled"],
+    )
+    assert read_meter(store).spent == pytest.approx(1.5)
+    assert read_meter(store).elapsed == pytest.approx(10)
+
+    def finish(ctx: Context):
+        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.put(claim(id="c2"))
+        clock.now += 10
+        return WAITING
+
+    flag["cancelled"] = False
+    second = FakeBackend({"draft": {"ok": True}}, cost_per_call=1.5)
+    audit = run_engine(
+        store,
+        clock,
+        backend=second,
+        steps={DRAFTING: finish},
+        cancelled=lambda: flag["cancelled"],
+    )
+
+    assert audit.status is WAITING
+    assert read_meter(store).spent == pytest.approx(3.0)
+    assert read_meter(store).elapsed == pytest.approx(20)
+
+
+def test_a_second_run_is_refused_while_another_holds_the_state_directory_lock(store):
+    with (store.path.parent / engine.LOCK).open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(AuditBusy, match="Another audit is running"):
+            run_engine(store, Clock())
+
+
+def test_create_audit_pins_a_branch_to_its_full_commit_and_stores_it(state, repo):
+    root, revision = repo
+    git(root, "branch", "feature")
+    scope = Scope(paths=[], note="")
+    budget = Budget(dollars=5.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
+
+    audit = engine.create_audit(state, root, "feature", scope, "claude-haiku-5-5", budget)
+
+    assert audit.revision == revision and audit.status is DRAFTING
+    assert Store.open(state, audit.id).head().audit
+
+
+def test_create_audit_refuses_an_unknown_revision(state, repo):
+    root, _ = repo
+    scope = Scope(paths=[], note="")
+    budget = Budget(dollars=5.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
+
+    with pytest.raises(ValueError, match="Unknown or ambiguous revision: nope"):
+        engine.create_audit(state, root, "nope", scope, "claude-haiku-5-5", budget)
+
+
+def test_create_audit_refuses_a_name_that_is_both_a_branch_and_a_tag(state, repo):
+    root, _ = repo
+    git(root, "branch", "release")
+    git(root, "tag", "release")
+    scope = Scope(paths=[], note="")
+    budget = Budget(dollars=5.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
+
+    with pytest.raises(ValueError, match="Ambiguous revision: release"):
+        engine.create_audit(state, root, "release", scope, "claude-haiku-5-5", budget)
+
+
+def test_create_audit_pins_the_commit_even_with_uncommitted_changes(state, repo):
+    root, revision = repo
+    (root / "README.md").write_text("# edited, not committed\n")
+    scope = Scope(paths=[], note="")
+    budget = Budget(dollars=5.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
+
+    audit = engine.create_audit(state, root, "HEAD", scope, "claude-haiku-5-5", budget)
+
+    assert audit.revision == revision
+
+
+def record_call(store, cost):
+    """What ClaudeBackend journals for a settled call."""
+    note = {"role": "generator", "task": "draft", "model": "claude-haiku-5-5", "cost": cost}
+    store.record_event("agent.call", note=json_bytes({**note, "status": "succeeded"}).decode())
+
+
+def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):
+    backend = FakeBackend({"draft": {"ok": True}}, cost_per_call=2.0)
+
+    def draft(ctx: Context):
+        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.put(claim(id=f"c{len(backend.calls)}"))
+        return DRAFTING
+
+    held = run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert held.status is HELD
+    assert held.hold_reason == "Dollar budget reached: $6.00 of $5.00 spent"
+
+    engine.set_budget(
+        store, Budget(dollars=10.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
+    )
+
+    later = FakeBackend(
+        {"draft": {"ok": True}},
+        spent=engine.settled_spend(store, read_meter(store)),
+        cost_per_call=2.0,
+    )
+
+    def finish(ctx: Context):
+        ctx.backend.ask("generator", "draft", {}, {})
+        ctx.put(claim(id="done"))
+        return WAITING
+
+    audit = run_engine(store, Clock(), backend=later, steps={DRAFTING: finish})
+    assert audit.status is WAITING
+    assert read_meter(store).spent == pytest.approx(8.0)
+
+
+def test_a_budget_change_only_raises_or_keeps_and_is_refused_while_a_run_holds_the_lock(store):
+    def budget(**changes):
+        return Budget(
+            **{
+                "dollars": 5.0,
+                "wall_clock_seconds": 3600,
+                "scl_rounds": 3,
+                "ivl_rounds": 5,
+                **changes,
+            }
+        )
+
+    with pytest.raises(ValueError, match="dollar budget can only be raised or kept"):
+        engine.set_budget(store, budget(dollars=4.0))
+    with pytest.raises(ValueError, match="SCL round budget can only be raised or kept"):
+        engine.set_budget(store, budget(scl_rounds=2))
+    with (store.path.parent / engine.LOCK).open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(AuditBusy) as busy:
+            engine.set_budget(store, budget(dollars=9.0))
+        assert busy.value.code == "conflict"
+    assert engine.set_budget(store, budget(dollars=9.0)).budget.dollars == 9.0
+
+
+def test_a_call_that_settled_after_the_last_meter_write_counts_after_a_crash(state, repo):
+    root, revision = repo
+    store = make_store(state, root, revision, budget={**BUDGET, "dollars": 2.5})
+    record_call(store, 1.0)  # settled before the last meter write
+    write_record(
+        store.path / "meter.json",
+        json_bytes(
+            Meter(
+                spent=1.0,
+                running=Running(pid=999999, since=datetime(2026, 12, 11, tzinfo=UTC)),
+            ).model_dump(mode="json")
+        ),
+    )
+    record_call(store, 2.0)  # settled after it, and then the process died
+    assert engine.settled_spend(store, read_meter(store)) == pytest.approx(3.0)
+
+    # The bridge passes the settled spend as the backend's starting spend, as it does here.
+    audit = run_engine(
+        store,
+        Clock(),
+        backend=FakeBackend({}, spent=engine.settled_spend(store, read_meter(store))),
+    )
+
+    assert audit.status is HELD
+    assert audit.hold_reason == "Dollar budget reached: $3.00 of $2.50 spent"
+    assert "interrupted" in kinds(store)
+
+
+def test_create_audit_refuses_an_unknown_prior_audit(state, repo):
+    root, _ = repo
+    scope = Scope(paths=[], note="")
+    budget = Budget(dollars=5.0, wall_clock_seconds=3600, scl_rounds=3, ivl_rounds=5)
+
+    with pytest.raises(FileNotFoundError):
+        engine.create_audit(
+            state, root, "HEAD", scope, "claude-haiku-5-5", budget, prior="aud-missing"
+        )

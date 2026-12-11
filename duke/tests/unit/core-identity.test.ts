@@ -37,7 +37,7 @@ describe('Hypertrial identity', () => {
   });
   it.skipIf(!hasTree)('refuses a bridge that reports a different identity', async () => {
     const bin = join(tempDir(), 'override');
-    const hello = { protocol: 2, instanceId: 'override', core: { ...coreIdentity(inTreeCore), packageDigest: 'b'.repeat(64) } };
+    const hello = { protocol: 3, instanceId: 'override', core: { ...coreIdentity(inTreeCore), packageDigest: 'b'.repeat(64) } };
     writeFileSync(bin, `#!${process.execPath}\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', line => { const request = JSON.parse(line); console.log(JSON.stringify({id:request.id,result:${JSON.stringify(hello)}})); });\n`);
     chmodSync(bin, 0o755);
     const bridge = new CoreBridge(bin, join(tempDir(), 'state')); bridges.push(bridge);

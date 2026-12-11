@@ -34,7 +34,7 @@ const apiKeySetResultSchema = z.object({ set: z.literal(true), last4: apiKeyLast
 const apiKeyClearResultSchema = z.object({ set: z.literal(false), last4: z.null() }).strict();
 const apiKeyStatusSchema = z.union([apiKeySetResultSchema.extend({ error: z.string().min(1).optional() }), apiKeyClearResultSchema.extend({ error: z.string().min(1).optional() })]);
 const claudeStatusSchema = z.object({ ready: z.boolean(), detail: z.string(), models: z.array(z.object({ id: z.string().min(1), label: z.string().min(1) }).strict()) }).strict();
-const initializeSchema = z.object({ protocol: z.literal(2), instanceId: z.string().regex(/\S/), core: corePinSchema.passthrough() });
+const initializeSchema = z.object({ protocol: z.literal(3), instanceId: z.string().regex(/\S/), core: corePinSchema.passthrough() });
 const systemStatusSchema = z.object({
   core: corePinSchema.passthrough(),
   runner: runnerStatusSchema,
@@ -44,11 +44,57 @@ const systemStatusSchema = z.object({
 }).passthrough();
 const operationReceiptSchema = z.object({ operationId: z.string(), kind: z.string().optional(), status: z.enum(['running', 'completed', 'failed', 'incomplete', 'cancel_requested', 'interrupted', 'canceled']), result: z.unknown().optional(), error: z.string().optional(), next: nextActionSchema.optional() }).passthrough();
 
+const commitIdSchema = z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/);
+const refSchema = z.object({ name: z.string().min(1), commit: commitIdSchema }).strict();
+const repoRefsSchema = z.object({
+  head: commitIdSchema,
+  branches: z.array(refSchema),
+  tags: z.array(refSchema),
+  recent: z.array(z.object({ commit: commitIdSchema, subject: z.string(), date: z.string().min(1) }).strict()),
+}).strict();
+const auditStatusSchema = z.enum(['drafting_cas', 'awaiting_cas_approval', 'deriving_fas', 'verifying', 'awaiting_review', 'published', 'held', 'incomplete', 'interrupted']);
+const auditSummarySchema = z.object({
+  id: z.string().min(1),
+  repo: z.string().min(1),
+  revision: commitIdSchema,
+  status: auditStatusSchema,
+  holdReason: z.string().min(1).nullable(),
+  model: z.string().min(1),
+  created: z.string().min(1),
+  spentDollars: z.number().nonnegative(),
+}).strict();
+const budgetWireSchema = z.object({ dollars: z.number().positive(), wallClockSeconds: z.number().positive(), sclRounds: z.number().int().min(1), ivlRounds: z.number().int().min(1) }).strict();
+const meterWireSchema = z.object({
+  spentDollars: z.number().nonnegative(),
+  elapsedSeconds: z.number().nonnegative(),
+  rounds: z.object({ scl: z.number().int().nonnegative(), ivl: z.number().int().nonnegative() }).strict(),
+  resumeFrom: auditStatusSchema.nullable(),
+  running: z.object({ pid: z.number().int().positive(), since: z.string().min(1) }).strict().nullable(),
+  inventory: sha256Schema.nullable(),
+}).strict();
+const auditEventSchema = z.object({ at: z.string().min(1), kind: z.string().min(1), record: z.union([sha256Schema, z.literal('')]), note: z.string() }).strict();
+const auditDetailSchema = auditSummarySchema.extend({
+  head: z.object({ audit: sha256Schema, cas: sha256Schema.nullable(), fas: sha256Schema.nullable(), report: sha256Schema.nullable() }).strict(),
+  budget: budgetWireSchema,
+  meter: meterWireSchema,
+  events: z.array(auditEventSchema),
+}).strict();
+const inventoryWireSchema = z.object({
+  revision: commitIdSchema,
+  items: z.array(z.object({ path: z.string().min(1), kind: z.enum(['code', 'test', 'doc', 'other']), blobDigest: commitIdSchema }).strict()),
+}).strict();
+
 export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'initialize') return initializeSchema.parse(value);
   if (method === 'system.status') return systemStatusSchema.parse(value);
   if (method === 'runner.stop') return runnerStatusSchema.parse(value);
-  if (method === 'runner.start') return z.object({ operationId: z.string().min(1) }).parse(value);
+  if (method === 'runner.start' || method === 'audit.run') return z.object({ operationId: z.string().min(1) }).parse(value);
+  if (method === 'repo.refs') return repoRefsSchema.parse(value);
+  if (method === 'audit.create' || method === 'audit.cancel' || method === 'audit.setBudget') return auditSummarySchema.parse(value);
+  if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema) }).strict().parse(value);
+  if (method === 'audit.get') return auditDetailSchema.parse(value);
+  if (method === 'inventory.get') return inventoryWireSchema.parse(value);
+  if (method === 'record.get') return z.record(z.string(), z.unknown()).parse(value);
   if (method === 'operation.get') return operationReceiptSchema.parse(value);
   if (method === 'settings.setApiKey') return apiKeySetResultSchema.parse(value);
   if (method === 'settings.clearApiKey') return apiKeyClearResultSchema.parse(value);

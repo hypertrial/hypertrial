@@ -99,11 +99,11 @@ export class CoreBridge extends EventEmitter {
     child.stdin.on('error', error => { if (this.process === child) this.fail(error); });
     child.on('exit', () => { if (this.process === child) this.fail(new Error('Hypertrial bridge disconnected before replying.')); });
     try {
-      const response = await this.send('initialize', { protocol: 2 });
+      const response = await this.send('initialize', { protocol: 3 });
       if (this.process !== child) throw new Error('Hypertrial bridge disconnected during initialization');
       let hello: { instanceId: string; core: CorePin };
       try { hello = validateBridgeResult('initialize', response); }
-      catch { throw new Error('Hypertrial bridge returned an invalid protocol 2 initialize response. Use a bridge-enabled Hypertrial build.'); }
+      catch { throw new Error('Hypertrial bridge returned an invalid protocol 3 initialize response. Use a bridge-enabled Hypertrial build.'); }
       if (hello.core.version !== pin.version || hello.core.packageDigest !== pin.packageDigest) {
         throw new Error(`Hypertrial bridge is not the paired build. Duke expects Hypertrial ${pin.version} (${pin.packageDigest}), but the bridge reports ${hello.core.version} (${hello.core.packageDigest}). Start the in-tree build (uv sync --locked at the repository root).`);
       }

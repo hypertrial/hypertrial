@@ -36,18 +36,20 @@ CODE_SUFFIXES = (
 
 
 def classify(path: str) -> InventoryKind:
+    """Classify a file by its path alone: tests first, then code by suffix (even under docs/), then docs, else other."""
     parts = PurePosixPath(path).parts
     name, directories = parts[-1], parts[:-1]
     if (
         "tests" in directories
+        or directories[:1] == ("test",)  # a root-level test/ directory
         or name == "conftest.py"
         or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")))
     ):
         return InventoryKind.TEST
-    if "docs" in directories or name == "LICENSE" or name.endswith((".md", ".rst")):
-        return InventoryKind.DOC
     if name.endswith(CODE_SUFFIXES):
         return InventoryKind.CODE
+    if "docs" in directories or name == "LICENSE" or name.endswith((".md", ".rst")):
+        return InventoryKind.DOC
     return InventoryKind.OTHER
 
 
@@ -64,8 +66,11 @@ def build(repo: Path, revision: str) -> Inventory:
     records = list(gitio.ls_tree(repo, pinned, "-rtz", [], deadline))
     scopes = {row.split(b"\t", 1)[1] for row in roots}
     gitio.verify_listing(repo, pinned, records, scopes, roots)
-    items = [
-        InventoryItem(path=path, kind=classify(path), blob_digest=blob.decode("ascii"))
-        for path, (_, blob) in runtime.tree_entries(records).items()
-    ]
+    items = []
+    for path, (mode, blob) in runtime.tree_entries(records).items():
+        symlink = mode == 0o120000  # tree_entries reports a link as this mode
+        kind = InventoryKind.OTHER if symlink else classify(path)
+        items.append(
+            InventoryItem(path=path, kind=kind, blob_digest=blob.decode("ascii"), symlink=symlink)
+        )
     return Inventory(revision=pinned, items=items)

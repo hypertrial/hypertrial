@@ -17,7 +17,7 @@ function temp() { const path = mkdtempSync(join(tmpdir(), 'duke-test-')); direct
 function setup() {
   const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial' });
   const call = vi.spyOn(server.service.bridge, 'call').mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
-    if (method === 'initialize') return { protocol: 2, instanceId: 'test', core: pin };
+    if (method === 'initialize') return { protocol: 3, instanceId: 'test', core: pin };
     if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] } };
     if (method === 'runner.start') return { operationId: params.operationId };
     if (method === 'operation.get') return { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };

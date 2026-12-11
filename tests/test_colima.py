@@ -8,7 +8,7 @@ import pytest
 
 from hypertrial import colima
 
-FIXTURE = Path(__file__).parent / "fixtures/duke-bridge-v2.json"
+FIXTURE = Path(__file__).parent / "fixtures/duke-bridge-v3.json"
 RUNNING = [{"name": colima.PROFILE, "status": "Running"}]
 DETAIL = {"cpu": 4, "memory": 8 * 2**30, "disk": 60 * 2**30, "docker_socket": "unix:///x.sock"}
 # `findmnt -rn -o FSTYPE,TARGET` on the live hypertrial-runner VM with no containers.

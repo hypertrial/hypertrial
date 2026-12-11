@@ -1,5 +1,7 @@
 """The operator state directory and the durable file writes that the decision journal and bridge share."""
 
+import errno
+import fcntl
 import os
 import tempfile
 from datetime import UTC, datetime
@@ -15,6 +17,18 @@ def now() -> str:
 def read_json(path: Path):
     with path.open("rb") as stream:
         return decode_json(stream.read(1_000_001))
+
+
+def full_sync(fd: int) -> None:
+    """Flush to stable storage. macOS fsync leaves the drive cache unflushed, so F_FULLFSYNC is tried first."""
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):  # volumes that refuse it use fsync
+                raise
+    os.fsync(fd)
 
 
 def sync_directory(path: Path) -> None:
@@ -38,7 +52,7 @@ def durable_directory(path: Path) -> None:
     sync_directory(path.parent)
 
 
-def write_record(path: Path, data: bytes, *, sync=os.fsync) -> None:
+def write_record(path: Path, data: bytes, *, sync=full_sync) -> None:
     durable_directory(path.parent)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)

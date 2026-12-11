@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -121,6 +122,10 @@ def error_body(kind, message):
     )
 
 
+DROP = object()  # reply: close the connection before any response
+HANG = object()  # reply: read the request and never answer (until the test ends)
+
+
 class FakeMessages:
     """A local Messages endpoint: each request pops one scripted reply and is recorded."""
 
@@ -152,6 +157,11 @@ def handler_for(fake):
                     if fake.replies
                     else (500, error_body("api_error", "no scripted reply"), {}, None)
                 )
+            if body is DROP or body is HANG:
+                if body is HANG:
+                    fake.release.wait(10)
+                self.close_connection = True
+                return
             self.send_response(status)
             self.send_header(
                 "Content-Type", "text/event-stream" if status == 200 else "application/json"
@@ -296,11 +306,12 @@ def test_key_is_absent_from_the_result(fake_messages):
     assert KEY not in json.dumps(result)
 
 
-def test_environment_keys_are_neither_sent_nor_read(fake_messages, monkeypatch):
+@pytest.mark.parametrize("header", ["X-Api-Key", "x-api-key"])
+def test_environment_keys_are_neither_sent_nor_read(fake_messages, monkeypatch, header):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-should-not-leave-0123456789")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-token-should-not-leave")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Api-Key: env-key-should-not-leave")
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", f"{header}: env-key-should-not-leave")
     fake_messages.reply(message_stream())
     result = run()
     assert result["status"] == "succeeded", result
@@ -332,6 +343,42 @@ def test_keychain_failure_fails_without_a_request(fake_messages, monkeypatch):
     result = run()
     assert result["status"] == "failed" and "macOS Keychain access failed" in result["error"]
     assert fake_messages.requests == []
+
+
+def test_a_request_that_gets_no_reply_is_billed_unknown(fake_messages):
+    fake_messages.reply(HANG)
+    result = run(timeout=2)
+    assert result["status"] == "failed" and result["usage_unknown"] is True
+    assert result["usage"] is None and len(fake_messages.requests) == 1
+
+
+def test_a_connection_refused_before_the_request_is_not_billed(fake_messages, monkeypatch):
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    port = closed.getsockname()[1]
+    closed.close()
+    monkeypatch.setattr(agent_claude, "_BASE_URL", f"http://127.0.0.1:{port}")
+    result = run(timeout=2)
+    assert result["status"] == "failed" and "usage_unknown" not in result
+    assert result["unknown_attempts"] == 0
+
+
+def test_a_sent_attempt_that_is_retried_is_counted_then_the_call_succeeds(fake_messages):
+    fake_messages.reply(DROP)
+    fake_messages.reply(message_stream())
+    result = run()
+    assert result["status"] == "succeeded", result
+    assert result["unknown_attempts"] == 1
+    assert result["events"][0]["usage"]["input_tokens"] == 3
+    assert len(fake_messages.requests) == 2
+
+
+def test_a_sent_attempt_counted_before_a_final_failure_that_was_not_sent(fake_messages):
+    fake_messages.reply(DROP)
+    fake_messages.reply(error_body("invalid_request_error", "bad request"), 400)
+    result = run()
+    assert result["status"] == "failed" and "usage_unknown" not in result
+    assert result["unknown_attempts"] == 1
 
 
 def test_refusal_fails_with_category_and_writes_nothing(fake_messages):
@@ -564,5 +611,5 @@ def test_status_makes_no_network_call(monkeypatch):
 
 
 def test_claude_status_has_the_fixture_shape():
-    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())
+    fixture = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())
     assert agent_claude.claude_status() == fixture["examples"]["systemStatusWithApiKey"]["claude"]

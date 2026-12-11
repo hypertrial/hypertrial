@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from helpers import commit, git
 
@@ -32,9 +34,14 @@ def _repo(root):
         ("pkg/test_io.py", InventoryKind.TEST),
         ("pkg/io_test.py", InventoryKind.TEST),
         ("pkg/conftest.py", InventoryKind.TEST),
+        ("test/helpers.py", InventoryKind.TEST),  # a root-level test/ directory
+        ("src/test/helpers.py", InventoryKind.CODE),  # only a root-level test/ counts
         ("README.md", InventoryKind.DOC),
         ("notes/design.rst", InventoryKind.DOC),
         ("docs/guide.txt", InventoryKind.DOC),
+        ("docs/guide.md", InventoryKind.DOC),
+        ("docs/example.py", InventoryKind.CODE),  # code is code even under docs/
+        ("docs/build.sh", InventoryKind.CODE),
         ("LICENSE", InventoryKind.DOC),
         ("src/queue.py", InventoryKind.CODE),
         ("src/queue.pyi", InventoryKind.CODE),
@@ -65,6 +72,20 @@ def test_build_inventories_the_pinned_commit_not_the_working_tree(tmp_path):
     assert items["tests/test_queue.py"].kind is InventoryKind.TEST
     assert items["README.md"].kind is InventoryKind.DOC
     assert items["config/settings.toml"].kind is InventoryKind.OTHER
+
+
+def test_a_symlink_is_other_whatever_its_name(tmp_path):
+    _repo(tmp_path)
+    os.symlink("src/queue.py", tmp_path / "alias.py")  # a link named like code
+    revision = commit(tmp_path, "add a link")
+
+    items = {item.path: item for item in inventory.build(tmp_path, revision).items}
+
+    assert items["alias.py"].symlink is True
+    assert items["alias.py"].kind is InventoryKind.OTHER
+    assert items["alias.py"].blob_digest == git(tmp_path, "rev-parse", f"{revision}:alias.py")
+    assert items["src/queue.py"].symlink is False
+    assert items["src/queue.py"].kind is InventoryKind.CODE
 
 
 def test_build_refuses_a_revision_that_is_not_a_full_commit_id(tmp_path):
