@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import typer
 
-from . import colima
+from . import colima, process
 from .bridge import Bridge, clear_secret, identity, secret_status, serve, set_secret
 from .canonical import json_bytes
 
@@ -70,12 +70,17 @@ def _exit_on_signal(signum, frame) -> None:
     # Raise so the finally blocks run and close() kills the runner children; repeats are ignored.
     for stop in _STOP_SIGNALS:
         signal.signal(stop, signal.SIG_IGN)
+    if process.request_stop(signum):  # spawn() exits once the child it is starting is stopped
+        return
     raise SystemExit(128 + signum)
 
 
 @contextmanager
 def _exit_on_stop_signals():
-    previous = {signum: signal.signal(signum, _exit_on_signal) for signum in _STOP_SIGNALS}
+    previous = {}
+    for signum in _STOP_SIGNALS:
+        if signal.getsignal(signum) != signal.SIG_IGN:  # an inherited ignore (nohup) is kept
+            previous[signum] = signal.signal(signum, _exit_on_signal)
     try:
         yield
     finally:

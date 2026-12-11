@@ -22,7 +22,7 @@ NEXT_ACTIONS = (
     "build_lean_image",
     "none",
 )
-_LABELS = ("org.hypertrial.worker", "org.hypertrial.run")
+_LABELS = ("org.hypertrial.worker",)
 _OUTPUT_LIMIT = 1024 * 1024
 # Allowlist of the VM's own filesystem types (checked on the live runner). Any other type is a host share
 # unless Docker mounted it: a container's overlay rootfs or network namespace (checked on the live runner), or

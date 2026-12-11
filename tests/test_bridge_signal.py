@@ -113,3 +113,19 @@ def test_sigterm_stops_runner_start_and_its_child(tmp_path):
         if command.poll() is None:
             command.kill()
             command.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_an_inherited_ignore_of_sighup_is_kept():
+    # nohup starts the command with SIGHUP ignored; the command must keep ignoring it.
+    from hypertrial import cli
+
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with cli._exit_on_stop_signals():
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            assert signal.getsignal(signal.SIGTERM) == cli._exit_on_signal
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)

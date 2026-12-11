@@ -121,6 +121,18 @@ describe('Hypertrial bridge transport', () => {
     expect(existsSync(signal)).toBe(true);
     await first;
   }, 15000);
+  it('close waits for a child that a malformed line already began stopping', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'duke-transport-fail-')); dirs.push(dir);
+    const bin = join(dir, 'bridge'), exited = join(dir, 'exited');
+    // Ignores stdin end, so only SIGTERM stops it; it exits 500 ms later and leaves a mark.
+    writeFileSync(bin, `#!${process.execPath}\nconst readline = require('node:readline');\nreadline.createInterface({ input: process.stdin }).on('line', line => { const request = JSON.parse(line); if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: ${JSON.stringify(hello)} })); else console.log('{not json'); });\nsetInterval(() => {}, 1000);\nprocess.on('SIGTERM', () => setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(exited)}, 'exited'); process.exit(0); }, 500));\n`);
+    chmodSync(bin, 0o755);
+    const bridge = new CoreBridge(bin, join(dir, 'state'), () => pin); bridges.push(bridge);
+    await bridge.call('initialize');
+    await expect(bridge.call('probe')).rejects.toThrow(/malformed/i);
+    await bridge.close();
+    expect(existsSync(exited)).toBe(true);
+  }, 15000);
   it('fails the bridge, without crashing, when Hypertrial exits while a request is being written', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'duke-transport-exit-')); dirs.push(dir);
     const bin = join(dir, 'bridge');

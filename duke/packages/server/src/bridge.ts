@@ -46,6 +46,8 @@ export class CoreBridge extends EventEmitter {
   // Bytes of the unfinished frame, counted once per chunk and once per consumed line.
   private pendingBytes = 0;
   private closed = false;
+  // Children that failed or closed and are still stopping; close() waits for each.
+  private stops = new Set<Promise<void>>();
   constructor(private bin: string, private state: string, private pin: () => CorePin = expectedCorePin) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (this.closed) throw new CoreNotSent('Hypertrial bridge is closed.');
@@ -124,32 +126,39 @@ export class CoreBridge extends EventEmitter {
       child.stdin.write(JSON.stringify({ id, method, params }) + '\n', error => { if (error && this.process === child) this.fail(error); });
     });
   }
-  private fail(error: Error): Promise<void> {
+  private fail(error: Error): void {
     const child = this.process; this.process = undefined; this.ready = undefined;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear(); this.timedOut.clear();
     this.emit('disconnected', error.message);
-    return child ? this.stop(child) : Promise.resolve();
+    if (!child) return;
+    // Tracked until it exits, so close() awaits every child still stopping, and a failed stop stays reported there.
+    const stopped = this.stop(child);
+    this.stops.add(stopped);
+    stopped.then(() => this.stops.delete(stopped), () => undefined);
   }
-  // Ends stdin first so the bridge can stop its own runner child. It is signalled only if it has not exited within 3 s, and killed 5 s after that signal, so it outlives the bridge's own 2 s join.
+  // Ends stdin first so the bridge can stop its own runner child. It is signalled if it has not exited within 3 s, and SIGKILLed 5 s after that signal, so it outlives the bridge's own 2 s join. Rejects if it still has not exited 1 s after SIGKILL.
   private stop(child: ChildProcessWithoutNullStreams): Promise<void> {
     // A child that never spawned (no pid) emits no exit, so there is nothing to wait for.
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-    return new Promise(resolve => {
-      let kill: ReturnType<typeof setTimeout> | undefined;
+    return new Promise((resolve, reject) => {
+      let kill: ReturnType<typeof setTimeout> | undefined, force: ReturnType<typeof setTimeout> | undefined;
       const term = setTimeout(() => {
         child.kill('SIGTERM');
-        kill = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 5000);
+        kill = setTimeout(() => {
+          child.kill('SIGKILL');
+          force = setTimeout(() => reject(new Error('Hypertrial bridge did not exit after SIGKILL.')), 1000);
+        }, 5000);
       }, 3000);
-      child.once('exit', () => { clearTimeout(term); clearTimeout(kill); resolve(); });
+      child.once('exit', () => { clearTimeout(term); clearTimeout(kill); clearTimeout(force); resolve(); });
       child.stdin.end();
     });
   }
-  // Idempotent: every caller awaits the same shutdown, which ends when the child has exited or been killed.
+  // Idempotent. Every call awaits the same shutdown: the current child and any still stopping from an earlier failure. Rejects if a child has not exited after SIGKILL.
   private closing?: Promise<void>;
   close(): Promise<void> {
     this.closed = true;
-    this.closing ??= this.fail(new Error('Hypertrial bridge closed'));
+    this.closing ??= (async () => { this.fail(new Error('Hypertrial bridge closed')); await Promise.all(this.stops); })();
     return this.closing;
   }
 }

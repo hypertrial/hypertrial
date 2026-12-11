@@ -335,6 +335,7 @@ class Bridge:
                     return {"operationId": operation_id}
                 owner = (directory / "owner.lock").open("x+b")
                 fcntl.flock(owner, fcntl.LOCK_EX)
+                started = False
                 try:
                     receipt = {
                         "operationId": operation_id,
@@ -352,26 +353,27 @@ class Bridge:
                     )
                     self.workers[(str(state), operation_id)] = worker
                     worker.start()
+                    started = True  # from here the worker owns the receipt and the owner lock
                 except BaseException as exc:
-                    self.workers.pop((str(state), operation_id), None)
-                    self.notification_gates.pop((str(state), operation_id), None)
-                    try:
-                        write_record(
-                            path,
-                            json_bytes(
-                                {
-                                    "operationId": operation_id,
-                                    "kind": kind,
-                                    "scope": binding,
-                                    "status": "failed"
-                                    if isinstance(exc, Exception)
-                                    else "interrupted",
-                                    "error": "Operation could not be started",
-                                }
-                            ),
-                        )
-                    finally:
-                        owner.close()
+                    if not started:
+                        status = "failed" if isinstance(exc, Exception) else "interrupted"
+                        self.workers.pop((str(state), operation_id), None)
+                        self.notification_gates.pop((str(state), operation_id), None)
+                        try:
+                            write_record(
+                                path,
+                                json_bytes(
+                                    {
+                                        "operationId": operation_id,
+                                        "kind": kind,
+                                        "scope": binding,
+                                        "status": status,
+                                        "error": "Operation could not be started",
+                                    }
+                                ),
+                            )
+                        finally:
+                            owner.close()
                     raise
         return {"operationId": operation_id}
 
@@ -409,7 +411,9 @@ class Bridge:
                 write_record(directory / "receipt.json", json_bytes(current))
                 should_notify = not self.closing
             if should_notify:
-                self.notification_gates[(str(state), receipt["operationId"])].wait()
+                gate = self.notification_gates.get((str(state), receipt["operationId"]))
+                if gate is not None:
+                    gate.wait()
                 if not self.closing:
                     try:
                         snapshot = self.operation_get({"operationId": receipt["operationId"]})
@@ -441,13 +445,13 @@ class Bridge:
         with self.worker_lock:
             for (state, operation_id), worker in workers:
                 if worker.is_alive():
-                    # An operation that outlives the bridge reads as incomplete.
+                    # An operation that outlives the bridge reads as interrupted.
                     path = Path(state) / "bridge-operations" / operation_id / "receipt.json"
                     with _operation_transition(path.parent):
                         receipt = read_json(path)
                         if receipt.get("status") == "running":
                             receipt.update(
-                                status="incomplete",
+                                status="interrupted",
                                 error="Bridge closed before the operation stopped",
                             )
                             write_record(path, json_bytes(receipt))
