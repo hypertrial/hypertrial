@@ -160,7 +160,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "and the cited steps matched; contradicts when a cited observation did not match or a cited proof was refuted; "
         "open when the runs do not settle it. A supports finding on an obligation whose evidence is proof must cite a "
         "validated proof. Cite the run digests and the step and observation ids you rely on, and give a one-paragraph "
-        "plain statement. Each observation shows its step, the outcome that step expected, and what it observed.",
+        "plain statement. Each observation shows its step_id and observation_id, the outcome that step expected, and what "
+        "it observed. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
+        "in the id fields.",
     ),
     "findings.corroborate": (
         "discriminator",
@@ -173,8 +175,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "discriminator",
         "Confirm that this supports finding meets its obligation's evidence standard: a behavioral obligation needs trace runs "
         "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Judge whether "
-        "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the matched step ids "
-        "that test it. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
+        "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the bare step_id values "
+        "(e.g. s2) of the matched steps that test it. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
         "and is exercised, else rejected with the reason.",
     ),
 }

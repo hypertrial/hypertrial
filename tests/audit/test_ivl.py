@@ -287,7 +287,7 @@ def finding_for(material):
             "verdict": "contradicts",
             "runs": [run["digest"]],
             "cited": [
-                {"step": item["step"], "observation": item["observation"]}
+                {"step": item["step_id"], "observation": item["observation_id"]}
                 for item in run["observations"]
                 if not item["matched"]
             ],
@@ -308,7 +308,7 @@ def finding_for(material):
         "verdict": "supports",
         "runs": [run["digest"] for run in passing],
         "cited": [
-            {"step": item["step"], "observation": item["observation"]}
+            {"step": item["step_id"], "observation": item["observation_id"]}
             for run in passing
             for item in run["observations"]
         ],
@@ -323,7 +323,7 @@ def corroborate(material):
 def confirm(material):
     """Confirms a supports finding: the matched steps the runs show exercise the obligation, and name them."""
     runs = material["artifact"]["runs"]
-    matched = [item["step"] for run in runs for item in run["observations"] if item["matched"]]
+    matched = [item["step_id"] for run in runs for item in run["observations"] if item["matched"]]
     proven = any(run["proof"] and run["proof"]["status"] == "validated" for run in runs)
     return {
         "verdict": "confirmed",
@@ -1067,7 +1067,7 @@ def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(re
     drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     seen = material(backend.tasks("findings.corroborate")[0].prompt)["artifact"]["runs"]
-    observation = next(item for run in seen for item in run["observations"] if item["step"] == "d")
+    observation = next(item for run in seen for item in run["observations"] if item["step_id"] == "d")
     assert observation["expected"] == REJECTED
     assert observation["op"] == "call" and observation["method"] == "enqueue"
     assert observation["args"] == ["D"]

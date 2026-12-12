@@ -285,7 +285,20 @@ FINDING_SCHEMA = _object(
     {
         "verdict": _choice("supports", "contradicts", "open"),
         "runs": {**STRINGS, "description": "the run digests this finding rests on"},
-        "cited": _array(_object({"step": STRING, "observation": STRING})),
+        "cited": _array(
+            _object(
+                {
+                    "step": {
+                        **STRING,
+                        "description": "the bare step_id of a run observation, e.g. s2",
+                    },
+                    "observation": {
+                        **STRING,
+                        "description": "the bare observation_id of that observation, e.g. o2, with no other text",
+                    },
+                }
+            )
+        ),
         "statement": {**STRING, "description": "one paragraph, in plain words"},
     }
 )
@@ -301,7 +314,7 @@ CONFIRM_SCHEMA = _object(
         },
         "steps": {
             **STRINGS,
-            "description": "the step IDs that exercise it: matched steps that test this obligation",
+            "description": "the bare step_id values (e.g. s2) of the matched steps that test this obligation",
         },
         "notes": STRING,
     }
@@ -457,8 +470,8 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
         "limits": run.limits,
         "observations": [
             {
-                "step": item.step,
-                "observation": item.observation,
+                "step_id": item.step,
+                "observation_id": item.observation,
                 **_step_wire(by_id[item.step]),
                 "expected": item.expected.model_dump(mode="json"),
                 "observed": item.observed.model_dump(mode="json"),
