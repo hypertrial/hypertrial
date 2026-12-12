@@ -4,6 +4,7 @@ hand-off to verification. Each answer is scripted per task, and the Discriminato
 import pytest
 from builders import audit as make_audit
 from helpers import commit, git
+from test_scl_intent import material
 
 from hypertrial.audit import engine, human
 from hypertrial.audit.agents import FakeBackend
@@ -219,3 +220,18 @@ def test_an_approved_cas_derives_the_fas_and_hands_off_to_verification(repo, tmp
     assert fas.qualification.status is QualStatus.QUALIFIED
     assert "handoff" in kinds(store)
     assert [call.task for call in backend.calls] == ["fas.derive", "fas.qualify"]
+
+
+def test_the_drafter_is_given_the_text_of_every_in_scope_file_not_only_code_tests_and_docs(
+    repo, tmp_path
+):
+    root, _ = repo
+    (root / "Makefile").write_text("check:\n\tuv run pytest\n")
+    store = new_audit(tmp_path, root, commit(root, "Add a Makefile"))
+    backend = FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED})
+
+    run(store, backend)
+
+    draft = next(call for call in backend.calls if call.task == "cas.draft")
+    paths = {source["path"] for source in material(draft.prompt)["sources"]}
+    assert {"src/queue.py", "Makefile"} <= paths
