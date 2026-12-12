@@ -30,7 +30,7 @@ await launch({
   configPath,
   open: openUrl,
   alert: message => console.error(message),
-  // Detached so Duke outlives make; `make duke-stop` ends it. A small environment with the full PATH so Docker is found.
+  // Detached so Duke outlives make; `make stop` ends it. A small environment with the full PATH so Docker is found.
   // Output goes to the folder's log.
   spawnServer: config => {
     const log = openSync(config.log, 'a', 0o600);
@@ -44,6 +44,6 @@ await launch({
     }
   },
 }).then(
-  () => console.log(`Duke is open at http://127.0.0.1:${port} (data in ${root}).\nA running Duke keeps the code it started with: run make duke-stop, then make duke, to pick up changes.`),
+  () => console.log(`Duke is open at http://127.0.0.1:${port} (data in ${root}).\nA running Duke keeps the code it started with: run make stop, then make dev, to pick up changes.`),
   () => { process.exitCode = 1; },
 );
