@@ -25,6 +25,15 @@ RUN UV_PROJECT_ENVIRONMENT=/opt/hypertrial/link/.venv uv sync --locked --no-inst
 ENV UV_OFFLINE=1 UV_NO_SYNC=1
 """.replace("__DEBIAN__", _DEBIAN_PYTHON)
 
+# A committed tree with neither pyproject.toml nor uv.lock: its code is the standard library only, so nothing is installed.
+# The worker links /opt/hypertrial/link/.venv at /work/.venv, so an empty environment here gives the same interpreter path.
+PYTHON_FLAT = r"""FROM __DEBIAN__ AS base
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 tar \
+ && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv --without-pip /opt/hypertrial/link/.venv
+""".replace("__DEBIAN__", _DEBIAN_PYTHON)
+
 # The Hypertrial-owned Lean image, built by runner.image.build with template lean.
 # The official release archive is the toolchain; no elan, so nothing resolves through $HOME.
 LEAN_VERSION = "4.35.0"
