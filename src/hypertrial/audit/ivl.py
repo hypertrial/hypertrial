@@ -618,6 +618,14 @@ def _outcome(out: OutcomeOut) -> Returns | Raises:
 
 
 def _step_record(out: StepOut) -> Construct | Call:
+    """The step as a record. A refusal names the step, so the note fed back says where the fault is."""
+    try:
+        return _built_step(out)
+    except ValueError as exc:
+        raise ValueError(f"step {out.id}: {reason(exc)}") from exc
+
+
+def _built_step(out: StepOut) -> Construct | Call:
     args = [_json(arg) for arg in out.args]
     expect = Expected(
         observation=out.expect.observation,

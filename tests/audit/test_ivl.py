@@ -1459,3 +1459,18 @@ def test_json_text_that_is_not_json_refuses_the_proposal_with_a_note_and_the_rou
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert len(backend.tasks("checks.propose")) == 2
     assert "check queue-trace was refused" in backend.tasks("checks.propose")[1].prompt
+
+
+def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    unnamed = {
+        **WORKED,
+        "body": {**WORKED["body"], "steps": [_construct("mk", []), *WORKED_STEPS[1:]]},
+    }
+    backend = Answering(script(**{"checks.propose": [proposal(unnamed), worked_round()]}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert "step mk: obligations:" in backend.tasks("checks.propose")[1].prompt
