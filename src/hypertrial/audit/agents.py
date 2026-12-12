@@ -87,7 +87,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "invariant or a claim other conclusions depend on). Use proof for a property of a model or of the code that a z3 or "
         "lean check can state, such as a size bound or FIFO order over the stated model; otherwise behavioral. Derive an "
         "obligation only for a claim that states checkable behaviour. A grouping, documentation, process, licence or "
-        "packaging claim gets no obligation: record it as an unattached entry that gives the reason.",
+        "packaging claim gets no obligation: record it as an unattached entry that gives the reason. A claim over every sequence "
+        "of operations is split into its base case and its inductive step, each an obligation.",
     ),
     "fas.refine": (
         "generator",
@@ -136,7 +137,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "and every listed obligation is tested by a step, so a construct step names the refs of the obligations its trace "
         "tests. controls holds known_good, sequences the trace must accept, and known_bad, sequences that differ from the "
         "expectations in some step and must be rejected; each sequence has one {step, "
-        "observation, outcome} for every step. A z3 or lean check fills the proof fields and leaves controls empty. z3: source "
+        "observation, outcome} for every step of the trace, in order, construct steps included (a construct step's entry "
+        "carries its own observation and outcome, the same as in expect). A z3 or lean check fills the proof fields and leaves controls empty. z3: source "
         "is an SMT-LIB2 script: declarations and premises, then exactly one (assert (! (not P) :named negated_property)) at the "
         "top level before the single (check-sat), where P is the property and names a declared constant. unsat validates it "
         "only if the same premises without that assertion are satisfiable and the property depends on a premise, so a property "
@@ -145,7 +147,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "theorem, theorem is its name, and allowed_imports and permitted_axioms list what the solution may use. A lean "
         "statement must state the obligation, not a trivial truth. Use only the public API of the listed packages, and one "
         "stateful trace may serve several obligations. An obligation whose evidence is proof needs a z3 check or a lean check, "
-        "and a proof also needs a trace that calls into the code. model_of lists the code the model stands for as {path, "
+        "and a proof also needs a trace that calls into the code. A z3 check proves one property it states: a base case or one "
+        "inductive step, never a universal claim over every sequence of operations, which needs its base case and its step "
+        "as separate obligations. model_of lists the code the model stands for as {path, "
         "lines}, where lines is [first, last] or [] for the whole file; it is [] when no code is stood for. Never write code "
         "to be executed.",
     ),
