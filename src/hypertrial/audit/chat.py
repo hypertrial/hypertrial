@@ -220,6 +220,8 @@ def send(
             "message": message,
             "turns": [{"role": turn.role, "text": turn.text} for turn in turns],
             "index": _index(ctx),
+            # The vocabulary the task promises: without it the Generator cannot write an edit that validates.
+            "edit_vocabulary": cas.EDITS.json_schema(),
         }
         try:
             answer = ctx.ask(
