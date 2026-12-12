@@ -127,4 +127,3 @@ Every record names the digests of the records it depends on. When an input chang
 - Chat is one thread per audit. A reply is one Generator call, metered against the audit's budget and refused while a run is in progress or when the budget is used up. Its links must be stored digests, and proposed CAS edits are validated with the CAS edit rules and offered against the head. Chat never applies an edit.
 - A re-audit seeds its CAS from the prior approved CAS. A prior result for an unchanged obligation is shown as a gap row that is not fresh and is never counted as established.
 - `repo.tree` lists the top two levels of a commit (capped at 500 entries), never the working tree.
-
