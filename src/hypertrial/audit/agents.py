@@ -165,8 +165,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "step is setup for the steps after it: tagging it to the obligations those steps test is correct, and is not a reason "
         "to reject it. Reject a call step tagged to an obligation it does not exercise. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states "
         "the obligation itself. Answer each check qualified, revise with notes, or "
-        "gap when the obligation cannot be checked this way. Report fas_issue when an obligation is not atomic or not "
-        "accurate to its claims. Report cas_issue with the approved claim IDs only when the approved specification contradicts "
+        "gap when the obligation cannot be checked this way. Report fas_issue only for a blocking defect in an obligation: its "
+        "statement is false for its claims, or it bundles claims that one check cannot qualify. Wording and scope points are "
+        "not blocking, and a check that is badly built is a revise, never a fas_issue. Report cas_issue with the approved claim IDs only when the approved specification contradicts "
         "its sources. A check that is badly built or an obligation that is loose is a revise, never a cas_issue, and an "
         "implementation defect is neither.",
     ),
