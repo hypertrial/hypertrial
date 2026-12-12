@@ -906,18 +906,20 @@ def derive_fas(ctx: Context) -> Status | Hold:
         )
         for claim_id, reason in reasons.items()
     ]
-    # An intent still held at handoff is an open question for verification, recorded where its claims are.
+    # An intent still held at handoff is an open question for verification: one gap on each claim it affects, since a
+    # gap names exactly one claim. A held item that names no claim stays on the handoff's held list alone.
     gaps += [
         ctx.put(
             Gap(
-                ref=", ".join(item.affected_claim_ids) or "the CAS",
+                ref=cid,
                 label=GapLabel.INCONCLUSIVE,
                 reason=item.question,
-                depends=[digests[cid] for cid in item.affected_claim_ids] or [head.approved_cas],
+                depends=[digests[cid]],
             )
         )
         for item in content.held
         if item.resolution is None
+        for cid in item.affected_claim_ids
     ]
     tool = identity()
     handoff = Handoff(

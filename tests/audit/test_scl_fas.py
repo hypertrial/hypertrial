@@ -398,7 +398,7 @@ def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gap
                 "cas.draft": UNRESOLVED_DRAFT,
                 "cas.qualify": {
                     "verdict": "qualified",
-                    "unclearIntent": [{"question": QUESTION, "claimIds": ["c1"]}],
+                    "unclearIntent": [{"question": QUESTION, "claimIds": ["c1", "c2"]}],
                 },
                 "intent.infer": INTENT,
                 "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -414,10 +414,14 @@ def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gap
     [event] = [event for event in store.events() if event.kind == "handoff"]
     handoff = store.get(event.record, Handoff)
     assert handoff.unresolved == ["README.md"]
-    [gap] = [store.get(digest, Gap) for digest in handoff.gaps]
-    assert (gap.label, gap.reason) == (GapLabel.INCONCLUSIVE, QUESTION)
+    # One gap per affected claim: a held item on two claims once stopped the handoff with an invalid gap reference.
+    gaps = [store.get(digest, Gap) for digest in handoff.gaps]
+    assert [(gap.ref, gap.label, gap.reason) for gap in gaps] == [
+        ("c1", GapLabel.INCONCLUSIVE, QUESTION),
+        ("c2", GapLabel.INCONCLUSIVE, QUESTION),
+    ]
     assert [(item.question, item.affected_claim_ids, item.resolution) for item in handoff.held] == [
-        (QUESTION, ["c1"], None)
+        (QUESTION, ["c1", "c2"], None)
     ]
 
 
