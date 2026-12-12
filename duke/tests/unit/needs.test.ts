@@ -58,7 +58,7 @@ describe('deriveNeeds', () => {
     expect(deriveNeeds({ projects: [project], readiness: ready, audits: [elsewhere] }).items).toEqual([]);
   });
   it('lists setup first, then audits in inbox order', () => {
-    const readiness: ReadinessCheck[] = [{ id: 'claude', label: 'Claude API Key', status: 'missing', detail: 'No Claude API key: add one in Settings' }];
+    const readiness: ReadinessCheck[] = [{ id: 'claude', label: 'Claude API Key', status: 'missing', detail: 'No Claude sign-in or API key: run ant auth login, or add an API key in Settings' }];
     const items = deriveNeeds({ projects: [project], readiness, audits: [audit('audit-held', 'held', 'Dollar budget reached', project.path, 'resume'), audit('audit-cas', 'awaiting_cas_approval')] }).items;
     expect(items.map(item => item.kind)).toEqual(['setup', 'approve-cas', 'audit-held']);
     // Without a holdAction from Hypertrial the held item is resumable, whatever its reason says.

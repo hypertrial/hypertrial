@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import anthropic
 import httpx2
+from anthropic.lib.credentials import CredentialsFile
 from anthropic.lib.streaming import MessageStream
 
 from . import keychain
@@ -58,13 +59,15 @@ def _supported_schema(node: Any) -> Any:
 
 
 def claude_status() -> dict:
-    """Whether a Claude API key is in the Keychain. It reads the Keychain only: no network call, never raises."""
+    """Whether a Keychain key or an `ant` sign-in is present. It reads local files only: no network call, never raises."""
     status = keychain.status(keychain.ANTHROPIC)
     if "error" in status:
         return _status(False, status["error"])
-    if not status["present"]:
-        return _status(False, NO_KEY)
-    return _status(True, "Claude API key is set")
+    if status["present"]:
+        return _status(True, "Claude API key is set")
+    if _sign_in() is not None:
+        return _status(True, "Signed in with ant")
+    return _status(False, NO_KEY)
 
 
 def _status(ready: bool, detail: str) -> dict:
@@ -75,15 +78,21 @@ def _status(ready: bool, detail: str) -> dict:
     }
 
 
-NO_KEY = "No Claude API key: add one in Settings"  # the hold names the Settings page when this is the failure
+NO_KEY = "No Claude sign-in or API key: run ant auth login, or add an API key in Settings"  # the hold names the Settings page when this is the failure
 
 
-def _api_key() -> str:
+def _api_key() -> str | None:
     """The key is read from the Keychain at call time; environment variables are never a source of it."""
-    key = keychain.read(keychain.ANTHROPIC)
-    if key is None:
-        raise ValueError(NO_KEY)
-    return key
+    return keychain.read(keychain.ANTHROPIC)
+
+
+def _sign_in() -> CredentialsFile | None:
+    """The active `ant` sign-in profile, if its config file exists. The SDK resolves the path; no credential is read here."""
+    try:
+        profile = CredentialsFile()
+        return profile if profile.config_path.is_file() else None
+    except (anthropic.AnthropicError, OSError):
+        return None
 
 
 def _redact(text: str, key: str | None) -> str:
@@ -146,6 +155,30 @@ def _retry_delay(attempt: int, exc: anthropic.APIError) -> float:
 def _partial_usage(stream: MessageStream) -> dict:
     """Usage of a stream that received message_start but no final message: billed, and incomplete."""
     return stream.current_message_snapshot.usage.model_dump(mode="json")
+
+
+def _client(key: str | None) -> anthropic.Anthropic:
+    """A client for the Keychain key, else for the `ant` sign-in. Each path stops the SDK reading the environment's credentials."""
+    if key is not None:
+        # An explicit api_key and base_url stop the SDK reading ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL.
+        # The key is a client default, so it is the header an env X-Api-Key cannot replace and no per-request log carries it.
+        return anthropic.Anthropic(
+            api_key=key,
+            base_url=_BASE_URL,
+            max_retries=0,
+            default_headers={"X-Api-Key": key},
+        )
+    sign_in = _sign_in()
+    if sign_in is None:
+        raise ValueError(NO_KEY)
+    # An explicit credentials provider is a total credential argument, so the SDK reads no environment credential.
+    # The SDK refreshes the sign-in token itself. Its token exchange uses _BASE_URL unless the profile file names a base_url.
+    return anthropic.Anthropic(
+        credentials=sign_in,
+        base_url=_BASE_URL,
+        max_retries=0,
+        default_headers=sign_in.extra_headers(),
+    )
 
 
 class _Cancelled(RuntimeError):
@@ -237,7 +270,7 @@ class ClaudeAgent:
                 "backend": "claude",
             }
         except (
-            anthropic.APIError,
+            anthropic.AnthropicError,
             httpx2.HTTPError,
             OSError,
             RuntimeError,
@@ -276,7 +309,7 @@ class ClaudeAgent:
 
     def _send(
         self,
-        key: str,
+        key: str | None,
         system: str,
         prompt: str,
         schema: dict,
@@ -285,15 +318,8 @@ class ClaudeAgent:
         state: dict[str, Any],
     ) -> tuple[anthropic.types.Message, str | None]:
         # shortcut: the SDK still reads ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_LOG and ANTHROPIC_WEBHOOK_SIGNING_KEY from the environment; other headers from it go out with every request. Upgrade by passing extra_headers per request if that variable can come from untrusted input.
-        # An explicit api_key and base_url stop the SDK reading ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL.
         # max_retries=0: the SDK would sleep through an uncapped retry-after outside cancel_all, so _send retries itself.
-        # The key is a client default, so it is the header an env X-Api-Key cannot replace and no per-request log carries it.
-        with anthropic.Anthropic(
-            api_key=key,
-            base_url=_BASE_URL,
-            max_retries=0,
-            default_headers={"X-Api-Key": key},
-        ) as client:
+        with _client(key) as client:
             for attempt in range(_MAX_ATTEMPTS):
                 state["attempt_sent"] = False
                 if self._cancelled.is_set():

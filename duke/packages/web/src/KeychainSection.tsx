@@ -5,8 +5,8 @@ import { request } from './api';
 import { Dialog, ErrorNotice } from './ui';
 
 // The Claude API key Hypertrial keeps in the macOS Keychain. Duke sees only {set, last4}. The typed value is cleared
-// from the field on submit and is never logged or displayed.
-export function KeychainSection({ status }: { status: ApiKeyStatus }) {
+// from the field on submit and is never logged or displayed. Without a key, signedIn shows the ant sign-in Hypertrial uses instead.
+export function KeychainSection({ status, signedIn }: { status: ApiKeyStatus; signedIn: boolean }) {
   const client = useQueryClient();
   const titleId = useId();
   const fieldId = useId();
@@ -37,7 +37,9 @@ export function KeychainSection({ status }: { status: ApiKeyStatus }) {
         ? <><span className="status status-error"><span className="status-dot"/>{status.error}</span><p>Unlock your login keychain, then select Check Again.</p></>
         : status.set
           ? <span className="status status-ready"><span className="status-dot"/>Set · Ends in {status.last4}</span>
-          : <span className="status status-missing"><span className="status-dot"/>Not Set</span>}
+          : signedIn
+            ? <span className="status status-ready"><span className="status-dot"/>Signed In With ant</span>
+            : <span className="status status-missing"><span className="status-dot"/>Not Set</span>}
       <ErrorNotice error={save.error}/>
       {showForm
         ? <form className="keychain-form" onSubmit={submit}>

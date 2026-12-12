@@ -5,7 +5,7 @@ const status = {
   core: { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) },
   runner: { state: 'running', mounts: 'mounted', versions: {}, detail: 'Runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
-  claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [{ id: 'claude-haiku-5-5', label: 'Haiku 5.5' }] },
+  claude: { ready: false, detail: 'No Claude sign-in or API key: run ant auth login, or add an API key in Settings', models: [{ id: 'claude-haiku-5-5', label: 'Haiku 5.5' }] },
   lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' },
   z3: { version: '5.5.0', imageId: null, next: 'build_z3_image' },
 };
