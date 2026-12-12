@@ -109,7 +109,7 @@ describe('audit routes', () => {
     const s = await signIn();
     try {
       const project = await registerProject(s);
-      expect(defaultAuditBudget).toEqual({ dollars: 10, wallClockSeconds: 3600, sclRounds: 6, ivlRounds: 6 });
+      expect(defaultAuditBudget).toEqual({ dollars: 10, wallClockSeconds: 7200, sclRounds: 10, ivlRounds: 30 });
       s.handlers['audit.create'] = () => auditSummary({ repo: project.path });
       const created = await s.send('POST', `/api/v1/projects/${project.id}/audits`, { revision, scope: { paths: ['src'], note: 'queue' }, model: 'claude-haiku-5-5' });
       expect(created.status).toBe(201);
