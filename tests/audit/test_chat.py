@@ -73,6 +73,9 @@ def test_proposed_edits_are_offered_against_the_head_and_nothing_is_applied(repo
     assert (
         '"update_claim"' in backend.calls[-1].prompt
     )  # the edit vocabulary is given with the question
+    assert (
+        '"acceptance"' in backend.calls[-1].prompt
+    )  # and each claim whole, so an update can copy it
     assert store.head().cas == head_cas
     assert [record for record in store.events() if record.kind == "cas.edit"] == versions
 
@@ -161,7 +164,8 @@ def test_a_message_that_names_no_claim_reads_no_package_source(repo, tmp_path):
 
     ask(store, backend, "How is the report looking?")
 
-    assert "src/waiting_queue/__init__.py" not in backend.calls[-1].prompt
+    # The claims name their source paths, but the file's text is read only for a claim the message names.
+    assert "class WaitingQueue" not in backend.calls[-1].prompt
 
 
 def test_an_edit_that_is_not_json_text_is_not_offered_and_the_reply_says_why(repo, tmp_path):

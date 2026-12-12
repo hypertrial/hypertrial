@@ -44,7 +44,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Answer a question about this audit's report and artifacts, in plain words. Use only the material and the index "
         "given; say when they do not answer it. You may propose CAS edits, but you do not apply them: each entry of edits "
         "is one JSON object of the edit_vocabulary schema, written as JSON text, and an update_claim carries the whole "
-        "claim with its unchanged fields copied from the material. Name each record you rely on by its digest in links, and only digests from the index.",
+        "claim with its unchanged fields copied from the index. Name each record you rely on by its digest in links, and only digests from the index.",
     ),
     "cas.draft": (
         "generator",
