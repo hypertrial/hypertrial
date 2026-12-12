@@ -106,8 +106,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "listed packages, and one stateful trace may serve several obligations. Give known-good and known-bad expected "
         "observation sequences as controls. An expected raises names the exception by its class name: module-qualified for a "
         "package class (pkg.mod.QueueFull), bare for a builtin (ValueError). An obligation whose evidence is proof needs a z3 "
-        "check or a lean check. A z3 script asserts exactly one negated property, named negated_property with :named, and "
-        "unsat validates it only if the same premises without that assertion are satisfiable. A lean statement must state "
+        "check or a lean check. A z3 script asserts exactly one negated property, named negated_property with :named, at the "
+        "top of the stack before check-sat, and unsat validates it only if the same premises without that assertion are "
+        "satisfiable and the property depends on a premise: a property true for every model is rejected. A lean statement must state "
         "the obligation, not a trivial truth. A proof also needs a trace that calls into the code, and model_of names the "
         "code the model stands for. Never write code to be executed.",
     ),

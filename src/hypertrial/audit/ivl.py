@@ -585,6 +585,8 @@ def _cited_problems(
     if any(digest not in runs for digest in out.runs):
         problems.append("it cites runs that are not its evidence")
     cited = [digest for digest in dict.fromkeys(out.runs) if digest in runs]
+    if any(runs[digest][0].outcome is RunOutcome.ERROR for digest in cited):
+        problems.append("it cites a run that errored, so the run is not evidence")
     steps = {digest: set(expecting_steps(runs[digest][1], ref)) for digest in cited}
     observed = []
     citations: list[Cite] = []
@@ -783,6 +785,7 @@ def _refer_fas(ctx: Context, fas: FasVersion, note: str) -> Status:
             cas=fas.cas,
             obligations=fas.obligations,
             versions=fas.versions,
+            merges=fas.merges,
             qualification=Qualification(notes=note),
             depends=[fas.cas, *fas.obligations],
         )

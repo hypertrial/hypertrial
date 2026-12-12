@@ -126,6 +126,14 @@ def test_an_error_document_keeps_its_completed_observations_and_reason():
     assert fields["limits"][0] == "harness error: harness failed: KeyError"
 
 
+def test_an_error_document_leaves_every_unobserved_step_unattempted():
+    doc = document([OK_MK], outcome="error", reason="target is outside the allowed packages")
+    fields = execute.parse_output(doc, trace_body())
+    assert fields["observations"] and fields["outcome"] is RunOutcome.ERROR
+    observed = {observed.step for observed in fields["observations"]}
+    assert set(fields["unattempted"]) == {step.id for step in trace_body().steps} - observed
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -188,25 +196,70 @@ def test_a_document_with_a_non_json_observed_value_is_a_value_error_not_a_crash(
         execute.parse_output(doc.replace("Infinity", "1e999"), trace_body())
 
 
+NAMED_NEGATION = "(declare-const x Int)(assert (! (not (> x 0)) :named negated_property))"
+NEGATION = (
+    "(declare-const x Int)(assert (! (not (> (+ x 1) x)) :named negated_property))(check-sat)"
+)
+
+
 @pytest.mark.parametrize(
     "script",
     [
-        "(set-logic QF_LIA)(declare-const x Int)(assert (not (> (+ x 1) x)))(check-sat)",
-        "(declare-fun f (Int) Int) (define-fun g () Int 3) (assert (= (f g) 3)) (push) (pop) (check-sat)",
-        "(set-option :timeout 1000)(check-sat)",
-        '(declare-const |odd name| Int)(assert (= |odd name| "a""b"))(check-sat)',
-        "(declare-const x Int) ; (get-model) and (exit) are only in this comment\n(check-sat)",
+        "(set-logic QF_LIA)(declare-const x Int)(assert (not (> (+ x 1) x)))",
+        "(declare-fun f (Int) Int) (define-fun g () Int 3) (assert (= (f g) 3)) (push) (pop)",
+        "(set-option :timeout 1000)",
+        '(declare-const |odd name| Int)(assert (= |odd name| "a""b"))',
+        "(declare-const x Int) ; (get-model) and (exit) are only in this comment\n",
     ],
 )
 def test_the_allow_list_accepts_the_commands_a_check_needs(script):
-    execute.check_script(script + NAMED_NEGATION)
+    execute.check_script(script + NAMED_NEGATION + "(check-sat)")
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "(declare-const x Int)(assert(! (not (> x 0)) :named negated_property))(check-sat)",
+        "(declare-const x Int)(assert(!(not (> x 0)):named negated_property))(check-sat)",
+    ],
+)
+def test_the_negation_may_be_written_without_a_space_after_assert(script):
+    execute.check_script(script)
 
 
 def test_a_script_must_assert_its_negated_property_once_and_named():
     with pytest.raises(ValueError, match="negated_property"):
         execute.check_script("(declare-const x Int)(check-sat)")
     with pytest.raises(ValueError, match="negated_property"):
-        execute.check_script("(declare-const x Int)(check-sat)" + NAMED_NEGATION * 2)
+        execute.check_script("(declare-const x Int)" + NAMED_NEGATION * 2 + "(check-sat)")
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "(declare-const q Int)(assert (! (notEmpty q) :named negated_property))(check-sat)",
+        "(declare-const x Int)(assert (! (not (> x 0) x) :named negated_property))(check-sat)",
+        "(declare-const x Int)(assert (! (not (> x 0)) :named negated_property :weight 2))(check-sat)",
+        "(declare-const x Int)(assert (! (not) :named negated_property))(check-sat)",
+    ],
+)
+def test_the_negation_must_be_exactly_not_applied_to_one_term(script):
+    with pytest.raises(ValueError, match="negated_property"):
+        execute.check_script(script)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # the named negation after the check-sat, and at a stack depth above zero
+        "(declare-const x Int)(check-sat)" + NAMED_NEGATION,
+        "(declare-const x Int)(push)" + NAMED_NEGATION + "(pop)(check-sat)",
+        "(declare-const x Int)(push 1)" + NAMED_NEGATION + "(check-sat)",
+    ],
+)
+def test_the_negated_property_must_come_before_the_check_at_the_top_of_the_stack(script):
+    with pytest.raises(ValueError, match="top of the assertion stack"):
+        execute.check_script(script)
 
 
 @pytest.mark.parametrize(
@@ -248,28 +301,23 @@ def _z3_check(source: str) -> Check:
     )
 
 
-NAMED_NEGATION = "(declare-const x Int)(assert (! (not (> x 0)) :named negated_property))"
-NEGATION = (
-    "(declare-const x Int)(assert (! (not (> (+ x 1) x)) :named negated_property))(check-sat)"
-)
-
-
 @pytest.fixture
 def z3_solver(monkeypatch):
-    """A z3 run that returns the given output, and records the script it was given."""
-    seen = {}
+    """A z3 run per solver call, in order: the proof, the premises with P asserted, then P alone. Each call returns its
+    output (`out`, `premises`, `alone`) and the first script is recorded."""
+    seen: dict = {"scripts": []}
 
     def fake_run(image_id, argv, inputs, outputs, deadline):
         script = inputs["check.smt2"].decode()
         seen.setdefault("argv", argv)
-        seen.setdefault("script", script)  # the first run is the proof; later runs are the premises
-        if "negated_property" in script:
-            out = seen.get("out", b"")
-        else:  # the premises alone, run without the negated property
-            out = seen.get(
-                "premises", b"sat\nsat\n"
-            )  # the premises, then the property asserted positively
-        return 0, {"code": b"0\n", "out": out, "err": b""}
+        seen.setdefault("script", script)
+        seen["scripts"].append(script)
+        outs = [
+            seen.get("out", b""),
+            seen.get("premises", b"sat\nsat\n"),
+            seen.get("alone", b"sat\n"),
+        ]
+        return 0, {"code": b"0\n", "out": outs[len(seen["scripts"]) - 1], "err": b""}
 
     monkeypatch.setattr(execute, "z3_image", lambda: "sha256:" + "c" * 64)
     monkeypatch.setattr(proof_checker, "run_step", fake_run)
@@ -557,16 +605,33 @@ def test_structurally_wrong_documents_are_value_errors_not_crashes(text):
 @pytest.mark.parametrize(
     "script",
     [
-        "(declare-const x Int)(check-sat)(assert (! false :named negated_property))",
-        "(declare-const x Int)(check-sat)(assert (! (not true) :named negated_property))",
-        "(declare-const x Int)(define-fun t () Bool true)(check-sat)"
-        "(assert (! (not t) :named negated_property))",
-        "(check-sat)(assert (! (not (> 1 0)) :named negated_property))",
+        "(declare-const x Int)(assert (! false :named negated_property))(check-sat)",
+        "(declare-const x Int)(assert (! (not true) :named negated_property))(check-sat)",
+        "(declare-const x Int)(define-fun t () Bool true)"
+        "(assert (! (not t) :named negated_property))(check-sat)",
+        "(assert (! (not (> 1 0)) :named negated_property))(check-sat)",
     ],
 )
 def test_a_negated_property_that_states_nothing_about_a_declared_symbol_is_refused(script):
     with pytest.raises(ValueError):
         execute.check_script(script)
+
+
+def test_a_tautology_is_rejected_as_vacuous_even_though_it_is_unsat_with_its_premises(z3_solver):
+    z3_solver["out"] = b"unsat\n"
+    z3_solver["alone"] = b"unsat\n"
+    tautology = NEGATION.replace("(> (+ x 1) x)", "(or (> x 0) (not (> x 0)))")
+    result = execute.run_z3(_z3_check(tautology), timeout=30)
+    assert result["status"] == "rejected"
+    assert "says nothing about the code" in result["detail"]
+
+
+def test_z3_runs_the_tautology_check_only_after_the_premises_hold(z3_solver):
+    z3_solver["out"] = b"unsat\n"
+    z3_solver["premises"] = b"unsat\n"
+    result = execute.run_z3(_z3_check(NEGATION), timeout=30)
+    assert result["status"] == "rejected"
+    assert len(z3_solver["scripts"]) == 2
 
 
 def test_a_property_that_contradicts_its_premises_is_rejected_as_vacuous(z3_solver):

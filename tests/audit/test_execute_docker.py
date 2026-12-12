@@ -245,8 +245,9 @@ def test_z3_unsat_validates_the_property(z3_image):
             "kind": "z3",
             "obligations": ["queue.bound@1"],
             "body": {
-                "source": "(declare-const x Int)\n(assert (! (not (> (+ x 1) x)) :named negated_property))\n(check-sat)\n",
-                "stated_property": "for every Int x, x + 1 > x",
+                "source": "(declare-const x Int)\n(assert (>= x 0))\n"
+                "(assert (! (not (>= (+ x 1) 1)) :named negated_property))\n(check-sat)\n",
+                "stated_property": "for every Int x >= 0, x + 1 >= 1",
                 "model_of": [],
             },
             "depends": [DIGEST],
@@ -351,6 +352,59 @@ def test_z3_refuses_a_named_false_and_a_define_fun_that_is_literally_true_in_doc
         assert result["image"] is None  # refused before the solver ran
 
 
+def _z3_proof(source: str) -> Check:
+    return Check.model_validate(
+        {
+            "id": "z3-shape",
+            "kind": "z3",
+            "obligations": ["queue.bound@1"],
+            "body": {"source": source, "stated_property": "a shape", "model_of": []},
+            "depends": [DIGEST],
+        }
+    )
+
+
+def test_z3_rejects_a_tautology_as_saying_nothing_about_the_code_in_docker(z3_image):
+    # (not P) is unsat for every premise set, because P is valid, so the unsat answer says nothing about the code.
+    source = (
+        "(declare-const x Int)\n"
+        "(assert (! (not (or (> x 0) (not (> x 0)))) :named negated_property))\n(check-sat)\n"
+    )
+    result = execute.run_z3(_z3_proof(source), timeout=120)
+    assert result["status"] == "rejected", result
+    assert "says nothing about the code" in result["detail"]
+    assert result["image"] == z3_image
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(declare-const q Int)(assert (! (notEmpty q) :named negated_property))(check-sat)",
+        "(declare-const q Int)(assert (! (not (> q 0) q) :named negated_property))(check-sat)",
+    ],
+)
+def test_z3_refuses_a_negation_that_is_not_not_of_one_term_in_docker(source):
+    result = execute.run_z3(_z3_proof(source), timeout=120)
+    assert result["status"] == "rejected", result
+    assert result["image"] is None  # refused before the solver ran
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # the named negation after the check-sat, and inside a pushed level that is popped before it
+        "(declare-const x Int)(check-sat)(assert (! (not (> (+ x 1) x)) :named negated_property))",
+        "(declare-const x Int)(push)"
+        "(assert (! (not (> (+ x 1) x)) :named negated_property))(pop)(check-sat)",
+    ],
+)
+def test_z3_refuses_the_negation_in_the_wrong_order_in_docker(source):
+    result = execute.run_z3(_z3_proof(source), timeout=120)
+    assert result["status"] == "rejected", result
+    assert "top of the assertion stack" in result["detail"]
+    assert result["image"] is None  # refused before the solver ran
+
+
 def test_z3_validates_a_proof_whose_property_is_named_through_define_fun_in_docker(z3_image):
     check = Check.model_validate(
         {
@@ -358,9 +412,9 @@ def test_z3_validates_a_proof_whose_property_is_named_through_define_fun_in_dock
             "kind": "z3",
             "obligations": ["queue.bound@1"],
             "body": {
-                "source": "(declare-const x Int)(define-fun g () Bool (> (+ x 1) x))\n"
+                "source": "(declare-const x Int)(assert (>= x 0))(define-fun g () Bool (>= (+ x 1) 1))\n"
                 "(assert (! (not g) :named negated_property))\n(check-sat)\n",
-                "stated_property": "for every Int x, x + 1 > x",
+                "stated_property": "for every Int x >= 0, x + 1 >= 1",
                 "model_of": [],
             },
             "depends": [DIGEST],
@@ -392,5 +446,7 @@ def test_a_package_named_like_a_standard_library_module_is_not_traced_in_docker(
         ],
     }
     fields = execute.run_trace(shadow, revision, image_id, trace_check(doc), timeout=120)
-    assert fields["outcome"] is RunOutcome.FAILED
-    assert fields["observations"][0].observed.exception == "PermissionError"
+    # The harness refuses the package before any step runs, so the run is an error and no step is observed.
+    assert fields["outcome"] is RunOutcome.ERROR
+    assert fields["observations"] == [] and fields["unattempted"] == ["mk"]
+    assert "not the package in the target's source tree" in fields["limits"][0]

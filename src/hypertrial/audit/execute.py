@@ -9,9 +9,9 @@ import contextlib
 import contextvars
 import hashlib
 import json
-import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .. import colima, identity, image, package_digest, proof_checker
@@ -199,6 +199,9 @@ def parse_output(text: str, body: TraceBody) -> dict:
     if outcome == "error":
         if not isinstance(doc["reason"], str):
             raise ValueError("an error reason must be text")
+        # A step that was never observed is unattempted, whatever the document listed.
+        done = attempted | set(unattempted)
+        unattempted.extend(step.id for step in body.steps if step.id not in done)
         limits.insert(0, f"harness error: {doc['reason']}"[:512])
     else:
         if attempted | set(unattempted) != set(steps):
@@ -401,41 +404,97 @@ def _tokens(script: str) -> list[tuple[str, int, int]]:
     return tokens
 
 
-def _names_negation(words: list[str]) -> bool:
-    """Whether an assert's words are (! ... :named negated_property)."""
-    return "!" in words and any(
-        words[i] == ":named" and words[i + 1 : i + 2] == ["negated_property"]
-        for i in range(len(words))
-    )
+@dataclass(frozen=True)
+class _Term:
+    """An SMT-LIB term: an atom (text) or a parenthesised list (items), with its character span in the script."""
+
+    text: str  # the atom's text; empty for a list
+    items: tuple["_Term", ...] | None  # None for an atom
+    begin: int
+    end: int
 
 
-_NEGATED = re.compile(
-    r"\(\s*assert\s+\(!\s*\(not(?P<body>.*)\)\s*:named\s+negated_property\s*\)\s*\)\Z", re.DOTALL
-)
+def _read(tokens: list[tuple[str, int, int]], index: int) -> tuple[_Term, int]:
+    text, begin, end = tokens[index]
+    if text == ")":
+        raise ValueError("unbalanced parentheses")
+    if text != "(":
+        return _Term(text, None, begin, end), index + 1
+    items: list[_Term] = []
+    index += 1
+    while True:
+        if index == len(tokens):
+            raise ValueError("unbalanced parentheses")
+        if tokens[index][0] == ")":
+            return _Term("", tuple(items), begin, tokens[index][2]), index + 1
+        item, index = _read(tokens, index)
+        items.append(item)
 
 
-def _negated_property(assertion: str) -> str | None:
-    """The property P of an assertion written (assert (! (not P) :named negated_property)), or None when it is not."""
-    match = _NEGATED.match(assertion.strip())
-    if match is None:
+def _commands(script: str) -> list[_Term]:
+    """The top-level commands of a script, each a parenthesised term. ValueError on unbalanced or atomic input."""
+    tokens = _tokens(script)
+    commands: list[_Term] = []
+    index = 0
+    while index < len(tokens):
+        command, index = _read(tokens, index)
+        if command.items is None:
+            raise ValueError("a script holds only parenthesised commands")
+        commands.append(command)
+    return commands
+
+
+def _atoms(term: _Term) -> list[str]:
+    """The symbols and literals of a term, in order, without parentheses."""
+    if term.items is None:
+        return [term.text]
+    return [atom for item in term.items for atom in _atoms(item)]
+
+
+def _symbol(term: _Term) -> str | None:
+    return term.text if term.items is None else None
+
+
+def _command(command: _Term) -> tuple[str, tuple[_Term, ...]]:
+    """The head symbol of a command and its arguments; ValueError unless the head is a plain symbol."""
+    items = command.items or ()
+    if not items or items[0].items is not None or items[0].text[:1] in ('"', "|"):
+        raise ValueError("every command starts with a plain symbol")
+    return items[0].text, items[1:]
+
+
+def _negated(command: _Term) -> _Term | None:
+    """The term P of (assert (! (not P) :named negated_property)), or None when the command is not exactly that."""
+    items = command.items or ()
+    if len(items) != 2 or _symbol(items[0]) != "assert" or items[1].items is None:
         return None
-    depth = 0
-    for text, _, _ in _tokens(match.group("body")):
-        depth += {"(": 1, ")": -1}.get(text, 0)
-        if depth < 0:
-            return None
-    return match.group("body") if depth == 0 else None
+    named = items[1].items
+    if (
+        len(named) != 4
+        or _symbol(named[0]) != "!"
+        or _symbol(named[2]) != ":named"
+        or _symbol(named[3]) != "negated_property"
+        or named[1].items is None
+    ):
+        return None
+    negated = named[1].items
+    if len(negated) != 2 or _symbol(negated[0]) != "not":
+        return None
+    return negated[1]
 
 
-def _constants_reached(words: list[str], commands: list[tuple[list[str], int, int]]) -> set[str]:
+def _constants_reached(words: list[str], preamble: list[_Term]) -> set[str]:
     """The declared constants and functions a property reaches, directly or through define-fun bodies."""
     declared: set[str] = set()
     definitions: dict[str, list[str]] = {}
-    for command, _, _ in commands:
-        if len(command) > 1 and command[0] in ("declare-const", "declare-fun"):
-            declared.add(command[1])
-        elif len(command) > 1 and command[0] == "define-fun":
-            definitions[command[1]] = command[2:]
+    for command in preamble:
+        head, args = _command(command)
+        if not args or args[0].items is not None:
+            continue
+        if head in ("declare-const", "declare-fun"):
+            declared.add(args[0].text)
+        elif head == "define-fun":
+            definitions[args[0].text] = [word for arg in args[1:] for word in _atoms(arg)]
     reached: set[str] = set()
     seen: set[str] = set()
     pending = list(words)
@@ -450,71 +509,70 @@ def _constants_reached(words: list[str], commands: list[tuple[list[str], int, in
     return reached
 
 
-def check_script(script: str) -> tuple[int, int]:
+def check_script(script: str) -> tuple[str, str, str]:
     """Refuse an SMT-LIB script unless every top-level command is on the allow-list, it has exactly one check-sat, and
-    it asserts its negated property exactly once as (! ... :named negated_property).
+    it asserts its negated property exactly once as (assert (! (not P) :named negated_property)), at the top of the
+    assertion stack and before that check-sat.
 
     The allow-list is declare-*, define-*, assert, push, pop, set-logic, check-sat and set-option with a few options.
-    File output, include, echo and model or proof requests are refused. Returns the character span of the named
-    assertion, which run_z3 leaves out to test the premises. ValueError with the reason.
+    File output, include, echo and model or proof requests are refused. Returns the premises (the script without the
+    negated property), P as text, and the preamble (declarations, definitions, logic and options) that a check of P alone
+    runs with. ValueError with the reason.
     """
     if len(script.encode("utf-8")) > MAX_SCRIPT:
         raise ValueError("script exceeds the size limit")
-    tokens = _tokens(script)
-    commands: list[tuple[list[str], int, int]] = []
-    i = 0
-    while i < len(tokens):
-        if tokens[i][0] != "(":
-            raise ValueError("a script holds only parenthesised commands")
-        depth, j = 0, i
-        while True:
-            if j == len(tokens):
-                raise ValueError("unbalanced parentheses")
-            depth += {"(": 1, ")": -1}.get(tokens[j][0], 0)
-            if depth == 0:
-                break
-            j += 1
-        commands.append(([text for text, _, _ in tokens[i + 1 : j]], tokens[i][1], tokens[j][2]))
-        i = j + 1
-    checks = 0
-    negations: list[tuple[int, int]] = []
-    for command, begin, finish in commands:
-        if not command or command[0] in ("(", ")") or command[0][0] in '"|':
-            raise ValueError("every command starts with a plain symbol")
-        head, args = command[0], command[1:]
-        atoms = all(token not in ("(", ")") for token in args)
+    try:
+        commands = _commands(script)
+    except RecursionError as exc:
+        raise ValueError("the script nests too deeply") from exc
+    checks: list[int] = []
+    negations: list[tuple[int, int, _Term]] = []  # position, assertion-stack depth, command
+    preamble: list[_Term] = []
+    depth = 0
+    for position, command in enumerate(commands):
+        head, args = _command(command)
+        plain = all(arg.items is None for arg in args)
         if head == "check-sat" and not args:
-            checks += 1
-        elif head == "set-option" and len(args) == 2 and atoms and args[0] in Z3_OPTIONS:
-            pass
-        elif head == "set-logic" and len(args) == 1 and atoms:
-            pass
-        elif head in ("push", "pop") and len(args) <= 1 and atoms:
-            pass
-        elif head == "assert" and args:
-            if _names_negation(args):
-                negations.append((begin, finish))
+            checks.append(position)
+        elif head == "set-option" and len(args) == 2 and plain and args[0].text in Z3_OPTIONS:
+            preamble.append(command)
+        elif head == "set-logic" and len(args) == 1 and plain:
+            preamble.append(command)
+        elif head in ("push", "pop") and len(args) <= 1 and plain:
+            if args and not (args[0].text.isascii() and args[0].text.isdigit()):
+                raise ValueError(f"{head} takes a number of levels")
+            levels = int(args[0].text) if args else 1
+            depth += levels if head == "push" else -levels
+        elif head == "assert" and len(args) == 1:
+            if "negated_property" in _atoms(command):
+                negations.append((position, depth, command))
         elif head.startswith(("declare-", "define-")):
-            pass
+            preamble.append(command)
         else:
             raise ValueError(f"command {head} is not allowed in a z3 check")
-    if checks != 1:
+    if len(checks) != 1:
         raise ValueError("a z3 check has exactly one check-sat")
     if len(negations) != 1:
         raise ValueError(
-            "a z3 check asserts its negated property exactly once, as (! ... :named negated_property)"
+            "a z3 check asserts its negated property exactly once, as (assert (! (not P) :named negated_property))"
         )
-    begin, finish = negations[0]
-    prop = _negated_property(script[begin:finish])
-    if prop is None:
+    position, level, command = negations[0]
+    prop_term = _negated(command)
+    if prop_term is None:
         raise ValueError(
             "the negated property must be written (assert (! (not P) :named negated_property))"
         )
-    if not _constants_reached([text for text, _, _ in _tokens(prop)], commands):
+    if position > checks[0] or level != 0:
+        raise ValueError(
+            "the negated property must be asserted at the top of the assertion stack, before the check-sat"
+        )
+    if not _constants_reached(_atoms(prop_term), preamble):
         raise ValueError(
             "the negated property names no declared constant or function, so it says nothing about the code"
         )
-    return begin, finish
+    premises = script[: command.begin] + script[command.end :]
+    logic = "\n".join(script[item.begin : item.end] for item in preamble)
+    return premises, script[prop_term.begin : prop_term.end], logic
 
 
 def _z3_result(
@@ -537,12 +595,64 @@ def _z3_result(
     }
 
 
+def _solve(image_id: str, argv: list[str], source: str, timeout: int) -> list[str]:
+    """The lines z3 prints for one script, run in the z3 image with no network."""
+    _, files = proof_checker.run_step(
+        image_id, argv, {"check.smt2": source.encode()}, {}, time.monotonic() + timeout
+    )
+    return files["out"].decode("utf-8", "replace").splitlines()
+
+
+def _verdict(lines: list[str], index: int) -> str:
+    return lines[index].strip() if len(lines) > index else ""
+
+
+def _proven(
+    image_id: str, argv: list[str], premises: str, prop: str, logic: str, timeout: int
+) -> dict:
+    """The result of an unsat negation. The premises must be satisfiable, and P must not hold of every model. ValueError
+    when the solver run fails."""
+    # The premises, then P asserted positively: sat for both, or the proof is vacuous or unknown.
+    lines = _solve(image_id, argv, premises + f"\n(assert {prop})\n(check-sat)\n", timeout)
+    premise, positive = _verdict(lines, 0), _verdict(lines, 1)
+    if premise == "unsat":
+        return _z3_result(
+            "rejected", "the premises are unsatisfiable, so the proof is vacuous", image_id=image_id
+        )
+    if premise == "sat" and positive == "unsat":
+        return _z3_result(
+            "rejected",
+            "the property contradicts its premises, so the proof is vacuous",
+            image_id=image_id,
+        )
+    if premise != "sat" or positive != "sat":
+        return _z3_result(
+            "incomplete", "z3 could not show the premises satisfiable", image_id=image_id
+        )
+    # P alone, with no premise asserted: unsat means P holds for every model, so the proof says nothing about the code.
+    alone = _verdict(
+        _solve(image_id, argv, logic + f"\n(assert (not {prop}))\n(check-sat)\n", timeout), 0
+    )
+    if alone == "unsat":
+        return _z3_result(
+            "rejected",
+            "the property holds for every model, so it says nothing about the code",
+            image_id=image_id,
+        )
+    if alone == "sat":
+        return _z3_result("validated", "z3 proved the negation unsatisfiable", image_id=image_id)
+    return _z3_result(
+        "incomplete", "z3 could not show the negated property satisfiable", image_id=image_id
+    )
+
+
 def run_z3(check: Check, *, timeout: int) -> dict:
     """Validate a z3 check. The script asserts the negation of the stated property, so `unsat` validates the property,
     and `sat` refutes it with the model text as the counterexample.
 
-    An `unsat` is only a validation when the premises are satisfiable: the script is run again without the negated
-    property, and a premise set that is itself unsatisfiable makes the proof vacuous, so it is rejected.
+    An `unsat` is only a validation when the premises are satisfiable, P is satisfiable with them, and P does not hold
+    of every model. Each is a further solver run; a premise set that is unsatisfiable, or a P that is a tautology, makes
+    the proof vacuous, so it is rejected.
 
     Returns status validated, refuted, unknown, rejected (a script that fails check_script, z3 reports an error, or the
     proof is vacuous) or incomplete (the run did not finish). Runs in the Hypertrial z3 image with no network, never on
@@ -552,67 +662,27 @@ def run_z3(check: Check, *, timeout: int) -> dict:
     if check.kind is not CheckKind.Z3 or not isinstance(body, ProofBody):
         raise ValueError("run_z3 needs a z3 check")
     try:
-        begin, finish = check_script(body.source)
+        premises, prop, logic = check_script(body.source)
     except ValueError as exc:
         return _z3_result("rejected", str(exc))
     try:
         image_id = z3_image()
         argv = ["z3", "-smt2", f"-T:{max(1, timeout - 1)}", "check.smt2"]
-        _, files = proof_checker.run_step(
-            image_id,
-            argv,
-            {"check.smt2": (body.source + "\n(get-model)\n").encode()},
-            {},
-            time.monotonic() + timeout,
-        )
+        lines = _solve(image_id, argv, body.source + "\n(get-model)\n", timeout)
     except ValueError as exc:
         return _z3_result("incomplete", str(exc))
-    lines = files["out"].decode("utf-8", "replace").splitlines()
     # Errors from get-model after unsat are expected; any other error means the script itself is bad.
     errors = [
         line for line in lines if line.startswith("(error") and "model is not available" not in line
     ]
     if errors:
         return _z3_result("rejected", errors[0][:512], image_id=image_id)
-    verdict = lines[0].strip() if lines else ""
+    verdict = _verdict(lines, 0)
     if verdict == "unsat":
-        premises = body.source[:begin] + body.source[finish:]
-        # The premises, then the property asserted positively: sat for both, or the proof is vacuous or unknown.
-        positive = (
-            premises + f"\n(assert {_negated_property(body.source[begin:finish])})\n(check-sat)\n"
-        )
         try:
-            _, premise_files = proof_checker.run_step(
-                image_id,
-                argv,
-                {"check.smt2": positive.encode()},
-                {},
-                time.monotonic() + timeout,
-            )
+            return _proven(image_id, argv, premises, prop, logic, timeout)
         except ValueError as exc:
             return _z3_result("incomplete", str(exc), image_id=image_id)
-        premise_lines = premise_files["out"].decode("utf-8", "replace").splitlines()
-        premise_verdict = premise_lines[0].strip() if premise_lines else ""
-        positive_verdict = premise_lines[1].strip() if len(premise_lines) > 1 else ""
-        if premise_verdict == "unsat":
-            return _z3_result(
-                "rejected",
-                "the premises are unsatisfiable, so the proof is vacuous",
-                image_id=image_id,
-            )
-        if premise_verdict == "sat" and positive_verdict == "unsat":
-            return _z3_result(
-                "rejected",
-                "the property contradicts its premises, so the proof is vacuous",
-                image_id=image_id,
-            )
-        if premise_verdict == "sat" and positive_verdict == "sat":
-            return _z3_result(
-                "validated", "z3 proved the negation unsatisfiable", image_id=image_id
-            )
-        return _z3_result(
-            "incomplete", "z3 could not show the premises satisfiable", image_id=image_id
-        )
     if verdict == "sat":
         model = "\n".join(lines[1:]).strip()
         return _z3_result(

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from builders import audit as make_audit
+from builders import fas as make_fas
 from helpers import commit, git
 
 from hypertrial.audit import engine, human, ivl, trace_harness
@@ -222,7 +223,7 @@ Z3 = {
     "obligations": [BOUND],
     "coverage": "every integer count",
     "body": {
-        "source": "(declare-const n Int)\n(assert (! (not (>= (+ n 1) n)) :named negated_property))\n(check-sat)\n",
+        "source": "(declare-const n Int)\n(assert (>= n 0))\n(assert (! (not (>= (+ n 1) 1)) :named negated_property))\n(check-sat)\n",
         "stated_property": "a count plus one is at least the count",
         "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
     },
@@ -402,11 +403,14 @@ def trace_run(revision, check, defects, stop):
 
 class FakeRunner:
     """The trusted runner's seam. `defects` seeds the silent drop; `stops` ends a trace's replay early; `flaky` shows the
-    defects only on its first run, so a reproduction does not match; `missing` names images that are not built."""
+    defects only on its first run, so a reproduction does not match; `missing` names images that are not built; `errors` names traces whose harness run is an error with no observations."""
 
-    def __init__(self, *, defects=None, stops=None, missing=(), flaky=False, z3="validated"):
+    def __init__(
+        self, *, defects=None, stops=None, missing=(), flaky=False, z3="validated", errors=()
+    ):
         self.defects = dict(defects or {})
         self.stops = dict(stops or {})
+        self.errors = set(errors)
         self.missing = set(missing)
         self.flaky = flaky
         self.z3_status = z3
@@ -428,7 +432,16 @@ class FakeRunner:
     def run_trace(self, repo, revision, image, check, *, timeout):
         defects = {} if self.flaky and self.trace_runs else self.defects
         self.trace_runs.append(check.id)
-        return trace_run(revision, check, defects, self.stops.get(check.id))
+        run = trace_run(revision, check, defects, self.stops.get(check.id))
+        if check.id in self.errors:
+            run = {
+                **run,
+                "observations": [],
+                "unattempted": [step.id for step in check.body.steps],
+                "outcome": RunOutcome.ERROR,
+                "limits": ["harness error: a step reached outside the allowed packages"],
+            }
+        return run
 
     def run_z3(self, check, *, timeout):
         self.z3_runs.append(check.id)
@@ -1157,6 +1170,79 @@ def test_a_refuted_proof_with_a_passing_trace_is_a_model_result_with_a_gap(repo,
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
     assert rows(store)[REJECTS].result is ResultKind.ESTABLISHED
+
+
+def test_a_contradiction_that_cites_an_errored_run_is_rejected_by_the_engine(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+
+    def cite_the_error(material):
+        if material["artifact"]["obligation"]["ref"] != REJECTS:
+            return finding_for(material)
+        errored = [run for run in material["artifact"]["runs"] if run["outcome"] == "error"]
+        return {
+            "verdict": "contradicts",
+            "runs": [errored[0]["digest"]],
+            "cited": [],
+            "statement": "The run shows rejects broken.",
+        }
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [worked_round()], "findings.propose": cite_the_error})
+        ),
+        FakeRunner(errors={"queue-trace"}),
+    )
+
+    (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
+    assert finding.state is FindingState.REJECTED
+    assert "errored" in finding.critiques[0].notes
+
+
+def test_a_row_names_the_coverage_of_every_check_it_replays_whatever_the_citation_order(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def reversed_citations(material):
+        answer = finding_for(material)
+        answer["runs"] = list(reversed(answer["runs"]))
+        return answer
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [worked_round()], "findings.propose": reversed_citations})
+        ),
+        FakeRunner(),
+    )
+
+    assert rows(store)[BOUND].coverage == "every integer count; one enqueue"
+
+
+def test_a_returned_fas_version_keeps_the_merges_of_the_version_it_refers():
+    """A FAS issue returns a new version unqualified; the merge map of the version it returns is carried, not dropped."""
+    merges = {"queue.old@1": ["queue.bound@1"]}
+    previous = make_fas(version=1, obligations=[], merges=merges)
+
+    class Recorder:
+        def __init__(self):
+            self.stored = []
+            self.head = None
+
+        def put(self, record):
+            self.stored.append(record)
+            return "sha256:" + "d" * 64
+
+        def set_fas(self, digest):
+            self.head = digest
+
+    context = Recorder()
+    ivl._refer_fas(context, previous, "the merge is still needed")
+    (referred,) = context.stored
+    assert referred.version == 2 and referred.merges == merges
 
 
 def test_a_gap_in_the_round_after_a_settled_proof_is_held_when_its_checker_is_missing(

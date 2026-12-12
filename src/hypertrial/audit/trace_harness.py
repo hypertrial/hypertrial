@@ -17,6 +17,8 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
                                              | {"kind": "raises", "exception": <class name>}}
 A returned value JSON cannot carry is not comparable: a construct step still matches on its summary, but a call step
 with an expected value is left unattempted rather than judged.
+A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error;
+an exception raised by the target's own code is an observation.
 Output: one JSON document on stdout, with no trailing newline:
     {"observations": [{"step", "observation", "observed", "matched"}], "unattempted": [{"step", "reason"}],
      "outcome": "passed" | "failed" | "stopped" | "error", "interpreter": <version>}, plus "reason" when the outcome
@@ -57,7 +59,8 @@ _OPS = ("construct", "call")
 
 
 class RefusedTrace(Exception):
-    """The trace is refused before any step runs; the whole run is an error."""
+    """A refusal by the harness itself, never a target's exception: the trace is refused before any step runs, or a step
+    reaches outside the allowed packages. The whole run is an error, so a refusal can never be read as an observation."""
 
 
 class _StepTimeout(BaseException):
@@ -223,15 +226,20 @@ def _inside(module: str | None, allowed: set[str]) -> bool:
 
 def _from_target(module, package: str) -> None:
     """Refuse a module of an allowed package that is not in the package's own directory under a target root. A
-    repository package named like a standard library module is shadowed by it, and the trace would judge the wrong code."""
+    repository package named like a standard library module is shadowed by it, and the trace would judge the wrong code.
+    A namespace package has no __file__, so each of its directories must be the package's own under a root."""
     roots = [*TARGET_PATHS, *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))]
-    path = os.path.abspath(getattr(module, "__file__", None) or "")
-    if not any(
-        path == os.path.join(root, package + ".py")
-        or path.startswith(os.path.join(root, package) + os.sep)
-        for root in map(os.path.abspath, roots)
+    file = getattr(module, "__file__", None)
+    paths = [file] if file else list(getattr(module, "__path__", []))
+    if not paths or not all(
+        any(
+            path in (os.path.join(root, package + ".py"), os.path.join(root, package))
+            or path.startswith(os.path.join(root, package) + os.sep)
+            for root in map(os.path.abspath, roots)
+        )
+        for path in map(os.path.abspath, paths)
     ):
-        raise PermissionError(f"{package} is not the package in the target's source tree")
+        raise RefusedTrace(f"{package} is not the package in the target's source tree")
 
 
 def _resolve(target: str, allowed: set[str]):
@@ -242,7 +250,7 @@ def _resolve(target: str, allowed: set[str]):
     """
     parts = target.split(".")
     if parts[0] not in allowed:
-        raise PermissionError(f"{target} is outside the allowed packages")
+        raise RefusedTrace(f"{target} is outside the allowed packages")
     obj = importlib.import_module(parts[0])
     _from_target(obj, parts[0])
     for index in range(2, len(parts) + 1):
@@ -255,11 +263,11 @@ def _resolve(target: str, allowed: set[str]):
         else:
             raise AttributeError(f"{'.'.join(parts[: index - 1])} has no attribute {name}")
         if inspect.ismodule(obj) and not _inside(obj.__name__, allowed):
-            raise PermissionError(f"{target} is outside the allowed packages")
+            raise RefusedTrace(f"{target} is outside the allowed packages")
     if not (inspect.isclass(obj) or inspect.isfunction(obj)):
         raise TypeError(f"{target} is not a class or function")
     if not _inside(obj.__module__, allowed):
-        raise PermissionError(f"{target} is outside the allowed packages")
+        raise RefusedTrace(f"{target} is outside the allowed packages")
     return obj
 
 
@@ -268,11 +276,11 @@ def _call(obj, method: str, args: list, allowed: set[str]):
     refused; a plain value is read as it is."""
     attribute = getattr(obj, method)
     if inspect.ismodule(attribute):
-        raise PermissionError(f"{method} is a module, outside the allowed packages")
+        raise RefusedTrace(f"{method} is a module, outside the allowed packages")
     if callable(attribute):
         owner = getattr(attribute, "__module__", None) or type(obj).__module__
         if not _inside(owner, allowed):
-            raise PermissionError(f"{method} is defined outside the allowed packages")
+            raise RefusedTrace(f"{method} is defined outside the allowed packages")
         return attribute(*args)
     if args:
         raise TypeError(f"{method} is an attribute, not a method, and takes no arguments")
@@ -298,6 +306,8 @@ def _attempt(action) -> tuple[dict, object, bool]:
     try:
         value = action()
         return returned(value), value, True
+    except RefusedTrace:
+        raise
     except _StepTimeout:
         return (
             {"raised": "StepTimeout", "message": f"step exceeded {STEP_SECONDS} seconds"},

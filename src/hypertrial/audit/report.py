@@ -150,7 +150,10 @@ def build_draft(ctx: "Context") -> Report:
                 cornerstone=obligation.cornerstone,
                 result=kind,
                 evidence=obligation.evidence,
-                coverage=runs[replay[0]][1].coverage or "not stated",
+                coverage="; ".join(
+                    sorted({runs[run][1].coverage for run in replay if runs[run][1].coverage})
+                )
+                or "not stated",
                 limits=limits or "none",
                 applicability="none" if kind is ResultKind.GAP else applicability,
                 fresh=fresh,

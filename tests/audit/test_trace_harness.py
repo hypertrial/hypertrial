@@ -75,6 +75,9 @@ class Sleeper:
     def value(self):
         return 7
 
+    def denied(self):
+        raise PermissionError("the target refuses it")
+
 
 class ValueError(Exception):
     pass
@@ -131,6 +134,18 @@ class Inner:
 }
 
 
+NAMESPACE_MOD = """
+class Thing:
+    def value(self):
+        return "ns"
+"""
+SHADOW = """
+class Thing:
+    def value(self):
+        return "shadow"
+"""
+
+
 def _write(root: Path, name: str, source: str) -> None:
     package = root / name
     package.mkdir(parents=True)
@@ -148,6 +163,12 @@ def packages(tmp_path_factory):
     escape.mkdir()
     for name, source in ESCAPE.items():
         (escape / name).write_text(source, encoding="utf-8")
+    namespace = root / "harness_namespace"  # a namespace package: no __init__.py, so no __file__
+    namespace.mkdir()
+    (namespace / "mod.py").write_text(NAMESPACE_MOD, encoding="utf-8")
+    shadow = tmp_path_factory.mktemp("harness_shadow")  # importable, but outside the target roots
+    _write(shadow, "harness_shadow", SHADOW)
+    sys.path.insert(0, str(shadow))
     sys.path.insert(0, str(root))
     previous = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = str(
@@ -155,6 +176,7 @@ def packages(tmp_path_factory):
     )  # the harness reads the roots of the packages it may judge from here
     yield root
     sys.path.remove(str(root))
+    sys.path.remove(str(shadow))
     if previous is None:
         os.environ.pop("PYTHONPATH", None)
     else:
@@ -560,11 +582,10 @@ def _escape_doc(target, args=(), call=None):
     ],
 )
 def test_a_target_reached_through_an_import_of_another_package_is_refused(packages, target):
-    observed = observed_by_step(run_in_process(_escape_doc(target, args=["echo ran"])))
-    assert observed["mk"]["observed"] == {
-        "raised": "PermissionError",
-        "message": f"{target} is outside the allowed packages",
-    }
+    output = run_in_process(_escape_doc(target, args=["echo ran"]))
+    assert output["outcome"] == "error"
+    assert output["observations"] == []
+    assert output["reason"] == f"{target} is outside the allowed packages"
 
 
 @pytest.mark.parametrize(
@@ -575,8 +596,8 @@ def test_a_call_to_a_stdlib_callable_or_module_held_by_a_target_object_is_refuse
     packages, method, args
 ):
     doc = _escape_doc("harness_escape.Holder", call=(method, args))
-    observed = observed_by_step(run_in_process(doc))
-    assert observed["c"]["observed"]["raised"] == "PermissionError"
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
 
 
 def test_a_call_through_an_allowed_object_still_runs(packages):
@@ -667,6 +688,59 @@ def test_a_standard_library_module_named_like_an_allowed_package_is_refused(pack
             _construct("mk", "json.JSONDecoder", _returns({"repr": "x", "type": "JSONDecoder"}))
         ],
     }
-    steps = observed_by_step(run_in_process(doc))
-    assert steps["mk"]["observed"]["raised"] == "PermissionError"
-    assert steps["mk"]["matched"] is False
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+    assert "not the package in the target's source tree" in output["reason"]
+
+
+def test_a_package_outside_the_target_roots_is_a_refusal_not_a_mismatch(packages):
+    """The venv case: a package importable from outside the target. Its refusal ends the run as an error, so it can
+    never be an observed PermissionError that a contradiction could be built on."""
+    doc = {
+        "allow": ["harness_shadow"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_shadow.Thing",
+                _returns({"repr": "<harness_shadow.Thing object>", "type": "Thing"}),
+            ),
+            _call("c", "mk", "value", _returns("shadow")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+    assert output["reason"] == "harness_shadow is not the package in the target's source tree"
+
+
+def test_a_namespace_package_in_the_target_tree_resolves_and_traces(packages):
+    doc = {
+        "allow": ["harness_namespace"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_namespace.mod.Thing",
+                _returns({"repr": "<harness_namespace.mod.Thing object>", "type": "Thing"}),
+            ),
+            _call("c", "mk", "value", _returns("ns")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+    assert all(item["matched"] for item in output["observations"])
+
+
+def test_an_exception_the_target_itself_raises_is_an_observation(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("d", "mk", "denied", _raises("PermissionError")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+    assert observed_by_step(output)["d"]["observed"]["raised"] == "PermissionError"
