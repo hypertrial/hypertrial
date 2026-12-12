@@ -1067,7 +1067,9 @@ def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(re
     drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     seen = material(backend.tasks("findings.corroborate")[0].prompt)["artifact"]["runs"]
-    observation = next(item for run in seen for item in run["observations"] if item["step_id"] == "d")
+    observation = next(
+        item for run in seen for item in run["observations"] if item["step_id"] == "d"
+    )
     assert observation["expected"] == REJECTED
     assert observation["op"] == "call" and observation["method"] == "enqueue"
     assert observation["args"] == ["D"]
