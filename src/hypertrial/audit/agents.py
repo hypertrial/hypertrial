@@ -28,12 +28,14 @@ MAX_PROMPT_BYTES = 400_000  # the whole prompt of one call: instructions, artifa
 RULES = (
     "CAS rules: use the smallest defensible set of distinct claims for the scope, grouped under a few top-level claims "
     "(parent). Give each behaviour one canonical claim with a stable id, and link shared requirements and dependencies "
-    "(dependsOn). Claims state what the in-scope code and tests do and what the documents require. A file that only "
+    "(dependsOn). Size the set to the scope: one claim per behaviour of the in-scope code and one per requirement the "
+    "documents state, not one per file or per config line; a single small module with its tests needs about 15 to 25 "
+    "claims. Claims state what the in-scope code and tests do and what the documents require. A file that only "
     "configures, locks or describes the build, its dependencies or the repository is mapped in coverage to the claim "
     "that depends on it; it needs a claim of its own only when it states a requirement. Every claim cites sources (path "
-    "and 1-based lines) and is labelled observation, inference or unknown. Do not treat current behaviour as intended "
-    "behaviour without evidence of intent. Cover every item in the scope list: map each item to the claim IDs that "
-    "concern it; an item no claim concerns is unresolved."
+    "and line range) and is labelled observation, inference or unknown. Cite the line numbers shown beside each source "
+    "line. Do not treat current behaviour as intended behaviour without evidence of intent. Cover every item in the scope "
+    "list: map each item to the claim IDs that concern it; an item no claim concerns is unresolved."
 )
 # Each task's role and instruction. A Discriminator's tasks judge an artifact from its sources alone.
 TASKS: Mapping[str, tuple[Role, str]] = {
@@ -51,9 +53,10 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     "cas.refine": (
         "generator",
         "Refine the previous CAS version to fix the blocking defects in the notes, and nothing else. Each note names a "
-        "defect the Discriminator or the checks found: change or add the claims it needs, and map any item it names. "
-        "Leave every other claim as it is, with the same id, text, kind, sources, parent, dependsOn and assumptions. A "
-        "supported intent is an assumption the affected claims must state. " + RULES,
+        "defect the Discriminator or the checks found: correct the claim it names, or map the item it names. Add a claim "
+        "only when a note says an in-scope item or behaviour has no claim, never to restate a fix. Leave every other claim "
+        "as it is, with the same id, text, kind, sources, parent, dependsOn and assumptions. A supported intent is an "
+        "assumption the affected claims must state. " + RULES,
     ),
     "cas.qualify": (
         "discriminator",
@@ -208,6 +211,15 @@ class Backend(Protocol):
         ...
 
 
+def numbered(source: Source) -> str:
+    """The source text with each line prefixed by its 1-based number in the file, so a cited range is read, not counted."""
+    lines = source.text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    first = source.lines[0] if source.lines else 1
+    return "\n".join(f"{number}: {line}" for number, line in enumerate(lines, first))
+
+
 def build_prompt(
     task: str,
     artifact: dict[str, Any],
@@ -221,7 +233,7 @@ def build_prompt(
     material: dict[str, Any] = {
         "artifact": artifact,
         "sources": [
-            {"path": s.path, "text": s.text, **({"lines": list(s.lines)} if s.lines else {})}
+            {"path": s.path, "text": numbered(s), **({"lines": list(s.lines)} if s.lines else {})}
             for s in sources
         ],
     }
