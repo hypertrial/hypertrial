@@ -156,4 +156,4 @@ def test_a_fas_whose_version_went_stale_while_held_is_not_verified(repo, tmp_pat
     audit = run(store, FakeBackend({}))
 
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "Cannot verify: the FAS version is stale"
+    assert audit.hold_reason == "Cannot verify: the obligations version is out of date"

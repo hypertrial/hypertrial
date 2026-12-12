@@ -804,6 +804,16 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
     )
 
 
+def _reached(run: RunRecord, check: Check, ref: str) -> bool:
+    """Whether the run observed the obligation: a proof run or an error did; a trace did if it reached every step that
+    tests it. A replay that stopped before one of them left the obligation unattempted."""
+    if run.outcome is RunOutcome.ERROR or not isinstance(check.body, TraceBody):
+        return True
+    return not any(
+        ref in step.expect.obligations and step.id in run.unattempted for step in check.body.steps
+    )
+
+
 def _gap(ctx: Context, digest: str, ref: str, label: GapLabel, text: str) -> None:
     gap = ctx.put(Gap(ref=ref, label=label, reason=text, depends=[digest]))
     ctx.event("gap", gap, text)
@@ -832,12 +842,16 @@ def _unqualified_gaps(
         rounds = ledger.unqualified(digest, ref)
         if len(rounds) >= UNQUALIFIED_LIMIT:
             last = max(rounds, key=lambda item: item.round)
+            # The round's notes cover its whole batch: the reason keeps the lines that name this obligation.
+            named = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(ref)}(?![0-9])")
+            own = [line for line in last.notes.splitlines() if named.search(line)]
             _gap(
                 ctx,
                 digest,
                 ref,
                 GapLabel.UNATTEMPTED,
-                f"No check qualified after {len(rounds)} revisions: {last.notes}",
+                f"No check qualified after {len(rounds)} revisions: "
+                + ("\n".join(own) or "no check that tests it was accepted"),
             )
 
 
@@ -1133,7 +1147,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     proof needs are probed before the round is used, so a missing one holds without spending a round."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
-        return Hold("There is no qualified FAS to verify")
+        return Hold("There are no qualified obligations to verify")
     fas = ctx.get(head.fas, FasVersion)
     ledger = Ledger(ctx)
     pending = []
@@ -1179,8 +1193,12 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             problems.append(f"check {built.id} is listed twice")
         else:
             checks.append(built)
-    if not answer.checks:
-        problems.append("no check was proposed")
+    proposed = {ref for row in answer.checks for ref in row.obligations}
+    problems += [
+        f"no check was proposed for {ref_of(obligation)}"
+        for _, obligation in batch
+        if ref_of(obligation) not in proposed
+    ]
     if not checks:
         _proposal(ctx, batch_digests, [], "\n".join(problems))
         _unqualified_gaps(ctx, Ledger(ctx), batch)
@@ -1305,17 +1323,21 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         if ledger.settled(digest, ref) or len(tries) < UNQUALIFIED_LIMIT:
             continue
         runs = ledger.runs_of(digest, ref)
-        label = (
-            GapLabel.INCONCLUSIVE
-            if any(run.outcome is RunOutcome.ERROR for _, run, _ in runs)
-            else GapLabel.UNATTEMPTED
-        )
+        # A run that reached the obligation without settling it is inconclusive; one that stopped short left it unattempted.
+        reached = any(_reached(run, check, ref) for _, run, check in runs)
         limits = list(dict.fromkeys(limit for _, run, _ in runs for limit in run.limits))
+        if ledger.findings(digest, ref):
+            why = "its findings were not corroborated"
+        elif reached:
+            why = "no finding was made"
+        else:
+            why = "no run reached it"
         _gap(
             ctx,
             digest,
             ref,
-            label,
-            f"No run settled {ref} in {len(tries)} rounds: {'; '.join(limits) or 'no run reached it'}",
+            GapLabel.INCONCLUSIVE if reached else GapLabel.UNATTEMPTED,
+            f"No run settled {ref} in {len(tries)} rounds: {why}"
+            + (f" ({'; '.join(limits)})" if limits else ""),
         )
     return _finished(ctx, fas.obligations)

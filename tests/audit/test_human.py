@@ -83,6 +83,16 @@ def journal_entries(state):
     return decisions.read(state)
 
 
+def test_a_second_edit_before_the_next_run_is_accepted(store):
+    first = human.edit_cas(store, drafted(store), EDIT)
+    second = human.edit_cas(store, first, EDIT)
+
+    assert store.head().cas == second != first
+    assert store.get(second, CasVersion).version == store.get(first, CasVersion).version + 1
+    with pytest.raises(Refused):  # the superseded version is still refused
+        human.edit_cas(store, first, EDIT)
+
+
 def test_prepare_refuses_a_digest_that_is_no_longer_the_head(store, state):
     old = drafted(store)
     human.edit_cas(store, old, EDIT)

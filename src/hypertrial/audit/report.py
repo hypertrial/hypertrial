@@ -179,7 +179,7 @@ def build_draft(ctx: "Context") -> Report:
         )
     else:
         summary = (
-            "No supported bugs: no obligation has a corroborated mismatch against the approved CAS. "
+            "No supported bugs: no obligation has a corroborated mismatch against the approved specification. "
             f"{tally}"
         )
     depends = list(dict.fromkeys([head.approved_cas, head.fas, *findings, *gaps, *replay_all]))

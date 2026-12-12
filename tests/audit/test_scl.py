@@ -186,7 +186,7 @@ def test_the_round_cap_holds_a_draft_that_still_needs_refining(repo, tmp_path):
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "SCL round cap reached: 1 rounds used"
+    assert audit.hold_reason == "Specification round limit reached: 1 rounds used"
     assert read_meter(store).rounds["scl"] == 1
 
 

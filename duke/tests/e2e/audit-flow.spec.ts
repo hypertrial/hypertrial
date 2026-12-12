@@ -200,6 +200,34 @@ test('an edit against a specification that moved on says it was reloaded, and th
   await expect(page.getByText('A change made from an old view.')).toHaveCount(0);
 });
 
+test('two claims removed in a row, with no check between, are both applied without a reload notice', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByRole('button', { name: 'Remove Claim c1', exact: true })).toBeVisible();
+  // The reload after each removal is held open until the test releases it, so the second removal is attempted while it is in flight.
+  let releaseReload!: () => void;
+  const reloadReleased = new Promise<void>(resolve => { releaseReload = resolve; });
+  await page.route(`**/api/v1/audits/${auditId}/cas`, async route => { await reloadReleased; await route.fallback(); });
+  await page.getByRole('button', { name: 'Remove Claim c1', exact: true }).click();
+  const firstDialog = page.getByRole('dialog', { name: 'Remove Claim?', exact: true });
+  await firstDialog.getByRole('button', { name: 'Remove Claim', exact: true }).click();
+  await expect(firstDialog).toBeHidden();
+  // Until the new version is loaded, the next edit is not offered: it would carry the old digest.
+  await expect(page.getByRole('button', { name: 'Remove Claim c2', exact: true })).toBeDisabled();
+  releaseReload();
+  await page.getByRole('button', { name: 'Remove Claim c2', exact: true }).click();
+  const secondDialog = page.getByRole('dialog', { name: 'Remove Claim?', exact: true });
+  await secondDialog.getByRole('button', { name: 'Remove Claim', exact: true }).click();
+  await expect(secondDialog).toBeHidden();
+  await expect(page.getByText('The specification has no claims.')).toBeVisible();
+  await expect(page.getByText('This specification changed and was reloaded. Review it, then edit again.', { exact: true })).toHaveCount(0);
+  // Each edit carries the digest the previous edit returned: the first from version 1, the second from version 2.
+  const edits = fake.requests.filter(request => request.path === `/audits/${auditId}/cas/edits`);
+  expect(edits.map(request => request.body?.baseDigest)).toEqual([digest('1'), digest('3')]);
+});
+
 test('an interrupted audit says so and offers Resume Audit', async ({ page }) => {
   const fake = new FakeAudits(page);
   fake.seed(detail({ status: 'interrupted' }));

@@ -175,8 +175,11 @@ def _round_cap(budget: Budget, loop: Loop) -> int:
     return budget.scl_rounds if loop == "scl" else budget.ivl_rounds
 
 
+LOOP_NAMES: dict[Loop, str] = {"scl": "Specification", "ivl": "Verification"}
+
+
 def _cap_reason(loop: Loop, cap: int) -> str:
-    return f"{loop.upper()} round cap reached: {cap} rounds used"
+    return f"{LOOP_NAMES[loop]} round limit reached: {cap} rounds used"
 
 
 def _note(text: str) -> dict[str, Any]:
@@ -711,26 +714,28 @@ class Engine:
         head = self.store.head()
         if status is AuditStatus.DERIVING_FAS:
             if head.cas is None or head.approved_cas != head.cas:
-                return Hold("Cannot derive FAS: the CAS version is not approved")
+                return Hold("Cannot derive obligations: the specification version is not approved")
             if (
                 self.store.get(head.cas, CasVersion).qualification.status
                 is not QualStatus.QUALIFIED
             ):
-                return Hold("Cannot derive FAS: the CAS version is not qualified")
+                return Hold("Cannot derive obligations: the specification version is not qualified")
             if head.cas in self.store.stale():
-                return Hold("Cannot derive FAS: the CAS version is stale")
+                return Hold("Cannot derive obligations: the specification version is out of date")
             if not self._approvals.has_approval("cas.approval", head.cas):
                 return Hold(
-                    "Cannot derive FAS: the CAS approval is not recorded, so the CAS must be approved again in its review",
+                    "Cannot derive obligations: the specification approval is not recorded, so the specification must be approved again in its review",
                     HoldAction.EDIT_SPECIFICATION,
                 )
         if status is AuditStatus.VERIFYING:
             if head.fas is None:
-                return Hold("Cannot verify: there is no FAS")
+                return Hold("Cannot verify: there are no obligations")
             if head.fas in self.store.stale():
-                return Hold("Cannot verify: the FAS version is stale")
+                return Hold("Cannot verify: the obligations version is out of date")
             if self.store.get(head.fas, FasVersion).cas != head.approved_cas:
-                return Hold("Cannot verify: the FAS does not derive from the approved CAS")
+                return Hold(
+                    "Cannot verify: the obligations do not derive from the approved specification"
+                )
         if status is AuditStatus.PUBLISHED:
             refusal = publish_refusal(self.store, self._approvals)
             if refusal is not None:
@@ -897,8 +902,8 @@ def set_budget(store: Store, budget: Budget) -> Audit:
         for name, new, old, used in (
             ("dollar", budget.dollars, current.dollars, spent),
             ("wall-clock", budget.wall_clock_seconds, current.wall_clock_seconds, meter.elapsed),
-            ("SCL round", budget.scl_rounds, current.scl_rounds, meter.rounds["scl"]),
-            ("IVL round", budget.ivl_rounds, current.ivl_rounds, meter.rounds["ivl"]),
+            ("specification round", budget.scl_rounds, current.scl_rounds, meter.rounds["scl"]),
+            ("verification round", budget.ivl_rounds, current.ivl_rounds, meter.rounds["ivl"]),
         ):
             floor = max(old, used)
             if new < floor:

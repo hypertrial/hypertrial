@@ -250,7 +250,7 @@ def test_a_cas_deficiency_amends_the_approved_cas_and_the_approval_does_not_carr
     gate = Engine(store, clock=lambda: 0.0, cancelled=lambda: None, approvals=approvals)._gate(
         AuditStatus.DERIVING_FAS
     )
-    assert gate.reason == "Cannot derive FAS: the CAS version is not approved"
+    assert gate.reason == "Cannot derive obligations: the specification version is not approved"
 
 
 def test_once_the_amendment_is_approved_only_the_obligations_on_the_changed_claim_stay_stale(
@@ -320,7 +320,7 @@ def test_an_amendment_judged_unqualified_holds_with_its_reason_and_keeps_the_app
     assert audit.status is AuditStatus.HELD
     assert (
         audit.hold_reason
-        == f"The proposed CAS amendment did not qualify: {reason}. Editing the CAS is the way forward: resuming would replay this same judgment."
+        == f"The proposed specification amendment did not qualify: {reason}. Editing the specification is the way forward: resuming would replay this same judgment."
     )
     assert audit.resume_from is AuditStatus.DERIVING_FAS
     head = store.head()
@@ -337,7 +337,7 @@ def test_an_amendment_judged_unqualified_holds_with_its_reason_and_keeps_the_app
     assert audit.status is AuditStatus.HELD
     assert (
         audit.hold_reason
-        == f"The proposed CAS amendment did not qualify: {reason}. Editing the CAS is the way forward: resuming would replay this same judgment."
+        == f"The proposed specification amendment did not qualify: {reason}. Editing the specification is the way forward: resuming would replay this same judgment."
     )
 
 
@@ -353,7 +353,9 @@ def test_an_approved_cas_that_goes_stale_while_deriving_holds_the_next_run_befor
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "Cannot derive FAS: the CAS version is stale"
+    assert (
+        audit.hold_reason == "Cannot derive obligations: the specification version is out of date"
+    )
     assert audit.resume_from is AuditStatus.DERIVING_FAS
     assert backend.calls == []
     assert store.head().fas is None
@@ -369,7 +371,7 @@ def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_conti
     audit = run(store, held_backend)
 
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "SCL round cap reached: 2 rounds used"
+    assert audit.hold_reason == "Specification round limit reached: 2 rounds used"
     assert tasks(held_backend) == ["fas.derive", "fas.qualify"]  # the cap stopped the third round
     assert read_meter(store).rounds["scl"] == 2
 

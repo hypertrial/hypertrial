@@ -59,7 +59,11 @@ CHAT_SCHEMA = {
             "items": {"type": "string", "description": "one CAS edit, as JSON text"},
         },
     },
-    "required": ["reply"],
+    "required": [
+        "reply",
+        "links",
+        "edits",
+    ],  # all-required, as Claude structured output needs: [] means none
     "additionalProperties": False,
 }
 
@@ -242,7 +246,7 @@ def send(
                     citable(store, audit),
                 )
             except ValueError as exc:
-                reply += f"\n\n(The proposed CAS edits are not valid, so they are not offered: {cas.reason(exc)})"
+                reply += f"\n\n(The proposed specification edits are not valid, so they are not offered: {cas.reason(exc)})"
             else:
                 base, edits = head.cas, decoded
         named = [link.digest for link in links] + ([base] if base else [])

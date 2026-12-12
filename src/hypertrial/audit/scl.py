@@ -470,7 +470,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
     )
     if qualified.verdict == "qualified" and not content.claims:
         return Hold(
-            "The CAS has no claims, so the Discriminator cannot qualify it",
+            "The specification has no claims, so it cannot be qualified",
             HoldAction.EDIT_SPECIFICATION,
         )
     held = list(content.held)
@@ -775,7 +775,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     FAS is handed to verification; a CAS deficiency goes to an amendment of the approved CAS."""
     head = ctx.head()
     if head.approved_cas is None:
-        return Hold("The CAS is not approved, so the FAS cannot be derived")
+        return Hold("The specification is not approved, so obligations cannot be derived")
     fas = ctx.get(head.fas, FasVersion) if head.fas is not None else None
     if (
         fas is not None
@@ -941,7 +941,9 @@ def derive_fas(ctx: Context) -> Status | Hold:
     return Status.VERIFYING
 
 
-EDIT_NEXT = "Editing the CAS is the way forward: resuming would replay this same judgment."
+EDIT_NEXT = (
+    "Editing the specification is the way forward: resuming would replay this same judgment."
+)
 
 
 def amend(ctx: Context, deficiencies: list[DeficiencyOut]) -> Status | Hold:
@@ -950,7 +952,7 @@ def amend(ctx: Context, deficiencies: list[DeficiencyOut]) -> Status | Hold:
     pinned = _pinned(ctx)
     approved_digest = ctx.head().approved_cas
     if approved_digest is None:
-        return Hold("The CAS is not approved, so it cannot be amended")
+        return Hold("The specification is not approved, so it cannot be amended")
     approved = ctx.get(approved_digest, CasVersion)
     content = load(ctx, approved)
     return _amend(ctx, pinned, content, approved, _cited(ctx, content.claims), deficiencies)
@@ -992,7 +994,7 @@ def _amend(
         problems.append("it changes no claim")
     if problems:
         return Hold(
-            f"The proposed CAS amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
+            f"The proposed specification amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
             HoldAction.EDIT_SPECIFICATION,
         )
     amended_claims = [claim for claim in claims if claim.id in changed]
@@ -1010,7 +1012,7 @@ def _amend(
     if judged.verdict != "ready":
         reason_text = judged.notes.strip() or "the Discriminator found it unjustified"
         return Hold(
-            f"The proposed CAS amendment did not qualify: {reason_text}. {EDIT_NEXT}",
+            f"The proposed specification amendment did not qualify: {reason_text}. {EDIT_NEXT}",
             HoldAction.EDIT_SPECIFICATION,
         )
 
