@@ -23,15 +23,18 @@ from pydantic import ValidationError
 
 from hypertrial.audit.records import (
     Audit,
+    Call,
     CasVersion,
     Check,
     Claim,
     Coverage,
+    Expected,
     FasVersion,
     Finding,
     Head,
     InventoryItem,
     Report,
+    Returns,
     RunRecord,
     Scope,
     TraceBody,
@@ -332,3 +335,20 @@ def test_enums_and_bounds_reject_unknown_values():
         Check.model_validate(check().model_dump(mode="json") | {"kind": "proof"})
     with pytest.raises(ValidationError):
         FasVersion.model_validate(fas().model_dump(mode="json") | {"version": 0})
+
+
+def _expect():
+    return Expected(
+        observation="o1", obligations=["queue.rejects-when-full@1"], outcome=Returns(value=None)
+    )
+
+
+@pytest.mark.parametrize("method", ["__len__", "dequeue", "items_2"])
+def test_a_call_step_may_name_len_or_a_public_method(method):
+    assert Call(id="n", receiver="mk", method=method, expect=_expect()).method == method
+
+
+@pytest.mark.parametrize("method", ["__init__", "__getitem__", "_items", "__len__x"])
+def test_a_call_step_names_no_other_dunder_or_private_method(method):
+    with pytest.raises(ValidationError):
+        Call(id="n", receiver="mk", method=method, expect=_expect())

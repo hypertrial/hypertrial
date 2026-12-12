@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 from pydantic import ValidationError
 
+from ..canonical import decode_json
 from . import cas, engine
 from .agents import AgentStop, Backend
 from .cas import Wire
@@ -53,7 +54,10 @@ CHAT_SCHEMA = {
                 "additionalProperties": False,
             },
         },
-        "edits": {"type": "array", "items": {"type": "object"}},
+        "edits": {
+            "type": "array",
+            "items": {"type": "string", "description": "one CAS edit, as JSON text"},
+        },
     },
     "required": ["reply"],
     "additionalProperties": False,
@@ -69,7 +73,8 @@ class ChatLinkOut(Wire):
 class ChatOut(Wire):
     reply: str
     links: list[ChatLinkOut] = []
-    edits: list[dict] = []  # the cas.edit vocabulary, validated before any of it is offered
+    # each a cas.edit as JSON text: decoded and validated before any of it is offered
+    edits: list[str] = []
 
 
 class Refused(ValueError):
@@ -230,15 +235,16 @@ def send(
             try:
                 if head.cas is None:
                     raise ValueError("there is no CAS to edit yet")
+                decoded = [decode_json(text) for text in answer.edits]
                 cas.apply_edits(
                     cas.load(store, store.get(head.cas, CasVersion)),
-                    cas.EDITS.validate_python(answer.edits),
+                    cas.EDITS.validate_python(decoded),
                     citable(store, audit),
                 )
             except ValueError as exc:
                 reply += f"\n\n(The proposed CAS edits are not valid, so they are not offered: {cas.reason(exc)})"
             else:
-                base, edits = head.cas, answer.edits
+                base, edits = head.cas, decoded
         named = [link.digest for link in links] + ([base] if base else [])
         # Both turns are validated before either is stored, so a refusal never leaves the question without its answer.
         assistant_turn = ChatTurn(

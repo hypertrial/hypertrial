@@ -1,5 +1,5 @@
 // Values the web bundle reads without the schema library, so zod stays out of it.
-export const defaultAuditBudget = { dollars: 10, wallClockSeconds: 3600, sclRounds: 6, ivlRounds: 6 };
+export const defaultAuditBudget = { dollars: 10, wallClockSeconds: 7200, sclRounds: 10, ivlRounds: 30 };
 // What a held audit needs from a person, as Hypertrial names it. `none` offers no action.
 export const auditHoldActions = ['resume', 'raise_budget', 'edit_specification', 'new_audit', 'open_settings', 'none'] as const;
 export type AuditHoldAction = (typeof auditHoldActions)[number];

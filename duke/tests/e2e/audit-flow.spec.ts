@@ -38,7 +38,7 @@ test('Start Audit from the project page starts a run, then the specification wai
   const created = fake.requests.find(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`);
   expect(created?.body).toEqual({
     revision: head, scope: { paths: ['src'], note: '' }, model: 'claude-haiku-5-5',
-    budget: { dollars: 10, wallClockSeconds: 3600, sclRounds: 6, ivlRounds: 6 },
+    budget: { dollars: 10, wallClockSeconds: 7200, sclRounds: 10, ivlRounds: 30 },
   });
   expect(fake.requests.filter(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`)).toHaveLength(1);
   expect(fake.requests.some(request => request.method === 'POST' && request.path === `/audits/${auditId}/run`)).toBe(true);

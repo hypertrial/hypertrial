@@ -29,6 +29,7 @@ from hypertrial.audit.records import (
     HoldAction,
     Observed,
     ProofBody,
+    Proposal,
     Raises,
     Report,
     ResultKind,
@@ -36,7 +37,6 @@ from hypertrial.audit.records import (
     RunOutcome,
     RunRecord,
     ToolIdentity,
-    TraceBody,
     Verdict,
 )
 from hypertrial.audit.store import Store
@@ -67,7 +67,14 @@ Z3_MISSING = "The Z3 image is not built. Build it in Settings."
 REJECTS = "queue.rejects-when-full@1"
 BACKLOG = "queue.backlog-preserved@1"
 BOUND = "queue.bound@1"
-NONE = {"kind": "returns", "value": None}
+
+
+def _returns(value):
+    """An expected return in the wire form: the value as JSON text."""
+    return {"kind": "returns", "value": json.dumps(value)}
+
+
+NONE = _returns(None)
 REJECTED = {"kind": "raises", "exception": "waiting_queue.QueueFull"}
 DROPPED = NONE  # the seeded silent drop: a full queue returns None instead of raising
 TOOL_TRACE = ToolIdentity(
@@ -148,17 +155,25 @@ def _construct(sid, obligations):
         "construct",
         {
             "kind": "returns",
-            "value": {"repr": "<waiting_queue.queue.WaitingQueue object>", "type": "WaitingQueue"},
+            "value": json.dumps(
+                {"repr": "<waiting_queue.queue.WaitingQueue object>", "type": "WaitingQueue"}
+            ),
         },
         obligations,
         target="waiting_queue.WaitingQueue",
-        args=[3],
+        args=["3"],
     )
 
 
 def _call(sid, receiver, method, outcome, obligations, args=()):
     return _step(
-        sid, "call", outcome, obligations, receiver=receiver, method=method, args=list(args)
+        sid,
+        "call",
+        outcome,
+        obligations,
+        receiver=receiver,
+        method=method,
+        args=[json.dumps(arg) for arg in args],
     )
 
 
@@ -168,10 +183,10 @@ def _steps(with_full: bool):
     steps += [_call(x, "mk", "enqueue", NONE, [BACKLOG], [x.upper()]) for x in "abc"]
     if with_full:
         steps.append(_call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]))
-    steps.append(_call("deq1", "mk", "dequeue", {"kind": "returns", "value": "A"}, [BACKLOG]))
+    steps.append(_call("deq1", "mk", "dequeue", _returns("A"), [BACKLOG]))
     steps.append(_call("e", "mk", "enqueue", NONE, [BACKLOG], ["E"]))
     for sid, value in (("dr1", "B"), ("dr2", "C"), ("dr3", "E")):
-        steps.append(_call(sid, "mk", "dequeue", {"kind": "returns", "value": value}, [BACKLOG]))
+        steps.append(_call(sid, "mk", "dequeue", _returns(value), [BACKLOG]))
     return steps
 
 
@@ -190,7 +205,7 @@ def _sequence(steps, overrides=None):
 def _trace(check_id, obligations, steps, coverage, bad):
     body = {
         "entry_point": "waiting_queue.WaitingQueue",
-        "initial_state": {},
+        "initial_state": "{}",
         "preconditions": [],
         "steps": steps,
     }
@@ -213,7 +228,7 @@ BACKLOG_CHECK = _trace(
     [BACKLOG],
     _steps(with_full=False),
     "fill, drain",
-    {"dr1": {"kind": "returns", "value": "X"}},
+    {"dr1": _returns("X")},
 )
 TIE_STEPS = [_construct("mk", [BOUND]), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
 TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", {"e": REJECTED})
@@ -273,7 +288,7 @@ def finding_for(material):
             "verdict": "contradicts",
             "runs": [run["digest"]],
             "cited": [
-                {"step": item["step"], "observation": item["observation"]}
+                {"step": item["step_id"], "observation": item["observation_id"]}
                 for item in run["observations"]
                 if not item["matched"]
             ],
@@ -294,7 +309,7 @@ def finding_for(material):
         "verdict": "supports",
         "runs": [run["digest"] for run in passing],
         "cited": [
-            {"step": item["step"], "observation": item["observation"]}
+            {"step": item["step_id"], "observation": item["observation_id"]}
             for run in passing
             for item in run["observations"]
         ],
@@ -309,7 +324,7 @@ def corroborate(material):
 def confirm(material):
     """Confirms a supports finding: the matched steps the runs show exercise the obligation, and name them."""
     runs = material["artifact"]["runs"]
-    matched = [item["step"] for run in runs for item in run["observations"] if item["matched"]]
+    matched = [item["step_id"] for run in runs for item in run["observations"] if item["matched"]]
     proven = any(run["proof"] and run["proof"]["status"] == "validated" for run in runs)
     return {
         "verdict": "confirmed",
@@ -1053,7 +1068,9 @@ def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(re
     drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     seen = material(backend.tasks("findings.corroborate")[0].prompt)["artifact"]["runs"]
-    observation = next(item for run in seen for item in run["observations"] if item["step"] == "d")
+    observation = next(
+        item for run in seen for item in run["observations"] if item["step_id"] == "d"
+    )
     assert observation["expected"] == REJECTED
     assert observation["op"] == "call" and observation["method"] == "enqueue"
     assert observation["args"] == ["D"]
@@ -1117,7 +1134,7 @@ def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_
         id="queue-trace",
         kind=CheckKind.TRACE,
         obligations=[REJECTS, BACKLOG],
-        body=TraceBody.model_validate(WORKED["body"]),
+        body=ivl._trace_body(ivl.BodyOut.model_validate(WORKED["body"])),
         depends=["a" * 64, "b" * 64],
     )
     revision = "d" * 40
@@ -1127,7 +1144,7 @@ def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_
     second = RunRecord(
         check="c" * 64,
         depends=["c" * 64],
-        **trace_run(revision, check, {"d": {"kind": "returns", "value": "Z"}}, None),
+        **trace_run(revision, check, {"d": _returns("Z")}, None),
     )
 
     assert ivl._reproduces(first, check, second, REJECTS) is False
@@ -1360,7 +1377,9 @@ def test_a_model_tied_only_to_a_package_above_its_module_is_not_tied(repo, tmp_p
 
 
 def test_a_package_named_like_a_standard_library_module_cannot_be_traced():
-    body = TraceBody.model_validate({**WORKED["body"], "entry_point": "queue.Queue"})
+    body = ivl._trace_body(
+        ivl.BodyOut.model_validate({**WORKED["body"], "entry_point": "queue.Queue"})
+    )
 
     problem = ivl._trace_problem(body, [REJECTS, BACKLOG], {"queue"})
 
@@ -1381,3 +1400,252 @@ def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(rep
     run = ivl._run_record(ctx, "b" * 64, check, fields)
 
     assert ivl.STATEMENT_LIMIT in run.limits
+
+
+def test_json_text_decodes_into_the_values_the_trace_runs():
+    body = ivl._trace_body(ivl.BodyOut.model_validate(WORKED["body"]))
+
+    construct, first = body.steps[0], body.steps[1]
+    assert construct.args == [3]
+    assert first.args == ["A"]
+    assert first.expect.outcome == Returns(value=None)
+    assert body.initial_state == {}
+
+
+def test_a_trace_check_that_names_a_proof_field_is_refused():
+    with pytest.raises(ValueError, match="does not take source"):
+        ivl._body(
+            ivl.CheckOut.model_validate({**WORKED, "body": {**WORKED["body"], "source": "x"}})
+        )
+
+
+def test_a_z3_check_that_sends_an_initial_state_is_refused():
+    check = {**Z3, "body": {**Z3["body"], "initial_state": '{"count": 1}'}}
+    with pytest.raises(ValueError, match="does not take initial_state"):
+        ivl._body(ivl.CheckOut.model_validate(check))
+
+
+def test_a_z3_check_that_sends_controls_is_refused():
+    with pytest.raises(ValueError, match="does not take controls"):
+        ivl._body(ivl.CheckOut.model_validate({**Z3, "controls": WORKED["controls"]}))
+
+
+def test_initial_state_must_be_a_json_object():
+    with pytest.raises(ValueError):
+        ivl._trace_body(ivl.BodyOut.model_validate({**WORKED["body"], "initial_state": "[1]"}))
+
+
+def _not_json_check(field):
+    """The worked trace with one JSON text that is not JSON: a step's args, a step's expected value, or initial_state."""
+    body = WORKED["body"]
+    steps = list(body["steps"])
+    if field == "initial_state":
+        return {**WORKED, "body": {**body, "initial_state": "{"}}
+    index, change = (
+        (0, {"args": ["{"]})
+        if field == "args"
+        else (
+            1,
+            {
+                "expect": {
+                    **steps[1]["expect"],
+                    "outcome": {"kind": "returns", "value": "{"},
+                }
+            },
+        )
+    )
+    steps[index] = {**steps[index], **change}
+    return {**WORKED, "body": {**body, "steps": steps}}
+
+
+@pytest.mark.parametrize("field", ["args", "value", "initial_state"])
+def test_json_text_that_is_not_json_refuses_the_proposal_with_a_note_and_the_round_goes_on(
+    repo, tmp_path, field
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(**{"checks.propose": [proposal(_not_json_check(field)), worked_round()]})
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 2
+    assert "check queue-trace was refused" in backend.tasks("checks.propose")[1].prompt
+
+
+def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    unnamed = {
+        **WORKED,
+        "body": {**WORKED["body"], "steps": [_construct("mk", []), *WORKED_STEPS[1:]]},
+    }
+    backend = Answering(script(**{"checks.propose": [proposal(unnamed), worked_round()]}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert "step mk: obligations:" in backend.tasks("checks.propose")[1].prompt
+
+
+def _verdicts(*rows):
+    """A qualify answer: one verdict per check, each with its obligations; the rows override the defaults."""
+    defaults = {"verdict": "qualified", "notes": "", "obligations": []}
+    return {
+        "verdicts": [{**defaults, **row} for row in rows],
+        "issues": [],
+    }
+
+
+def test_a_qualified_verdict_narrows_the_check_to_the_obligations_it_tests_soundly(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    # Every call tests both obligations, so narrowing to REJECTS keeps each call; the construct tests only BACKLOG.
+    both = [REJECTS, BACKLOG]
+    retagged = [
+        step
+        if step["op"] == "construct"
+        else {**step, "expect": {**step["expect"], "obligations": both}}
+        for step in WORKED_STEPS
+    ]
+    check = {**WORKED, "body": {**WORKED["body"], "steps": retagged}}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(check, Z3, TIE), proposal(check, Z3, TIE)],
+                "checks.qualify": [
+                    _verdicts(
+                        {
+                            "id": "queue-trace",
+                            "obligations": [REJECTS, "queue.untagged@1"],
+                            "notes": "backlog is not tested here",
+                        },
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    trace = next(
+        check
+        for check in stored(store, Check)
+        if check.id == "queue-trace" and check.obligations == [REJECTS]
+    )
+    assert len(trace.depends) == 1
+    tags = [step.expect.obligations for step in trace.body.steps]
+    assert tags == [[REJECTS]] * len(trace.body.steps)  # the construct takes the setup fallback
+    findings = _findings_of(store)
+    assert findings and not [finding for finding in findings if finding.obligation == BACKLOG]
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_call_that_tests_only_a_dropped_obligation_makes_the_verdict_a_revision(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {"id": "queue-trace", "obligations": [REJECTS]},
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert (
+        "step a tests only obligations this check was not qualified for"
+        in backend.tasks("checks.propose")[1].prompt
+    )
+    assert not [check for check in stored(store, Check) if check.obligations == [REJECTS]]
+
+
+def test_a_qualified_verdict_with_no_obligations_keeps_every_tag(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {"id": "queue-trace"},
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    )
+                ],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    trace = next(check for check in stored(store, Check) if check.id == "queue-trace")
+    assert trace.obligations == [REJECTS, BACKLOG]
+
+
+def test_a_verdict_that_tests_no_tagged_obligation_is_a_revision_with_its_note_for_the_next_round(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {
+                            "id": "queue-trace",
+                            "obligations": ["queue.untagged@1"],
+                            "notes": "tests nothing here",
+                        },
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert "check queue-trace: tests nothing here" in backend.tasks("checks.propose")[1].prompt
+
+
+def test_a_refused_check_does_not_discard_the_round_its_siblings_run_in(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    unknown = {**WORKED, "id": "queue-unknown", "obligations": ["queue.unknown@1"]}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(unknown, Z3, TIE), worked_round()],
+                "checks.qualify": [qualify_all(), qualify_all()],
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    first = min(stored(store, Proposal), key=lambda proposal: proposal.round)
+    assert len(first.checks) == 2
+    assert "queue.unknown@1" in first.notes
+    assert "queue.unknown@1" in backend.tasks("checks.propose")[1].prompt

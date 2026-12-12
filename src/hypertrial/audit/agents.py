@@ -80,21 +80,33 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "fas.derive": (
         "generator",
-        "Derive the Formal Atomic Specification (FAS) from the approved CAS claims. Each obligation is atomic and "
-        "independently assessable, names the claim IDs it rests on, states its assumptions, and gives an evidence standard "
-        "(behavioral or proof) and a cornerstone flag (true for a reusable invariant or a claim other conclusions depend "
-        "on). Every leaf claim that is not unknown needs an obligation, or an unattached entry that gives the reason.",
+        "Derive the Formal Atomic Specification (FAS) from the approved CAS claims. Each obligation is atomic, one checkable "
+        "assertion about one behaviour: a statement that joins two independent claims with 'and', or that states an "
+        "implementation rationale, is split into separate obligations. Each is independently assessable, names the claim IDs "
+        "it rests on, states its assumptions, and gives an evidence standard and a cornerstone flag (true for a reusable "
+        "invariant or a claim other conclusions depend on). Use proof for a property of a model or of the code that a z3 or "
+        "lean check can state, such as a size bound or FIFO order over the stated model; otherwise behavioral. Derive an "
+        "obligation only for a claim that states checkable behaviour. A grouping, documentation, process, licence or "
+        "packaging claim gets no obligation: record it as an unattached entry that gives the reason. A claim over every sequence "
+        "of operations is split into its base case and its inductive step, each an obligation.",
     ),
     "fas.refine": (
         "generator",
-        "Refine the previous FAS. Fix every note, keep the ids of unchanged obligations, and derive only from the approved "
-        "CAS claims.",
+        "Refine the previous FAS. Fix each blocking defect in the notes by changing only the obligations it names, and keep every other obligation "
+        "exactly as it was, with the same id and statement. A split keeps the named obligation's id on one part and gives the "
+        "other parts new ids. An obligation of the previous FAS that is no longer present needs a merge: its prior is its id "
+        "in the previous FAS, and into lists the ids that now state its claims. Name no prior that the previous FAS does not "
+        "have. Derive only from the approved CAS claims.",
     ),
     "fas.qualify": (
         "discriminator",
-        "Qualify the obligations for fidelity to the CAS claims they cite. Answer qualified, refine with notes, or "
-        "cas_deficiency with the approved claims whose wording is wrong or incomplete and why. An implementation defect "
-        "alone cannot justify a CAS amendment: a deficiency must be a flaw in the specification itself.",
+        "Qualify the obligations for fidelity to the CAS claims they cite. Answer refine only for blocking defects: an "
+        "obligation whose statement is false for its cited claims or sources, is broader than them, bundles claims that one "
+        "check cannot qualify, or cannot be assessed. List each blocking defect on its own line, starting with the obligation "
+        "ID, and name the fix. Scope limits already stated in an obligation's assumptions are not defects, and wording or "
+        "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
+        "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
+        "badly built check is a refine, never a cas_deficiency. Otherwise answer qualified.",
     ),
     "cas.amend": (
         "generator",
@@ -105,34 +117,62 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     "cas.amendment.judge": (
         "discriminator",
         "Judge whether the amendment is justified by the deficiency and the sources, and whether its claims qualify under "
-        "the CAS rules. An implementation defect alone cannot justify a CAS amendment: answer ready only when the "
-        "specification itself is wrong or incomplete. Answer ready or unqualified.",
+        "the CAS rules. An implementation defect alone cannot justify a CAS amendment: answer ready only when the approved "
+        "specification contradicts its sources. Answer ready or unqualified.",
     ),
     "checks.propose": (
         "generator",
-        "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. A trace is data: entry_point, "
-        "initial_state, preconditions and ordered steps. A construct step binds an object from a public class path; a call "
-        "step invokes a public method on it. Each step and expected observation has an id, and each expected observation "
-        "names the obligation refs it tests, which must be listed in the check's obligations. Use only the public API of the "
-        "listed packages, and one stateful trace may serve several obligations. Give known-good and known-bad expected "
-        "observation sequences as controls. An expected raises names the exception by its class name: module-qualified for a "
-        "package class (pkg.mod.QueueFull), bare for a builtin (ValueError). An obligation whose evidence is proof needs a z3 "
-        "check or a lean check. A z3 script asserts exactly one negated property, named negated_property with :named, at the "
-        "top of the stack before check-sat, and unsat validates it only if the same premises without that assertion are "
-        "satisfiable and the property depends on a premise: a property true for every model is rejected. A lean statement must state "
-        "the obligation, not a trivial truth. A proof also needs a trace that calls into the code, and model_of names the "
-        "code the model stands for. Never write code to be executed.",
+        "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. Use each obligation's ref "
+        "exactly as given. A trace check is data that a fixed harness interprets. Its body fills entry_point (the dotted path "
+        'of a class or function in one of the listed packages), initial_state (a JSON object as text, "{}" when none), '
+        "preconditions (plain sentences) and steps, in order. A step has op 'construct' or 'call'. A construct step binds an "
+        "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
+        'the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute\'s name with no parentheses (the step returns its value, it does not call it). method is a plain public name: it starts with a letter and holds only letters, digits and underscores, except that len(x) is a call step with method "__len__" and args []. '
+        'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
+        'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
+        "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
+        "JSON text, or kind 'raises' with exception as the class name: bare for a builtin (ValueError), and for a package class "
+        "the dotted path of the module that defines it, which can be longer than the package re-export (a class defined in "
+        "pkg.module and re-exported by pkg is pkg.module.Class, as the harness reports it). A construct step that returns an object JSON cannot carry expects its repr "
+        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. Every field '
+        'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
+        'and method "", and a trace has no source. Every expect names at least one ref, each listed in the check\'s obligations, '
+        "and every listed obligation is tested by a step, so a construct step names the refs of the obligations its trace "
+        "tests. controls holds known_good, sequences the trace must accept, and known_bad, sequences that differ from the "
+        "expectations in some step and must be rejected; each sequence has one {step, "
+        "observation, outcome} for every step of the trace, in order, construct steps included (a construct step's entry "
+        "carries its own observation and outcome, the same as in expect). A z3 or lean check fills the proof fields and leaves controls empty. z3: source "
+        "is an SMT-LIB2 script: declarations and premises, then exactly one (assert (! (not P) :named negated_property)) at the "
+        "top level before the single (check-sat), where P is the property and names a declared constant. unsat validates it "
+        "only if the same premises without that assertion are satisfiable and the property depends on a premise, so a property "
+        'true for every model is rejected; theorem is "". lean: '
+        "stated_property is the approved Lean source with the theorem's statement, source is the solution that proves that "
+        "theorem, theorem is its name, and allowed_imports and permitted_axioms list what the solution may use. A lean "
+        "statement must state the obligation, not a trivial truth. Use only the public API of the listed packages, and one "
+        "stateful trace may serve several obligations. An obligation whose evidence is proof needs a z3 check or a lean check, "
+        "and a proof also needs a trace that calls into the code. Use lean for a property over every list or sequence of a list "
+        "model (for example an inductive step about order), and z3 for a bound over integers. A z3 check proves one property it states: a base case or one "
+        "inductive step, never a universal claim over every sequence of operations, which needs its base case and its step "
+        "as separate obligations. model_of lists the code the model stands for as {path, "
+        "lines}, where lines is [first, last] or [] for the whole file; it is [] when no code is stood for. Never write code "
+        "to be executed.",
     ),
     "checks.qualify": (
         "discriminator",
         "Qualify each proposed check against these obligations and the sources. Check its coverage, that its expected "
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
-        "API, and that the check applies to the obligation as written. Reject a step tagged to an obligation it does not "
-        "exercise. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states "
-        "the obligation itself. Answer each check qualified, revise with notes, or "
-        "gap when the obligation cannot be checked this way. Report fas_issue when an obligation is not atomic or not "
-        "accurate to its claims, and cas_issue with the approved claim IDs when the specification itself is wrong or "
-        "incomplete. An implementation defect alone is neither.",
+        "API, and that the check applies to the obligation as written. The harness reads a public attribute with a call step whose "
+        "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
+        "step is setup for the steps after it: tagging it to the obligations those steps test is correct, and is not a reason "
+        'to reject it. Reject a call step tagged to an obligation it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states '
+        "the obligation itself. A check that soundly tests some of its tagged obligations is qualified for those: list their refs "
+        "in obligations, and say in notes why the others are not tested. Revise only when it tests none of them soundly. A trace "
+        "tagged to a proof obligation is a witness for it, and is not a reason to revise. Answer each check qualified, revise with notes, or "
+        "gap when the obligation cannot be checked this way. Report fas_issue only for a blocking defect in an obligation: its "
+        "statement is false for its claims, or it bundles claims that one check cannot qualify. Wording and scope points are "
+        "not blocking, and a check that is badly built is a revise, never a fas_issue. Report cas_issue with the approved claim IDs only when the approved specification contradicts "
+        "its sources. A check that is badly built or an obligation that is loose is a revise, never a cas_issue, and an "
+        "implementation defect is neither.",
     ),
     "findings.propose": (
         "generator",
@@ -140,7 +180,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "and the cited steps matched; contradicts when a cited observation did not match or a cited proof was refuted; "
         "open when the runs do not settle it. A supports finding on an obligation whose evidence is proof must cite a "
         "validated proof. Cite the run digests and the step and observation ids you rely on, and give a one-paragraph "
-        "plain statement. Each observation shows its step, the outcome that step expected, and what it observed.",
+        "plain statement. Each observation shows its step_id and observation_id, the outcome that step expected, and what "
+        "it observed. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
+        "in the id fields.",
     ),
     "findings.corroborate": (
         "discriminator",
@@ -153,8 +195,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "discriminator",
         "Confirm that this supports finding meets its obligation's evidence standard: a behavioral obligation needs trace runs "
         "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Judge whether "
-        "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the matched step ids "
-        "that test it. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
+        "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the bare step_id values "
+        "(e.g. s2) of the matched steps that test it. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
         "and is exercised, else rejected with the reason.",
     ),
 }

@@ -26,6 +26,9 @@ from pydantic import (
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 Ident = Annotated[str, StringConstraints(pattern=rf"^{ID.pattern}$")]
+MethodName = Annotated[
+    str, StringConstraints(pattern=rf"^(__len__|{ID.pattern})$")
+]  # the one dunder a trace may call
 Ref = Annotated[
     str, StringConstraints(pattern=rf"^{ID.pattern}@[1-9][0-9]*$")
 ]  # obligation ID@version
@@ -424,7 +427,7 @@ class Call(Record):
     op: Literal["call"] = "call"
     id: Ident
     receiver: Ident  # ID of the construct step that made the object
-    method: Ident
+    method: MethodName
     args: list[JsonValue] = []
     expect: Expected
 
