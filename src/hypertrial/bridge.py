@@ -35,7 +35,7 @@ _API_KEY_SECONDS = 30  # a key set or cleared by another process shows up within
 _TEMPLATES = (
     "python",
     "lean",
-)  # python builds the committed .mentat/Dockerfile; lean builds the Mentat Lean image
+)  # python builds the committed .hypertrial/Dockerfile; lean builds the Hypertrial Lean image
 
 
 class BridgeConflict(ValueError):
@@ -104,8 +104,8 @@ def _reserved(state):
 
 @functools.cache
 def identity() -> dict:
-    """The Mentat identity Duke pins: the package version and the digest of its Python sources."""
-    return {"version": version("hypertrial-mentat"), "packageDigest": package_digest()}
+    """The Hypertrial identity Duke pins: the package version and the digest of its Python sources."""
+    return {"version": version("hypertrial"), "packageDigest": package_digest()}
 
 
 def secret_status() -> dict:
@@ -335,6 +335,7 @@ class Bridge:
                     return {"operationId": operation_id}
                 owner = (directory / "owner.lock").open("x+b")
                 fcntl.flock(owner, fcntl.LOCK_EX)
+                started = False
                 try:
                     receipt = {
                         "operationId": operation_id,
@@ -352,24 +353,27 @@ class Bridge:
                     )
                     self.workers[(str(state), operation_id)] = worker
                     worker.start()
-                except Exception:
-                    self.workers.pop((str(state), operation_id), None)
-                    self.notification_gates.pop((str(state), operation_id), None)
-                    try:
-                        write_record(
-                            path,
-                            json_bytes(
-                                {
-                                    "operationId": operation_id,
-                                    "kind": kind,
-                                    "scope": binding,
-                                    "status": "failed",
-                                    "error": "Operation could not be started",
-                                }
-                            ),
-                        )
-                    finally:
-                        owner.close()
+                    started = True  # from here the worker owns the receipt and the owner lock
+                except BaseException as exc:
+                    if not started:
+                        status = "failed" if isinstance(exc, Exception) else "interrupted"
+                        self.workers.pop((str(state), operation_id), None)
+                        self.notification_gates.pop((str(state), operation_id), None)
+                        try:
+                            write_record(
+                                path,
+                                json_bytes(
+                                    {
+                                        "operationId": operation_id,
+                                        "kind": kind,
+                                        "scope": binding,
+                                        "status": status,
+                                        "error": "Operation could not be started",
+                                    }
+                                ),
+                            )
+                        finally:
+                            owner.close()
                     raise
         return {"operationId": operation_id}
 
@@ -390,10 +394,16 @@ class Bridge:
                     "result": image.build(Path(scope["repo"]), scope["revision"]),
                 }
         except Exception as exc:
-            outcome = {"status": "failed", "error": (str(exc) or "Operation failed")[:1000]}
-            next_action = getattr(exc, "next", None)
-            if next_action in colima.NEXT_ACTIONS:
-                outcome["next"] = next_action
+            if self.closing:  # close() caused this failure, so it names no next action
+                outcome = {
+                    "status": "interrupted",
+                    "error": "Bridge closed before the operation stopped",
+                }
+            else:
+                outcome = {"status": "failed", "error": (str(exc) or "Operation failed")[:1000]}
+                next_action = getattr(exc, "next", None)
+                if next_action in colima.NEXT_ACTIONS:
+                    outcome["next"] = next_action
         try:
             with self.worker_lock, _operation_transition(directory):
                 current = read_json(directory / "receipt.json")
@@ -401,7 +411,9 @@ class Bridge:
                 write_record(directory / "receipt.json", json_bytes(current))
                 should_notify = not self.closing
             if should_notify:
-                self.notification_gates[(str(state), receipt["operationId"])].wait()
+                gate = self.notification_gates.get((str(state), receipt["operationId"]))
+                if gate is not None:
+                    gate.wait()
                 if not self.closing:
                     try:
                         snapshot = self.operation_get({"operationId": receipt["operationId"]})
@@ -433,13 +445,13 @@ class Bridge:
         with self.worker_lock:
             for (state, operation_id), worker in workers:
                 if worker.is_alive():
-                    # An operation that outlives the bridge reads as incomplete.
+                    # An operation that outlives the bridge reads as interrupted.
                     path = Path(state) / "bridge-operations" / operation_id / "receipt.json"
                     with _operation_transition(path.parent):
                         receipt = read_json(path)
                         if receipt.get("status") == "running":
                             receipt.update(
-                                status="incomplete",
+                                status="interrupted",
                                 error="Bridge closed before the operation stopped",
                             )
                             write_record(path, json_bytes(receipt))
@@ -458,10 +470,10 @@ class Bridge:
         if method == "initialize":
             if type(params.get("protocol")) is not int or params["protocol"] != PROTOCOL:
                 raise ValueError("Unsupported protocol version")
-            return {"protocol": PROTOCOL, "instanceId": self.instance, "mentat": identity()}
+            return {"protocol": PROTOCOL, "instanceId": self.instance, "core": identity()}
         if method == "system.status":
             return {
-                "mentat": identity(),
+                "core": identity(),
                 "claude": claude_status(),
                 "runner": colima.status(),
                 "lean": lean_status(),

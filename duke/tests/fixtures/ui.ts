@@ -4,14 +4,14 @@ import type { Page } from '@playwright/test';
 export const base = 'a'.repeat(40);
 export const project = { id: 'p1', name: 'Clamp', path: '/tmp/clamp', branch: 'main', baseRevision: base, createdAt: '2026-01-01T00:00:00Z' };
 export const readiness = [
-  { id: 'mentat', label: 'Mentat Bridge', status: 'ready', detail: 'Paired Mentat bridge connected.' },
+  { id: 'core', label: 'Hypertrial Bridge', status: 'ready', detail: 'Paired Hypertrial bridge connected.' },
   { id: 'runner', label: 'Runner', status: 'ready', detail: 'Runner is running.', next: 'none' },
 ];
 export const snapshot = { projects: [project], readiness, settings: { theme: 'system' }, revision: 1 };
 export const emptySnapshot = { ...snapshot, projects: [] };
 export const needsEmpty = { items: [] };
 export const runningSystem = {
-  mentat: { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) },
+  core: { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) },
   runner: { state: 'running', mounts: 'mounted', resources: { cpu: 4, memory: 8, disk: 60 }, versions: { colima: '0.10.3', docker: '29.5.2', buildx: '0.36.1' }, detail: 'The runner is running.', next: 'none' },
   apiKey: { set: false, last4: null },
 };

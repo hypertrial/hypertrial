@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mentat import keychain, process
+from hypertrial import keychain, process
 
 # Tool homes that real runs read from the operator's home. Read at import, before any test moves HOME.
 _REAL_TOOL_HOMES = {

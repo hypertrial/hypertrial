@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from mentat import keychain
+from hypertrial import keychain
 
 KEY = "sk-test-1234567890abcdef"
 NEW_KEY = "sk-test-replaced-0987654321"
@@ -15,7 +15,7 @@ def calls(log):
 
 def test_the_openai_item_names_are_unchanged():
     assert (keychain.OPENAI.service, keychain.OPENAI.account) == (
-        "org.hypertrial.mentat.openai",
+        "org.hypertrial.openai",
         "api-key",
     )
 

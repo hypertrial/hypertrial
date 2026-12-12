@@ -96,7 +96,7 @@ function findCopyIssues(path: string, contents: string): string[] {
 test('checks Chicago title case in headings and buttons without rewriting external text', () => {
   const examples = "const bad = <><h1>Office work</h1><button>Back To Board</button><Dialog title={saved ? 'Review contract' : 'Jump To'}/><button aria-label='Send message'/><th>Next action</th></>;";
   expect(findCopyIssues('example.tsx', examples)).toHaveLength(5);
-  const correct = "const good = <><h1>Work Without a Delay</h1><button>Back to Board</button><Dialog title={saved ? 'Review Contract' : 'Jump To'}/><h1>{task.title}</h1><summary><code>.mentat/contract.json</code></summary><p>Read this message.</p></>;";
+  const correct = "const good = <><h1>Work Without a Delay</h1><button>Back to Board</button><Dialog title={saved ? 'Review Contract' : 'Jump To'}/><h1>{task.title}</h1><summary><code>.hypertrial/contract.json</code></summary><p>Read this message.</p></>;";
   expect(findCopyIssues('example.tsx', correct)).toEqual([]);
 });
 

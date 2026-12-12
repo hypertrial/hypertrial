@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   test:
-    name: Mentat checks
+    name: Core checks
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

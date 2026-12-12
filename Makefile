@@ -2,16 +2,16 @@
 .PHONY: help duke duke-stop setup build lint typecheck test check hosted-ci ci clean
 
 help:
-	@echo 'Mentat make targets. Run from the repository root; each target wraps a native command.'
+	@echo 'Hypertrial make targets. Run from the repository root; each target wraps a native command.'
 	@echo 'Every target except help, build, clean and duke-stop runs setup first.'
 	@echo ''
-	@echo '  duke        Start Duke (if it is not running) and open it in your browser, signed in. Installs Mentat and Duke dependencies first.'
+	@echo '  duke        Start Duke (if it is not running) and open it in your browser, signed in. Installs Hypertrial and Duke dependencies first.'
 	@echo '              DUKE_ROOT=<dir> uses another private data folder (default duke/.dev); PORT=<n> sets a new folder'"'"'s port (default 4310).'
 	@echo '  duke-stop   Stop that Duke.'
 	@echo '  setup       uv sync --locked: creates or updates .venv (idempotent). Needs uv.'
 	@echo '  build       uv build --no-sources: writes an sdist and wheel to dist/.'
 	@echo '  lint        ruff check . and ruff format --check . (repo rules in pyproject.toml).'
-	@echo '  typecheck   pyright in basic mode on src/mentat (pyproject.toml).'
+	@echo '  typecheck   pyright in basic mode on src/hypertrial (pyproject.toml).'
 	@echo '  test        pytest -q -rs, except tests/test_static_checks.py, which typecheck already runs.'
 	@echo '  check       lint, typecheck, test. The development gate.'
 	@echo '  hosted-ci   The hosted CI job: Python syntax of tracked *.py files and git diff --check HEAD^1 HEAD (committed HEAD only).'

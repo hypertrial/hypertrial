@@ -1,4 +1,4 @@
-"""Dockerfile templates: the python runner template and the Mentat-owned Lean image. They are constants so the package digest covers them."""
+"""Dockerfile templates: the python runner template and the Hypertrial-owned Lean image. They are constants so the package digest covers them."""
 
 # Every FROM is digest-pinned, so the base cannot drift between builds.
 _DEBIAN = (
@@ -17,19 +17,19 @@ RUN apt-get update \
 RUN set -eu; cd /tmp; curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 -o uv.tar.gz https://github.com/astral-sh/uv/releases/download/0.11.13/uv-aarch64-unknown-linux-gnu.tar.gz; \
     echo "12366407dc1fdba5179b10bd69c11ebfc2eff25791366089c0b2f5701056efc5  uv.tar.gz" | sha256sum -c -; \
     tar -xzf uv.tar.gz; install -m 755 uv-aarch64-unknown-linux-gnu/uv /usr/local/bin/uv; rm -rf /tmp/uv*; uv --version
-ENV UV_PYTHON_INSTALL_DIR=/opt/mentat/python UV_CACHE_DIR=/tmp/uv-cache
+ENV UV_PYTHON_INSTALL_DIR=/opt/hypertrial/python UV_CACHE_DIR=/tmp/uv-cache
 WORKDIR /src
 COPY pyproject.toml uv.lock ./
-RUN UV_PROJECT_ENVIRONMENT=/opt/mentat/link/.venv uv sync --locked --no-install-project
+RUN UV_PROJECT_ENVIRONMENT=/opt/hypertrial/link/.venv uv sync --locked --no-install-project
 # UV_NO_SYNC: `uv run` uses the linked environment as built; a sync would try to build the project offline and fail.
 ENV PYTHONPATH=/work/src:/work UV_OFFLINE=1 UV_NO_SYNC=1
 """.replace("__DEBIAN__", _DEBIAN_PYTHON)
 
-# The Mentat-owned Lean image, built by runner.image.build with template lean.
+# The Hypertrial-owned Lean image, built by runner.image.build with template lean.
 # The official release archive is the toolchain; no elan, so nothing resolves through $HOME.
 LEAN_VERSION = "4.35.0"
 LEAN_ARCHIVE_SHA256 = "c8f0f8a3920e839718b1343e6781fd80a3e9b1024fbcd7078eb30f54e806b028"
-LEAN_TAG = f"mentat-lean:{LEAN_VERSION}"
+LEAN_TAG = f"hypertrial-lean:{LEAN_VERSION}"
 LEAN = rf"""FROM {_DEBIAN} AS fetch
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl zstd tar \
  && rm -rf /var/lib/apt/lists/*

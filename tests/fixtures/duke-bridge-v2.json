@@ -33,8 +33,8 @@
       }
     },
     "systemStatusWithOperations": {
-      "mentat": {
-        "version": "0.1.3.dev0",
+      "core": {
+        "version": "1.0.0.dev0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -56,7 +56,7 @@
           "docker": "version 1",
           "buildx": "version 1"
         },
-        "detail": "Runner is not created: mentat runner start",
+        "detail": "Runner is not created: hypertrial runner start",
         "next": "start_runner"
       },
       "lean": {
@@ -108,8 +108,8 @@
       }
     },
     "systemStatusWithApiKey": {
-      "mentat": {
-        "version": "0.1.3.dev0",
+      "core": {
+        "version": "1.0.0.dev0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -146,8 +146,8 @@
       }
     },
     "systemStatusWithApiKeyError": {
-      "mentat": {
-        "version": "0.1.3.dev0",
+      "core": {
+        "version": "1.0.0.dev0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -185,8 +185,8 @@
       }
     },
     "systemStatusLean": {
-      "mentat": {
-        "version": "0.1.3.dev0",
+      "core": {
+        "version": "1.0.0.dev0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -243,7 +243,7 @@
         "docker": "version 1",
         "buildx": "version 1"
       },
-      "detail": "Runner is not created: mentat runner start",
+      "detail": "Runner is not created: hypertrial runner start",
       "next": "start_runner"
     },
     "runnerStatusRunning": {
@@ -287,7 +287,7 @@
       "operationId": "start-2",
       "kind": "runner.start",
       "status": "failed",
-      "error": "Runner is stopped: mentat runner start",
+      "error": "Runner is stopped: hypertrial runner start",
       "next": "start_runner"
     },
     "leanStatusUnsupportedHost": {

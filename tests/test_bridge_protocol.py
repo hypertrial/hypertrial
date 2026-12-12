@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from mentat.bridge import MAX_MESSAGE, serve
+from hypertrial.bridge import MAX_MESSAGE, serve
 
 
 @pytest.fixture

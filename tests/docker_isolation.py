@@ -9,8 +9,8 @@ import pytest
 
 
 def pytest_collection_modifyitems(config, items):
-    """Docker tests run only under scripts/verify-docker, which sets MENTAT_REQUIRE_DOCKER."""
-    if os.environ.get("MENTAT_REQUIRE_DOCKER") == "1":
+    """Docker tests run only under scripts/verify-docker, which sets HYPERTRIAL_REQUIRE_DOCKER."""
+    if os.environ.get("HYPERTRIAL_REQUIRE_DOCKER") == "1":
         return
     skip = pytest.mark.skip(reason="needs the real Docker runner; run scripts/verify-docker")
     for item in items:
@@ -36,7 +36,7 @@ def fake_runner(request, tmp_path_factory, monkeypatch):
         return
     from fakes import FAKE_CONTEXT, FakeEngine
 
-    from mentat import colima, image, runner, worker_docker
+    from hypertrial import colima, image, runner, worker_docker
 
     engine = FakeEngine(tmp_path_factory.mktemp("engine"))
     # The VM probe needs a live Colima; the real probe is exercised by its own tests.

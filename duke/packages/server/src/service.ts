@@ -3,19 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { validateBridgeResult, type ApiKeyStatus, type NeedsList, type OperationReceipt, type Project, type ReadinessCheck, type RunnerStatus, type Settings, type Snapshot, type SystemStatus } from '@hypertrial/contracts';
-import { MentatBridge, MentatError } from './bridge.js';
+import { CoreBridge, CoreError } from './bridge.js';
 import { inspectRepository, RepositoryError } from './git.js';
 import { deriveNeeds } from './needs.js';
 
 const now = () => new Date().toISOString();
 const runnerReadiness: Record<RunnerStatus['state'], ReadinessCheck['status']> = { running: 'ready', stopped: 'missing', missing: 'missing', drift: 'error', error: 'error' };
 export class ServiceError extends Error { constructor(message: string, public status = 400) { super(message); } }
-export interface ServiceOptions { dataDir: string; mentatBin: string; bridge?: MentatBridge }
+export interface ServiceOptions { dataDir: string; coreBin: string; bridge?: CoreBridge }
 
-// Duke stores its own records (projects, settings) in one SQLite table. Mentat owns every runner fact.
+// Duke stores its own records (projects, settings) in one SQLite table. Hypertrial owns every runner fact.
 export class DukeService {
   readonly db: Database.Database;
-  readonly bridge: MentatBridge;
+  readonly bridge: CoreBridge;
   readonly dataDir: string;
   private systemCache?: { at: number; value: Promise<SystemStatus> };
   private systemLast?: SystemStatus;
@@ -43,7 +43,7 @@ export class DukeService {
         this.put('runtime', 'owner', { pid: process.pid, nonce: this.owner });
       }).immediate();
     } catch (error) { this.db.close(); throw error; }
-    this.bridge = options.bridge ?? new MentatBridge(options.mentatBin, join(this.dataDir, 'assurance'));
+    this.bridge = options.bridge ?? new CoreBridge(options.coreBin, join(this.dataDir, 'assurance'));
     this.bridge.on('connected', () => this.changed());
     this.bridge.on('disconnected', () => this.changed());
   }
@@ -68,7 +68,7 @@ export class DukeService {
     }
     return this.systemCache.value;
   }
-  // Mentat refuses a second runner operation and names the one in progress, so Duke attaches to it.
+  // Hypertrial refuses a second runner operation and names the one in progress, so Duke attaches to it.
   async startRunner(recreate: boolean) {
     const operationId = randomUUID();
     this.systemCache = undefined;
@@ -77,7 +77,7 @@ export class DukeService {
       if (started.operationId !== operationId) throw new Error('Operation identity changed.');
       this.followOperation(operationId); return started;
     } catch (error) {
-      if (error instanceof MentatError && error.code === 'conflict' && error.operationId) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
+      if (error instanceof CoreError && error.code === 'conflict' && error.operationId) { this.followOperation(error.operationId); return { operationId: error.operationId }; }
       throw error;
     }
   }
@@ -106,7 +106,7 @@ export class DukeService {
       if (receipt.kind === 'runner.start' && receipt.status === 'completed') receipt.result = validateBridgeResult('runner.stop', receipt.result);
     } catch (error) {
       const kind = typeof (raw as { kind?: unknown } | null)?.kind === 'string' ? (raw as { kind: string }).kind : undefined;
-      return { operationId, kind, status: 'incomplete', error: `Mentat returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
+      return { operationId, kind, status: 'incomplete', error: `Hypertrial returned an invalid operation receipt. ${(error as Error).message}`.slice(0, 500) };
     }
     if (receipt.operationId !== operationId) throw new Error('Operation identity changed.');
     return receipt;
@@ -140,7 +140,7 @@ export class DukeService {
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
     return { projects: this.all<Project>('project'), readiness, settings: this.settings(), revision: this.revision };
   }
-  // Needs you: the inbox is derived from readiness, which Duke reads from Mentat on every call.
+  // Needs you: the inbox is derived from readiness, which Duke reads from Hypertrial on every call.
   async needs(): Promise<NeedsList> {
     const readiness = await this.readinessChecks();
     if (this.closed) throw new ServiceError('The local service is stopping.', 503);
@@ -148,18 +148,18 @@ export class DukeService {
   }
   // Settings' checks. The runner reads its last known status and refreshes it in the background; a first read waits briefly at most.
   private async readinessChecks(): Promise<ReadinessCheck[]> {
-    const mentat = await this.mentatBridge();
+    const core = await this.coreBridge();
     const pending = this.system().catch(() => undefined);
     const status = this.systemLast ?? await Promise.race([pending, new Promise<undefined>(resolve => setTimeout(resolve, 500))]);
     const runner: ReadinessCheck = status
       ? { id: 'runner', label: 'Runner', status: runnerReadiness[status.runner.state], detail: status.runner.detail, next: status.runner.next }
       : { id: 'runner', label: 'Runner', status: 'unknown', detail: 'Runner status is unavailable.' };
-    return [{ id: 'mentat', label: 'Mentat Bridge', status: mentat.ready ? 'ready' : 'missing', detail: mentat.detail }, runner];
+    return [{ id: 'core', label: 'Hypertrial Bridge', status: core.ready ? 'ready' : 'missing', detail: core.detail }, runner];
   }
-  // Initializes the bridge; a failure is the Mentat check's detail, not an error.
-  private async mentatBridge(): Promise<{ ready: boolean; detail: string }> {
-    try { await this.bridge.call('initialize'); return { ready: true, detail: 'Paired Mentat bridge connected.' }; }
-    catch (error) { console.error(error); return { ready: false, detail: 'Duke could not connect to the paired Mentat bridge.' }; }
+  // Initializes the bridge; a failure is the Hypertrial check's detail, not an error.
+  private async coreBridge(): Promise<{ ready: boolean; detail: string }> {
+    try { await this.bridge.call('initialize'); return { ready: true, detail: 'Paired Hypertrial bridge connected.' }; }
+    catch (error) { console.error(error); return { ready: false, detail: 'Duke could not connect to the paired Hypertrial bridge.' }; }
   }
   private project(id: string) { const result = this.get<Project>('project', id); if (!result) throw new ServiceError('Repository not found.', 404); return result; }
   // Registers a local Git repository by its path. Adding the same repository again returns the existing project.

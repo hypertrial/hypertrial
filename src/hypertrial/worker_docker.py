@@ -20,17 +20,17 @@ from . import colima, gitio
 from .runner import container_state, docker, engine_info, inspect_image, isolation_flags
 from .runtime import Cancellable, CommandFailed, source_tree
 
-LABEL = "org.hypertrial.mentat.worker"
-OWNER_LABEL = "org.hypertrial.mentat.owner_pid"
-# Runs as /bin/sh -c ENTRY mentat-entry <name> <argv...>. Staging failures print a marker that
+LABEL = "org.hypertrial.worker"
+OWNER_LABEL = "org.hypertrial.owner_pid"
+# Runs as /bin/sh -c ENTRY hypertrial-entry <name> <argv...>. Staging failures print a marker that
 # names this container, so only the runner's own staging failure maps to incomplete.
 ENTRY = (
     "n=$1; shift; "
-    'tar -x -o -f - -C /work || { echo "MENTAT_STAGING_FAILED:$n" >&2; exit 125; }; '
-    "for l in /opt/mentat/link/.[!.]* /opt/mentat/link/*; do "
+    'tar -x -o -f - -C /work || { echo "HYPERTRIAL_STAGING_FAILED:$n" >&2; exit 125; }; '
+    "for l in /opt/hypertrial/link/.[!.]* /opt/hypertrial/link/*; do "
     '[ -e "$l" ] || [ -L "$l" ] || continue; b=${l##*/}; '
-    'if [ -e "/work/$b" ] || [ -L "/work/$b" ]; then echo "MENTAT_STAGING_FAILED:$n" >&2; exit 125; fi; '
-    'ln -s "$l" "/work/$b" || { echo "MENTAT_STAGING_FAILED:$n" >&2; exit 125; }; '
+    'if [ -e "/work/$b" ] || [ -L "/work/$b" ]; then echo "HYPERTRIAL_STAGING_FAILED:$n" >&2; exit 125; fi; '
+    'ln -s "$l" "/work/$b" || { echo "HYPERTRIAL_STAGING_FAILED:$n" >&2; exit 125; }; '
     "done; "
     'cd /work && exec "$@"'
 )
@@ -154,7 +154,7 @@ class DockerWorker(Cancellable):
                 return {"status": "incomplete", "reason": result["abnormal"]}
             if (
                 result["code"] == 125
-                and f"MENTAT_STAGING_FAILED:{result['name']}" in result["stderr"].splitlines()
+                and f"HYPERTRIAL_STAGING_FAILED:{result['name']}" in result["stderr"].splitlines()
             ):
                 return {"status": "incomplete", "reason": "candidate staging failed"}
             if result["code"] == 0:
@@ -205,7 +205,7 @@ class DockerWorker(Cancellable):
     ) -> dict:
         """Create, stage and run one container, then remove it; return its exit and output."""
         limits = profile["limits"]
-        name = "mentat-w-" + secrets.token_hex(16)
+        name = "hypertrial-w-" + secrets.token_hex(16)
         created = False
         try:
             command = [
@@ -230,7 +230,7 @@ class DockerWorker(Cancellable):
                 profile["image_id"],
                 "-c",
                 ENTRY,
-                "mentat-entry",
+                "hypertrial-entry",
                 name,
                 *argv,
             ]

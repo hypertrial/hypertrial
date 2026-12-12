@@ -2,9 +2,9 @@
 
 import pytest
 
-from mentat import decision_store, decisions
-from mentat.canonical import digest, json_bytes
-from mentat.decisions import DecisionError
+from hypertrial import decision_store, decisions
+from hypertrial.canonical import digest, json_bytes
+from hypertrial.decisions import DecisionError
 
 SUBJECT = {"proposal": "p1"}
 

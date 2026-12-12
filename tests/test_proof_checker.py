@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from mentat import colima, proof_checker
-from mentat.image_templates import LEAN, LEAN_TAG
+from hypertrial import colima, proof_checker
+from hypertrial.image_templates import LEAN, LEAN_TAG
 
 APPROVED = b"""import Init
 namespace Proof
@@ -108,11 +108,7 @@ class Engine:
         if args[0] == "run":
             return self._run(args, timeout, input_file)
         if args[:2] == ("image", "inspect"):
-            labels = (
-                {}
-                if self.label is None
-                else {"org.hypertrial.mentat.dockerfile_sha256": self.label}
-            )
+            labels = {} if self.label is None else {"org.hypertrial.dockerfile_sha256": self.label}
             return 0, json.dumps(labels).encode(), b""
         if args[0] == "rm":
             return 0, b"", b""
@@ -123,7 +119,7 @@ class Engine:
 
     def _run(self, args, timeout, input_file):
         name = args[args.index("--name") + 1]
-        argv = list(args[args.index("mentat-step") + 1 :])
+        argv = list(args[args.index("hypertrial-step") + 1 :])
         outputs = args[args.index("-c") + 1][len(proof_checker._STEP) :].split()
         input_file.seek(0)
         with tarfile.open(fileobj=input_file) as tar:
@@ -203,7 +199,7 @@ def test_every_submission_step_runs_in_a_hardened_container_by_image_id(engine):
         ):
             assert flag in text, flag
         assert args[args.index("--entrypoint") + 2] == IMAGE_ID
-        assert args[args.index("--name") + 1].startswith("mentat-proof-")
+        assert args[args.index("--name") + 1].startswith("hypertrial-proof-")
         for forbidden in ("-v", "--volume", "--mount", "--privileged"):
             assert forbidden not in args
 
@@ -232,7 +228,7 @@ def test_approved_audit_runs_one_export_and_no_comparator(engine):
 def test_the_comparator_runs_lake_with_the_container_as_its_sandbox(engine):
     proof_checker.check_submission(APPROVED, VALID, **POLICY)
     (comparator,) = _runs(engine, "comparator")
-    argv = list(comparator["args"][comparator["args"].index("mentat-step") + 1 :])
+    argv = list(comparator["args"][comparator["args"].index("hypertrial-step") + 1 :])
     assert argv[:3] == ["lake", "comparator", "--inadvisably-no-sandbox"]
 
 
@@ -489,7 +485,7 @@ def test_a_missing_tag_asks_for_the_lean_image_build(engine):
     with pytest.raises(proof_checker.colima.RunnerError) as refused:
         proof_checker.lean_image()
     assert refused.value.next == "build_lean_image"
-    assert LEAN_TAG == "mentat-lean:4.35.0"
+    assert LEAN_TAG == "hypertrial-lean:4.35.0"
 
 
 def test_a_stopped_runner_is_reported_with_its_own_next_action(monkeypatch):

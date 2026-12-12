@@ -1,6 +1,6 @@
 import pytest
 
-from mentat import pricing
+from hypertrial import pricing
 
 
 def dollars(usage):

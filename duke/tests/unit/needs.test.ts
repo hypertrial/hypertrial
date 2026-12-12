@@ -3,7 +3,7 @@ import { deriveNeeds } from '../../packages/server/src/needs.js';
 import type { ReadinessCheck } from '../../packages/contracts/src/index.js';
 
 const ready: ReadinessCheck[] = [
-  { id: 'mentat', label: 'Mentat Bridge', status: 'ready', detail: 'Paired Mentat bridge connected.' },
+  { id: 'core', label: 'Hypertrial Bridge', status: 'ready', detail: 'Paired Hypertrial bridge connected.' },
   { id: 'runner', label: 'Runner', status: 'ready', detail: 'Runner is running.' },
 ];
 
@@ -13,11 +13,11 @@ describe('deriveNeeds', () => {
   });
   it('names each setup check that is missing or in error, and opens Settings', () => {
     const readiness: ReadinessCheck[] = [
-      { id: 'mentat', label: 'Mentat Bridge', status: 'missing', detail: 'Start the in-tree build.' },
+      { id: 'core', label: 'Hypertrial Bridge', status: 'missing', detail: 'Start the in-tree build.' },
       { id: 'runner', label: 'Runner', status: 'error', detail: 'Runner drifted.' },
     ];
     expect(deriveNeeds({ projects: [], readiness }).items).toEqual([
-      { id: 'setup:mentat', kind: 'setup', title: 'Mentat Bridge', detail: 'Start the in-tree build.', action: 'Open Settings' },
+      { id: 'setup:core', kind: 'setup', title: 'Hypertrial Bridge', detail: 'Start the in-tree build.', action: 'Open Settings' },
       { id: 'setup:runner', kind: 'setup', title: 'Runner', detail: 'Runner drifted.', action: 'Open Settings' },
     ]);
   });

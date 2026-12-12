@@ -5,7 +5,7 @@ import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createProjectSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
-import { MentatError, MentatNotSent } from './bridge.js';
+import { CoreError, CoreNotSent } from './bridge.js';
 import { Sessions, secretEqual } from './auth.js';
 // The cookie's Max-Age matches the 12 h idle window in auth.ts.
 const COOKIE = { httpOnly: true, sameSite: 'Strict', path: '/', maxAge: 43200 } as const;
@@ -31,13 +31,13 @@ export function createApp(config: Config) {
   }
   await next();
  });
- // Mentat's refusals keep their meaning. Other failures get a generic message, since their text can name host paths.
- const mentatStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['unsupported',400]]);
+ // Hypertrial's refusals keep their meaning. Other failures get a generic message, since their text can name host paths.
+ const coreStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['unsupported',400]]);
  app.onError((e,c)=>{
   if(e instanceof ServiceError) return c.json({error:e.message},e.status as 400);
-  // A request Mentat never received can be retried, so it is 503.
-  if(e instanceof MentatNotSent) return c.json({error:'Mentat is not available. Try again in a moment.'},503);
-  const status=e instanceof MentatError?mentatStatus.get(e.code):undefined;
+  // A request Hypertrial never received can be retried, so it is 503.
+  if(e instanceof CoreNotSent) return c.json({error:'Hypertrial is not available. Try again in a moment.'},503);
+  const status=e instanceof CoreError?coreStatus.get(e.code):undefined;
   if(status) return c.json({error:e.message},status as 400);
   console.error(e);
   return c.json({error:'The local operation failed.'},500);

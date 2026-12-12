@@ -20,16 +20,51 @@ from contextlib import contextmanager
 _live = set()  # Popen objects from spawn() until they are reaped
 _live_lock = threading.Lock()
 _closed = False  # set by kill_all(); no child starts while it is set
+_spawning = False  # set while the main thread starts and registers a child
+_pending_stop = None  # the stop signal that arrived while _spawning was set
+
+
+def request_stop(signum) -> bool:
+    """Hold a stop signal that lands while the main thread registers a child; False when none is registering."""
+    global _pending_stop
+    if not _spawning:
+        return False
+    _pending_stop = signum
+    return True
 
 
 @contextmanager
 def spawn(argv, **popen) -> Iterator[subprocess.Popen]:
-    """Start a registered child in its own session and reap it on exit. Refused once closed."""
+    """Start a registered child in its own session and reap it on exit. Refused once closed.
+
+    A stop signal held by request_stop() stops the new child and raises SystemExit here.
+    """
+    global _spawning, _pending_stop
     with _live_lock:
         if _closed:
             raise OSError("bridge is closing; no new child process is started")
-        child = subprocess.Popen(argv, start_new_session=True, **popen)
-        _live.add(child)
+        _spawning = threading.current_thread() is threading.main_thread()
+        try:
+            child = subprocess.Popen(argv, start_new_session=True, **popen)
+            _live.add(child)
+        except BaseException:
+            _spawning = False
+            stop, _pending_stop = _pending_stop, None
+            if (
+                stop is not None
+            ):  # no child started, so the held stop signal is all that is left to honor
+                raise SystemExit(128 + stop) from None
+            raise
+        _spawning = False
+        stop, _pending_stop = _pending_stop, None
+    if stop is not None:
+        try:
+            with child:
+                _kill(child)
+        finally:
+            with _live_lock:
+                _live.discard(child)
+        raise SystemExit(128 + stop)
     try:
         with child:
             yield child

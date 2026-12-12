@@ -1,4 +1,4 @@
-"""The dedicated Colima VM that runs Mentat's Docker runner: status, start and stop.
+"""The dedicated Colima VM that runs Hypertrial's Docker runner: status, start and stop.
 
 Host mounts are judged only by the VM's own mount table (findmnt), never by colima.yaml,
 which reports `mounts: null` even when Colima was started with `--mount none`.
@@ -10,8 +10,8 @@ import subprocess
 
 from . import process
 
-PROFILE = "mentat-runner"
-CONTEXT = "colima-mentat-runner"
+PROFILE = "hypertrial-runner"
+CONTEXT = "colima-hypertrial-runner"
 RESOURCES = {"cpu": 4, "memory": 8, "disk": 60}  # GiB, as passed to colima start
 # The operator's next action, for Duke to key on; detail text is for people only.
 NEXT_ACTIONS = (
@@ -22,7 +22,7 @@ NEXT_ACTIONS = (
     "build_lean_image",
     "none",
 )
-_LABELS = ("org.hypertrial.mentat.worker", "org.hypertrial.mentat.run")
+_LABELS = ("org.hypertrial.worker",)
 _OUTPUT_LIMIT = 1024 * 1024
 # Allowlist of the VM's own filesystem types (checked on the live runner). Any other type is a host share
 # unless Docker mounted it: a container's overlay rootfs or network namespace (checked on the live runner), or
@@ -34,7 +34,7 @@ _SYSTEM_FSTYPES = (
 _MOUNT_PROBE = (
     "out=$(findmnt -rn -o FSTYPE,TARGET) || { printf unknown; exit 0; }; bad=; "
     "while read -r t m; do case $t in '' | " + "|".join(_SYSTEM_FSTYPES) + ") ;; "
-    "overlay) case $m in /var/lib/docker/* | /mnt/lima-colima-mentat-runner/docker/* | /tmp/containerd-mount*) ;; *) bad=1 ;; esac ;; "
+    "overlay) case $m in /var/lib/docker/* | /mnt/lima-colima-hypertrial-runner/docker/* | /tmp/containerd-mount*) ;; *) bad=1 ;; esac ;; "
     "nsfs) case $m in /run/docker/netns/*) ;; *) bad=1 ;; esac ;; "
     "*) bad=1 ;; esac; done <<EOF\n$out\nEOF\n"
     'if [ -n "$bad" ]; then printf mounted; else printf unshared; fi'
@@ -115,7 +115,7 @@ def status() -> dict:
     entry = next((item for item in profiles if item.get("name") == PROFILE), None)
     if entry is None:
         return _state(
-            "Runner is not created: mentat runner start",
+            "Runner is not created: hypertrial runner start",
             "missing",
             "unknown",
             versions,
@@ -123,7 +123,7 @@ def status() -> dict:
         )
     if entry.get("status") != "Running":
         return _state(
-            "Runner is stopped: mentat runner start",
+            "Runner is stopped: hypertrial runner start",
             "stopped",
             "unknown",
             versions,
@@ -136,13 +136,13 @@ def status() -> dict:
         detail = None
     if not isinstance(detail, dict):
         return _state(
-            "Runner status could not be read: mentat runner start",
+            "Runner status could not be read: hypertrial runner start",
             "error",
             "unknown",
             versions,
             next_action="start_runner",
         )
-    # An unknown value is omitted rather than sent as null; a missing key reads as drift below.
+    # An unknown value is omitted rather than sent as null, and it is not drift (see below).
     observed = {
         "cpu": detail.get("cpu"),
         "memory": _gib(detail.get("memory")),
@@ -153,7 +153,7 @@ def status() -> dict:
     mounts = _mounts()
     if endpoint is None or _socket(endpoint) != _socket(detail.get("docker_socket")):
         return _state(
-            "Docker context does not match the runner VM: mentat runner start --recreate",
+            "Docker context does not match the runner VM: hypertrial runner start --recreate",
             "drift",
             mounts,
             versions,
@@ -165,7 +165,7 @@ def status() -> dict:
     if differs or mounts == "mounted":
         return _state(
             "Runner configuration differs from the pinned resources or has host mounts: "
-            "mentat runner start --recreate",
+            "hypertrial runner start --recreate",
             "drift",
             mounts,
             versions,
@@ -174,7 +174,7 @@ def status() -> dict:
         )
     if mounts != "unshared":
         return _state(
-            "Runner host mounts could not be verified: mentat runner start",
+            "Runner host mounts could not be verified: hypertrial runner start",
             "error",
             mounts,
             versions,

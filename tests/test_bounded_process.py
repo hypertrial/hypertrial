@@ -1,4 +1,4 @@
-"""Characterization of the bounded subprocess helpers (WORK-54): mentat.process and the runner.docker adapter."""
+"""Characterization of the bounded subprocess helpers (WORK-54): hypertrial.process and the runner.docker adapter."""
 
 import json
 import os
@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from mentat import gitio, process, runner
+from hypertrial import cli, gitio, process, runner
 
 # A grandchild that outlives its parent unless the whole process group is killed.
 GRANDCHILD_SH = "sleep 60 >/dev/null 2>&1 & echo $! > '{pidfile}'; wait"
@@ -187,7 +187,7 @@ def test_process_missing_executable_raises_oserror(tmp_path):
 
 def child(body, *, stdin=b"INHERITED", env=None):
     """Run `body` in a fresh interpreter whose stdin carries 'INHERITED'; it must print JSON."""
-    code = "import json, os, subprocess, sys, tempfile\nfrom mentat import runner\n" + body
+    code = "import json, os, subprocess, sys, tempfile\nfrom hypertrial import runner\n" + body
     completed = subprocess.run(
         [sys.executable, "-c", code],
         input=stdin,
@@ -212,9 +212,9 @@ def test_process_stdin_is_devnull_unless_input_file_is_given():
 
 
 def test_process_inherits_environment_and_cwd_by_default(tmp_path, monkeypatch):
-    monkeypatch.setenv("MENTAT_CHARACTERIZATION", "inherited")
+    monkeypatch.setenv("HYPERTRIAL_CHARACTERIZATION", "inherited")
     monkeypatch.chdir(tmp_path)
-    code = "import os; print(os.environ['MENTAT_CHARACTERIZATION'], os.getcwd())"
+    code = "import os; print(os.environ['HYPERTRIAL_CHARACTERIZATION'], os.getcwd())"
     _, out, _ = runner._process([sys.executable, "-c", code])
     assert out.decode() == f"inherited {tmp_path}\n"
 
@@ -309,3 +309,39 @@ def test_kill_all_stops_a_running_child_and_refuses_new_ones(tmp_path):
         process.run([sys.executable, "-c", "pass"], output_limit=100, timeout=10)
     with pytest.raises(ValueError):
         list(gitio.ls_tree(tmp_path, "HEAD", "-r", [], time.monotonic() + 5))
+
+
+class RegisteredChild:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_a_stop_signal_during_spawn_stops_the_registered_child_then_exits(monkeypatch):
+    child = RegisteredChild()
+    seen = {}
+
+    def popen(argv, **kwargs):
+        cli._exit_on_signal(signal.SIGTERM, None)  # the signal lands while Popen runs
+        return child
+
+    def kill(target):
+        seen["registered_when_killed"] = target in process._live
+        seen["killed"] = target
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(process, "_kill", kill)
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with pytest.raises(SystemExit) as exit_:
+            with process.spawn(["true"]):
+                pytest.fail("a stopped child is never yielded")
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+    assert exit_.value.code == 128 + signal.SIGTERM
+    assert seen == {"registered_when_killed": True, "killed": child}
+    assert child not in process._live and process._pending_stop is None

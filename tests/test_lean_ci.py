@@ -1,4 +1,4 @@
-"""Hosted CI stays lightweight: a Mentat syntax check and Duke's fast checks. Full verification runs locally."""
+"""Hosted CI stays lightweight: a core syntax check and Duke's fast checks. Full verification runs locally."""
 
 from pathlib import Path
 
@@ -7,7 +7,7 @@ def test_ci_contains_only_the_lightweight_checks():
     workflows = Path(__file__).parents[1] / ".github" / "workflows"
     assert sorted(path.name for path in workflows.iterdir()) == ["ci.yml"]
     text = (workflows / "ci.yml").read_text()
-    assert "name: Mentat checks" in text
+    assert "name: Core checks" in text
     assert "name: Duke checks" in text and "pnpm install --frozen-lockfile" in text
     assert "test:e2e" not in text and "smoke" not in text
     assert "timeout-minutes: 2" in text

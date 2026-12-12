@@ -170,7 +170,7 @@ def main (args : List String) : IO Unit := do
   let primitives := #[``Nat.add, ``Nat.sub, ``Nat.mul, ``Nat.pow, ``Nat.gcd, ``Nat.div, ``Nat.mod, ``Nat.beq, ``Nat.ble, ``Nat.land, ``Nat.lor, ``Nat.xor, ``Nat.shiftLeft, ``Nat.shiftRight, ``String.ofList, ``Char.ofNat, ``List, ``eagerReduce, ``Nat, ``String, ``String.mk, ``Char, ``optParam, ``autoParam, ``semiOutParam, ``outParam, ``propext, ``Classical.choice, ``Quot.sound, ``Quot, ``Quot.mk, ``Quot.lift, ``Quot.ind]
   M.run env do
     initState env
-    IO.println (Json.mkObj [("meta", Json.mkObj [("exporter", Json.mkObj [("name", "lean4export"), ("version", "3.1.0")]), ("lean", Json.mkObj [("version", versionString), ("githash", githash)]), ("format", Json.mkObj [("version", "3.1.0")])]), ("mentat_roots", toJson (roots.map toString))]).compress
+    IO.println (Json.mkObj [("meta", Json.mkObj [("exporter", Json.mkObj [("name", "lean4export"), ("version", "3.1.0")]), ("lean", Json.mkObj [("version", versionString), ("githash", githash)]), ("format", Json.mkObj [("version", "3.1.0")])]), ("hypertrial_roots", toJson (roots.map toString))]).compress
     for c in roots ++ primitives.toList do
       modify fun st => { st with noMDataExprs := {} }
       dumpConstant c
@@ -202,7 +202,7 @@ def readExport (path : String) : IO (ExportedEnv × Array Name) := do
   let header ← IO.FS.Stream.ofHandle <$> IO.FS.Handle.mk path IO.FS.Mode.read
   let line ← header.getLine
   let .ok json := Lean.Json.parse line | throw (IO.userError "invalid metadata")
-  let names ← listField json "mentat_roots"
+  let names ← listField json "hypertrial_roots"
   if names.isEmpty then throw (IO.userError "missing roots")
   let roots ← names.mapM fun x => match nameOf x with
     | .ok n => pure n

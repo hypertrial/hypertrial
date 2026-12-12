@@ -6,7 +6,7 @@ import { KeychainSection } from './KeychainSection';
 import { Dialog, ErrorNotice, Status } from './ui';
 
 type Act = <T>(path: string, body?: unknown) => Promise<T | undefined>;
-// Guidance is keyed on Mentat's next action, never on message text.
+// Guidance is keyed on Hypertrial's next action, never on message text.
 const nextAction: Partial<Record<NextAction, string>> = {
   install_colima: 'Install Colima, then select Check Again.',
   start_runner: 'Start the runner, then select Check Again.',
@@ -19,23 +19,23 @@ const active = (receipt?: OperationReceipt) => receipt?.status === 'running' || 
 // Each unsuccessful outcome names what to do next; success needs no note here.
 function OperationOutcome({ receipt }: { receipt?: OperationReceipt }) {
   if (receipt?.status === 'failed') return <><ErrorNotice error={receipt.error ?? 'The operation failed.'}/><p>Fix the reported error, then start the runner again.</p></>;
-  if (receipt?.status === 'incomplete') return <><ErrorNotice error={receipt.error ?? 'Mentat did not report a complete result.'}/><p>Select Check Again, then start the runner again.</p></>;
+  if (receipt?.status === 'incomplete') return <><ErrorNotice error={receipt.error ?? 'Hypertrial did not report a complete result.'}/><p>Select Check Again, then start the runner again.</p></>;
   if (receipt?.status === 'interrupted') return <><p role="status">The operation was interrupted before it finished.</p><p>Select Check Again, then start the runner again.</p></>;
   if (receipt?.status === 'canceled') return <p role="status">The operation was canceled.</p>;
   return null;
 }
 
-// Settings: the Docker runner and the OpenAI API key. Duke reads both from Mentat; Mentat owns every runner change.
+// Settings: the Docker runner and the OpenAI API key. Duke reads both from Hypertrial; Hypertrial owns every runner change.
 export default function SetupView({ act, busy, error }: { act: Act; busy: boolean; error: unknown }) {
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const status = system.data;
-  // Operation IDs are not stored: a started operation is attached by its ID, and one Mentat names as in progress is followed.
+  // Operation IDs are not stored: a started operation is attached by its ID, and one Hypertrial names as in progress is followed.
   const [startedOperation, setStartedOperation] = useState<string>();
   const operationId = status?.operations?.runner ?? startedOperation;
   const receipt = useQuery({ queryKey: ['operation', operationId], queryFn: () => request<OperationReceipt>('/operations/' + encodeURIComponent(operationId!)), enabled: !!operationId, retry: false });
   const [confirmRecreate, setConfirmRecreate] = useState(false);
   const runner = status?.runner;
-  // Mentat omits a resource it cannot read, so only the reported ones are shown.
+  // Hypertrial omits a resource it cannot read, so only the reported ones are shown.
   const resources = [['CPUs', runner?.resources?.cpu], ['Memory', runner?.resources?.memory], ['Disk', runner?.resources?.disk]].filter(([, value]) => value !== undefined);
   const runnerBusy = !!status?.operations?.runner || active(receipt.data);
   const startRunner = async (recreate: boolean) => {

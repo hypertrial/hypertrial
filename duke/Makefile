@@ -9,7 +9,7 @@ help:
 	@echo '  setup        pnpm install --frozen-lockfile. Idempotent. Writes node_modules/.'
 	@echo '  build        pnpm build: bundles the web app into packages/web/dist. Needs setup.'
 	@echo '  dev          pnpm dev: Vite on 127.0.0.1:5173 and the API on 4310. Long-running. Needs setup.'
-	@echo '  open         build, then start Duke in the background if it is not running and open your browser signed in. Data under DUKE_ROOT (default duke/.dev; Mentat state in DUKE_ROOT/data/assurance), port PORT (default 4310) for a new root; an existing root keeps its port. Needs the in-tree Mentat build (uv sync --locked at the repository root).'
+	@echo '  open         build, then start Duke in the background if it is not running and open your browser signed in. Data under DUKE_ROOT (default duke/.dev; Hypertrial state in DUKE_ROOT/data/assurance), port PORT (default 4310) for a new root; an existing root keeps its port. Needs the in-tree Hypertrial build (uv sync --locked at the repository root).'
 	@echo '  stop         Stops the Duke that open started for DUKE_ROOT.'
 	@echo ''
 	@echo 'Checks. None spend model credit.'

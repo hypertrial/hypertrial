@@ -1,4 +1,4 @@
-"""Hypertrial Mentat command line: the Docker runner VM, its image build, the OpenAI key and the Duke bridge."""
+"""Hypertrial command line: the Docker runner VM, its image build, the OpenAI key and the Duke bridge."""
 
 import getpass
 import os
@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 import typer
 
-from . import colima
+from . import colima, process
 from .bridge import Bridge, clear_secret, identity, secret_status, serve, set_secret
 from .canonical import json_bytes
 
@@ -23,7 +24,7 @@ runner_app = typer.Typer(no_args_is_help=True)
 image_app = typer.Typer(no_args_is_help=True)
 settings_app = typer.Typer(no_args_is_help=True)
 api_key_app = typer.Typer(no_args_is_help=True)
-app.add_typer(system_app, name="system", help="Check the runner VM and Mentat's identity.")
+app.add_typer(system_app, name="system", help="Check the runner VM and Hypertrial's identity.")
 app.add_typer(runner_app, name="runner", help="Manage the dedicated Docker runner VM.")
 app.add_typer(image_app, name="image", help="Build a repository's runner image.")
 app.add_typer(settings_app, name="settings", help="Set the OpenAI API key.")
@@ -39,33 +40,52 @@ def configure(
     ctx: typer.Context,
     version_option: Annotated[bool, typer.Option("--version", help="Show version.")] = False,
     version_json: Annotated[
-        bool, typer.Option("--json", help="With --version, print the Mentat identity as JSON.")
+        bool, typer.Option("--json", help="With --version, print the Hypertrial identity as JSON.")
     ] = False,
-    state: Annotated[Path | None, typer.Option("--state", envvar="MENTAT_STATE")] = None,
+    state: Annotated[Path | None, typer.Option("--state", envvar="HYPERTRIAL_STATE")] = None,
 ) -> None:
-    """Hypertrial Mentat: the local Docker runner and the Duke bridge."""
+    """Hypertrial: the local Docker runner and the Duke bridge."""
     if version_json and not version_option:
         raise typer.BadParameter("--json applies to --version")
     if version_option:
         if version_json:
             typer.echo(json_bytes(identity()).decode().rstrip())
         else:
-            typer.echo(f"mentat {version('hypertrial-mentat')}")
+            typer.echo(f"hypertrial {version('hypertrial')}")
         raise typer.Exit()
     xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
     ctx.obj = {
         "state": state
-        or (xdg_state if xdg_state.is_absolute() else Path.home() / ".local/state") / "mentat",
+        or (xdg_state if xdg_state.is_absolute() else Path.home() / ".local/state") / "hypertrial",
     }
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
         raise typer.Exit()
 
 
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
 def _exit_on_signal(signum, frame) -> None:
-    # Raise through serve() so its close() kills the runner children; a second signal is ignored meanwhile.
-    signal.signal(signum, signal.SIG_IGN)
+    # Raise so the finally blocks run and close() kills the runner children; repeats are ignored.
+    for stop in _STOP_SIGNALS:
+        signal.signal(stop, signal.SIG_IGN)
+    if process.request_stop(signum):  # spawn() exits once the child it is starting is stopped
+        return
     raise SystemExit(128 + signum)
+
+
+@contextmanager
+def _exit_on_stop_signals():
+    previous = {}
+    for signum in _STOP_SIGNALS:
+        if signal.getsignal(signum) != signal.SIG_IGN:  # an inherited ignore (nohup) is kept
+            previous[signum] = signal.signal(signum, _exit_on_signal)
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 @app.command("bridge")
@@ -73,9 +93,8 @@ def bridge_command(ctx: typer.Context, stdio: bool = typer.Option(False, "--stdi
     """Serve the local versioned JSONL protocol on standard input and output."""
     if not stdio:
         raise typer.BadParameter("--stdio is required")
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, _exit_on_signal)
-    serve(ctx.obj["state"])
+    with _exit_on_stop_signals():
+        serve(ctx.obj["state"])
 
 
 def _print(result: dict) -> None:
@@ -116,8 +135,8 @@ def _operation(ctx: typer.Context, kind: str, params: dict) -> dict:
 
 @system_app.command("status")
 def system_status() -> None:
-    """Show the runner VM and Mentat's pinned identity."""
-    _print({"mentat": identity(), "runner": colima.status()})
+    """Show the runner VM and Hypertrial's pinned identity."""
+    _print({"core": identity(), "runner": colima.status()})
 
 
 @runner_app.command("status")
@@ -135,16 +154,17 @@ def runner_start(
 ) -> None:
     """Start the runner VM. A drifted VM is refused unless --recreate is given."""
     try:
-        _print(_operation(ctx, "runner.start", {"recreate": recreate}))
+        with _exit_on_stop_signals():
+            _print(_operation(ctx, "runner.start", {"recreate": recreate}))
     except _USER_ERRORS as exc:
         _error(exc)
 
 
 @runner_app.command("stop")
 def runner_stop(ctx: typer.Context) -> None:
-    """Remove Mentat's containers and stop the runner VM."""
+    """Remove Hypertrial's containers and stop the runner VM."""
     try:
-        with Bridge(ctx.obj["state"]).runner_change():
+        with _exit_on_stop_signals(), Bridge(ctx.obj["state"]).runner_change():
             _print(colima.stop())
     except _USER_ERRORS as exc:
         _error(exc)
@@ -162,7 +182,8 @@ def image_build(
             "repo": str(repo.resolve()),
             **({} if revision is None else {"revision": revision}),
         }
-        _print({"status": "pass", **_operation(ctx, "runner.image.build", params)})
+        with _exit_on_stop_signals():
+            _print({"status": "pass", **_operation(ctx, "runner.image.build", params)})
     except _USER_ERRORS as exc:
         _error(exc)
 
