@@ -93,8 +93,10 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     "fas.refine": (
         "generator",
         "Refine the previous FAS. Fix each blocking defect in the notes by changing only the obligations it names, and keep every other obligation "
-        "exactly as it was, with the same id and statement. A split replaces the named obligation with the parts the note "
-        "gives. Derive only from the approved CAS claims.",
+        "exactly as it was, with the same id and statement. A split keeps the named obligation's id on one part and gives the "
+        "other parts new ids. An obligation of the previous FAS that is no longer present needs a merge: its prior is its id "
+        "in the previous FAS, and into lists the ids that now state its claims. Name no prior that the previous FAS does not "
+        "have. Derive only from the approved CAS claims.",
     ),
     "fas.qualify": (
         "discriminator",
