@@ -115,7 +115,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         'of a class or function in one of the listed packages), initial_state (a JSON object as text, "{}" when none), '
         "preconditions (plain sentences) and steps, in order. A step has op 'construct' or 'call'. A construct step binds an "
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
-        "the object that the earlier construct step with the id in receiver bound; a public attribute is read with no args. "
+        "the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute's name with no parentheses (the step returns its value, it does not call it). method is a plain public name: it starts with a letter and holds only letters, digits and underscores. "
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
@@ -144,7 +144,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "discriminator",
         "Qualify each proposed check against these obligations and the sources. Check its coverage, that its expected "
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
-        "API, and that the check applies to the obligation as written. Reject a step tagged to an obligation it does not "
+        "API, and that the check applies to the obligation as written. The harness reads a public attribute with a call step whose "
+        "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. Reject a step tagged to an obligation it does not "
         "exercise. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states "
         "the obligation itself. Answer each check qualified, revise with notes, or "
         "gap when the obligation cannot be checked this way. Report fas_issue when an obligation is not atomic or not "
