@@ -39,6 +39,9 @@ class WaitingQueue:
         if not self._items:
             raise QueueEmpty("queue is empty")
         return self._items.pop(0)
+
+    def __len__(self):
+        return len(self._items)
 """
 # The seeded defect: a full queue silently drops the item and returns None.
 QUEUE_DROPS = QUEUE.replace(
@@ -309,12 +312,25 @@ def test_a_path_outside_the_allowed_public_package_is_refused(packages, target):
     assert output["observations"] == [] and "reason" in output
 
 
-@pytest.mark.parametrize("method", ["_items", "__init__", "__class__", "dequeue()"])
+@pytest.mark.parametrize("method", ["_items", "__init__", "__class__", "__getitem__", "dequeue()"])
 def test_a_call_to_a_private_or_dunder_name_is_refused(packages, method):
     doc = worked_example("harness_queue_ok")
     doc["steps"][1] = _call("a", "mk", method, _returns(None))
     output = run_in_process(doc)
     assert output["outcome"] == "error" and output["observations"] == []
+
+
+def test_len_is_the_one_dunder_a_call_step_may_name(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [
+        doc["steps"][0],
+        _call("n", "mk", "__len__", _returns(0)),
+        _call("a", "mk", "enqueue", _returns(None), args=["A"]),
+        _call("m", "mk", "__len__", _returns(1)),
+    ]
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+    assert observed_by_step(output)["n"]["matched"] is True
 
 
 def test_a_call_on_an_object_no_step_built_is_refused(packages):

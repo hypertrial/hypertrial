@@ -165,7 +165,7 @@ STEP = _object(
         },
         "method": {
             **STRING,
-            "description": 'call only: a public method, or a public attribute read with no args; "" for construct',
+            "description": 'call only: a public method, a public attribute read with no args, or "__len__" for len(x); "" for construct',
         },
         "args": ARGS,
         "expect": EXPECT,

@@ -54,7 +54,7 @@ MAX_MESSAGE = 512
 STEP_SECONDS = 10  # wall-clock limit for one construct or call
 _NAME = re.compile(
     r"[A-Za-z][A-Za-z0-9_]*\Z"
-)  # a path part or method: no leading underscore, so no dunders
+)  # a path part or method: no leading underscore, so no dunders (len is the one allowed, see call)
 _OPS = ("construct", "call")
 
 
@@ -210,7 +210,7 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
         else:
             if set(step) != {"op", "id", "receiver", "method", "args", "expect"}:
                 raise RefusedTrace(f"step {step['id']} is malformed")
-            if not _NAME.match(str(step["method"])):
+            if step["method"] != "__len__" and not _NAME.match(str(step["method"])):
                 raise RefusedTrace(f"method {step['method']!r} is not a public name")
             if not isinstance(step["receiver"], str) or step["receiver"] not in built:
                 raise RefusedTrace(f"step {step['id']} calls an object no earlier step built")
