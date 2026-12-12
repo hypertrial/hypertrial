@@ -4,16 +4,14 @@ import type { AuditDetail, ChatTurn } from '@hypertrial/contracts';
 import { editCas, getChat, getRecord, RequestError, sendChat } from './api';
 import { useAuditActions } from './audit-actions';
 import { editFailure, editSentence } from './audit-model';
-import { Dialog } from './ui';
+import { Dialog, ErrorNotice } from './ui';
 
 type Link = ChatTurn['links'][number];
 type Proposal = NonNullable<ChatTurn['proposedEdits']>;
 
-const unavailableCopy = 'Chat is not available while a run is live or the budget is used up.';
-
 // Questions about the audit, answered from its own records. The model's text is shown as plain text; its links open
-// the record they name, and a proposed change is applied only when the person chooses to.
-export default function AuditChat({ audit, projectId }: { audit: AuditDetail; projectId: string }) {
+// the record they name. A proposed change is offered only where the specification is editable, and applied only when the person chooses to.
+export default function AuditChat({ audit, projectId, editable }: { audit: AuditDetail; projectId: string; editable: boolean }) {
   const client = useQueryClient();
   const { refresh } = useAuditActions(audit.id, projectId);
   const history = useQuery({ queryKey: ['chat', audit.id], queryFn: () => getChat(audit.id) });
@@ -25,7 +23,8 @@ export default function AuditChat({ audit, projectId }: { audit: AuditDetail; pr
   const ask = useMutation({
     mutationFn: () => sendChat(audit.id, message),
     onSuccess: () => { setMessage(''); setNotice(undefined); void client.invalidateQueries({ queryKey: ['chat', audit.id] }); },
-    onError: error => setNotice(error instanceof RequestError && error.status === 409 ? unavailableCopy : 'The question did not send. Try again.'),
+    // A refusal is Hypertrial's own plain reason, such as a run in progress or a budget used up.
+    onError: error => setNotice(error instanceof RequestError && error.status === 409 ? error.message : 'The question did not send. Try again.'),
   });
   const apply = useMutation({
     mutationFn: (proposal: Proposal) => editCas(audit.id, proposal),
@@ -47,11 +46,12 @@ export default function AuditChat({ audit, projectId }: { audit: AuditDetail; pr
   const turns = history.data?.turns ?? [];
   return <section className="audit-section" aria-labelledby="chat-title">
     <h2 id="chat-title">Ask About This Audit</h2>
-    {turns.length === 0 && <p className="claim-meta">No questions yet.</p>}
+    {history.error && <ErrorNotice error={history.error}/>}
+    {history.data && turns.length === 0 && <p className="claim-meta">No questions yet.</p>}
     <ol className="chat-thread">{turns.map((turn, index) => <li className={`chat-turn chat-${turn.role}`} key={index}>
       <p className="chat-text">{turn.text}</p>
       {turn.links.length > 0 && <div className="chat-links">{turn.links.map(link => <button type="button" className="button ghost" key={link.digest} onClick={() => open(link)}>{link.label}</button>)}</div>}
-      {turn.proposedEdits && !dismissed.has(index) && <div className="notice">
+      {turn.proposedEdits && editable && !dismissed.has(index) && <div className="notice">
         <h3>Proposed Changes</h3>
         <ul>{turn.proposedEdits.edits.map((edit, position) => <li key={position}>{editSentence(edit)}</li>)}</ul>
         <div className="section-actions">

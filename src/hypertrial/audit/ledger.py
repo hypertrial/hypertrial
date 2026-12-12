@@ -3,6 +3,10 @@ index. Nothing is kept outside the records: a round and a resumed round read the
 
 An obligation's checks, runs, findings, gaps and proposals are the records that depend on it, directly or through the
 checks and runs below it. A run covers an obligation when it settles the obligation, not merely when it ran.
+
+The one thing kept outside the records is a completed rerun, an event of kind RERUN: a repeat run that matches the first is
+the same record with the same digest, so no record can say the check was run again. The event is journaled after the
+rerun's round has done its work.
 """
 
 from typing import TYPE_CHECKING, TypeVar
@@ -16,6 +20,7 @@ from .records import (
     ProofStatus,
     Proposal,
     Record,
+    RunOutcome,
     RunRecord,
     TraceBody,
 )
@@ -24,6 +29,7 @@ if TYPE_CHECKING:
     from .engine import Context
 
 T = TypeVar("T", bound=Record)
+RERUN = "rerun"  # the event kind for a check the loop ran again after its only run errored
 
 
 def ref_of(obligation) -> str:
@@ -70,6 +76,7 @@ class Ledger:
         self._ctx = ctx
         self._dependents = ctx.dependents()
         self._stale = ctx.stale()
+        self._reruns = {event.record for event in ctx.events() if event.kind == RERUN}
 
     def _all(self, digest: str, kind: type[T]) -> list[tuple[str, T]]:
         found: list[tuple[str, T]] = []
@@ -98,6 +105,17 @@ class Ledger:
     def fresh_runs_of(self, obligation: str, ref: str) -> list[tuple[str, RunRecord, Check]]:
         """The runs of the obligation's checks that are not stale: the only evidence a new finding may cite."""
         return [item for item in self.runs_of(obligation, ref) if item[0] not in self._stale]
+
+    def due_reruns(self, obligation: str) -> list[tuple[str, Check]]:
+        """The fresh checks that test the obligation, have an errored run, and have no completed rerun. The loop runs each
+        of them again before it proposes new checks. The rerun's record can differ from the errored run, so the test is
+        the errored run and the missing event, not a run count: a rerun that a stop interrupted is due again."""
+        due = []
+        for check_digest, check in self.checks(obligation):
+            errored = any(run.outcome is RunOutcome.ERROR for _, run in self.runs(check_digest))
+            if errored and check_digest not in self._stale and check_digest not in self._reruns:
+                due.append((check_digest, check))
+        return due
 
     def findings(self, obligation: str, ref: str) -> list[tuple[str, Finding]]:
         """The findings on an obligation: each finding rests on runs of its obligation's checks."""

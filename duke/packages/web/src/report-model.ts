@@ -41,18 +41,20 @@ export interface GapRecord { ref: string; label: 'inconclusive' | 'unsupported' 
 export interface CheckRecord {
   id: string;
   kind: 'trace' | 'z3' | 'lean';
-  body: { steps?: { op: 'construct' | 'call'; id: string; expect: { observation: string; outcome: Outcome } }[] };
+  body: { steps?: { op: 'construct' | 'call'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } }[] };
 }
+export type ProofStatus = 'validated' | 'refuted' | 'unknown' | 'rejected' | 'incomplete';
 export interface RunRecord {
   check: string;
   outcome: 'passed' | 'failed' | 'error' | 'stopped';
   observations: { step: string; observation: string; observed: Outcome; matched: boolean }[];
   unattempted: string[];
+  proof: { status: ProofStatus; detail: string } | null;
 }
 
-export interface ResultLine { obligation: string; statement: string; fresh: boolean; limits: string }
+export interface ResultLine { obligation: string; statement: string; fresh: boolean; limits: string; replay: string[] }
 export interface BugLine { id: string; obligation: string; finding: string; runs: string[] }
-export interface GapLine { ref: string; label: GapRecord['label']; reason: string; outOfDate: boolean }
+export interface GapLine { digest: string; ref: string; label: GapRecord['label']; reason: string; outOfDate: boolean }
 export interface ReportView {
   summary: string;
   bugs: BugLine[];
@@ -60,9 +62,15 @@ export interface ReportView {
   modelGaps: ResultLine[];
   gaps: GapLine[];
 }
-export interface ReplayStep { step: string; expected: string; observed: string | null; matched: boolean | null }
+export interface ReplayStep { step: string; observation: string; obligations: string[]; expected: string; observed: string | null; matched: boolean | null }
+// What a replay shows for one run: its steps, a proof's status, or a gap when the run or its check cannot be read.
+export type ReplayView =
+  | { kind: 'steps'; outcome: RunRecord['outcome']; steps: ReplayStep[] }
+  | { kind: 'proof'; outcome: RunRecord['outcome']; status: ProofStatus }
+  | { kind: 'gap'; reason: string };
 
 export const gapLabels: Record<GapRecord['label'], string> = { inconclusive: 'Inconclusive', unsupported: 'Unsupported', unattempted: 'Unattempted' };
+export const proofLabels: Record<ProofStatus, string> = { validated: 'Validated', refuted: 'Refuted', unknown: 'Unknown', rejected: 'Rejected', incomplete: 'Incomplete' };
 
 export function describeOutcome(outcome: Outcome): string {
   return outcome.kind === 'returns' ? `Returns ${JSON.stringify(outcome.value)}` : `Raises ${outcome.exception}`;
@@ -70,10 +78,10 @@ export function describeOutcome(outcome: Outcome): string {
 
 // The sections of a report. A bug is a corroborated finding that contradicts its obligation and whose result is not stale. The
 // statements come from the obligations and findings the report names, and a result or gap whose record is missing keeps its reference as its text.
-export function buildReportView(report: ReportRecord, data: { obligations: Record<string, string>; findings: FindingRecord[]; gaps: GapRecord[] }): ReportView {
+export function buildReportView(report: ReportRecord, data: { obligations: Record<string, string>; findings: FindingRecord[]; gaps: (GapRecord & { digest: string })[] }): ReportView {
   const statement = (ref: string) => data.obligations[ref] ?? ref;
   const stale = new Set(report.results.filter(row => !row.fresh).map(row => row.obligation));
-  const line = (row: ResultRecord): ResultLine => ({ obligation: row.obligation, statement: statement(row.obligation), fresh: row.fresh, limits: row.limits });
+  const line = (row: ResultRecord): ResultLine => ({ obligation: row.obligation, statement: statement(row.obligation), fresh: row.fresh, limits: row.limits, replay: row.replay });
   return {
     summary: report.summary,
     bugs: data.findings
@@ -81,7 +89,7 @@ export function buildReportView(report: ReportRecord, data: { obligations: Recor
       .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),
     established: report.results.filter(row => row.result === 'established').map(line),
     modelGaps: report.results.filter(row => row.result === 'model_result_with_gap').map(line),
-    gaps: data.gaps.map(gap => ({ ref: gap.ref, label: gap.label, reason: gap.reason, outOfDate: stale.has(gap.ref) })),
+    gaps: data.gaps.map(gap => ({ digest: gap.digest, ref: gap.ref, label: gap.label, reason: gap.reason, outOfDate: stale.has(gap.ref) })),
   };
 }
 
@@ -90,6 +98,27 @@ export function replaySteps(check: CheckRecord, run: RunRecord): ReplayStep[] {
   const observed = new Map(run.observations.map(item => [item.step, item]));
   return (check.body.steps ?? []).map(step => {
     const seen = observed.get(step.id);
-    return { step: step.id, expected: describeOutcome(step.expect.outcome), observed: seen ? describeOutcome(seen.observed) : null, matched: seen ? seen.matched : null };
+    return {
+      step: step.id, observation: step.expect.observation, obligations: step.expect.obligations,
+      expected: describeOutcome(step.expect.outcome), observed: seen ? describeOutcome(seen.observed) : null, matched: seen ? seen.matched : null,
+    };
   });
+}
+
+// A proof run has no steps, so it is shown by its status. A run or check that is missing is a gap, in words.
+export function replayView(run: RunRecord | undefined, check: CheckRecord | undefined): ReplayView {
+  if (!run) return { kind: 'gap', reason: 'The run could not be read.' };
+  if (run.proof) return { kind: 'proof', outcome: run.outcome, status: run.proof.status };
+  if (!check) return { kind: 'gap', reason: 'The check this run replays could not be read.' };
+  return { kind: 'steps', outcome: run.outcome, steps: replaySteps(check, run) };
+}
+
+// Each run with what it replays. A record the audit does not hold (read gives undefined) is a gap for that run alone; any other failure
+// rejects, so the replay shows an error rather than a gap.
+export async function readReplay(runs: string[], read: <T>(digest: string) => Promise<T | undefined>): Promise<ReplayView[]> {
+  return Promise.all(runs.map(async digest => {
+    const run = await read<RunRecord>(digest);
+    const check = run && !run.proof ? await read<CheckRecord>(run.check) : undefined;
+    return replayView(run, check);
+  }));
 }

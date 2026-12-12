@@ -294,6 +294,26 @@ test('a report with a supported bug shows the replay, and review is completed in
   expect(fake.requests.find(request => request.path === `/audits/${auditId}/decisions`)?.body).toEqual({ kind: 'review.complete', digest: reportDigest });
 });
 
+test('an established result replays, and its replay shows the observation and obligation each step tests', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  seedReport(fake, false);
+  fake.seed(reportDetail());
+  await fake.install();
+  await page.goto(auditPath);
+  const row = page.getByRole('listitem').filter({ hasText: 'Dequeue returns the oldest entry.' });
+  await expect(row.locator('code', { hasText: /^o1@1$/ })).toBeVisible();
+  await row.getByRole('button', { name: 'Replay', exact: true }).click();
+  const table = row.getByRole('table', { name: 'o1@1, run 1', exact: true });
+  await expect(table.getByRole('cell', { name: 'e2', exact: true })).toBeVisible();
+  await expect(table.getByRole('cell', { name: 'o1@1', exact: true })).toHaveCount(3);
+  await expect(table.locator('tr', { hasText: 'e2' })).toContainText('Returns "a"');
+  await expect(table.locator('tr.mismatch')).toHaveCount(0);
+  // The model result has no replay runs, which is shown as a gap rather than a Replay button.
+  const modelRow = page.getByRole('listitem').filter({ hasText: 'The model keeps arrival order.' });
+  await expect(modelRow.getByText('No replay runs are recorded.')).toBeVisible();
+  await expect(modelRow.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+});
+
 test('a report with no supported bugs says so', async ({ page }) => {
   const fake = new FakeAudits(page);
   seedReport(fake, false);
@@ -301,7 +321,7 @@ test('a report with no supported bugs says so', async ({ page }) => {
   await fake.install();
   await page.goto(auditPath);
   await expect(page.getByText('No supported bugs were found.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+  await expect(page.locator('.report-item').getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Gaps', exact: true })).toBeVisible();
   // The gap's own row is out of date, because its obligation's result is not fresh.
   await expect(page.getByRole('listitem').filter({ hasText: 'No trace reaches this model yet.' }).getByText('Out of date', { exact: true })).toBeVisible();
@@ -376,6 +396,37 @@ test('a proposed change against a specification that moved on is refused, and th
   await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toHaveCount(0);
 });
 
+test('a held audit offers chat, and a question is answered; a proposed change is not offered unless the specification is editable', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'held', holdReason: 'The runner is stopped.', holdAction: 'resume', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'awaiting_cas_approval', running: null, inventory: null } }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByRole('heading', { name: 'Ask About This Audit', exact: true })).toBeVisible();
+  await page.getByLabel('Question').fill('Is the queue ordered?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await expect(page.getByText('Queue entries are ordered by arrival.', { exact: true })).toBeVisible();
+  await page.getByLabel('Question').fill('Please propose a coverage change.');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const card = page.locator('.chat-turn').filter({ hasText: 'Map the guide to the queue claim.' });
+  await expect(card).toBeVisible();
+  await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Apply Changes', exact: true })).toHaveCount(0);
+});
+
+test('a proposed change at report review is not offered, since the specification cannot be edited there', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  seedReport(fake, false);
+  fake.seed(reportDetail(), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByLabel('Question').fill('Please propose a coverage change.');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const card = page.locator('.chat-turn').filter({ hasText: 'Map the guide to the queue claim.' });
+  await expect(card).toBeVisible();
+  await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Apply Changes', exact: true })).toHaveCount(0);
+});
+
 test('chat is not available while a run is live, and a question refused by Hypertrial says so', async ({ page }) => {
   const fake = new FakeAudits(page);
   fake.seed(detail({ status: 'awaiting_cas_approval', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { scl: 1, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null } }), casView());
@@ -388,5 +439,5 @@ test('chat is not available while a run is live, and a question refused by Hyper
   await page.route('**/api/v1/audits/*/chat', route => (route.request().method() === 'POST' ? route.fulfill({ status: 409, json: { error: 'Another audit is running in this state directory' } }) : route.fallback()));
   await page.getByLabel('Question').fill('Is it ready?');
   await page.getByRole('button', { name: 'Ask', exact: true }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Chat is not available while a run is live or the budget is used up.' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Another audit is running in this state directory' })).toBeVisible();
 });

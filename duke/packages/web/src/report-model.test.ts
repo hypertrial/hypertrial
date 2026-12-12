@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildReportView, replaySteps, type CheckRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
+import { buildReportView, readReplay, replaySteps, replayView, type CheckRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
 
 const report: ReportRecord = {
   audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], gaps: [],
@@ -26,15 +26,24 @@ describe('buildReportView', () => {
   });
   it('places established results and model results with gaps in their own sections, with their obligation statements', () => {
     const view = buildReportView(report, { obligations, findings: [], gaps: [] });
-    expect(view.established).toEqual([{ obligation: 'o1@1', statement: 'Dequeue returns the oldest entry.', fresh: true, limits: '' }]);
-    expect(view.modelGaps).toEqual([{ obligation: 'o2@1', statement: 'The model keeps arrival order.', fresh: false, limits: 'model only' }]);
+    expect(view.established).toEqual([{ obligation: 'o1@1', statement: 'Dequeue returns the oldest entry.', fresh: true, limits: '', replay: [] }]);
+    expect(view.modelGaps).toEqual([{ obligation: 'o2@1', statement: 'The model keeps arrival order.', fresh: false, limits: 'model only', replay: [] }]);
+  });
+  it('gives each result the run digests that replay it', () => {
+    const replayed = { ...report, results: report.results.map(row => row.obligation === 'o1@1' ? { ...row, replay: ['a'.repeat(64)] } : row) };
+    expect(buildReportView(replayed, { obligations, findings: [], gaps: [] }).established[0].replay).toEqual(['a'.repeat(64)]);
   });
   it('labels each gap and marks it out of date when its result is not fresh', () => {
-    const gaps: GapRecord[] = [{ ref: 'o3@1', label: 'unattempted', reason: 'Not reached in this audit.' }, { ref: 'c9', label: 'inconclusive', reason: 'Unclear.' }];
+    const gaps = [{ digest: 'd1', ref: 'o3@1', label: 'unattempted', reason: 'Not reached in this audit.' }, { digest: 'd2', ref: 'c9', label: 'inconclusive', reason: 'Unclear.' }] as (GapRecord & { digest: string })[];
     expect(buildReportView(report, { obligations, findings: [], gaps }).gaps).toEqual([
-      { ref: 'o3@1', label: 'unattempted', reason: 'Not reached in this audit.', outOfDate: true },
-      { ref: 'c9', label: 'inconclusive', reason: 'Unclear.', outOfDate: false },
+      { digest: 'd1', ref: 'o3@1', label: 'unattempted', reason: 'Not reached in this audit.', outOfDate: true },
+      { digest: 'd2', ref: 'c9', label: 'inconclusive', reason: 'Unclear.', outOfDate: false },
     ]);
+  });
+  it('keeps two gaps on the same reference apart by their digests', () => {
+    const gaps = [{ digest: 'd1', ref: 'c9', label: 'inconclusive', reason: 'First.' }, { digest: 'd2', ref: 'c9', label: 'inconclusive', reason: 'Second.' }] as (GapRecord & { digest: string })[];
+    const view = buildReportView(report, { obligations, findings: [], gaps });
+    expect(new Set(view.gaps.map(gap => gap.digest)).size).toBe(2);
   });
   it('keeps a reference as its text when its obligation record is not in the data', () => {
     expect(buildReportView(report, { obligations: {}, findings: [], gaps: [] }).established[0].statement).toBe('o1@1');
@@ -45,23 +54,62 @@ describe('replaySteps', () => {
   const check: CheckRecord = {
     id: 'k1', kind: 'trace',
     body: { steps: [
-      { op: 'construct', id: 's1', expect: { observation: 'e1', outcome: { kind: 'returns', value: null } } },
-      { op: 'call', id: 's2', expect: { observation: 'e2', outcome: { kind: 'returns', value: 'a' } } },
-      { op: 'call', id: 's3', expect: { observation: 'e3', outcome: { kind: 'returns', value: 'c' } } },
+      { op: 'construct', id: 's1', expect: { observation: 'e1', obligations: ['o1@1'], outcome: { kind: 'returns', value: null } } },
+      { op: 'call', id: 's2', expect: { observation: 'e2', obligations: ['o1@1', 'o2@1'], outcome: { kind: 'returns', value: 'a' } } },
+      { op: 'call', id: 's3', expect: { observation: 'e3', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'c' } } },
     ] },
   };
+  const run: RunRecord = {
+    check: 'k', outcome: 'failed', unattempted: ['s3'], proof: null,
+    observations: [
+      { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
+      { step: 's2', observation: 'e2', observed: { kind: 'raises', exception: 'IndexError' }, matched: false },
+    ],
+  };
   it('pairs each expected outcome with what the run observed, and marks the step that does not match', () => {
-    const run: RunRecord = {
-      check: 'k', outcome: 'failed', unattempted: ['s3'],
-      observations: [
-        { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
-        { step: 's2', observation: 'e2', observed: { kind: 'raises', exception: 'IndexError' }, matched: false },
-      ],
-    };
     expect(replaySteps(check, run)).toEqual([
-      { step: 's1', expected: 'Returns null', observed: 'Returns null', matched: true },
-      { step: 's2', expected: 'Returns "a"', observed: 'Raises IndexError', matched: false },
-      { step: 's3', expected: 'Returns "c"', observed: null, matched: null },
+      { step: 's1', observation: 'e1', obligations: ['o1@1'], expected: 'Returns null', observed: 'Returns null', matched: true },
+      { step: 's2', observation: 'e2', obligations: ['o1@1', 'o2@1'], expected: 'Returns "a"', observed: 'Raises IndexError', matched: false },
+      { step: 's3', observation: 'e3', obligations: ['o1@1'], expected: 'Returns "c"', observed: null, matched: null },
     ]);
+  });
+  it('gives one trace different obligations for different steps', () => {
+    expect(replaySteps(check, run).map(step => step.obligations)).toEqual([['o1@1'], ['o1@1', 'o2@1'], ['o1@1']]);
+  });
+});
+
+describe('replayView', () => {
+  const check: CheckRecord = { id: 'k1', kind: 'trace', body: { steps: [{ op: 'construct', id: 's1', expect: { observation: 'e1', obligations: ['o1@1'], outcome: { kind: 'returns', value: null } } }] } };
+  const run: RunRecord = { check: 'k', outcome: 'passed', unattempted: [], proof: null, observations: [{ step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true }] };
+  it('shows a trace run as its steps', () => {
+    expect(replayView(run, check)).toEqual({ kind: 'steps', outcome: 'passed', steps: [{ step: 's1', observation: 'e1', obligations: ['o1@1'], expected: 'Returns null', observed: 'Returns null', matched: true }] });
+  });
+  it('shows a proof run by its status, with no steps', () => {
+    const proof: RunRecord = { ...run, check: 'z', observations: [], proof: { status: 'refuted', detail: 'A counterexample.' }, outcome: 'failed' };
+    expect(replayView(proof, undefined)).toEqual({ kind: 'proof', outcome: 'failed', status: 'refuted' });
+  });
+  it('is a gap when the run cannot be read, and when the check of a trace run cannot be read', () => {
+    expect(replayView(undefined, undefined)).toEqual({ kind: 'gap', reason: 'The run could not be read.' });
+    expect(replayView(run, undefined)).toEqual({ kind: 'gap', reason: 'The check this run replays could not be read.' });
+  });
+});
+
+describe('readReplay', () => {
+  const check: CheckRecord = { id: 'k1', kind: 'trace', body: { steps: [{ op: 'construct', id: 's1', expect: { observation: 'e1', obligations: ['o1@1'], outcome: { kind: 'returns', value: null } } }] } };
+  const run: RunRecord = { check: 'check', outcome: 'passed', unattempted: [], proof: null, observations: [] };
+  const records: Record<string, unknown> = { run1: run, check, run2: { ...run, check: 'missing' }, run3: { ...run, check: 'check', proof: { status: 'validated', detail: '' }, outcome: 'passed' } };
+  // A record the audit does not hold reads as undefined; a failure other than a missing record rejects.
+  const read = async <T,>(digest: string): Promise<T | undefined> => {
+    if (digest === 'unauthorized') throw new Error('Unauthorized');
+    return records[digest] as T | undefined;
+  };
+  it('reads each run with its check, and keeps the other runs when one record is missing', async () => {
+    const views = await readReplay(['run1', 'absent', 'run2', 'run3'], read);
+    expect(views.map(view => view.kind)).toEqual(['steps', 'gap', 'gap', 'proof']);
+    expect(views[1]).toEqual({ kind: 'gap', reason: 'The run could not be read.' });
+    expect(views[2]).toEqual({ kind: 'gap', reason: 'The check this run replays could not be read.' });
+  });
+  it('rejects on a failure other than a missing record, so it is not shown as a gap', async () => {
+    await expect(readReplay(['run1', 'unauthorized'], read)).rejects.toThrow('Unauthorized');
   });
 });

@@ -1,11 +1,19 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { AuditDetail } from '@hypertrial/contracts';
-import { getRecord } from './api';
+import { getRecord, RequestError } from './api';
 import { statusSentence } from './audit-model';
 import DecisionDialog from './DecisionDialog';
-import { buildReportView, gapLabels, replaySteps, type BugLine, type CheckRecord, type FasRecord, type FindingRecord, type GapRecord, type ObligationRecord, type ReportRecord, type ResultLine, type RunRecord } from './report-model';
+import { buildReportView, gapLabels, proofLabels, readReplay, type BugLine, type FasRecord, type FindingRecord, type GapRecord, type ObligationRecord, type ReportRecord, type ResultLine, type RunRecord } from './report-model';
 import { ErrorNotice } from './ui';
+
+// A record the audit does not hold reads as undefined, which is missing material. Any other failure is an error and propagates.
+async function readRecord<T>(auditId: string, digest: string): Promise<T | undefined> {
+  return getRecord<T>(auditId, digest).catch(error => {
+    if (error instanceof RequestError && error.status === 404) return undefined;
+    throw error;
+  });
+}
 
 // The report and the records it names, read by digest from the audit's head. Obligations are keyed by their ID@version reference.
 async function loadReport(auditId: string, digest: string) {
@@ -14,20 +22,14 @@ async function loadReport(auditId: string, digest: string) {
   const [obligations, findings, gaps] = await Promise.all([
     Promise.all(fas.obligations.map(item => getRecord<ObligationRecord>(auditId, item))),
     Promise.all(report.findings.map(item => getRecord<FindingRecord>(auditId, item))),
-    Promise.all(report.gaps.map(item => getRecord<GapRecord>(auditId, item))),
+    Promise.all(report.gaps.map(async item => ({ digest: item, ...await getRecord<GapRecord>(auditId, item) }))),
   ]);
   const byRef = Object.fromEntries(obligations.map(item => [`${item.id}@${item.version}`, item.statement]));
   return buildReportView(report, { obligations: byRef, findings, gaps });
 }
 
-// The runs a bug rests on, each with its check: the steps the check expects and what the run observed for them. Loaded only on Replay.
-async function loadReplay(auditId: string, runs: string[]) {
-  return Promise.all(runs.map(async digest => {
-    const run = await getRecord<RunRecord>(auditId, digest);
-    const check = await getRecord<CheckRecord>(auditId, run.check);
-    return { run, steps: replaySteps(check, run) };
-  }));
-}
+// The runs a finding or result rests on, each with its check: the steps the check expects and what the run observed for them. Loaded only on Replay.
+const loadReplay = (auditId: string, runs: string[]) => readReplay(runs, <T,>(digest: string) => readRecord<T>(auditId, digest));
 
 const outcomeLabels: Record<RunRecord['outcome'], string> = { passed: 'Passed', failed: 'Failed', error: 'Error', stopped: 'Stopped' };
 
@@ -55,12 +57,12 @@ export default function ReportView({ audit, projectId, published }: { audit: Aud
       {view.bugs.length === 0 && <p className="claim-meta">None.</p>}
       {view.bugs.map(bug => <BugItem key={bug.id} auditId={audit.id} bug={bug}/>)}
       <h3>Established Results</h3>
-      <ResultList rows={view.established}/>
+      <ResultList auditId={audit.id} rows={view.established}/>
       <h3>Model Results with Gaps</h3>
-      <ResultList rows={view.modelGaps}/>
+      <ResultList auditId={audit.id} rows={view.modelGaps}/>
       <h3>Gaps</h3>
       {view.gaps.length === 0 && <p className="claim-meta">None.</p>}
-      <ul className="report-list">{view.gaps.map(gap => <li key={gap.ref}>
+      <ul className="report-list">{view.gaps.map(gap => <li key={gap.digest}>
         <p><span className="gap-label">{gapLabels[gap.label]}</span> <code>{gap.ref}</code></p>
         <p>{gap.reason}</p>
         {gap.outOfDate && <span className="out-of-date">Out of date</span>}
@@ -74,39 +76,58 @@ export default function ReportView({ audit, projectId, published }: { audit: Aud
   </section>;
 }
 
-function ResultList({ rows }: { rows: ResultLine[] }) {
+function ResultList({ auditId, rows }: { auditId: string; rows: ResultLine[] }) {
   if (rows.length === 0) return <p className="claim-meta">None.</p>;
   return <ul className="report-list">{rows.map(row => <li key={row.obligation}>
-    <p>{row.statement}</p>
+    <p>{row.statement} <code>{row.obligation}</code></p>
     {row.limits && <small className="claim-meta">Limits: {row.limits}</small>}
     {!row.fresh && <span className="out-of-date">Out of date</span>}
+    <ReplayControl auditId={auditId} name={row.obligation} runs={row.replay}/>
   </li>)}</ul>;
 }
 
 function BugItem({ auditId, bug }: { auditId: string; bug: BugLine }) {
-  const [open, setOpen] = useState(false);
   return <article className="report-item">
     <p><strong>{bug.obligation}</strong></p>
     <p>{bug.finding}</p>
-    <button className="button secondary" aria-expanded={open} onClick={() => setOpen(!open)}>Replay</button>
-    {open && <Replay auditId={auditId} runs={bug.runs}/>}
+    <ReplayControl auditId={auditId} name={bug.obligation} runs={bug.runs}/>
   </article>;
 }
 
-function Replay({ auditId, runs }: { auditId: string; runs: string[] }) {
+// Replay opens the runs a finding or result rests on. A finding or result with no runs has missing material: a gap, in words.
+function ReplayControl({ auditId, name, runs }: { auditId: string; name: string; runs: string[] }) {
+  const [open, setOpen] = useState(false);
+  const panel = useId();
+  if (runs.length === 0) return <p className="claim-meta"><span className="gap-label">Gap</span> No replay runs are recorded.</p>;
+  return <>
+    <button className="button secondary" aria-expanded={open} aria-controls={open ? panel : undefined} onClick={() => setOpen(!open)}>Replay</button>
+    {open && <div id={panel}><Replay auditId={auditId} name={name} runs={runs}/></div>}
+  </>;
+}
+
+function Replay({ auditId, name, runs }: { auditId: string; name: string; runs: string[] }) {
   const replay = useQuery({ queryKey: ['replay', auditId, runs.join(',')], queryFn: () => loadReplay(auditId, runs) });
   if (replay.error) return <ErrorNotice error={replay.error}/>;
   if (!replay.data) return <p className="claim-meta" role="status">Loading the replay…</p>;
-  return <div className="replay">{replay.data.map(({ run, steps }, index) => <div key={index}>
-    <p className="claim-meta">Run {index + 1}: {outcomeLabels[run.outcome]}</p>
-    {steps.length === 0 && <p className="claim-meta">This run has no trace steps to replay.</p>}
-    {steps.length > 0 && <table className="replay-table">
-      <thead><tr><th>Step</th><th>Expected</th><th>Observed</th></tr></thead>
-      <tbody>{steps.map(step => <tr key={step.step} className={step.matched === false ? 'mismatch' : undefined}>
-        <td><code>{step.step}</code></td>
-        <td>{step.expected}</td>
-        <td>{step.observed ?? 'Not reached'}{step.matched === false && <span className="mismatch-mark"> · Does not match</span>}</td>
-      </tr>)}</tbody>
-    </table>}
+  return <div className="replay">{replay.data.map((view, index) => <div key={index}>
+    {view.kind === 'gap' && <p className="claim-meta"><span className="gap-label">Gap</span> {view.reason}</p>}
+    {view.kind === 'proof' && <>
+      <p className="claim-meta">Run {index + 1}: {outcomeLabels[view.outcome]}</p>
+      <p className="claim-meta">This run is a proof. Its status is {proofLabels[view.status]}.</p>
+    </>}
+    {view.kind === 'steps' && <>
+      <p className="claim-meta">Run {index + 1}: {outcomeLabels[view.outcome]}</p>
+      {view.steps.length === 0 && <p className="claim-meta">This run has no trace steps to replay.</p>}
+      {view.steps.length > 0 && <table className="replay-table" aria-label={`${name}, run ${index + 1}`}>
+        <thead><tr><th>Step</th><th>Observation</th><th>Obligations</th><th>Expected</th><th>Observed</th></tr></thead>
+        <tbody>{view.steps.map(step => <tr key={step.step} className={step.matched === false ? 'mismatch' : undefined}>
+          <td><code>{step.step}</code></td>
+          <td><code>{step.observation}</code></td>
+          <td><code>{step.obligations.join(', ')}</code></td>
+          <td>{step.expected}</td>
+          <td>{step.observed ?? 'Not reached'}{step.matched === false && <span className="mismatch-mark"> · Does not match</span>}</td>
+        </tr>)}</tbody>
+      </table>}
+    </>}
   </div>)}</div>;
 }

@@ -25,7 +25,7 @@ from .agents import Source
 from .cas import Wire, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
-from .ledger import Ledger, expecting_steps, passes, ref_of, unmatched, validated
+from .ledger import RERUN, Ledger, expecting_steps, passes, ref_of, unmatched, validated
 from .records import (
     CONFIRMING,
     CORROBORATING,
@@ -1141,10 +1141,66 @@ def _finished(ctx: Context, obligations: Sequence[str]) -> Status:
     return Status.AWAITING_REVIEW
 
 
+def _settle(
+    ctx: Context,
+    runner: Runner,
+    image: str,
+    pending: Sequence[tuple[str, Obligation]],
+    fas: FasVersion,
+    stored: list[tuple[str, Check]],
+    rerunning: set[str],
+) -> Status:
+    """Run the stored checks, then find and corroborate each pending obligation the runs test, and apply the gap rule.
+    A propose round and a rerun round both end here. An obligation a check still due a rerun tests waits for that rerun,
+    except the checks this round reruns, which the gap rule judges now."""
+    round_runs: list[tuple[str, RunRecord, Check]] = []
+    for check_digest, check in stored:
+        fields = _execute(ctx, runner, check, image)
+        run = _run_record(ctx, check_digest, check, fields)
+        round_runs.append((ctx.put(run), run, check))
+
+    ledger = Ledger(ctx)
+    for digest, obligation in pending:
+        ref = ref_of(obligation)
+        fresh = [entry for entry in round_runs if ref in entry[2].obligations]
+        if not fresh or ledger.corroborated(digest, ref):
+            continue
+        _finding(ctx, runner, image, ledger, digest, obligation, fresh)
+    # An obligation that rounds have tried without settling stays open until the attempt limit, then gets its gap.
+    ledger = Ledger(ctx)
+    for digest, obligation in pending:
+        ref = ref_of(obligation)
+        tries = ledger.tried(digest, ref)
+        if ledger.settled(digest, ref) or len(tries) < UNQUALIFIED_LIMIT:
+            continue
+        if any(check_digest not in rerunning for check_digest, _ in ledger.due_reruns(digest)):
+            continue
+        runs = ledger.runs_of(digest, ref)
+        # A run that reached the obligation without settling it is inconclusive; one that stopped short left it unattempted.
+        reached = any(_reached(run, check, ref) for _, run, check in runs)
+        limits = list(dict.fromkeys(limit for _, run, _ in runs for limit in run.limits))
+        if ledger.findings(digest, ref):
+            why = "its findings were not corroborated"
+        elif reached:
+            why = "no finding was made"
+        else:
+            why = "no run reached it"
+        _gap(
+            ctx,
+            digest,
+            ref,
+            GapLabel.INCONCLUSIVE if reached else GapLabel.UNATTEMPTED,
+            f"No run settled {ref} in {len(tries)} rounds: {why}"
+            + (f" ({'; '.join(limits)})" if limits else ""),
+        )
+    return _finished(ctx, fas.obligations)
+
+
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
-    open obligations. A round ends in another round, a returned FAS or CAS issue, or the draft report. The checkers a
-    proof needs are probed before the round is used, so a missing one holds without spending a round."""
+    open obligations. A round in which a check's run errored repeats that check once and proposes nothing. A round
+    ends in another round, a returned FAS or CAS issue, or the draft report. The checkers a proof needs are probed before
+    the round is used, so a missing one holds without spending a round."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         return Hold("There are no qualified obligations to verify")
@@ -1166,6 +1222,21 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         missing = _checker_missing(runner, {CheckKind.Z3, CheckKind.LEAN})
         if missing is not None:
             return Hold(missing, HoldAction.OPEN_SETTINGS)
+    rerun = {
+        check_digest: check
+        for digest, _ in pending
+        for check_digest, check in ledger.due_reruns(digest)
+    }
+    if rerun:
+        missing = _checker_missing(runner, {check.kind for check in rerun.values()})
+        if missing is not None:
+            return Hold(missing, HoldAction.OPEN_SETTINGS)
+        ctx.use_round()
+        status = _settle(ctx, runner, image, pending, fas, list(rerun.items()), set(rerun))
+        # Journaled last: a stop before this leaves the checks due, so the round is repeated.
+        for check_digest in rerun:
+            ctx.event(RERUN, check_digest)
+        return status
     packages = _packages(_inventory(ctx))
     notes = _notes(ledger, batch)
     ctx.use_round()
@@ -1302,42 +1373,4 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         )
         return _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
 
-    round_runs: list[tuple[str, RunRecord, Check]] = []
-    for check_digest, check in stored:
-        fields = _execute(ctx, runner, check, image)
-        run = _run_record(ctx, check_digest, check, fields)
-        round_runs.append((ctx.put(run), run, check))
-
-    ledger = Ledger(ctx)
-    for digest, obligation in pending:
-        ref = ref_of(obligation)
-        fresh = [entry for entry in round_runs if ref in entry[2].obligations]
-        if not fresh or ledger.corroborated(digest, ref):
-            continue
-        _finding(ctx, runner, image, ledger, digest, obligation, fresh)
-    # An obligation that rounds have tried without settling stays open until the attempt limit, then gets its gap.
-    ledger = Ledger(ctx)
-    for digest, obligation in pending:
-        ref = ref_of(obligation)
-        tries = ledger.tried(digest, ref)
-        if ledger.settled(digest, ref) or len(tries) < UNQUALIFIED_LIMIT:
-            continue
-        runs = ledger.runs_of(digest, ref)
-        # A run that reached the obligation without settling it is inconclusive; one that stopped short left it unattempted.
-        reached = any(_reached(run, check, ref) for _, run, check in runs)
-        limits = list(dict.fromkeys(limit for _, run, _ in runs for limit in run.limits))
-        if ledger.findings(digest, ref):
-            why = "its findings were not corroborated"
-        elif reached:
-            why = "no finding was made"
-        else:
-            why = "no run reached it"
-        _gap(
-            ctx,
-            digest,
-            ref,
-            GapLabel.INCONCLUSIVE if reached else GapLabel.UNATTEMPTED,
-            f"No run settled {ref} in {len(tries)} rounds: {why}"
-            + (f" ({'; '.join(limits)})" if limits else ""),
-        )
-    return _finished(ctx, fas.obligations)
+    return _settle(ctx, runner, image, pending, fas, stored, set())
