@@ -1476,3 +1476,105 @@ def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_p
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert "step mk: obligations:" in backend.tasks("checks.propose")[1].prompt
+
+
+def _verdicts(*rows):
+    """A qualify answer: one verdict per check, each with its obligations; the rows override the defaults."""
+    defaults = {"verdict": "qualified", "notes": "", "obligations": []}
+    return {
+        "verdicts": [{**defaults, **row} for row in rows],
+        "issues": [],
+    }
+
+
+def test_a_qualified_verdict_narrows_the_check_to_the_obligations_it_tests_soundly(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {
+                            "id": "queue-trace",
+                            "obligations": [REJECTS, "queue.untagged@1"],
+                            "notes": "backlog is not tested here",
+                        },
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    trace = next(
+        check
+        for check in stored(store, Check)
+        if check.id == "queue-trace" and check.obligations == [REJECTS]
+    )
+    assert len(trace.depends) == 1
+    assert all(BACKLOG not in step.expect.obligations for step in trace.body.steps)
+    assert any(REJECTS in step.expect.obligations for step in trace.body.steps)
+    findings = _findings_of(store)
+    assert findings and not [finding for finding in findings if finding.obligation == BACKLOG]
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_qualified_verdict_with_no_obligations_keeps_every_tag(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {"id": "queue-trace"},
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    )
+                ],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    trace = next(check for check in stored(store, Check) if check.id == "queue-trace")
+    assert trace.obligations == [REJECTS, BACKLOG]
+
+
+def test_a_verdict_that_tests_no_tagged_obligation_is_a_revision_with_its_note_for_the_next_round(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {
+                            "id": "queue-trace",
+                            "obligations": ["queue.untagged@1"],
+                            "notes": "tests nothing here",
+                        },
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert "check queue-trace: tests nothing here" in backend.tasks("checks.propose")[1].prompt

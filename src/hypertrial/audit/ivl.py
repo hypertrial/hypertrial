@@ -260,7 +260,15 @@ QUALIFY_SCHEMA = _object(
     {
         "verdicts": _array(
             _object(
-                {"id": STRING, "verdict": _choice("qualified", "revise", "gap"), "notes": STRING}
+                {
+                    "id": STRING,
+                    "verdict": _choice("qualified", "revise", "gap"),
+                    "notes": STRING,
+                    "obligations": {
+                        **STRINGS,
+                        "description": "for qualified: the tagged obligation refs this check soundly tests; [] means all",
+                    },
+                }
             )
         ),
         "issues": {
@@ -389,6 +397,7 @@ class VerdictOut(Wire):
     id: str
     verdict: Literal["qualified", "revise", "gap"]
     notes: str = ""
+    obligations: list[str] = []
 
 
 class IssueOut(Wire):
@@ -752,6 +761,30 @@ def _check(
         )
     except ValueError as exc:  # a pydantic error is a ValueError too
         return f"check {row.id} was refused: {reason(exc)}"
+
+
+def _narrowed(check: Check, sound: list[str]) -> Check:
+    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those, and a step that
+    tests none of them is setup for the whole set. Raises ValueError when the narrowed check is not valid."""
+    depends = [
+        digest for ref, digest in zip(check.obligations, check.depends, strict=True) if ref in sound
+    ]
+    body = check.body
+    if isinstance(body, TraceBody):
+        data = body.model_dump(mode="json")
+        for step, dumped in zip(body.steps, data["steps"], strict=True):
+            refs = [ref for ref in step.expect.obligations if ref in sound]
+            dumped["expect"]["obligations"] = refs or sound
+        body = TraceBody.model_validate(data)
+    return Check(
+        id=check.id,
+        kind=check.kind,
+        obligations=sound,
+        body=body,
+        controls=check.controls,
+        coverage=check.coverage,
+        depends=depends,
+    )
 
 
 def _gap(ctx: Context, digest: str, ref: str, label: GapLabel, text: str) -> None:
@@ -1187,7 +1220,27 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         elif row.verdict == "revise":
             notes_out.append(f"check {check.id}: {row.notes or 'revise it'}")
         else:
-            qualified_check = check.model_copy(
+            sound = [
+                ref for ref in check.obligations if not row.obligations or ref in row.obligations
+            ]
+            if not sound:
+                notes_out.append(
+                    f"check {check.id}: {row.notes or 'it tests none of its obligations soundly'}"
+                )
+                continue
+            for ref in check.obligations:
+                if ref not in sound:
+                    notes_out.append(
+                        f"check {check.id} does not soundly test {ref}: {row.notes or 'not tested'}"
+                    )
+            try:
+                qualified_check = (
+                    check if len(sound) == len(check.obligations) else _narrowed(check, sound)
+                )
+            except ValueError as exc:
+                notes_out.append(f"check {check.id}: {reason(exc)}")
+                continue
+            qualified_check = qualified_check.model_copy(
                 update={
                     "qualification": Qualification(status=QualStatus.QUALIFIED, notes=row.notes)
                 }
