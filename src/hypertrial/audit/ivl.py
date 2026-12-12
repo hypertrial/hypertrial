@@ -701,6 +701,13 @@ def _body(row: CheckOut) -> TraceBody | ProofBody:
     out = BodyOut.model_validate(row.body)
     other = PROOF_FIELDS if row.kind == "trace" else TRACE_FIELDS
     stray = [name for name in other if getattr(out, name) not in ("", [])]
+    if (
+        row.kind != "trace"
+    ):  # the empty object is what a proof body sends when it has no initial state
+        if out.initial_state not in ("", "{}"):
+            stray.append("initial_state")
+        if ControlsOut.model_validate(row.controls) != ControlsOut():
+            stray.append("controls")
     if stray:
         raise ValueError(f"a {row.kind} check does not take {', '.join(stray)}")
     return _trace_body(out) if row.kind == "trace" else _proof_body(out)

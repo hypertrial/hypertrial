@@ -1419,6 +1419,17 @@ def test_a_trace_check_that_names_a_proof_field_is_refused():
         )
 
 
+def test_a_z3_check_that_sends_an_initial_state_is_refused():
+    check = {**Z3, "body": {**Z3["body"], "initial_state": '{"count": 1}'}}
+    with pytest.raises(ValueError, match="does not take initial_state"):
+        ivl._body(ivl.CheckOut.model_validate(check))
+
+
+def test_a_z3_check_that_sends_controls_is_refused():
+    with pytest.raises(ValueError, match="does not take controls"):
+        ivl._body(ivl.CheckOut.model_validate({**Z3, "controls": WORKED["controls"]}))
+
+
 def test_initial_state_must_be_a_json_object():
     with pytest.raises(ValueError):
         ivl._trace_body(ivl.BodyOut.model_validate({**WORKED["body"], "initial_state": "[1]"}))
