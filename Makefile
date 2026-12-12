@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help duke duke-stop setup build lint typecheck test check hosted-ci ci clean
+.PHONY: help duke dev duke-stop setup build lint typecheck test check hosted-ci ci clean
 
 help:
 	@echo 'Hypertrial make targets. Run from the repository root; each target wraps a native command.'
@@ -7,6 +7,7 @@ help:
 	@echo ''
 	@echo '  duke        Start Duke (if it is not running) and open it in your browser, signed in. Installs Hypertrial and Duke dependencies first.'
 	@echo '              DUKE_ROOT=<dir> uses another private data folder (default duke/.dev); PORT=<n> sets a new folder'"'"'s port (default 4310).'
+	@echo '  dev         Same as duke.'
 	@echo '  duke-stop   Stop that Duke.'
 	@echo '  setup       uv sync --locked: creates or updates .venv (idempotent). Needs uv.'
 	@echo '  build       uv build --no-sources: writes an sdist and wheel to dist/.'
@@ -25,6 +26,8 @@ setup:
 
 duke: setup
 	$(MAKE) -C duke open DUKE_ROOT='$(if $(DUKE_ROOT),$(abspath $(DUKE_ROOT)))' PORT='$(PORT)'
+
+dev: duke
 
 duke-stop:
 	$(MAKE) -C duke setup stop DUKE_ROOT='$(if $(DUKE_ROOT),$(abspath $(DUKE_ROOT)))'
