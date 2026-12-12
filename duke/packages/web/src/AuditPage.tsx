@@ -35,6 +35,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
   // A specification edited by a person leaves the audit drafting, with nothing running; it is checked again from its review.
   const editing = isEditedSpecification(audit, cas.data);
   const specification = audit.status === 'awaiting_cas_approval' || editing;
+  // A proposed change from chat is offered only where the specification can be edited: its approval, an edited draft, or a hold's Edit Specification.
   return <div className="project-console">
     <header className="console-header">
       {back}
@@ -50,7 +51,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
       {specification && cas.data && <CasReview audit={audit} cas={cas.data} projectId={project.id} editable/>}
       {specification && !cas.data && <ErrorNotice error={cas.error}/>}
       {(audit.status === 'awaiting_review' || audit.status === 'published') && <ReportView audit={audit} projectId={project.id} published={audit.status === 'published'}/>}
-      {(specification || audit.status === 'awaiting_review' || audit.status === 'published') && <AuditChat audit={audit} projectId={project.id}/>}
+      {(specification || audit.status === 'held' || audit.status === 'awaiting_review' || audit.status === 'published') && <AuditChat audit={audit} projectId={project.id} editable={specification || (audit.status === 'held' && audit.holdAction === 'edit_specification')}/>}
     </div>
   </div>;
 }

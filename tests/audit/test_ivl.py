@@ -13,7 +13,7 @@ from builders import fas as make_fas
 from helpers import commit, git
 
 from hypertrial.audit import engine, human, ivl, trace_harness
-from hypertrial.audit.agents import FakeBackend
+from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
 from hypertrial.audit.ledger import Ledger
 from hypertrial.audit.records import (
@@ -420,14 +420,23 @@ def trace_run(revision, check, defects, stop):
 
 class FakeRunner:
     """The trusted runner's seam. `defects` seeds the silent drop; `stops` ends a trace's replay early; `flaky` shows the
-    defects only on its first run, so a reproduction does not match; `missing` names images that are not built; `errors` names traces whose harness run is an error with no observations."""
+    defects only on its first run, so a reproduction does not match; `missing` names images that are not built; `errors` names traces whose harness run is an error with no observations; `errors_once` names traces whose first run is such an error."""
 
     def __init__(
-        self, *, defects=None, stops=None, missing=(), flaky=False, z3="validated", errors=()
+        self,
+        *,
+        defects=None,
+        stops=None,
+        missing=(),
+        flaky=False,
+        z3="validated",
+        errors=(),
+        errors_once=(),
     ):
         self.defects = dict(defects or {})
         self.stops = dict(stops or {})
         self.errors = set(errors)
+        self.errors_once = set(errors_once)
         self.missing = set(missing)
         self.flaky = flaky
         self.z3_status = z3
@@ -450,7 +459,8 @@ class FakeRunner:
         defects = {} if self.flaky and self.trace_runs else self.defects
         self.trace_runs.append(check.id)
         run = trace_run(revision, check, defects, self.stops.get(check.id))
-        if check.id in self.errors:
+        first_run_errors = check.id in self.errors_once and self.trace_runs.count(check.id) == 1
+        if check.id in self.errors or first_run_errors:
             run = {
                 **run,
                 "observations": [],
@@ -1486,6 +1496,158 @@ def test_a_contradiction_that_cites_an_errored_run_is_rejected_by_the_engine(rep
     (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
     assert finding.state is FindingState.REJECTED
     assert "errored" in finding.critiques[0].notes
+
+
+def test_a_check_whose_run_errored_is_run_again_next_round_without_proposing_checks(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+    fake = FakeRunner(defects={"d": DROPPED}, errors_once={"queue-trace"})
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert len(backend.tasks("checks.propose")) == 1
+    # The errored run, its rerun that settles the obligations, and the reproduction of the bug.
+    assert fake.trace_runs.count("queue-trace") == 3
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+    assert not gaps_of(store)
+
+
+def test_a_check_whose_rerun_errors_too_is_not_run_a_third_time_and_the_loop_proposes_again(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    retry = {**WORKED, "id": "queue-trace-retry"}
+    backend = Answering(script(**{"checks.propose": [worked_round(), proposal(retry)]}))
+    fake = FakeRunner(defects={"d": DROPPED}, errors={"queue-trace"})
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    # The errored run and its one rerun; the rerun's record has the same digest, so only the event bounds it.
+    assert fake.trace_runs.count("queue-trace") == 2
+    assert len(backend.tasks("checks.propose")) == 2
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_stop_inside_a_rerun_round_repeats_the_rerun_on_resume(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner(defects={"d": DROPPED}, errors_once={"queue-trace"})
+    stop = {"pending": True}
+
+    def findings(material):
+        # The first finding of the rerun round stops after the rerun has run and been stored.
+        if stop["pending"] and fake.trace_runs.count("queue-trace") == 2:
+            stop["pending"] = False
+            raise AgentStop("stopped mid-round")
+        return finding_for(material)
+
+    backend = Answering(script(**{"findings.propose": findings}))
+    held = drive(store, backend, fake)
+    assert held.status is AuditStatus.HELD and held.hold_reason == "stopped mid-round"
+
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert len(backend.tasks("checks.propose")) == 1
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+    assert not gaps_of(store)
+
+
+def test_a_gap_waits_for_the_rerun_of_a_check_proposed_in_the_round_before(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    retry = {**WORKED, "id": "queue-trace-retry"}
+    fake = FakeRunner(errors_once={"queue-trace-retry"})
+
+    def findings(material):
+        # REJECTS and BACKLOG stay open until the retry has run twice: no round settles them before the rerun.
+        ref = material["artifact"]["obligation"]["ref"]
+        if ref in (REJECTS, BACKLOG) and fake.trace_runs.count("queue-trace-retry") < 2:
+            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
+        return finding_for(material)
+
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, Z3), proposal(retry)],
+                "findings.propose": findings,
+            }
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert len(backend.tasks("checks.propose")) == 2
+    assert fake.trace_runs.count("queue-trace-retry") == 2
+    assert rows(store)[REJECTS].result is ResultKind.ESTABLISHED
+    assert not gaps_of(store)
+
+
+def test_a_rerun_that_errors_again_gaps_the_obligation_in_the_rerun_round(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    retry = {**WORKED, "id": "queue-trace-retry"}
+    fake = FakeRunner(errors={"queue-trace-retry"})
+
+    def findings(material):
+        ref = material["artifact"]["obligation"]["ref"]
+        if ref in (REJECTS, BACKLOG):
+            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
+        return finding_for(material)
+
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, Z3), proposal(retry)],
+                "findings.propose": findings,
+            }
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert len(backend.tasks("checks.propose")) == 2
+    assert fake.trace_runs.count("queue-trace-retry") == 2
+    assert {gap.ref for gap in gaps_of(store)} == {REJECTS, BACKLOG}
+
+
+EXPECTED_CALLS = [
+    "cas.draft",
+    "cas.qualify",
+    "fas.derive",
+    "fas.qualify",
+    "checks.propose",
+    "checks.qualify",
+    "findings.propose",
+    "findings.corroborate",
+    "findings.corroborate",
+    "findings.propose",
+    "findings.confirm",
+    "findings.confirm",
+    "findings.propose",
+    "findings.confirm",
+    "findings.confirm",
+]
+
+
+def test_an_audit_with_no_errored_run_makes_the_same_calls_as_before(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+    fake = FakeRunner(defects={"d": DROPPED})
+
+    drive(store, backend, fake)
+
+    assert [call.task for call in backend.calls] == EXPECTED_CALLS
+    assert fake.trace_runs == ["queue-trace", "bound-trace", "queue-trace"]
 
 
 def test_a_row_names_the_coverage_of_every_check_it_replays_whatever_the_citation_order(

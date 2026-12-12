@@ -80,12 +80,22 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
     ],
     unattempted: ['s3'], limits: [], proof: null, depends: [digest('c')],
   });
+  // A passing run of the same check: the established result without a bug replays it.
+  records.set(digest('g'), {
+    check: digest('c'), revision: head, image: 'python:3.12', tool: { package_version: '0.1.3', package_digest: digest('9') }, entry_point: 'Queue', outcome: 'passed',
+    observations: [
+      { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
+      { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'a' }, matched: true },
+      { step: 's3', observation: 'e3', observed: { kind: 'returns', value: 'c' }, matched: true },
+    ],
+    unattempted: [], limits: [], proof: null, depends: [digest('c')],
+  });
   records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: [digest('d')], reproduction: digest('d'), cited: [], critiques: [], depends: [digest('d')] });
   records.set(digest('f'), { ref: 'o2@1', label: 'unattempted', reason: 'No trace reaches this model yet.', depends: [] });
   records.set(reportDigest, {
     audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), summary: bug ? 'One supported bug was found: the second entry comes back last.' : 'No supported bugs were found: each result holds within its coverage.',
     results: [
-      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [digest('d')] },
+      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')] },
       { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', coverage: 'src/model.py', limits: 'Model only.', applicability: 'model', fresh: false, replay: [] },
     ],
     findings: bug ? [digest('e')] : [], gaps: [digest('f')], state: 'draft', frozen_digest: null,
