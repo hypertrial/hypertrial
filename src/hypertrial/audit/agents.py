@@ -129,9 +129,10 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
-        "JSON text, or kind 'raises' with exception as the class name: bare for a builtin (ValueError), module-qualified for a "
-        "package class (waiting_queue.QueueFull). A construct step that returns an object JSON cannot carry expects its repr "
-        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}. Every field '
+        "JSON text, or kind 'raises' with exception as the class name: bare for a builtin (ValueError), and for a package class "
+        "the dotted path of the module that defines it, which can be longer than the package re-export (a class defined in "
+        "pkg.module and re-exported by pkg is pkg.module.Class, as the harness reports it). A construct step that returns an object JSON cannot carry expects its repr "
+        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. Every field '
         'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
         'and method "", and a trace has no source. Every expect names at least one ref, each listed in the check\'s obligations, '
         "and every listed obligation is tested by a step, so a construct step names the refs of the obligations its trace "
