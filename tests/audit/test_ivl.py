@@ -27,6 +27,7 @@ from hypertrial.audit.records import (
     Gap,
     GapLabel,
     HoldAction,
+    InventoryKind,
     Observed,
     ProofBody,
     Proposal,
@@ -1410,6 +1411,24 @@ def test_json_text_decodes_into_the_values_the_trace_runs():
     assert first.args == ["A"]
     assert first.expect.outcome == Returns(value=None)
     assert body.initial_state == {}
+
+
+def test_a_root_level_module_is_a_package_a_trace_may_import():
+    items = [
+        ("waiting_queue.py", InventoryKind.CODE),
+        ("setup.py", InventoryKind.CODE),
+        ("conftest.py", InventoryKind.TEST),
+        ("bad-name.py", InventoryKind.CODE),
+        ("2fast.py", InventoryKind.CODE),
+        ("__init__.py", InventoryKind.CODE),
+        ("tests/test_queue.py", InventoryKind.TEST),
+        ("src/pkg/mod.py", InventoryKind.CODE),
+        ("util/__init__.py", InventoryKind.CODE),
+    ]
+    inventory = SimpleNamespace(
+        items=[SimpleNamespace(path=path, kind=kind) for path, kind in items]
+    )
+    assert ivl._packages(inventory) == {"waiting_queue", "pkg", "util"}
 
 
 def test_a_trace_check_that_names_a_proof_field_is_refused():

@@ -528,7 +528,8 @@ def _trivial(body: ProofBody) -> bool:
 
 
 def _packages(inventory: Inventory) -> set[str]:
-    """The top-level packages a trace may import: src/<name>/ packages, and <name>/ packages at the root."""
+    """The top-level packages a trace may import: src/<name>/ packages, <name>/ packages at the root, and <name>.py
+    modules at the root."""
     names: set[str] = set()
     for item in inventory.items:
         if item.kind is not InventoryKind.CODE:
@@ -538,6 +539,10 @@ def _packages(inventory: Inventory) -> set[str]:
             names.add(parts[1])
         elif len(parts) == 2 and parts[1] == "__init__.py":
             names.add(parts[0])
+        elif len(parts) == 1 and item.path not in ("setup.py", "conftest.py"):
+            stem = item.path.removesuffix(".py")
+            if stem != item.path and trace_harness._NAME.match(stem):
+                names.add(stem)
     return names
 
 
