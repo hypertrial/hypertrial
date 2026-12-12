@@ -104,7 +104,7 @@ Every record names the digests of the records it depends on. When an input chang
 
 ## Implementation decisions
 
-- Agents run on the Claude API with a key held in the macOS Keychain. The model is chosen per audit. Codex API and Codex login follow later.
+- Agents run on the Claude API with a key held in the macOS Keychain, or else with the `ant` sign-in profile (`ant auth login`), which the SDK refreshes itself. A Keychain key wins when both exist. The model is chosen per audit. Codex API and Codex login follow later.
 - A Discriminator receives only the artifact, the sources and its own instructions, never the Generator's reasoning. One Discriminator qualifies an artifact.
 - One audit runs at a time. State is persisted after every step and an interrupted audit can be resumed.
 - A new revision of an audited project starts from the last approved CAS, which is requalified and approved again. Earlier results are shown as stale.
@@ -121,7 +121,7 @@ Every record names the digests of the records it depends on. When an input chang
 
 ## Review, export, chat and re-audit
 
-- A held or stopped audit records a structured `holdAction`: `resume`, `raise_budget`, `edit_specification`, `new_audit` or `open_settings`. A limit raises the budget, a scope or prompt that is too large starts a new audit, an unqualified amendment or an empty CAS is edited, a missing runner, image or API key opens Settings, and a step failure or cancellation resumes.
+- A held or stopped audit records a structured `holdAction`: `resume`, `raise_budget`, `edit_specification`, `new_audit` or `open_settings`. A limit raises the budget, a scope or prompt that is too large starts a new audit, an unqualified amendment or an empty CAS is edited, a missing runner, image, or Claude sign-in or key opens Settings, and a step failure or cancellation resumes.
 - Review decisions are digest-bound and journaled. A review is refused when its digest is not the head report, the report is not a draft, a dependency is stale, or a run is in progress. Refusals of an expired, used or unknown token are `invalid_request`; a changed or stale version is `stale`.
 - Publishing freezes the reviewed draft as the published report and writes `report.html` (no scripts or external resources, all text escaped) and `report.json` (the report with its linked records inlined), both 0600, under the state folder's `reports/<audit id>/`.
 - Chat is one thread per audit. A reply is one Generator call, metered against the audit's budget and refused while a run is in progress or when the budget is used up. Its links must be stored digests, and proposed CAS edits are validated with the CAS edit rules and offered against the head. Chat never applies an edit.

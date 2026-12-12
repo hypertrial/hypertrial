@@ -22,7 +22,7 @@ function setup() {
   const receipts = new Map<string, unknown>();
   const call = vi.spyOn(server.service.bridge, 'call').mockImplementation(async (method: string, params: Record<string, unknown> = {}) => {
     if (method === 'initialize') return { protocol: 3, instanceId: 'test', core: pin };
-    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude API key: add one in Settings', models: [] }, lean, z3 };
+    if (method === 'system.status') return { core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude sign-in or API key: run ant auth login, or add an API key in Settings', models: [] }, lean, z3 };
     if (method === 'runner.start' || method === 'runner.image.build') return { operationId: params.operationId };
     if (method === 'operation.get') return receipts.get(String(params.operationId)) ?? { operationId: params.operationId, kind: 'runner.start', status: 'completed', result: runner };
     if (method === 'settings.setApiKey') return { set: true, last4: 'ab12' };

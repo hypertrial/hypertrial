@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 
 from hypertrial import agent_claude, keychain
-from hypertrial.agent_claude import MODELS, ClaudeAgent
+from hypertrial.agent_claude import MODELS, NO_KEY, ClaudeAgent
 from hypertrial.runtime import OUTPUT_LIMIT
 
 MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 128000
 KEY = "sk-ant-test-1234567890abcdef"
+SIGN_IN_TOKEN = "sk-ant-oat01-signed-in-1234567890abcdef"
 
 SCHEMA = {
     "type": "object",
@@ -208,6 +209,23 @@ def stored_key(fake_security):
 
 
 @pytest.fixture
+def sign_in(tmp_path):
+    """An `ant` sign-in profile in the test HOME. Its token has no client_id, so the SDK reads it without a refresh grant."""
+    root = tmp_path / "home" / ".config" / "anthropic"
+    (root / "configs").mkdir(parents=True)
+    (root / "credentials").mkdir()
+    (root / "configs" / "default.json").write_text(
+        json.dumps({"authentication": {"type": "user_oauth"}})
+    )
+    credentials = root / "credentials" / "default.json"
+    credentials.write_text(
+        json.dumps({"access_token": SIGN_IN_TOKEN, "expires_at": int(time.time()) + 3600})
+    )
+    credentials.chmod(0o600)
+    return SIGN_IN_TOKEN
+
+
+@pytest.fixture
 def fake_messages(monkeypatch):
     fake = FakeMessages()
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(fake))
@@ -326,7 +344,7 @@ def test_missing_key_fails_without_a_request(fake_messages):
     keychain.delete(keychain.ANTHROPIC)
     result = run()
     assert result["status"] == "failed"
-    assert result["error"] == "No Claude API key: add one in Settings"
+    assert result["error"] == NO_KEY
     assert "usage_unknown" not in result
     assert fake_messages.requests == []
 
@@ -335,8 +353,43 @@ def test_environment_key_is_not_a_substitute_for_the_keychain(fake_messages, mon
     keychain.delete(keychain.ANTHROPIC)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-should-not-leave-0123456789")
     result = run()
-    assert result["error"] == "No Claude API key: add one in Settings"
+    assert result["error"] == NO_KEY
     assert fake_messages.requests == []
+
+
+def test_a_keychain_key_wins_over_the_sign_in(fake_messages, sign_in):
+    fake_messages.reply(message_stream())
+    result = run()
+    assert result["status"] == "succeeded", result
+    headers = fake_messages.requests[0]["headers"]
+    assert headers["x-api-key"] == KEY
+    assert "authorization" not in headers
+
+
+def test_the_sign_in_is_used_when_there_is_no_key(fake_messages, sign_in):
+    keychain.delete(keychain.ANTHROPIC)
+    fake_messages.reply(message_stream())
+    result = run()
+    assert result["status"] == "succeeded", result
+    headers = fake_messages.requests[0]["headers"]
+    assert headers["authorization"] == f"Bearer {sign_in}"
+    assert "x-api-key" not in headers
+    assert sign_in not in json.dumps(result)
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+def test_environment_credentials_are_not_read_with_the_sign_in(
+    fake_messages, sign_in, monkeypatch, name
+):
+    keychain.delete(keychain.ANTHROPIC)
+    monkeypatch.setenv(name, "env-credential-should-not-leave-0123456789")
+    fake_messages.reply(message_stream())
+    result = run()
+    assert result["status"] == "succeeded", result
+    headers = fake_messages.requests[0]["headers"]
+    assert headers["authorization"] == f"Bearer {sign_in}"
+    assert "x-api-key" not in headers
+    assert not any("should-not-leave" in value for value in headers.values())
 
 
 def test_keychain_failure_fails_without_a_request(fake_messages, monkeypatch):
@@ -581,7 +634,31 @@ def test_status_is_not_ready_without_a_key():
     keychain.delete(keychain.ANTHROPIC)
     status = agent_claude.claude_status()
     assert status["ready"] is False
-    assert status["detail"] == "No Claude API key: add one in Settings"
+    assert status["detail"] == NO_KEY
+
+
+def test_status_is_ready_through_the_sign_in_without_a_key(monkeypatch, sign_in):
+    keychain.delete(keychain.ANTHROPIC)
+
+    def broken(*args, **kwargs):
+        raise AssertionError("the status check must not build a client")
+
+    monkeypatch.setattr(agent_claude.anthropic, "Anthropic", broken)
+    status = agent_claude.claude_status()
+    assert status["ready"] is True and status["detail"] == "Signed in with ant"
+    assert SIGN_IN_TOKEN not in json.dumps(status)
+
+
+def test_status_is_not_ready_when_the_selected_sign_in_is_missing(sign_in, monkeypatch):
+    keychain.delete(keychain.ANTHROPIC)
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "work")
+    status = agent_claude.claude_status()
+    assert status["ready"] is False and status["detail"] == NO_KEY
+
+
+def test_an_oauth_token_is_redacted_from_errors():
+    text = agent_claude._redact(f"refused {SIGN_IN_TOKEN}", None)
+    assert "oat01" not in text and "signed-in" not in text
 
 
 def test_status_reports_a_keychain_error_and_never_raises(monkeypatch):

@@ -55,7 +55,7 @@
       },
       "claude": {
         "ready": false,
-        "detail": "No Claude API key: add one in Settings",
+        "detail": "No Claude sign-in or API key: run ant auth login, or add an API key in Settings",
         "models": [
           {
             "id": "claude-haiku-5-5",
@@ -258,7 +258,7 @@
       },
       "claude": {
         "ready": false,
-        "detail": "No Claude API key: add one in Settings",
+        "detail": "No Claude sign-in or API key: run ant auth login, or add an API key in Settings",
         "models": [
           {
             "id": "claude-haiku-5-5",

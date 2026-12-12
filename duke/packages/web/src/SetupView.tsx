@@ -101,7 +101,7 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
         <ProofTool template="lean" label="Lean" tool={status.lean} operation={status.operations?.leanImage} runnerRunning={runner?.state === 'running'} busy={busy} act={act}/>
       </div>
     </section>}
-    {status && <KeychainSection status={status.apiKey}/>}
+    {status && <KeychainSection status={status.apiKey} signedIn={status.claude.ready}/>}
     {confirmRecreate && <Dialog title="Recreate Runner?" close={() => setConfirmRecreate(false)}>
       <p className="dialog-copy">Deletes the runner VM and all its images.</p>
       <ErrorNotice error={error}/>

@@ -21,7 +21,7 @@ test('the Claude API key is set and then shown only by its last four characters'
     return route.fulfill({ json: { set: false, last4: null } });
   });
   await page.goto('/settings');
-  await expect(page.getByText('Not Set', { exact: true })).toBeVisible();
+  await expect(page.getByText('Signed In With ant', { exact: true })).toBeVisible(); // ready without a key: the ant sign-in
   await page.getByRole('textbox', { name: 'API Key', exact: true }).fill(`sk-ant-${'A'.repeat(24)}`);
   await page.getByRole('button', { name: 'Set', exact: true }).click();
   await expect(page.getByText('Set · Ends in ab12')).toBeVisible();
