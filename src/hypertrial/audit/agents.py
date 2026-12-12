@@ -83,20 +83,27 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Derive the Formal Atomic Specification (FAS) from the approved CAS claims. Each obligation is atomic, one checkable "
         "assertion about one behaviour: a statement that joins two independent claims with 'and', or that states an "
         "implementation rationale, is split into separate obligations. Each is independently assessable, names the claim IDs "
-        "it rests on, states its assumptions, and gives an evidence standard (behavioral or proof) and a cornerstone flag (true for a reusable invariant or a claim other conclusions depend "
-        "on). Every leaf claim that is not unknown needs an obligation, or an unattached entry that gives the reason.",
+        "it rests on, states its assumptions, and gives an evidence standard and a cornerstone flag (true for a reusable "
+        "invariant or a claim other conclusions depend on). Use proof for a property of a model or of the code that a z3 or "
+        "lean check can state, such as a size bound or FIFO order over the stated model; otherwise behavioral. Derive an "
+        "obligation only for a claim that states checkable behaviour. A grouping, documentation, process, licence or "
+        "packaging claim gets no obligation: record it as an unattached entry that gives the reason.",
     ),
     "fas.refine": (
         "generator",
-        "Refine the previous FAS. Fix each note by changing only the obligations it names, and keep every other obligation "
+        "Refine the previous FAS. Fix each blocking defect in the notes by changing only the obligations it names, and keep every other obligation "
         "exactly as it was, with the same id and statement. A split replaces the named obligation with the parts the note "
         "gives. Derive only from the approved CAS claims.",
     ),
     "fas.qualify": (
         "discriminator",
-        "Qualify the obligations for fidelity to the CAS claims they cite. Answer qualified, refine with notes, or "
-        "cas_deficiency with the approved claims whose wording is wrong or incomplete and why. An implementation defect "
-        "alone cannot justify a CAS amendment: a deficiency must be a flaw in the specification itself.",
+        "Qualify the obligations for fidelity to the CAS claims they cite. Answer refine only for blocking defects: an "
+        "obligation whose statement is false for its cited claims or sources, is broader than them, bundles claims that one "
+        "check cannot qualify, or cannot be assessed. List each blocking defect on its own line, starting with the obligation "
+        "ID, and name the fix. Scope limits already stated in an obligation's assumptions are not defects, and wording or "
+        "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
+        "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
+        "badly built check is a refine, never a cas_deficiency. Otherwise answer qualified.",
     ),
     "cas.amend": (
         "generator",
@@ -107,8 +114,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     "cas.amendment.judge": (
         "discriminator",
         "Judge whether the amendment is justified by the deficiency and the sources, and whether its claims qualify under "
-        "the CAS rules. An implementation defect alone cannot justify a CAS amendment: answer ready only when the "
-        "specification itself is wrong or incomplete. Answer ready or unqualified.",
+        "the CAS rules. An implementation defect alone cannot justify a CAS amendment: answer ready only when the approved "
+        "specification contradicts its sources. Answer ready or unqualified.",
     ),
     "checks.propose": (
         "generator",
@@ -151,8 +158,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "exercise. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states "
         "the obligation itself. Answer each check qualified, revise with notes, or "
         "gap when the obligation cannot be checked this way. Report fas_issue when an obligation is not atomic or not "
-        "accurate to its claims, and cas_issue with the approved claim IDs when the specification itself is wrong or "
-        "incomplete. An implementation defect alone is neither.",
+        "accurate to its claims. Report cas_issue with the approved claim IDs only when the approved specification contradicts "
+        "its sources. A check that is badly built or an obligation that is loose is a revise, never a cas_issue, and an "
+        "implementation defect is neither.",
     ),
     "findings.propose": (
         "generator",
