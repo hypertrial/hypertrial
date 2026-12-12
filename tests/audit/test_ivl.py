@@ -1491,10 +1491,19 @@ def _verdicts(*rows):
 def test_a_qualified_verdict_narrows_the_check_to_the_obligations_it_tests_soundly(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
+    # Every call tests both obligations, so narrowing to REJECTS keeps each call; the construct tests only BACKLOG.
+    both = [REJECTS, BACKLOG]
+    retagged = [
+        step
+        if step["op"] == "construct"
+        else {**step, "expect": {**step["expect"], "obligations": both}}
+        for step in WORKED_STEPS
+    ]
+    check = {**WORKED, "body": {**WORKED["body"], "steps": retagged}}
     backend = Answering(
         script(
             **{
-                "checks.propose": [worked_round(), worked_round()],
+                "checks.propose": [proposal(check, Z3, TIE), proposal(check, Z3, TIE)],
                 "checks.qualify": [
                     _verdicts(
                         {
@@ -1520,11 +1529,39 @@ def test_a_qualified_verdict_narrows_the_check_to_the_obligations_it_tests_sound
         if check.id == "queue-trace" and check.obligations == [REJECTS]
     )
     assert len(trace.depends) == 1
-    assert all(BACKLOG not in step.expect.obligations for step in trace.body.steps)
-    assert any(REJECTS in step.expect.obligations for step in trace.body.steps)
+    tags = [step.expect.obligations for step in trace.body.steps]
+    assert tags == [[REJECTS]] * len(trace.body.steps)  # the construct takes the setup fallback
     findings = _findings_of(store)
     assert findings and not [finding for finding in findings if finding.obligation == BACKLOG]
     assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_call_that_tests_only_a_dropped_obligation_makes_the_verdict_a_revision(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [
+                    _verdicts(
+                        {"id": "queue-trace", "obligations": [REJECTS]},
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert (
+        "step a tests only obligations this check was not qualified for"
+        in backend.tasks("checks.propose")[1].prompt
+    )
+    assert not [check for check in stored(store, Check) if check.obligations == [REJECTS]]
 
 
 def test_a_qualified_verdict_with_no_obligations_keeps_every_tag(repo, tmp_path):

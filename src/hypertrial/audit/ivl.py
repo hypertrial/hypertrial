@@ -764,8 +764,9 @@ def _check(
 
 
 def _narrowed(check: Check, sound: list[str]) -> Check:
-    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those, and a step that
-    tests none of them is setup for the whole set. Raises ValueError when the narrowed check is not valid."""
+    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A construct that
+    tests none of them is setup for the whole set; a call that tests none is refused, since its mismatch would be a
+    contradiction of a kept obligation it does not test. Raises ValueError when the narrowed check is not valid."""
     depends = [
         digest for ref, digest in zip(check.obligations, check.depends, strict=True) if ref in sound
     ]
@@ -774,6 +775,10 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
         data = body.model_dump(mode="json")
         for step, dumped in zip(body.steps, data["steps"], strict=True):
             refs = [ref for ref in step.expect.obligations if ref in sound]
+            if not refs and isinstance(step, Call):
+                raise ValueError(
+                    f"step {step.id} tests only obligations this check was not qualified for"
+                )
             dumped["expect"]["obligations"] = refs or sound
         body = TraceBody.model_validate(data)
     return Check(
