@@ -27,7 +27,7 @@ def test_version_json_is_the_pairing_identity_the_bridge_reports(tmp_path):
     out = io.BytesIO()
     serve(
         tmp_path / "state",
-        io.BytesIO(b'{"id":1,"method":"initialize","params":{"protocol":2}}\n'),
+        io.BytesIO(b'{"id":1,"method":"initialize","params":{"protocol":3}}\n'),
         out,
     )
     assert json.loads(out.getvalue())["result"]["core"] == identity

@@ -3,8 +3,9 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createProjectSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema } from '@hypertrial/contracts';
+import { auditIdSchema, budgetWireSchema, imageBuildSchema, casEditSchema, chatMessageSchema, treeQuerySchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
+import type { ProofTemplate } from '@hypertrial/contracts';
 import { CoreError, CoreNotSent } from './bridge.js';
 import { Sessions, secretEqual } from './auth.js';
 // The cookie's Max-Age matches the 12 h idle window in auth.ts.
@@ -32,13 +33,15 @@ export function createApp(config: Config) {
   await next();
  });
  // Hypertrial's refusals keep their meaning. Other failures get a generic message, since their text can name host paths.
- const coreStatus=new Map([['conflict',409],['invalid_request',400],['not_found',404],['unsupported',400]]);
+ // Conflict and not_found keep Hypertrial's wording, which names the thing that conflicts or is missing. Other refusals get Duke's own sentence.
+ const coreStatus=new Map([['conflict',409],['stale',409],['invalid_request',400],['not_found',404],['too_large',413],['unsupported',400]]);
+ const coreCopy:Record<string,string>={stale:'This specification changed. Reload it and review it again.',invalid_request:'Duke could not accept that request. Check the entries and try again.',too_large:'That is too large for Hypertrial to take.',unsupported:'Hypertrial cannot do that yet.'};
  app.onError((e,c)=>{
   if(e instanceof ServiceError) return c.json({error:e.message},e.status as 400);
   // A request Hypertrial never received can be retried, so it is 503.
   if(e instanceof CoreNotSent) return c.json({error:'Hypertrial is not available. Try again in a moment.'},503);
   const status=e instanceof CoreError?coreStatus.get(e.code):undefined;
-  if(status) return c.json({error:e.message},status as 400);
+  if(status&&e instanceof CoreError) return c.json({error:coreCopy[e.code]??e.message},status as 400);
   console.error(e);
   return c.json({error:'The local operation failed.'},500);
  });
@@ -52,6 +55,10 @@ export function createApp(config: Config) {
  async function body<T>(c:Context,schema:{safeParse(v:unknown):any}):Promise<T> {
   const raw=await readText(c);
   let value; try{value=JSON.parse(raw);}catch{throw new ServiceError('Provide a JSON request body.');}
+  return check<T>(schema,value);
+ }
+ // Bodies, queries and path values are checked by the same schemas; a refusal names the field.
+ function check<T>(schema:{safeParse(v:unknown):any},value:unknown):T {
   const result=schema.safeParse(value); if(!result.success) throw new ServiceError(result.error.issues.map((i:any)=>`${i.path.join('.') || 'input'}: ${i.message}`).join('; ')); return result.data;
  }
  const operationParam=(c:any)=>{const id=c.req.param('id');if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))throw new ServiceError('Provide an operation ID.');return id as string;};
@@ -62,14 +69,15 @@ export function createApp(config: Config) {
  app.get('/api/v1/needs',async c=>c.json(await service.needs()));
  // The one live stream: each message names the new revision, and the browser refetches what it shows.
  app.get('/api/v1/events',c=>{
-  let unsubscribe:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
+  let unsubscribe:(()=>void)|undefined, unsubscribeAudit:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
   let closeStream=()=>{};
-  const cleanup=()=>{unsubscribe?.();if(interval)clearInterval(interval);eventStreams.delete(closeStream);c.req.raw.signal.removeEventListener('abort',closeStream);};
+  const cleanup=()=>{unsubscribe?.();unsubscribeAudit?.();if(interval)clearInterval(interval);eventStreams.delete(closeStream);c.req.raw.signal.removeEventListener('abort',closeStream);};
   const stream=new ReadableStream({start(controller){
    closeStream=()=>{cleanup();try{controller.close();}catch{}};
    eventStreams.add(closeStream);
    const send=(frame:string)=>{try{controller.enqueue(new TextEncoder().encode(frame));}catch{closeStream();}};
    unsubscribe=service.subscribe(revision=>send(`id: ${revision}\ndata: ${JSON.stringify({revision})}\n\n`));
+   unsubscribeAudit=service.subscribeAudit(event=>send(`event: audit\ndata: ${JSON.stringify(event)}\n\n`));
    interval=setInterval(()=>send(': heartbeat\n\n'),20000);
    c.req.raw.signal.addEventListener('abort',closeStream,{once:true});
    if(c.req.raw.signal.aborted)closeStream();
@@ -81,10 +89,30 @@ export function createApp(config: Config) {
  app.get('/api/v1/system',async c=>c.json(await service.system()));
  app.post('/api/v1/runner/start',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{recreate?:boolean}>(c,runnerStartSchema):{};return c.json(await service.startRunner(input.recreate===true),202);});
  app.post('/api/v1/runner/stop',async c=>c.json(await service.stopRunner()));
+ app.post('/api/v1/images',async c=>c.json(await service.buildImage((await body<{template:ProofTemplate}>(c,imageBuildSchema)).template),202));
  app.get('/api/v1/operations/:id',async c=>c.json(await service.operation(operationParam(c))));
  app.patch('/api/v1/settings',async c=>c.json(service.updateSettings(await body(c,settingsSchema))));
  app.put('/api/v1/settings/api-key',async c=>c.json(await service.setApiKey((await body<{key:string}>(c,setApiKeyParamsSchema)).key)));
  app.delete('/api/v1/settings/api-key',async c=>c.json(await service.clearApiKey()));
+ // Audit routes pass each request to Hypertrial. Ids, digests and query values are checked here, so a malformed one never reaches it.
+ const auditParam=(c:Context)=>{const id=c.req.param('auditId'); if(!auditIdSchema.safeParse(id).success) throw new ServiceError('Provide an audit ID.'); return id as string;};
+ const digestParam=(c:Context)=>{const digest=c.req.param('digest'); if(!digestSchema.safeParse(digest).success) throw new ServiceError('Provide a digest of 64 lowercase hex characters.'); return digest as string;};
+ app.get('/api/v1/projects/:id/refs',async c=>c.json(await service.refs(c.req.param('id'))));
+ app.get('/api/v1/projects/:id/audits',async c=>c.json(await service.projectAudits(c.req.param('id'))));
+ app.get('/api/v1/projects/:id/tree',async c=>c.json(await service.tree(c.req.param('id'),check<{revision:string}>(treeQuerySchema,c.req.query()).revision)));
+ app.post('/api/v1/projects/:id/audits',async c=>c.json(await service.createAudit(c.req.param('id'),await body<CreateAuditInput>(c,createAuditSchema)),201));
+ app.get('/api/v1/audits/:auditId',async c=>c.json(await service.audit(auditParam(c))));
+ app.post('/api/v1/audits/:auditId/run',async c=>c.json(await service.runAudit(auditParam(c)),202));
+ app.post('/api/v1/audits/:auditId/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
+ app.put('/api/v1/audits/:auditId/budget',async c=>c.json(await service.setAuditBudget(auditParam(c),await body<AuditBudget>(c,budgetWireSchema))));
+ app.get('/api/v1/audits/:auditId/inventory',async c=>{const id=auditParam(c);const query=check<{offset:number;limit:number}>(inventoryQuerySchema,c.req.query());return c.json(await service.inventory(id,query.offset,query.limit));});
+ app.get('/api/v1/audits/:auditId/records/:digest',async c=>c.json(await service.record(auditParam(c),digestParam(c))));
+ app.get('/api/v1/audits/:auditId/cas',async c=>c.json(await service.cas(auditParam(c),check<{digest?:string}>(casQuerySchema,c.req.query()).digest)));
+ app.post('/api/v1/audits/:auditId/cas/edits',async c=>c.json(await service.editCas(auditParam(c),await body<CasEditInput>(c,casEditSchema))));
+ app.post('/api/v1/audits/:auditId/decisions',async c=>c.json(await service.prepareDecision(auditParam(c),await body<PrepareDecisionInput>(c,prepareDecisionSchema))));
+ app.post('/api/v1/audits/:auditId/chat',async c=>c.json(await service.chat(auditParam(c),(await body<{message:string}>(c,chatMessageSchema)).message)));
+ app.get('/api/v1/audits/:auditId/chat',async c=>c.json(await service.chatHistory(auditParam(c))));
+ app.post('/api/v1/decisions/commit',async c=>c.json(await service.commitDecision(await body<CommitDecisionInput>(c,commitDecisionSchema))));
  app.all('/api/*',c=>c.json({error:'Unknown API operation.'},404));
  const dist=fileURLToPath(new URL('../../web/dist',import.meta.url));
  app.get('*',async c=>{

@@ -16,11 +16,12 @@ import typer
 from typer.testing import CliRunner
 
 from hypertrial import bridge, cli, colima, keychain, process, proof_checker
+from hypertrial.audit import execute
 from hypertrial.bridge import Bridge, serve
 from hypertrial.state import state_directory
 
 RUNNER_SCOPE = {"kind": "runner.start", "recreate": False}
-FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v2.json").read_text())[
+FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())[
     "examples"
 ]
 
@@ -38,10 +39,9 @@ def quiet_status(monkeypatch):
         bridge,
         "claude_status",
         lambda: {
-            "installed": True,
-            "signedIn": True,
-            "model": "claude-haiku-5-5",
-            "detail": "Signed in to Claude",
+            "ready": True,
+            "detail": "Claude API key is set",
+            "models": [{"id": "claude-haiku-5-5", "label": "Haiku 5.5"}],
         },
     )
     monkeypatch.setattr(
@@ -250,7 +250,7 @@ def test_cli_runner_changes_refuse_while_a_runner_operation_runs(
             {"pin": True},
         ),
         ("runner.stop", {}, {"runner": "host"}),
-        ("settings.setApiKey", {"key": "sk-test-1234567890abcdef"}, {"hostConsent": True}),
+        ("settings.setApiKey", {"key": "sk-ant-test-1234567890abcdef"}, {"hostConsent": True}),
     ],
 )
 def test_removed_parameters_are_refused_as_invalid_requests(
@@ -307,6 +307,14 @@ def test_system_status_is_exactly_its_fixture_example(state, monkeypatch, name):
         return image_id
 
     monkeypatch.setattr(proof_checker, "lean_image", lean_image)
+    z3_image_id = example["z3"]["imageId"]
+
+    def z3_image():
+        if z3_image_id is None:
+            raise colima.RunnerError("the z3 image is missing", "build_z3_image")
+        return z3_image_id
+
+    monkeypatch.setattr(execute, "z3_image", z3_image)
     owners = operations_for(name, state)
     try:
         assert Bridge(state).call("system.status", {}) == example
@@ -409,7 +417,7 @@ def test_a_key_set_or_cleared_on_the_bridge_shows_on_the_next_status(
     monkeypatch.setattr(keychain, "delete", lambda item: current.update(set=False, last4=None))
     bridge_ = Bridge(state)
     assert bridge_.call("system.status", {})["apiKey"] == {"set": False, "last4": None}
-    bridge_.call("settings.setApiKey", {"key": "sk-test-1234567890abcdef"})
+    bridge_.call("settings.setApiKey", {"key": "sk-ant-test-1234567890abcdef"})
     assert bridge_.call("system.status", {})["apiKey"] == {"set": True, "last4": "cdef"}
     bridge_.call("settings.clearApiKey", {})
     assert bridge_.call("system.status", {})["apiKey"] == {"set": False, "last4": None}

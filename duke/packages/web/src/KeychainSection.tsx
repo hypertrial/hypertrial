@@ -4,7 +4,7 @@ import type { ApiKeyStatus } from '@hypertrial/contracts';
 import { request } from './api';
 import { Dialog, ErrorNotice } from './ui';
 
-// The OpenAI API key Hypertrial keeps in the macOS Keychain. Duke sees only {set, last4}. The typed value is cleared
+// The Claude API key Hypertrial keeps in the macOS Keychain. Duke sees only {set, last4}. The typed value is cleared
 // from the field on submit and is never logged or displayed.
 export function KeychainSection({ status }: { status: ApiKeyStatus }) {
   const client = useQueryClient();
@@ -31,7 +31,7 @@ export function KeychainSection({ status }: { status: ApiKeyStatus }) {
   const showForm = !status.error && (!status.set || replacing);
 
   return <section className="settings-section keychain-section" aria-labelledby={titleId}>
-    <div><h2 id={titleId}>OpenAI API Key</h2><p>Hypertrial keeps the key in your macOS Keychain. Duke never stores or shows it.</p></div>
+    <div><h2 id={titleId}>Claude API Key</h2><p>Hypertrial keeps the key in your macOS Keychain. Duke never stores or shows it.</p></div>
     <div>
       {status.error
         ? <><span className="status status-error"><span className="status-dot"/>{status.error}</span><p>Unlock your login keychain, then select Check Again.</p></>
@@ -55,7 +55,7 @@ export function KeychainSection({ status }: { status: ApiKeyStatus }) {
           <button className="button secondary" onClick={() => setConfirmClear(true)}>Clear</button>
         </div>}
     </div>
-    {confirmClear && <Dialog title="Clear OpenAI API Key?" close={() => setConfirmClear(false)}>
+    {confirmClear && <Dialog title="Clear Claude API Key?" close={() => setConfirmClear(false)}>
       <p className="dialog-copy">Hypertrial deletes the key from your macOS Keychain. Runs that need it cannot start until you save a key again.</p>
       <ErrorNotice error={clear.error}/>
       <div className="dialog-actions">

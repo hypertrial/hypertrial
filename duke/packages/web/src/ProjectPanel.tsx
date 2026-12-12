@@ -3,11 +3,12 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { Project, Snapshot } from '@hypertrial/contracts';
 import { request } from './api';
+import ProjectAudits from './ProjectAudits';
 import { Dialog, Empty, ErrorNotice } from './ui';
 
 export function projectHref(id: string) { return '/projects/' + encodeURIComponent(id); }
 
-// The project page: its header, Details, and the Audit section that the audit PRs fill.
+// The project page: its header, Details, and the list of its audits.
 export default function ProjectPanel({ data }: { data: Snapshot }) {
   const { id } = useParams();
   const project = data.projects.find(item => item.id === id);
@@ -27,10 +28,7 @@ export default function ProjectPanel({ data }: { data: Snapshot }) {
       </details>
     </header>
     <div className="console-content">
-      <section className="project-section" aria-labelledby="audit-title">
-        <h2 id="audit-title">Audit</h2>
-        <p className="page-description">Audits arrive in the next version.</p>
-      </section>
+      <ProjectAudits projectId={project.id}/>
     </div>
   </div>;
 }

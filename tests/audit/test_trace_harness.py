@@ -1,0 +1,746 @@
+"""The trace harness: the worked example against a correct and a seeded silent-drop queue, refusals, limits,
+normalisation, the controls comparator, and the two ways the container runs it. No Docker: the harness runs in-process
+or as a subprocess against small fixture packages written to tmp_path."""
+
+import ast
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from hypertrial.audit import execute, trace_harness
+from hypertrial.audit.records import Controls, Observation, TraceBody
+
+HARNESS = Path(trace_harness.__file__)
+
+QUEUE = """
+class QueueFull(Exception):
+    pass
+
+
+class QueueEmpty(Exception):
+    pass
+
+
+class WaitingQueue:
+    def __init__(self, capacity=3):
+        self._capacity = capacity
+        self._items = []
+
+    def enqueue(self, item):
+        if len(self._items) >= self._capacity:
+            raise QueueFull(f"queue is full (capacity {self._capacity})")
+        self._items.append(item)
+
+    def dequeue(self):
+        if not self._items:
+            raise QueueEmpty("queue is empty")
+        return self._items.pop(0)
+"""
+# The seeded defect: a full queue silently drops the item and returns None.
+QUEUE_DROPS = QUEUE.replace(
+    'raise QueueFull(f"queue is full (capacity {self._capacity})")', "return None"
+)
+LIMITS = """
+import time
+
+
+class Sleeper:
+    def nap(self, seconds):
+        time.sleep(seconds)
+        return "awake"
+
+    def chatter(self):
+        print("target output that must not reach the document")
+        return "quiet"
+
+    def big(self):
+        return list(range(5000))
+
+    def odd(self):
+        return {1, 2}
+
+    def not_a_number(self):
+        return float("nan")
+
+    def pair(self):
+        return (1, "two")
+
+    def me(self):
+        return self
+
+    def value(self):
+        return 7
+
+    def denied(self):
+        raise PermissionError("the target refuses it")
+
+
+class ValueError(Exception):
+    pass
+
+
+class Raiser:
+    def shadow(self):
+        raise ValueError("a class of this package, named like a builtin")
+
+    def builtin(self):
+        raise __builtins__["ValueError"]("a builtin")
+
+
+class Stubborn:
+    def spin(self):
+        while True:
+            try:
+                while True:
+                    pass
+            except BaseException:
+                pass
+
+
+CONSTANT = 5
+"""
+ESCAPE = {
+    "__init__.py": """
+import importlib
+import os
+from collections import OrderedDict
+
+from . import sub
+
+
+class Holder:
+    def __init__(self):
+        self.shell = os.system
+        self.mod = os
+        self.handle = sub.Inner()
+
+
+def make():
+    return sub.Inner()
+""",
+    "sub.py": """
+import importlib
+import os
+
+
+class Inner:
+    def ping(self):
+        return "pong"
+""",
+}
+
+
+NAMESPACE_MOD = """
+class Thing:
+    def value(self):
+        return "ns"
+"""
+SHADOW = """
+class Thing:
+    def value(self):
+        return "shadow"
+"""
+
+
+def _write(root: Path, name: str, source: str) -> None:
+    package = root / name
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(source, encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def packages(tmp_path_factory):
+    """Fixture packages with unique names, importable from one directory on sys.path."""
+    root = tmp_path_factory.mktemp("harness_packages")
+    _write(root, "harness_queue_ok", QUEUE)
+    _write(root, "harness_queue_drops", QUEUE_DROPS)
+    _write(root, "harness_limits", LIMITS)
+    escape = root / "harness_escape"
+    escape.mkdir()
+    for name, source in ESCAPE.items():
+        (escape / name).write_text(source, encoding="utf-8")
+    namespace = root / "harness_namespace"  # a namespace package: no __init__.py, so no __file__
+    namespace.mkdir()
+    (namespace / "mod.py").write_text(NAMESPACE_MOD, encoding="utf-8")
+    shadow = tmp_path_factory.mktemp("harness_shadow")  # importable, but outside the target roots
+    _write(shadow, "harness_shadow", SHADOW)
+    sys.path.insert(0, str(shadow))
+    sys.path.insert(0, str(root))
+    previous = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = str(
+        root
+    )  # the harness reads the roots of the packages it may judge from here
+    yield root
+    sys.path.remove(str(root))
+    sys.path.remove(str(shadow))
+    if previous is None:
+        os.environ.pop("PYTHONPATH", None)
+    else:
+        os.environ["PYTHONPATH"] = previous
+    for name in list(sys.modules):
+        if name.startswith("harness_"):
+            del sys.modules[name]
+
+
+def _returns(value):
+    return {"kind": "returns", "value": value}
+
+
+def _raises(name):
+    return {"kind": "raises", "exception": name}
+
+
+def _step(op, sid, outcome, **fields):
+    return {
+        "op": op,
+        "id": sid,
+        "expect": {"observation": f"{sid}.o", "outcome": outcome},
+        **fields,
+    }
+
+
+def _construct(sid, target, outcome, args=()):
+    return _step("construct", sid, outcome, target=target, args=list(args))
+
+
+def _call(sid, receiver, method, outcome, args=()):
+    return _step("call", sid, outcome, receiver=receiver, method=method, args=list(args))
+
+
+def worked_example(package: str, queue_class: str = "WaitingQueue") -> dict:
+    """The spec's worked example: fill A, B, C; enqueue D (QueueFull); dequeue A; enqueue E; drain B, C, E."""
+    constructed = _returns({"repr": f"<{package}.{queue_class} object>", "type": queue_class})
+    none = _returns(None)
+    return {
+        "allow": [package],
+        "steps": [
+            _construct("mk", f"{package}.{queue_class}", constructed, args=[3]),
+            _call("a", "mk", "enqueue", none, args=["A"]),
+            _call("b", "mk", "enqueue", none, args=["B"]),
+            _call("c", "mk", "enqueue", none, args=["C"]),
+            _call("d", "mk", "enqueue", _raises(f"{package}.QueueFull"), args=["D"]),
+            _call("deq1", "mk", "dequeue", _returns("A")),
+            _call("e", "mk", "enqueue", none, args=["E"]),
+            _call("dr1", "mk", "dequeue", _returns("B")),
+            _call("dr2", "mk", "dequeue", _returns("C")),
+            _call("dr3", "mk", "dequeue", _returns("E")),
+        ],
+    }
+
+
+def run_in_process(doc: dict) -> dict:
+    return json.loads(trace_harness.harness_output(json.dumps(doc)))
+
+
+def observed_by_step(output: dict) -> dict:
+    return {item["step"]: item for item in output["observations"]}
+
+
+def test_a_correct_queue_passes_the_worked_example(packages):
+    output = run_in_process(worked_example("harness_queue_ok"))
+    assert output["outcome"] == "passed"
+    assert output["unattempted"] == []
+    assert len(output["observations"]) == 10
+    assert all(item["matched"] for item in output["observations"])
+    assert observed_by_step(output)["d"]["observed"] == {
+        "raised": "harness_queue_ok.QueueFull",
+        "message": "queue is full (capacity 3)",
+    }
+
+
+def test_a_silent_drop_fails_only_the_enqueue_of_d_and_the_later_steps_still_run(packages):
+    output = run_in_process(worked_example("harness_queue_drops"))
+    assert output["outcome"] == "failed"
+    assert output["unattempted"] == []
+    unmatched = [item for item in output["observations"] if not item["matched"]]
+    assert [item["step"] for item in unmatched] == ["d"]
+    assert unmatched[0]["observed"]["returned"] is None
+    steps = observed_by_step(output)
+    assert steps["deq1"]["observed"]["returned"] == "A" and steps["deq1"]["matched"]
+    assert steps["dr3"]["observed"]["returned"] == "E" and steps["dr3"]["matched"]
+
+
+def test_a_failed_construct_leaves_dependent_steps_unattempted(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"][0] = _construct(
+        "mk", "harness_queue_ok.NoSuchQueue", _raises("ModuleNotFoundError"), args=[3]
+    )
+    output = run_in_process(doc)
+    assert output["outcome"] == "stopped"
+    assert observed_by_step(output)["mk"]["matched"] is True
+    assert [item["step"] for item in output["unattempted"]] == [
+        step["id"] for step in doc["steps"][1:]
+    ]
+    assert all("was not constructed" in item["reason"] for item in output["unattempted"])
+    assert output["observations"][0]["step"] == "mk"
+    assert len(output["observations"]) == 1
+
+
+def test_a_construct_that_mismatches_still_binds_its_object(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"][0] = _construct(
+        "mk", "harness_queue_ok.WaitingQueue", _raises("TypeError"), args=[3]
+    )
+    output = run_in_process(doc)
+    assert output["outcome"] == "failed"
+    assert output["unattempted"] == []
+    assert all(item["matched"] for item in output["observations"][1:])
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "os.system",
+        "builtins.open",
+        "harness_queue_ok._hidden",
+        "harness_queue_ok.WaitingQueue.__init__",
+        "harness_queue_ok.WaitingQueue.__class__",
+        "harness_queue_ok..WaitingQueue",
+    ],
+)
+def test_a_path_outside_the_allowed_public_package_is_refused(packages, target):
+    doc = {"allow": ["harness_queue_ok"], "steps": [_construct("mk", target, _returns(None))]}
+    output = run_in_process(doc)
+    assert output["outcome"] == "error"
+    assert output["observations"] == [] and "reason" in output
+
+
+@pytest.mark.parametrize("method", ["_items", "__init__", "__class__", "dequeue()"])
+def test_a_call_to_a_private_or_dunder_name_is_refused(packages, method):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"][1] = _call("a", "mk", method, _returns(None))
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+
+
+def test_a_call_on_an_object_no_step_built_is_refused(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [_call("a", "ghost", "dequeue", _returns(None))]
+    assert run_in_process(doc)["outcome"] == "error"
+
+
+def test_a_missing_or_extra_field_refuses_the_trace(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"][1]["extra"] = 1
+    assert run_in_process(doc)["outcome"] == "error"
+    assert run_in_process({"allow": ["harness_queue_ok"]})["outcome"] == "error"
+    refused = json.loads(trace_harness.harness_output("not json"))
+    assert refused["outcome"] == "error" and refused["observations"] == []
+
+
+def test_nan_in_the_input_refuses_the_trace(packages):
+    doc = worked_example("harness_queue_ok")
+    text = json.dumps(doc).replace("[3]", "[NaN]")
+    assert json.loads(trace_harness.harness_output(text))["outcome"] == "error"
+
+
+def test_more_than_500_steps_is_refused(packages):
+    step = _call("a", "mk", "capacity", _returns(3))
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [_construct("mk", "harness_limits.Sleeper", _returns(None))],
+    }
+    doc["steps"] += [
+        dict(step, id=f"s{index}", expect={"observation": f"s{index}.o", "outcome": _returns(3)})
+        for index in range(trace_harness.MAX_STEPS)
+    ]
+    assert run_in_process(doc)["outcome"] == "error"
+
+
+def test_a_slow_step_times_out_and_the_run_continues(packages, monkeypatch):
+    monkeypatch.setattr(trace_harness, "STEP_SECONDS", 0.2)
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("nap", "mk", "nap", _returns("awake"), args=[5]),
+            _call("after", "mk", "value", _returns(7)),
+        ],
+    }
+    output = run_in_process(doc)
+    steps = observed_by_step(output)
+    assert steps["nap"]["observed"] == {
+        "raised": "StepTimeout",
+        "message": "step exceeded 0.2 seconds",
+    }
+    assert steps["nap"]["matched"] is False
+    assert steps["after"]["matched"] is True
+    assert output["outcome"] == "failed"
+
+
+def test_an_output_over_the_size_limit_is_replaced_by_an_error(packages, monkeypatch):
+    monkeypatch.setattr(trace_harness, "MAX_OUTPUT", 300)
+    output = run_in_process(worked_example("harness_queue_ok"))
+    assert output["outcome"] == "error" and output["reason"] == "output exceeded the size limit"
+
+
+def test_a_large_or_non_json_value_is_summarised_not_dropped(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("big", "mk", "big", _returns(None)),
+            _call("odd", "mk", "odd", _returns(None)),
+            _call("nan", "mk", "not_a_number", _returns(None)),
+            _call("pair", "mk", "pair", _returns([1, "two"])),
+            _call("me", "mk", "me", _returns(None)),
+        ],
+    }
+    result = run_in_process(doc)
+    steps = observed_by_step(result)
+    big = steps["big"]["observed"]["returned"]
+    assert big["type"] == "list" and len(big["repr"]) <= trace_harness.MAX_VALUE
+    # A value JSON cannot carry is not comparable with a value expectation: the step is unattempted, never judged.
+    reasons = {item["step"]: item["reason"] for item in result["unattempted"]}
+    assert "not comparable" in reasons["odd"] and "not comparable" in reasons["nan"]
+    assert "odd" not in steps and "nan" not in steps
+    assert steps["pair"]["observed"]["returned"] == [1, "two"] and steps["pair"]["matched"]
+    assert "not comparable" in reasons["me"] and "me" not in steps
+
+
+def test_target_output_cannot_corrupt_the_document(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("chat", "mk", "chatter", _returns("quiet")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+
+
+def test_a_construct_of_a_non_callable_is_an_observed_failure(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [_construct("mk", "harness_limits.CONSTANT", _raises("TypeError"))],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+    assert observed_by_step(output)["mk"]["observed"] == {
+        "raised": "TypeError",
+        "message": "harness_limits.CONSTANT is not a class or function",
+    }
+
+
+def test_matching_is_strict_about_json_types():
+    assert trace_harness.matches({"kind": "returns", "value": 1}, {"returned": 1})
+    assert not trace_harness.matches({"kind": "returns", "value": 1}, {"returned": True})
+    assert not trace_harness.matches({"kind": "returns", "value": 1}, {"returned": 1.0})
+    assert not trace_harness.matches(
+        {"kind": "raises", "exception": "QueueFull"}, {"returned": None}
+    )
+    assert trace_harness.matches(
+        {"kind": "raises", "exception": "QueueFull"}, {"raised": "QueueFull", "message": ""}
+    )
+
+
+def test_the_harness_is_one_stdlib_only_file_that_parses_as_python_310():
+    source = HARNESS.read_text(encoding="utf-8")
+    tree = ast.parse(source, feature_version=(3, 10))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            imported.add(node.module.split(".")[0])
+    assert imported <= set(sys.stdlib_module_names)
+    assert "hypertrial" not in imported
+
+
+def _subprocess_env(root: Path) -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root)
+    return env
+
+
+def test_the_harness_runs_as_a_script_on_stdin_and_as_c_with_the_trace_as_argument(packages):
+    payload = json.dumps(worked_example("harness_queue_ok"))
+    as_script = subprocess.run(
+        [sys.executable, str(HARNESS)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=_subprocess_env(packages),
+        check=True,
+    )
+    as_argument = subprocess.run(
+        [sys.executable, "-P", "-c", HARNESS.read_text(encoding="utf-8"), payload],
+        capture_output=True,
+        text=True,
+        env=_subprocess_env(packages),
+        check=True,
+    )
+    assert as_script.stdout == as_argument.stdout
+    assert not as_script.stdout.endswith("\n")
+    assert json.loads(as_script.stdout)["outcome"] == "passed"
+
+
+def test_controls_accept_the_good_sequences_and_reject_the_bad_ones(packages):
+    body = TraceBody.model_validate(
+        {"entry_point": "harness_queue_ok.WaitingQueue", "steps": _record_steps()}
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [
+                _sequence(body, {"d": _raises("harness_queue_ok.QueueFull"), "deq1": _returns("A")})
+            ],
+            "known_bad": [_sequence(body, {"d": _returns(None), "deq1": _returns("A")})],
+        }
+    )
+    assert execute.controls_ok(body, controls) == (True, [])
+
+
+def test_a_comparator_that_cannot_tell_good_from_bad_is_reported(packages, monkeypatch):
+    body = TraceBody.model_validate(
+        {"entry_point": "harness_queue_ok.WaitingQueue", "steps": _record_steps()}
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            "known_bad": [_sequence(body, {"d": _returns(None)})],
+        }
+    )
+    monkeypatch.setattr(trace_harness, "matches", lambda expected, observed: True)
+    ok, reasons = execute.controls_ok(body, controls)
+    assert not ok
+    assert reasons == ["known-bad sequence 0 is accepted"]
+
+
+def test_controls_must_declare_both_kinds_of_sequence(packages):
+    body = TraceBody.model_validate(
+        {"entry_point": "harness_queue_ok.WaitingQueue", "steps": _record_steps()}
+    )
+    ok, reasons = execute.controls_ok(body, Controls())
+    assert not ok and len(reasons) == 2
+
+
+def _record_steps() -> list[dict]:
+    """The worked example as TraceBody steps: the record model wants obligations and observation IDs."""
+    steps = []
+    for step in worked_example("harness_queue_ok")["steps"]:
+        expect = {
+            "observation": step["expect"]["observation"],
+            "obligations": ["queue.enqueue@1"],
+            "outcome": step["expect"]["outcome"],
+        }
+        steps.append({**{k: v for k, v in step.items() if k != "expect"}, "expect": expect})
+    return steps
+
+
+def _sequence(body: TraceBody, overrides: dict) -> list[Observation]:
+    """A complete observation sequence for the worked example: each step meets its expectation unless overridden."""
+    sequence = []
+    for step in body.steps:
+        outcome = overrides.get(step.id, step.expect.outcome.model_dump())
+        if isinstance(outcome, dict):
+            outcome = _outcome(outcome)
+        sequence.append(
+            Observation.model_validate(
+                {"step": step.id, "observation": step.expect.observation, "outcome": outcome}
+            )
+        )
+    return sequence
+
+
+def _outcome(spec: dict) -> dict:
+    if spec["kind"] == "returns":
+        return {"kind": "returns", "value": spec["value"]}
+    return {"kind": "raises", "exception": spec["exception"]}
+
+
+def _escape_doc(target, args=(), call=None):
+    """A trace that constructs an object of harness_escape, then calls one of its names with args."""
+    steps = [_construct("mk", target, _returns(None), args=args)]
+    if call is not None:
+        steps.append(_call("c", "mk", call[0], _returns(None), args=call[1]))
+    return {"allow": ["harness_escape"], "steps": steps}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "harness_escape.sub.os.popen",
+        "harness_escape.importlib.import_module",
+        "harness_escape.OrderedDict",
+    ],
+)
+def test_a_target_reached_through_an_import_of_another_package_is_refused(packages, target):
+    output = run_in_process(_escape_doc(target, args=["echo ran"]))
+    assert output["outcome"] == "error"
+    assert output["observations"] == []
+    assert output["reason"] == f"{target} is outside the allowed packages"
+
+
+@pytest.mark.parametrize(
+    "method, args",
+    [("shell", ["echo ran"]), ("mod", [])],
+)
+def test_a_call_to_a_stdlib_callable_or_module_held_by_a_target_object_is_refused(
+    packages, method, args
+):
+    doc = _escape_doc("harness_escape.Holder", call=(method, args))
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+
+
+def test_a_call_through_an_allowed_object_still_runs(packages):
+    doc = _escape_doc("harness_escape.make", call=("ping", []))
+    observed = observed_by_step(run_in_process(doc))
+    assert observed["c"]["observed"]["returned"] == "pong"
+
+
+def test_a_value_larger_than_the_summary_limit_matches_its_expected_value(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("big", "mk", "big", _returns(list(range(5000)))),
+        ],
+    }
+    assert observed_by_step(run_in_process(doc))["big"]["matched"] is True
+
+
+def test_a_value_that_differs_only_beyond_the_summary_limit_does_not_match(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("big", "mk", "big", _returns(list(range(4999)) + [0])),
+        ],
+    }
+    assert observed_by_step(run_in_process(doc))["big"]["matched"] is False
+
+
+def test_an_exception_class_is_matched_by_its_qualified_name(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Raiser",
+                _returns({"repr": "<harness_limits.Raiser object>", "type": "Raiser"}),
+            ),
+            _call("shadow", "mk", "shadow", _raises("harness_limits.ValueError")),
+            _call("bare", "mk", "shadow", _raises("ValueError")),
+        ],
+    }
+    steps = observed_by_step(run_in_process(doc))
+    assert steps["shadow"]["observed"]["raised"] == "harness_limits.ValueError"
+    assert steps["shadow"]["matched"] is True
+    assert steps["bare"]["matched"] is False
+
+
+def test_a_target_that_swallows_the_step_timeout_cannot_hold_the_harness(packages, monkeypatch):
+    monkeypatch.setattr(trace_harness, "STEP_SECONDS", 0.2)
+    source = HARNESS.read_text(encoding="utf-8")
+    payload = json.dumps(
+        {
+            "allow": ["harness_limits"],
+            "steps": [
+                _construct(
+                    "mk",
+                    "harness_limits.Stubborn",
+                    _returns({"repr": "<harness_limits.Stubborn object>", "type": "Stubborn"}),
+                ),
+                _call("spin", "mk", "spin", _returns(None)),
+            ],
+        }
+    )
+    finished = subprocess.run(
+        [sys.executable, "-P", "-c", source, payload],
+        capture_output=True,
+        text=True,
+        env=_subprocess_env(packages) | {"HYPERTRIAL_STEP_SECONDS": "0.2"},
+        timeout=60,
+    )
+    assert finished.returncode != 0 or '"outcome":"error"' in finished.stdout
+
+
+def test_a_standard_library_module_named_like_an_allowed_package_is_refused(packages):
+    doc = {
+        "allow": ["json"],
+        "steps": [
+            _construct("mk", "json.JSONDecoder", _returns({"repr": "x", "type": "JSONDecoder"}))
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+    assert "not the package in the target's source tree" in output["reason"]
+
+
+def test_a_package_outside_the_target_roots_is_a_refusal_not_a_mismatch(packages):
+    """The venv case: a package importable from outside the target. Its refusal ends the run as an error, so it can
+    never be an observed PermissionError that a contradiction could be built on."""
+    doc = {
+        "allow": ["harness_shadow"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_shadow.Thing",
+                _returns({"repr": "<harness_shadow.Thing object>", "type": "Thing"}),
+            ),
+            _call("c", "mk", "value", _returns("shadow")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+    assert output["reason"] == "harness_shadow is not the package in the target's source tree"
+
+
+def test_a_namespace_package_in_the_target_tree_resolves_and_traces(packages):
+    doc = {
+        "allow": ["harness_namespace"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_namespace.mod.Thing",
+                _returns({"repr": "<harness_namespace.mod.Thing object>", "type": "Thing"}),
+            ),
+            _call("c", "mk", "value", _returns("ns")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+    assert all(item["matched"] for item in output["observations"])
+
+
+def test_an_exception_the_target_itself_raises_is_an_observation(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Sleeper",
+                _returns({"repr": "<harness_limits.Sleeper object>", "type": "Sleeper"}),
+            ),
+            _call("d", "mk", "denied", _raises("PermissionError")),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed"
+    assert observed_by_step(output)["d"]["observed"]["raised"] == "PermissionError"

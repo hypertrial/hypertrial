@@ -1,0 +1,1011 @@
+"""The Specification Convergence Loop: drafts and refines the CAS, qualifies it, and derives the FAS from the approved CAS.
+
+draft_cas and derive_fas each run one round per call, and the engine loops them. A round makes its agent calls through
+ctx.ask, stores through ctx.put and counts one SCL round. A round that leaves its artifact unqualified keeps the notes on
+the artifact's qualification, so the next round refines from them and no state lives outside the records and the head.
+Each round's checks are made by the engine and never by an agent; a failed check becomes a note for the next refinement.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from .. import identity
+from .agents import Source
+from .cas import (
+    Citable,
+    ClaimIn,
+    Content,
+    CoverageIn,
+    MergeIn,
+    Wire,
+    claim_problems,
+    claim_wire,
+    coverage_wire,
+    line_count,
+    load,
+    reason,
+    save,
+)
+from .engine import Context, Hold
+from .engine import in_scope as items_in_scope
+from .ledger import Ledger, ref_of
+from .records import (
+    ID,
+    CasVersion,
+    Claim,
+    ClaimKind,
+    Coverage,
+    CoverageStatus,
+    Evidence,
+    FasVersion,
+    Gap,
+    GapLabel,
+    Handoff,
+    HeldIntent,
+    HoldAction,
+    Inventory,
+    InventoryItem,
+    InventoryKind,
+    Obligation,
+    Qualification,
+    QualStatus,
+    Ref,
+    ToolIdentity,
+)
+from .records import AuditStatus as Status
+
+MATERIAL_KINDS = frozenset({InventoryKind.CODE, InventoryKind.TEST, InventoryKind.DOC})
+MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
+REFINE_FALLBACK = "Refine the CAS: the Discriminator found it unqualified."
+FAS_FALLBACK = "Refine the FAS: the Discriminator found it unqualified."
+
+
+def _object(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _array(items: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "array", "items": items}
+
+
+def _choice(*values: str) -> dict[str, Any]:
+    return {"type": "string", "enum": list(values)}
+
+
+STRING = {"type": "string"}
+STRINGS = _array(STRING)
+CLAIM = _object(
+    {
+        "id": STRING,
+        "parent": {"type": ["string", "null"]},
+        "text": STRING,
+        "kind": _choice("observation", "inference", "unknown"),
+        "sources": _array(
+            _object(
+                {
+                    "path": STRING,
+                    "lines": {
+                        "type": ["array", "null"],
+                        "items": {"type": "integer"},
+                        "description": "[first, last], 1-based and inclusive; null cites the whole file",
+                    },
+                }
+            )
+        ),
+        "acceptance": STRINGS,
+        "dependsOn": STRINGS,
+        "assumptions": STRINGS,
+    }
+)
+COVERAGE = _object(
+    {
+        "path": STRING,
+        "claimIds": {
+            **STRINGS,
+            "description": "the claims that map this item; none leaves it unresolved",
+        },
+    }
+)
+MERGES = _array(
+    _object(
+        {
+            "prior": {
+                **STRING,
+                "description": "a claim ID of the previous version that was merged away",
+            },
+            "into": {**STRINGS, "description": "the claim IDs that absorb it"},
+        }
+    )
+)
+DRAFT_SCHEMA = _object({"claims": _array(CLAIM), "coverage": _array(COVERAGE), "merges": MERGES})
+QUALIFY_SCHEMA = _object(
+    {
+        "verdict": _choice("qualified", "refine"),
+        "notes": STRING,
+        "unclearIntent": {
+            **_array(_object({"question": STRING, "claimIds": STRINGS})),
+            "description": "intent questions the claims leave open, each with the claim IDs it affects",
+        },
+    }
+)
+INFER_SCHEMA = _object({"intent": STRING, "assumptions": STRINGS, "evidence": STRINGS})
+JUDGE_SCHEMA = _object({"verdict": _choice("supported", "insufficient"), "notes": STRING})
+OBLIGATION = _object(
+    {
+        "id": STRING,
+        "statement": STRING,
+        "claimIds": STRINGS,
+        "assumptions": STRINGS,
+        "evidence": {
+            **_choice("behavioral", "proof"),
+            "description": "behavioral: observed by running; proof: established by a checked argument",
+        },
+        "cornerstone": {
+            "type": "boolean",
+            "description": "true for a reusable invariant or a claim other conclusions depend on",
+        },
+    }
+)
+FAS_SCHEMA = _object(
+    {
+        "obligations": _array(OBLIGATION),
+        "unattached": {
+            **_array(_object({"claimId": STRING, "reason": STRING})),
+            "description": "claims no obligation covers, each with the reason",
+        },
+        "merges": MERGES,
+    }
+)
+FAS_QUALIFY_SCHEMA = _object(
+    {
+        "verdict": _choice("qualified", "refine", "cas_deficiency"),
+        "notes": STRING,
+        "deficiencies": {
+            **_array(_object({"claimIds": STRINGS, "reason": STRING})),
+            "description": "for cas_deficiency: the approved claim IDs concerned, each with the reason",
+        },
+    }
+)
+AMEND_SCHEMA = _object({"claims": _array(CLAIM), "justification": STRING})
+AMEND_JUDGE_SCHEMA = _object({"verdict": _choice("ready", "unqualified"), "notes": STRING})
+
+
+class DraftOut(Wire):
+    claims: list[ClaimIn]
+    coverage: list[CoverageIn] = []
+    merges: list[MergeIn] = []
+
+
+class Unclear(Wire):
+    question: str
+    claim_ids: list[str] = []
+
+
+class QualifyOut(Wire):
+    verdict: Literal["qualified", "refine"]
+    notes: str = ""
+    unclear_intent: list[Unclear] = []
+
+
+class InferOut(Wire):
+    intent: str
+    assumptions: list[str] = []
+    evidence: list[str] = []
+
+
+class JudgeOut(Wire):
+    verdict: Literal["supported", "insufficient"]
+    notes: str = ""
+
+
+class ObligationOut(Wire):
+    id: str
+    statement: str
+    claim_ids: list[str] = []
+    assumptions: list[str] = []
+    evidence: Evidence
+    cornerstone: bool
+
+
+class UnattachedOut(Wire):
+    claim_id: str
+    reason: str
+
+
+class FasOut(Wire):
+    obligations: list[ObligationOut] = []
+    unattached: list[UnattachedOut] = []
+    merges: list[MergeIn] = []
+
+
+class DeficiencyOut(Wire):
+    claim_ids: list[str] = []
+    reason: str
+
+
+class FasQualifyOut(Wire):
+    verdict: Literal["qualified", "refine", "cas_deficiency"]
+    notes: str = ""
+    deficiencies: list[DeficiencyOut] = []
+
+
+class AmendOut(Wire):
+    claims: list[ClaimIn] = []
+    justification: str
+
+
+class AmendJudgeOut(Wire):
+    verdict: Literal["ready", "unqualified"]
+    notes: str = ""
+
+
+@dataclass
+class _Pinned:
+    """The pinned inventory, its digest, its in-scope items, and the text of each path read so far."""
+
+    ctx: Context
+    digest: str
+    inventory: Inventory
+    in_scope: list[InventoryItem]
+    texts: dict[str, str] = field(default_factory=dict)
+
+    def text(self, path: str) -> str:
+        """The file's text at the pinned revision. Raises ValueError for a path the inventory does not pin."""
+        if path not in self.texts:
+            self.texts[path] = self.ctx.source(path).text
+        return self.texts[path]
+
+    def citable(self) -> Citable:
+        """What a claim may cite at this revision: every pinned path, the in-scope ones, and their line counts."""
+        return Citable(
+            known=frozenset(item.path for item in self.inventory.items),
+            in_scope=frozenset(item.path for item in self.in_scope),
+            lines=lambda path: line_count(self.text(path)),
+        )
+
+
+def _pinned(ctx: Context) -> _Pinned:
+    if ctx.meter.inventory is None:
+        raise ValueError("the inventory is not pinned")
+    inventory = ctx.get(ctx.meter.inventory, Inventory)
+    return _Pinned(
+        ctx, ctx.meter.inventory, inventory, items_in_scope(inventory, ctx.audit.scope.paths)
+    )
+
+
+def _material(pinned: _Pinned) -> list[Source] | Hold:
+    """The in-scope code, test and doc text one round reads. Too much text holds the audit: the scope must narrow."""
+    sources = [
+        pinned.ctx.source(item.path) for item in pinned.in_scope if item.kind in MATERIAL_KINDS
+    ]
+    total = sum(len(source.text.encode()) for source in sources)
+    if total > MATERIAL_LIMIT:
+        return Hold(
+            f"The in-scope text is {total // 1000} KB, over the 400 KB one round reads: start a new audit "
+            "with a narrower scope",
+            HoldAction.NEW_AUDIT,
+        )
+    return sources
+
+
+def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
+    return [{"path": item.path, "kind": item.kind} for item in pinned.in_scope]
+
+
+def _claims(pinned: _Pinned, rows: list[ClaimIn]) -> tuple[list[Claim], list[str]]:
+    """Claim records from the generated rows. A row that breaks a record rule is dropped with a note."""
+    problems: list[str] = []
+    claims: list[Claim] = []
+    for row in rows:
+        if any(claim.id == row.id for claim in claims):
+            problems.append(f"claim {row.id} is listed twice; the second listing was dropped")
+            continue
+        try:
+            claims.append(row.record())
+        except ValueError as exc:
+            problems.append(f"claim {row.id} was dropped: {reason(exc)}")
+    return claims, problems + claim_problems(claims, pinned.citable())
+
+
+def _coverage(
+    pinned: _Pinned, rows: list[CoverageIn], ids: set[str]
+) -> tuple[dict[str, Coverage], list[str]]:
+    """The full coverage map: engine-set out of scope, the generated mapping for in-scope items, unresolved otherwise."""
+    problems: list[str] = []
+    known = {item.path for item in pinned.inventory.items}
+    in_scope_paths = {item.path for item in pinned.in_scope}
+    listed: dict[str, list[str]] = {}
+    for row in rows:
+        if row.path in listed:
+            problems.append(
+                f"coverage for {row.path} is listed twice; the second listing was ignored"
+            )
+            continue
+        if row.path not in known:
+            problems.append(f"coverage names {row.path}, which is not in the pinned inventory")
+            continue
+        unknown = [cid for cid in row.claim_ids if cid not in ids]
+        if unknown:
+            problems.append(
+                f"coverage for {row.path} names claims that do not exist: {', '.join(unknown)}"
+            )
+        listed[row.path] = row.claim_ids
+    coverage: dict[str, Coverage] = {}
+    for item in pinned.inventory.items:
+        if item.path not in in_scope_paths:
+            coverage[item.path] = Coverage(status=CoverageStatus.OUT_OF_SCOPE)
+            continue
+        if item.path not in listed:
+            problems.append(f"coverage for {item.path} is missing; it is set unresolved")
+        mapped = list(dict.fromkeys(cid for cid in listed.get(item.path, []) if cid in ids))
+        if mapped:
+            coverage[item.path] = Coverage(status=CoverageStatus.MAPPED, claim_ids=mapped)
+        else:
+            coverage[item.path] = Coverage(status=CoverageStatus.UNRESOLVED)
+    return coverage, problems
+
+
+def _merges(rows: list[MergeIn], ids: set[str]) -> tuple[dict[str, list[str]], list[str]]:
+    problems: list[str] = []
+    merges: dict[str, list[str]] = {}
+    for row in rows:
+        if not ID.fullmatch(row.prior):
+            problems.append(f"a merge names an invalid claim ID: {row.prior}")
+            continue
+        into = list(dict.fromkeys(cid for cid in row.into if cid in ids))
+        if len(into) != len(set(row.into)):
+            problems.append(f"the merge of {row.prior} names claims that do not exist")
+        if into:
+            merges[row.prior] = into
+    return merges, problems
+
+
+def _carried_merges(
+    ctx: Context, current: CasVersion, ids: set[str], given: dict[str, list[str]]
+) -> tuple[dict[str, list[str]], list[str]]:
+    """The previous version's merges this round neither restates nor undoes, and a note for each claim it dropped
+    without a merge entry."""
+    gone = {ctx.get(digest, Claim).id for digest in current.claims} - ids
+    carried = {
+        prior: [cid for cid in targets if cid in ids]
+        for prior, targets in current.merges.items()
+        if prior not in ids
+    }
+    carried = {prior: targets for prior, targets in carried.items() if targets}
+    lost = [
+        f"claim {cid} is not in the new version and has no merge entry: merge it into the claims that absorb it, or "
+        "restate it"
+        for cid in sorted(gone - set(carried) - set(given))
+    ]
+    return carried, lost
+
+
+def _unqualifiable(content: Content) -> list[str]:
+    """A CAS with no claim mapped to an in-scope item cannot qualify."""
+    if any(cover.status is CoverageStatus.MAPPED for cover in content.coverage.values()):
+        return []
+    return ["the CAS maps no in-scope item to a claim, so it cannot qualify"]
+
+
+def _dedupe(sources: list[Source]) -> list[Source]:
+    """Each distinct citation once: the same path and lines is the same text."""
+    return list({(source.path, source.lines): source for source in sources}.values())
+
+
+def _cas_artifact(content: Content, version: int) -> dict[str, Any]:
+    return {
+        "version": version,
+        "claims": [claim_wire(claim) for claim in content.claims],
+        "coverage": {path: coverage_wire(cover) for path, cover in content.coverage.items()},
+    }
+
+
+def _prior_cas(ctx: Context) -> dict[str, Any] | None:
+    """The approved CAS of the audit this one re-audits, as the first draft's seed, or None."""
+    prior = ctx.prior_store()
+    if prior is None:
+        return None
+    approved = prior.head().approved_cas
+    if approved is None:
+        return None
+    version = prior.get(approved, CasVersion)
+    return _cas_artifact(load(prior, version), version.version)
+
+
+def _set_cas(ctx: Context, content: Content, *, version: int, qualification: Qualification) -> str:
+    digest = save(ctx.put, content, version=version, qualification=qualification)
+    ctx.set_cas(digest)
+    return digest
+
+
+def draft_cas(ctx: Context) -> Status | Hold:
+    """One round of the CAS loop: draft or refine (or take a person's edit as it stands), check, qualify, and judge the
+    unclear intents. Qualified and free of supported intents ends in awaiting approval; anything else is a refinement."""
+    pinned = _pinned(ctx)
+    head = ctx.head()
+    current = ctx.get(head.cas, CasVersion) if head.cas is not None else None
+    if current is not None and current.qualification.status is QualStatus.QUALIFIED:
+        return Status.AWAITING_CAS_APPROVAL
+    material = _material(pinned)
+    if isinstance(material, Hold):
+        return material
+    ctx.use_round()
+    if (
+        current is not None
+        and current.qualification.status is QualStatus.UNQUALIFIED
+        and not current.qualification.notes
+    ):
+        # A person's edit or an amendment is qualified as it stands; the head is already that version.
+        content = load(ctx, current)
+        version = current.version
+        problems = claim_problems(content.claims, pinned.citable())
+    else:
+        content, problems = _generate(ctx, pinned, material, current)
+        version = 1 if current is None else current.version + 1
+    problems += _unqualifiable(content)
+    _set_cas(ctx, content, version=version, qualification=Qualification(notes="\n".join(problems)))
+    if problems:
+        return Status.DRAFTING_CAS
+
+    sources = _dedupe([*material, *_cited(ctx, content.claims)])
+    qualified = ctx.ask(
+        "discriminator",
+        "cas.qualify",
+        artifact=_cas_artifact(content, version),
+        schema=QUALIFY_SCHEMA,
+        sources=sources,
+        parse=QualifyOut.model_validate,
+    )
+    if qualified.verdict == "qualified" and not content.claims:
+        return Hold(
+            "The CAS has no claims, so the Discriminator cannot qualify it",
+            HoldAction.EDIT_SPECIFICATION,
+        )
+    held = list(content.held)
+    open_questions = {item.question for item in held}
+    claim_ids = {claim.id for claim in content.claims}
+    supported: list[str] = []
+    for item in qualified.unclear_intent:
+        question = item.question.strip()
+        if not question or question in open_questions:
+            continue
+        open_questions.add(question)
+        affected = [cid for cid in dict.fromkeys(item.claim_ids) if cid in claim_ids]
+        claims = [claim_wire(claim) for claim in content.claims if claim.id in affected]
+        inferred = ctx.ask(
+            "generator",
+            "intent.infer",
+            artifact={"question": question, "claims": claims},
+            schema=INFER_SCHEMA,
+            sources=sources,
+            parse=InferOut.model_validate,
+        )
+        judged = ctx.ask(
+            "discriminator",
+            "intent.judge",
+            artifact={
+                "question": question,
+                "intent": inferred.intent,
+                "assumptions": inferred.assumptions,
+                "claims": claims,
+            },
+            schema=JUDGE_SCHEMA,
+            sources=sources,
+            parse=JudgeOut.model_validate,
+        )
+        if judged.verdict == "supported":
+            assumed = "; ".join(inferred.assumptions) or "none"
+            supported.append(
+                f"Supported intent for {', '.join(affected) or 'the CAS'}: {question} "
+                f"Intent: {inferred.intent}. Assumptions: {assumed}."
+            )
+            held.append(
+                HeldIntent(
+                    question=question,
+                    affected_claim_ids=affected,
+                    resolution=inferred.intent,
+                    assumptions=inferred.assumptions,
+                )
+            )
+        else:
+            held.append(HeldIntent(question=question, affected_claim_ids=affected))
+    shaped = Content(
+        claims=content.claims, coverage=content.coverage, held=held, merges=content.merges
+    )
+    if qualified.verdict == "refine" or supported:
+        reasons = [qualified.notes.strip()] if qualified.verdict == "refine" else []
+        notes = "\n".join([*reasons, *supported]) or REFINE_FALLBACK
+        _set_cas(ctx, shaped, version=version, qualification=Qualification(notes=notes))
+        return Status.DRAFTING_CAS
+    _set_cas(
+        ctx,
+        shaped,
+        version=version,
+        qualification=Qualification(status=QualStatus.QUALIFIED, notes=qualified.notes),
+    )
+    return Status.AWAITING_CAS_APPROVAL
+
+
+def _generate(
+    ctx: Context, pinned: _Pinned, material: list[Source], current: CasVersion | None
+) -> tuple[Content, list[str]]:
+    """The Generator's draft or refinement as content, with the problems the engine found in it."""
+    if current is None:
+        prior = _prior_cas(ctx)
+        artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned)}
+        if prior is not None:
+            artifact["prior"] = prior
+        answer = ctx.ask(
+            "generator",
+            "cas.draft",
+            artifact=artifact,
+            schema=DRAFT_SCHEMA,
+            sources=material,
+            parse=DraftOut.model_validate,
+        )
+        held: list[HeldIntent] = []
+    else:
+        answer = ctx.ask(
+            "generator",
+            "cas.refine",
+            artifact={
+                "scopeItems": _scope_items(pinned),
+                "previous": _cas_artifact(load(ctx, current), current.version),
+            },
+            schema=DRAFT_SCHEMA,
+            sources=material,
+            notes=current.qualification.notes,
+            parse=DraftOut.model_validate,
+        )
+        held = list(current.held)
+    claims, problems = _claims(pinned, answer.claims)
+    ids = {claim.id for claim in claims}
+    coverage, more = _coverage(pinned, answer.coverage, ids)
+    merges, extra = _merges(answer.merges, ids)
+    lost: list[str] = []
+    if current is not None:
+        carried, lost = _carried_merges(ctx, current, ids, merges)
+        merges = {
+            prior: list(dict.fromkeys([*carried.get(prior, []), *merges.get(prior, [])]))
+            for prior in {*carried, *merges}
+        }
+    kept = [
+        item.model_copy(
+            update={"affected_claim_ids": [cid for cid in item.affected_claim_ids if cid in ids]}
+        )
+        for item in held
+    ]
+    return Content(claims=claims, coverage=coverage, held=kept, merges=merges), (
+        problems + more + extra + lost
+    )
+
+
+def _cited(ctx: Context, claims: list[Claim]) -> list[Source]:
+    """The text each claim cites, once per distinct citation."""
+    return _dedupe(
+        [ctx.source(source.path, source.lines) for claim in claims for source in claim.sources]
+    )
+
+
+def _obligation_wire(obligation: Obligation) -> dict[str, Any]:
+    return {
+        "id": obligation.id,
+        "version": obligation.version,
+        "statement": obligation.statement,
+        "claimIds": obligation.claim_ids,
+        "assumptions": obligation.assumptions,
+        "evidence": obligation.evidence,
+        "cornerstone": obligation.cornerstone,
+    }
+
+
+def _ref(obligation: Obligation) -> str:
+    return f"{obligation.id}@{obligation.version}"
+
+
+def _id_of(ref: Ref) -> str:
+    return ref.rsplit("@", 1)[0]
+
+
+def _same(prior: Obligation, candidate: Obligation) -> bool:
+    """Whether an obligation is unchanged in what it says, which keeps its version."""
+    skip = {"version", "qualification"}
+    return prior.model_dump(exclude=skip) == candidate.model_dump(exclude=skip)
+
+
+def _obligations(
+    answer: FasOut,
+    content: Content,
+    digests: dict[str, str],
+    previous: list[Obligation],
+    fas: FasVersion | None,
+    settled: frozenset[str] = frozenset(),
+) -> tuple[list[Obligation], dict[Ref, list[Ref]], dict[str, str], list[str]]:
+    """Obligation records from the Generator's answer, versioned against the audit's FAS versions, with the engine's checks.
+
+    Returns the obligations, the merge map (the previous one carried forward, then the answer's), the reasons given for
+    claims with no obligation, and the problems found. An obligation in `settled` has a corroborated finding, which does
+    not carry over to a changed obligation, so the answer must keep it unchanged.
+    """
+    problems: list[str] = []
+    old = {obligation.id: obligation for obligation in previous}
+    floor = fas.versions if fas is not None else {}
+    records: list[Obligation] = []
+    seen: set[str] = set()
+    for row in answer.obligations:
+        if row.id in seen:
+            problems.append(f"obligation {row.id} is listed twice; the second listing was dropped")
+            continue
+        seen.add(row.id)
+        named = list(dict.fromkeys(row.claim_ids))
+        unknown = [cid for cid in named if cid not in digests]
+        if unknown:
+            problems.append(
+                f"obligation {row.id} names claims that do not exist: {', '.join(unknown)}"
+            )
+        named = [cid for cid in named if cid in digests]
+        if not named:
+            problems.append(f"obligation {row.id} names no claim; it was dropped")
+            continue
+        try:
+            candidate = Obligation(
+                id=row.id,
+                version=1,
+                statement=row.statement,
+                claim_ids=named,
+                assumptions=row.assumptions,
+                cornerstone=row.cornerstone,
+                evidence=row.evidence,
+                depends=[digests[cid] for cid in named],
+            )
+        except ValueError as exc:
+            problems.append(f"obligation {row.id} was dropped: {reason(exc)}")
+            continue
+        prior = old.get(row.id)
+        if prior is not None and _same(prior, candidate):
+            records.append(prior)
+        else:
+            # A removed ID that returns continues from its highest version, so it never restarts at version 1.
+            records.append(candidate.model_copy(update={"version": floor.get(row.id, 0) + 1}))
+    for oid in sorted(settled):
+        kept = next((record for record in records if record.id == oid), None)
+        if kept is None or kept is not old[oid]:
+            problems.append(
+                f"obligation {oid} has a corroborated finding, so this FAS must keep it unchanged: a finding does not "
+                "carry over to a changed obligation"
+            )
+    refs = {obligation.id: _ref(obligation) for obligation in records}
+    merges: dict[Ref, list[Ref]] = {}
+    for ref, targets in (fas.merges if fas is not None else {}).items():
+        if _id_of(ref) in refs:
+            continue  # the obligation came back, so its merge no longer applies
+        into = list(dict.fromkeys(refs[_id_of(t)] for t in targets if _id_of(t) in refs))
+        if into:
+            merges[ref] = into
+    for row in answer.merges:
+        if row.prior not in old:
+            problems.append(f"a merge names {row.prior}, which the previous FAS does not have")
+            continue
+        into = [refs[oid] for oid in row.into if oid in refs]
+        if len(into) != len(row.into):
+            problems.append(f"the merge of {row.prior} names obligations that do not exist")
+        key = _ref(old[row.prior])
+        if into:
+            merges[key] = list(dict.fromkeys([*merges.get(key, []), *into]))
+    for oid in sorted(set(old) - set(refs) - {_id_of(key) for key in merges}):
+        problems.append(
+            f"obligation {oid} is not in the new FAS and has no merge entry: merge it into the obligations that absorb "
+            "it, or restate it"
+        )
+    parents = {claim.parent for claim in content.claims if claim.parent}
+    covered = {cid for obligation in records for cid in obligation.claim_ids}
+    reasons: dict[str, str] = {}
+    for row in answer.unattached:
+        if row.claim_id not in digests:
+            problems.append(
+                f"an unattached entry names {row.claim_id}, which is not an approved claim"
+            )
+        elif not row.reason.strip():
+            problems.append(f"claim {row.claim_id} has no obligation and no reason")
+        else:
+            reasons[row.claim_id] = row.reason.strip()
+    for claim in content.claims:
+        if claim.kind is ClaimKind.UNKNOWN or claim.id in parents or claim.id in covered:
+            continue
+        if claim.id not in reasons:
+            problems.append(f"claim {claim.id} has no obligation and no reason")
+    return (
+        records,
+        merges,
+        {cid: reason for cid, reason in reasons.items() if cid not in covered},
+        problems,
+    )
+
+
+def _store_fas(
+    ctx: Context,
+    cas: str,
+    obligations: list[Obligation],
+    merges: dict[Ref, list[Ref]],
+    *,
+    version: int,
+    versions: dict[str, int],
+    qualification: Qualification,
+) -> str:
+    digests = [ctx.put(obligation) for obligation in obligations]
+    return ctx.put(
+        FasVersion(
+            version=version,
+            cas=cas,
+            obligations=digests,
+            merges=merges,
+            versions=versions,
+            qualification=qualification,
+            depends=[cas, *digests],
+        )
+    )
+
+
+def _versions(fas: FasVersion | None, obligations: list[Obligation]) -> dict[str, int]:
+    """The highest version each obligation ID has reached across the audit's FAS versions, including these."""
+    versions = dict(fas.versions) if fas is not None else {}
+    for obligation in obligations:
+        versions[obligation.id] = max(versions.get(obligation.id, 0), obligation.version)
+    return versions
+
+
+def derive_fas(ctx: Context) -> Status | Hold:
+    """One round of the FAS loop: derive or refine the obligations from the approved CAS, then qualify them. A qualified
+    FAS is handed to verification; a CAS deficiency goes to an amendment of the approved CAS."""
+    head = ctx.head()
+    if head.approved_cas is None:
+        return Hold("The CAS is not approved, so the FAS cannot be derived")
+    fas = ctx.get(head.fas, FasVersion) if head.fas is not None else None
+    if (
+        fas is not None
+        and fas.cas == head.approved_cas
+        and fas.qualification.status is QualStatus.QUALIFIED
+    ):
+        return Status.VERIFYING
+    pinned = _pinned(ctx)
+    approved = ctx.get(head.approved_cas, CasVersion)
+    content = load(ctx, approved)
+    digests = dict(zip((claim.id for claim in content.claims), approved.claims, strict=True))
+    ctx.use_round()
+    cited = _cited(ctx, content.claims)
+    previous = [ctx.get(d, Obligation) for d in fas.obligations] if fas is not None else []
+    artifact = {
+        "claims": [claim_wire(claim) for claim in content.claims],
+        "previous": [_obligation_wire(obligation) for obligation in previous],
+    }
+    refining = (
+        fas is not None
+        and fas.cas == head.approved_cas
+        and fas.qualification.status is QualStatus.UNQUALIFIED
+    )
+    answer = ctx.ask(
+        "generator",
+        "fas.refine" if refining else "fas.derive",
+        artifact=artifact,
+        schema=FAS_SCHEMA,
+        sources=cited,
+        notes=fas.qualification.notes if refining and fas is not None else None,
+        parse=FasOut.model_validate,
+    )
+    ledger = Ledger(ctx)
+    settled = (
+        frozenset(
+            obligation.id
+            for digest, obligation in zip(fas.obligations, previous, strict=True)
+            if ledger.corroborated(digest, ref_of(obligation))
+        )
+        if fas is not None
+        else frozenset()
+    )
+    same_cas = fas is not None and fas.cas == head.approved_cas
+    records, merges, reasons, problems = _obligations(
+        answer, content, digests, previous, fas, settled if same_cas else frozenset()
+    )
+    if same_cas and settled:
+        # A refinement of the same CAS keeps each settled obligation as it was, so its finding is not dropped.
+        kept = {obligation.id: obligation for obligation in previous if obligation.id in settled}
+        ids = {record.id for record in records}
+        records = [kept.get(record.id, record) for record in records] + [
+            obligation for oid, obligation in kept.items() if oid not in ids
+        ]
+        merges = {key: into for key, into in merges.items() if _id_of(key) not in settled}
+    elif settled and fas is not None:
+        # An amendment changed the CAS: a settled obligation it replaces leaves its finding stale, shown as such.
+        for digest, obligation in zip(fas.obligations, previous, strict=True):
+            if obligation.id in settled and not any(record is obligation for record in records):
+                ctx.mark_stale(digest)
+    version = 1 if fas is None else fas.version + 1
+    versions = _versions(fas, records)
+    if problems:
+        digest = _store_fas(
+            ctx,
+            head.approved_cas,
+            records,
+            merges,
+            version=version,
+            versions=versions,
+            qualification=Qualification(notes="\n".join(problems)),
+        )
+        ctx.set_fas(digest)
+        return Status.DERIVING_FAS
+
+    cited_ids = {cid for obligation in records for cid in obligation.claim_ids}
+    cited_claims = [claim for claim in content.claims if claim.id in cited_ids]
+    qualified = ctx.ask(
+        "discriminator",
+        "fas.qualify",
+        artifact={
+            "obligations": [_obligation_wire(obligation) for obligation in records],
+            "claims": [claim_wire(claim) for claim in cited_claims],
+        },
+        schema=FAS_QUALIFY_SCHEMA,
+        sources=_cited(ctx, cited_claims),
+        parse=FasQualifyOut.model_validate,
+    )
+    # A deficiency must name approved claims; one that names none, or an ID that is not approved, is a refinement.
+    deficient = bool(qualified.deficiencies) and all(
+        row.claim_ids and all(cid in digests for cid in row.claim_ids)
+        for row in qualified.deficiencies
+    )
+    if qualified.verdict == "cas_deficiency" and deficient:
+        return _amend(ctx, pinned, content, approved, cited, qualified.deficiencies)
+    if qualified.verdict != "qualified":
+        notes = qualified.notes.strip() or FAS_FALLBACK
+        if qualified.verdict == "cas_deficiency":
+            notes += " A cas_deficiency must name the approved claims it concerns, so it was treated as a refinement."
+        digest = _store_fas(
+            ctx,
+            head.approved_cas,
+            records,
+            merges,
+            version=version,
+            versions=versions,
+            qualification=Qualification(notes=notes),
+        )
+        ctx.set_fas(digest)
+        return Status.DERIVING_FAS
+
+    digest = _store_fas(
+        ctx,
+        head.approved_cas,
+        records,
+        merges,
+        version=version,
+        versions=versions,
+        qualification=Qualification(status=QualStatus.QUALIFIED, notes=qualified.notes),
+    )
+    gaps = [
+        ctx.put(
+            Gap(
+                ref=claim_id,
+                label=GapLabel.UNATTEMPTED,
+                reason=reason,
+                depends=[digests[claim_id]],
+            )
+        )
+        for claim_id, reason in reasons.items()
+    ]
+    # An intent still held at handoff is an open question for verification, recorded where its claims are.
+    gaps += [
+        ctx.put(
+            Gap(
+                ref=", ".join(item.affected_claim_ids) or "the CAS",
+                label=GapLabel.INCONCLUSIVE,
+                reason=item.question,
+                depends=[digests[cid] for cid in item.affected_claim_ids] or [head.approved_cas],
+            )
+        )
+        for item in content.held
+        if item.resolution is None
+    ]
+    tool = identity()
+    handoff = Handoff(
+        audit=ctx.audit.id,
+        revision=ctx.audit.revision,
+        inventory=pinned.digest,
+        cas=head.approved_cas,
+        fas=digest,
+        tool=ToolIdentity(package_version=tool["version"], package_digest=tool["packageDigest"]),
+        unresolved=[
+            path
+            for path, cover in content.coverage.items()
+            if cover.status is CoverageStatus.UNRESOLVED
+        ],
+        held=content.held,
+        gaps=gaps,
+        depends=[pinned.digest, head.approved_cas, digest, *gaps],
+    )
+    ctx.event("handoff", ctx.put(handoff), "handed to verification")
+    ctx.set_fas(digest)
+    return Status.VERIFYING
+
+
+EDIT_NEXT = "Editing the CAS is the way forward: resuming would replay this same judgment."
+
+
+def amend(ctx: Context, deficiencies: list[DeficiencyOut]) -> Status | Hold:
+    """The amendment entry for a CAS deficiency found outside SCL, such as by a verification check: the approved CAS is
+    amended exactly as a deficiency found while deriving the FAS, and the same judgment applies."""
+    pinned = _pinned(ctx)
+    approved_digest = ctx.head().approved_cas
+    if approved_digest is None:
+        return Hold("The CAS is not approved, so it cannot be amended")
+    approved = ctx.get(approved_digest, CasVersion)
+    content = load(ctx, approved)
+    return _amend(ctx, pinned, content, approved, _cited(ctx, content.claims), deficiencies)
+
+
+def _amend(
+    ctx: Context,
+    pinned: _Pinned,
+    content: Content,
+    approved: CasVersion,
+    cited: list[Source],
+    deficiencies: list[DeficiencyOut],
+) -> Status | Hold:
+    """A CAS deficiency: draft an amendment of the approved CAS and judge it. A ready amendment is stored unqualified and
+    becomes the head last, so a crash leaves the head as it was. The approved CAS stays in force until it is approved
+    again; the approval then marks the claims the amendment dropped as stale."""
+    deficiency = [{"claimIds": row.claim_ids, "reason": row.reason} for row in deficiencies]
+    answer = ctx.ask(
+        "generator",
+        "cas.amend",
+        artifact={
+            "claims": [claim_wire(claim) for claim in content.claims],
+            "deficiencies": deficiency,
+        },
+        schema=AMEND_SCHEMA,
+        sources=cited,
+        parse=AmendOut.model_validate,
+    )
+    rows = [ClaimIn.model_validate(claim.model_dump()) for claim in content.claims]
+    position = {row.id: index for index, row in enumerate(rows)}
+    changed = {row.id for row in answer.claims}
+    for row in answer.claims:
+        if row.id in position:
+            rows[position[row.id]] = row
+        else:
+            rows.append(row)
+    claims, problems = _claims(pinned, rows)
+    if not answer.claims:
+        problems.append("it changes no claim")
+    if problems:
+        return Hold(
+            f"The proposed CAS amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
+            HoldAction.EDIT_SPECIFICATION,
+        )
+    amended_claims = [claim for claim in claims if claim.id in changed]
+    judged = ctx.ask(
+        "discriminator",
+        "cas.amendment.judge",
+        artifact={
+            "deficiencies": deficiency,
+            "amendment": {"claims": [claim_wire(claim) for claim in amended_claims]},
+        },
+        schema=AMEND_JUDGE_SCHEMA,
+        sources=_dedupe([*cited, *_cited(ctx, amended_claims)]),
+        parse=AmendJudgeOut.model_validate,
+    )
+    if judged.verdict != "ready":
+        reason_text = judged.notes.strip() or "the Discriminator found it unjustified"
+        return Hold(
+            f"The proposed CAS amendment did not qualify: {reason_text}. {EDIT_NEXT}",
+            HoldAction.EDIT_SPECIFICATION,
+        )
+
+    amended = Content(
+        claims=claims, coverage=content.coverage, held=content.held, merges=content.merges
+    )
+    digest = save(ctx.put, amended, version=approved.version + 1, qualification=Qualification())
+    ctx.set_cas(digest)  # the head moves last, so a crash before it re-runs the amendment cleanly
+    return Status.DRAFTING_CAS

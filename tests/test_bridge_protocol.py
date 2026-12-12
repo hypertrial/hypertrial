@@ -21,15 +21,15 @@ def exchange(state, *lines: bytes) -> list[dict]:
     return [json.loads(line) for line in output.getvalue().splitlines()]
 
 
-def test_initialize_answers_with_protocol_two(state):
-    [response] = exchange(state, b'{"id":1,"method":"initialize","params":{"protocol":2}}\n')
-    assert response["id"] == 1 and response["result"]["protocol"] == 2
+def test_initialize_answers_with_protocol_three(state):
+    [response] = exchange(state, b'{"id":1,"method":"initialize","params":{"protocol":3}}\n')
+    assert response["id"] == 1 and response["result"]["protocol"] == 3
 
 
 def test_an_oversized_frame_is_refused_and_the_next_request_still_runs(state):
     oversized = b"x" * (MAX_MESSAGE + 10) + b"\n"
     refused, answered = exchange(
-        state, oversized, b'{"id":1,"method":"initialize","params":{"protocol":2}}\n'
+        state, oversized, b'{"id":1,"method":"initialize","params":{"protocol":3}}\n'
     )
     assert refused == {
         "id": None,

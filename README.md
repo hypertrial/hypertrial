@@ -4,7 +4,7 @@ Hypertrial audits existing software. Agents draft a specification of what the co
 
 The audit itself is being built. This checkout currently holds only the plumbing it will run on.
 
-The skeleton contains: the Docker runner (Colima VM, one network-less container per command), the sandboxed command worker, the image builder and the Lean proof checker image, the Claude agent client, the Keychain-backed OpenAI key, and the stdio bridge that Duke uses (`hypertrial bridge --stdio`, protocol 2). The Claude cost cap and the hash-chained decision journal are kept library code; the CLI and the bridge do not reach them yet.
+The skeleton contains: the Docker runner (Colima VM, one network-less container per command), the sandboxed command worker, the image builder and the Lean proof checker image, the Claude agent client, the Keychain-backed Claude API key, and the stdio bridge that Duke uses (`hypertrial bridge --stdio`, protocol 2). The Claude cost cap and the hash-chained decision journal are kept library code; the CLI and the bridge do not reach them yet.
 
 Duke, the presentation app, lives in [`duke/`](duke/README.md) with its own [AGENTS.md](duke/AGENTS.md).
 

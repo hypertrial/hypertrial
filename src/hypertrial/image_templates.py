@@ -22,7 +22,7 @@ WORKDIR /src
 COPY pyproject.toml uv.lock ./
 RUN UV_PROJECT_ENVIRONMENT=/opt/hypertrial/link/.venv uv sync --locked --no-install-project
 # UV_NO_SYNC: `uv run` uses the linked environment as built; a sync would try to build the project offline and fail.
-ENV PYTHONPATH=/work/src:/work UV_OFFLINE=1 UV_NO_SYNC=1
+ENV UV_OFFLINE=1 UV_NO_SYNC=1
 """.replace("__DEBIAN__", _DEBIAN_PYTHON)
 
 # The Hypertrial-owned Lean image, built by runner.image.build with template lean.
@@ -30,6 +30,28 @@ ENV PYTHONPATH=/work/src:/work UV_OFFLINE=1 UV_NO_SYNC=1
 LEAN_VERSION = "4.35.0"
 LEAN_ARCHIVE_SHA256 = "c8f0f8a3920e839718b1343e6781fd80a3e9b1024fbcd7078eb30f54e806b028"
 LEAN_TAG = f"hypertrial-lean:{LEAN_VERSION}"
+# The Hypertrial-owned z3 image, built by runner.image.build with template z3. A separate image from Lean, so the
+# Lean checker's trusted image and its policy digest do not change. The glibc 2.38 build needs the trixie base.
+Z3_VERSION = "5.5.0"
+Z3_ARCHIVE_SHA256 = "ea6cab8160d549d7e558f82f3ab0465ce2abb5d3acb53b2b846c44c02f1b9461"
+Z3_TAG = f"hypertrial-z3:{Z3_VERSION}"
+Z3 = rf"""FROM {_DEBIAN_PYTHON} AS fetch
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && rm -rf /var/lib/apt/lists/*
+ARG Z3_VERSION={Z3_VERSION}
+ARG Z3_SHA256={Z3_ARCHIVE_SHA256}
+RUN set -eu; cd /tmp; f=z3-$Z3_VERSION-arm64-glibc-2.38; \
+    curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 -o $f.zip \
+      https://github.com/Z3Prover/z3/releases/download/z3-$Z3_VERSION/$f.zip; \
+    echo "$Z3_SHA256  $f.zip" | sha256sum -c -; unzip -q $f.zip "$f/bin/z3" "$f/bin/libz3.so"; \
+    mkdir -p /opt/z3/bin; mv $f/bin/z3 $f/bin/libz3.so /opt/z3/bin/; /opt/z3/bin/z3 --version | grep -q "^Z3 version $Z3_VERSION "
+FROM {_DEBIAN_PYTHON}
+COPY --from=fetch /opt/z3 /opt/z3
+RUN chmod -R a+rX,go-w /opt/z3
+ENV PATH=/opt/z3/bin:/usr/bin:/bin HOME=/tmp LANG=C.UTF-8
+USER 65534:65534
+"""
+
 LEAN = rf"""FROM {_DEBIAN} AS fetch
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl zstd tar \
  && rm -rf /var/lib/apt/lists/*

@@ -22,10 +22,13 @@ export function coreIdentity(bin: string): CorePin {
   return pin.data;
 }
 
-// The exact pair: Duke expects the identity of the in-tree Hypertrial build. Read on every call, so a rebuilt build is seen without restarting Duke.
+// The exact pair: Duke expects the identity of the in-tree Hypertrial build. Read once per process and tree, since running `--version` on every connect blocks the event loop.
+const pinCache = new Map<string, CorePin>();
 export function expectedCorePin(tree = inTreeCore): CorePin {
   if (!existsSync(tree)) throw new Error('The in-tree Hypertrial build is missing at .venv/bin/hypertrial. Run `uv sync --locked` at the repository root.');
-  return coreIdentity(tree);
+  let pin = pinCache.get(tree);
+  if (!pin) { pin = coreIdentity(tree); pinCache.set(tree, pin); }
+  return pin;
 }
 /** A definite Hypertrial refusal. Its code distinguishes it from a lost reply. */
 // A runner `conflict` names the operation already in progress.
@@ -35,6 +38,8 @@ export class CoreNotSent extends Error {}
 
 // The spec's frame limit for one newline-delimited message.
 const MAX_FRAME_BYTES = 1024 * 1024;
+// After a failed connect, calls fail fast for this long instead of spawning the bridge again.
+const RECONNECT_BACKOFF_MS = 5000;
 
 export class CoreBridge extends EventEmitter {
   private process?: ChildProcessWithoutNullStreams;
@@ -46,15 +51,17 @@ export class CoreBridge extends EventEmitter {
   // Bytes of the unfinished frame, counted once per chunk and once per consumed line.
   private pendingBytes = 0;
   private closed = false;
+  private retryAt = 0;
   // Children that failed or closed and are still stopping; close() waits for each.
   private stops = new Set<Promise<void>>();
   constructor(private bin: string, private state: string, private pin: () => CorePin = expectedCorePin) { super(); }
   async call(method: string, params: Record<string, unknown> = {}): Promise<any> {
     if (this.closed) throw new CoreNotSent('Hypertrial bridge is closed.');
     if (!this.ready) {
+      if (Date.now() < this.retryAt) throw new CoreNotSent('Hypertrial is not available yet. Try again in a moment.');
       const ready = this.connect();
       this.ready = ready;
-      ready.catch(() => { if (this.ready === ready) this.ready = undefined; });
+      ready.catch(() => { if (this.ready === ready) this.ready = undefined; this.retryAt = Date.now() + RECONNECT_BACKOFF_MS; });
     }
     let hello: any;
     try { hello = await this.ready; } catch (error) { throw new CoreNotSent((error as Error).message); }
@@ -99,11 +106,11 @@ export class CoreBridge extends EventEmitter {
     child.stdin.on('error', error => { if (this.process === child) this.fail(error); });
     child.on('exit', () => { if (this.process === child) this.fail(new Error('Hypertrial bridge disconnected before replying.')); });
     try {
-      const response = await this.send('initialize', { protocol: 2 });
+      const response = await this.send('initialize', { protocol: 3 });
       if (this.process !== child) throw new Error('Hypertrial bridge disconnected during initialization');
       let hello: { instanceId: string; core: CorePin };
       try { hello = validateBridgeResult('initialize', response); }
-      catch { throw new Error('Hypertrial bridge returned an invalid protocol 2 initialize response. Use a bridge-enabled Hypertrial build.'); }
+      catch { throw new Error('Hypertrial bridge returned an invalid protocol 3 initialize response. Use a bridge-enabled Hypertrial build.'); }
       if (hello.core.version !== pin.version || hello.core.packageDigest !== pin.packageDigest) {
         throw new Error(`Hypertrial bridge is not the paired build. Duke expects Hypertrial ${pin.version} (${pin.packageDigest}), but the bridge reports ${hello.core.version} (${hello.core.packageDigest}). Start the in-tree build (uv sync --locked at the repository root).`);
       }

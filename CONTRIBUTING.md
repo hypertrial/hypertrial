@@ -24,4 +24,4 @@ The Lean image has no CLI command. Build it through the bridge with `runner.imag
 
 ## Keys
 
-The OpenAI key is stored in the macOS login Keychain, never in the repository or in argv: `uv run hypertrial settings api-key set`.
+The Claude API key is stored in the macOS login Keychain, never in the repository or in argv: `uv run hypertrial settings api-key set`.

@@ -1,0 +1,784 @@
+"""Records of a v1 audit, from the audit itself through its checks, runs, findings and report.
+
+Every record is frozen and rejects unknown fields. Records that rest on other records name their digests in `depends`
+(claim, obligation, check, run, finding, then report). A record with a named digest field (a CAS version's claims, a
+run's check) must list the same digests in `depends`, so the store walks the same edges the record states. Staleness is
+not a field: store.py keeps it in an index, so a record's digest never changes.
+"""
+
+import re
+from collections.abc import Iterable
+from enum import StrEnum
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Literal, Self
+
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    model_validator,
+)
+
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+Ident = Annotated[str, StringConstraints(pattern=rf"^{ID.pattern}$")]
+Ref = Annotated[
+    str, StringConstraints(pattern=rf"^{ID.pattern}@[1-9][0-9]*$")
+]  # obligation ID@version
+Digest = Annotated[str, StringConstraints(pattern=rf"^{DIGEST.pattern}$")]
+ObjectId = Annotated[str, StringConstraints(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")]
+Text = Annotated[str, StringConstraints(min_length=1)]
+
+
+def _relative(value: str) -> str:
+    parts = value.split("/")
+    if (
+        "\\" in value
+        or any(ord(char) < 32 for char in value)
+        or any(part in ("", ".", "..") for part in parts)
+        or PurePosixPath(value).is_absolute()
+    ):
+        raise ValueError(f"not a normalised relative path: {value!r}")
+    return value
+
+
+def _absolute(value: str) -> str:
+    if not Path(value).is_absolute():
+        raise ValueError(f"not an absolute path: {value!r}")
+    return value
+
+
+RelPath = Annotated[str, AfterValidator(_relative)]
+AbsPath = Annotated[str, AfterValidator(_absolute)]
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _unique(values: Iterable[object], what: str) -> None:
+    listed = list(values)
+    if len(set(listed)) != len(listed):
+        raise ValueError(f"duplicate {what}")
+
+
+class AuditStatus(StrEnum):
+    DRAFTING_CAS = "drafting_cas"
+    AWAITING_CAS_APPROVAL = "awaiting_cas_approval"
+    DERIVING_FAS = "deriving_fas"
+    VERIFYING = "verifying"
+    AWAITING_REVIEW = "awaiting_review"
+    PUBLISHED = "published"
+    HELD = "held"
+    INCOMPLETE = "incomplete"
+    INTERRUPTED = "interrupted"
+
+
+class InventoryKind(StrEnum):
+    CODE = "code"
+    TEST = "test"
+    DOC = "doc"
+    OTHER = "other"
+
+
+class ClaimKind(StrEnum):
+    OBSERVATION = "observation"
+    INFERENCE = "inference"
+    UNKNOWN = "unknown"
+
+
+class CoverageStatus(StrEnum):
+    MAPPED = "mapped"
+    UNRESOLVED = "unresolved"
+    OUT_OF_SCOPE = "out_of_scope"
+
+
+class QualStatus(StrEnum):
+    UNQUALIFIED = "unqualified"
+    QUALIFIED = "qualified"
+    REJECTED = "rejected"
+
+
+class Evidence(StrEnum):
+    BEHAVIORAL = "behavioral"
+    PROOF = "proof"
+
+
+class CheckKind(StrEnum):
+    TRACE = "trace"
+    Z3 = "z3"
+    LEAN = "lean"
+
+
+class RunOutcome(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    ERROR = "error"
+    STOPPED = "stopped"
+
+
+class ProofStatus(StrEnum):
+    VALIDATED = "validated"  # z3 proved the negation unsatisfiable, or the Lean checker accepted the solution
+    REFUTED = "refuted"  # z3 found a model of the negation
+    UNKNOWN = "unknown"  # z3 gave up
+    REJECTED = "rejected"  # the check itself is not acceptable: a script or a solution that does not qualify
+    INCOMPLETE = "incomplete"  # the checker did not finish
+
+
+# How a proof's status reads as a run's outcome: only a validated proof passes, only a refuted one fails.
+PROOF_OUTCOMES = {
+    ProofStatus.VALIDATED: RunOutcome.PASSED,
+    ProofStatus.REFUTED: RunOutcome.FAILED,
+    ProofStatus.UNKNOWN: RunOutcome.ERROR,
+    ProofStatus.REJECTED: RunOutcome.ERROR,
+    ProofStatus.INCOMPLETE: RunOutcome.ERROR,
+}
+
+
+class Verdict(StrEnum):
+    SUPPORTS = "supports"
+    CONTRADICTS = "contradicts"
+    OPEN = "open"
+
+
+class FindingState(StrEnum):
+    CANDIDATE = "candidate"
+    CORROBORATED = "corroborated"
+    REJECTED = "rejected"
+
+
+class CritiqueVerdict(StrEnum):
+    REPRODUCED = "reproduced"
+    WITNESS_CONFIRMED = "witness_confirmed"
+    CONFIRMED = "confirmed"  # a supports finding's evidence meets its obligation's standard
+    REJECTED = "rejected"
+
+
+# Critique verdicts that count toward corroborating a contradiction, and toward confirming a supports finding.
+CORROBORATING = frozenset({CritiqueVerdict.REPRODUCED, CritiqueVerdict.WITNESS_CONFIRMED})
+CONFIRMING = frozenset({CritiqueVerdict.CONFIRMED})
+
+
+class ResultKind(StrEnum):
+    ESTABLISHED = "established"
+    BUG = "bug"
+    MODEL_RESULT_WITH_GAP = "model_result_with_gap"  # a proof of a model, with no tying trace or no model-to-code evidence
+    GAP = "gap"
+
+
+class GapLabel(StrEnum):
+    INCONCLUSIVE = "inconclusive"
+    UNSUPPORTED = "unsupported"
+    UNATTEMPTED = "unattempted"
+
+
+class ReportState(StrEnum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+
+
+class HoldAction(StrEnum):
+    """What a person can do about a held, incomplete or interrupted audit; the wire's holdAction."""
+
+    RESUME = "resume"
+    RAISE_BUDGET = "raise_budget"
+    EDIT_SPECIFICATION = "edit_specification"
+    NEW_AUDIT = "new_audit"
+    OPEN_SETTINGS = "open_settings"
+
+
+# Audit statuses that name why work stopped, and so must carry a hold reason.
+STOPPED_STATUSES = frozenset({AuditStatus.HELD, AuditStatus.INCOMPLETE, AuditStatus.INTERRUPTED})
+# Stopped audits that a run continues from the status in resume_from.
+RESUMABLE = frozenset({AuditStatus.HELD, AuditStatus.INTERRUPTED})
+
+
+class Scope(Record):
+    paths: list[RelPath] = []  # empty means the whole repository
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _unique_paths(self) -> Self:
+        _unique(self.paths, "scope path")
+        return self
+
+
+class Budget(Record):
+    dollars: float = Field(gt=0, allow_inf_nan=False)
+    wall_clock_seconds: float = Field(gt=0, allow_inf_nan=False)
+    scl_rounds: int = Field(ge=1)  # per-loop round caps
+    ivl_rounds: int = Field(ge=1)
+
+
+class Audit(Record):
+    id: Ident
+    repo: AbsPath
+    revision: ObjectId  # full commit ID the audit pins
+    scope: Scope
+    model: Text
+    budget: Budget
+    status: AuditStatus
+    hold_reason: Text | None = None
+    hold_action: HoldAction | None = (
+        None  # what fixes a stopped audit; set exactly when hold_reason is
+    )
+    resume_from: AuditStatus | None = None  # the status a held or interrupted audit continues from
+    created: AwareDatetime
+    prior: Ident | None = None  # the audit this one re-audits
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if (self.status in STOPPED_STATUSES) != (self.hold_reason is not None):
+            raise ValueError(
+                "a hold reason is required exactly when the audit is held, incomplete or interrupted"
+            )
+        if (self.status in STOPPED_STATUSES) != (self.hold_action is not None):
+            raise ValueError(
+                "a hold action is required exactly when the audit is held, incomplete or interrupted"
+            )
+        if (self.status in RESUMABLE) != (self.resume_from is not None):
+            raise ValueError(
+                "a resume point is required exactly when the audit is held or interrupted"
+            )
+        if self.prior == self.id:
+            raise ValueError("an audit cannot re-audit itself")
+        return self
+
+
+class InventoryItem(Record):
+    path: RelPath
+    kind: InventoryKind
+    blob_digest: ObjectId  # Git object ID of the blob at the pinned revision
+    symlink: bool = False  # the blob is a link target, which is never classified as code or tests
+
+    @model_validator(mode="after")
+    def _symlink_is_other(self) -> Self:
+        if self.symlink and self.kind is not InventoryKind.OTHER:
+            raise ValueError("a symlink is classified other")
+        return self
+
+
+class Inventory(Record):
+    revision: ObjectId
+    items: list[InventoryItem]
+
+    @model_validator(mode="after")
+    def _unique_paths(self) -> Self:
+        _unique((item.path for item in self.items), "inventory path")
+        return self
+
+
+class Source(Record):
+    path: RelPath
+    lines: tuple[int, int] | None = None  # 1-based, inclusive
+
+    @model_validator(mode="after")
+    def _line_range(self) -> Self:
+        if self.lines is not None and not 1 <= self.lines[0] <= self.lines[1]:
+            raise ValueError("line range must start at 1 or later and not end before it starts")
+        return self
+
+
+class Claim(Record):
+    id: Ident
+    parent: Ident | None = None
+    text: Text
+    kind: ClaimKind
+    sources: list[Source] = Field(min_length=1)
+    acceptance: list[Text] = []
+    depends_on: list[Ident] = []  # claim IDs
+    assumptions: list[Text] = []
+
+    @model_validator(mode="after")
+    def _links(self) -> Self:
+        _unique(self.depends_on, "claim dependency")
+        if self.parent == self.id or self.id in self.depends_on:
+            raise ValueError("a claim cannot be its own parent or dependency")
+        return self
+
+
+class Coverage(Record):
+    status: CoverageStatus
+    claim_ids: list[Ident] = []
+
+    @model_validator(mode="after")
+    def _claims(self) -> Self:
+        if (self.status is CoverageStatus.MAPPED) != bool(self.claim_ids):
+            raise ValueError("only mapped coverage names claim IDs")
+        _unique(self.claim_ids, "coverage claim ID")
+        return self
+
+
+class HeldIntent(Record):
+    """A question about intent that the CAS raised. A supported intent is kept with its resolution and assumptions, so later
+    rounds do not infer it again; an unresolved item is still held at approval."""
+
+    question: Text
+    affected_claim_ids: list[Ident] = []
+    resolution: Text | None = None  # None while the item is still held
+    assumptions: list[Text] = []  # what the resolution rests on
+
+
+class Qualification(Record):
+    status: QualStatus = QualStatus.UNQUALIFIED
+    notes: str = ""  # the Discriminator's notes
+
+
+class CasVersion(Record):
+    version: int = Field(ge=1)
+    claims: list[Digest]  # digests of the Claim records in this version
+    coverage: dict[RelPath, Coverage]  # keyed by inventory path
+    held: list[HeldIntent] = []
+    merges: dict[Ident, list[Ident]] = {}  # prior claim ID to the claim IDs it became
+    qualification: Qualification = Field(default_factory=Qualification)
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends_on_claims(self) -> Self:
+        _unique(self.claims, "claim digest")
+        if self.depends != self.claims:
+            raise ValueError("depends must list the claim digests, in order")
+        return self
+
+
+class Obligation(Record):
+    id: Ident
+    version: int = Field(ge=1)
+    statement: Text
+    claim_ids: list[Ident] = Field(min_length=1)
+    assumptions: list[Text] = []
+    cornerstone: bool
+    evidence: Evidence
+    qualification: Qualification = Field(default_factory=Qualification)
+    depends: list[Digest]  # digests of the Claim records it rests on
+
+    @model_validator(mode="after")
+    def _claims(self) -> Self:
+        _unique(self.claim_ids, "obligation claim ID")
+        return self
+
+
+class FasVersion(Record):
+    version: int = Field(ge=1)
+    cas: Digest  # the CAS version this FAS derives from
+    obligations: list[Digest]
+    # Prior obligation ref to the refs it became, as the CAS merge map does for claims. Assumptions and
+    # counterexample findings carry over to the new obligations through this map.
+    merges: dict[Ref, list[Ref]] = {}
+    # The highest version each obligation ID has reached in this audit's FAS versions, so a removed ID that returns
+    # does not restart at version 1.
+    versions: dict[Ident, int] = {}
+    qualification: Qualification = Field(default_factory=Qualification)
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        _unique(self.obligations, "obligation digest")
+        if self.depends != [self.cas, *self.obligations]:
+            raise ValueError("depends must list the CAS digest, then the obligation digests")
+        for targets in self.merges.values():
+            _unique(targets, "merge target")
+        return self
+
+
+class Returns(Record):
+    kind: Literal["returns"] = "returns"
+    value: JsonValue
+
+
+class Raises(Record):
+    kind: Literal["raises"] = "raises"
+    exception: Ident
+
+
+Outcome = Annotated[Returns | Raises, Field(discriminator="kind")]
+
+
+class Expected(Record):
+    observation: Ident
+    obligations: list[Ref] = Field(
+        min_length=1
+    )  # the exact obligation versions this observation tests
+    outcome: Outcome
+
+
+class Observation(Record):
+    step: Ident
+    observation: Ident
+    outcome: Outcome
+
+
+class Construct(Record):
+    op: Literal["construct"] = "construct"
+    id: Ident
+    target: Text  # class or function path
+    args: list[JsonValue] = []
+    expect: Expected
+
+
+class Call(Record):
+    op: Literal["call"] = "call"
+    id: Ident
+    receiver: Ident  # ID of the construct step that made the object
+    method: Ident
+    args: list[JsonValue] = []
+    expect: Expected
+
+
+Step = Annotated[Construct | Call, Field(discriminator="op")]
+
+
+class TraceBody(Record):
+    entry_point: Text
+    initial_state: dict[str, JsonValue] = {}
+    preconditions: list[Text] = []
+    steps: list[Step] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _steps(self) -> Self:
+        _unique((step.id for step in self.steps), "step ID")
+        _unique((step.expect.observation for step in self.steps), "observation ID")
+        built: set[str] = set()
+        for step in self.steps:
+            if isinstance(step, Construct):
+                built.add(step.id)
+            elif step.receiver not in built:
+                raise ValueError(
+                    f"call {step.id} has no earlier construct for receiver {step.receiver}"
+                )
+        return self
+
+
+class ProofBody(Record):
+    source: Text  # z3: the SMT-LIB2 script, which asserts the negation of the property; lean: the submitted solution
+    stated_property: Text  # z3: the model property in words; lean: the approved Lean source with its theorem statements
+    theorem: Ident | None = None  # lean: the approved theorem the solution must prove
+    allowed_imports: list[Text] = []  # lean: the modules the solution may import
+    permitted_axioms: list[Text] = []  # lean: the axioms the theorem may depend on
+    model_of: list[
+        Source
+    ]  # the code this proof's model stands for; empty makes the result a model result
+
+
+class Controls(Record):
+    known_good: list[list[Observation]] = []  # sequences the comparator must accept
+    known_bad: list[list[Observation]] = []  # sequences the comparator must reject
+
+
+class Check(Record):
+    id: Ident
+    kind: CheckKind
+    obligations: list[Ref] = Field(min_length=1)
+    body: TraceBody | ProofBody
+    controls: Controls = Field(default_factory=Controls)
+    coverage: str = ""
+    qualification: Qualification = Field(default_factory=Qualification)
+    depends: list[Digest]  # digests of the Obligation records it tests
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if isinstance(self.body, TraceBody) != (self.kind is CheckKind.TRACE):
+            raise ValueError(
+                "a trace check needs a trace body; z3 and lean checks need a proof body"
+            )
+        if self.kind is CheckKind.LEAN and getattr(self.body, "theorem", None) is None:
+            raise ValueError("a lean check names the approved theorem it proves")
+        _unique(self.obligations, "obligation ref")
+        return self
+
+
+class ToolIdentity(Record):
+    package_version: Text
+    package_digest: Digest  # the digest of the Hypertrial package's Python sources
+    harness_sha256: Digest | None = (
+        None  # a trace run: the trace harness bytes that ran in the sandbox
+    )
+    checker: dict[str, JsonValue] | None = (
+        None  # a proof run: the z3 or Lean checker identity, with its image
+    )
+    image_id: Text | None = None  # a trace run: the target image the harness ran in
+    interpreter: Text | None = (
+        None  # a trace run: the target's Python version, as the harness reports it
+    )
+
+
+class Observed(Record):
+    step: Ident
+    observation: Ident
+    expected: Outcome  # the outcome the step's expectation names
+    observed: Outcome
+    sha256: Text | None = (
+        None  # the digest of the full canonical returned value, when JSON carries it
+    )
+    matched: bool
+
+
+class ProofResult(Record):
+    status: ProofStatus
+    detail: Text
+    counterexample: str | None = None  # the model z3 found for a refuted property
+
+    @model_validator(mode="after")
+    def _counterexample(self) -> Self:
+        if self.counterexample is not None and self.status is not ProofStatus.REFUTED:
+            raise ValueError("only a refuted proof has a counterexample")
+        return self
+
+
+class RunRecord(Record):
+    check: Digest  # digest of the Check record that ran
+    revision: ObjectId
+    image: Text | None = (
+        None  # the image the run executed in: the target's for a trace, the checker's for a proof
+    )
+    tool: ToolIdentity
+    entry_point: Text | None = None  # a trace run names the entry point it ran
+    observations: list[Observed] = []
+    unattempted: list[Ident] = []  # step IDs never reached
+    outcome: RunOutcome
+    limits: list[Text] = []  # what the run could not establish, such as a model-only result
+    proof: ProofResult | None = None  # a proof run's result, in place of observations
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.depends != [self.check]:
+            raise ValueError("depends must list the check digest")
+        if self.proof is not None:
+            if self.observations or self.unattempted or self.entry_point is not None:
+                raise ValueError(
+                    "a proof run has no observations, unattempted steps or entry point"
+                )
+            if self.outcome is not PROOF_OUTCOMES[self.proof.status]:
+                raise ValueError("a proof run's outcome follows from its proof status")
+            return self
+        if self.image is None or self.entry_point is None:
+            raise ValueError("a trace run names its image and its entry point")
+        _unique((item.observation for item in self.observations), "observation ID")
+        attempted = {item.step for item in self.observations}
+        if attempted & set(self.unattempted):
+            raise ValueError("a step cannot be both observed and unattempted")
+        all_matched = all(item.matched for item in self.observations)
+        if self.outcome is RunOutcome.PASSED and (self.unattempted or not all_matched):
+            raise ValueError("a passed run has no unattempted steps and every observation matched")
+        if self.outcome is RunOutcome.FAILED and all_matched:
+            raise ValueError("a failed run has at least one unmatched observation")
+        return self
+
+
+class Critique(Record):
+    agent: Text  # the Discriminator that qualified or reproduced the finding
+    verdict: CritiqueVerdict
+    notes: str = ""
+
+
+class Cite(Record):
+    step: Ident
+    observation: Ident
+
+
+class Finding(Record):
+    id: Ident
+    obligation: Ref
+    verdict: Verdict
+    state: FindingState
+    statement: Text  # the Generator's plain account of the evidence
+    proposer: Text  # the agent that proposed the finding
+    runs: list[Digest] = Field(min_length=1)  # digests of the RunRecords it rests on
+    reproduction: Digest | None = None  # the fresh run that reproduced a contradiction; one of runs
+    cited: list[Cite] = []
+    critiques: list[Critique] = []
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.depends != self.runs:
+            raise ValueError("depends must list the run digests, in order")
+        if self.verdict is Verdict.OPEN:
+            raise ValueError("an open verdict is not a finding: the obligation stays open")
+        if self.reproduction is not None and self.reproduction not in self.runs:
+            raise ValueError("the reproduction is one of the finding's runs")
+        if any(critique.agent == self.proposer for critique in self.critiques):
+            raise ValueError("a finding's proposer cannot critique it")
+        if self.state is not FindingState.CORROBORATED:
+            return self
+        if self.verdict is Verdict.CONTRADICTS:
+            # A bug needs its reproduction and two separate Discriminators, both of which must be positive.
+            agents = {critique.agent for critique in self.critiques}
+            if (
+                self.reproduction is None
+                or len(self.critiques) < 2
+                or len(agents) != len(self.critiques)
+                or any(critique.verdict not in CORROBORATING for critique in self.critiques)
+            ):
+                raise ValueError(
+                    "a corroborated contradiction needs its reproduction and two positive critiques from separate agents"
+                )
+        elif self.verdict is Verdict.SUPPORTS:
+            # An ESTABLISHED result needs two confirmations from separate agents, as a contradiction needs two reproductions.
+            confirming = [critique for critique in self.critiques if critique.verdict in CONFIRMING]
+            if len(confirming) < 2 or len({critique.agent for critique in confirming}) < 2:
+                raise ValueError(
+                    "a corroborated supports finding needs two confirming critiques from separate agents"
+                )
+        else:
+            raise ValueError("only a supports or contradicts finding is corroborated")
+        return self
+
+
+class Gap(Record):
+    ref: Text  # an obligation ref or a claim ID
+    label: GapLabel
+    reason: Text
+    depends: list[Digest]
+
+
+class ResultRow(Record):
+    obligation: Ref
+    cornerstone: bool
+    result: ResultKind
+    evidence: Evidence
+    coverage: str
+    limits: str
+    applicability: Text  # model or implementation
+    fresh: bool = False  # the result was produced against the current inputs
+    replay: list[Digest] = []  # run digests that replay the result
+
+
+class Report(Record):
+    audit: Ident
+    revision: ObjectId
+    scope: Scope
+    cas: Digest
+    fas: Digest
+    summary: Text  # a plain statement of the outcome, including when no supported bugs were found
+    results: list[ResultRow]
+    findings: list[Digest]
+    gaps: list[Digest]
+    state: ReportState
+    frozen_digest: Digest | None = None  # the draft this published report freezes
+    depends: list[Digest]
+
+    @property
+    def expected_depends(self) -> list[str]:
+        """The digests this report rests on, in order: CAS, FAS, findings, gaps, replay runs, then the draft."""
+        replay = [digest for row in self.results for digest in row.replay]
+        expected = [self.cas, self.fas, *self.findings, *self.gaps, *replay]
+        if self.frozen_digest is not None:
+            expected.append(self.frozen_digest)
+        return list(dict.fromkeys(expected))
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.depends != self.expected_depends:
+            raise ValueError(
+                "depends must list the report's digests: " + ", ".join(self.expected_depends)
+            )
+        if (self.state is ReportState.PUBLISHED) != (self.frozen_digest is not None):
+            raise ValueError("a published report names the draft it freezes; a draft names none")
+        return self
+
+
+class Proposal(Record):
+    """One Implementation Verification Loop round's check proposals for a batch of obligations: the checks that qualified
+    and were stored, and the notes that the next round refines from. Its obligations are the ones it asked about."""
+
+    round: int = Field(ge=1)
+    obligations: list[Digest] = Field(min_length=1)  # digests of the Obligation records asked about
+    checks: list[Digest] = []  # digests of the qualified Check records this round stored
+    notes: str = ""  # the problems the next round refines from; empty when nothing needs refining
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        _unique(self.obligations, "proposal obligation")
+        _unique(self.checks, "proposal check")
+        if self.depends != [*self.obligations, *self.checks]:
+            raise ValueError("depends must list the obligation digests, then the check digests")
+        return self
+
+
+class Handoff(Record):
+    """What SCL hands to IVL: the approved CAS and the FAS derived from it, with the pinned inputs and the open items.
+
+    The coverage map is not repeated here: it is the coverage of the CAS version named by cas, which is reachable through
+    that digest. Unresolved held intent items are Gap records, so the open items are in gaps as well as in held.
+    """
+
+    audit: Ident
+    revision: ObjectId
+    inventory: Digest  # the pinned Inventory record
+    cas: Digest  # the approved CAS version
+    fas: Digest  # the qualified FAS version derived from it
+    tool: ToolIdentity
+    unresolved: list[RelPath] = []  # inventory paths whose coverage is unresolved
+    held: list[HeldIntent] = []
+    gaps: list[Digest] = []  # Gap records: claims that no obligation covers, with the reason
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        if self.depends != [self.inventory, self.cas, self.fas, *self.gaps]:
+            raise ValueError("depends must list the inventory, CAS, FAS and gap digests, in order")
+        return self
+
+
+class Head(Record):
+    audit: Digest
+    cas: Digest | None = None
+    fas: Digest | None = None
+    report: Digest | None = None
+    approved_cas: Digest | None = (
+        None  # the CAS version the human approved, which the FAS derives from
+    )
+
+
+class AgentAnswer(Record):
+    """One settled model answer. A resumed step replays it from the journal instead of paying for the call again."""
+
+    role: Literal["generator", "discriminator"]
+    task: Text
+    prompt: Digest  # digest of the prompt text that was sent
+    model: Text
+    cost: float = Field(ge=0)  # dollars
+    answer: str  # the answer's JSON text, as the model returned it
+
+
+class Event(Record):
+    at: AwareDatetime
+    kind: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9._-]{0,63}$")]
+    record: Annotated[str, StringConstraints(pattern=r"^([0-9a-f]{64})?$")] = ""  # empty when none
+    note: str = ""
+
+
+class ChatLink(Record):
+    digest: Digest  # a record the reply names; the engine drops names that are not stored
+    kind: Text
+    label: Text
+
+
+class ChatTurn(Record):
+    """One message of an audit's chat. A reply may propose CAS edits against the head it was read at; nothing applies them."""
+
+    role: Literal["human", "assistant"]
+    text: Text
+    links: list[ChatLink] = []
+    proposed_base: Digest | None = None  # the head CAS the proposed edits were validated against
+    proposed_edits: list[dict[str, JsonValue]] = []
+    depends: list[Digest] = []  # the linked records, then the proposal's base
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if (self.proposed_base is None) != (not self.proposed_edits):
+            raise ValueError("proposed edits name the CAS they were validated against")
+        expected = [
+            *(link.digest for link in self.links),
+            *([self.proposed_base] if self.proposed_base else []),
+        ]
+        if self.depends != list(dict.fromkeys(expected)):
+            raise ValueError("depends must list the linked records, then the proposal's base")
+        return self

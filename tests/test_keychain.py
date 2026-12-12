@@ -4,18 +4,18 @@ import pytest
 
 from hypertrial import keychain
 
-KEY = "sk-test-1234567890abcdef"
-NEW_KEY = "sk-test-replaced-0987654321"
-SECRETS = [pytest.param(keychain.OPENAI, KEY, NEW_KEY, id="openai")]
+KEY = "sk-ant-test-1234567890abcdef"
+NEW_KEY = "sk-ant-test-replaced-0987654321"
+SECRETS = [pytest.param(keychain.ANTHROPIC, KEY, NEW_KEY, id="anthropic")]
 
 
 def calls(log):
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
-def test_the_openai_item_names_are_unchanged():
-    assert (keychain.OPENAI.service, keychain.OPENAI.account) == (
-        "org.hypertrial.openai",
+def test_the_anthropic_item_names_are_unchanged():
+    assert (keychain.ANTHROPIC.service, keychain.ANTHROPIC.account) == (
+        "org.hypertrial.anthropic",
         "api-key",
     )
 
@@ -71,12 +71,13 @@ def test_status_reports_last4_and_never_the_secret(fake_security, item, value, n
 @pytest.mark.parametrize(
     "item, value",
     [
-        (keychain.OPENAI, "sk-short"),
-        (keychain.OPENAI, "sk-" + "a" * 201),
-        (keychain.OPENAI, "pk-test-1234567890abcdef"),
-        (keychain.OPENAI, "sk-test 1234567890abcdef"),
-        (keychain.OPENAI, f"{KEY}\ndelete-generic-password -s x"),
-        (keychain.OPENAI, "sk-test-éééabcdefghijk"),
+        (keychain.ANTHROPIC, "sk-ant-short"),
+        (keychain.ANTHROPIC, "sk-ant-" + "a" * 301),
+        (keychain.ANTHROPIC, "sk-test-1234567890abcdef"),
+        (keychain.ANTHROPIC, "pk-ant-test-1234567890abcdef"),
+        (keychain.ANTHROPIC, "sk-ant-test 1234567890abcdef"),
+        (keychain.ANTHROPIC, f"{KEY}\ndelete-generic-password -s x"),
+        (keychain.ANTHROPIC, "sk-ant-test-éééabcdefghijk"),
     ],
 )
 def test_invalid_value_is_refused_before_security_runs(fake_security, item, value):
@@ -150,4 +151,11 @@ def test_delete_fails_when_the_secret_remains(fake_security, monkeypatch, item, 
 def test_the_guard_keeps_the_real_keychain_out_of_reach():
     assert keychain.SECURITY != "/usr/bin/security"
     with pytest.raises(keychain.KeychainError):
-        keychain.read(keychain.OPENAI)
+        keychain.read(keychain.ANTHROPIC)
+
+
+@pytest.mark.parametrize("length", [20, 300])
+def test_key_lengths_at_the_limits_are_accepted(fake_security, length):
+    value = "sk-ant-" + "a" * length
+    keychain.store(keychain.ANTHROPIC, value)
+    assert keychain.read(keychain.ANTHROPIC) == value

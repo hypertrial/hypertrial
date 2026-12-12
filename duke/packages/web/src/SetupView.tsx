@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
-import type { NextAction, OperationReceipt, RunnerStatus, SystemStatus } from '@hypertrial/contracts';
+import type { NextAction, OperationReceipt, ProofTemplate, ProofToolStatus, RunnerStatus, SystemStatus } from '@hypertrial/contracts';
 import { request } from './api';
 import { KeychainSection } from './KeychainSection';
 import { Dialog, ErrorNotice, Status } from './ui';
@@ -25,7 +25,32 @@ function OperationOutcome({ receipt }: { receipt?: OperationReceipt }) {
   return null;
 }
 
-// Settings: the Docker runner and the OpenAI API key. Duke reads both from Hypertrial; Hypertrial owns every runner change.
+// One proof tool's checker image: its version, whether it is built, and the build that makes it. Builds run on the runner.
+function ProofTool({ template, label, tool, operation, runnerRunning, busy, act }: { template: ProofTemplate; label: string; tool: ProofToolStatus; operation?: string; runnerRunning: boolean; busy: boolean; act: Act }) {
+  // A build this page started is followed by its ID; one Hypertrial already runs is followed from the status.
+  const [started, setStarted] = useState<string>();
+  const operationId = operation ?? started;
+  const receipt = useQuery({ queryKey: ['operation', operationId], queryFn: () => request<OperationReceipt>('/operations/' + encodeURIComponent(operationId!)), enabled: !!operationId, retry: false });
+  const building = !!operation || active(receipt.data);
+  const build = async () => { const result = await act<{ operationId: string }>('/images', { template }); if (result) setStarted(result.operationId); };
+  return <div className="proof-tool">
+    <h3>{label}</h3>
+    <dl className="review-scope">
+      <div><dt>Version</dt><dd>{tool.version}</dd></div>
+      <div><dt>Image</dt><dd>{tool.imageId ? 'Ready' : 'Not Built'}</dd></div>
+    </dl>
+    {building && <p role="status">The {label} image is building. This can take several minutes.</p>}
+    {!building && receipt.data?.status === 'completed' && <p role="status">The {label} image is built.</p>}
+    {receipt.data?.status === 'failed' && <ErrorNotice error={receipt.data.error ?? 'The image build failed.'}/>}
+    {receipt.data?.status === 'incomplete' && <ErrorNotice error={receipt.data.error ?? 'Hypertrial did not report a complete result.'}/>}
+    {!tool.imageId && !building && <div className="section-actions">
+      <button className="button primary" disabled={busy || !runnerRunning} onClick={() => void build()}>Build {label} Image</button>
+      {!runnerRunning && <p className="page-description">Start the runner before building the {label} image.</p>}
+    </div>}
+  </div>;
+}
+
+// Settings: the Docker runner, the proof tools' images and the Claude API key. Duke reads them from Hypertrial; Hypertrial owns every runner change.
 export default function SetupView({ act, busy, error }: { act: Act; busy: boolean; error: unknown }) {
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const status = system.data;
@@ -67,6 +92,13 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
             : runner.state !== 'running' && <button className="button primary" disabled={busy || runnerBusy} onClick={() => void startRunner(false)}>Start Runner</button>}
           {runner.state === 'running' && <button className="button secondary" disabled={busy || runnerBusy} onClick={() => void act('/runner/stop')}>Stop Runner</button>}
         </div>
+      </div>
+    </section>}
+    {status && <section className="settings-section" aria-labelledby="setup-proof-tools">
+      <div><h2 id="setup-proof-tools">Proof Tools</h2><p>The checker images that run Z3 and Lean.</p></div>
+      <div>
+        <ProofTool template="z3" label="Z3" tool={status.z3} operation={status.operations?.z3Image} runnerRunning={runner?.state === 'running'} busy={busy} act={act}/>
+        <ProofTool template="lean" label="Lean" tool={status.lean} operation={status.operations?.leanImage} runnerRunning={runner?.state === 'running'} busy={busy} act={act}/>
       </div>
     </section>}
     {status && <KeychainSection status={status.apiKey}/>}

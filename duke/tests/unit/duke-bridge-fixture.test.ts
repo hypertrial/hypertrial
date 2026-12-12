@@ -5,7 +5,7 @@ import { validateBridgeResult } from '../../packages/contracts/src/index.js';
 
 // The bridge fixture at the repository root is shared with Hypertrial's tests, so every example must match Duke's schemas.
 type Example = { id?: number; result?: unknown; error?: { code: unknown; message: unknown } } & Record<string, unknown>;
-const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../tests/fixtures/duke-bridge-v2.json', import.meta.url)), 'utf8')) as { examples: Record<string, Example> };
+const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../tests/fixtures/duke-bridge-v3.json', import.meta.url)), 'utf8')) as { examples: Record<string, Example> };
 
 // The method whose result each example is, for the results Duke reads. A JSON-RPC reply (id and result) is checked by its result.
 const resultMethods: Record<string, string> = {
@@ -18,23 +18,50 @@ const resultMethods: Record<string, string> = {
   systemStatusWithApiKey: 'system.status',
   systemStatusWithApiKeyError: 'system.status',
   systemStatusLean: 'system.status',
+  leanImageBuilt: 'image.build',
   // A RunnerStatus, the shape system.status carries in runner and runner.stop returns.
   runnerStatusMissing: 'runner.stop',
   runnerStatusRunning: 'runner.stop',
   apiKeySet: 'settings.setApiKey',
   apiKeyCleared: 'settings.clearApiKey',
+  repoRefs: 'repo.refs',
+  auditCreated: 'audit.create',
+  auditList: 'audit.list',
+  auditGet: 'audit.get',
+  auditRunStarted: 'audit.run',
+  auditCancelled: 'audit.cancel',
+  auditBudgetSet: 'audit.setBudget',
+  inventory: 'inventory.get',
+  recordRaw: 'record.get',
+  casView: 'cas.get',
+  casEdited: 'cas.edit',
+  decisionPrepared: 'decision.prepare',
+  decisionCommitted: 'decision.commit',
+  decisionPreparedReview: 'decision.prepare',
+  decisionCommittedReview: 'decision.commit',
+  repoTree: 'repo.tree',
+  chatSent: 'chat.send',
+  chatHistory: 'chat.history',
+  auditGetPublished: 'audit.get',
+  auditGetReaudit: 'audit.get',
+  casViewHeld: 'cas.get',
 };
-const errorExamples = ['conflictError', 'apiKeyInvalidError'];
-// Requests, and lean results Duke no longer reads.
-const notReadByDuke = ['apiKeySetRequest', 'leanImageBuilt', 'leanStatusUnsupportedHost'];
+const errorExamples = ['conflictError', 'apiKeyInvalidError', 'tooLargeError', 'noRunError'];
+// Requests, and a proof-tool status Duke reads only as the lean field of system.status (tested below).
+const notReadByDuke = ['apiKeySetRequest', 'leanStatusUnsupportedHost'];
 const valueOf = (example: Example) => 'id' in example && 'result' in example ? example.result : example;
 
 describe('shared Hypertrial bridge fixture', () => {
   for (const [name, method] of Object.entries(resultMethods)) {
     it(`validates ${name} as a ${method} result`, () => {
-      expect(() => validateBridgeResult(method, valueOf(fixture.examples[name]))).not.toThrow();
+      // auditGetReaudit names only the audit's own fields; its head, budget, meter and events are those of auditGet.
+      const value = name === 'auditGetReaudit' ? { ...fixture.examples.auditGet, ...valueOf(fixture.examples[name]) } : valueOf(fixture.examples[name]);
+      expect(() => validateBridgeResult(method, value)).not.toThrow();
     });
   }
+  it('validates the unsupported-host lean status as the lean field of system.status', () => {
+    expect(() => validateBridgeResult('system.status', { ...valueOf(fixture.examples.systemStatusLean), lean: fixture.examples.leanStatusUnsupportedHost })).not.toThrow();
+  });
   it('gives every error example a code and a message', () => {
     for (const name of errorExamples) expect(fixture.examples[name].error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
   });

@@ -1,0 +1,354 @@
+import { expect, test } from '@playwright/test';
+import { auditId, casView, detail, FakeAudits, head, reportDigest, reportRecords } from '../fixtures/audit';
+import { project } from '../fixtures/ui';
+
+const auditPath = `/projects/${project.id}/audits/${auditId}`;
+const digest = (char: string) => char.repeat(64);
+const editedNotice = 'The specification changed. Check it again before approving.';
+
+// An audit whose report is ready for review, with its records served from the fake.
+function reportDetail(overrides: Record<string, unknown> = {}) {
+  return detail({
+    status: 'awaiting_review',
+    head: { audit: digest('4'), cas: digest('1'), fas: digest('6'), report: reportDigest, approvedCas: digest('1') },
+    report: { digest: reportDigest, state: 'draft' },
+    ...overrides,
+  });
+}
+function seedReport(fake: FakeAudits, bug: boolean) {
+  for (const [key, value] of reportRecords({ bug })) fake.records.set(key, value);
+}
+
+test('Start Audit from the project page starts a run, then the specification waits for approval', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.casViews.set(auditId, casView());
+  await fake.install();
+  await page.goto(`/projects/${project.id}`);
+  await expect(page.getByRole('heading', { name: 'Audits', exact: true })).toBeVisible();
+  await expect(page.getByText('No Audits Yet', { exact: true })).toBeVisible();
+  await page.getByRole('link', { name: 'Start Audit', exact: true }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Start Audit', exact: true })).toBeVisible();
+  await expect(page.getByLabel('Whole Repository')).toBeChecked();
+  await page.getByRole('checkbox', { name: 'src', exact: true }).check();
+  await expect(page.getByLabel('Whole Repository')).not.toBeChecked();
+  await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
+  await expect(page.getByText('Agents are drafting the specification.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  const created = fake.requests.find(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`);
+  expect(created?.body).toEqual({
+    revision: head, scope: { paths: ['src'], note: '' }, model: 'claude-haiku-5-5',
+    budget: { dollars: 10, wallClockSeconds: 3600, sclRounds: 6, ivlRounds: 6 },
+  });
+  expect(fake.requests.filter(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`)).toHaveLength(1);
+  expect(fake.requests.some(request => request.method === 'POST' && request.path === `/audits/${auditId}/run`)).toBe(true);
+  fake.finish('awaiting_cas_approval');
+  await expect(page.getByText('The specification is ready for your approval.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Specification', exact: true })).toBeVisible();
+});
+
+test('a claim is edited, checked again, approved through both dialog steps, and the next run starts', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval', spentDollars: 0.42 }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('The specification is ready for your approval.')).toBeVisible();
+  await page.getByRole('button', { name: 'Edit Claim c1', exact: true }).click();
+  const editDialog = page.getByRole('dialog', { name: 'Edit Claim', exact: true });
+  await editDialog.getByLabel('Claim Text').fill('Queue entries are ordered by arrival time.');
+  await editDialog.getByRole('button', { name: 'Save Claim', exact: true }).click();
+  // The edit moves the audit back to drafting: the approval is hidden until the specification is checked again.
+  await expect(page.getByText(editedNotice, { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Approve Specification', exact: true })).toHaveCount(0);
+  const edit = fake.requests.find(request => request.path === `/audits/${auditId}/cas/edits`);
+  expect(edit?.body).toMatchObject({ baseDigest: digest('1'), edits: [{ op: 'update_claim', claim: { id: 'c1', text: 'Queue entries are ordered by arrival time.' } }] });
+  await page.getByRole('button', { name: 'Check Specification Again', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Approve Specification', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  const approval = page.getByRole('dialog', { name: 'Approve Specification', exact: true });
+  await expect(approval.getByText('You are approving exactly this version.')).toBeVisible();
+  await expect(approval.locator('.fingerprint code')).toHaveText(digest('3'));
+  await expect(approval.getByText('Whole repository')).toBeVisible();
+  await approval.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  await expect(page.getByText('Agents are deriving obligations from the approved specification.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  expect(fake.requests.find(request => request.path === `/audits/${auditId}/decisions`)?.body).toEqual({ kind: 'cas.approval', digest: digest('3') });
+  expect(fake.requests.find(request => request.path === '/decisions/commit')?.body).toEqual({ token: expect.stringMatching(/^token-/), requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+});
+
+test('a budget hold says what it needs, shows the engine reason beneath, and the audit resumes once the budget is raised', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({
+    status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent', holdAction: 'raise_budget', spentDollars: 5,
+    budget: { dollars: 5, wallClockSeconds: 3600, sclRounds: 3, ivlRounds: 5 },
+    meter: { spentDollars: 5, elapsedSeconds: 12.5, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null },
+  }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('The audit reached a limit in its budget. Raise the budget to continue.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Dollar budget reached: $5.00 of $5.00 spent', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Raise Budget', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Raise Budget', exact: true });
+  await dialog.getByLabel('Dollar Budget').fill('10');
+  await dialog.getByRole('button', { name: 'Save and Resume', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  const put = fake.requests.findIndex(request => request.method === 'PUT' && request.path === `/audits/${auditId}/budget`);
+  const run = fake.requests.findIndex(request => request.path === `/audits/${auditId}/run`);
+  expect(put).toBeGreaterThanOrEqual(0);
+  expect(run).toBeGreaterThan(put);
+  expect(fake.requests[put].body).toEqual({ dollars: 10, wallClockSeconds: 3600, sclRounds: 3, ivlRounds: 5 });
+});
+
+test('a held intent item is listed at the specification and resolved with an answer', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [{ question: 'Is arrival order intended?', affectedClaimIds: ['c1'], resolution: null, assumptions: [] }] }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByRole('heading', { name: 'Held Items', exact: true })).toBeVisible();
+  await expect(page.getByText('Is arrival order intended?')).toBeVisible();
+  await page.getByRole('button', { name: 'Resolve Held Item 1', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Resolve Held Item', exact: true });
+  await dialog.getByLabel('Resolution').fill('Arrival order is intended.');
+  await dialog.getByRole('button', { name: 'Save Resolution', exact: true }).click();
+  await expect(page.getByText('Resolved: Arrival order is intended.')).toBeVisible();
+  await expect(page.getByText(editedNotice, { exact: true })).toBeVisible();
+  expect(fake.requests.find(request => request.path === `/audits/${auditId}/cas/edits`)?.body).toEqual({
+    baseDigest: digest('1'), edits: [{ op: 'resolve_held', index: 0, resolution: 'Arrival order is intended.' }],
+  });
+});
+
+test('a resolved held item offers no Resolve action', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [{ question: 'Is arrival order intended?', affectedClaimIds: ['c1'], resolution: 'Yes.', assumptions: ['the queue is in memory only'] }] }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('Resolved: Yes.')).toBeVisible();
+  await expect(page.getByText('Assumes: the queue is in memory only', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Resolve Held Item 1', exact: true })).toHaveCount(0);
+});
+
+test('an approval need in the inbox opens its audit', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  fake.needs = [{ id: `approve-cas:${auditId}`, kind: 'approve-cas', title: project.name, detail: 'The specification is ready for your approval.', action: 'Review Specification', href: auditPath, projectId: project.id, auditId }];
+  await fake.install();
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: '1 Thing Needs You', exact: true })).toBeVisible();
+  await page.locator('.work-row').getByRole('link', { name: 'Review Specification: Clamp', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
+  await expect(page.getByRole('heading', { name: 'Specification', exact: true })).toBeVisible();
+});
+
+test('a specification edited while its approval is open is refused, the dialog closes, and the next approval names the new version', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Approve Specification', exact: true });
+  await expect(dialog.locator('.fingerprint code')).toHaveText(digest('1'));
+  // The head moves on while the dialog is open, so the commit names a version that is no longer current.
+  fake.reviseSpecification();
+  await dialog.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('The specification changed and must be reviewed again.', { exact: true })).toBeVisible();
+  await expect(page.getByText(editedNotice, { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Approve Specification', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Check Specification Again', exact: true }).click();
+  await page.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  const retry = page.getByRole('dialog', { name: 'Approve Specification', exact: true });
+  await expect(retry.locator('.fingerprint code')).toHaveText(digest('3'));
+  await retry.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  await expect(page.getByText('Agents are deriving obligations from the approved specification.')).toBeVisible();
+  expect(fake.requests.filter(request => request.path === `/audits/${auditId}/decisions`).map(request => request.body?.digest)).toEqual([digest('1'), digest('3')]);
+});
+
+test('an approval the engine refuses for an expired token closes the dialog and says it changed; the next approval is prepared again', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  await fake.install();
+  let refused = false;
+  await page.route('**/api/v1/decisions/commit', route => {
+    if (refused) return route.fallback();
+    refused = true;
+    return route.fulfill({ status: 400, json: { error: 'Duke could not accept that request. Check the entries and try again.' } });
+  });
+  await page.goto(auditPath);
+  await page.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Approve Specification', exact: true });
+  await dialog.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText('The specification changed and must be reviewed again.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Approve Specification', exact: true }).getByRole('button', { name: 'Approve Specification', exact: true }).click();
+  await expect(page.getByText('Agents are deriving obligations from the approved specification.')).toBeVisible();
+  expect(fake.requests.filter(request => request.path === `/audits/${auditId}/decisions`)).toHaveLength(2);
+});
+
+test('an edit against a specification that moved on says it was reloaded, and the edit is not applied', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByRole('button', { name: 'Edit Claim c1', exact: true }).click();
+  const editDialog = page.getByRole('dialog', { name: 'Edit Claim', exact: true });
+  await editDialog.getByLabel('Claim Text').fill('A change made from an old view.');
+  fake.reviseSpecification();
+  await editDialog.getByRole('button', { name: 'Save Claim', exact: true }).click();
+  await expect(editDialog).toBeHidden();
+  await expect(page.getByText('This specification changed and was reloaded. Review it, then edit again.', { exact: true })).toBeVisible();
+  await expect(page.getByText('A change made from an old view.')).toHaveCount(0);
+});
+
+test('an interrupted audit says so and offers Resume Audit', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'interrupted' }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('The audit was interrupted. Resume it to continue.')).toBeVisible();
+  await page.getByRole('button', { name: 'Resume Audit', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+});
+
+test('an incomplete audit says why it stopped and offers Start New Audit', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'incomplete', holdReason: 'Scope path is not in the pinned revision: docs/' }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('The audit ended before it finished.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Scope path is not in the pinned revision: docs/', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Start New Audit', exact: true })).toBeVisible();
+});
+
+test('an audit of another project is not found here, with a link back to this project', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ repo: '/work/elsewhere' }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByRole('heading', { name: 'Audit Not Found', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Return to the Project', exact: true })).toHaveAttribute('href', `/projects/${project.id}`);
+});
+
+test('a report with a supported bug shows the replay, and review is completed in two steps', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  seedReport(fake, true);
+  fake.seed(reportDetail());
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('The draft report is ready for your review.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Supported Bugs', exact: true })).toBeVisible();
+  await expect(page.getByText('Dequeue returns the oldest entry.', { exact: true })).toBeVisible();
+  await expect(page.getByText('The second entry comes back as the last one.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Replay', exact: true }).click();
+  const table = page.getByRole('table');
+  await expect(table.getByRole('cell', { name: 'Returns "a"', exact: true })).toBeVisible();
+  await expect(table.getByRole('cell', { name: 'Returns "b"' })).toBeVisible();
+  await expect(table.locator('tr.mismatch')).toHaveCount(1);
+  await expect(table.getByText('Does not match')).toBeVisible();
+  await page.getByRole('button', { name: 'Mark Review Complete', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Complete Review', exact: true });
+  await expect(dialog.getByText('You are completing review of exactly this report.')).toBeVisible();
+  await expect(dialog.locator('.fingerprint code')).toHaveText(reportDigest);
+  await dialog.getByRole('button', { name: 'Mark Review Complete', exact: true }).click();
+  await expect(page.getByText('This report is published.', { exact: true })).toBeVisible();
+  await expect(page.getByText('/Volumes/Reports/audit-e2e-1.html', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Mark Review Complete', exact: true })).toHaveCount(0);
+  expect(fake.requests.find(request => request.path === `/audits/${auditId}/decisions`)?.body).toEqual({ kind: 'review.complete', digest: reportDigest });
+});
+
+test('a report with no supported bugs says so', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  seedReport(fake, false);
+  fake.seed(reportDetail());
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('No supported bugs were found.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Gaps', exact: true })).toBeVisible();
+  // The gap's own row is out of date, because its obligation's result is not fresh.
+  await expect(page.getByRole('listitem').filter({ hasText: 'No trace reaches this model yet.' }).getByText('Out of date', { exact: true })).toBeVisible();
+});
+
+test('the scope picker opens a directory to pick one of its entries, and the audit covers just that path', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  await fake.install();
+  await page.goto(`/projects/${project.id}/audits/new`);
+  await page.getByRole('button', { name: 'Expand src', exact: true }).click();
+  await page.getByRole('checkbox', { name: 'src/queue.py', exact: true }).check();
+  // The checkboxes line up: Whole Repository and a top-level row share a left edge, and a checkbox is not stretched to the field width.
+  const whole = await page.getByRole('checkbox', { name: 'Whole Repository', exact: true }).boundingBox();
+  const src = await page.getByRole('checkbox', { name: 'src', exact: true }).boundingBox();
+  expect(Math.abs(whole!.x - src!.x)).toBeLessThan(1);
+  expect(whole!.width).toBeLessThan(40);
+  await page.getByLabel('Note').fill('Queue only.');
+  await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
+  const created = fake.requests.find(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`);
+  expect(created?.body).toMatchObject({ scope: { paths: ['src/queue.py'], note: 'Queue only.' } });
+});
+
+test('a re-audit starts from a published audit, says the approved specification must be approved again, and shows its base', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(reportDetail({ id: 'audit-prior-1', status: 'published', report: { digest: reportDigest, state: 'published', htmlPath: '/Volumes/Reports/prior.html' } }));
+  await fake.install();
+  await page.goto(`/projects/${project.id}`);
+  await page.getByRole('link', { name: 'Audit a New Revision', exact: true }).click();
+  await expect(page).toHaveURL(/\/projects\/p1\/audits\/new\?prior=audit-prior-1$/);
+  await expect(page.getByText('The last approved specification will be the starting point. It must be checked and approved again.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
+  await expect(page.getByText(`Based on the audit of ${head.slice(0, 7)}`, { exact: false })).toBeVisible();
+  const created = fake.requests.find(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`);
+  expect(created?.body).toMatchObject({ priorAuditId: 'audit-prior-1' });
+});
+
+test('a question is answered in the thread, its claim link scrolls to the claim, and a proposed change is applied', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByLabel('Question').fill('Is the queue ordered?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await expect(page.getByText('Queue entries are ordered by arrival.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Claim c1', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Linked Record', exact: true })).toHaveCount(0);
+  await page.getByLabel('Question').fill('Please propose a coverage change.');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const card = page.locator('.chat-turn').filter({ hasText: 'Map the guide to the queue claim.' });
+  await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toBeVisible();
+  await expect(card.getByText('Set the coverage of docs/guide.md to mapped', { exact: true })).toBeVisible();
+  await card.getByRole('button', { name: 'Apply Changes', exact: true }).click();
+  await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toHaveCount(0);
+  const edit = fake.requests.find(request => request.path === `/audits/${auditId}/cas/edits`);
+  expect(edit?.body).toEqual({ baseDigest: digest('1'), edits: [{ op: 'set_coverage', path: 'docs/guide.md', status: 'mapped', claimIds: ['c1'] }] });
+});
+
+test('a proposed change against a specification that moved on is refused, and the specification reloads', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByLabel('Question').fill('Please propose a coverage change.');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const card = page.locator('.chat-turn').filter({ hasText: 'Map the guide to the queue claim.' });
+  await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toBeVisible();
+  fake.reviseSpecification();
+  await card.getByRole('button', { name: 'Apply Changes', exact: true }).click();
+  await expect(page.getByText('This specification changed and was reloaded. Review it, then edit again.', { exact: true })).toBeVisible();
+  await expect(card.getByRole('heading', { name: 'Proposed Changes', exact: true })).toHaveCount(0);
+});
+
+test('chat is not available while a run is live, and a question refused by Hypertrial says so', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'awaiting_cas_approval', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { scl: 1, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null } }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('Chat is not available while a run is live.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Ask', exact: true })).toBeDisabled();
+  fake.finish('awaiting_cas_approval');
+  await page.reload();
+  await page.route('**/api/v1/audits/*/chat', route => (route.request().method() === 'POST' ? route.fulfill({ status: 409, json: { error: 'Another audit is running in this state directory' } }) : route.fallback()));
+  await page.getByLabel('Question').fill('Is it ready?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Chat is not available while a run is live or the budget is used up.' })).toBeVisible();
+});

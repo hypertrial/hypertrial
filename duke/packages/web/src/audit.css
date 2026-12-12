@@ -1,0 +1,74 @@
+/* Audit screens: the project's audit list, Start Audit, the audit page, and the specification review. Colors come from the theme variables. */
+.section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;margin:0 0 10px}
+.section-head h2,.section-head h3{margin:0}
+.audit-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.audit-row{padding:14px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.audit-row h3{font-size:var(--type-body);display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px}
+.audit-row h3 a{color:var(--text);font-weight:700}
+.audit-row p{color:var(--muted);font-size:var(--type-control);margin-top:4px}
+.audit-row small{color:var(--muted);font-size:var(--type-small)}
+.audit-label{color:var(--muted);font-size:var(--type-small);font-weight:600}
+.audit-section{margin:0 0 28px;min-width:0}
+.audit-section h2{margin:0 0 10px;font-size:var(--type-heading)}
+.audit-status{font-size:var(--type-body);margin:0 0 6px}
+.audit-version{color:var(--muted);font-size:var(--type-small);font-weight:600}
+.audit-form{max-width:46rem}
+.audit-form .audit-section{margin-bottom:24px}
+.audit-form select,.audit-form textarea{display:block;width:100%}
+.audit-form textarea{margin-top:7px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:10px 11px;font:inherit}
+.resolved-commit{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.run-log{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.run-log li{display:grid;grid-template-columns:7rem minmax(0,1fr);gap:12px;padding:9px 0;border-bottom:1px solid var(--line);font-size:var(--type-control)}
+.run-log time{color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--type-small)}
+.activity-title{margin-top:24px}
+.notice{margin:0 0 16px;padding:12px 14px;border-radius:6px;background:var(--soft);color:var(--text);font-size:var(--type-control)}
+.notice p+p{margin-top:6px}
+.held-list{margin:0 0 20px;padding:14px;border:1px solid var(--warning);border-radius:8px}
+.held-list h3{margin:0 0 8px;font-size:var(--type-heading)}
+.held-item{padding:10px 0;border-top:1px solid var(--line)}
+.held-item p{font-size:var(--type-control)}
+.held-item small{color:var(--muted);display:block;margin-bottom:6px}
+.claim-tree{list-style:none;margin:0 0 22px;padding:0;border-top:1px solid var(--line)}
+.claim{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.claim-head{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+.claim p{font-size:var(--type-control)}
+.claim-meta{color:var(--muted);font-size:var(--type-small)!important}
+.claim-actions{display:flex;gap:4px;margin-top:4px}
+.kind{font-size:var(--type-caption);font-weight:700;border:1px solid var(--line);border-radius:20px;padding:2px 8px;color:var(--muted)}
+.kind-inference{color:var(--warning)}
+.kind-unknown{color:var(--danger)}
+.coverage-group{margin-bottom:14px}
+.coverage-group h4{margin:0 0 4px;font-size:var(--type-control)}
+.coverage-group ul{list-style:none;margin:0;padding:0}
+.coverage-group li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0;border-bottom:1px solid var(--line);font-size:var(--type-small)}
+.approve-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
+.approve-bar p{margin:0}
+.fingerprint code{word-break:break-all;font-size:var(--type-small)}
+.report-list{list-style:none;margin:0 0 22px;padding:0;border-top:1px solid var(--line)}
+.report-list li{padding:10px 0;border-bottom:1px solid var(--line);font-size:var(--type-control);overflow-wrap:anywhere}
+.report-list p{margin:0}
+.report-item{padding:12px 0;border-bottom:1px solid var(--line);font-size:var(--type-control)}
+.report-item p{margin:0 0 6px}
+.out-of-date{display:inline-block;margin-top:4px;color:var(--warning);font-size:var(--type-caption);font-weight:700}
+.gap-label{color:var(--warning);font-weight:700}
+.replay{margin:10px 0 4px;overflow-x:auto}
+.replay-table{width:100%;border-collapse:collapse;font-size:var(--type-small)}
+.replay-table th,.replay-table td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.replay-table tr.mismatch td{background:var(--soft);color:var(--danger)}
+.mismatch-mark{font-weight:700}
+.scope-picker{border:0;padding:0;margin:16px 0 14px;min-width:0}
+.scope-picker legend{font-weight:600;margin-bottom:6px}
+.scope-tree{list-style:none;margin:0;padding:0}
+.scope-tree .scope-tree{padding-left:28px}
+.scope-tree > li{margin:2px 0}
+.scope-row{display:flex;align-items:center;gap:4px}
+.scope-toggle{flex:none;width:28px;height:28px;padding:0;text-align:center}
+.scope-row label{display:flex;align-items:center;gap:6px;margin:0;font-size:var(--type-control);color:var(--text)}
+.scope-picker input[type=checkbox]{width:auto;margin:0;padding:0;flex:none}
+.chat-thread{list-style:none;margin:0 0 16px;padding:0}
+.chat-turn{padding:10px 0;border-bottom:1px solid var(--line)}
+.chat-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--type-control);margin:0 0 6px}
+.chat-human .chat-text{color:var(--muted)}
+.chat-links{display:flex;flex-wrap:wrap;gap:6px}
+.chat-turn .notice ul{margin:6px 0;padding-left:20px;font-size:var(--type-small)}
+.chat-form textarea{display:block;width:100%;margin-top:7px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:10px 11px;font:inherit}

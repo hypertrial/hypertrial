@@ -3,8 +3,10 @@ import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useNavigate } from 'react-router-dom';
 import { ChevronRight, FolderGit2, Inbox as InboxIcon, Plus, Settings as SettingsIcon } from 'lucide-react';
-import type { NeedsList, Project, Settings } from '@hypertrial/contracts';
-import { bootstrap, getState, patch, post, request, RequestError } from './api';
+import type { NeedsList, Project, Settings, SystemStatus } from '@hypertrial/contracts';
+import { bootstrap, getState, onAuditEvent, patch, post, request, RequestError } from './api';
+import AuditPage from './AuditPage';
+import AuditSetup from './AuditSetup';
 import Inbox from './Inbox';
 import ProjectPanel, { projectHref } from './ProjectPanel';
 import SetupView from './SetupView';
@@ -21,6 +23,8 @@ export default function App() {
  useEffect(connect, [connect]);
  const state = useQuery({ queryKey: ['state'], enabled: session, refetchInterval: connected ? 15000 : 10000, queryFn: ({ signal }) => getState(signal) });
  const needs = useQuery({ queryKey: ['needs'], enabled: session, refetchInterval: connected ? 15000 : 10000, queryFn: () => request<NeedsList>('/needs') });
+ // The sidebar shows the Hypertrial version; Settings reads the same query.
+ const system = useQuery({ queryKey: ['system'], enabled: session, queryFn: () => request<SystemStatus>('/system'), retry: false });
  // The stream names a new revision; every query on screen refetches what it shows.
  useEffect(() => {
   if (!session) return;
@@ -28,7 +32,9 @@ export default function App() {
   events.onopen = () => { setConnected(true); void client.invalidateQueries(); };
   events.onmessage = () => { void client.invalidateQueries(); };
   events.onerror = () => setConnected(false);
-  return () => events.close();
+  // An audit event names the audit that changed; its page and specification refetch.
+  const stopAudit = onAuditEvent(events, () => { void client.invalidateQueries({ queryKey: ['audit'] }); void client.invalidateQueries({ queryKey: ['cas'] }); });
+  return () => { stopAudit(); events.close(); };
  }, [session, client]);
  useEffect(() => { document.documentElement.dataset.theme = state.data?.settings.theme || 'system'; }, [state.data?.settings.theme]);
  const act = async <T,>(path: string, body?: unknown): Promise<T | undefined> => { setBusy(true); setError(undefined); try { return await post<T>(path, body); } catch(e) { setError(e); return undefined; } finally { setBusy(false); void client.invalidateQueries(); } };
@@ -44,7 +50,7 @@ export default function App() {
   <aside className="sidebar">
    <div className="brand">
     <div className="brand-wordmark"><span aria-hidden="true">{'{'}</span> Hypertrial<span aria-hidden="true">{'}'}</span></div>
-    <span className="brand-product">Duke <small>v0.1</small></span>
+    <span className="brand-product">Duke {system.data && <small>v{system.data.core.version}</small>}</span>
    </div>
    <nav className="main-nav" aria-label="Workspace">
     <NavLink to="/" end><InboxIcon size={17}/> Needs You{needsItems.length > 0 && <span className="count">{needsItems.length}</span>}</NavLink>
@@ -65,6 +71,8 @@ export default function App() {
    <Routes>
     <Route path="/" element={<Inbox data={data} needs={needs} add={() => setRepoOpen(true)}/>}/>
     <Route path="/projects/:id" element={<ProjectPanel data={data}/>}/>
+    <Route path="/projects/:id/audits/new" element={<AuditSetup data={data}/>}/>
+    <Route path="/projects/:id/audits/:auditId" element={<AuditPage data={data}/>}/>
     <Route path="/settings" element={<SettingsPage settings={data.settings}><SetupView act={act} busy={busy} error={error}/></SettingsPage>}/>
     <Route path="*" element={<Empty title="Page Not Found"><Link to="/">Return to Needs You</Link></Empty>}/>
    </Routes>

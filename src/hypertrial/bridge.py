@@ -1,7 +1,6 @@
-"""Local versioned JSONL bridge for Duke: the Docker runner, its image builds, the OpenAI key and operation receipts."""
+"""Local versioned JSONL bridge for Duke: the Docker runner, its image builds, the Claude API key and operation receipts."""
 
 import fcntl
-import functools
 import re
 import secrets
 import subprocess
@@ -9,15 +8,21 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from importlib.metadata import version
 from pathlib import Path
 
-from . import colima, image, keychain, package_digest, process, proof_checker
-from .agent_claude import claude_status
+from . import colima, identity, image, image_templates, keychain, process, proof_checker
+from .agent_claude import MODELS, ClaudeAgent, claude_status
+from .audit import cas, chat, engine, execute, export, human
+from .audit.agents import Backend, ClaudeBackend
+from .audit.engine import AuditBusy
+from .audit.records import Audit, Budget, Inventory, Report, ReportState, Scope
+from .audit.store import Store, list_audits
 from .canonical import decode_json, json_bytes
+from .cost import CostCap
+from .runtime import git
 from .state import durable_directory, read_json, state_directory, sync_directory, write_record
 
-PROTOCOL = 2
+PROTOCOL = 3
 MAX_MESSAGE = 1_000_000
 _ALLOWED = {
     "initialize": {"protocol"},
@@ -29,13 +34,35 @@ _ALLOWED = {
     "operation.get": {"operationId"},
     "settings.setApiKey": {"key"},
     "settings.clearApiKey": set(),
+    "repo.refs": {"repo"},
+    "audit.create": {"repo", "revision", "scope", "model", "budget", "priorAuditId"},
+    "audit.list": set(),
+    "audit.get": {"auditId"},
+    "audit.run": {"operationId", "auditId"},
+    "audit.cancel": {"auditId"},
+    "audit.setBudget": {"auditId", "budget"},
+    "inventory.get": {"auditId", "offset", "limit"},
+    "record.get": {"auditId", "digest"},
+    "cas.get": {"auditId", "digest"},
+    "cas.edit": {"auditId", "baseDigest", "edits"},
+    "decision.prepare": {"auditId", "kind", "digest"},
+    "decision.commit": {"token", "requestId"},
+    "repo.tree": {"repo", "revision"},
+    "chat.send": {"auditId", "message"},
+    "chat.history": {"auditId"},
 }
 _RUNNER_KINDS = ("runner.start", "runner.image.build")
+_LIST_LIMIT = 50  # repo.refs lists, newest first
+_INVENTORY_PAGE = 1000  # inventory.get items per page
+_EVENT_LIMIT = 200  # audit.get returns the last events
+_TREE_LIMIT = 500  # repo.tree entries: the top two levels of a revision's tree
+_BUDGET_KEYS = {"dollars", "wallClockSeconds", "sclRounds", "ivlRounds"}
 _API_KEY_SECONDS = 30  # a key set or cleared by another process shows up within this long
 _TEMPLATES = (
     "python",
     "lean",
-)  # python builds the committed .hypertrial/Dockerfile; lean builds the Hypertrial Lean image
+    "z3",
+)  # python builds the committed .hypertrial/Dockerfile; lean and z3 build the Hypertrial-owned checker images
 
 
 class BridgeConflict(ValueError):
@@ -43,7 +70,7 @@ class BridgeConflict(ValueError):
 
     code = "conflict"
 
-    def __init__(self, message: str, operation_id: str) -> None:
+    def __init__(self, message: str, operation_id: str | None = None) -> None:
         super().__init__(message)
         self.operation_id = operation_id
 
@@ -52,6 +79,10 @@ class BridgeInternal(RuntimeError):
     """A failure of the runner itself; it is not the caller's fault, so it is not an invalid request."""
 
     code = "internal"
+
+
+class TooLarge(ValueError):
+    code = "too_large"  # a response over MAX_MESSAGE: the caller asks for a smaller page
 
 
 class BridgeNotFound(LookupError):
@@ -75,7 +106,7 @@ def _path(params, key):
 def _template(params) -> str:
     template = params.get("template", "python")
     if template not in _TEMPLATES:
-        raise ValueError("template must be python or lean")
+        raise ValueError("template must be python, lean or z3")
     return template
 
 
@@ -102,16 +133,10 @@ def _reserved(state):
         yield
 
 
-@functools.cache
-def identity() -> dict:
-    """The Hypertrial identity Duke pins: the package version and the digest of its Python sources."""
-    return {"version": version("hypertrial"), "packageDigest": package_digest()}
-
-
 def secret_status() -> dict:
-    """Whether the OpenAI key is set, its last four characters, and the Keychain error when it could not be read.
+    """Whether the Claude API key is set, its last four characters, and the Keychain error when it could not be read.
     The key itself is never returned."""
-    status = keychain.status(keychain.OPENAI)
+    status = keychain.status(keychain.ANTHROPIC)
     value = {"set": status["present"], "last4": status["last4"]}
     if "error" in status:
         value["error"] = status["error"]
@@ -120,7 +145,7 @@ def secret_status() -> dict:
 
 def set_secret(value: str) -> dict:
     try:
-        keychain.store(keychain.OPENAI, value)
+        keychain.store(keychain.ANTHROPIC, value)
     except keychain.KeychainError as exc:
         raise BridgeInternal(str(exc)) from exc
     return {"set": True, "last4": value[-4:]}
@@ -128,7 +153,7 @@ def set_secret(value: str) -> dict:
 
 def clear_secret() -> dict:
     try:
-        keychain.delete(keychain.OPENAI)
+        keychain.delete(keychain.ANTHROPIC)
     except keychain.KeychainError as exc:
         raise BridgeInternal(str(exc)) from exc
     return {"set": False, "last4": None}
@@ -152,8 +177,198 @@ def lean_status() -> dict:
         return {"version": version_, "imageId": None, "next": "none", "detail": str(exc)}
 
 
+def z3_status() -> dict:
+    """The z3 version and the current image ID, or the next action that gets one. Reads only."""
+    version_ = image_templates.Z3_VERSION
+    try:
+        return {"version": version_, "imageId": execute.z3_image(), "next": "none"}
+    except colima.RunnerError as exc:
+        if exc.next == "build_z3_image":
+            return {"version": version_, "imageId": None, "next": "build_z3_image"}
+        return {
+            "version": version_,
+            "imageId": None,
+            "next": "recreate_runner" if exc.next == "recreate_runner" else "start_runner",
+        }
+    except ValueError as exc:  # not Apple silicon: no runner exists and no action creates one
+        return {"version": version_, "imageId": None, "next": "none", "detail": str(exc)}
+
+
+def claude_audit_backend(audit: Audit, spent: float) -> Backend:
+    """The real agents: Claude at high effort, with every call charged to the audit's dollar budget."""
+    stopped = threading.Event()
+    cost = CostCap(
+        ClaudeAgent(audit.model, effort="high"),
+        audit.budget.dollars,
+        stopped.set,
+        stopped.is_set,
+        spent=spent,
+    )
+    return ClaudeBackend(audit.model, cost)
+
+
+class _AuditRun:
+    """A running audit: why it was asked to stop, and the backend whose in-flight calls cancel_all stops."""
+
+    def __init__(self, audit_id):
+        self.audit_id = audit_id
+        self.reason = (
+            None  # the stop reason the engine reports; None while the run is not asked to stop
+        )
+        self._backend = None
+
+    def attach(self, backend):
+        self._backend = backend
+
+    def cancel(self, reason=engine.CANCELLED):
+        self.reason = self.reason or reason
+        if self._backend is not None:
+            self._backend.cancel_all()
+
+
+def _audit_id(params):
+    return _string(params, "auditId", maximum=64)
+
+
+def _open_audit(state, audit_id):
+    try:
+        return Store.open(state, audit_id)
+    except FileNotFoundError as exc:
+        raise BridgeNotFound("Unknown audit") from exc
+
+
+def _audit_summary(audit, meter):
+    return {
+        "id": audit.id,
+        "repo": audit.repo,
+        "revision": audit.revision,
+        "status": audit.status,
+        "holdReason": audit.hold_reason,
+        "holdAction": audit.hold_action or "none",
+        "model": audit.model,
+        "created": audit.created.isoformat(),
+        "spentDollars": meter.spent,
+    }
+
+
+def _store_summary(store):
+    return _audit_summary(store.get(store.head().audit, Audit), engine.read_meter(store))
+
+
+def _budget(params) -> Budget:
+    value = params.get("budget")
+    if type(value) is not dict or set(value) != _BUDGET_KEYS:
+        raise ValueError("Invalid budget")
+    dollars, seconds = value["dollars"], value["wallClockSeconds"]
+    rounds = (value["sclRounds"], value["ivlRounds"])
+    if type(dollars) not in (int, float) or type(seconds) not in (int, float):
+        raise ValueError("Invalid budget")
+    if any(type(count) is not int for count in rounds):
+        raise ValueError("Invalid budget")
+    return Budget(
+        dollars=dollars,
+        wall_clock_seconds=seconds,
+        scl_rounds=rounds[0],
+        ivl_rounds=rounds[1],
+    )
+
+
+def _model(params) -> str:
+    model = _string(params, "model", maximum=64)
+    if model not in MODELS:
+        raise ValueError("Unsupported model")
+    return model
+
+
+def _budget_wire(budget):
+    return {
+        "dollars": budget.dollars,
+        "wallClockSeconds": budget.wall_clock_seconds,
+        "sclRounds": budget.scl_rounds,
+        "ivlRounds": budget.ivl_rounds,
+    }
+
+
+def _meter_wire(meter):
+    running = meter.running
+    return {
+        "spentDollars": meter.spent,
+        "elapsedSeconds": meter.elapsed,
+        "rounds": dict(meter.rounds),
+        "running": None
+        if running is None
+        else {"pid": running.pid, "since": running.since.isoformat()},
+        "inventory": meter.inventory,
+    }
+
+
+def _refs(repo, namespace):
+    rows = git(
+        repo,
+        "for-each-ref",
+        f"--count={_LIST_LIMIT}",
+        "--sort=-committerdate",
+        # The name comes last: git strips the whole output, so a trailing empty field would be lost.
+        "--format=%(objectname)\t%(*objectname)\t%(refname:lstrip=2)",
+        namespace,
+    ).split("\n")
+    # An annotated tag names its tagged commit in %(*objectname); a branch or lightweight tag names itself.
+    return [
+        {"name": name, "commit": peeled or commit}
+        for commit, peeled, name in (row.split("\t", 2) for row in rows if row)
+    ]
+
+
+def _tree_level(repo, commit, path=None):
+    """One level of a tree: the root's entries, or a directory's children, as (path, kind)."""
+    rows = git(repo, "ls-tree", "-z", commit, *([path + "/"] if path else [])).split("\0")
+    entries = []
+    for row in filter(None, rows):
+        meta, name = row.split("\t", 1)
+        entries.append((name, "dir" if meta.split()[1] == "tree" else "file"))
+    return entries
+
+
+def repo_tree(repo, revision):
+    """The top two levels of the tree at a revision, read from its commit, for the scope picker. Never the working tree.
+    Each level is listed on its own, and the second level stops once the listing is at its limit."""
+    if revision.startswith("-"):
+        raise ValueError("Invalid revision")
+    try:
+        commit = git(repo, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+        root = _tree_level(repo, commit)
+        kinds = dict(root)
+        for name, kind in sorted(root):
+            if kind == "dir" and len(kinds) < _TREE_LIMIT:
+                kinds.update(_tree_level(repo, commit, name))
+    except RuntimeError as exc:
+        raise ValueError("Not a readable Git repository with that revision") from exc
+    entries = [{"path": path, "kind": kind} for path, kind in sorted(kinds.items())[:_TREE_LIMIT]]
+    return {"commit": commit, "entries": entries}
+
+
+def repo_refs(repo):
+    """Branches, tags and recent commits for the revision picker; a repository without a commit is refused."""
+    try:
+        head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        recent = git(repo, "log", f"-n{_LIST_LIMIT}", "--format=%H%x00%s%x00%cI").split("\n")
+        return {
+            "head": head,
+            "branches": _refs(repo, "refs/heads"),
+            "tags": _refs(repo, "refs/tags"),
+            "recent": [
+                {"commit": commit, "subject": subject, "date": date}
+                for commit, subject, date in (row.split("\x00") for row in recent)
+            ],
+        }
+    except RuntimeError as exc:
+        raise ValueError("Not a readable Git repository with a commit") from exc
+
+
 class Bridge:
-    def __init__(self, state, *, notify=None, defer_notifications=False):
+    def __init__(
+        self, state, *, notify=None, defer_notifications=False, audit_backend=claude_audit_backend
+    ):
         self.state = Path(state)
         self.instance = secrets.token_hex(16)
         self.notify = notify or (lambda snapshot: None)
@@ -163,6 +378,8 @@ class Bridge:
         self.defer_notifications = defer_notifications
         self.notification_gates = {}
         self.api_key = None  # (monotonic time of the read, status) of the last Keychain read
+        self.audit_backend = audit_backend  # (store, audit, spent) -> Backend; tests replace it
+        self.audit_runs = {}  # operation ID -> _AuditRun, while an audit.run operation is live
 
     def operation_path(self, params):
         operation_id = _string(params, "operationId", maximum=128)
@@ -239,12 +456,25 @@ class Bridge:
             elif receipt.get("kind") == "runner.image.build":
                 if receipt["scope"]["template"] == "lean":
                     found["leanImage"] = receipt["operationId"]
+                elif receipt["scope"]["template"] == "z3":
+                    found["z3Image"] = receipt["operationId"]
                 else:
                     found["image"] = {
                         "operationId": receipt["operationId"],
                         "repo": receipt["scope"]["repo"],
                     }
         return found
+
+    def ensure_no_audit_run(self, state):
+        """Refuse while an audit run is in progress or its receipt is unreadable; the message names the run."""
+        for receipt in self.active_operations(state):
+            if receipt.get("kind") is None:
+                raise _unreadable(receipt)
+            if receipt["kind"] == "audit.run":
+                raise BridgeConflict(
+                    f"Audit run {receipt['operationId']} is in progress; attach to it with operation.get",
+                    receipt["operationId"],
+                )
 
     def ensure_no_runner_operation(self, state):
         """Refuse while a runner or image operation runs or its receipt is unreadable; the message names it."""
@@ -285,12 +515,16 @@ class Bridge:
 
     def operation_scope(self, kind, params, state):
         """The scope an operation binds at start: what its receipt must keep to be the same operation."""
+        if kind == "audit.run":
+            audit_id = _audit_id(params)
+            _open_audit(state, audit_id)  # an unknown audit is refused before the operation starts
+            return {"kind": kind, "state": str(state), "auditId": audit_id}
         if kind == "runner.start":
             if type(params.get("recreate", False)) is not bool:
                 raise ValueError("recreate must be boolean")
             return {"kind": kind, "state": str(state), "recreate": params.get("recreate", False)}
-        if _template(params) == "lean":
-            return {"kind": kind, "state": str(state), "template": "lean"}
+        if _template(params) in ("lean", "z3"):
+            return {"kind": kind, "state": str(state), "template": _template(params)}
         repo = _path(params, "repo")
         revision = image.resolve_revision(
             repo, _string(params, "revision", maximum=64) if "revision" in params else None
@@ -310,7 +544,10 @@ class Bridge:
         with (directory.parent / ".reservation.lock").open("a+b") as reservation:
             fcntl.flock(reservation, fcntl.LOCK_EX)
             if not directory.exists():
-                self.ensure_no_runner_operation(state)
+                if kind == "audit.run":
+                    self.ensure_no_audit_run(state)
+                else:
+                    self.ensure_no_runner_operation(state)
             try:
                 directory.mkdir(mode=0o700)
                 sync_directory(directory.parent)
@@ -348,6 +585,8 @@ class Bridge:
                     if not self.defer_notifications:
                         gate.set()
                     self.notification_gates[(str(state), operation_id)] = gate
+                    if kind == "audit.run":
+                        self.audit_runs[operation_id] = _AuditRun(binding["auditId"])
                     worker = threading.Thread(
                         target=self.operation_run, args=(directory, receipt, owner), daemon=True
                     )
@@ -359,6 +598,7 @@ class Bridge:
                         status = "failed" if isinstance(exc, Exception) else "interrupted"
                         self.workers.pop((str(state), operation_id), None)
                         self.notification_gates.pop((str(state), operation_id), None)
+                        self.audit_runs.pop(operation_id, None)
                         try:
                             write_record(
                                 path,
@@ -386,8 +626,15 @@ class Bridge:
                     "status": "completed",
                     "result": colima.start(recreate=scope["recreate"]),
                 }
+            elif scope["kind"] == "audit.run":
+                outcome = {
+                    "status": "completed",
+                    "result": self.audit_run(state, scope["auditId"], receipt["operationId"]),
+                }
             elif scope["template"] == "lean":
                 outcome = {"status": "completed", "result": image.build_lean()}
+            elif scope["template"] == "z3":
+                outcome = {"status": "completed", "result": image.build_z3()}
             else:
                 outcome = {
                     "status": "completed",
@@ -430,6 +677,7 @@ class Bridge:
             with self.worker_lock:
                 self.workers.pop((str(state), receipt["operationId"]), None)
                 self.notification_gates.pop((str(state), receipt["operationId"]), None)
+                self.audit_runs.pop(receipt["operationId"], None)
 
     def close(self):
         with self.worker_lock:
@@ -437,6 +685,11 @@ class Bridge:
             for gate in self.notification_gates.values():
                 gate.set()
             workers = list(self.workers.items())
+            runs = list(self.audit_runs.values())
+        for (
+            run
+        ) in runs:  # an audit's in-flight model calls stop now, so its worker ends with the bridge
+            run.cancel("Hypertrial closed while the audit was running")
         # Kill first: a runner child left running would race the next bridge's runner change.
         process.kill_all()
         deadline = time.monotonic() + 2
@@ -455,6 +708,189 @@ class Bridge:
                                 error="Bridge closed before the operation stopped",
                             )
                             write_record(path, json_bytes(receipt))
+
+    def audit_create(self, params):
+        try:
+            audit = engine.create_audit(
+                self.state,
+                _path(params, "repo"),
+                _string(params, "revision", maximum=256),
+                Scope.model_validate(params.get("scope")),
+                _model(params),
+                _budget(params),
+                _string(params, "priorAuditId", maximum=64) if "priorAuditId" in params else None,
+            )
+        except FileNotFoundError as exc:
+            raise BridgeNotFound("Unknown prior audit") from exc
+        return _store_summary(Store.open(self.state, audit.id))
+
+    def audit_list(self):
+        return {
+            "audits": [
+                _store_summary(Store.open(self.state, audit_id))
+                for audit_id in list_audits(self.state)
+            ]
+        }
+
+    def audit_get(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        head = store.head()
+        audit = store.get(head.audit, Audit)
+        meter = engine.read_meter(store)
+        state = state_directory(self.state)
+        report = None
+        if head.report is not None:
+            record = store.get(head.report, Report)
+            report = {"digest": head.report, "state": str(record.state)}
+            page = export.html_path(state, audit.id)
+            if record.state is ReportState.PUBLISHED and page.exists():
+                report["htmlPath"] = str(page)
+        prior = None
+        if audit.prior is not None:
+            prior_store = Store.open(state, audit.prior)
+            prior_head = prior_store.head()
+            prior = {
+                "auditId": audit.prior,
+                "revision": prior_store.get(prior_head.audit, Audit).revision,
+            }
+            if prior_head.report is not None:
+                prior["reportDigest"] = prior_head.report
+        return {
+            **_audit_summary(audit, meter),
+            "report": report,
+            "prior": prior,
+            "head": {
+                "audit": head.audit,
+                "cas": head.cas,
+                "fas": head.fas,
+                "report": head.report,
+                "approvedCas": head.approved_cas,
+            },
+            "budget": _budget_wire(audit.budget),
+            "meter": {**_meter_wire(meter), "resumeFrom": audit.resume_from},
+            "events": [event.model_dump(mode="json") for event in store.events()[-_EVENT_LIMIT:]],
+        }
+
+    def audit_cancel(self, params):
+        audit_id = _audit_id(params)
+        store = _open_audit(self.state, audit_id)
+        with self.worker_lock:
+            runs = [run for run in self.audit_runs.values() if run.audit_id == audit_id]
+        if not runs:
+            raise BridgeConflict("No audit run is in progress for this audit", None)
+        for run in runs:
+            run.cancel()
+        return {**_store_summary(store), "cancelRequested": True}
+
+    def audit_set_budget(self, params):
+        audit_id = _audit_id(params)
+        store = _open_audit(self.state, audit_id)
+        self.ensure_no_audit_run(
+            state_directory(self.state)
+        )  # refuses while a run is in progress, and names it
+        try:
+            engine.set_budget(store, _budget(params))
+        except AuditBusy as exc:
+            raise BridgeConflict(str(exc), exc.operation_id) from exc
+        return _store_summary(store)
+
+    def audit_run(self, state, audit_id, operation_id):
+        """The audit.run operation's work: run the engine with the audit's backend until the run rests."""
+        store = _open_audit(state, audit_id)
+        run = self.audit_runs[operation_id]
+
+        def make_backend(
+            audit, spent
+        ):  # called under the run lock, so the budget it reads is current
+            backend = self.audit_backend(audit, spent)
+            run.attach(backend)
+            return backend
+
+        try:
+            engine.Engine(
+                store,
+                clock=time.monotonic,
+                cancelled=lambda: run.reason,
+                approvals=engine.JournalApprovals(state, audit_id),
+            ).run(make_backend)
+        except AuditBusy as exc:
+            raise BridgeConflict(str(exc), exc.operation_id) from exc
+        return _store_summary(store)
+
+    def inventory_get(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest = engine.read_meter(store).inventory
+        if digest is None:
+            raise BridgeNotFound("The inventory is not pinned yet")
+        pinned = store.get(digest, Inventory)
+        offset = params.get("offset", 0)
+        limit = params.get("limit", _INVENTORY_PAGE)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= _INVENTORY_PAGE:
+            raise ValueError(f"limit must be an integer from 1 to {_INVENTORY_PAGE}")
+        return {
+            "revision": pinned.revision,
+            "total": len(pinned.items),
+            "items": [
+                {"path": item.path, "kind": item.kind, "blobDigest": item.blob_digest}
+                for item in pinned.items[offset : offset + limit]
+            ],
+        }
+
+    def record_get(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        try:
+            return store.read_json(_string(params, "digest", maximum=64))
+        except FileNotFoundError as exc:
+            raise BridgeNotFound("Unknown record") from exc
+
+    def cas_get(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest = _string(params, "digest", maximum=64) if "digest" in params else store.head().cas
+        if digest is None:
+            raise BridgeNotFound("The audit has no CAS yet")
+        try:
+            return cas.view(store, digest)
+        except FileNotFoundError as exc:
+            raise BridgeNotFound("Unknown CAS version") from exc
+
+    def cas_edit(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest = human.edit_cas(
+            store, _string(params, "baseDigest", maximum=64), params.get("edits")
+        )
+        return cas.view(store, digest)
+
+    def chat_send(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        return chat.send(
+            state_directory(self.state),
+            store,
+            _string(params, "message", maximum=4000),
+            self.audit_backend,
+        )
+
+    def chat_history(self, params):
+        return {"turns": chat.history(_open_audit(self.state, _audit_id(params)))}
+
+    def decision_prepare(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        token, expires, summary = human.prepare_decision(
+            state_directory(self.state),
+            store,
+            _string(params, "kind", maximum=64),
+            _string(params, "digest", maximum=64),
+        )
+        return {"token": token, "expiresAt": expires.isoformat(), "summary": summary}
+
+    def decision_commit(self, params):
+        audit_id = human.commit_decision(
+            state_directory(self.state),
+            _string(params, "token", maximum=256),
+            _string(params, "requestId", maximum=128),
+        )
+        return _store_summary(_open_audit(self.state, audit_id))
 
     def api_key_status(self) -> dict:
         """The key status from a Keychain read at most _API_KEY_SECONDS old; a set or clear drops it."""
@@ -477,6 +913,7 @@ class Bridge:
                 "claude": claude_status(),
                 "runner": colima.status(),
                 "lean": lean_status(),
+                "z3": z3_status(),
                 "operations": self.runner_operations(state_directory(self.state)),
                 "apiKey": self.api_key_status(),
             }
@@ -484,10 +921,40 @@ class Bridge:
             return colima.status()
         if method == "runner.stop":
             return self.runner_stop()
-        if method in ("runner.start", "runner.image.build"):
+        if method in ("runner.start", "runner.image.build", "audit.run"):
             return self.operation_start(params, method)
         if method == "operation.get":
             return self.operation_get(params)
+        if method == "repo.refs":
+            return repo_refs(_path(params, "repo"))
+        if method == "repo.tree":
+            return repo_tree(_path(params, "repo"), _string(params, "revision", maximum=256))
+        if method == "audit.create":
+            return self.audit_create(params)
+        if method == "audit.list":
+            return self.audit_list()
+        if method == "audit.get":
+            return self.audit_get(params)
+        if method == "audit.cancel":
+            return self.audit_cancel(params)
+        if method == "audit.setBudget":
+            return self.audit_set_budget(params)
+        if method == "inventory.get":
+            return self.inventory_get(params)
+        if method == "record.get":
+            return self.record_get(params)
+        if method == "cas.get":
+            return self.cas_get(params)
+        if method == "cas.edit":
+            return self.cas_edit(params)
+        if method == "decision.prepare":
+            return self.decision_prepare(params)
+        if method == "decision.commit":
+            return self.decision_commit(params)
+        if method == "chat.send":
+            return self.chat_send(params)
+        if method == "chat.history":
+            return self.chat_history(params)
         if method in ("settings.setApiKey", "settings.clearApiKey"):
             self.api_key = None  # the next status reads the Keychain again
             if method == "settings.setApiKey":
@@ -547,7 +1014,7 @@ def serve(state, stdin=None, stdout=None):
                 response = {"id": request_id, "result": result}
                 encoded = json_bytes(response)
                 if len(encoded) > MAX_MESSAGE:
-                    raise ValueError("Response exceeds size limit")
+                    raise TooLarge("Response exceeds size limit")
             except Exception as exc:
                 if isinstance(exc, NotImplementedError):
                     code = "unsupported"

@@ -1,4 +1,4 @@
-"""Runner images: the committed .hypertrial/Dockerfile and the Hypertrial-owned Lean image, with their builds and probes."""
+"""Runner images: the committed .hypertrial/Dockerfile or the built-in Python template, and the Hypertrial-owned Lean and z3 images, with their builds and probes."""
 
 import hashlib
 import os
@@ -8,12 +8,24 @@ import uuid
 from pathlib import Path
 
 from . import gitio
-from .image_templates import LEAN, LEAN_ARCHIVE_SHA256, LEAN_TAG, LEAN_VERSION
+from .image_templates import (
+    LEAN,
+    LEAN_ARCHIVE_SHA256,
+    LEAN_TAG,
+    LEAN_VERSION,
+    PYTHON,
+    Z3,
+    Z3_ARCHIVE_SHA256,
+    Z3_TAG,
+    Z3_VERSION,
+)
 from .runner import docker, inspect_image, isolation_flags, local_context
 from .runtime import git, source_tree
 from .worker_docker import LABEL, OWNER_LABEL, source_archive
 
 DOCKERFILE = ".hypertrial/Dockerfile"
+# Where the built-in Python template is written inside the build context, when the commit has no Dockerfile.
+TEMPLATE_DOCKERFILE = "hypertrial-python.Dockerfile"
 MAX_DOCKERFILE = 64 * 1024
 BUILD_TIMEOUT = 1800
 _LOG_TAIL = 64 * 1024
@@ -109,6 +121,8 @@ def committed_dockerfile(repo: Path, rev: str) -> bytes:
 
 def resolve_revision(repo: Path, revision: str | None = None) -> str:
     """The full commit ID that `revision` (default HEAD) names."""
+    if revision is not None and revision.startswith("-"):
+        raise ValueError("Invalid revision")  # a leading dash would be read by git as an option
     return gitio.verify_revision(
         repo, git(repo, "rev-parse", "--verify", (revision or "HEAD") + "^{commit}")
     )
@@ -156,12 +170,18 @@ def _docker_build(context_tar: bytes, dockerfile: str, digest: str) -> tuple[str
 
 
 def build(repo: Path, rev: str) -> dict:
-    """Build the committed Dockerfile with the committed tree as context; probe it; return its ID."""
-    dockerfile = committed_dockerfile(repo, rev)
+    """Build the committed Dockerfile, or the built-in Python template when the commit has none, with the committed
+    tree as context; probe it; return its ID."""
+    tree = source_tree(repo, rev)
+    if DOCKERFILE in tree:
+        dockerfile, name = committed_dockerfile(repo, rev), DOCKERFILE
+    else:
+        dockerfile, name = PYTHON.encode(), TEMPLATE_DOCKERFILE
+        if name in tree:
+            raise ValueError(f"the template build needs the path {name} to be free")
+        tree = {**tree, name: (0o644, dockerfile)}
     digest = hashlib.sha256(dockerfile).hexdigest()
-    docker_context, image_id, log = _docker_build(
-        source_archive(source_tree(repo, rev)), DOCKERFILE, digest
-    )
+    docker_context, image_id, log = _docker_build(source_archive(tree), name, digest)
     code, out, _ = docker(
         docker_context,
         # Labelled like worker containers so stop, cancel and the orphan sweep remove it if the probe times out.
@@ -229,5 +249,49 @@ def build_lean() -> dict:
         "imageId": image_id,
         "version": LEAN_VERSION,
         "archiveSha256": LEAN_ARCHIVE_SHA256,
+        "dockerfileSha256": digest,
+    }
+
+
+def build_z3() -> dict:
+    """Build the packaged z3 Dockerfile, which fetches only during the build; probe the solver with no network, then tag it."""
+    text = Z3.encode()
+    digest = hashlib.sha256(text).hexdigest()
+    docker_context, image_id, _ = _docker_build(
+        source_archive({"Dockerfile": (0o644, text)}), "Dockerfile", digest
+    )
+    code, out, _ = docker(
+        docker_context,
+        "run",
+        "--rm",
+        *isolation_flags(_PROBE_LIMITS, {LABEL: uuid.uuid4().hex, OWNER_LABEL: str(os.getpid())}),
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",
+        "--workdir",
+        "/tmp",
+        "--entrypoint",
+        "/bin/sh",
+        image_id,
+        "-c",
+        "id -u; z3 --version",
+        timeout=120,
+    )
+    lines = out.decode("utf-8", "replace").splitlines()
+    if (
+        code
+        or len(lines) < 2
+        or lines[0] != "65534"
+        or not lines[1].startswith(f"Z3 version {Z3_VERSION} ")
+    ):
+        raise ValueError(f"z3 image must run z3 {Z3_VERSION} as user 65534")
+    # Tagged only after the probe, so a failed build never moves the tag that z3_image() reads.
+    code, _, _ = docker(docker_context, "tag", image_id, Z3_TAG, timeout=20)
+    if code:
+        raise ValueError("z3 image could not be tagged")
+    return {
+        "imageId": image_id,
+        "version": Z3_VERSION,
+        "archiveSha256": Z3_ARCHIVE_SHA256,
         "dockerfileSha256": digest,
     }

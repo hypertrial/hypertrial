@@ -7,12 +7,12 @@ import { CoreBridge, CoreError, CoreNotSent } from '../../packages/server/src/br
 const dirs: string[] = [], bridges: CoreBridge[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const bridge of bridges.splice(0)) bridge.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const pin = { version: '0.2.0', packageDigest: 'a'.repeat(64) };
-const hello = { protocol: 2, instanceId: 'fixture', core: pin };
-// The fake answers initialize only for protocol 2, so a successful handshake also proves the request protocol.
+const hello = { protocol: 3, instanceId: 'fixture', core: pin };
+// The fake answers initialize only for protocol 3, so a successful handshake also proves the request protocol.
 function fixture(result: unknown, response: string, pinned: () => typeof pin = () => pin) {
   const dir = mkdtempSync(join(tmpdir(), 'duke-transport-')); dirs.push(dir);
   const bin = join(dir, 'bridge'), spawned = join(dir, 'spawned');
-  writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(spawned)}, 'spawned');\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', line => { const request = JSON.parse(line); if (request.method === 'initialize') console.log(JSON.stringify(request.params?.protocol === 2 ? {id:request.id,result:${JSON.stringify(result)}} : {id:request.id,error:{code:'unsupported',message:'Unsupported protocol'}})); else ${response} });\n`);
+  writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(spawned)}, 'spawned');\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', line => { const request = JSON.parse(line); if (request.method === 'initialize') console.log(JSON.stringify(request.params?.protocol === 3 ? {id:request.id,result:${JSON.stringify(result)}} : {id:request.id,error:{code:'unsupported',message:'Unsupported protocol'}})); else ${response} });\n`);
   chmodSync(bin, 0o755);
   const bridge = new CoreBridge(bin, join(dir, 'state'), pinned); bridges.push(bridge);
   return { bridge, spawned, dir };
@@ -20,7 +20,7 @@ function fixture(result: unknown, response: string, pinned: () => typeof pin = (
 const ok = `console.log(JSON.stringify({id:request.id,result:{status:'approved',rows:[]}}))`;
 
 describe('Hypertrial bridge transport', () => {
-  it('speaks protocol 2 and forwards operational calls once the paired identity matches', async () => {
+  it('speaks protocol 3 and forwards operational calls once the paired identity matches', async () => {
     const { bridge } = fixture(hello, ok);
     await expect(bridge.call('probe')).resolves.toMatchObject({ status: 'approved' });
   });
@@ -42,13 +42,13 @@ describe('Hypertrial bridge transport', () => {
   });
   it.each([
     { ...hello, protocol: 1 },
-    { protocol: 2, instanceId: 'fixture' },
-    { protocol: 2, instanceId: 'fixture', core: { version: '0.2.0' } },
-    { protocol: 2, instanceId: 'fixture', core: { version: '0.2.0', packageDigest: 'UNPINNED' } },
-    { protocol: 2, instanceId: '  ', core: pin },
+    { protocol: 3, instanceId: 'fixture' },
+    { protocol: 3, instanceId: 'fixture', core: { version: '0.2.0' } },
+    { protocol: 3, instanceId: 'fixture', core: { version: '0.2.0', packageDigest: 'UNPINNED' } },
+    { protocol: 3, instanceId: '  ', core: pin },
   ])('rejects a malformed initialize result: %j', async result => {
     const { bridge } = fixture(result, ok);
-    await expect(bridge.call('probe')).rejects.toThrow(/invalid protocol 2 initialize response/);
+    await expect(bridge.call('probe')).rejects.toThrow(/invalid protocol 3 initialize response/);
   });
   it('keeps Hypertrial refusal codes on rejected calls', async () => {
     const { bridge } = fixture(hello, `console.log(JSON.stringify({id:request.id,error:{code:'stale',message:'Reviewed subject changed'}}))`);

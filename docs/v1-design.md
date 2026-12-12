@@ -71,7 +71,20 @@ Check rules:
 - If a step blocks further execution, completed observations are kept, later steps are marked unattempted and the affected obligations stay open.
 - One trace can yield different outcomes for different obligations.
 - A supported bug requires a second, separate Discriminator that reproduces the behavior or evaluates a concrete witness. Only corroborated mismatches against the approved CAS are bugs.
-- Passing results count only within their coverage. Conflicting evidence is preserved.
+- Passing results count only within their coverage. A result's coverage is the coverage of every check it replays, sorted and joined. Conflicting evidence is preserved.
+- A run that errored supports nothing: no finding may cite it as evidence, and its obligations stay open until a later run settles them or they get a gap.
+- A z3 script is read as SMT-LIB terms. It asserts exactly one negated property, written `(assert (! (not P) :named negated_property))` with P one term that reaches a declared constant or function directly or through define-fun bodies. That assertion sits at the top of the assertion stack, before the single check-sat. Unsat validates it only when the premises alone are satisfiable, the premises with P asserted are satisfiable, and P does not hold for every model without the premises (a tautology). Otherwise the result is rejected as vacuous.
+- A Lean statement must state the obligation and may not be a trivial truth: one with no binders that names no constant the approved source declares is refused. The engine audits an approved statement before any run. Whether a statement states the obligation rests on the Discriminator, and each proof run records that limit.
+- A proof-evidence obligation is established only by a validated proof and a passing trace that calls into the code its model stands for. A refuted proof is a bug only when a trace reproduces its counterexample; otherwise it is a model result with a gap.
+- A supported finding needs two separate Discriminator confirmations, each judging that the observed steps exercise the obligation. The engine checks that each named step is a matched step tagged to it.
+- An obligation that two rounds have tried without a settling result gets a gap. A gap verdict on one check gaps only obligations that no other qualified check tests.
+- A refinement of the same CAS keeps an obligation with a corroborated finding as it was; the change is refused and the FAS stays unqualified with the reason. A CAS amendment may replace such an obligation: its finding is marked stale and the report shows it as stale, never dropped.
+A FAS version that an issue returns to SCL carries the merges of the version it refers.
+- A batch that includes a proof obligation needs both the z3 and the Lean images ready before its round is used, so a missing image holds the audit without spending a round. This is deliberately stricter than a batch that needs only one checker.
+- Expected exceptions are named by their module-qualified class, bare for builtins. The harness allows only names whose defining module is inside the allowed packages, and a package's modules must come from its own directory under a target root (a namespace package from its directories). A package named like a standard library module is not traced.
+- A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error with its reason, so it is never an observation and cannot support a contradiction. An exception raised by the target's own code is an observation.
+- A call whose returned value JSON cannot carry is not comparable: the step is left unattempted, so the obligation stays open rather than being judged. A construct step still matches on its summary.
+- A trace tests a model only when it constructs an object from the module the model's model_of names.
 
 ## Records
 
@@ -98,3 +111,19 @@ Every record names the digests of the records it depends on. When an input chang
 - Approving the CAS and marking review complete are journaled, digest-bound decisions made through a two-step confirmation.
 - Publishing freezes the report with a digest and writes a self-contained HTML and JSON copy to the data folder.
 - The Duke chat is scoped to the audit's records. It can propose CAS edits and answer questions with links to evidence. It cannot run checks or change findings.
+- The engine checks every step's returned status against a transition table, and entering FAS derivation or publication needs the recorded decision it rests on (CAS approval, review complete). A refused return holds the audit.
+- Agent prompts put the role and the data rule in the system text. The task and one delimited block of untrusted material (artifact, sources, notes) go in the user message. A Discriminator is given only the artifact and its sources.
+- Trust limit: audited code runs in the same process as the trace harness, so a target that deliberately forges its results is out of scope for v1. Every trace run records this limit.
+- Publishing journals the decision first, then writes the export files, then stores the published report, head and status. A head that names a published report therefore always has its files. A commit that stopped before the head moved is committed again with the same token.
+- The chat reads the sources of the claims its message names, and nothing else. An empty reply is answered with a plain sentence, and both turns are stored or neither is.
+- The repository tree lists the root and the children of each root directory, not the whole tree.
+- Every settled model answer is stored and journaled. A resumed step replays journaled answers instead of paying again, and a call is retried only when provably unbilled.
+
+## Review, export, chat and re-audit
+
+- A held or stopped audit records a structured `holdAction`: `resume`, `raise_budget`, `edit_specification`, `new_audit` or `open_settings`. A limit raises the budget, a scope or prompt that is too large starts a new audit, an unqualified amendment or an empty CAS is edited, a missing runner, image or API key opens Settings, and a step failure or cancellation resumes.
+- Review decisions are digest-bound and journaled. A review is refused when its digest is not the head report, the report is not a draft, a dependency is stale, or a run is in progress. Refusals of an expired, used or unknown token are `invalid_request`; a changed or stale version is `stale`.
+- Publishing freezes the reviewed draft as the published report and writes `report.html` (no scripts or external resources, all text escaped) and `report.json` (the report with its linked records inlined), both 0600, under the state folder's `reports/<audit id>/`.
+- Chat is one thread per audit. A reply is one Generator call, metered against the audit's budget and refused while a run is in progress or when the budget is used up. Its links must be stored digests, and proposed CAS edits are validated with the CAS edit rules and offered against the head. Chat never applies an edit.
+- A re-audit seeds its CAS from the prior approved CAS. A prior result for an unchanged obligation is shown as a gap row that is not fresh and is never counted as established.
+- `repo.tree` lists the top two levels of a commit (capped at 500 entries), never the working tree.

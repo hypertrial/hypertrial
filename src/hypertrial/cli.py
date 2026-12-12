@@ -1,4 +1,4 @@
-"""Hypertrial command line: the Docker runner VM, its image build, the OpenAI key and the Duke bridge."""
+"""Hypertrial command line: the Docker runner VM, its image build, the Claude API key and the Duke bridge."""
 
 import getpass
 import os
@@ -27,9 +27,9 @@ api_key_app = typer.Typer(no_args_is_help=True)
 app.add_typer(system_app, name="system", help="Check the runner VM and Hypertrial's identity.")
 app.add_typer(runner_app, name="runner", help="Manage the dedicated Docker runner VM.")
 app.add_typer(image_app, name="image", help="Build a repository's runner image.")
-app.add_typer(settings_app, name="settings", help="Set the OpenAI API key.")
+app.add_typer(settings_app, name="settings", help="Set the Claude API key.")
 settings_app.add_typer(
-    api_key_app, name="api-key", help="Keep the OpenAI API key in the macOS Keychain."
+    api_key_app, name="api-key", help="Keep the Claude API key in the macOS Keychain."
 )
 
 _USER_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -190,18 +190,18 @@ def image_build(
 
 @api_key_app.command(
     "set",
-    help="Store the OpenAI API key in the Keychain. Reads one line from stdin; a terminal is prompted without echo.",
+    help="Store the Claude API key in the Keychain. Reads one line from stdin; a terminal is prompted without echo.",
 )
 def api_key_set() -> None:
     try:
-        value = getpass.getpass("OpenAI API key: ") if sys.stdin.isatty() else sys.stdin.readline()
+        value = getpass.getpass("Claude API key: ") if sys.stdin.isatty() else sys.stdin.readline()
         _print(set_secret(value.strip()))
     except _USER_ERRORS as exc:
         _error(exc)
 
 
 @api_key_app.command(
-    "clear", help="Remove the OpenAI API key from the Keychain. Clearing an unset key is harmless."
+    "clear", help="Remove the Claude API key from the Keychain. Clearing an unset key is harmless."
 )
 def api_key_clear() -> None:
     try:
@@ -212,7 +212,7 @@ def api_key_clear() -> None:
 
 @api_key_app.command(
     "status",
-    help="Show whether the OpenAI API key is set and its last four characters. It is never shown.",
+    help="Show whether the Claude API key is set and its last four characters. It is never shown.",
 )
 def api_key_show() -> None:
     try:
