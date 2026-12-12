@@ -10,4 +10,4 @@ Duke is the local Hypertrial interface. It runs on this Mac and reads everything
 - **Needs You.** The inbox lists every decision or setup step that waits for you.
 - **Settings.** Start and stop the Docker runner, build the Z3 and Lean proof-tool images, and set the Claude API key.
 
-Run `make duke` from the repository root (or `make open` here) to start it and open it in your browser; `make duke-stop` stops it. `make check` runs typecheck and unit tests, and `make verify` runs the browser tests.
+Run `make dev` from the repository root (or `make open` here) to start it and open it in your browser; `make stop` stops it. `make check` runs typecheck and unit tests, and `make verify` runs the browser tests.
