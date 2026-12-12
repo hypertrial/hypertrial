@@ -29,6 +29,7 @@ from hypertrial.audit.records import (
     HoldAction,
     Observed,
     ProofBody,
+    Proposal,
     Raises,
     Report,
     ResultKind,
@@ -1578,3 +1579,25 @@ def test_a_verdict_that_tests_no_tagged_obligation_is_a_revision_with_its_note_f
     drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     assert "check queue-trace: tests nothing here" in backend.tasks("checks.propose")[1].prompt
+
+
+def test_a_refused_check_does_not_discard_the_round_its_siblings_run_in(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    unknown = {**WORKED, "id": "queue-unknown", "obligations": ["queue.unknown@1"]}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(unknown, Z3, TIE), worked_round()],
+                "checks.qualify": [qualify_all(), qualify_all()],
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    first = min(stored(store, Proposal), key=lambda proposal: proposal.round)
+    assert len(first.checks) == 2
+    assert "queue.unknown@1" in first.notes
+    assert "queue.unknown@1" in backend.tasks("checks.propose")[1].prompt

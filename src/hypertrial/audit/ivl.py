@@ -1164,7 +1164,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             checks.append(built)
     if not answer.checks:
         problems.append("no check was proposed")
-    if problems:
+    if not checks:
         _proposal(ctx, batch_digests, [], "\n".join(problems))
         _unqualified_gaps(ctx, Ledger(ctx), batch)
         return _finished(ctx, fas.obligations)
@@ -1204,7 +1204,9 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         )
 
     rows = {row.id: row for row in qualified.verdicts}
-    notes_out: list[str] = []
+    notes_out: list[str] = list(
+        problems
+    )  # a refused check still reaches the Generator's next round
     if cas_issues:
         notes_out.append(
             "A cas_issue must name the approved claims it concerns; it was treated as a revision."
