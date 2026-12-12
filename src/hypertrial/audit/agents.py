@@ -28,9 +28,12 @@ MAX_PROMPT_BYTES = 400_000  # the whole prompt of one call: instructions, artifa
 RULES = (
     "CAS rules: use the smallest defensible set of distinct claims for the scope, grouped under a few top-level claims "
     "(parent). Give each behaviour one canonical claim with a stable id, and link shared requirements and dependencies "
-    "(dependsOn). Every claim cites sources (path and 1-based lines) and is labelled observation, inference or unknown. "
-    "Do not treat current behaviour as intended behaviour without evidence of intent. Cover every item in the scope list: "
-    "an item that no claim cites is unresolved."
+    "(dependsOn). Claims state what the in-scope code and tests do and what the documents require. A file that only "
+    "configures, locks or describes the build, its dependencies or the repository is mapped in coverage to the claim "
+    "that depends on it; it needs a claim of its own only when it states a requirement. Every claim cites sources (path "
+    "and 1-based lines) and is labelled observation, inference or unknown. Do not treat current behaviour as intended "
+    "behaviour without evidence of intent. Cover every item in the scope list: map each item to the claim IDs that "
+    "concern it; an item no claim concerns is unresolved."
 )
 # Each task's role and instruction. A Discriminator's tasks judge an artifact from its sources alone.
 TASKS: Mapping[str, tuple[Role, str]] = {
@@ -47,15 +50,20 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "cas.refine": (
         "generator",
-        "Refine the previous CAS version. Fix every note: each one is a finding the Discriminator or the checks raised, "
-        "and a supported intent is an assumption the affected claims must state. Keep the ids of unchanged claims. "
-        + RULES,
+        "Refine the previous CAS version to fix the blocking defects in the notes, and nothing else. Each note names a "
+        "defect the Discriminator or the checks found: change or add the claims it needs, and map any item it names. "
+        "Leave every other claim as it is, with the same id, text, kind, sources, parent, dependsOn and assumptions. A "
+        "supported intent is an assumption the affected claims must state. " + RULES,
     ),
     "cas.qualify": (
         "discriminator",
-        "Qualify this CAS against the sources. Check that it covers the in-scope items, that every claim is sourced and "
-        "labelled, and that it states no unsupported behaviour as intended. Answer qualified, or refine with notes. List "
-        "each unclear intent as a question with the claim IDs it affects.",
+        "Qualify this CAS against the sources. It is qualified when it has no blocking defect. A blocking defect is an "
+        "in-scope item that no claim concerns, a cited line range that does not support its claim, an observation the "
+        "sources do not show, an unknown label on a claim that the cited sources settle, or a claim that states unsupported "
+        "behaviour as intended. Answer refine only when there is one, and list each blocking defect in notes on its own "
+        "line, naming the claim IDs it concerns and the fix. Do not raise wording, style or depth points. List an unclear "
+        "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "
+        "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions.",
     ),
     "intent.infer": (
         "generator",

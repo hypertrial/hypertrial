@@ -45,7 +45,6 @@ from .records import (
     HoldAction,
     Inventory,
     InventoryItem,
-    InventoryKind,
     Obligation,
     Qualification,
     QualStatus,
@@ -54,8 +53,9 @@ from .records import (
 )
 from .records import AuditStatus as Status
 
-MATERIAL_KINDS = frozenset({InventoryKind.CODE, InventoryKind.TEST, InventoryKind.DOC})
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
+# New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
+MAX_NEW_QUESTIONS = 2
 REFINE_FALLBACK = "Refine the CAS: the Discriminator found it unqualified."
 FAS_FALLBACK = "Refine the FAS: the Discriminator found it unqualified."
 
@@ -279,10 +279,14 @@ def _pinned(ctx: Context) -> _Pinned:
 
 
 def _material(pinned: _Pinned) -> list[Source] | Hold:
-    """The in-scope code, test and doc text one round reads. Too much text holds the audit: the scope must narrow."""
-    sources = [
-        pinned.ctx.source(item.path) for item in pinned.in_scope if item.kind in MATERIAL_KINDS
-    ]
+    """The text of every in-scope file that is UTF-8 text, so the Generator can cite or map each one. A file that is not
+    text is read by no agent. Too much text holds the audit: the scope must narrow."""
+    sources: list[Source] = []
+    for item in pinned.in_scope:
+        try:
+            sources.append(pinned.ctx.source(item.path))
+        except ValueError:
+            continue
     total = sum(len(source.text.encode()) for source in sources)
     if total > MATERIAL_LIMIT:
         return Hold(
@@ -456,7 +460,10 @@ def draft_cas(ctx: Context) -> Status | Hold:
     qualified = ctx.ask(
         "discriminator",
         "cas.qualify",
-        artifact=_cas_artifact(content, version),
+        artifact={
+            **_cas_artifact(content, version),
+            "openQuestions": [item.question for item in content.held],
+        },
         schema=QUALIFY_SCHEMA,
         sources=sources,
         parse=QualifyOut.model_validate,
@@ -470,10 +477,14 @@ def draft_cas(ctx: Context) -> Status | Hold:
     open_questions = {item.question for item in held}
     claim_ids = {claim.id for claim in content.claims}
     supported: list[str] = []
+    asked = 0
     for item in qualified.unclear_intent:
         question = item.question.strip()
         if not question or question in open_questions:
             continue
+        if asked == MAX_NEW_QUESTIONS:
+            break
+        asked += 1
         open_questions.add(question)
         affected = [cid for cid in dict.fromkeys(item.claim_ids) if cid in claim_ids]
         claims = [claim_wire(claim) for claim in content.claims if claim.id in affected]
