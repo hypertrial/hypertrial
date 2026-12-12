@@ -145,7 +145,7 @@ def test_a_hold_that_asks_for_a_new_specification_accepts_a_cas_edit(repo, tmp_p
         {
             **store.get(head.audit, Audit).model_dump(),
             "status": AuditStatus.HELD,
-            "hold_reason": "The proposed CAS amendment did not qualify",
+            "hold_reason": "The proposed specification amendment did not qualify",
             "hold_action": HoldAction.EDIT_SPECIFICATION,
             "resume_from": AuditStatus.VERIFYING,
         }

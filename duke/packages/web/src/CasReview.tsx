@@ -26,13 +26,15 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
   const [notice, setNotice] = useState<string>();
   const save = useMutation({
     mutationFn: (edit: Edit) => editCas(audit.id, { baseDigest: cas.digest, edits: [edit] }),
-    onSuccess: () => { setOpen(undefined); void refresh(); },
+    // Returning the reload keeps the save pending until the new digest is loaded, so the next edit cannot send the old one.
+    onSuccess: () => { setOpen(undefined); return refresh(); },
     // A refused edit means the specification moved on: the page reloads it and says so, and the dialog closes.
     onError: error => {
-      if (error instanceof RequestError && error.status === 409) { setOpen(undefined); setNotice(editFailure(409)); void refresh(); }
+      if (error instanceof RequestError && error.status === 409) { setOpen(undefined); setNotice(editFailure(409)); return refresh(); }
     },
   });
-  const show = (next: Open) => { save.reset(); setNotice(undefined); setOpen(next); };
+  // A reset while a save is pending would re-enable the controls before the new version loads.
+  const show = (next: Open) => { if (save.isPending) return; save.reset(); setNotice(undefined); setOpen(next); };
   const saveProblem = save.error ? editFailure(save.error instanceof RequestError ? save.error.status : undefined) : undefined;
   const rows = claimRows(cas.claims);
   const groups = coverageGroups(cas.coverage);
@@ -64,12 +66,12 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
         <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
         {item.resolution && <p className="claim-meta">Resolved: {item.resolution}</p>}
         {item.resolution && item.assumptions.length > 0 && <p className="claim-meta">Assumes: {item.assumptions.join('; ')}</p>}
-        {editable && !item.resolution && <button className="button secondary" aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
+        {editable && !item.resolution && <button className="button secondary" disabled={save.isPending} aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
       </div>)}
     </div>}
     <div className="section-head">
       <h3>Claims</h3>
-      {editable && <button className="button secondary" onClick={() => show({ kind: 'claim' })}>Add Claim</button>}
+      {editable && <button className="button secondary" disabled={save.isPending} onClick={() => show({ kind: 'claim' })}>Add Claim</button>}
     </div>
     {rows.length === 0 && <p className="page-description">The specification has no claims.</p>}
     <ol className="claim-tree">
@@ -80,26 +82,26 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
         {claim.acceptance.length > 0 && <p className="claim-meta">Acceptance: {claim.acceptance.join('; ')}</p>}
         {claim.assumptions.length > 0 && <p className="claim-meta">Assumptions: {claim.assumptions.join('; ')}</p>}
         {editable && <div className="claim-actions">
-          <button className="button ghost" aria-label={`Edit Claim ${claim.id}`} onClick={() => show({ kind: 'claim', claim })}>Edit</button>
-          <button className="button ghost" aria-label={`Remove Claim ${claim.id}`} onClick={() => show({ kind: 'remove', claim })}>Remove</button>
+          <button className="button ghost" disabled={save.isPending} aria-label={`Edit Claim ${claim.id}`} onClick={() => show({ kind: 'claim', claim })}>Edit</button>
+          <button className="button ghost" disabled={save.isPending} aria-label={`Remove Claim ${claim.id}`} onClick={() => show({ kind: 'remove', claim })}>Remove</button>
         </div>}
       </li>)}
     </ol>
     <div className="section-head">
       <h3>Coverage Map</h3>
-      {editable && <button className="button secondary" onClick={() => show({ kind: 'coverage' })}>Set Coverage</button>}
+      {editable && <button className="button secondary" disabled={save.isPending} onClick={() => show({ kind: 'coverage' })}>Set Coverage</button>}
     </div>
     {coverageStatuses.map(status => <div className="coverage-group" key={status}>
       <h4>{coverageLabels[status]} <span className="count">{groups[status].length}</span></h4>
       {groups[status].length === 0 && <p className="claim-meta">No paths.</p>}
       <ul>{groups[status].map(row => <li key={row.path}>
         <code>{row.path}</code> {row.claimIds.length > 0 && <small>Claims {row.claimIds.join(', ')}</small>}
-        {editable && <button className="button ghost" aria-label={`Set Coverage for ${row.path}`} onClick={() => show({ kind: 'coverage', path: row.path })}>Edit</button>}
+        {editable && <button className="button ghost" disabled={save.isPending} aria-label={`Set Coverage for ${row.path}`} onClick={() => show({ kind: 'coverage', path: row.path })}>Edit</button>}
       </li>)}</ul>
     </div>)}
     {audit.status === 'awaiting_cas_approval' && <div className="approve-bar">
       <p className="claim-meta">{approvable ? 'Approval records exactly this version.' : 'Approval opens when the specification is checked and qualified.'}</p>
-      <button className="button primary" disabled={!approvable} onClick={() => show({ kind: 'approve' })}>Approve Specification</button>
+      <button className="button primary" disabled={!approvable || save.isPending} onClick={() => show({ kind: 'approve' })}>Approve Specification</button>
     </div>}
     {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={cas.claims} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
     {open?.kind === 'remove' && <Dialog title="Remove Claim?" close={() => setOpen(undefined)} locked={save.isPending}>

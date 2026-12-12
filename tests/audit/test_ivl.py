@@ -669,6 +669,84 @@ def test_a_check_revised_twice_without_qualifying_leaves_a_gap_for_each_obligati
     assert rows(store)[REJECTS].result is ResultKind.GAP
 
 
+def test_an_unqualified_gap_reason_keeps_only_the_last_round_notes_that_name_its_obligation(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def revised(attempt):
+        return _verdicts(
+            {
+                "id": "queue-trace",
+                "verdict": "revise",
+                "notes": f"queue.rejects-when-full@1: {attempt} attempt",
+            },
+            {
+                "id": "bound-z3",
+                "verdict": "revise",
+                "notes": f"queue.bound@1: {attempt} count",
+            },
+            {"id": "bound-trace", "verdict": "revise", "notes": "the trace is thin"},
+        )
+
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [revised("first"), revised("second")],
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(gaps_of(store)) == 3
+    gaps = {gap.ref: gap.reason for gap in gaps_of(store)}
+    assert gaps[REJECTS] == (
+        "No check qualified after 2 revisions: "
+        "check queue-trace: queue.rejects-when-full@1: second attempt"
+    )
+    assert gaps[BOUND] == (
+        "No check qualified after 2 revisions: check bound-z3: queue.bound@1: second count"
+    )
+    assert gaps[BACKLOG] == (
+        "No check qualified after 2 revisions: no check that tests it was accepted"
+    )
+
+
+def test_a_batch_obligation_no_proposed_check_covers_is_noted_and_that_note_is_its_gap_reason(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(BACKLOG_CHECK), proposal(BACKLOG_CHECK)],
+                "checks.qualify": qualify_all("revise", "still unclear"),
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    first = min(stored(store, Proposal), key=lambda item: item.round)
+    assert "no check was proposed for queue.rejects-when-full@1" in first.notes
+    assert "no check was proposed for queue.bound@1" in first.notes
+    assert "no check was proposed for queue.backlog-preserved@1" not in first.notes
+    assert len(gaps_of(store)) == 3
+    gaps = {gap.ref: gap.reason for gap in gaps_of(store)}
+    assert gaps[REJECTS] == (
+        "No check qualified after 2 revisions: no check was proposed for queue.rejects-when-full@1"
+    )
+    assert gaps[BOUND] == (
+        "No check qualified after 2 revisions: no check was proposed for queue.bound@1"
+    )
+
+
 def test_an_engine_check_failure_is_fed_back_as_a_note_for_the_next_round(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
@@ -717,6 +795,37 @@ def test_an_early_stopped_replay_leaves_the_obligation_it_did_not_reach_as_a_gap
     assert rows(store)[BACKLOG].result is ResultKind.GAP
     assert rows(store)[BACKLOG].applicability == "none"
     assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_trace_that_reached_every_step_testing_an_obligation_leaves_it_inconclusive(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    reject = {"verdict": "rejected", "notes": "not convinced"}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "findings.corroborate": reject,
+                "findings.confirm": reject,
+            }
+        )
+    )
+
+    # The replay stops at deq1, after every step that tests REJECTS; only BACKLOG's steps are left unattempted.
+    audit = drive(
+        store,
+        backend,
+        FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "deq1"}),
+    )
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    (gap,) = [gap for gap in gaps_of(store) if gap.ref == REJECTS]
+    assert gap.label is GapLabel.INCONCLUSIVE
+    assert gap.reason.startswith(
+        "No run settled queue.rejects-when-full@1 in 2 rounds: its findings were not corroborated ("
+    )  # the runs' limits follow in brackets
 
 
 def test_a_second_check_that_covers_the_obligation_prevents_its_gap(repo, tmp_path):
@@ -942,7 +1051,7 @@ def test_a_fas_that_goes_stale_before_verification_holds_the_gate_with_its_reaso
     ).run(lambda audit, spent: backend)
 
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "Cannot verify: the FAS version is stale"
+    assert audit.hold_reason == "Cannot verify: the obligations version is out of date"
     assert audit.hold_action is HoldAction.RESUME
     assert backend.tasks("checks.propose") == []
 

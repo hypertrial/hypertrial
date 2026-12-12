@@ -155,7 +155,7 @@ def test_the_round_cap_holds_the_loop_once_its_rounds_are_used(state, repo):
     audit = run_engine(store, Clock(), steps={DRAFTING: again})
 
     assert audit.status is HELD
-    assert audit.hold_reason == "SCL round cap reached: 2 rounds used"
+    assert audit.hold_reason == "Specification round limit reached: 2 rounds used"
     assert len(calls) == 2
 
 
@@ -420,7 +420,7 @@ def test_a_budget_change_only_raises_or_keeps_and_is_refused_while_a_run_holds_t
 
     with pytest.raises(ValueError, match="dollar budget can only be raised or kept"):
         engine.set_budget(store, budget(dollars=4.0))
-    with pytest.raises(ValueError, match="SCL round budget can only be raised or kept"):
+    with pytest.raises(ValueError, match="specification round budget can only be raised or kept"):
         engine.set_budget(store, budget(scl_rounds=2))
     with (store.path.parent / engine.LOCK).open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -621,23 +621,26 @@ def test_deriving_fas_is_refused_until_the_cas_is_approved_qualified_fresh_and_d
     store.set_head(cas=put_cas())
     assert (
         eng._gate(AuditStatus.DERIVING_FAS).reason
-        == "Cannot derive FAS: the CAS version is not approved"
+        == "Cannot derive obligations: the specification version is not approved"
     )
     digest = store.head().cas
     store.set_head(approved_cas=digest)
     assert (
         eng._gate(AuditStatus.DERIVING_FAS).reason
-        == "Cannot derive FAS: the CAS version is not qualified"
+        == "Cannot derive obligations: the specification version is not qualified"
     )
     qualified = put_cas(qualification=Qualification(status=QualStatus.QUALIFIED))
     store.set_head(approved_cas=qualified)
     monkeypatch.setattr(Store, "stale", lambda self: frozenset({qualified}))
     assert (
-        eng._gate(AuditStatus.DERIVING_FAS).reason == "Cannot derive FAS: the CAS version is stale"
+        eng._gate(AuditStatus.DERIVING_FAS).reason
+        == "Cannot derive obligations: the specification version is out of date"
     )
     monkeypatch.undo()
     unapproved = eng._gate(AuditStatus.DERIVING_FAS)
-    assert unapproved.reason.startswith("Cannot derive FAS: the CAS approval is not recorded")
+    assert unapproved.reason.startswith(
+        "Cannot derive obligations: the specification approval is not recorded"
+    )
     assert (
         unapproved.action == "edit_specification"
     )  # resuming would hold again; the CAS review approves it
@@ -712,7 +715,9 @@ def test_a_status_is_gated_before_its_step_runs_even_on_resume(store):
     audit = run_engine(store, Clock(), steps={AuditStatus.DERIVING_FAS: derive})
     assert ran == []
     assert audit.status is HELD
-    assert audit.hold_reason == "Cannot derive FAS: the CAS version is not approved"
+    assert (
+        audit.hold_reason == "Cannot derive obligations: the specification version is not approved"
+    )
 
 
 def test_a_call_in_flight_when_the_process_dies_still_counts_its_reservation(store):

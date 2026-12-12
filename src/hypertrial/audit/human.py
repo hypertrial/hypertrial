@@ -64,7 +64,9 @@ def _with_status(audit: Audit, status: AuditStatus) -> Audit:
 
 
 def _editable(audit: Audit) -> bool:
-    if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
+    # Drafting with no run in progress (the caller holds the run lock) is a person's edit awaiting its check: more
+    # edits may follow before the next run qualifies them together.
+    if audit.status in (AuditStatus.AWAITING_CAS_APPROVAL, AuditStatus.DRAFTING_CAS):
         return True
     stopped = audit.status in (AuditStatus.HELD, AuditStatus.INTERRUPTED)
     # A hold that says the specification must change is the one a person edits; so is one from a resumable point.
@@ -99,7 +101,8 @@ def edit_cas(store: Store, base: str, raw_edits: object) -> str:
             raise Refused("conflict", "The CAS changed since it was read; read it again")
         if not _editable(audit):
             raise Refused(
-                "conflict", "The CAS can be edited only while the audit awaits its CAS approval"
+                "conflict",
+                "The specification can be edited only before its approval, while no run is in progress",
             )
         current = store.get(head.cas, CasVersion)
         try:
