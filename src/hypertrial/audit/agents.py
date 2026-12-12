@@ -110,18 +110,35 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "checks.propose": (
         "generator",
-        "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. A trace is data: entry_point, "
-        "initial_state, preconditions and ordered steps. A construct step binds an object from a public class path; a call "
-        "step invokes a public method on it. Each step and expected observation has an id, and each expected observation "
-        "names the obligation refs it tests, which must be listed in the check's obligations. Use only the public API of the "
-        "listed packages, and one stateful trace may serve several obligations. Give known-good and known-bad expected "
-        "observation sequences as controls. An expected raises names the exception by its class name: module-qualified for a "
-        "package class (pkg.mod.QueueFull), bare for a builtin (ValueError). An obligation whose evidence is proof needs a z3 "
-        "check or a lean check. A z3 script asserts exactly one negated property, named negated_property with :named, at the "
-        "top of the stack before check-sat, and unsat validates it only if the same premises without that assertion are "
-        "satisfiable and the property depends on a premise: a property true for every model is rejected. A lean statement must state "
-        "the obligation, not a trivial truth. A proof also needs a trace that calls into the code, and model_of names the "
-        "code the model stands for. Never write code to be executed.",
+        "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. Use each obligation's ref "
+        "exactly as given. A trace check is data that a fixed harness interprets. Its body fills entry_point (the dotted path "
+        'of a class or function in one of the listed packages), initial_state (a JSON object as text, "{}" when none), '
+        "preconditions (plain sentences) and steps, in order. A step has op 'construct' or 'call'. A construct step binds an "
+        "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
+        "the object that the earlier construct step with the id in receiver bound; a public attribute is read with no args. "
+        'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
+        'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
+        "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
+        "JSON text, or kind 'raises' with exception as the class name: bare for a builtin (ValueError), module-qualified for a "
+        "package class (waiting_queue.QueueFull). A construct step that returns an object JSON cannot carry expects its repr "
+        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}. Every field '
+        'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
+        'and method "", and a trace has no source. Every expect names at least one ref, each listed in the check\'s obligations, '
+        "and every listed obligation is tested by a step, so a construct step names the refs of the obligations its trace "
+        "tests. controls holds known_good, sequences the trace must accept, and known_bad, sequences that differ from the "
+        "expectations in some step and must be rejected; each sequence has one {step, "
+        "observation, outcome} for every step. A z3 or lean check fills the proof fields and leaves controls empty. z3: source "
+        "is an SMT-LIB2 script: declarations and premises, then exactly one (assert (! (not P) :named negated_property)) at the "
+        "top level before the single (check-sat), where P is the property and names a declared constant. unsat validates it "
+        "only if the same premises without that assertion are satisfiable and the property depends on a premise, so a property "
+        'true for every model is rejected; theorem is "". lean: '
+        "stated_property is the approved Lean source with the theorem's statement, source is the solution that proves that "
+        "theorem, theorem is its name, and allowed_imports and permitted_axioms list what the solution may use. A lean "
+        "statement must state the obligation, not a trivial truth. Use only the public API of the listed packages, and one "
+        "stateful trace may serve several obligations. An obligation whose evidence is proof needs a z3 check or a lean check, "
+        "and a proof also needs a trace that calls into the code. model_of lists the code the model stands for as {path, "
+        "lines}, where lines is [first, last] or [] for the whole file; it is [] when no code is stood for. Never write code "
+        "to be executed.",
     ),
     "checks.qualify": (
         "discriminator",

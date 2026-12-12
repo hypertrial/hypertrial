@@ -36,7 +36,6 @@ from hypertrial.audit.records import (
     RunOutcome,
     RunRecord,
     ToolIdentity,
-    TraceBody,
     Verdict,
 )
 from hypertrial.audit.store import Store
@@ -67,7 +66,14 @@ Z3_MISSING = "The Z3 image is not built. Build it in Settings."
 REJECTS = "queue.rejects-when-full@1"
 BACKLOG = "queue.backlog-preserved@1"
 BOUND = "queue.bound@1"
-NONE = {"kind": "returns", "value": None}
+
+
+def _returns(value):
+    """An expected return in the wire form: the value as JSON text."""
+    return {"kind": "returns", "value": json.dumps(value)}
+
+
+NONE = _returns(None)
 REJECTED = {"kind": "raises", "exception": "waiting_queue.QueueFull"}
 DROPPED = NONE  # the seeded silent drop: a full queue returns None instead of raising
 TOOL_TRACE = ToolIdentity(
@@ -148,17 +154,25 @@ def _construct(sid, obligations):
         "construct",
         {
             "kind": "returns",
-            "value": {"repr": "<waiting_queue.queue.WaitingQueue object>", "type": "WaitingQueue"},
+            "value": json.dumps(
+                {"repr": "<waiting_queue.queue.WaitingQueue object>", "type": "WaitingQueue"}
+            ),
         },
         obligations,
         target="waiting_queue.WaitingQueue",
-        args=[3],
+        args=["3"],
     )
 
 
 def _call(sid, receiver, method, outcome, obligations, args=()):
     return _step(
-        sid, "call", outcome, obligations, receiver=receiver, method=method, args=list(args)
+        sid,
+        "call",
+        outcome,
+        obligations,
+        receiver=receiver,
+        method=method,
+        args=[json.dumps(arg) for arg in args],
     )
 
 
@@ -168,10 +182,10 @@ def _steps(with_full: bool):
     steps += [_call(x, "mk", "enqueue", NONE, [BACKLOG], [x.upper()]) for x in "abc"]
     if with_full:
         steps.append(_call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]))
-    steps.append(_call("deq1", "mk", "dequeue", {"kind": "returns", "value": "A"}, [BACKLOG]))
+    steps.append(_call("deq1", "mk", "dequeue", _returns("A"), [BACKLOG]))
     steps.append(_call("e", "mk", "enqueue", NONE, [BACKLOG], ["E"]))
     for sid, value in (("dr1", "B"), ("dr2", "C"), ("dr3", "E")):
-        steps.append(_call(sid, "mk", "dequeue", {"kind": "returns", "value": value}, [BACKLOG]))
+        steps.append(_call(sid, "mk", "dequeue", _returns(value), [BACKLOG]))
     return steps
 
 
@@ -190,7 +204,7 @@ def _sequence(steps, overrides=None):
 def _trace(check_id, obligations, steps, coverage, bad):
     body = {
         "entry_point": "waiting_queue.WaitingQueue",
-        "initial_state": {},
+        "initial_state": "{}",
         "preconditions": [],
         "steps": steps,
     }
@@ -213,7 +227,7 @@ BACKLOG_CHECK = _trace(
     [BACKLOG],
     _steps(with_full=False),
     "fill, drain",
-    {"dr1": {"kind": "returns", "value": "X"}},
+    {"dr1": _returns("X")},
 )
 TIE_STEPS = [_construct("mk", [BOUND]), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
 TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", {"e": REJECTED})
@@ -1117,7 +1131,7 @@ def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_
         id="queue-trace",
         kind=CheckKind.TRACE,
         obligations=[REJECTS, BACKLOG],
-        body=TraceBody.model_validate(WORKED["body"]),
+        body=ivl._trace_body(ivl.BodyOut.model_validate(WORKED["body"])),
         depends=["a" * 64, "b" * 64],
     )
     revision = "d" * 40
@@ -1127,7 +1141,7 @@ def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_
     second = RunRecord(
         check="c" * 64,
         depends=["c" * 64],
-        **trace_run(revision, check, {"d": {"kind": "returns", "value": "Z"}}, None),
+        **trace_run(revision, check, {"d": _returns("Z")}, None),
     )
 
     assert ivl._reproduces(first, check, second, REJECTS) is False
@@ -1360,7 +1374,9 @@ def test_a_model_tied_only_to_a_package_above_its_module_is_not_tied(repo, tmp_p
 
 
 def test_a_package_named_like_a_standard_library_module_cannot_be_traced():
-    body = TraceBody.model_validate({**WORKED["body"], "entry_point": "queue.Queue"})
+    body = ivl._trace_body(
+        ivl.BodyOut.model_validate({**WORKED["body"], "entry_point": "queue.Queue"})
+    )
 
     problem = ivl._trace_problem(body, [REJECTS, BACKLOG], {"queue"})
 
@@ -1381,3 +1397,65 @@ def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(rep
     run = ivl._run_record(ctx, "b" * 64, check, fields)
 
     assert ivl.STATEMENT_LIMIT in run.limits
+
+
+def test_json_text_decodes_into_the_values_the_trace_runs():
+    body = ivl._trace_body(ivl.BodyOut.model_validate(WORKED["body"]))
+
+    construct, first = body.steps[0], body.steps[1]
+    assert construct.args == [3]
+    assert first.args == ["A"]
+    assert first.expect.outcome == Returns(value=None)
+    assert body.initial_state == {}
+
+
+def test_a_trace_check_that_names_a_proof_field_is_refused():
+    with pytest.raises(ValueError, match="does not take source"):
+        ivl._body(
+            ivl.CheckOut.model_validate({**WORKED, "body": {**WORKED["body"], "source": "x"}})
+        )
+
+
+def test_initial_state_must_be_a_json_object():
+    with pytest.raises(ValueError):
+        ivl._trace_body(ivl.BodyOut.model_validate({**WORKED["body"], "initial_state": "[1]"}))
+
+
+def _not_json_check(field):
+    """The worked trace with one JSON text that is not JSON: a step's args, a step's expected value, or initial_state."""
+    body = WORKED["body"]
+    steps = list(body["steps"])
+    if field == "initial_state":
+        return {**WORKED, "body": {**body, "initial_state": "{"}}
+    index, change = (
+        (0, {"args": ["{"]})
+        if field == "args"
+        else (
+            1,
+            {
+                "expect": {
+                    **steps[1]["expect"],
+                    "outcome": {"kind": "returns", "value": "{"},
+                }
+            },
+        )
+    )
+    steps[index] = {**steps[index], **change}
+    return {**WORKED, "body": {**body, "steps": steps}}
+
+
+@pytest.mark.parametrize("field", ["args", "value", "initial_state"])
+def test_json_text_that_is_not_json_refuses_the_proposal_with_a_note_and_the_round_goes_on(
+    repo, tmp_path, field
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(**{"checks.propose": [proposal(_not_json_check(field)), worked_round()]})
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 2
+    assert "check queue-trace was refused" in backend.tasks("checks.propose")[1].prompt

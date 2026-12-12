@@ -1,5 +1,7 @@
 """Audit chat: answers from the artifacts, proposes CAS edits that nothing applies, and is metered and refused when it must be."""
 
+import json
+
 import pytest
 from test_ivl import BUDGET, Answering, FakeRunner, drive, make_repo, new_store, script
 
@@ -61,7 +63,9 @@ def test_proposed_edits_are_offered_against_the_head_and_nothing_is_applied(repo
     store = reviewable(tmp_path, root, revision)
     head_cas = store.head().cas
     versions = [record for record in store.events() if record.kind == "cas.edit"]
-    backend = FakeBackend({"chat.answer": {"reply": "Map the claim.", "edits": [MAP_COVERAGE]}})
+    backend = FakeBackend(
+        {"chat.answer": {"reply": "Map the claim.", "edits": [json.dumps(MAP_COVERAGE)]}}
+    )
 
     reply = ask(store, backend)
 
@@ -77,7 +81,7 @@ def test_invalid_proposed_edits_are_not_offered_and_the_reply_says_why(repo, tmp
         {
             "chat.answer": {
                 "reply": "Remove the claim.",
-                "edits": [{"op": "remove_claim", "id": "nope"}],
+                "edits": [json.dumps({"op": "remove_claim", "id": "nope"})],
             }
         }
     )
@@ -155,3 +159,14 @@ def test_a_message_that_names_no_claim_reads_no_package_source(repo, tmp_path):
     ask(store, backend, "How is the report looking?")
 
     assert "src/waiting_queue/__init__.py" not in backend.calls[-1].prompt
+
+
+def test_an_edit_that_is_not_json_text_is_not_offered_and_the_reply_says_why(repo, tmp_path):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    backend = FakeBackend({"chat.answer": {"reply": "Map it.", "edits": ["{not json"]}})
+
+    reply = ask(store, backend)
+
+    assert "proposedEdits" not in reply
+    assert "not valid, so they are not offered" in reply["reply"]

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .. import proof_checker
-from ..canonical import json_bytes
+from ..canonical import decode_json, json_bytes
 from . import execute, report, scl, trace_harness
 from .agents import Source
 from .cas import Wire, reason
@@ -41,6 +41,7 @@ from .records import (
     Critique,
     CritiqueVerdict,
     Evidence,
+    Expected,
     FasVersion,
     Finding,
     FindingState,
@@ -50,18 +51,22 @@ from .records import (
     Inventory,
     InventoryKind,
     Obligation,
+    Observation,
     ProofBody,
     ProofResult,
     ProofStatus,
     Proposal,
     Qualification,
     QualStatus,
+    Raises,
+    Returns,
     RunOutcome,
     RunRecord,
     TraceBody,
     Verdict,
 )
 from .records import AuditStatus as Status
+from .records import Source as RecordSource
 
 MAX_BATCH = 4  # obligations one round proposes checks for
 UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap is recorded
@@ -115,6 +120,122 @@ def _choice(*values: str) -> dict[str, Any]:
 
 STRING = {"type": "string"}
 STRINGS = _array(STRING)
+# Structured outputs take no free-form value and no unions of objects, and each nullable type multiplies the compiled grammar,
+# so every field here is required and non-null: a field that does not apply is "" or []. An arbitrary JSON value travels as
+# the text of its JSON, which the engine decodes and refuses when it is not JSON. The engine refuses a mismatch.
+JSON_TEXT = {"type": "string", "description": "one JSON value, as JSON text"}
+ARGS = {**_array(JSON_TEXT), "description": "the positional arguments, each as JSON text"}
+OUTCOME = _object(
+    {
+        "kind": {
+            **_choice("returns", "raises"),
+            "description": "returns a value, or raises an exception",
+        },
+        "value": {
+            **JSON_TEXT,
+            "description": 'returns only: the returned value as JSON text; "" for raises',
+        },
+        "exception": {
+            **STRING,
+            "description": 'raises only: the exception\'s class name; "" for returns',
+        },
+    }
+)
+EXPECT = _object(
+    {
+        "observation": {**STRING, "description": "an ID unique in the trace"},
+        "obligations": {**STRINGS, "description": "the obligation refs this observation tests"},
+        "outcome": OUTCOME,
+    }
+)
+STEP = _object(
+    {
+        "op": {
+            **_choice("construct", "call"),
+            "description": "construct binds an object; call invokes on one",
+        },
+        "id": {**STRING, "description": "an ID unique in the trace"},
+        "target": {
+            **STRING,
+            "description": 'construct only: the dotted path of a class or function in the entry point\'s package; "" for call',
+        },
+        "receiver": {
+            **STRING,
+            "description": 'call only: the id of an earlier construct step; "" for construct',
+        },
+        "method": {
+            **STRING,
+            "description": 'call only: a public method, or a public attribute read with no args; "" for construct',
+        },
+        "args": ARGS,
+        "expect": EXPECT,
+    }
+)
+OBSERVATION = _object({"step": STRING, "observation": STRING, "outcome": OUTCOME})
+MODEL_OF = _array(
+    _object(
+        {
+            "path": STRING,
+            "lines": {
+                **_array({"type": "integer"}),
+                "description": "[first, last], 1-based and inclusive; [] cites the whole file",
+            },
+        }
+    )
+)
+BODY = _object(
+    {
+        "entry_point": {
+            **STRING,
+            "description": 'trace only: the dotted path of the class or function the trace starts from; "" otherwise',
+        },
+        "initial_state": {
+            **JSON_TEXT,
+            "description": 'trace only: a JSON object, as text: "{}" when there is none',
+        },
+        "preconditions": {
+            **STRINGS,
+            "description": "trace only: what the trace assumes, in plain words; [] otherwise",
+        },
+        "steps": {**_array(STEP), "description": "trace only: the ordered steps; [] otherwise"},
+        "source": {
+            **STRING,
+            "description": 'z3 or lean only: z3: the SMT-LIB2 script that asserts the negated property; lean: the submitted solution; "" for a trace',
+        },
+        "stated_property": {
+            **STRING,
+            "description": 'z3 or lean only: z3: the property in words; lean: the approved Lean source with the theorem\'s statement; "" for a trace',
+        },
+        "theorem": {
+            **STRING,
+            "description": 'lean only: the name of the theorem the solution proves; "" otherwise',
+        },
+        "allowed_imports": {
+            **STRINGS,
+            "description": "lean only: the modules the solution may import; [] otherwise",
+        },
+        "permitted_axioms": {
+            **STRINGS,
+            "description": "lean only: the axioms the theorem may depend on; [] otherwise",
+        },
+        "model_of": {
+            **MODEL_OF,
+            "description": "z3 or lean only: the code this proof's model stands for; [] makes the result a model result, and [] for a trace",
+        },
+    }
+)
+CONTROLS = _object(
+    {
+        "known_good": {
+            **_array(_array(OBSERVATION)),
+            "description": "trace only: observation sequences the trace must accept; [] for z3 and lean",
+        },
+        "known_bad": {
+            **_array(_array(OBSERVATION)),
+            "description": "trace only: observation sequences the trace must reject; [] for z3 and lean",
+        },
+    }
+)
 CHECK = _object(
     {
         "id": STRING,
@@ -128,15 +249,10 @@ CHECK = _object(
             "description": "what the check covers, and what it leaves to other checks",
         },
         "body": {
-            "type": "object",
-            "description": "trace: entry_point, initial_state, preconditions, steps. z3 or lean: source, stated_property, "
-            "theorem, allowed_imports, permitted_axioms, model_of (a list of {path, lines}). Use the record's field names.",
+            **BODY,
+            "description": "a trace check fills the trace fields; a z3 or lean check fills the proof fields",
         },
-        "controls": {
-            "type": "object",
-            "description": "trace only: known_good and known_bad, each a list of observation sequences, where an observation "
-            "is {step, observation, outcome}",
-        },
+        "controls": CONTROLS,
     }
 )
 PROPOSE_SCHEMA = _object({"checks": _array(CHECK)})
@@ -192,13 +308,64 @@ CONFIRM_SCHEMA = _object(
 )
 
 
+class OutcomeOut(Wire):
+    kind: Literal["returns", "raises"]
+    value: str = ""  # returns: the value as JSON text
+    exception: str = ""  # raises: the exception's class name
+
+
+class ExpectOut(Wire):
+    observation: str
+    obligations: list[str] = []
+    outcome: OutcomeOut
+
+
+class StepOut(Wire):
+    op: Literal["construct", "call"]
+    id: str
+    target: str = ""  # construct
+    receiver: str = ""  # call
+    method: str = ""  # call
+    args: list[str] = []  # each a JSON text
+    expect: ExpectOut
+
+
+class ModelOfOut(Wire):
+    path: str
+    lines: list[int] = []  # [first, last], 1-based and inclusive; [] for the whole file
+
+
+class BodyOut(Wire):
+    entry_point: str = ""
+    initial_state: str = "{}"  # JSON text of an object
+    preconditions: list[str] = []
+    steps: list[StepOut] = []
+    source: str = ""
+    stated_property: str = ""
+    theorem: str = ""  # lean only
+    allowed_imports: list[str] = []
+    permitted_axioms: list[str] = []
+    model_of: list[ModelOfOut] = []
+
+
+class ObservationOut(Wire):
+    step: str
+    observation: str
+    outcome: OutcomeOut
+
+
+class ControlsOut(Wire):
+    known_good: list[list[ObservationOut]] = []
+    known_bad: list[list[ObservationOut]] = []
+
+
 class CheckOut(Wire):
     id: str
     kind: Literal["trace", "z3", "lean"]
     obligations: list[str] = []
     coverage: str = ""
-    body: dict[str, Any]
-    controls: dict[str, Any] = {}
+    body: dict[str, Any]  # a BodyOut, read by _check for the kind
+    controls: dict[str, Any] = {}  # a ControlsOut, read by _check
 
 
 class ProposeOut(Wire):
@@ -437,6 +604,93 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     return None
 
 
+def _json(text: str) -> Any:
+    """A JSON value the model wrote as text. ValueError unless the text is JSON, which the caller reports as a refusal."""
+    return decode_json(text)
+
+
+def _outcome(out: OutcomeOut) -> Returns | Raises:
+    if out.kind == "returns" and out.value and not out.exception:
+        return Returns(value=_json(out.value))
+    if out.kind == "raises" and out.exception and not out.value:
+        return Raises(exception=out.exception)
+    raise ValueError(f"a {out.kind} outcome names its own field only")
+
+
+def _step_record(out: StepOut) -> Construct | Call:
+    args = [_json(arg) for arg in out.args]
+    expect = Expected(
+        observation=out.expect.observation,
+        obligations=out.expect.obligations,
+        outcome=_outcome(out.expect.outcome),
+    )
+    if out.op == "construct" and out.target and not out.receiver and not out.method:
+        return Construct(id=out.id, target=out.target, args=args, expect=expect)
+    if out.op == "call" and out.receiver and out.method and not out.target:
+        return Call(id=out.id, receiver=out.receiver, method=out.method, args=args, expect=expect)
+    raise ValueError(f"step {out.id} names the fields of the other operation")
+
+
+def _trace_body(out: BodyOut) -> TraceBody:
+    return TraceBody(
+        entry_point=out.entry_point,
+        initial_state=_json(out.initial_state),
+        preconditions=out.preconditions,
+        steps=[_step_record(step) for step in out.steps],
+    )
+
+
+def _proof_body(out: BodyOut) -> ProofBody:
+    return ProofBody(
+        source=out.source,
+        stated_property=out.stated_property,
+        theorem=out.theorem or None,
+        allowed_imports=out.allowed_imports,
+        permitted_axioms=out.permitted_axioms,
+        model_of=[
+            RecordSource.model_validate({"path": item.path, "lines": item.lines or None})
+            for item in out.model_of
+        ],
+    )
+
+
+TRACE_FIELDS = ("entry_point", "preconditions", "steps")
+PROOF_FIELDS = (
+    "source",
+    "stated_property",
+    "theorem",
+    "allowed_imports",
+    "permitted_axioms",
+    "model_of",
+)
+
+
+def _body(row: CheckOut) -> TraceBody | ProofBody:
+    """The record body a proposed check's one body shape becomes: a trace fills only the trace fields, a z3 or lean check
+    only the proof fields. ValueError on a field of the other kind, or on a missing field of its own."""
+    out = BodyOut.model_validate(row.body)
+    other = PROOF_FIELDS if row.kind == "trace" else TRACE_FIELDS
+    stray = [name for name in other if getattr(out, name) not in ("", [])]
+    if stray:
+        raise ValueError(f"a {row.kind} check does not take {', '.join(stray)}")
+    return _trace_body(out) if row.kind == "trace" else _proof_body(out)
+
+
+def _controls(out: ControlsOut) -> Controls:
+    def sequences(rows: list[list[ObservationOut]]) -> list[list[Observation]]:
+        return [
+            [
+                Observation(
+                    step=item.step, observation=item.observation, outcome=_outcome(item.outcome)
+                )
+                for item in row
+            ]
+            for row in rows
+        ]
+
+    return Controls(known_good=sequences(out.known_good), known_bad=sequences(out.known_bad))
+
+
 def _check(
     ctx: Context, row: CheckOut, digests: dict[str, str], packages: set[str], runner: Runner
 ) -> Check | str:
@@ -446,10 +700,9 @@ def _check(
         unknown = [ref for ref in refs if ref not in digests]
         if not refs or unknown:
             return f"check {row.id} names no open obligation of this FAS: {', '.join(unknown) or 'none'}"
-        controls = Controls.model_validate(row.controls)
-        body: TraceBody | ProofBody
-        if row.kind == "trace":
-            body = TraceBody.model_validate(row.body)
+        controls = _controls(ControlsOut.model_validate(row.controls))
+        body = _body(row)
+        if isinstance(body, TraceBody):
             problem = _trace_problem(body, refs, packages)
             if problem is not None:
                 return f"check {row.id}: {problem}"
@@ -457,7 +710,6 @@ def _check(
             if not ok:
                 return f"check {row.id}: {'; '.join(reasons)}"
         else:
-            body = ProofBody.model_validate(row.body)
             if row.kind == "z3":
                 execute.check_script(body.source)
             else:
