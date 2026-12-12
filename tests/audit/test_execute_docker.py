@@ -180,6 +180,39 @@ def test_the_template_image_runs_the_worked_example_against_a_waiting_queue_shap
     assert all(item.matched for item in fields["observations"])
 
 
+@pytest.fixture(scope="session")
+def flat_repo(tmp_path_factory):
+    """A committed flat repository, as the demo target is: one module at the root and no project file."""
+    repo = tmp_path_factory.mktemp("flat") / "waiting-queue-flat"
+    repo.mkdir()
+    (repo / "waiting_queue.py").write_text(QUEUE)
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "flat queue")
+    return repo
+
+
+def test_a_flat_repository_without_a_project_file_traces_a_root_level_module_in_docker(flat_repo):
+    revision = image.resolve_revision(flat_repo, "HEAD")
+    image_id = execute.prepare_image(flat_repo, "HEAD")
+    constructed = {"repr": "<waiting_queue.WaitingQueue object>", "type": "WaitingQueue"}
+    doc = {
+        "entry_point": "waiting_queue.WaitingQueue",
+        "steps": [
+            _step(
+                "construct",
+                "mk",
+                {"kind": "returns", "value": constructed},
+                target="waiting_queue.WaitingQueue",
+                args=[3],
+            )
+        ],
+    }
+    fields = execute.run_trace(flat_repo, revision, image_id, trace_check(doc), timeout=120)
+    assert fields["outcome"] is RunOutcome.PASSED, fields["limits"]
+    assert [item.matched for item in fields["observations"]] == [True]
+
+
 def test_a_root_level_module_named_like_a_stdlib_module_does_not_shadow_it_in_docker(queue_repo):
     shadow = queue_repo.parent / "shadowing"
     subprocess.run(["cp", "-R", str(queue_repo), str(shadow)], check=True)

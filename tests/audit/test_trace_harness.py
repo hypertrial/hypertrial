@@ -320,6 +320,13 @@ def test_a_call_to_a_private_or_dunder_name_is_refused(packages, method):
     assert output["outcome"] == "error" and output["observations"] == []
 
 
+def test_a_root_level_module_is_constructed_and_traced(packages):
+    (packages / "harness_flat.py").write_text(QUEUE, encoding="utf-8")
+    output = run_in_process(worked_example("harness_flat"))
+    assert output["outcome"] == "passed"
+    assert all(item["matched"] for item in output["observations"])
+
+
 def test_len_is_the_one_dunder_a_call_step_may_name(packages):
     doc = worked_example("harness_queue_ok")
     doc["steps"] = [

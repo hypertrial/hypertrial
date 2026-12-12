@@ -14,6 +14,7 @@ from .image_templates import (
     LEAN_TAG,
     LEAN_VERSION,
     PYTHON,
+    PYTHON_FLAT,
     Z3,
     Z3_ARCHIVE_SHA256,
     Z3_TAG,
@@ -26,6 +27,7 @@ from .worker_docker import LABEL, OWNER_LABEL, source_archive
 DOCKERFILE = ".hypertrial/Dockerfile"
 # Where the built-in Python template is written inside the build context, when the commit has no Dockerfile.
 TEMPLATE_DOCKERFILE = "hypertrial-python.Dockerfile"
+PROJECT_FILES = ("pyproject.toml", "uv.lock")
 MAX_DOCKERFILE = 64 * 1024
 BUILD_TIMEOUT = 1800
 _LOG_TAIL = 64 * 1024
@@ -176,7 +178,9 @@ def build(repo: Path, rev: str) -> dict:
     if DOCKERFILE in tree:
         dockerfile, name = committed_dockerfile(repo, rev), DOCKERFILE
     else:
-        dockerfile, name = PYTHON.encode(), TEMPLATE_DOCKERFILE
+        # A tree with neither project file is the standard library alone; with only one, the project template's error stands.
+        flat = not any(project in tree for project in PROJECT_FILES)
+        dockerfile, name = (PYTHON_FLAT if flat else PYTHON).encode(), TEMPLATE_DOCKERFILE
         if name in tree:
             raise ValueError(f"the template build needs the path {name} to be free")
         tree = {**tree, name: (0o644, dockerfile)}

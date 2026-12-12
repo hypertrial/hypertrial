@@ -4,6 +4,7 @@ The engine calls are stubbed here; real containers are covered by the docker-mar
 test_runner_container.py.
 """
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -106,6 +107,44 @@ def test_the_python_template_installs_the_full_python3_the_worker_runs():
     (install,) = [line for line in image_templates.PYTHON.splitlines() if "apt-get install" in line]
     packages = install.replace("\\", " ").split()
     assert "python3" in packages and "python3-minimal" not in packages
+
+
+@pytest.mark.parametrize(
+    "project, template",
+    [
+        ((), image_templates.PYTHON_FLAT),
+        (("pyproject.toml",), image_templates.PYTHON),
+        (("uv.lock",), image_templates.PYTHON),
+        (("pyproject.toml", "uv.lock"), image_templates.PYTHON),
+    ],
+)
+def test_the_built_in_template_follows_the_project_files_the_commit_has(
+    repo, monkeypatch, project, template
+):
+    (repo / "waiting_queue.py").write_text("", encoding="utf-8")
+    for name in project:
+        (repo / name).write_text("", encoding="utf-8")
+    rev = commit(repo)
+    built = []
+
+    def stop_after_recording(context_tar, dockerfile, digest):
+        built.append((dockerfile, digest))
+        raise ValueError("stopped before the probe")
+
+    monkeypatch.setattr(image, "_docker_build", stop_after_recording)
+    with pytest.raises(ValueError, match="stopped before the probe"):
+        image.build(repo, rev)
+    ((dockerfile, digest),) = built
+    assert dockerfile == image.TEMPLATE_DOCKERFILE
+    assert digest == hashlib.sha256(template.encode()).hexdigest()
+
+
+def test_the_flat_template_copies_nothing_and_installs_the_full_python3():
+    text = image_templates.PYTHON_FLAT
+    image.validate_dockerfile(text.encode())
+    assert "COPY" not in text and "uv sync" not in text
+    (install,) = [line for line in text.splitlines() if "apt-get install" in line]
+    assert "python3" in install.replace("\\", " ").split()
 
 
 def test_image_probe_checks_the_stdlib_the_worker_imports():
