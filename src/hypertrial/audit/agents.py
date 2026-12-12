@@ -80,15 +80,17 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "fas.derive": (
         "generator",
-        "Derive the Formal Atomic Specification (FAS) from the approved CAS claims. Each obligation is atomic and "
-        "independently assessable, names the claim IDs it rests on, states its assumptions, and gives an evidence standard "
-        "(behavioral or proof) and a cornerstone flag (true for a reusable invariant or a claim other conclusions depend "
+        "Derive the Formal Atomic Specification (FAS) from the approved CAS claims. Each obligation is atomic, one checkable "
+        "assertion about one behaviour: a statement that joins two independent claims with 'and', or that states an "
+        "implementation rationale, is split into separate obligations. Each is independently assessable, names the claim IDs "
+        "it rests on, states its assumptions, and gives an evidence standard (behavioral or proof) and a cornerstone flag (true for a reusable invariant or a claim other conclusions depend "
         "on). Every leaf claim that is not unknown needs an obligation, or an unattached entry that gives the reason.",
     ),
     "fas.refine": (
         "generator",
-        "Refine the previous FAS. Fix every note, keep the ids of unchanged obligations, and derive only from the approved "
-        "CAS claims.",
+        "Refine the previous FAS. Fix each note by changing only the obligations it names, and keep every other obligation "
+        "exactly as it was, with the same id and statement. A split replaces the named obligation with the parts the note "
+        "gives. Derive only from the approved CAS claims.",
     ),
     "fas.qualify": (
         "discriminator",
