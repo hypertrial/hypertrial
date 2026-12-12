@@ -210,6 +210,16 @@ test('an interrupted audit says so and offers Resume Audit', async ({ page }) =>
   await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
 });
 
+test('an audit held for a setting offers Open Settings and Resume Audit', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'held', holdReason: 'The runner is stopped.', holdAction: 'open_settings' }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByRole('link', { name: 'Open Settings', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Resume Audit', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+});
+
 test('an incomplete audit says why it stopped and offers Start New Audit', async ({ page }) => {
   const fake = new FakeAudits(page);
   fake.seed(detail({ status: 'incomplete', holdReason: 'Scope path is not in the pinned revision: docs/' }));

@@ -95,6 +95,7 @@ function HeldView({ audit, projectId, cas }: { audit: AuditDetail; projectId: st
       {action === 'edit_specification' && <button className="button primary" onClick={() => setEditing(true)}>Edit Specification</button>}
       {action === 'new_audit' && <Link className="button primary" to={`${projectHref(projectId)}/audits/new`}>Start New Audit</Link>}
       {action === 'open_settings' && <Link className="button primary" to="/settings">Open Settings</Link>}
+      {action === 'open_settings' && <button className="button" disabled={run.isPending} onClick={() => run.mutate()}>Resume Audit</button>}
     </div>
     <ErrorNotice error={run.error}/>
     {editing && cas && <CasReview audit={audit} cas={cas} projectId={projectId} editable/>}
