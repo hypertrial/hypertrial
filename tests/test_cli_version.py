@@ -14,7 +14,7 @@ def test_version_is_eager_and_does_not_create_state(tmp_path):
     for args in (["--version"], ["--state", str(state), "--version"]):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 0
-        assert result.stdout == "hypertrial 1.0.0.dev0\n"
+        assert result.stdout == "hypertrial 1.0.0\n"
         assert not state.exists()
 
 
@@ -23,7 +23,7 @@ def test_version_json_is_the_pairing_identity_the_bridge_reports(tmp_path):
     assert result.exit_code == 0, result.output
     identity = json.loads(result.stdout)
     assert set(identity) == {"packageDigest", "version"}
-    assert identity["version"] == "1.0.0.dev0"
+    assert identity["version"] == "1.0.0"
     out = io.BytesIO()
     serve(
         tmp_path / "state",

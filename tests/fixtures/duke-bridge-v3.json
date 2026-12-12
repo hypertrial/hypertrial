@@ -50,7 +50,7 @@
     },
     "systemStatusWithOperations": {
       "core": {
-        "version": "1.0.0.dev0",
+        "version": "1.0.0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -142,7 +142,7 @@
     },
     "systemStatusWithApiKey": {
       "core": {
-        "version": "1.0.0.dev0",
+        "version": "1.0.0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -197,7 +197,7 @@
     },
     "systemStatusWithApiKeyError": {
       "core": {
-        "version": "1.0.0.dev0",
+        "version": "1.0.0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {
@@ -253,7 +253,7 @@
     },
     "systemStatusLean": {
       "core": {
-        "version": "1.0.0.dev0",
+        "version": "1.0.0",
         "packageDigest": "0000000000000000000000000000000000000000000000000000000000000000"
       },
       "claude": {

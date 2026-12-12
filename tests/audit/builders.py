@@ -140,7 +140,7 @@ def run(**changes) -> RunRecord:
         "revision": REVISION,
         "image": "sha256:abc",
         "tool": {
-            "package_version": "1.0.0.dev0",
+            "package_version": "1.0.0",
             "package_digest": FAKE_DIGEST,
             "harness_sha256": FAKE_DIGEST,
         },
@@ -194,7 +194,7 @@ def proof_run(**changes) -> RunRecord:
         "revision": REVISION,
         "image": "sha256:abc",
         "tool": {
-            "package_version": "1.0.0.dev0",
+            "package_version": "1.0.0",
             "package_digest": FAKE_DIGEST,
             "checker": {"engine": "z3"},
         },

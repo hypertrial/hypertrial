@@ -78,14 +78,10 @@ def _returns(value):
 NONE = _returns(None)
 REJECTED = {"kind": "raises", "exception": "waiting_queue.QueueFull"}
 DROPPED = NONE  # the seeded silent drop: a full queue returns None instead of raising
-TOOL_TRACE = ToolIdentity(
-    package_version="1.0.0.dev0", package_digest="a" * 64, harness_sha256="b" * 64
-)
-TOOL_Z3 = ToolIdentity(
-    package_version="1.0.0.dev0", package_digest="a" * 64, checker={"engine": "z3"}
-)
+TOOL_TRACE = ToolIdentity(package_version="1.0.0", package_digest="a" * 64, harness_sha256="b" * 64)
+TOOL_Z3 = ToolIdentity(package_version="1.0.0", package_digest="a" * 64, checker={"engine": "z3"})
 TOOL_LEAN = ToolIdentity(
-    package_version="1.0.0.dev0", package_digest="a" * 64, checker={"engine": "lean-comparator"}
+    package_version="1.0.0", package_digest="a" * 64, checker={"engine": "lean-comparator"}
 )
 LEAN_IMAGE = "sha256:" + "3" * 64
 
