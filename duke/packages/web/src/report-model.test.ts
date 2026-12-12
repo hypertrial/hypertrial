@@ -20,6 +20,10 @@ describe('buildReportView', () => {
   it('shows no supported bugs when no finding is corroborated', () => {
     expect(buildReportView(report, { obligations, findings: [], gaps: [] }).bugs).toEqual([]);
   });
+  it('does not list a corroborated contradiction whose result is stale as a supported bug', () => {
+    const stale = { ...report, results: report.results.map(row => row.obligation === 'o1@1' ? { ...row, result: 'gap' as const, fresh: false } : row) };
+    expect(buildReportView(stale, { obligations, findings: [bug], gaps: [] }).bugs).toEqual([]);
+  });
   it('places established results and model results with gaps in their own sections, with their obligation statements', () => {
     const view = buildReportView(report, { obligations, findings: [], gaps: [] });
     expect(view.established).toEqual([{ obligation: 'o1@1', statement: 'Dequeue returns the oldest entry.', fresh: true, limits: '' }]);

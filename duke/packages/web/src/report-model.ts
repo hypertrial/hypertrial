@@ -68,8 +68,8 @@ export function describeOutcome(outcome: Outcome): string {
   return outcome.kind === 'returns' ? `Returns ${JSON.stringify(outcome.value)}` : `Raises ${outcome.exception}`;
 }
 
-// The sections of a report. A bug is a finding that contradicts its obligation and is corroborated; the statements come from the
-// obligations and findings the report names, and a result or gap whose record is missing keeps its reference as its text.
+// The sections of a report. A bug is a corroborated finding that contradicts its obligation and whose result is not stale. The
+// statements come from the obligations and findings the report names, and a result or gap whose record is missing keeps its reference as its text.
 export function buildReportView(report: ReportRecord, data: { obligations: Record<string, string>; findings: FindingRecord[]; gaps: GapRecord[] }): ReportView {
   const statement = (ref: string) => data.obligations[ref] ?? ref;
   const stale = new Set(report.results.filter(row => !row.fresh).map(row => row.obligation));
@@ -77,7 +77,7 @@ export function buildReportView(report: ReportRecord, data: { obligations: Recor
   return {
     summary: report.summary,
     bugs: data.findings
-      .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated')
+      .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated' && !stale.has(finding.obligation))
       .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),
     established: report.results.filter(row => row.result === 'established').map(line),
     modelGaps: report.results.filter(row => row.result === 'model_result_with_gap').map(line),

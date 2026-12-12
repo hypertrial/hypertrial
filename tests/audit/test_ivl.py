@@ -15,19 +15,23 @@ from helpers import commit, git
 from hypertrial.audit import engine, human, ivl, trace_harness
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.engine import Engine
+from hypertrial.audit.ledger import Ledger
 from hypertrial.audit.records import (
+    Audit,
     AuditStatus,
     Budget,
     CasVersion,
     Check,
     CheckKind,
     CritiqueVerdict,
+    FasVersion,
     Finding,
     FindingState,
     Gap,
     GapLabel,
     HoldAction,
     InventoryKind,
+    Obligation,
     Observed,
     ProofBody,
     Proposal,
@@ -40,6 +44,7 @@ from hypertrial.audit.records import (
     ToolIdentity,
     Verdict,
 )
+from hypertrial.audit.report import REPLACED, build_draft
 from hypertrial.audit.store import Store
 
 BUDGET = {"dollars": 5.0, "wall_clock_seconds": 3600, "scl_rounds": 3, "ivl_rounds": 5}
@@ -529,13 +534,14 @@ def run_engine(store, backend, fake):
     return engine_.run(lambda audit, spent: backend)
 
 
-def drive(store, backend, fake):
-    """Run until the audit rests. The CAS is approved at its gate, as a person would, and the run resumes."""
+def drive(store, backend, fake, request_id="approve-1"):
+    """Run until the audit rests. The CAS is approved at its gate, as a person would, and the run resumes. A state
+    directory's decisions share one journal, so a second audit in it approves under its own request ID."""
     audit = run_engine(store, backend, fake)
     if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
         state = store.path.parent.parent
         token, _, _ = human.prepare_decision(state, store, "cas.approval", store.head().cas)
-        human.commit_decision(state, token, "approve-1")
+        human.commit_decision(state, token, request_id)
         audit = run_engine(store, backend, fake)
     return audit
 
@@ -988,6 +994,165 @@ def test_the_draft_report_depends_on_the_cas_and_fas_it_judges(repo, tmp_path):
     assert report.state.value == "draft"
     assert {row.obligation for row in report.results} == {REJECTS, BACKLOG, BOUND}
     assert store.head().cas in report.depends and store.head().fas in report.depends
+
+
+HELD_QUESTION = "Does the queue keep arrival order across a restart?"
+
+
+def test_a_held_intent_on_a_claim_reaches_the_report_as_a_gap_named_by_the_claim(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "cas.qualify": {
+                    "verdict": "qualified",
+                    "unclearIntent": [{"question": HELD_QUESTION, "claimIds": ["c1"]}],
+                },
+                "intent.infer": {
+                    "intent": "Arrival order survives a restart.",
+                    "assumptions": [],
+                    "evidence": [QUEUE_PATH],
+                },
+                "intent.judge": {"verdict": "insufficient", "notes": ""},
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    draft = store.get(store.head().report, Report)
+    assert [store.get(digest, Gap).ref for digest in draft.gaps] == ["c1"]
+
+
+def context(store):
+    """A loop context over the store's current records, as the engine gives a step."""
+    state = store.path.parent.parent
+    engine_ = Engine(
+        store,
+        clock=lambda: 0.0,
+        cancelled=lambda: None,
+        approvals=engine.JournalApprovals(state, store.path.name),
+    )
+    return engine_.context_for(
+        store.get(store.head().audit, Audit), engine.read_meter(store), FakeBackend({})
+    )
+
+
+def draft_now(store):
+    """Build the draft from the store's current records, as the loop does once every obligation is settled."""
+    return build_draft(context(store))
+
+
+def drop_obligation(store, obligation_id):
+    """A CAS amendment's FAS without the obligation: it becomes the head, and the obligation's records go stale."""
+    old = store.get(store.head().fas, FasVersion)
+    replaced = next(d for d in old.obligations if store.get(d, Obligation).id == obligation_id)
+    kept = [d for d in old.obligations if d != replaced]
+    store.set_head(
+        fas=store.put(
+            FasVersion(
+                version=old.version + 1,
+                cas=old.cas,
+                obligations=kept,
+                versions=old.versions,
+                depends=[old.cas, *kept],
+            )
+        )
+    )
+    store.mark_stale(replaced)
+
+
+def move_audit(store, status):
+    """Move the audit to a status, as the engine would after the amendment is approved."""
+    audit = store.get(store.head().audit, Audit)
+    store.set_head(audit=store.put(audit.model_copy(update={"status": status})))
+
+
+def replace_obligation(store, obligation_id):
+    """A CAS amendment's FAS without the obligation: its finding is stale and the draft shows it as such."""
+    drop_obligation(store, obligation_id)
+    return draft_now(store)
+
+
+def test_a_stale_corroborated_finding_does_not_settle_its_obligation(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script()), FakeRunner())
+    backlog = next(
+        d
+        for d in store.get(store.head().fas, FasVersion).obligations
+        if store.get(d, Obligation).id == "queue.backlog-preserved"
+    )
+    assert Ledger(context(store)).settled(backlog, BACKLOG)
+
+    store.mark_stale(backlog)
+
+    assert not Ledger(context(store)).settled(backlog, BACKLOG)
+
+
+def test_a_cas_amendment_that_replaces_a_corroborated_obligation_keeps_its_finding_as_stale(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script()), FakeRunner(defects={"d": DROPPED}))
+
+    draft = replace_obligation(store, "queue.rejects-when-full")
+
+    row = next(row for row in draft.results if row.obligation == REJECTS)
+    assert row.result is ResultKind.GAP and not row.fresh
+    assert row.limits == REPLACED
+    assert REJECTS in {store.get(digest, Finding).obligation for digest in draft.findings}
+    assert REJECTS in {
+        store.get(digest, Gap).ref
+        for digest in draft.gaps
+        if store.get(digest, Gap).reason == REPLACED
+    }
+    assert draft.summary.startswith("No supported bugs")
+
+
+def test_a_re_audit_shows_the_prior_result_of_an_unchanged_obligation_as_a_stale_gap(
+    repo, tmp_path
+):
+    root, prior_revision = repo
+    prior = new_store(tmp_path, root, prior_revision)
+    drive(prior, Answering(script()), FakeRunner())
+    state = prior.path.parent.parent
+    token, _, _ = human.prepare_decision(state, prior, "review.complete", prior.head().report)
+    human.commit_decision(state, token, "review-1")
+    git(root, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Second revision")
+    revision = git(root, "rev-parse", "HEAD")
+    audit = make_audit(
+        id="aud-2",
+        repo=str(root),
+        revision=revision,
+        scope={"paths": []},
+        budget=BUDGET,
+        prior="aud-1",
+    )
+    store = Store.create(state, audit)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [worked_round(), proposal(BACKLOG_CHECK)]})),
+        FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "e", "queue-backlog": "dr1"}),
+        request_id="approve-2",
+    )
+
+    row = rows(store)[BACKLOG]
+    assert row.result is ResultKind.GAP and not row.fresh
+    assert "prior audit aud-1" in row.limits and f"at revision {prior_revision}" in row.limits
+    assert "reported this obligation as established" in row.limits
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    draft = store.get(store.head().report, Report)
+    assert any(
+        store.get(digest, Gap).ref == BACKLOG
+        and "reported this obligation as established" in store.get(digest, Gap).reason
+        for digest in draft.gaps
+    )
+    assert draft_now(store) == draft  # the note is not read back as a reason of its own
 
 
 LEAN = {

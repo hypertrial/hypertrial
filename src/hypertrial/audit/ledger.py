@@ -69,6 +69,7 @@ class Ledger:
     def __init__(self, ctx: "Context") -> None:
         self._ctx = ctx
         self._dependents = ctx.dependents()
+        self._stale = ctx.stale()
 
     def _all(self, digest: str, kind: type[T]) -> list[tuple[str, T]]:
         found: list[tuple[str, T]] = []
@@ -94,6 +95,10 @@ class Ledger:
                 found.append((run_digest, run, check))
         return found
 
+    def fresh_runs_of(self, obligation: str, ref: str) -> list[tuple[str, RunRecord, Check]]:
+        """The runs of the obligation's checks that are not stale: the only evidence a new finding may cite."""
+        return [item for item in self.runs_of(obligation, ref) if item[0] not in self._stale]
+
     def findings(self, obligation: str, ref: str) -> list[tuple[str, Finding]]:
         """The findings on an obligation: each finding rests on runs of its obligation's checks."""
         seen: dict[str, Finding] = {}
@@ -107,13 +112,18 @@ class Ledger:
         return [(name, gap) for name, gap in self._all(obligation, Gap) if gap.ref == ref]
 
     def proposals(self, obligation: str) -> list[tuple[str, Proposal]]:
-        return self._all(obligation, Proposal)
+        """The proposals on the obligation that are not stale: a round that tested a since-changed check does not count."""
+        return [(name, p) for name, p in self._all(obligation, Proposal) if name not in self._stale]
 
     def corroborated(self, obligation: str, ref: str) -> bool:
-        return any(f.state is FindingState.CORROBORATED for _, f in self.findings(obligation, ref))
+        return any(
+            f.state is FindingState.CORROBORATED and name not in self._stale
+            for name, f in self.findings(obligation, ref)
+        )
 
     def settled(self, obligation: str, ref: str) -> bool:
-        """Whether the obligation has a result: a gap, or a corroborated finding."""
+        """Whether the obligation has a result: a gap, or a corroborated finding that is not stale. A stale finding rests on
+        an input that changed, so it does not settle the obligation: verification runs it again."""
         return bool(self.gaps(obligation, ref)) or self.corroborated(obligation, ref)
 
     def tried(self, obligation: str, ref: str) -> list[Proposal]:

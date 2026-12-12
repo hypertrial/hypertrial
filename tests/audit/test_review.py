@@ -4,7 +4,26 @@ import json
 import stat
 
 import pytest
-from test_ivl import Answering, FakeRunner, drive, finding_for, make_repo, new_store, script
+from test_ivl import (
+    BACKLOG,
+    BACKLOG_CHECK,
+    DROPPED,
+    REJECTS,
+    Answering,
+    FakeRunner,
+    draft_now,
+    drive,
+    drop_obligation,
+    finding_for,
+    make_repo,
+    move_audit,
+    new_store,
+    proposal,
+    replace_obligation,
+    run_engine,
+    script,
+    stored,
+)
 
 from hypertrial.audit import engine, human
 from hypertrial.audit.engine import AuditBusy
@@ -12,8 +31,10 @@ from hypertrial.audit.human import Refused
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
+    Finding,
     Report,
     ReportState,
+    ResultKind,
 )
 from hypertrial.audit.store import Store
 from hypertrial.bridge import Bridge
@@ -168,6 +189,57 @@ def test_a_stale_report_cannot_be_completed(repo, tmp_path):
     store.mark_stale(store.head().fas)  # the report depends on the FAS
 
     with pytest.raises(Refused, match="rests on results that changed") as refused:
+        human.prepare_decision(state_of(store), store, "review.complete", store.head().report)
+    assert refused.value.code == "stale"
+
+
+def test_a_review_completes_when_a_cas_amendment_replaced_a_corroborated_obligation(repo, tmp_path):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    # The bound's checks test no other obligation, so only its own finding goes stale.
+    replace_obligation(store, "queue.bound")
+    assert store.stale() & set(store.get(store.head().report, Report).depends)
+
+    token, _, _ = human.prepare_decision(
+        state_of(store), store, "review.complete", store.head().report
+    )
+    human.commit_decision(state_of(store), token, "review-1")
+
+    assert store.get(store.head().report, Report).state is ReportState.PUBLISHED
+
+
+def test_a_replaced_obligation_re_verifies_the_obligation_that_shared_its_check(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script()), FakeRunner(defects={"d": DROPPED}))
+    drop_obligation(store, "queue.rejects-when-full")  # its worked-example check also tests backlog
+    move_audit(store, AuditStatus.VERIFYING)
+
+    backend = Answering(script(**{"checks.propose": [proposal(BACKLOG_CHECK)]}))
+    audit = run_engine(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    draft = store.get(store.head().report, Report)
+    backlog_row = next(row for row in draft.results if row.obligation == BACKLOG)
+    assert backlog_row.result is ResultKind.ESTABLISHED and backlog_row.fresh
+    replaced = [d for d in draft.findings if store.get(d, Finding).obligation == REJECTS]
+    assert replaced and (set(draft.depends) & store.stale()) <= set(replaced)
+
+    token, _, _ = human.prepare_decision(
+        state_of(store), store, "review.complete", store.head().report
+    )
+    human.commit_decision(state_of(store), token, "review-1")
+    assert store.get(store.head().report, Report).state is ReportState.PUBLISHED
+
+
+def test_a_stale_finding_on_a_current_obligation_still_refuses_the_review(repo, tmp_path):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    finding = next(item for item in stored(store, Finding) if item.obligation == BACKLOG)
+    store.mark_stale(finding.runs[0])  # the finding rests on a run that changed
+    draft_now(store)
+
+    with pytest.raises(Refused) as refused:
         human.prepare_decision(state_of(store), store, "review.complete", store.head().report)
     assert refused.value.code == "stale"
 

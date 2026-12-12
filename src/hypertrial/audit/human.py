@@ -16,13 +16,17 @@ from .. import decision_store, decisions
 from ..canonical import digest as sha256
 from ..canonical import json_bytes
 from . import cas, engine, export
+from .ledger import ref_of
 from .records import (
     Audit,
     AuditStatus,
     CasVersion,
     CoverageStatus,
+    FasVersion,
+    Finding,
     HoldAction,
     Inventory,
+    Obligation,
     Qualification,
     QualStatus,
     Report,
@@ -141,7 +145,8 @@ def _check_approval(store: Store, digest: str) -> Audit:
 
 
 def _check_review(store: Store, digest: str) -> Audit:
-    """The conditions a review completion rests on: the draft at head, awaiting review, with nothing it depends on stale."""
+    """The conditions a review completion rests on: the draft at head, awaiting review, with nothing it depends on stale.
+    A finding of an obligation the FAS replaced is the one stale digest it may depend on: the report shows it as stale."""
     head = store.head()
     audit = store.get(head.audit, Audit)
     if digest != head.report:
@@ -152,7 +157,12 @@ def _check_review(store: Store, digest: str) -> Audit:
     if audit.status is not AuditStatus.AWAITING_REVIEW:
         raise Refused("conflict", "The audit is not awaiting review")
     stale = store.stale()
-    if digest in stale or set(report.depends) & stale:
+    fas = store.get(report.fas, FasVersion)
+    current = {ref_of(store.get(d, Obligation)) for d in fas.obligations}
+    replaced = {
+        name for name in report.findings if store.get(name, Finding).obligation not in current
+    }
+    if digest in stale or (set(report.depends) & stale) - replaced:
         raise Refused("stale", "The report rests on results that changed; verify the audit again")
     return audit
 

@@ -991,7 +991,7 @@ def _finding(
     stored as a Finding. The sources are the obligation's own claims."""
     ref = ref_of(obligation)
     material = _material(ctx, _claims(ctx, [obligation]))
-    history = ledger.runs_of(digest, ref)
+    history = ledger.fresh_runs_of(digest, ref)
     known = {run_digest: (run, check) for run_digest, run, check in history}
     answer = ctx.ask(
         "generator",
