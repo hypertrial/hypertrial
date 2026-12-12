@@ -148,7 +148,12 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         'true for every model is rejected; theorem is "". lean: '
         "stated_property is the approved Lean source with the theorem's statement, source is the solution that proves that "
         "theorem, theorem is its name, and allowed_imports and permitted_axioms list what the solution may use. A lean "
-        "statement must state the obligation, not a trivial truth. Use only the public API of the listed packages, and one "
+        "statement must state the obligation, not a trivial truth. The Lean checker accepts stated_property only in a small "
+        "fragment: def, inductive, structure and theorem declarations with no imports, each theorem ending in := by sorry; "
+        "concrete types such as Nat, Bool and List Nat, never a type variable or Type; explicit binders, match, fun, let, "
+        "if-then-else and forall; the operators = != < > <= >= + * ++ && || and the conjunction and product signs, and no "
+        "others: write List.cons x xs or [x] ++ xs, never x :: xs, and no or, not, iff, exists or subtraction. The solution "
+        "repeats those declarations with the proof in place of sorry and may use tactics. Use only the public API of the listed packages, and one "
         "stateful trace may serve several obligations. An obligation whose evidence is proof needs a z3 check or a lean check, "
         "and a proof also needs a trace that calls into the code. Use lean for a property over every list or sequence of a list "
         "model (for example an inductive step about order), and z3 for a bound over integers. A z3 check proves one property it states: a base case or one "
