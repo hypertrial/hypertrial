@@ -1,0 +1,43 @@
+name: Duke
+
+# Only when Duke or the bridge fixture its tests read changes. This check is not required, so skipping it blocks nothing.
+on:
+  pull_request:
+    paths:
+      - duke/**
+      - tests/fixtures/duke-bridge-v3.json
+      - .github/workflows/duke.yml
+
+# A newer push to the same pull request cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  duke:
+    name: Duke checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: duke
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: npm install --global pnpm@10.29.3
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Unit tests
+        run: pnpm test
+      - name: Build
+        run: pnpm build
