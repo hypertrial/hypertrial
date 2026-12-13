@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..canonical import json_bytes
 from .records import (
+    Call,
     Check,
     Finding,
     FindingState,
@@ -37,20 +38,53 @@ def ref_of(obligation) -> str:
 
 
 def expecting_steps(check: Check, ref: str) -> list[str]:
-    """The IDs of a trace's steps that expect the obligation ref; empty for a proof."""
+    """The IDs of a trace's call steps that expect the obligation ref; empty for a proof. Setup never tests one."""
     if not isinstance(check.body, TraceBody):
         return []
-    return [step.id for step in check.body.steps if ref in step.expect.obligations]
+    return [
+        step.id
+        for step in check.body.steps
+        if isinstance(step, Call) and ref in step.expect.obligations
+    ]
+
+
+def first_mismatch(run: RunRecord, check: Check) -> str | None:
+    """The step of the run's first mismatch in trace order, or None. Only this step can contradict an obligation: a step
+    after it ran from a state the trace did not reach."""
+    if not isinstance(check.body, TraceBody):
+        return None
+    mismatched = {item.step for item in run.observations if not item.matched}
+    return next((step.id for step in check.body.steps if step.id in mismatched), None)
+
+
+def _after(check: Check, first: str | None) -> set[str]:
+    """The steps of a trace after its first mismatch; none when the run had no mismatch."""
+    if first is None or not isinstance(check.body, TraceBody):
+        return set()
+    ids = [step.id for step in check.body.steps]
+    return set(ids[ids.index(first) + 1 :])
 
 
 def passes(run: RunRecord, check: Check, ref: str) -> bool:
     """Whether a run passes an obligation: a validated proof of it, or a trace in which every step that expects it ran and
-    matched. A run can pass one obligation and fail another, so passing is judged per obligation."""
+    matched. An obligation tested only after the run's first mismatch is not passed: it ran from a state the trace did not
+    reach. A run can pass one obligation and fail another, so passing is judged per obligation."""
     if run.proof is not None:
         return run.proof.status is ProofStatus.VALIDATED
     expected = set(expecting_steps(check, ref))
     matched = {item.step for item in run.observations if item.matched}
-    return bool(expected) and expected <= matched
+    after = _after(check, first_mismatch(run, check))
+    return bool(expected) and expected <= matched and not expected <= after
+
+
+def starting_failure(run: RunRecord, check: Check, ref: str) -> str | None:
+    """The first mismatched step when the obligation is tested only after it, so its starting condition was not reached;
+    None otherwise."""
+    expected = set(expecting_steps(check, ref))
+    first = first_mismatch(run, check)
+    if first is None or not expected or not expected <= _after(check, first):
+        return None
+    return first
 
 
 def validated(run: RunRecord) -> bool:
@@ -59,13 +93,15 @@ def validated(run: RunRecord) -> bool:
 
 
 def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str, str | None]]:
-    """The obligation's steps that did not match, as (observation ID, observed outcome): what a reproduction must match
-    again, the same observation with the same observed value."""
+    """The obligation's first mismatched step, when it is one of the obligation's steps, as (observation ID, observed
+    outcome): what a reproduction must match again, the same observation with the same observed value. A later
+    mismatch contradicts nothing."""
+    first = first_mismatch(run, check)
     steps = set(expecting_steps(check, ref))
     return frozenset(
         (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode(), item.sha256)
         for item in run.observations
-        if item.step in steps and not item.matched
+        if item.step == first and item.step in steps and not item.matched
     )
 
 

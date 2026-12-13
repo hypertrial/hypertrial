@@ -9,13 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 from builders import audit as make_audit
+from builders import check as make_check
 from builders import fas as make_fas
+from builders import run as make_run
 from helpers import commit, git
 
 from hypertrial.audit import engine, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
-from hypertrial.audit.ledger import Ledger
+from hypertrial.audit.ledger import Ledger, passes, starting_failure, unmatched
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
@@ -70,6 +72,7 @@ IMAGE = "sha256:" + "1" * 64
 Z3_IMAGE = "sha256:" + "2" * 64
 LEAN_IMAGE = "sha256:" + "3" * 64
 Z3_MISSING = "The Z3 image is not built. Build it in Settings."
+LEAN_MISSING = "The Lean image is not built. Build it in Settings."
 REJECTS = "queue.rejects-when-full@1"
 BACKLOG = "queue.backlog-preserved@1"
 BOUND = "queue.bound@1"
@@ -151,7 +154,7 @@ def _step(sid, op, outcome, obligations, **fields):
     }
 
 
-def _construct(sid, obligations):
+def _construct(sid, obligations=()):
     return _step(
         sid,
         "construct",
@@ -161,7 +164,7 @@ def _construct(sid, obligations):
                 {"repr": "<waiting_queue.queue.WaitingQueue object>", "type": "WaitingQueue"}
             ),
         },
-        obligations,
+        list(obligations),
         target="waiting_queue.WaitingQueue",
         args=["3"],
     )
@@ -181,7 +184,7 @@ def _call(sid, receiver, method, outcome, obligations, args=()):
 
 def _steps(with_full: bool):
     """Fill A, B, C; enqueue D (QueueFull) when with_full; dequeue A; enqueue E; drain B, C, E."""
-    steps = [_construct("mk", [BACKLOG])]
+    steps = [_construct("mk")]
     steps += [_call(x, "mk", "enqueue", NONE, [BACKLOG], [x.upper()]) for x in "abc"]
     if with_full:
         steps.append(_call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]))
@@ -205,10 +208,10 @@ def _sequence(steps, overrides=None):
 
 
 def _trace(check_id, obligations, steps, coverage, bad):
+    """A trace check whose known-bad sequences each change the observations named in one override map of bad."""
     body = {
         "entry_point": "waiting_queue.WaitingQueue",
         "initial_state": "{}",
-        "preconditions": [],
         "steps": steps,
     }
     return {
@@ -217,23 +220,31 @@ def _trace(check_id, obligations, steps, coverage, bad):
         "obligations": obligations,
         "coverage": coverage,
         "body": body,
-        "controls": {"known_good": [_sequence(steps)], "known_bad": [_sequence(steps, bad)]},
+        "controls": {
+            "known_good": [_sequence(steps)],
+            "known_bad": [_sequence(steps, overrides) for overrides in bad],
+        },
     }
 
 
 WORKED_STEPS = _steps(with_full=True)
+# One known-bad sequence per obligation: the full queue's enqueue for REJECTS, the dequeue for BACKLOG.
 WORKED = _trace(
-    "queue-trace", [REJECTS, BACKLOG], WORKED_STEPS, "fill, reject, drain", {"d": DROPPED}
+    "queue-trace",
+    [REJECTS, BACKLOG],
+    WORKED_STEPS,
+    "fill, reject, drain",
+    [{"d": DROPPED}, {"deq1": _returns("X")}],
 )
 BACKLOG_CHECK = _trace(
     "queue-backlog",
     [BACKLOG],
     _steps(with_full=False),
     "fill, drain",
-    {"dr1": _returns("X")},
+    [{"dr1": _returns("X")}],
 )
-TIE_STEPS = [_construct("mk", [BOUND]), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
-TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", {"e": REJECTED})
+TIE_STEPS = [_construct("mk"), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
+TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", [{"e": REJECTED}])
 Z3 = {
     "id": "bound-z3",
     "kind": "z3",
@@ -420,7 +431,7 @@ def trace_run(revision, check, defects, stop):
 
 class FakeRunner:
     """The trusted runner's seam. `defects` seeds the silent drop; `stops` ends a trace's replay early; `flaky` shows the
-    defects only on its first run, so a reproduction does not match; `missing` names images that are not built; `errors` names traces whose harness run is an error with no observations; `errors_once` names traces whose first run is such an error."""
+    defects only on its first run, so a reproduction does not match; `missing` names the checker images that are not built ("z3", "lean"); `errors` names traces whose harness run is an error with no observations; `errors_once` names traces whose first run is such an error."""
 
     def __init__(
         self,
@@ -453,6 +464,8 @@ class FakeRunner:
         return Z3_IMAGE
 
     def lean_image(self):
+        if "lean" in self.missing:
+            raise ValueError(LEAN_MISSING)
         return LEAN_IMAGE
 
     def trace_image_built(self, image):
@@ -915,7 +928,7 @@ def test_one_discriminator_that_rejects_leaves_the_bug_uncorroborated(repo, tmp_
     assert len(finding.critiques) == 2
 
 
-def test_a_missing_z3_image_holds_with_its_plain_reason_before_any_check_is_qualified_or_run(
+def test_a_missing_z3_image_stops_only_its_check_and_holds_once_only_the_proof_is_left(
     repo, tmp_path
 ):
     root, revision = repo
@@ -928,8 +941,201 @@ def test_a_missing_z3_image_holds_with_its_plain_reason_before_any_check_is_qual
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == Z3_MISSING
     assert audit.hold_action is HoldAction.OPEN_SETTINGS
-    assert backend.tasks("checks.qualify") == []
-    assert fake.trace_runs == [] and fake.z3_runs == []
+    assert fake.z3_runs == []
+    assert sorted(fake.trace_runs) == ["bound-trace", "queue-trace"]
+    assert not [check for check in stored(store, Check) if check.kind is CheckKind.Z3]
+
+
+def test_a_missing_lean_image_does_not_stop_a_z3_check_or_a_trace_check_in_the_same_batch(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [worked_round(tie=False)]}))
+    fake = FakeRunner(missing=("lean",))
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert fake.z3_runs == ["bound-z3"] and fake.trace_runs == ["queue-trace"]
+
+
+def _reject_only():
+    """The worked trace with every call tagged only with the rejection obligation."""
+    steps = [
+        {**step, "expect": {**step["expect"], "obligations": [REJECTS]}}
+        if step["op"] == "call"
+        else step
+        for step in WORKED_STEPS
+    ]
+    return {
+        **WORKED,
+        "id": "queue-reject",
+        "obligations": [REJECTS],
+        "body": {**WORKED["body"], "steps": steps},
+    }
+
+
+def test_a_missing_lean_image_holds_only_after_the_z3_work_of_the_batch_is_done(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(_reject_only(), Z3, LEAN_BACKLOG)]}))
+    fake = FakeRunner(defects={"d": DROPPED}, missing=("lean",))
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.HELD
+    assert audit.hold_reason == LEAN_MISSING and audit.hold_action is HoldAction.OPEN_SETTINGS
+    assert set(fake.z3_runs) == {"bound-z3"} and set(fake.trace_runs) == {"queue-reject"}
+    assert fake.lean_runs == []
+    assert any(finding.obligation == BOUND for finding in stored(store, Finding))
+    assert not [check for check in stored(store, Check) if check.kind is CheckKind.LEAN]
+    assert not [gap for gap in gaps_of(store) if gap.ref == BACKLOG]
+
+
+def _order_trace():
+    """Enqueue B and C (BACKLOG on s2 and s3), then enqueue D into a full queue (REJECTS on s4), expecting QueueFull."""
+
+    def call(sid, obligation, outcome, arg):
+        return {
+            "op": "call",
+            "id": sid,
+            "receiver": "s1",
+            "method": "enqueue",
+            "args": [arg],
+            "expect": {"observation": f"{sid}.o", "obligations": [obligation], "outcome": outcome},
+        }
+
+    return make_check(
+        obligations=[REJECTS, BACKLOG],
+        body={
+            "entry_point": "waiting_queue.WaitingQueue",
+            "steps": [
+                {
+                    "op": "construct",
+                    "id": "s1",
+                    "target": "waiting_queue.WaitingQueue",
+                    "args": [3],
+                    "expect": {"observation": "s1.o", "obligations": [], "outcome": NONE},
+                },
+                call("s2", BACKLOG, NONE, "B"),
+                call("s3", BACKLOG, NONE, "C"),
+                call("s4", REJECTS, REJECTED, "D"),
+            ],
+        },
+    )
+
+
+def _order_run(mismatched):
+    """A run of the order trace where each step in mismatched returns the wrong outcome and the rest match."""
+    expected = {"s1": NONE, "s2": NONE, "s3": NONE, "s4": REJECTED}
+    wrong = {"s3": REJECTED, "s4": NONE}
+    observations = [
+        {
+            "step": step,
+            "observation": f"{step}.o",
+            "expected": expected[step],
+            "observed": wrong[step] if step in mismatched else expected[step],
+            "matched": step not in mismatched,
+        }
+        for step in expected
+    ]
+    return make_run(
+        observations=observations,
+        unattempted=[],
+        outcome="failed" if mismatched else "passed",
+    )
+
+
+def test_a_finding_citing_a_mismatch_that_follows_the_first_is_refused_and_its_obligation_stays_open():
+    check = _order_trace()
+    run = _order_run({"s3", "s4"})
+    assert not unmatched(run, check, REJECTS)  # s4 follows s3, so it contradicts nothing
+    assert not passes(run, check, REJECTS)
+    assert starting_failure(run, check, REJECTS) == "s3"  # the gap reason names s3
+
+    finding = ivl.FindingOut.model_validate(
+        {
+            "verdict": "contradicts",
+            "runs": ["r1"],
+            "cited": [{"step": "s4", "observation": "s4.o"}],
+            "statement": "the full queue drops D",
+        }
+    )
+    problems, _, citations = ivl._cited_problems(finding, {"r1": (run, check)}, REJECTS, False)
+
+    assert any("follows an earlier mismatch" in problem for problem in problems)
+    assert citations == []
+
+
+def test_the_first_mismatch_alone_still_contradicts_its_obligation():
+    check = _order_trace()
+    run = _order_run({"s4"})
+    assert unmatched(run, check, REJECTS)
+    finding = ivl.FindingOut.model_validate(
+        {
+            "verdict": "contradicts",
+            "runs": ["r1"],
+            "cited": [{"step": "s4", "observation": "s4.o"}],
+            "statement": "the full queue drops D",
+        }
+    )
+    problems, _, citations = ivl._cited_problems(finding, {"r1": (run, check)}, REJECTS, False)
+    assert problems == [] and len(citations) == 1
+
+
+def test_an_obligation_tested_only_after_a_mismatch_gaps_with_the_starting_condition_reason(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [worked_round(), proposal(WORKED)]}))
+    # The construct mk mismatches first. It tests no obligation, so every later step ran from an unreached state:
+    # neither the rejection nor the backlog can be passed or contradicted, and both gap once their rounds run out.
+    fake = FakeRunner(
+        defects={"mk": {"kind": "raises", "exception": "waiting_queue.QueueFull"}, "d": DROPPED}
+    )
+
+    drive(store, backend, fake)
+
+    (gap,) = [gap for gap in gaps_of(store) if gap.ref == REJECTS]
+    assert "starting condition not reached: step mk did not match" in gap.reason
+
+
+def _setup_worked():
+    """The worked trace with its fills a, b and c as untagged setup calls: they set the starting conditions, test nothing."""
+    steps = [
+        {**step, "expect": {**step["expect"], "obligations": []}}
+        if step["id"] in ("a", "b", "c")
+        else step
+        for step in WORKED_STEPS
+    ]
+    return {**WORKED, "body": {**WORKED["body"], "steps": steps}}
+
+
+def test_a_setup_call_that_mismatches_leaves_the_obligations_after_it_open_with_its_reason(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(**{"checks.propose": [proposal(_setup_worked(), Z3), proposal(_setup_worked())]})
+    )
+    # b sets up the queue and tests nothing, yet it mismatches first: the rejection at d follows it, so it is not judged.
+    fake = FakeRunner(defects={"b": REJECTED, "d": DROPPED})
+
+    drive(store, backend, fake)
+
+    (gap,) = [gap for gap in gaps_of(store) if gap.ref == REJECTS]
+    assert "starting condition not reached: step b did not match" in gap.reason
+
+
+def test_a_mismatch_contradicts_its_own_obligation_and_a_later_mismatch_leaves_another_open():
+    check = _order_trace()
+    run = _order_run({"s3", "s4"})
+    assert unmatched(run, check, BACKLOG)  # s3, the first mismatch, contradicts BACKLOG
+    assert not unmatched(run, check, REJECTS)
+    assert not passes(run, check, REJECTS)
 
 
 def test_the_round_cap_holds_and_a_raised_budget_lets_the_loop_continue(repo, tmp_path):
@@ -1183,6 +1389,9 @@ LEAN = {
         "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
     },
 }
+
+
+LEAN_BACKLOG = {**LEAN, "id": "backlog-lean", "obligations": [BACKLOG]}
 
 
 def test_a_lean_check_through_the_loop_validates_the_proof_and_is_tied_by_its_trace(repo, tmp_path):
@@ -1858,6 +2067,14 @@ def test_a_package_named_like_a_standard_library_module_cannot_be_traced():
     assert problem is not None and "collides with a standard library module" in problem
 
 
+def test_an_obligation_that_no_call_step_tests_is_refused_by_the_trace_problem():
+    body = ivl._trace_body(ivl.BodyOut.model_validate(WORKED["body"]))
+
+    problem = ivl._trace_problem(body, [REJECTS, BACKLOG, BOUND], {"waiting_queue"})
+
+    assert problem == "no call step tests queue.bound@1"
+
+
 def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(repo, tmp_path):
     root, revision = repo
     ctx = SimpleNamespace(audit=SimpleNamespace(revision=revision))
@@ -1970,14 +2187,15 @@ def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_p
     store = new_store(tmp_path, root, revision)
     unnamed = {
         **WORKED,
-        "body": {**WORKED["body"], "steps": [_construct("mk", []), *WORKED_STEPS[1:]]},
+        "body": {**WORKED["body"], "steps": [_construct("mk", [BACKLOG]), *WORKED_STEPS[1:]]},
     }
     backend = Answering(script(**{"checks.propose": [proposal(unnamed), worked_round()]}))
 
     audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
-    assert "step mk: obligations:" in backend.tasks("checks.propose")[1].prompt
+    assert "step mk: " in backend.tasks("checks.propose")[1].prompt
+    assert "a construct step tests no obligation" in backend.tasks("checks.propose")[1].prompt
 
 
 def _verdicts(*rows):
@@ -1992,7 +2210,7 @@ def _verdicts(*rows):
 def test_a_qualified_verdict_narrows_the_check_to_the_obligations_it_tests_soundly(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
-    # Every call tests both obligations, so narrowing to REJECTS keeps each call; the construct tests only BACKLOG.
+    # Every call tests both obligations, so narrowing to REJECTS keeps each call; the construct tests nothing.
     both = [REJECTS, BACKLOG]
     retagged = [
         step
@@ -2031,7 +2249,7 @@ def test_a_qualified_verdict_narrows_the_check_to_the_obligations_it_tests_sound
     )
     assert len(trace.depends) == 1
     tags = [step.expect.obligations for step in trace.body.steps]
-    assert tags == [[REJECTS]] * len(trace.body.steps)  # the construct takes the setup fallback
+    assert tags == [[], *[[REJECTS]] * (len(trace.body.steps) - 1)]  # the construct tests nothing
     findings = _findings_of(store)
     assert findings and not [finding for finding in findings if finding.obligation == BACKLOG]
     assert rows(store)[REJECTS].result is ResultKind.BUG

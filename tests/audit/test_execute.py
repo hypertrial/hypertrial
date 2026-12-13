@@ -22,7 +22,8 @@ def _outcome(kind, value):
 
 def trace_body() -> TraceBody:
     def step(op, sid, outcome, **fields):
-        expect = {"observation": f"{sid}.o", "obligations": ["queue.bound@1"], "outcome": outcome}
+        obligations = [] if op == "construct" else ["queue.bound@1"]
+        expect = {"observation": f"{sid}.o", "obligations": obligations, "outcome": outcome}
         return {"op": op, "id": sid, "expect": expect, **fields}
 
     return TraceBody.model_validate(

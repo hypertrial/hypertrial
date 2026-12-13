@@ -1017,8 +1017,10 @@
             "matched": true
           }
         ],
-        "unattempted": [],
-        "outcome": "passed",
+        "unattempted": [
+          "s2"
+        ],
+        "outcome": "stopped",
         "limits": [],
         "proof": null,
         "depends": [
@@ -1034,7 +1036,6 @@
         "body": {
           "entry_point": "Queue",
           "initial_state": {},
-          "preconditions": [],
           "steps": [
             {
               "op": "construct",
@@ -1043,12 +1044,27 @@
               "args": [],
               "expect": {
                 "observation": "empty",
+                "obligations": [],
+                "outcome": {
+                  "kind": "returns",
+                  "value": null
+                }
+              }
+            },
+            {
+              "op": "call",
+              "id": "s2",
+              "receiver": "s1",
+              "method": "__len__",
+              "args": [],
+              "expect": {
+                "observation": "size",
                 "obligations": [
                   "o1@1"
                 ],
                 "outcome": {
                   "kind": "returns",
-                  "value": null
+                  "value": 0
                 }
               }
             }

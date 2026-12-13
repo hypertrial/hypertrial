@@ -144,7 +144,6 @@ function EvidenceDetails({
           <p>
             Initial State: <code>{JSON.stringify(check.body.initial_state)}</code>
           </p>
-          <p>Preconditions · {check.body.preconditions.join(', ') || 'None recorded'}</p>
           <ol className="rw-trace">
             {steps.map((step, index) => {
               const diff = compared?.[index];

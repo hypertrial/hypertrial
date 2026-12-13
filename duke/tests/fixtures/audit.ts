@@ -66,8 +66,8 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
   records.set(obligations[1], { id: 'o2', version: 1, statement: 'The model keeps arrival order.', claim_ids: ['c2'], assumptions: [], cornerstone: false, evidence: 'proof', qualification: { status: 'qualified', notes: '' }, depends: [] });
   records.set(digest('c'), {
     id: 'k1', kind: 'trace', obligations: ['o1@1'], controls: { known_good: [], known_bad: [] }, coverage: 'src/queue.py', qualification: { status: 'qualified', notes: '' }, depends: [obligations[0]],
-    body: { entry_point: 'Queue', initial_state: {}, preconditions: [], steps: [
-      { op: 'construct', id: 's1', target: 'Queue', args: [], expect: { observation: 'e1', obligations: ['o1@1'], outcome: { kind: 'returns', value: null } } },
+    body: { entry_point: 'Queue', initial_state: {}, steps: [
+      { op: 'construct', id: 's1', target: 'Queue', args: [], expect: { observation: 'e1', obligations: [], outcome: { kind: 'returns', value: null } } },
       { op: 'call', id: 's2', receiver: 's1', method: 'dequeue', args: [], expect: { observation: 'e2', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'a' } } },
       { op: 'call', id: 's3', receiver: 's1', method: 'dequeue', args: [], expect: { observation: 'e3', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'c' } } },
     ] },
