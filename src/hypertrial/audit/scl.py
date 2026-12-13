@@ -12,18 +12,25 @@ from typing import Any, Literal
 from .. import identity
 from .agents import Source
 from .cas import (
+    AssumptionIn,
     Citable,
     ClaimIn,
     Content,
     CoverageIn,
     MergeIn,
     Wire,
+    assumption_wire,
+    assumptions_wire,
+    bind,
     claim_problems,
     claim_wire,
+    claims_wire,
     coverage_wire,
+    ids_of,
     line_count,
     load,
     reason,
+    rows,
     save,
 )
 from .engine import Context, Hold
@@ -107,6 +114,19 @@ EXAMPLE = _object(
         "result": {**STRING, "description": "the explicit result of the action"},
     }
 )
+ASSUMPTION = _object(
+    {
+        "id": STRING,
+        "text": {**STRING, "description": "the premise, stated once"},
+        "justification": {
+            **STRING,
+            "description": "why the premise is reasonable, given the sources",
+        },
+        "scope": {**STRING, "description": "where the premise applies, in words"},
+        "invalidatedWhen": {**STRING, "description": "what would make the premise false, in words"},
+        "dependsOn": {**STRINGS, "description": "the IDs of the assumptions this one rests on"},
+    }
+)
 CLAIM = _object(
     {
         "id": STRING,
@@ -116,7 +136,10 @@ CLAIM = _object(
         "sources": _array(SOURCE),
         "examples": _array(EXAMPLE),
         "dependsOn": STRINGS,
-        "assumptions": STRINGS,
+        "assumptions": {
+            **STRINGS,
+            "description": "the IDs of the assumptions this claim rests on, from the assumptions list",
+        },
     }
 )
 COVERAGE = _object(
@@ -139,7 +162,14 @@ MERGES = _array(
         }
     )
 )
-DRAFT_SCHEMA = _object({"claims": _array(CLAIM), "coverage": _array(COVERAGE), "merges": MERGES})
+DRAFT_SCHEMA = _object(
+    {
+        "claims": _array(CLAIM),
+        "assumptions": _array(ASSUMPTION),
+        "coverage": _array(COVERAGE),
+        "merges": MERGES,
+    }
+)
 QUALIFY_SCHEMA = _object(
     {
         "verdict": _choice("qualified", "refine"),
@@ -188,12 +218,15 @@ FAS_QUALIFY_SCHEMA = _object(
         },
     }
 )
-AMEND_SCHEMA = _object({"claims": _array(CLAIM), "justification": STRING})
+AMEND_SCHEMA = _object(
+    {"claims": _array(CLAIM), "assumptions": _array(ASSUMPTION), "justification": STRING}
+)
 AMEND_JUDGE_SCHEMA = _object({"verdict": _choice("ready", "unqualified"), "notes": STRING})
 
 
 class DraftOut(Wire):
     claims: list[ClaimIn]
+    assumptions: list[AssumptionIn] = []
     coverage: list[CoverageIn] = []
     merges: list[MergeIn] = []
 
@@ -253,6 +286,7 @@ class FasQualifyOut(Wire):
 
 class AmendOut(Wire):
     claims: list[ClaimIn] = []
+    assumptions: list[AssumptionIn] = []
     justification: str
 
 
@@ -316,21 +350,6 @@ def _material(pinned: _Pinned) -> list[Source] | Hold:
 
 def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
     return [{"path": item.path, "kind": item.kind} for item in pinned.in_scope]
-
-
-def _claims(pinned: _Pinned, rows: list[ClaimIn]) -> tuple[list[Claim], list[str]]:
-    """Claim records from the generated rows. A row that breaks a record rule is dropped with a note."""
-    problems: list[str] = []
-    claims: list[Claim] = []
-    for row in rows:
-        if any(claim.id == row.id for claim in claims):
-            problems.append(f"claim {row.id} is listed twice; the second listing was dropped")
-            continue
-        try:
-            claims.append(row.record())
-        except ValueError as exc:
-            problems.append(f"claim {row.id} was dropped: {reason(exc)}")
-    return claims, problems + claim_problems(claims, pinned.citable())
 
 
 def _coverage(
@@ -421,7 +440,8 @@ def _dedupe(sources: list[Source]) -> list[Source]:
 def _cas_artifact(content: Content, version: int) -> dict[str, Any]:
     return {
         "version": version,
-        "claims": [claim_wire(claim) for claim in content.claims],
+        "claims": claims_wire(content),
+        "assumptions": assumptions_wire(content),
         "coverage": {path: coverage_wire(cover) for path, cover in content.coverage.items()},
     }
 
@@ -504,7 +524,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
         asked += 1
         open_questions.add(question)
         affected = [cid for cid in dict.fromkeys(item.claim_ids) if cid in claim_ids]
-        claims = [claim_wire(claim) for claim in content.claims if claim.id in affected]
+        ids = ids_of(content.assumptions)
+        claims = [claim_wire(claim, ids) for claim in content.claims if claim.id in affected]
         inferred = ctx.ask(
             "generator",
             "intent.infer",
@@ -543,7 +564,11 @@ def draft_cas(ctx: Context) -> Status | Hold:
         else:
             held.append(HeldIntent(question=question, affected_claim_ids=affected))
     shaped = Content(
-        claims=content.claims, coverage=content.coverage, held=held, merges=content.merges
+        claims=content.claims,
+        coverage=content.coverage,
+        held=held,
+        merges=content.merges,
+        assumptions=content.assumptions,
     )
     if qualified.verdict == "refine" or supported:
         reasons = [qualified.notes.strip()] if qualified.verdict == "refine" else []
@@ -591,7 +616,8 @@ def _generate(
             parse=DraftOut.model_validate,
         )
         held = list(current.held)
-    claims, problems = _claims(pinned, answer.claims)
+    prior = [] if current is None else load(ctx, current).assumptions
+    claims, assumptions, problems = bind(answer.claims, answer.assumptions, prior, pinned.citable())
     ids = {claim.id for claim in claims}
     coverage, more = _coverage(pinned, answer.coverage, ids)
     merges, extra = _merges(answer.merges, ids)
@@ -608,9 +634,9 @@ def _generate(
         )
         for item in held
     ]
-    return Content(claims=claims, coverage=coverage, held=kept, merges=merges), (
-        problems + more + extra + lost
-    )
+    return Content(
+        claims=claims, coverage=coverage, held=kept, merges=merges, assumptions=assumptions
+    ), (problems + more + extra + lost)
 
 
 def _cited(ctx: Context, claims: list[Claim]) -> list[Source]:
@@ -808,7 +834,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     cited = _cited(ctx, content.claims)
     previous = [ctx.get(d, Obligation) for d in fas.obligations] if fas is not None else []
     artifact = {
-        "claims": [claim_wire(claim) for claim in content.claims],
+        "claims": claims_wire(content),
         "previous": [_obligation_wire(obligation) for obligation in previous],
     }
     refining = (
@@ -874,7 +900,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
         "fas.qualify",
         artifact={
             "obligations": [_obligation_wire(obligation) for obligation in records],
-            "claims": [claim_wire(claim) for claim in cited_claims],
+            "claims": [claim_wire(claim, ids_of(content.assumptions)) for claim in cited_claims],
         },
         schema=FAS_QUALIFY_SCHEMA,
         sources=_cited(ctx, cited_claims),
@@ -994,25 +1020,41 @@ def _amend(
         "generator",
         "cas.amend",
         artifact={
-            "claims": [claim_wire(claim) for claim in content.claims],
+            "claims": claims_wire(content),
+            "assumptions": assumptions_wire(content),
             "deficiencies": deficiency,
         },
         schema=AMEND_SCHEMA,
         sources=cited,
         parse=AmendOut.model_validate,
     )
-    rows = [ClaimIn.model_validate(claim.model_dump()) for claim in content.claims]
-    position = {row.id: index for index, row in enumerate(rows)}
-    changed = {row.id for row in answer.claims}
+    claim_rows, assumption_rows = rows(content)
+    claim_position = {row.id: index for index, row in enumerate(claim_rows)}
     for row in answer.claims:
-        if row.id in position:
-            rows[position[row.id]] = row
+        if row.id in claim_position:
+            claim_rows[claim_position[row.id]] = row
         else:
-            rows.append(row)
-    claims, problems = _claims(pinned, rows)
-    if not answer.claims:
+            claim_rows.append(row)
+    assumption_position = {row.id: index for index, row in enumerate(assumption_rows)}
+    for row in answer.assumptions:
+        if row.id in assumption_position:
+            assumption_rows[assumption_position[row.id]] = row
+        else:
+            assumption_rows.append(row)
+    claims, assumptions, problems = bind(
+        claim_rows, assumption_rows, content.assumptions, pinned.citable()
+    )
+    if not answer.claims and not answer.assumptions:
         problems.append("it changes no claim")
+    changed = {row.id for row in answer.claims}
     amended_claims = [claim for claim in claims if claim.id in changed]
+    amended = Content(
+        claims=claims,
+        coverage=content.coverage,
+        held=content.held,
+        merges=content.merges,
+        assumptions=assumptions,
+    )
     kinds = {item.path: item.kind for item in pinned.inventory.items}
     # Code shows what the software does, not what it is meant to do, so it cannot change approved intent alone.
     problems += [
@@ -1025,12 +1067,21 @@ def _amend(
             f"The proposed specification amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
             HoldAction.EDIT_SPECIFICATION,
         )
+    ids = ids_of(assumptions)
+    changed_assumptions = {row.id for row in answer.assumptions}
     judged = ctx.ask(
         "discriminator",
         "cas.amendment.judge",
         artifact={
             "deficiencies": deficiency,
-            "amendment": {"claims": [claim_wire(claim) for claim in amended_claims]},
+            "amendment": {
+                "claims": [claim_wire(claim, ids) for claim in amended_claims],
+                "assumptions": [
+                    assumption_wire(assumption, ids)
+                    for assumption in assumptions
+                    if assumption.id in changed_assumptions
+                ],
+            },
         },
         schema=AMEND_JUDGE_SCHEMA,
         sources=_dedupe([*cited, *_cited(ctx, amended_claims)]),
@@ -1043,9 +1094,6 @@ def _amend(
             HoldAction.EDIT_SPECIFICATION,
         )
 
-    amended = Content(
-        claims=claims, coverage=content.coverage, held=content.held, merges=content.merges
-    )
     digest = save(ctx.put, amended, version=approved.version + 1, qualification=Qualification())
     ctx.set_cas(digest)  # the head moves last, so a crash before it re-runs the amendment cleanly
     return Status.DRAFTING_CAS

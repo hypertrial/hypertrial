@@ -564,7 +564,8 @@
       ],
       "examples": [],
       "depends_on": [],
-      "assumptions": []
+      "assumptions": [],
+      "depends": []
     },
     "tooLargeError": {
       "id": 1,
@@ -607,7 +608,20 @@
           ],
           "examples": [],
           "dependsOn": [],
-          "assumptions": []
+          "assumptions": [
+            "a1"
+          ]
+        }
+      ],
+      "assumptions": [
+        {
+          "id": "a1",
+          "version": 1,
+          "text": "Only the worker loop reads the queue.",
+          "justification": "The worker loop is the only reader in src/queue.py.",
+          "scope": "The in-process queue.",
+          "invalidatedWhen": "A second reader starts.",
+          "dependsOn": []
         }
       ],
       "coverage": {
@@ -651,6 +665,7 @@
           "assumptions": []
         }
       ],
+      "assumptions": [],
       "coverage": {
         "src/queue.py": {
           "status": "mapped",
@@ -724,6 +739,7 @@
           "assumptions": []
         }
       ],
+      "assumptions": [],
       "coverage": {
         "src/queue.py": {
           "status": "mapped",

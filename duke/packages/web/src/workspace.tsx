@@ -3,7 +3,7 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from '@tansta
 import type { ReviewProgress, Settings, Snapshot } from '@hypertrial/contracts';
 import { PanelLeft, X } from 'lucide-react';
 import { getReviewProgress, getSourceExcerpt, patch, updateReviewProgress, type ReviewKind, type ReviewUpdate } from './api';
-import { exampleLabels, type Example } from './audit-model';
+import { exampleLabels, type Assumption, type Example } from './audit-model';
 import { ErrorNotice } from './ui';
 
 interface Workspace {
@@ -253,6 +253,33 @@ export function ExampleList({ examples }: { examples: Example[] }) {
             <dt>Result</dt>
             <dd>{example.result}</dd>
           </dl>
+        </li>
+      ))}
+    </ul>
+  );
+}
+// The assumptions of a version: each with the reason it is reasonable, where it applies and what would invalidate it.
+export function AssumptionList({ assumptions, edit, remove, pending = false }: { assumptions: Assumption[]; edit?: (assumption: Assumption) => void; remove?: (assumption: Assumption) => void; pending?: boolean }) {
+  return (
+    <ul>
+      {assumptions.map(assumption => (
+        <li key={assumption.id}>
+          <code>{assumption.id}</code> <small>Version {assumption.version}</small>
+          <p>{assumption.text}</p>
+          <dl>
+            <dt>Justification</dt>
+            <dd>{assumption.justification}</dd>
+            <dt>Scope</dt>
+            <dd>{assumption.scope}</dd>
+            <dt>Invalidated When</dt>
+            <dd>{assumption.invalidatedWhen}</dd>
+            <dt>Depends On</dt>
+            <dd>{assumption.dependsOn.length ? assumption.dependsOn.join(', ') : 'None'}</dd>
+          </dl>
+          {(edit || remove) && <div className="claim-actions">
+            {edit && <button className="button ghost" disabled={pending} aria-label={`Edit Assumption ${assumption.id}`} onClick={() => edit(assumption)}>Edit</button>}
+            {remove && <button className="button ghost" disabled={pending} aria-label={`Remove Assumption ${assumption.id}`} onClick={() => remove(assumption)}>Remove</button>}
+          </div>}
         </li>
       ))}
     </ul>

@@ -151,8 +151,9 @@ def approved(store):
     return store.head().approved_cas
 
 
-def deficient_run(store, judge):
-    """Derive a FAS that refines once, then finds the approved CAS deficient in c1. The amendment is judged by `judge`."""
+def deficient_run(store, judge, amend=AMEND):
+    """Derive a FAS that refines once, then finds the approved CAS deficient in c1. The amendment `amend` is judged by
+    `judge`."""
     backend = Watch(
         {
             "fas.derive": FAS,
@@ -161,7 +162,7 @@ def deficient_run(store, judge):
                 {"verdict": "refine", "notes": "tighten o1"},
                 {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
             ],
-            "cas.amend": AMEND,
+            "cas.amend": amend,
             "cas.amendment.judge": judge,
             "cas.qualify": QUALIFIED,
         },

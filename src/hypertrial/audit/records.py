@@ -327,6 +327,24 @@ class Example(Record):
     result: Text
 
 
+class Assumption(Record):
+    """A premise a version's claims rest on. Its digest covers its dependencies, so a change to one reaches every claim
+    that cites it, directly or through `depends`."""
+
+    id: Ident
+    version: int = Field(ge=1)
+    text: Text
+    justification: Text  # why the sources make it reasonable
+    scope: Text  # where it applies, in words
+    invalidated_when: Text  # what would make it false, in words
+    depends: list[Digest]  # digests of the Assumption records it rests on
+
+    @model_validator(mode="after")
+    def _links(self) -> Self:
+        _unique(self.depends, "assumption dependency")
+        return self
+
+
 class Claim(Record):
     id: Ident
     parent: Ident | None = None
@@ -335,13 +353,17 @@ class Claim(Record):
     sources: list[ClaimSource] = Field(min_length=1)
     examples: list[Example] = []
     depends_on: list[Ident] = []  # claim IDs
-    assumptions: list[Text] = []
+    assumptions: list[Digest] = []  # digests of the Assumption records this claim rests on
+    depends: list[Digest] = []  # the same digests: staleness walks depends
 
     @model_validator(mode="after")
     def _links(self) -> Self:
         _unique(self.depends_on, "claim dependency")
+        _unique(self.assumptions, "claim assumption")
         if self.parent == self.id or self.id in self.depends_on:
             raise ValueError("a claim cannot be its own parent or dependency")
+        if self.depends != self.assumptions:
+            raise ValueError("depends must list the assumption digests, in order")
         return self
 
 
@@ -375,6 +397,9 @@ class Qualification(Record):
 class CasVersion(Record):
     version: int = Field(ge=1)
     claims: list[Digest]  # digests of the Claim records in this version
+    assumptions: list[
+        Digest
+    ]  # digests of the Assumption records in this version, in dependency order
     coverage: dict[RelPath, Coverage]  # keyed by inventory path
     held: list[HeldIntent] = []
     merges: dict[Ident, list[Ident]] = {}  # prior claim ID to the claim IDs it became
@@ -384,8 +409,9 @@ class CasVersion(Record):
     @model_validator(mode="after")
     def _depends_on_claims(self) -> Self:
         _unique(self.claims, "claim digest")
-        if self.depends != self.claims:
-            raise ValueError("depends must list the claim digests, in order")
+        _unique(self.assumptions, "assumption digest")
+        if self.depends != [*self.claims, *self.assumptions]:
+            raise ValueError("depends must list the claim digests, then the assumption digests")
         return self
 
 

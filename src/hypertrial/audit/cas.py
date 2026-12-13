@@ -1,18 +1,22 @@
-"""The CAS as data: a version's claims, coverage, held intent items and merges, the camelCase wire forms the agents and the
-bridge use, and the structured edits a person makes to a version.
+"""The CAS as data: a version's claims, assumptions, coverage, held intent items and merges, the camelCase wire forms the
+agents and the bridge use, and the structured edits a person makes to a version.
 
-A version is stored as its Claim records and one CasVersion record. Content is what the loop and the edits change; the
-version number and the qualification belong to the record.
+A version is stored as its Claim and Assumption records and one CasVersion record. Content is what the loop and the edits
+change; the version number and the qualification belong to the record. Content holds records, so every digest is the
+record's own. The wire and the edits name assumptions by ID: `rows` turns content into ID rows, and `bind` turns ID rows
+back into records, setting each assumption's version and digest.
 """
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic.alias_generators import to_camel
 
+from ..canonical import digest, json_bytes
 from .records import (
+    Assumption,
     Basis,
     CasVersion,
     Claim,
@@ -60,11 +64,16 @@ class ClaimIn(Wire):
     sources: list[SourceIn] = []
     examples: list[ExampleIn] = []
     depends_on: list[str] = []
-    assumptions: list[str] = []
+    assumptions: list[str] = []  # assumption IDs
 
-    def record(self) -> Claim:
-        """The stored form of this claim. Raises ValueError when the claim breaks a record rule."""
-        return Claim.model_validate(self.model_dump())
+
+class AssumptionIn(Wire):
+    id: str
+    text: str
+    justification: str
+    scope: str
+    invalidated_when: str
+    depends_on: list[str] = []  # assumption IDs
 
 
 class CoverageIn(Wire):
@@ -106,8 +115,25 @@ class ResolveHeld(Wire):
     resolution: str
 
 
+class SetAssumption(Wire):
+    op: Literal["set_assumption"]
+    assumption: AssumptionIn  # added, or replaces the assumption with its ID
+
+
+class RemoveAssumption(Wire):
+    op: Literal["remove_assumption"]
+    id: str
+
+
 Edit = Annotated[
-    AddClaim | UpdateClaim | RemoveClaim | SetCoverage | ResolveHeld, Field(discriminator="op")
+    AddClaim
+    | UpdateClaim
+    | RemoveClaim
+    | SetCoverage
+    | ResolveHeld
+    | SetAssumption
+    | RemoveAssumption,
+    Field(discriminator="op"),
 ]
 EDITS: TypeAdapter[list[Edit]] = TypeAdapter(list[Edit])
 
@@ -118,14 +144,26 @@ class Content:
     coverage: dict[str, Coverage]
     held: list[HeldIntent]
     merges: dict[str, list[str]]
+    assumptions: list[Assumption] = field(default_factory=list)  # in dependency order
+
+
+def digest_of(record: Record) -> str:
+    """The digest the store gives a record: the digest of its canonical bytes."""
+    return digest(json_bytes(record.model_dump(mode="json")))
+
+
+def ids_of(assumptions: list[Assumption]) -> dict[str, str]:
+    """Each assumption's digest mapped to its ID, for the wire and the rows."""
+    return {digest_of(assumption): assumption.id for assumption in assumptions}
 
 
 def load(store: Reader, version: CasVersion) -> Content:
     return Content(
-        claims=[store.get(digest, Claim) for digest in version.claims],
+        claims=[store.get(digest_, Claim) for digest_ in version.claims],
         coverage=dict(version.coverage),
         held=list(version.held),
         merges={prior: list(targets) for prior, targets in version.merges.items()},
+        assumptions=[store.get(digest_, Assumption) for digest_ in version.assumptions],
     )
 
 
@@ -136,22 +174,51 @@ def save(
     version: int,
     qualification: Qualification,
 ) -> str:
-    """Store the claims, then the version that names them. Return the version's digest."""
+    """Store the assumptions in dependency order, the claims that cite them, then the version that names both. Return the
+    version's digest."""
+    assumptions = [put(assumption) for assumption in content.assumptions]
     digests = [put(claim) for claim in content.claims]
     return put(
         CasVersion(
             version=version,
             claims=digests,
+            assumptions=assumptions,
             coverage=content.coverage,
             held=content.held,
             merges=content.merges,
             qualification=qualification,
-            depends=digests,
+            depends=[*digests, *assumptions],
         )
     )
 
 
-def claim_wire(claim: Claim) -> dict[str, Any]:
+def rows(content: Content) -> tuple[list[ClaimIn], list[AssumptionIn]]:
+    """The content as ID rows, which edits change and `bind` turns back into records."""
+    ids = ids_of(content.assumptions)
+    claims = [
+        ClaimIn.model_validate(
+            {
+                **claim.model_dump(exclude={"assumptions", "depends"}),
+                "assumptions": [ids[digest_] for digest_ in claim.assumptions],
+            }
+        )
+        for claim in content.claims
+    ]
+    assumptions = [
+        AssumptionIn(
+            id=assumption.id,
+            text=assumption.text,
+            justification=assumption.justification,
+            scope=assumption.scope,
+            invalidated_when=assumption.invalidated_when,
+            depends_on=[ids[digest_] for digest_ in assumption.depends],
+        )
+        for assumption in content.assumptions
+    ]
+    return claims, assumptions
+
+
+def claim_wire(claim: Claim, ids: Mapping[str, str]) -> dict[str, Any]:
     return {
         "id": claim.id,
         "parent": claim.parent,
@@ -167,8 +234,30 @@ def claim_wire(claim: Claim) -> dict[str, Any]:
         ],
         "examples": [example.model_dump() for example in claim.examples],
         "dependsOn": claim.depends_on,
-        "assumptions": claim.assumptions,
+        "assumptions": [ids[digest_] for digest_ in claim.assumptions],
     }
+
+
+def assumption_wire(assumption: Assumption, ids: Mapping[str, str]) -> dict[str, Any]:
+    return {
+        "id": assumption.id,
+        "version": assumption.version,
+        "text": assumption.text,
+        "justification": assumption.justification,
+        "scope": assumption.scope,
+        "invalidatedWhen": assumption.invalidated_when,
+        "dependsOn": [ids[digest_] for digest_ in assumption.depends],
+    }
+
+
+def claims_wire(content: Content) -> list[dict[str, Any]]:
+    ids = ids_of(content.assumptions)
+    return [claim_wire(claim, ids) for claim in content.claims]
+
+
+def assumptions_wire(content: Content) -> list[dict[str, Any]]:
+    ids = ids_of(content.assumptions)
+    return [assumption_wire(assumption, ids) for assumption in content.assumptions]
 
 
 def coverage_wire(coverage: Coverage) -> dict[str, Any]:
@@ -185,27 +274,28 @@ def held_wire(item: HeldIntent) -> dict[str, Any]:
     }
 
 
-def view(store: Store, digest: str) -> dict[str, Any]:
-    """A stored CAS version for the wire, with its claims inlined and its approval and staleness."""
-    version = store.get(digest, CasVersion)
+def view(store: Store, digest_: str) -> dict[str, Any]:
+    """A stored CAS version for the wire, with its claims and assumptions inlined and its approval and staleness."""
+    version = store.get(digest_, CasVersion)
     content = load(store, version)
     return {
-        "digest": digest,
+        "digest": digest_,
         "version": version.version,
-        "approved": digest == store.head().approved_cas,
-        "stale": digest in store.stale(),
+        "approved": digest_ == store.head().approved_cas,
+        "stale": digest_ in store.stale(),
         "qualification": {
             "status": version.qualification.status,
             "notes": version.qualification.notes,
         },
-        "claims": [claim_wire(claim) for claim in content.claims],
+        "claims": claims_wire(content),
+        "assumptions": assumptions_wire(content),
         "coverage": {path: coverage_wire(cover) for path, cover in content.coverage.items()},
         "held": [held_wire(item) for item in content.held],
         "merges": content.merges,
     }
 
 
-def _index(claims: list[Claim], claim_id: str) -> int:
+def _index(claims: list[ClaimIn], claim_id: str) -> int:
     for index, claim in enumerate(claims):
         if claim.id == claim_id:
             return index
@@ -237,6 +327,140 @@ def reason(exc: ValueError) -> str:
 
 # The claim kinds that state behaviour, so each needs an accepted and a forbidden example. An unknown claim asserts none.
 BEHAVIOURAL = frozenset({ClaimKind.OBSERVATION, ClaimKind.INFERENCE})
+
+
+def bind(
+    claims: list[ClaimIn],
+    assumptions: list[AssumptionIn],
+    prior: list[Assumption],
+    citable: Citable,
+) -> tuple[list[Claim], list[Assumption], list[str]]:
+    """The records a version's ID rows stand for, with the problems that refuse them.
+
+    Assumptions are ordered so each follows the ones it depends on, and take their digests from their content and those
+    digests. An assumption keeps its version from `prior` while its content is unchanged, goes up by one when it changed,
+    and starts at 1 when its ID is new. A claim takes the digests of the assumptions it cites. A row that breaks a
+    record rule is dropped with a note, so the rest can still be checked.
+    """
+    problems: list[str] = []
+    rows_by_id: dict[str, AssumptionIn] = {}
+    for row in assumptions:
+        if row.id in rows_by_id:
+            problems.append(f"assumption {row.id} is listed twice; the second listing was dropped")
+        else:
+            rows_by_id[row.id] = row
+    for row in rows_by_id.values():
+        if row.id in row.depends_on:
+            problems.append(f"assumption {row.id} depends on itself")
+        for dep in row.depends_on:
+            if dep != row.id and dep not in rows_by_id:
+                problems.append(
+                    f"assumption {row.id} depends on {dep}, which is not an assumption of this version"
+                )
+    # Only an assumption whose dependencies all exist can be ordered; the rest are a cycle or refused above.
+    sound = [
+        row
+        for row in rows_by_id.values()
+        if row.id not in row.depends_on and all(dep in rows_by_id for dep in row.depends_on)
+    ]
+    order: list[AssumptionIn] = []
+    placed: set[str] = set()
+    while True:
+        ready = [
+            row
+            for row in sound
+            if row.id not in placed and all(dep in placed for dep in row.depends_on)
+        ]
+        if not ready:
+            break
+        order.extend(ready)
+        placed.update(row.id for row in ready)
+    stuck = [row.id for row in sound if row.id not in placed]
+    if stuck:
+        problems.append(f"assumptions {', '.join(stuck)} depend on each other in a cycle")
+
+    previous = {assumption.id: assumption for assumption in prior}
+    previous_ids = ids_of(prior)
+    digests: dict[str, str] = {}
+    records: list[Assumption] = []
+    for row in order:
+        if any(dep not in digests for dep in row.depends_on):
+            problems.append(f"assumption {row.id} depends on an assumption that was dropped")
+            continue
+        old = previous.get(row.id)
+        content = (
+            row.text,
+            row.justification,
+            row.scope,
+            row.invalidated_when,
+            list(row.depends_on),
+        )
+        if old is None:
+            version = 1
+        elif content == (
+            old.text,
+            old.justification,
+            old.scope,
+            old.invalidated_when,
+            [previous_ids[digest_] for digest_ in old.depends],
+        ):
+            version = old.version
+        else:
+            version = old.version + 1
+        try:
+            record = Assumption(
+                id=row.id,
+                version=version,
+                text=row.text,
+                justification=row.justification,
+                scope=row.scope,
+                invalidated_when=row.invalidated_when,
+                depends=[digests[dep] for dep in row.depends_on],
+            )
+        except ValidationError as exc:
+            problems.append(f"assumption {row.id} was dropped: {reason(exc)}")
+            continue
+        digests[row.id] = digest_of(record)
+        records.append(record)
+
+    built: list[Claim] = []
+    seen: set[str] = set()
+    for row in claims:
+        if row.id in seen:
+            problems.append(f"claim {row.id} is listed twice; the second listing was dropped")
+            continue
+        seen.add(row.id)
+        missing = [aid for aid in row.assumptions if aid not in digests]
+        if missing:
+            problems.append(
+                f"claim {row.id} cites {', '.join(missing)}, which is not an assumption of this version"
+            )
+            continue
+        try:
+            built.append(
+                Claim.model_validate(
+                    {
+                        **row.model_dump(exclude={"assumptions"}),
+                        "assumptions": [digests[aid] for aid in row.assumptions],
+                        "depends": [digests[aid] for aid in row.assumptions],
+                    }
+                )
+            )
+        except ValidationError as exc:
+            problems.append(f"claim {row.id} was dropped: {reason(exc)}")
+
+    # An assumption is used when a claim cites it, or a used assumption depends on it. Dependents come after their
+    # dependencies in `records`, so walking it backwards reaches every dependent before the assumption it rests on.
+    used = {digest_ for claim in built for digest_ in claim.assumptions}
+    for record in reversed(records):
+        if digest_of(record) in used:
+            used.update(record.depends)
+    for record in records:
+        if digest_of(record) not in used:
+            problems.append(f"assumption {record.id} is not used by any claim")
+
+    problems += claim_problems(built, citable)
+    return built, records, problems
 
 
 def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
@@ -306,12 +530,13 @@ def _redirect(merges: dict[str, list[str]], removed: str, into: list[str]) -> di
 
 def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Content:
     """The content after a person's edits, in order. Raises ValueError with a plain reason for an edit the version cannot
-    take; the result is checked as a whole, so an invalid version is never returned.
+    take; the result is bound and checked as a whole, so an invalid version is never returned.
 
     A removed claim is taken out of coverage, held items and the claims that name it; the merge map re-points the merges
-    that named it to the claims that absorb it, or drops them.
+    that named it to the claims that absorb it, or drops them. An assumption cited by a claim, or depended on by another
+    assumption, cannot be removed.
     """
-    claims = list(content.claims)
+    claims, assumptions = rows(content)
     coverage = dict(content.coverage)
     held = list(content.held)
     merges = {prior: list(targets) for prior, targets in content.merges.items()}
@@ -323,9 +548,9 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
                 raise ValueError(
                     f"claim {edit.claim.id} is a merged claim; its ID cannot be reused"
                 )
-            claims.append(edit.claim.record())
+            claims.append(edit.claim)
         elif isinstance(edit, UpdateClaim):
-            claims[_index(claims, edit.claim.id)] = edit.claim.record()
+            claims[_index(claims, edit.claim.id)] = edit.claim
         elif isinstance(edit, RemoveClaim):
             _index(claims, edit.id)
             claims = [claim for claim in claims if claim.id != edit.id]
@@ -368,7 +593,7 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
                     f"{edit.path} is out of scope, so its coverage must be out of scope"
                 )
             coverage[edit.path] = Coverage(status=edit.status, claim_ids=edit.claim_ids)
-        else:  # ResolveHeld
+        elif isinstance(edit, ResolveHeld):
             if not 0 <= edit.index < len(held):
                 raise ValueError(f"no held intent item at index {edit.index}")
             if held[edit.index].resolution is not None:
@@ -376,14 +601,42 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
             if not edit.resolution.strip():
                 raise ValueError("a held intent item needs a resolution")
             held[edit.index] = held[edit.index].model_copy(update={"resolution": edit.resolution})
+        elif isinstance(edit, SetAssumption):
+            replaced = [i for i, row in enumerate(assumptions) if row.id == edit.assumption.id]
+            if replaced:
+                assumptions[replaced[0]] = edit.assumption
+            else:
+                assumptions.append(edit.assumption)
+        else:  # RemoveAssumption
+            if not any(row.id == edit.id for row in assumptions):
+                raise ValueError(f"no assumption {edit.id} in this CAS version")
+            citing = [claim.id for claim in claims if edit.id in claim.assumptions]
+            if citing:
+                raise ValueError(
+                    f"assumption {edit.id} is cited by claim {', '.join(citing)}, so it cannot be removed"
+                )
+            depending = [row.id for row in assumptions if edit.id in row.depends_on]
+            if depending:
+                raise ValueError(
+                    f"assumption {edit.id} is depended on by {', '.join(depending)}, so it cannot be removed"
+                )
+            assumptions = [row for row in assumptions if row.id != edit.id]
     ids = {claim.id for claim in claims}
-    problems = claim_problems(claims, citable)
+    bound_claims, bound_assumptions, problems = bind(
+        claims, assumptions, content.assumptions, citable
+    )
     for prior, into in merges.items():
         if not set(into) <= ids:
             problems.append(f"the merge of {prior} names claims that do not exist")
     if problems:
         raise ValueError("; ".join(problems))
-    return Content(claims=claims, coverage=coverage, held=held, merges=merges)
+    return Content(
+        claims=bound_claims,
+        coverage=coverage,
+        held=held,
+        merges=merges,
+        assumptions=bound_assumptions,
+    )
 
 
 def _without(cover: Coverage, claim_id: str) -> Coverage:

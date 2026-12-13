@@ -3,6 +3,7 @@ import { auditHoldSentences } from '@hypertrial/contracts/constants';
 
 // Pure logic behind the audit screens: what each state says, what the one action is, and how edits are built.
 export type Claim = CasView['claims'][number];
+export type Assumption = CasView['assumptions'][number];
 export type Edit = Record<string, unknown>;
 export type Coverage = CasView['coverage'][string]['status'];
 
@@ -224,21 +225,25 @@ export type Example = Claim['examples'][number];
 export const basisLabels: Record<Basis, string> = { observation: 'Observation', inference: 'Inference', unknown: 'Unknown' };
 export const exampleLabels: Record<Example['kind'], string> = { accepted: 'Accepted', forbidden: 'Forbidden', boundary: 'Boundary' };
 
-// A new claim ID: one more than the highest cN already in use, so IDs stay unique across edits.
-export function nextClaimId(claims: Claim[]): string {
+// A new ID with a prefix: one more than the highest prefixN already in use, so IDs stay unique across edits.
+export function nextId(prefix: string, ids: string[]): string {
   let highest = 0;
-  for (const claim of claims) {
-    const match = /^c(\d+)$/.exec(claim.id);
+  for (const id of ids) {
+    const match = new RegExp(`^${prefix}(\\d+)$`).exec(id);
     if (match) highest = Math.max(highest, Number(match[1]));
   }
-  return `c${highest + 1}`;
+  return `${prefix}${highest + 1}`;
 }
+export const nextClaimId = (claims: Claim[]) => nextId('c', claims.map(claim => claim.id));
 
 export const addClaimEdit = (claim: Claim): Edit => ({ op: 'add_claim', claim });
 export const updateClaimEdit = (claim: Claim): Edit => ({ op: 'update_claim', claim });
 export const removeClaimEdit = (id: string): Edit => ({ op: 'remove_claim', id, mergedInto: [] });
 export const coverageEdit = (path: string, status: Coverage, claimIds: string[]): Edit => ({ op: 'set_coverage', path, status, claimIds });
 export const resolveHeldEdit = (index: number, resolution: string): Edit => ({ op: 'resolve_held', index, resolution });
+// The version field is the record's own, so the edit carries only the fields the engine reads.
+export const setAssumptionEdit = (assumption: Omit<Assumption, 'version'>): Edit => ({ op: 'set_assumption', assumption });
+export const removeAssumptionEdit = (id: string): Edit => ({ op: 'remove_assumption', id });
 
 // Parses "path" or "path:first-last" per line. The engine checks the path and line range against the pinned revision.
 export function parseSources(text: string): { sources: { path: string; lines: [number, number] | null }[]; error?: string } {
@@ -268,6 +273,8 @@ export function editSentence(edit: Edit): string {
     case 'remove_claim': return `Remove claim ${String(edit.id)}`;
     case 'set_coverage': return `Set the coverage of ${String(edit.path)} to ${coverageLabels[edit.status as Coverage]?.toLowerCase() ?? String(edit.status)}`;
     case 'resolve_held': return `Resolve held item ${Number(edit.index) + 1}: ${String(edit.resolution)}`;
+    case 'set_assumption': return `Set assumption ${String((edit.assumption as Partial<Assumption> | undefined)?.id)}: ${String((edit.assumption as Partial<Assumption> | undefined)?.text)}`;
+    case 'remove_assumption': return `Remove assumption ${String(edit.id)}`;
     default: return 'Change the specification.';
   }
 }

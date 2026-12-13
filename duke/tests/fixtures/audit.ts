@@ -16,14 +16,17 @@ const refs = {
 
 export const claims = [
   { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [{ kind: 'accepted', start: 'Queue holds A, then B', action: 'Dequeue', result: 'A is returned' }, { kind: 'forbidden', start: 'Queue holds A, then B', action: 'Dequeue', result: 'B is returned' }], dependsOn: [], assumptions: [] },
-  { id: 'c2', parent: 'c1', text: 'Each entry is returned once.', kind: 'inference', sources: [], examples: [{ kind: 'accepted', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned once, then the queue is empty' }, { kind: 'forbidden', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned twice' }], dependsOn: [], assumptions: ['One consumer'] },
+  { id: 'c2', parent: 'c1', text: 'Each entry is returned once.', kind: 'inference', sources: [], examples: [{ kind: 'accepted', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned once, then the queue is empty' }, { kind: 'forbidden', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned twice' }], dependsOn: [], assumptions: ['a1'] },
+];
+export const assumptions = [
+  { id: 'a1', version: 1, text: 'One consumer', justification: 'The only reader is the worker loop.', scope: 'The in-process queue.', invalidatedWhen: 'A second reader starts.', dependsOn: [] },
 ];
 
 export function casView(overrides: Record<string, unknown> = {}) {
   return {
     digest: digest('1'), version: 1, approved: false, stale: false,
     qualification: { status: 'qualified', notes: '' },
-    claims, coverage: { 'src/queue.py': { status: 'mapped', claimIds: ['c1'] }, 'docs/guide.md': { status: 'unresolved', claimIds: [] } },
+    claims, assumptions, coverage: { 'src/queue.py': { status: 'mapped', claimIds: ['c1'] }, 'docs/guide.md': { status: 'unresolved', claimIds: [] } },
     held: [], merges: {},
     ...overrides,
   };

@@ -20,6 +20,7 @@ from ..state import durable_directory, full_sync, state_directory, sync_director
 from .records import (
     DIGEST,
     ID,
+    Assumption,
     Audit,
     CasVersion,
     Check,
@@ -298,9 +299,19 @@ class Store:
             if not self._file(dependency).is_file():
                 raise ValueError(f"record depends on an unknown digest: {dependency}")
         match record:
+            case Assumption():
+                for dependency in record.depends:
+                    self._load(dependency, Assumption)
+            case Claim():
+                for assumption in record.assumptions:
+                    self._load(assumption, Assumption)
             case CasVersion():
                 ids = [self._load(claim, Claim).id for claim in record.claims]
                 _distinct(ids, "claim ID")
+                _distinct(
+                    [self._load(assumption, Assumption).id for assumption in record.assumptions],
+                    "assumption ID",
+                )
                 known = set(ids)
                 for coverage in record.coverage.values():
                     _within(coverage.claim_ids, known, "coverage")

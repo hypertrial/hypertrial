@@ -4,8 +4,8 @@ import { useLocation, useSearchParams } from 'react-router-dom';
 import { Check, MessageSquare } from 'lucide-react';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
 import { getCas, getCasHistory } from './api';
-import { basisLabels, claimRows, coverageLabels, exampleLabels, sourceLabel, type Claim, type Example } from './audit-model';
-import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import { basisLabels, claimRows, coverageLabels, exampleLabels, sourceLabel, type Assumption, type Claim, type Example } from './audit-model';
+import { AssumptionList, ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
 import './claim-workspace.css';
 import { claimChanged, claimPriority } from './claim-review-model';
 
@@ -14,6 +14,8 @@ type Action =
   | { kind: 'remove'; claim: Claim }
   | { kind: 'coverage'; path?: string }
   | { kind: 'resolve'; index: number }
+  | { kind: 'assumption'; assumption?: Assumption }
+  | { kind: 'remove-assumption'; assumption: Assumption }
   | { kind: 'approve' };
 
 export default function ClaimWorkspace({
@@ -153,6 +155,7 @@ export default function ClaimWorkspace({
             </button>
             <p>
               <a href="#claim-open-questions">Open Questions ({openHeld.length})</a> ·{' '}
+              <a href="#claim-assumptions">Assumptions ({cas.assumptions.length})</a> ·{' '}
               <a href="#claim-coverage">Coverage Map ({Object.keys(cas.coverage).length})</a>
             </p>
             {progress.error && <p role="status">Review progress is unavailable.</p>}
@@ -358,6 +361,28 @@ export default function ClaimWorkspace({
             {openHeld.length ? <ul>{heldList(openHeld)}</ul> : <p>None recorded.</p>}
             <h3>Resolved Intent</h3>
             {resolvedHeld.length ? <ul>{heldList(resolvedHeld)}</ul> : <p>None recorded.</p>}
+          </section>
+          <section id="claim-assumptions">
+            <div className="section-head">
+              <h3>
+                Assumptions <span className="count">{cas.assumptions.length}</span>
+              </h3>
+              {editable && (
+                <button className="button secondary" disabled={pending} onClick={() => show({ kind: 'assumption' })}>
+                  Add Assumption
+                </button>
+              )}
+            </div>
+            {cas.assumptions.length ? (
+              <AssumptionList
+                assumptions={cas.assumptions}
+                pending={pending}
+                edit={editable ? (assumption) => show({ kind: 'assumption', assumption }) : undefined}
+                remove={editable ? (assumption) => show({ kind: 'remove-assumption', assumption }) : undefined}
+              />
+            ) : (
+              <p>None recorded.</p>
+            )}
           </section>
           <section id="claim-coverage">
             <div className="section-head">

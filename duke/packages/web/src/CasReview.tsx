@@ -3,21 +3,23 @@ import { useMutation } from '@tanstack/react-query';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
 import { editCas, RequestError } from './api';
 import { useAuditActions } from './audit-actions';
-import { basisLabels, canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, exampleLabels, nextClaimId, parseSources, removeClaimEdit, resolveHeldEdit, sourceLabel, statusSentence, updateClaimEdit, type Basis, type Claim, type Coverage, type Edit, type Example } from './audit-model';
+import { basisLabels, canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, exampleLabels, nextClaimId, nextId, parseSources, removeAssumptionEdit, removeClaimEdit, resolveHeldEdit, setAssumptionEdit, sourceLabel, statusSentence, updateClaimEdit, type Assumption, type Basis, type Claim, type Coverage, type Edit, type Example } from './audit-model';
 import DecisionDialog from './DecisionDialog';
 import { Dialog, ErrorNotice } from './ui';
-import { ExampleList, useWorkspace } from './workspace';
+import { AssumptionList, ExampleList, useWorkspace } from './workspace';
 import ClaimWorkspace from './ClaimWorkspace';
 
 type Open =
   | { kind: 'claim'; claim?: Claim }
   | { kind: 'remove'; claim: Claim }
+  | { kind: 'assumption'; assumption?: Assumption }
+  | { kind: 'remove-assumption'; assumption: Assumption }
   | { kind: 'coverage'; path?: string }
   | { kind: 'resolve'; index: number }
   | { kind: 'approve' };
 
 const coverageStatuses: Coverage[] = ['mapped', 'unresolved', 'out_of_scope'];
-const lines = (text: string) => text.split('\n').map(line => line.trim()).filter(Boolean);
+const toggle = (ids: string[], id: string) => (ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id]);
 // A source row in the claim editor: a path with optional lines, and the basis the source gives the claim.
 type SourceRow = { text: string; basis: Basis };
 
@@ -78,6 +80,12 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       </div>)}
     </div>}
     <div className="section-head">
+      <h3>Assumptions</h3>
+      {editable && <button className="button secondary" disabled={save.isPending} onClick={() => show({ kind: 'assumption' })}>Add Assumption</button>}
+    </div>
+    {cas.assumptions.length === 0 && <p className="claim-meta">None recorded.</p>}
+    <AssumptionList assumptions={cas.assumptions} pending={save.isPending} edit={editable ? assumption => show({ kind: 'assumption', assumption }) : undefined} remove={editable ? assumption => show({ kind: 'remove-assumption', assumption }) : undefined}/>
+    <div className="section-head">
       <h3>Claims</h3>
       {editable && <button className="button secondary" disabled={save.isPending} onClick={() => show({ kind: 'claim' })}>Add Claim</button>}
     </div>
@@ -88,7 +96,7 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
         <p>{claim.text}</p>
         {claim.sources.length > 0 && <p className="claim-meta">Sources: {claim.sources.map((source, index) => <span key={index}>{index > 0 && ', '}{sourceLabel(source)} <small>{basisLabels[source.basis]}</small></span>)}</p>}
         {claim.examples.length > 0 && <ExampleList examples={claim.examples}/>}
-        {claim.assumptions.length > 0 && <p className="claim-meta">Assumptions: {claim.assumptions.join('; ')}</p>}
+        {claim.assumptions.length > 0 && <p className="claim-meta">Assumptions: {claim.assumptions.join(', ')}</p>}
         {editable && <div className="claim-actions">
           <button className="button ghost" disabled={save.isPending} aria-label={`Edit Claim ${claim.id}`} onClick={() => show({ kind: 'claim', claim })}>Edit</button>
           <button className="button ghost" disabled={save.isPending} aria-label={`Remove Claim ${claim.id}`} onClick={() => show({ kind: 'remove', claim })}>Remove</button>
@@ -112,7 +120,16 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       <button className="button primary" disabled={!approvable || save.isPending} onClick={() => show({ kind: 'approve' })}>Approve Specification</button>
     </div>}
     </>}
-    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={open.snapshot.claims} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={open.snapshot.claims} assumptions={open.snapshot.assumptions} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'assumption' && <AssumptionDialog assumption={open.assumption} assumptions={open.snapshot.assumptions} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'remove-assumption' && <Dialog title="Remove Assumption?" close={() => setOpen(undefined)} locked={save.isPending}>
+      <p className="dialog-copy">Assumption <code>{open.assumption.id}</code> is removed from the specification.</p>
+      <ErrorNotice error={saveProblem}/>
+      <div className="dialog-actions">
+        <button className="button secondary" data-autofocus disabled={save.isPending} onClick={() => setOpen(undefined)}>Cancel</button>
+        <button className="button destructive" disabled={save.isPending} onClick={() => submitEdit(removeAssumptionEdit(open.assumption.id))}>Remove Assumption</button>
+      </div>
+    </Dialog>}
     {open?.kind === 'remove' && <Dialog title="Remove Claim?" close={() => setOpen(undefined)} locked={save.isPending}>
       <p className="dialog-copy">Claim <code>{open.claim.id}</code> is removed from the specification.</p>
       <ErrorNotice error={saveProblem}/>
@@ -127,7 +144,7 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
   </section>;
 }
 
-function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: Claim; claims: Claim[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
+function ClaimDialog({ claim, claims, assumptions, pending, error, close, save }: { claim?: Claim; claims: Claim[]; assumptions: Assumption[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
   const id = claim?.id ?? nextClaimId(claims);
   // A claim cannot be its own parent or a parent of one of its descendants, so those are not offered.
   const excluded = descendantIds(claims, id);
@@ -136,7 +153,7 @@ function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: C
   const [parent, setParent] = useState(claim?.parent ?? '');
   const [sources, setSources] = useState<SourceRow[]>(claim?.sources.map(source => ({ text: sourceLabel(source), basis: source.basis })) ?? []);
   const [examples, setExamples] = useState<Example[]>(claim?.examples ?? []);
-  const [assumptions, setAssumptions] = useState(claim?.assumptions.join('\n') ?? '');
+  const [cited, setCited] = useState<string[]>(claim?.assumptions ?? []);
   const [problem, setProblem] = useState<string>();
   const changeSource = (index: number, change: Partial<SourceRow>) => setSources(rows => rows.map((row, i) => (i === index ? { ...row, ...change } : row)));
   const changeExample = (index: number, change: Partial<Example>) => setExamples(rows => rows.map((row, i) => (i === index ? { ...row, ...change } : row)));
@@ -154,7 +171,7 @@ function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: C
       id, parent: parent || null, text: text.trim(), kind,
       sources: parsed.flatMap(row => row.sources.map(source => ({ ...source, basis: row.basis }))),
       examples: examples.map(example => ({ kind: example.kind, start: example.start.trim(), action: example.action.trim(), result: example.result.trim() })),
-      dependsOn: claim?.dependsOn ?? [], assumptions: lines(assumptions),
+      dependsOn: claim?.dependsOn ?? [], assumptions: cited,
     };
     save(claim ? updateClaimEdit(next) : addClaimEdit(next));
   };
@@ -192,11 +209,46 @@ function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: C
         </div>)}
         <button type="button" className="button secondary" disabled={pending} onClick={() => setExamples(rows => [...rows, { kind: 'accepted', start: '', action: '', result: '' }])}>Add Example</button>
       </fieldset>
-      <label>Assumptions, One Per Line<textarea rows={2} value={assumptions} onChange={event => setAssumptions(event.target.value)}/></label>
+      <fieldset>
+        <legend>Assumptions</legend>
+        {assumptions.length === 0 && <p className="claim-meta">The specification has no assumptions.</p>}
+        {assumptions.map(item => <label key={item.id}><input type="checkbox" checked={cited.includes(item.id)} disabled={pending} onChange={() => setCited(ids => toggle(ids, item.id))}/> {item.id} <small>{item.text}</small></label>)}
+      </fieldset>
       <ErrorNotice error={problem ?? error}/>
       <div className="dialog-actions">
         <button type="button" className="button secondary" onClick={close} disabled={pending}>Cancel</button>
         <button className="button primary" disabled={pending || !text.trim()}>Save Claim</button>
+      </div>
+    </form>
+  </Dialog>;
+}
+
+function AssumptionDialog({ assumption, assumptions, pending, error, close, save }: { assumption?: Assumption; assumptions: Assumption[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
+  const id = assumption?.id ?? nextId('a', assumptions.map(item => item.id));
+  const [text, setText] = useState(assumption?.text ?? '');
+  const [justification, setJustification] = useState(assumption?.justification ?? '');
+  const [scope, setScope] = useState(assumption?.scope ?? '');
+  const [invalidatedWhen, setInvalidatedWhen] = useState(assumption?.invalidatedWhen ?? '');
+  const [dependsOn, setDependsOn] = useState<string[]>(assumption?.dependsOn ?? []);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    save(setAssumptionEdit({ id, text: text.trim(), justification: justification.trim(), scope: scope.trim(), invalidatedWhen: invalidatedWhen.trim(), dependsOn }));
+  };
+  return <Dialog title={assumption ? 'Edit Assumption' : 'Add Assumption'} close={close} locked={pending}>
+    <form onSubmit={submit}>
+      <p className="dialog-copy">Assumption <code>{id}</code></p>
+      <label>Assumption Text<textarea data-autofocus required rows={2} value={text} onChange={event => setText(event.target.value)}/></label>
+      <label>Justification<textarea required rows={2} value={justification} onChange={event => setJustification(event.target.value)}/></label>
+      <label>Scope<textarea required rows={2} value={scope} onChange={event => setScope(event.target.value)}/></label>
+      <label>Invalidated When<textarea required rows={2} value={invalidatedWhen} onChange={event => setInvalidatedWhen(event.target.value)}/></label>
+      <fieldset>
+        <legend>Depends On</legend>
+        {assumptions.filter(item => item.id !== id).map(item => <label key={item.id}><input type="checkbox" checked={dependsOn.includes(item.id)} disabled={pending} onChange={() => setDependsOn(ids => toggle(ids, item.id))}/> {item.id}</label>)}
+      </fieldset>
+      <ErrorNotice error={error}/>
+      <div className="dialog-actions">
+        <button type="button" className="button secondary" onClick={close} disabled={pending}>Cancel</button>
+        <button className="button primary" disabled={pending || !text.trim() || !justification.trim() || !scope.trim() || !invalidatedWhen.trim()}>Save Assumption</button>
       </div>
     </form>
   </Dialog>;

@@ -42,7 +42,11 @@ RULES = (
     "example is a starting condition, an action and the result the claim rules out; a boundary example sits at the edge "
     "of the claim. Give each example an explicit starting condition and an explicit result, such as start 'queue holds "
     "A, B, C', action 'enqueue D', result 'QueueFull, contents unchanged', never a restatement of the claim. A claim of "
-    "kind unknown needs no examples. Cover every item in the scope "
+    "kind unknown needs no examples. Assumptions: state each premise a claim rests on once, as an assumption with an id, "
+    "its text, a justification from the sources, the scope it applies to, and what would invalidate it, all in plain "
+    "words. dependsOn lists the assumptions an assumption rests on. A claim cites an assumption by its id in its "
+    "assumptions list and never restates the assumption as claim text. Every assumption must be cited by a claim, or "
+    "depended on by an assumption that is. Cover every item in the scope "
     "list: map each item to the claim IDs that concern it; an item no claim concerns is unresolved."
 )
 # Each task's role and instruction. A Discriminator's tasks judge an artifact from its sources alone.
@@ -52,7 +56,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Answer a question about this audit's report and artifacts, in plain words. Use only the material and the index "
         "given; say when they do not answer it. You may propose CAS edits, but you do not apply them: each entry of edits "
         "is one JSON object of the edit_vocabulary schema, written as JSON text, and an update_claim carries the whole "
-        "claim with its unchanged fields copied from the index. Name each record you rely on by its digest in links, and only digests from the index.",
+        "claim with its unchanged fields copied from the index. Name assumptions by ID, never by digest. Name each record you rely on by its digest in links, and only digests from the index.",
     ),
     "cas.draft": (
         "generator",
@@ -64,7 +68,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Refine the previous CAS version to fix the blocking defects in the notes, and nothing else. Each note names a "
         "defect the Discriminator or the checks found: correct the claim it names, or map the item it names. Add a claim "
         "only when a note says an in-scope item or behaviour has no claim, never to restate a fix. Leave every other claim "
-        "as it is, with the same id, text, kind, sources, examples, parent, dependsOn and assumptions. A supported intent is an "
+        "as it is, with the same id, text, kind, sources, examples, parent, dependsOn and assumptions, and each assumption "
+        "unchanged with the same id and text. A supported intent is an "
         "assumption the affected claims must state. " + RULES,
     ),
     "cas.qualify": (
@@ -72,7 +77,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Qualify this CAS against the sources. It is qualified when it has no blocking defect. A blocking defect is an "
         "in-scope item that no claim concerns, a cited line range that does not support its claim, an observation the "
         "sources do not show, an unknown label on a claim that the cited sources settle, a claim that states unsupported "
-        "behaviour as intended, or an example that does not agree with its claim: check each example against the claim, and "
+        "behaviour as intended, an assumption its justification does not support, or an example that does not agree with its claim: check each example against the claim, and "
         "its starting condition and result against the sources. Answer refine only when there is one, and list each blocking defect in notes on its own "
         "line, naming the claim IDs it concerns and the fix. Do not raise wording, style or depth points. List an unclear "
         "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "

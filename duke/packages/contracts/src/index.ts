@@ -127,6 +127,15 @@ const casClaimSchema = z.object({
   dependsOn: z.array(z.string()),
   assumptions: z.array(z.string()),
 }).strict();
+const casAssumptionSchema = z.object({
+  id: z.string().min(1),
+  version: z.number().int().positive(),
+  text: z.string().min(1),
+  justification: z.string().min(1),
+  scope: z.string().min(1),
+  invalidatedWhen: z.string().min(1),
+  dependsOn: z.array(z.string()),
+}).strict();
 const casViewSchema = z.object({
   digest: sha256Schema,
   version: z.number().int().positive(),
@@ -134,6 +143,7 @@ const casViewSchema = z.object({
   stale: z.boolean(),
   qualification: z.object({ status: z.enum(['unqualified', 'qualified', 'rejected']), notes: z.string() }).strict(),
   claims: z.array(casClaimSchema),
+  assumptions: z.array(casAssumptionSchema),
   coverage: z.record(z.string(), z.object({ status: z.enum(['mapped', 'unresolved', 'out_of_scope']), claimIds: z.array(z.string()) }).strict()),
   held: z.array(z.object({ question: z.string().min(1), affectedClaimIds: z.array(z.string()), resolution: z.string().min(1).nullable(), assumptions: z.array(z.string()) }).strict()),
   merges: z.record(z.string(), z.array(z.string())),

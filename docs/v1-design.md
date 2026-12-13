@@ -44,6 +44,7 @@ CAS rules:
 - The smallest defensible set of distinct claims for the scope, grouped under a few top-level claims. Each behavior has one canonical claim with a stable ID. Shared requirements and dependencies are linked.
 - Every claim cites sources and is labelled observation, inference or unknown. Each source also carries its basis: observation (the source states or shows the behaviour), inference (the claim is concluded from it) or unknown.
 - A claim of kind observation or inference states behaviour and needs at least one accepted and one forbidden example; a boundary example is optional. Each example is a kind, a starting condition, an action and a result. A claim of kind unknown needs no examples.
+- Each claim rests on assumption records, each with an ID, a version, its text, a justification, a scope, what would invalidate it, and the assumptions it depends on. A claim cites them by ID. An assumption keeps its version while its content is unchanged and goes up by one when it changes; an assumption that no claim uses is refused.
 - When claims are merged, the mapping of every prior obligation, assumption and known counterexample to the merged claims is kept.
 - The coverage map marks every in-scope inventory item as mapped (to claim IDs), unresolved, or out of scope. Specification coverage and verification coverage are tracked separately.
 - A hand edit or a chat-proposed edit creates a new CAS version, which must be qualified again before it can be approved.
@@ -99,12 +100,14 @@ A FAS version that an issue returns to SCL carries the merges of the version it 
 
 | Record | Required contents |
 |---|---|
+| CAS Assumption | ID, version, text, justification, scope, what would invalidate it, and the digests of the assumptions it depends on. A claim names the assumptions it rests on by digest |
 | SCL → IVL | Pinned revision and scope, coverage map, approved CAS with claim IDs, exact FAS obligation IDs, versions, statements and assumptions, and gaps |
 | Native Run | Command as an argv, revision, runner image, outcome (passed, failed or error), return code, and at most 4000 characters of redacted output or the reason it could not run: the end of stdout and of stderr when both have text, else the end of the one that has text. It depends on no record. The journal's native event finds it, because an export must not reach the audit record, which holds the local repository path |
 | IVL → Duke Review | Qualified check and replay record: FAS and CAS links, captured revision and environment, checker and toolchain identity, entry point, initial state, ordered steps and inputs with the setup steps that establish the starting conditions, fixtures, step and observation IDs, expected and observed results, status, output or witness, proof assumptions and model links, dependencies, formal and concrete coverage, limits and gaps |
 | Audit Report | Links to scope, revision, coverage map, approved CAS, qualified FAS, supported bugs and established results. Each supported bug links the affected obligation and corroborating evidence. Each cornerstone obligation shows result, evidence type, replay materials, formal and concrete coverage, limits, model or implementation applicability, freshness, and its conflicting evidence. The summary states the outcome of the target's own tests when a native command was given. Every linked record, including the native run and each conflict, is in the report's dependencies and in its export |
 
 Every record names the digests of the records it depends on. When an input changes, historical evidence stays pinned and dependent conclusions are marked stale (claim → obligation → check → run → finding).
+A changed assumption changes each claim that rests on it, directly or through the assumptions it depends on, so those claims and everything that depends on them are marked stale once the new version is approved.
 
 ## Stopping
 

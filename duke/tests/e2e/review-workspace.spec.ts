@@ -288,6 +288,27 @@ test('a reviewer changes one example of a claim, and the edit saves that example
   ]);
 });
 
+test('a reviewer edits an assumption text, and the edit saves it by ID as set_assumption', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto(`${path}?claim=c2`);
+  await page.getByRole('button', { name: 'Edit Assumption a1', exact: true }).click();
+  await page.getByLabel('Assumption Text').fill('Two consumers never read at once.');
+  await page.getByRole('button', { name: 'Save Assumption' }).click();
+  await expect(page.locator('.audit-version')).toHaveText('Version 2');
+  const edit = fake.requests.filter((r) => r.path.endsWith('/cas/edits')).at(-1)?.body as {
+    edits: { op: string; assumption: unknown }[];
+  };
+  expect(edit.edits[0].op).toBe('set_assumption');
+  expect(edit.edits[0].assumption).toEqual({
+    id: 'a1',
+    text: 'Two consumers never read at once.',
+    justification: 'The only reader is the worker loop.',
+    scope: 'The in-process queue.',
+    invalidatedWhen: 'A second reader starts.',
+    dependsOn: [],
+  });
+});
+
 test('filtering claims and report outcomes keeps item actions on the visible selection', async ({ page }) => {
   const { fake } = await reviewFixture(page);
   await page.goto(path + '?claim=c2');
