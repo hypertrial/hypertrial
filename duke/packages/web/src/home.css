@@ -29,3 +29,6 @@
 /* Running Now: a live audit's stage and its one sentence, above its spend. */
 .running-row .stepper{margin:0}
 .work-main .running-now{color:var(--text);font-size:var(--type-small)}
+
+/* Reports: the filter above the published audits. */
+.report-filter{max-width:24rem;margin-top:var(--space-2)}

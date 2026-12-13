@@ -229,6 +229,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'audit.create' || method === 'audit.setBudget') return auditSummarySchema.parse(value);
   if (method === 'audit.list') return z.object({ audits: z.array(auditSummarySchema) }).strict().parse(value);
   if (method === 'audit.get') return auditDetailSchema.parse(value);
+  if (method === 'audit.delete') return z.null().parse(value);
   if (method === 'repo.tree') return repoTreeSchema.parse(value);
   if (method === 'chat.send') return chatSentSchema.parse(value);
   if (method === 'chat.history') return chatHistorySchema.parse(value);

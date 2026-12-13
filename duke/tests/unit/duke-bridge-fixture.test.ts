@@ -62,6 +62,9 @@ describe('shared Hypertrial bridge fixture', () => {
   it('validates the unsupported-host lean status as the lean field of system.status', () => {
     expect(() => validateBridgeResult('system.status', { ...valueOf(fixture.examples.systemStatusLean), lean: fixture.examples.leanStatusUnsupportedHost })).not.toThrow();
   });
+  it('accepts the empty result of audit.delete', () => {
+    expect(validateBridgeResult('audit.delete', null)).toBeNull();
+  });
   it('gives every error example a code and a message', () => {
     for (const name of errorExamples) expect(fixture.examples[name].error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
   });

@@ -4,6 +4,7 @@ import type { AuditDetail } from '@hypertrial/contracts';
 import { getRecord, RequestError } from './api';
 import { statusSentence } from './audit-model';
 import DecisionDialog from './DecisionDialog';
+import ReportFile from './ReportFile';
 import { buildReportView, gapLabels, proofLabels, readReplay, type BugLine, type FasRecord, type FindingRecord, type GapRecord, type ObligationRecord, type ReportRecord, type ResultLine, type RunRecord } from './report-model';
 import { ErrorNotice } from './ui';
 
@@ -49,6 +50,7 @@ export default function ReportView({ audit, published }: { audit: AuditDetail; p
       <div><dt>Report Fingerprint</dt><dd className="fingerprint"><code>{digest}</code></dd></div>
       {audit.report?.htmlPath && <div><dt>Exported HTML</dt><dd><code>{audit.report.htmlPath}</code></dd></div>}
     </dl>}
+    {published && audit.report?.htmlPath && <div className="section-actions"><ReportFile auditId={audit.id} htmlPath={audit.report.htmlPath}/></div>}
     {notice && <div className="notice" role="status"><p>{notice}</p></div>}
     <ErrorNotice error={report.error}/>
     {view && view.bugs.length === 0 && <p className="page-description">No supported bugs were found.</p>}

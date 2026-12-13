@@ -111,8 +111,9 @@ export class FakeAudits {
   readonly chats = new Map<string, Json[]>();
   readonly requests: { method: string; path: string; body?: Json }[] = [];
   needs: unknown[] = [];
-  // An audit's number in its project is fixed when it is created or seeded, so it survives a delete.
+  // An audit's number in its project is fixed the first time it is listed, oldest first, as the server numbers them; it survives a delete.
   private readonly numbers = new Map<string, number>();
+  private numbered = 0;
   private created = 0;
   private issued = 0;
   // While set, a run stays in its preparation until releasePreparation(), so the page can show the step Duke is taking.
@@ -132,7 +133,6 @@ export class FakeAudits {
   // Seeds an audit that already exists, with its specification when it has one.
   seed(audit: Json, cas?: Json) {
     this.audits.set(audit.id, audit);
-    this.numbers.set(audit.id, this.numbers.size + 1);
     if (cas) this.casViews.set(audit.id, cas);
   }
 
@@ -180,7 +180,6 @@ export class FakeAudits {
         prior: prior ? { auditId: prior.id, revision: prior.revision, reportDigest: prior.report?.digest } : null,
       });
       this.audits.set(id, audit);
-      this.numbers.set(id, this.numbers.size + 1);
       return reply(audit, 201);
     }
     const match = /^\/audits\/([^/]+)(?:\/(.+))?$/.exec(path);
@@ -235,6 +234,11 @@ export class FakeAudits {
         return reply({ ...audit, cancelRequested: true });
       }
       if (action === 'budget') { audit.budget = body; return reply(audit); }
+      // The exported page and Finder's reveal of its file: both exist only for an audit with an export.
+      if (action === 'report.html' || action === 'reveal') {
+        if (!audit.report?.htmlPath) return reply({ error: 'This audit has no exported report.' }, 404);
+        return action === 'reveal' ? route.fulfill({ status: 204 }) : route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Report</title>' });
+      }
       if (action === 'cas' && method === 'GET') {
         const cas = this.casViews.get(id);
         return cas ? reply(cas) : reply({ error: 'No specification yet' }, 409);
@@ -287,12 +291,16 @@ export class FakeAudits {
   // A published row carries its result counts.
   private list() {
     const noResults = { bugs: 0, established: 0, modelResults: 0, gaps: 0 };
-    return [...this.audits.values()]
-      .filter(audit => audit.repo === project.path)
+    const mine = [...this.audits.values()].filter(audit => audit.repo === project.path);
+    for (const audit of [...mine].sort((a, b) => Date.parse(a.created) - Date.parse(b.created))) {
+      if (!this.numbers.has(audit.id)) this.numbers.set(audit.id, ++this.numbered);
+    }
+    return mine
       .map(audit => ({
         id: audit.id, repo: audit.repo, revision: audit.revision, status: audit.status, holdReason: audit.holdReason, holdAction: audit.holdAction,
         model: audit.model, created: audit.created, spentDollars: audit.spentDollars, stoppedByUser: audit.stoppedByUser ?? false,
         ...(audit.status === 'published' ? { counts: audit.counts ?? noResults } : {}),
+        ...(audit.report?.htmlPath ? { htmlPath: audit.report.htmlPath } : {}),
         ...(audit.preparing ? { preparing: audit.preparing } : {}),
         projectId: project.id, number: this.numbers.get(audit.id),
       }));
