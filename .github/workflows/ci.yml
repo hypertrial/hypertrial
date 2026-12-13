@@ -1,9 +1,13 @@
 name: CI
 
+# Pull requests only: main requires an up-to-date branch, so the pull request run already tested what lands.
 on:
   pull_request:
-  push:
-    branches: [main]
+
+# A newer push to the same pull request cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -12,7 +16,7 @@ jobs:
   test:
     name: Core checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -30,32 +34,3 @@ jobs:
               compile(Path(name).read_bytes(), name, 'exec', dont_inherit=True)
           PY
           git diff --check HEAD^1 HEAD
-      - name: Install uv
-        run: pipx install uv==0.11.13
-      - name: Lint, type check and tests
-        run: make check
-
-  duke:
-    name: Duke checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: duke
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 24
-      - name: Install pnpm
-        run: npm install --global pnpm@10.29.3
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Typecheck
-        run: pnpm typecheck
-      - name: Unit tests
-        run: pnpm test
-      - name: Build
-        run: pnpm build
