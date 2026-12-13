@@ -578,7 +578,10 @@ describe('audit routes', () => {
       const served = await s.get(`/api/v1/audits/${auditId}/report.html`);
       expect(served.status).toBe(200);
       expect(served.headers.get('content-type')).toContain('text/html');
+      expect(served.headers.get('content-security-policy')).toContain("default-src 'self'");
+      expect(served.headers.get('x-content-type-options')).toBe('nosniff');
       expect(await served.text()).toBe('<h1>Report</h1>');
+      expect((await s.server.app.request(`/api/v1/audits/${auditId}/report.html`, { headers: { host: HOST } })).status).toBe(401);
       expect((await s.send('POST', `/api/v1/audits/${auditId}/reveal`)).status).toBe(204);
       expect(s.reveal).toHaveBeenCalledWith(page);
 

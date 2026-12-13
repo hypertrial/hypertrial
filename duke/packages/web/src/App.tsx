@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { FolderGit2, Home as HomeIcon, Menu, Plus, Settings as SettingsIcon } from 'lucide-react';
+import { FileText, FolderGit2, Home as HomeIcon, Menu, Plus, Settings as SettingsIcon } from 'lucide-react';
 import type { NeedsList, Project, Settings, SystemStatus } from '@hypertrial/contracts';
 import { bootstrap, getState, listAudits, onAuditEvent, patch, post, request, RequestError } from './api';
 import AuditPage from './AuditPage';
@@ -10,6 +10,7 @@ import AuditSetup from './AuditSetup';
 import { auditStatusText, auditTone, isActiveAudit } from './audit-model';
 import Home from './Home';
 import ProjectPanel, { auditHref, projectHref } from './ProjectPanel';
+import Reports from './Reports';
 import SetupView from './SetupView';
 import { Dialog, Empty, ErrorNotice } from './ui';
 
@@ -68,6 +69,7 @@ export default function App() {
    <div className="sidebar-nav" id="sidebar-nav" data-open={navOpen} onClick={event => { if ((event.target as Element).closest('a')) setNavOpen(false); }}>
     <nav className="main-nav" aria-label="Workspace">
      <NavLink to="/" end><HomeIcon size={17}/> Home{needsItems.length > 0 && <span className="count">{needsItems.length}</span>}</NavLink>
+     <NavLink to="/reports"><FileText size={17}/> Reports</NavLink>
     </nav>
     <div className="side-section">
      <div className="side-label">Projects<button className="icon-button" title="Add Repository" aria-label="Add Repository" onClick={() => setRepoOpen(true)}><Plus size={15}/></button></div>
@@ -91,6 +93,7 @@ export default function App() {
    {state.error && <div className="connection-banner" role="status">Workspace data may be stale. <button className="text-button" onClick={() => void state.refetch()}>Refresh</button></div>}
    <Routes>
     <Route path="/" element={<Home data={data} needs={needs} audits={audits} add={() => setRepoOpen(true)}/>}/>
+    <Route path="/reports" element={<Reports data={data} audits={audits}/>}/>
     <Route path="/projects/:id" element={<ProjectPanel data={data}/>}/>
     <Route path="/projects/:id/audits/new" element={<AuditSetup data={data}/>}/>
     <Route path="/projects/:id/audits/:auditId" element={<AuditPage data={data}/>}/>

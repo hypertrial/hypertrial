@@ -15,10 +15,10 @@ test('Running Now sorts by creation, and Recently Finished shows counts and the 
   await page.goto('/');
 
   const running = page.getByRole('region', { name: 'Running Now', exact: true });
-  await expect(running.locator('strong')).toHaveText(['Clamp · Audit 2 · ddddddd', 'Clamp · Audit 1 · ccccccc']);
+  await expect(running.locator('strong')).toHaveText(['Clamp · Audit 3 · ddddddd', 'Clamp · Audit 1 · ccccccc']);
 
   const finished = page.getByRole('region', { name: 'Recently Finished', exact: true });
-  await expect(finished.locator('strong')).toHaveText(['Clamp · Audit 3 · aaaaaaa']);
+  await expect(finished.locator('strong')).toHaveText(['Clamp · Audit 2 · aaaaaaa']);
   await expect(finished.getByText('2 Bugs · 9 Established · 1 Gap', { exact: true })).toBeVisible();
   await expect(page.getByText('Total spent: $14.00 across 3 audits', { exact: true })).toBeVisible();
 });

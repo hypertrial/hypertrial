@@ -70,7 +70,6 @@
 .audit-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-2)}
 .audit-title a{color:var(--muted);font-weight:600}
 .audit-title a:hover{color:var(--text);text-decoration:underline}
-.audit-header .audit-label{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3)}
 .audit-footer{margin-top:var(--space-6);padding-top:var(--space-4);border-top:1px solid var(--line)}
 .text-link{color:var(--link);font-weight:600}
 .visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}

@@ -39,6 +39,9 @@ export const deleteAudit = (auditId: string) => request<void>(`/audits/${segment
 export const dismissNeed = (needId: string) => post<void>(`/needs/${segment(needId)}/dismissal`);
 export const restoreNeed = (needId: string) => request<void>(`/needs/${segment(needId)}/dismissal`, { method: 'DELETE' });
 export const runAudit = (auditId: string) => post<{ operationId: string }>(`/audits/${segment(auditId)}/run`);
+// The exported report is a link the browser opens in a tab, so it is an href rather than a request. Reveal shows the file in Finder.
+export const reportHtmlHref = (auditId: string) => `/api/v1/audits/${segment(auditId)}/report.html`;
+export const revealAudit = (auditId: string) => post<void>(`/audits/${segment(auditId)}/reveal`);
 export const cancelAudit = (auditId: string) => post<AuditSummary & { cancelRequested: true }>(`/audits/${segment(auditId)}/cancel`);
 export const setAuditBudget = (auditId: string, budget: AuditBudget) => request<AuditSummary>(`/audits/${segment(auditId)}/budget`, { method: 'PUT', body: JSON.stringify(budget) });
 export const getInventory = (auditId: string, offset: number, limit: number) => request<AuditInventory>(`/audits/${segment(auditId)}/inventory?${new URLSearchParams({ offset: String(offset), limit: String(limit) })}`);

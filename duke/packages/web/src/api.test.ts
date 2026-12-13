@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bootstrap, getAudit, getRecord, post, RequestError, runAudit, setLaunchNonce } from './api';
+import { bootstrap, getAudit, getRecord, post, reportHtmlHref, RequestError, revealAudit, runAudit, setLaunchNonce } from './api';
 
 const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
 
@@ -47,10 +47,14 @@ describe('audit routes', () => {
     await getAudit('audit/../x y');
     await getRecord('audit-1', '1'.repeat(64) + '?x');
     await runAudit('a#b');
+    await revealAudit('a#b');
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       '/api/v1/audits/audit%2F..%2Fx%20y',
       `/api/v1/audits/audit-1/records/${'1'.repeat(64)}%3Fx`,
       '/api/v1/audits/a%23b/run',
+      '/api/v1/audits/a%23b/reveal',
     ]);
+    expect(fetchMock.mock.calls[3][1]).toMatchObject({ method: 'POST' });
+    expect(reportHtmlHref('a#b')).toBe('/api/v1/audits/a%23b/report.html');
   });
 });
