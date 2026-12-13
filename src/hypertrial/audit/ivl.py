@@ -458,6 +458,9 @@ def _check_wire(check: Check) -> dict[str, Any]:
     }
 
 
+CONTEXT_ROWS = 40  # context observations shown per run
+
+
 def _step_wire(step: Construct | Call) -> dict[str, Any]:
     """A step as the agents read it: its operation, what it names, and its arguments."""
     if isinstance(step, Construct):
@@ -466,9 +469,16 @@ def _step_wire(step: Construct | Call) -> dict[str, Any]:
 
 
 def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, Any]:
-    """A run as the Generator and the Discriminators read it: the observations of the steps that expect the obligation,
-    each with its step, the outcome the step expected, and what it observed."""
+    """A run as the Generator and the Discriminators read it: every observation in the order it ran, each with its step,
+    the outcome the step expected, and what it observed. tests_obligation marks the steps that expect the obligation; the
+    rest are the context that shows how the trace reached them, such as the construct and the fill before a rejection.
+    The list ends at the last step that expects the obligation and keeps at most CONTEXT_ROWS context rows, the nearest
+    ones, so a long trace cannot fill the prompt."""
     steps = set(expecting_steps(check, ref))
+    last = max((i for i, item in enumerate(run.observations) if item.step in steps), default=-1)
+    shown = run.observations[: last + 1] if last >= 0 else run.observations
+    context = [i for i, item in enumerate(shown) if item.step not in steps]
+    dropped = set(context[: max(0, len(context) - CONTEXT_ROWS)])
     by_id = (
         {step.id: step for step in check.body.steps} if isinstance(check.body, TraceBody) else {}
     )
@@ -485,10 +495,12 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
                 "expected": item.expected.model_dump(mode="json"),
                 "observed": item.observed.model_dump(mode="json"),
                 "matched": item.matched,
+                "tests_obligation": item.step in steps,
             }
-            for item in run.observations
-            if item.step in steps
+            for i, item in enumerate(shown)
+            if i not in dropped
         ],
+        "context_omitted": len(dropped),
         "unattempted": [step for step in run.unattempted if step in steps],
         "proof": run.proof.model_dump(mode="json") if run.proof is not None else None,
     }
@@ -966,11 +978,14 @@ def _exercise_problem(judged: ConfirmOut, known, cited: list[str], ref: str) -> 
     if not judged.exercised:
         return "the observed steps do not exercise the obligation's statement"
     proven = any(validated(known[digest][0]) for digest in cited)
-    testing = {step for digest in cited for step in expecting_steps(known[digest][1], ref)}
-    matched = {
-        item.step for digest in cited for item in known[digest][0].observations if item.matched
+    # Tagged and matched in the same run: a step that only another run tags, or only another run matched, does not count.
+    good = {
+        item.step
+        for digest in cited
+        for item in known[digest][0].observations
+        if item.matched and item.step in expecting_steps(known[digest][1], ref)
     }
-    named_bad = [step for step in judged.steps if step not in testing or step not in matched]
+    named_bad = [step for step in judged.steps if step not in good]
     if named_bad or (not judged.steps and not proven):
         named = ", ".join(named_bad) or "none was named"
         return f"the steps named do not test the obligation as matched steps: {named}"
