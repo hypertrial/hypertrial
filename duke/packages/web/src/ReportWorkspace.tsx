@@ -355,13 +355,33 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                 ))}
                 <dl className="rw-facts">
                   <div>
-                    <dt>Coverage</dt>
-                    <dd>{result.coverage || 'Not recorded'}</dd>
+                    <dt>Proof Coverage</dt>
+                    <dd>{result.formal_coverage || 'Not recorded'}</dd>
                   </div>
                   <div>
-                    <dt>Limits</dt>
-                    <dd>{result.limits || 'None recorded'}</dd>
+                    <dt>Run Coverage</dt>
+                    <dd>{result.concrete_coverage || 'Not recorded'}</dd>
                   </div>
+                  <div>
+                    <dt>Not Covered</dt>
+                    <dd>
+                      {result.limits.length ? (
+                        <ul>
+                          {result.limits.map((limit, i) => (
+                            <li key={i}>{limit}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        'None recorded'
+                      )}
+                    </dd>
+                  </div>
+                  {result.conflicts.length > 0 && (
+                    <div>
+                      <dt>Conflicting Evidence</dt>
+                      <dd>{result.conflicts.length}</dd>
+                    </div>
+                  )}
                   <div>
                     <dt>Evidence</dt>
                     <dd>
@@ -374,6 +394,8 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   auditId={audit.id}
                   digest={digest}
                   runs={runs}
+                  conflicts={result.conflicts}
+                  statement={obligation?.statement}
                   highlightFor={result.fresh && result.result === 'bug' ? result.obligation : undefined}
                 />
                 {pages.hasNextPage && <p>More related records may appear on later pages.</p>}
@@ -396,7 +418,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                     Reproduction: <code>{finding.reproduction}</code>
                   </p>
                 )}
-                <EvidenceView auditId={audit.id} digest={digest} runs={finding.runs} />
+                <EvidenceView auditId={audit.id} digest={digest} runs={finding.runs} statement={obligation?.statement} />
               </>
             )}
             {gap && (

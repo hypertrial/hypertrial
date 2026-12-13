@@ -3,6 +3,7 @@
 import fcntl
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ from .audit.records import (
     Finding,
     Gap,
     Inventory,
+    NativeRun,
     Obligation,
     Report,
     ReportState,
@@ -54,7 +56,15 @@ _ALLOWED = {
     "settings.setApiKey": {"key"},
     "settings.clearApiKey": set(),
     "repo.refs": {"repo"},
-    "audit.create": {"repo", "revision", "scope", "model", "budget", "priorAuditId"},
+    "audit.create": {
+        "repo",
+        "revision",
+        "scope",
+        "model",
+        "budget",
+        "priorAuditId",
+        "nativeCommand",
+    },
     "audit.list": set(),
     "audit.get": {"auditId"},
     "audit.run": {"operationId", "auditId"},
@@ -124,6 +134,13 @@ def _string(params, key, *, maximum=4096):
     if not isinstance(value, str) or not value or len(value) > maximum or "\x00" in value:
         raise ValueError(f"Invalid {key}")
     return value
+
+
+def _native_command(params) -> list[str]:
+    """The target's own test command as an argv. It is split the way a shell splits words, and never run by a shell."""
+    if "nativeCommand" not in params:
+        return []
+    return shlex.split(_string(params, "nativeCommand", maximum=2000))
 
 
 def _path(params, key):
@@ -839,6 +856,7 @@ class Bridge:
                 _model(params),
                 _budget(params),
                 _string(params, "priorAuditId", maximum=64) if "priorAuditId" in params else None,
+                _native_command(params),
             )
         except FileNotFoundError as exc:
             raise BridgeNotFound("Unknown prior audit") from exc
@@ -1036,6 +1054,7 @@ class Bridge:
             "cas": report.cas,
             "fas": report.fas,
             "summary": report.summary,
+            "native": report.native,
             "state": report.state,
             "total": len(entries),
             "offset": offset,
@@ -1119,17 +1138,22 @@ class Bridge:
                 raise TooLarge("A report entry exceeds the frame limit")
             count //= 2
 
-    def _linked_run(self, params):
-        """The run a report links, its check, and the store: a run the report does not link is refused."""
+    def _report_runs(self, params):
+        """The store, the report, and the runs it links for replay: its replay runs and its findings' runs."""
         store = _open_audit(self.state, _audit_id(params))
         report = self._workspace_report(store, _string(params, "digest", maximum=64))
-        run = _string(params, "run", maximum=64)
         linked = {name for row in report.results for name in row.replay}
         for name in report.findings:
             try:
                 linked.update(store.get(name, Finding).runs)
             except (OSError, ValueError):
                 pass
+        return store, report, linked
+
+    def _linked_run(self, params):
+        """The run a report links for replay, its check, and the store. A conflict is not replayed."""
+        store, _, linked = self._report_runs(params)
+        run = _string(params, "run", maximum=64)
         if run not in linked:
             raise BridgeNotFound("Run is not linked from this report")
         try:
@@ -1140,7 +1164,19 @@ class Bridge:
         return store, record, check
 
     def report_evidence(self, params):
-        _, record, check = self._linked_run(params)
+        """A run or native run the report links, either for replay or as a conflict; a conflict is shown, not replayed."""
+        store, report, linked = self._report_runs(params)
+        run = _string(params, "run", maximum=64)
+        conflicts = {name for row in report.results for name in row.conflicts}
+        if run not in linked | conflicts:
+            raise BridgeNotFound("Run is not linked from this report")
+        try:
+            if run == report.native:
+                return {"native": store.get(run, NativeRun).model_dump(mode="json")}
+            record = store.get(run, RunRecord)
+            check = store.get(record.check, Check)
+        except (OSError, ValueError) as exc:
+            raise BridgeNotFound("Evidence is unavailable") from exc
         return {"run": record.model_dump(mode="json"), "check": check.model_dump(mode="json")}
 
     def report_replay(self, params):

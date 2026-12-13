@@ -142,6 +142,12 @@ PROOF_OUTCOMES = {
 }
 
 
+class NativeOutcome(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    ERROR = "error"  # the command did not run to completion; the output names the reason
+
+
 class Verdict(StrEnum):
     SUPPORTS = "supports"
     CONTRADICTS = "contradicts"
@@ -232,6 +238,9 @@ class Audit(Record):
     resume_from: AuditStatus | None = None  # the status a held or interrupted audit continues from
     created: AwareDatetime
     prior: Ident | None = None  # the audit this one re-audits
+    native_command: list[
+        Text
+    ] = []  # the target's own test command as an argv; empty when it is not run
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -284,6 +293,12 @@ class Source(Record):
         if self.lines is not None and not 1 <= self.lines[0] <= self.lines[1]:
             raise ValueError("line range must start at 1 or later and not end before it starts")
         return self
+
+
+class ModelLink(Source):
+    target: Text  # the dotted path of the class the model stands for, as a trace's construct step names it
+    operation: MethodName  # the method the model's transition stands for
+    transitions: Text  # the state changes the model captures, in words
 
 
 class Claim(Record):
@@ -468,9 +483,10 @@ class ProofBody(Record):
     theorem: Ident | None = None  # lean: the approved theorem the solution must prove
     allowed_imports: list[Text] = []  # lean: the modules the solution may import
     permitted_axioms: list[Text] = []  # lean: the axioms the theorem may depend on
-    model_of: list[
-        Source
-    ]  # the code this proof's model stands for; empty makes the result a model result
+    # the premises the proof rests on, in words: z3 the other asserts, lean the theorem's hypotheses
+    assumptions: list[Text] = []
+    # the operations this proof's model stands for; empty makes the result a model result
+    model_of: list[ModelLink]
 
 
 class Controls(Record):
@@ -579,6 +595,15 @@ class RunRecord(Record):
         return self
 
 
+class NativeRun(Record):
+    command: list[Text] = Field(min_length=1)  # the argv the target's own tests ran with
+    revision: ObjectId
+    image: Text
+    outcome: NativeOutcome
+    returncode: int | None  # None when the command did not complete
+    output: str  # the last characters of its combined output, or the reason it could not run; may be empty
+
+
 class Critique(Record):
     agent: Text  # the Discriminator that qualified or reproduced the finding
     verdict: CritiqueVerdict
@@ -651,11 +676,16 @@ class ResultRow(Record):
     cornerstone: bool
     result: ResultKind
     evidence: Evidence
-    coverage: str
-    limits: str
+    formal_coverage: str  # the coverage of the proof checks it replays, or "none"
+    concrete_coverage: str  # the coverage of the trace checks it replays, or "none"
+    # what the result does not cover, one sentence each; empty when nothing is recorded
+    limits: list[Text]
     applicability: Text  # model or implementation
     fresh: bool = False  # the result was produced against the current inputs
     replay: list[Digest] = []  # run digests that replay the result
+    conflicts: list[
+        Digest
+    ] = []  # run and native-run digests that disagree with the result; shown, not routed
 
 
 class Report(Record):
@@ -668,15 +698,22 @@ class Report(Record):
     results: list[ResultRow]
     findings: list[Digest]
     gaps: list[Digest]
+    native: Digest | None = (
+        None  # the target's own test run of this audit, when a command was given
+    )
     state: ReportState
     frozen_digest: Digest | None = None  # the draft this published report freezes
     depends: list[Digest]
 
     @property
     def expected_depends(self) -> list[str]:
-        """The digests this report rests on, in order: CAS, FAS, findings, gaps, replay runs, then the draft."""
+        """The digests this report rests on, in order: CAS, FAS, findings, gaps, replay runs, conflicts, the native run,
+        then the draft."""
         replay = [digest for row in self.results for digest in row.replay]
-        expected = [self.cas, self.fas, *self.findings, *self.gaps, *replay]
+        conflicts = [digest for row in self.results for digest in row.conflicts]
+        expected = [self.cas, self.fas, *self.findings, *self.gaps, *replay, *conflicts]
+        if self.native is not None:
+            expected.append(self.native)
         if self.frozen_digest is not None:
             expected.append(self.frozen_digest)
         return list(dict.fromkeys(expected))

@@ -4,9 +4,9 @@ import { buildReportView, readReplay, replayDiffSteps, replaySteps, replaySummar
 const report: ReportRecord = {
   audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], gaps: [],
   results: [
-    { obligation: 'o1@1', cornerstone: true, result: 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [] },
-    { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', coverage: 'src/model.py', limits: 'model only', applicability: 'model', fresh: false, replay: [] },
-    { obligation: 'o3@1', cornerstone: false, result: 'gap', evidence: 'behavioral', coverage: 'docs', limits: '', applicability: 'implementation', fresh: false, replay: [] },
+    { obligation: 'o1@1', cornerstone: true, result: 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [] },
+    { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['model only'], applicability: 'model', fresh: false, replay: [] },
+    { obligation: 'o3@1', cornerstone: false, result: 'gap', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'docs', limits: [], applicability: 'implementation', fresh: false, replay: [] },
   ],
 };
 const obligations = { 'o1@1': 'Dequeue returns the oldest entry.', 'o2@1': 'The model keeps arrival order.', 'o3@1': 'Docs describe the queue.' };
@@ -26,8 +26,8 @@ describe('buildReportView', () => {
   });
   it('places established results and model results with gaps in their own sections, with their obligation statements', () => {
     const view = buildReportView(report, { obligations, findings: [], gaps: [] });
-    expect(view.established).toEqual([{ obligation: 'o1@1', statement: 'Dequeue returns the oldest entry.', fresh: true, limits: '', replay: [] }]);
-    expect(view.modelGaps).toEqual([{ obligation: 'o2@1', statement: 'The model keeps arrival order.', fresh: false, limits: 'model only', replay: [] }]);
+    expect(view.established).toEqual([{ obligation: 'o1@1', statement: 'Dequeue returns the oldest entry.', fresh: true, limits: [], replay: [] }]);
+    expect(view.modelGaps).toEqual([{ obligation: 'o2@1', statement: 'The model keeps arrival order.', fresh: false, limits: ['model only'], replay: [] }]);
   });
   it('gives each result the run digests that replay it', () => {
     const replayed = { ...report, results: report.results.map(row => row.obligation === 'o1@1' ? { ...row, replay: ['a'.repeat(64)] } : row) };

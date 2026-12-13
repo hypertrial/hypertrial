@@ -87,8 +87,9 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
         cornerstone=False,
         result="gap",
         evidence="behavioral",
-        coverage="",
-        limits="Not checked",
+        formal_coverage="none",
+        concrete_coverage="none",
+        limits=["Not checked"],
         applicability="implementation",
     )
     report = Report(
@@ -153,6 +154,100 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
     }
 
 
+def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(repo, state):
+    from hypertrial.audit.records import (
+        CasVersion,
+        Check,
+        FasVersion,
+        NativeRun,
+        Obligation,
+        Report,
+        ResultRow,
+        RunRecord,
+    )
+    from hypertrial.audit.store import Store
+
+    root, revision = repo
+    bridge, audit_id = audit_at_approval(state, root)
+    store = Store.open(state, audit_id)
+    cas_digest = store.head().cas
+    claim = store.get(cas_digest, CasVersion).claims[0]
+    obligation = store.put(
+        Obligation(
+            id="o1",
+            version=1,
+            statement="Queue order",
+            claim_ids=["c1"],
+            cornerstone=False,
+            evidence="behavioral",
+            depends=[claim],
+        )
+    )
+    fas = store.put(
+        FasVersion(
+            version=1, cas=cas_digest, obligations=[obligation], depends=[cas_digest, obligation]
+        )
+    )
+    example = EXAMPLES["reportEvidence"]
+    check = store.put(Check.model_validate({**example["check"], "depends": [obligation]}))
+    run = {**example["run"], "revision": revision, "check": check, "depends": [check]}
+    conflict = store.put(RunRecord.model_validate(run))
+    unlinked = store.put(RunRecord.model_validate({**run, "image": "python:3.13"}))
+    native = NativeRun(
+        command=["uv", "run", "pytest"],
+        revision=revision,
+        image="python:3.12",
+        outcome="failed",
+        returncode=1,
+        output="1 failed",
+    )
+    native_digest = store.put(native)
+    row = ResultRow(
+        obligation="o1@1",
+        cornerstone=False,
+        result="bug",
+        evidence="behavioral",
+        formal_coverage="none",
+        concrete_coverage="queue",
+        limits=[],
+        applicability="implementation",
+        fresh=True,
+        replay=[],
+        conflicts=[conflict, native_digest],
+    )
+    report = Report(
+        audit=audit_id,
+        revision=revision,
+        scope={"paths": [], "note": ""},
+        cas=cas_digest,
+        fas=fas,
+        summary="One supported bug",
+        results=[row],
+        findings=[],
+        gaps=[],
+        native=native_digest,
+        state="draft",
+        depends=[cas_digest, fas, conflict, native_digest],
+    )
+    digest = store.put(report)
+    params = {"auditId": audit_id, "digest": digest}
+    assert bridge.call("report.evidence", {**params, "run": conflict}) == {
+        "run": run,
+        "check": {**example["check"], "depends": [obligation]},
+    }
+    assert bridge.call("report.evidence", {**params, "run": native_digest}) == {
+        "native": native.model_dump(mode="json")
+    }
+    with pytest.raises(BridgeNotFound):
+        bridge.call("report.evidence", {**params, "run": unlinked})
+    with pytest.raises(BridgeNotFound):
+        bridge.call("report.replay", {**params, "run": native_digest})
+    with pytest.raises(BridgeNotFound):
+        bridge.call(
+            "report.replay", {**params, "run": conflict}
+        )  # shown as a conflict, not replayed
+
+
 def test_replaced_obligation_is_resolved_and_progress_tracks_current_inputs(repo, state):
     from hypertrial.audit.records import CasVersion, FasVersion, Gap, Obligation, Report, ResultRow
     from hypertrial.audit.store import Store
@@ -195,8 +290,9 @@ def test_replaced_obligation_is_resolved_and_progress_tracks_current_inputs(repo
             cornerstone=False,
             result="gap",
             evidence="behavioral",
-            coverage="none",
-            limits="gap",
+            formal_coverage="none",
+            concrete_coverage="none",
+            limits=["gap"],
             applicability="none",
             fresh=fresh,
         )
@@ -276,8 +372,9 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
             cornerstone=False,
             result=result,
             evidence="behavioral",
-            coverage="bounded",
-            limits="limited",
+            formal_coverage="none",
+            concrete_coverage="bounded",
+            limits=["limited"],
             applicability="implementation",
             fresh=fresh,
             replay=list(replay),

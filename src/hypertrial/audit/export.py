@@ -53,6 +53,15 @@ def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = 
         return (
             f"<details><summary>Run {_text(name)}</summary><p>Run record unavailable.</p></details>"
         )
+    if "command" in run:  # a native run: the target's own tests, not a check of the obligation
+        words = {"passed": "passed", "failed": "failed"}.get(
+            str(run.get("outcome")), "could not be run"
+        )
+        return (
+            f"<details><summary>The target's own tests {words}</summary>"
+            f"<p>Run {_text(name)} · command <code>{_text(' '.join(run['command']))}</code></p>"
+            f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre></details>"
+        )
     check_digest = run.get("check")
     check = None
     if isinstance(check_digest, str):
@@ -133,6 +142,7 @@ def page(store: Store, report: Report, digest: str) -> str:
                 for name, item in linked_findings
             )
             finding_html = f"<h4>Findings</h4><ul>{descriptions}</ul>" if descriptions else ""
+            limits = "".join(f"<li>{_text(limit)}</li>" for limit in row.limits)
             reproductions = {item.reproduction for _, item in linked_findings if item.reproduction}
             evidence = "".join(
                 _evidence(store, name, row.obligation, reproduction=name in reproductions)
@@ -140,14 +150,17 @@ def page(store: Store, report: Report, digest: str) -> str:
             )
             if not evidence:
                 evidence = "<p>No linked runs were recorded for this result.</p>"
+            conflicting = "".join(_evidence(store, name, row.obligation) for name in row.conflicts)
+            conflict_html = f"<h4>Conflicting evidence</h4>{conflicting}" if conflicting else ""
             cards.append(
                 f"<article><h3>{_text(row.obligation)}</h3>"
                 f"<p><strong>{_text(row.result)}</strong> · {_text(row.applicability)} · "
                 f"{'current' if row.fresh else 'historical or stale'}</p>"
                 f"<dl><dt>Evidence standard</dt><dd>{_text(row.evidence)}</dd>"
-                f"<dt>Coverage</dt><dd>{_text(row.coverage)}</dd>"
-                f"<dt>Limits</dt><dd>{_text(row.limits)}</dd></dl>"
-                f"{finding_html}<h4>Technical evidence</h4>{evidence}</article>"
+                f"<dt>Proof coverage</dt><dd>{_text(row.formal_coverage)}</dd>"
+                f"<dt>Run coverage</dt><dd>{_text(row.concrete_coverage)}</dd>"
+                f"<dt>Limits</dt><dd><ul>{limits or '<li>none</li>'}</ul></dd></dl>"
+                f"{finding_html}{conflict_html}<h4>Technical evidence</h4>{evidence}</article>"
             )
         return "".join(cards) or "<p>None recorded.</p>"
 

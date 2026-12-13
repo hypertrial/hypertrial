@@ -270,8 +270,9 @@ function Unpaired({ obligation, report }: { obligation: Obligation; report: Load
       {result ? (
         <>
           <p>
-            Outcome: {result.result.replaceAll('_', ' ')} · Coverage: {result.coverage || 'Not recorded'} · Limits:{' '}
-            {result.limits || 'Not recorded'}
+            Outcome: {result.result.replaceAll('_', ' ')} · Proof Coverage: {result.formal_coverage || 'Not recorded'} · Run Coverage:{' '}
+            {result.concrete_coverage || 'Not recorded'} · Limits:{' '}
+            {result.limits.join('; ') || 'Not recorded'}
           </p>
           <EvidenceView
             auditId={report.audit.id}
@@ -307,7 +308,8 @@ function Pair({
   const readInputs = async (report: Loaded, runs: string[]) => {
     const records: ReportEvidence[] = [];
     for (const run of runs) {
-      records.push(await client.fetchQuery(evidenceQuery(report.audit.id, report.pages[0].digest, run)));
+      // Replayed runs are never native runs, so the record is a run.
+      records.push((await client.fetchQuery(evidenceQuery(report.audit.id, report.pages[0].digest, run))) as ReportEvidence);
     }
     return records;
   };
@@ -328,7 +330,7 @@ function Pair({
     staleTime: Infinity,
     retry: false,
   });
-  const limitsDiffer = x && y && (x.coverage !== y.coverage || x.limits !== y.limits || x.applicability !== y.applicability);
+  const limitsDiffer = x && y && (x.formal_coverage !== y.formal_coverage || x.concrete_coverage !== y.concrete_coverage || x.limits !== y.limits || x.applicability !== y.applicability);
   return (
     <article className="rw-pair">
       <h3>
@@ -369,8 +371,9 @@ function Pair({
             <p>Evidence required · {o.evidence}</p>
             {result ? (
               <>
-                <p>Coverage · {result.coverage || 'Not recorded'}</p>
-                <p>Limits · {result.limits || 'Not recorded'}</p>
+                <p>Proof Coverage · {result.formal_coverage || 'Not recorded'}</p>
+                <p>Run Coverage · {result.concrete_coverage || 'Not recorded'}</p>
+                <p>Limits · {result.limits.join('; ') || 'Not recorded'}</p>
                 <p>Applies to · {result.applicability}</p>
                 <EvidenceView auditId={report.audit.id} digest={report.pages[0].digest} runs={runs} />
               </>

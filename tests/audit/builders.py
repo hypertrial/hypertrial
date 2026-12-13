@@ -233,8 +233,9 @@ def result_row(**changes) -> ResultRow:
         "cornerstone": True,
         "result": "bug",
         "evidence": "behavioral",
-        "coverage": "queue",
-        "limits": "one queue",
+        "formal_coverage": "none",
+        "concrete_coverage": "queue",
+        "limits": ["one queue"],
         "applicability": "implementation",
     }
     return ResultRow.model_validate({**fields, **changes})

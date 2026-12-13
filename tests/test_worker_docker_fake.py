@@ -6,6 +6,7 @@ test_runner_container.py.
 
 import hashlib
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from helpers import commit, git
 
 from hypertrial import colima, image, image_templates
 from hypertrial import worker_docker as worker_docker_module
+from hypertrial.runtime import Cancellable
 from hypertrial.worker_docker import DockerWorker
 from hypertrial.worker_docker import runner_unshared as real_runner_unshared
 
@@ -382,3 +384,32 @@ def test_image_build_failure_keeps_the_end_of_the_log(repo, monkeypatch):
     with pytest.raises(ValueError) as failed:
         image.build(repo, rev)
     assert len(str(failed.value)) < 1000 and str(failed.value).endswith("ERROR: uv.lock not found")
+
+
+def test_a_verbose_stream_fails_by_default_and_keeps_its_tail_when_asked():
+    argv = [sys.executable, "-c", "import sys; sys.stdout.write('a' * 3_000_000 + 'END')"]
+    with pytest.raises(RuntimeError, match="exceeded limit"):
+        Cancellable()._execute(argv, timeout=30)
+    output = Cancellable()._execute(argv, timeout=30, tail=True)
+    assert len(output) == 1_000_000 and output.endswith("END")
+
+
+def test_non_utf8_output_fails_by_default_and_is_replaced_when_asked():
+    argv = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok \\xff done')"]
+    with pytest.raises(UnicodeDecodeError):
+        Cancellable()._execute(argv, timeout=30)
+    assert Cancellable()._execute(argv, timeout=30, tail=True) == "ok \ufffd done"
+
+
+def test_the_tail_option_reaches_the_output_read_of_the_container(monkeypatch):
+    seen = {}
+
+    def fake_execute(self, argv, **kwargs):
+        seen.update(kwargs)
+        return ""
+
+    monkeypatch.setattr(worker_docker_module, "docker", lambda context, *args, **_: (0, b"", b""))
+    monkeypatch.setattr(DockerWorker, "_execute", fake_execute)
+    monkeypatch.setattr(worker_docker_module, "container_state", lambda context, name, code: None)
+    DockerWorker(PROFILE)._container(PROFILE, ["true"], b"", timeout_seconds=5, tail=True)
+    assert seen["tail"] is True

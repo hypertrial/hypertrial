@@ -58,7 +58,21 @@ DRAFT = {
     ],
     "coverage": [{"path": QUEUE_FILE, "claimIds": ["c1", "c2", "c3"]}],
 }
-REAL_Z3 = {**Z3, "body": {**Z3["body"], "model_of": [{"path": QUEUE_FILE, "lines": [42, 44]}]}}
+REAL_Z3 = {
+    **Z3,
+    "body": {
+        **Z3["body"],
+        "model_of": [
+            {
+                "path": QUEUE_FILE,
+                "lines": [42, 44],
+                "target": "waiting_queue.queue.WaitingQueue",
+                "operation": "enqueue",
+                "transitions": "entries grow by one per enqueue and never pass the capacity",
+            }
+        ],
+    },
+}
 
 
 def named_where_defined(value, names: dict[str, str]):

@@ -92,11 +92,13 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
   });
   records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: [digest('d')], reproduction: digest('d'), cited: [], critiques: [], depends: [digest('d')] });
   records.set(digest('f'), { ref: 'o2@1', label: 'unattempted', reason: 'No trace reaches this model yet.', depends: [] });
+  // The target's own tests, which passed: a native run that disagrees with a supported bug is shown as a conflict.
+  records.set(digest('n'), { command: ['uv', 'run', 'pytest', 'tests/unit'], revision: head, image: 'python:3.12', outcome: 'passed', returncode: 0, output: '3 passed in 0.12s', depends: [digest('4')] });
   records.set(reportDigest, {
-    audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), summary: bug ? 'One supported bug was found: the second entry comes back last.' : 'No supported bugs were found: each result holds within its coverage.',
+    audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), native: bug ? digest('n') : null, summary: bug ? 'One supported bug was found: the second entry comes back last.' : 'No supported bugs were found: each result holds within its coverage.',
     results: [
-      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')] },
-      { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', coverage: 'src/model.py', limits: 'Model only.', applicability: 'model', fresh: false, replay: [] },
+      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')], conflicts: bug ? [digest('g'), digest('n')] : [] },
+      { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['Model only.'], applicability: 'model', fresh: false, replay: [], conflicts: [] },
     ],
     findings: bug ? [digest('e')] : [], gaps: [digest('f')], state: 'draft', frozen_digest: null,
     depends: [],

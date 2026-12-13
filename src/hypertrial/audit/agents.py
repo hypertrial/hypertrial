@@ -166,11 +166,15 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "others: write List.cons x xs or [x] ++ xs, never x :: xs, and no or, not, iff, exists or subtraction. The solution "
         "repeats those declarations with the proof in place of sorry and may use tactics. Use only the public API of the listed packages, and one "
         "stateful trace may serve several obligations. An obligation whose evidence is proof needs a z3 check or a lean check, "
-        "and a proof also needs a trace that calls into the code. Use lean for a property over every list or sequence of a list "
+        "and a proof also needs a trace that constructs the model's target and calls its operation. Use lean for a property over every list or sequence of a list "
         "model (for example an inductive step about order), and z3 for a bound over integers. A z3 check proves one property it states: a base case or one "
         "inductive step, never a universal claim over every sequence of operations, which needs its base case and its step "
-        "as separate obligations. model_of lists the code the model stands for as {path, "
-        "lines}, where lines is [first, last] or [] for the whole file; it is [] when no code is stood for. Never write code "
+        "as separate obligations. assumptions lists the premises the proof rests on in plain words: for z3 the asserts besides "
+        "the negated property, for lean the theorem's hypotheses. model_of lists the operation the model stands for as {path, "
+        "lines, target, operation, transitions}: lines is [first, last] or [] for the whole file; target is the dotted path of "
+        "the class, as a construct step names it, and it must be exactly the dotted path that the trace's construct step uses, "
+        "since a re-exported path will not tie; operation is the method that the model's transition stands for; transitions "
+        "lists the state changes the model captures, in words. model_of is [] when no code is stood for. Never write code "
         "to be executed.",
     ),
     "checks.qualify": (
@@ -181,8 +185,11 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
         "step is setup and names no obligation, and so is a call step that only prepares the starting conditions: such a step "
         "names no refs, and a call step that names none is not a reason to reject it. Reject a call step tagged to an obligation "
-        'it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states '
-        "the obligation itself. A check that soundly tests some of its tagged obligations is qualified for those: list their refs "
+        'it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean '
+        "statement or the z3 assertion) says what the obligation says. notWeaker is true only when it is not a weaker or "
+        "unrelated property: a proof of n >= 0 implies n + 1 >= 1 does not establish that a queue never exceeds its capacity. "
+        "assumptionsAcceptable is true only when its premises are ones the approved claims allow. A proof is qualified only "
+        "when all three are true. A check that soundly tests some of its tagged obligations is qualified for those: list their refs "
         "in obligations, and say in notes why the others are not tested. Revise only when it tests none of them soundly. A trace "
         "tagged to a proof obligation is a witness for it, and is not a reason to revise. Answer each check qualified, revise with notes, or "
         "gap when the obligation cannot be checked this way. Report fas_issue only for a blocking defect in an obligation: its "

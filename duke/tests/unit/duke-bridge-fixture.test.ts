@@ -73,6 +73,20 @@ describe('shared Hypertrial bridge fixture', () => {
     expect(() => validateBridgeResult('report.replay', replay)).not.toThrow();
     expect(() => validateBridgeResult('report.replay', { ...replay, replayed: null, missing: 'The replay did not finish in 0.05 seconds' })).not.toThrow();
   });
+  it('validates report.evidence as a run or a native run, and rejects a native run with no command', () => {
+    const evidence = valueOf(fixture.examples.reportEvidence) as { run: unknown; check: unknown };
+    expect(() => validateBridgeResult('report.evidence', evidence)).not.toThrow();
+    const native = { command: ['uv', 'run', 'pytest'], revision: 'a'.repeat(40), image: 'python:3.12', outcome: 'failed', returncode: 1, output: '1 failed', depends: ['a'.repeat(64)] };
+    expect(() => validateBridgeResult('report.evidence', { native })).not.toThrow();
+    expect(() => validateBridgeResult('report.evidence', { native: { ...native, command: [] } })).toThrow();
+  });
+  it('validates a proof check with its model links and a proof run with its checker', () => {
+    const link = { path: 'src/queue.py', lines: [1, 2], target: 'Queue', operation: 'enqueue', transitions: 'appends the entry' };
+    const check = { id: 'z1', kind: 'z3', obligations: ['o1@1'], body: { source: '(check-sat)', stated_property: 'Entries keep arrival order.', assumptions: ['One producer'], model_of: [link] } };
+    const run = { check: 'a'.repeat(64), outcome: 'passed', observations: [], unattempted: [], tool: { checker: { engine: 'z3', version: '4.13.4' } }, proof: { status: 'validated', detail: 'proved' } };
+    expect(() => validateBridgeResult('report.evidence', { run, check })).not.toThrow();
+    expect(() => validateBridgeResult('report.evidence', { run, check: { ...check, body: { ...check.body, model_of: [{ ...link, lines: [1] }] } } })).toThrow();
+  });
   it('accepts the empty result of audit.delete', () => {
     expect(validateBridgeResult('audit.delete', null)).toBeNull();
   });

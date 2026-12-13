@@ -17,6 +17,7 @@ from pathlib import Path
 from .. import colima, identity, image, package_digest, proof_checker
 from ..image_templates import Z3, Z3_ARCHIVE_SHA256, Z3_TAG, Z3_VERSION
 from ..runner import docker, inspect_image, local_context
+from ..runtime import redact
 from ..worker_docker import DockerWorker
 from . import trace_harness
 from .records import (
@@ -24,6 +25,7 @@ from .records import (
     CheckKind,
     Construct,
     Controls,
+    NativeOutcome,
     Observation,
     Observed,
     ProofBody,
@@ -39,6 +41,9 @@ HARNESS = Path(__file__).with_name("trace_harness.py")
 TARGET_PYTHON = "/work/.venv/bin/python"
 TRACE_LIMITS = {"cpus": 2, "memory_mib": 3072, "pids": 128, "work_mib": 384, "tmp_mib": 128}
 MAX_TRACE_ARGUMENT = 96 * 1024  # the trace travels as one argv string
+# shortcut: one fixed limit for every target, make it an audit setting when a real suite needs longer
+NATIVE_SECONDS = 300
+NATIVE_OUTPUT = 4000  # characters of a native run's output a record keeps: the end, where a test run reports its result
 MAX_SCRIPT = 64 * 1024
 Z3_OPTIONS = frozenset({":random-seed", ":smt.random-seed", ":timeout"})
 _OUTCOMES = {
@@ -247,7 +252,7 @@ def _cancel_when_operation_cancels(worker: DockerWorker, context, stop: threadin
 
 
 def _run_worker(
-    worker: DockerWorker, repo: Path, revision: str, argv: list[str], timeout: int
+    worker: DockerWorker, repo: Path, revision: str, argv: list[str], timeout: int, **options
 ) -> dict:
     stop = threading.Event()
     watcher = threading.Thread(
@@ -257,7 +262,7 @@ def _run_worker(
     )
     watcher.start()
     try:
-        return worker.run(repo, revision, argv, timeout_seconds=timeout)
+        return worker.run(repo, revision, argv, timeout_seconds=timeout, **options)
     finally:
         stop.set()
         watcher.join()
@@ -296,6 +301,46 @@ def run_trace(repo: Path, revision: str, image: str, check: Check, *, timeout: i
         return {**base, **errored, "tool": _tool(source, image, None)}
     interpreter = fields.pop("interpreter")
     return {**base, **fields, "tool": _tool(source, image, interpreter)}
+
+
+def _native_output(stdout: str, stderr: str) -> str:
+    """The redacted output a native record keeps, within NATIVE_OUTPUT: the end of each stream when both have text, so
+    the test summary on stdout is not pushed out by stderr, else the end of the one that has text."""
+    out, err = redact(stdout), redact(stderr)
+    if out and err:
+        half = (NATIVE_OUTPUT - 1) // 2  # one character is the newline between the two
+        return f"{out[-half:]}\n{err[-half:]}"
+    return (out or err)[-NATIVE_OUTPUT:]
+
+
+def run_native(repo: Path, revision: str, image: str, command: list[str], *, timeout: int) -> dict:
+    """Run the target's own test command, an argv, in the image against the pinned commit; return the NativeRun fields
+    that describe the run (not command or depends). A command that finishes is passed or failed by its exit code; one
+    that cannot run to completion is an error with its reason."""
+    proof_checker.checkpoint()
+    worker = DockerWorker(
+        {"runner": "docker", "context": colima.CONTEXT, "image_id": image, "limits": TRACE_LIMITS}
+    )
+    result = _run_worker(worker, repo, revision, command, timeout, tail=True)
+    proof_checker.checkpoint()  # a cancel that arrived during the run discards its result
+    if result["status"] in ("succeeded", "failed"):
+        code = result["returncode"]
+        outcome = NativeOutcome.PASSED if code == 0 else NativeOutcome.FAILED
+        return {
+            "revision": revision,
+            "image": image,
+            "outcome": outcome,
+            "returncode": code,
+            "output": _native_output(result["stdout"], result["stderr"]),
+        }
+    reason = result.get("reason") or "the command did not complete"
+    return {
+        "revision": revision,
+        "image": image,
+        "outcome": NativeOutcome.ERROR,
+        "returncode": None,
+        "output": redact(reason)[:NATIVE_OUTPUT],
+    }
 
 
 def controls_ok(body: TraceBody, controls: Controls, refs: list[str]) -> tuple[bool, list[str]]:

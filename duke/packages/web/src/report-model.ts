@@ -7,8 +7,9 @@ export interface ResultRecord {
   cornerstone: boolean;
   result: 'established' | 'bug' | 'model_result_with_gap' | 'gap';
   evidence: string;
-  coverage: string;
-  limits: string;
+  formal_coverage: string;
+  concrete_coverage: string;
+  limits: string[];
   applicability: string;
   fresh: boolean;
   replay: string[];
@@ -52,7 +53,7 @@ export interface RunRecord {
   proof: { status: ProofStatus; detail: string } | null;
 }
 
-export interface ResultLine { obligation: string; statement: string; fresh: boolean; limits: string; replay: string[] }
+export interface ResultLine { obligation: string; statement: string; fresh: boolean; limits: string[]; replay: string[] }
 export interface BugLine { id: string; obligation: string; finding: string; runs: string[] }
 export interface GapLine { digest: string; ref: string; label: GapRecord['label']; reason: string; outOfDate: boolean }
 export interface ReportView {

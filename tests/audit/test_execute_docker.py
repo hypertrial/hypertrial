@@ -2,13 +2,14 @@
 temporary repository shaped like waiting-queue and against the real target, z3 and Lean. Run by scripts/verify-docker."""
 
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from hypertrial import image
 from hypertrial.audit import execute
-from hypertrial.audit.records import Check, RunOutcome, TraceBody
+from hypertrial.audit.records import Check, NativeOutcome, RunOutcome, TraceBody
 
 pytestmark = pytest.mark.docker
 
@@ -484,3 +485,49 @@ def test_a_package_named_like_a_standard_library_module_is_not_traced_in_docker(
     assert fields["outcome"] is RunOutcome.ERROR
     assert fields["observations"] == [] and fields["unattempted"] == ["mk"]
     assert "not the package in the target's source tree" in fields["limits"][0]
+
+
+def _native(queue_repo, queue_image, code: str | None, *, argv=None, timeout=120) -> dict:
+    revision = image.resolve_revision(queue_repo, "HEAD")
+    command = argv if argv is not None else [execute.TARGET_PYTHON, "-c", code]
+    return execute.run_native(queue_repo, revision, queue_image, command, timeout=timeout)
+
+
+def test_a_native_command_that_exits_zero_is_passed_with_its_output_in_docker(
+    queue_repo, queue_image
+):
+    fields = _native(queue_repo, queue_image, "print('2 passed')")
+    assert fields["outcome"] is NativeOutcome.PASSED
+    assert fields["returncode"] == 0
+    assert "2 passed" in fields["output"]
+
+
+def test_a_native_command_that_exits_three_is_failed_in_docker(queue_repo, queue_image):
+    fields = _native(queue_repo, queue_image, "import sys; sys.exit(3)")
+    assert fields["outcome"] is NativeOutcome.FAILED
+    assert fields["returncode"] == 3
+
+
+def test_a_native_command_missing_from_the_image_is_not_passed_in_docker(queue_repo, queue_image):
+    fields = _native(queue_repo, queue_image, None, argv=["hypertrial-no-such-command"])
+    assert fields["outcome"] is not NativeOutcome.PASSED
+    assert fields["output"]
+
+
+def test_a_native_command_past_its_timeout_is_an_error_that_returns_in_docker(
+    queue_repo, queue_image
+):
+    started = time.monotonic()
+    fields = _native(queue_repo, queue_image, "import time; time.sleep(30)", timeout=2)
+    # The worker allows its 15 second process margin on top of the timeout.
+    assert time.monotonic() - started < 25
+    assert fields["outcome"] is NativeOutcome.ERROR
+    assert fields["returncode"] is None
+
+
+def test_a_native_command_with_more_than_a_megabyte_of_output_passes_in_docker(
+    queue_repo, queue_image
+):
+    fields = _native(queue_repo, queue_image, "import sys; sys.stdout.write('x' * 1_500_000)")
+    assert fields["outcome"] is NativeOutcome.PASSED
+    assert len(fields["output"]) <= execute.NATIVE_OUTPUT

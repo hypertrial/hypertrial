@@ -8,8 +8,9 @@ an established result. Publishing, review and export are not here.
 from collections import Counter
 from typing import TYPE_CHECKING
 
-from .ledger import Ledger, passes, ref_of, unmatched, validated
+from .ledger import Ledger, cut_step, passes, ref_of, unmatched, validated
 from .records import (
+    Call,
     CasVersion,
     Check,
     CheckKind,
@@ -22,8 +23,12 @@ from .records import (
     Gap,
     GapLabel,
     Handoff,
+    ModelLink,
+    NativeOutcome,
+    NativeRun,
     Obligation,
     ProofBody,
+    ProofStatus,
     Report,
     ReportState,
     ResultKind,
@@ -37,6 +42,7 @@ if TYPE_CHECKING:
     from .engine import Context
 
 REPLACED = "the CAS amendment replaced this obligation, so its finding is stale"
+UNEXERCISED = "the modelled operation was not exercised in the target: no passing trace calls it on the class the model names"
 
 
 def _gap_digests(ctx: "Context") -> list[str]:
@@ -117,8 +123,7 @@ def _noted(
     gaps.append(
         ctx.put(Gap(ref=row.obligation, label=GapLabel.INCONCLUSIVE, reason=note, depends=[digest]))
     )
-    limits = note if row.limits == "none" else f"{row.limits}; {note}"
-    return row.model_copy(update={"fresh": False, "limits": limits})
+    return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
 
 
 def build_draft(ctx: "Context") -> Report:
@@ -126,7 +131,7 @@ def build_draft(ctx: "Context") -> Report:
 
     A result is a corroborated contradiction (a bug) or corroborated support, and only a trace contradiction is a bug. A
     refuted proof is a model result. Support on an obligation whose evidence is proof needs a validated proof, and it is
-    established only when a passing trace reaches the code the proof's model stands for.
+    established only when a passing trace exercises the operation the proof's model stands for.
     """
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
@@ -134,6 +139,7 @@ def build_draft(ctx: "Context") -> Report:
     fas = ctx.get(head.fas, FasVersion)
     ledger = Ledger(ctx)
     stale = ctx.stale()
+    native = ledger.native()
     rows: list[ResultRow] = []
     findings: list[str] = []
     rejected = 0
@@ -175,9 +181,9 @@ def build_draft(ctx: "Context") -> Report:
         proofs = [run for run in replay if runs[run][1].kind is not CheckKind.TRACE]
         proven = any(validated(runs[run][0]) for run in proofs)
         if not chosen or (obligation.evidence is Evidence.PROOF and not proven and not bugs):
-            reason = "; ".join(ctx.get(name, Gap).reason for name in obligation_gaps) or (
+            reasons = [ctx.get(name, Gap).reason for name in obligation_gaps] or [
                 f"{ref} needs a validated proof, and its runs show none"
-            )
+            ]
             rows.append(
                 _noted(
                     ctx,
@@ -190,14 +196,16 @@ def build_draft(ctx: "Context") -> Report:
                         cornerstone=obligation.cornerstone,
                         result=ResultKind.GAP,
                         evidence=obligation.evidence,
-                        coverage="none",
-                        limits=reason,
+                        formal_coverage="none",
+                        concrete_coverage="none",
+                        limits=reasons,
                         applicability="none",
                         fresh=digest not in stale,
                     ),
                 )
             )
             continue
+        unexercised = False  # a proof names its model's operation and no trace exercises it
         if bugs:
             # A bug is a trace whose observation did not match and was reproduced; a refuted proof alone is a model result.
             trace_bug = any(
@@ -207,14 +215,12 @@ def build_draft(ctx: "Context") -> Report:
             )
             kind = ResultKind.BUG if trace_bug else ResultKind.MODEL_RESULT_WITH_GAP
         else:
-            tie = _tying(runs, ref, replay, stale)
-            if tie is not None and tie not in replay:
-                replay.append(tie)
-            kind = (
-                ResultKind.ESTABLISHED
-                if tie is not None or not proofs
-                else ResultKind.MODEL_RESULT_WITH_GAP
-            )
+            ties, loose = _tying(runs, ref, replay, stale)
+            tied = not loose and all(_links(runs[run][1]) for run in proofs)
+            if tied:
+                replay.extend(digest for digest in ties if digest not in replay)
+            kind = ResultKind.ESTABLISHED if tied else ResultKind.MODEL_RESULT_WITH_GAP
+            unexercised = bool(loose)
         applicability = "model" if kind is ResultKind.MODEL_RESULT_WITH_GAP else "implementation"
         inputs = {
             digest,
@@ -235,7 +241,14 @@ def build_draft(ctx: "Context") -> Report:
                 )
             )
             gaps.append(stale_gap)
-        limits = "; ".join(dict.fromkeys(limit for run in replay for limit in runs[run][0].limits))
+        run_limits = [limit for run in replay for limit in runs[run][0].limits]
+        assumed = [
+            f"holds only under its assumptions: {'; '.join(check.body.assumptions)}"
+            for check in {runs[run][0].check: runs[run][1] for run in proofs}.values()
+            if isinstance(check.body, ProofBody) and check.body.assumptions
+        ]
+        unexercised_limits: list[str] = [UNEXERCISED] if unexercised else []
+        limits = list(dict.fromkeys([*run_limits, *assumed, *unexercised_limits]))
         rows.append(
             _noted(
                 ctx,
@@ -248,11 +261,10 @@ def build_draft(ctx: "Context") -> Report:
                     cornerstone=obligation.cornerstone,
                     result=kind,
                     evidence=obligation.evidence,
-                    coverage="; ".join(
-                        sorted({runs[run][1].coverage for run in replay if runs[run][1].coverage})
-                    )
-                    or "not stated",
-                    limits=limits or "none",
+                    formal_coverage=_coverage(runs, replay, trace=False),
+                    concrete_coverage=_coverage(runs, replay, trace=True),
+                    conflicts=_conflicts(runs, ref, kind, replay, stale, native),
+                    limits=limits,
                     applicability="none" if kind is ResultKind.GAP else applicability,
                     fresh=fresh,
                     replay=[] if kind is ResultKind.GAP else replay,
@@ -272,8 +284,9 @@ def build_draft(ctx: "Context") -> Report:
                 cornerstone=obligation.cornerstone,
                 result=ResultKind.GAP,
                 evidence=obligation.evidence,
-                coverage="none",
-                limits=REPLACED,
+                formal_coverage="none",
+                concrete_coverage="none",
+                limits=[REPLACED],
                 applicability="none",
                 fresh=False,
             )
@@ -300,7 +313,23 @@ def build_draft(ctx: "Context") -> Report:
             "No supported bugs: no obligation has a corroborated mismatch against the approved specification. "
             f"{tally}"
         )
-    depends = list(dict.fromkeys([head.approved_cas, head.fas, *findings, *gaps, *replay_all]))
+    conflicts_all = [digest for row in rows for digest in row.conflicts]
+    native_digests: list[str] = [] if native is None else [native[0]]
+    depends = list(
+        dict.fromkeys(
+            [
+                head.approved_cas,
+                head.fas,
+                *findings,
+                *gaps,
+                *replay_all,
+                *conflicts_all,
+                *native_digests,
+            ]
+        )
+    )
+    if native is not None:
+        summary = f"{summary} {_native_sentence(native[1])}"
     draft = Report(
         audit=ctx.audit.id,
         revision=ctx.audit.revision,
@@ -311,6 +340,7 @@ def build_draft(ctx: "Context") -> Report:
         results=rows,
         findings=findings,
         gaps=gaps,
+        native=native[0] if native else None,
         state=ReportState.DRAFT,
         depends=depends,
     )
@@ -318,39 +348,105 @@ def build_draft(ctx: "Context") -> Report:
     return draft
 
 
-def _module(path: str) -> str:
-    """The dotted module a source path names: src/<pkg>/mod.py is pkg.mod, and a package's __init__.py is the package."""
-    name = path[4:] if path.startswith("src/") else path
-    return name.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+def _native_sentence(run: NativeRun) -> str:
+    """The plain sentence the summary gives the target's own tests."""
+    if run.outcome is NativeOutcome.PASSED:
+        return "The target's own tests passed."
+    if run.outcome is NativeOutcome.FAILED:
+        return "The target's own tests failed."
+    reason = " ".join(run.output.split()).rstrip(".") or "the command did not complete"
+    return f"The target's own tests could not be run: {reason}."
 
 
-def _reaches(body: TraceBody, modules: set[str]) -> bool:
-    """Whether a trace constructs an object from a module of the set: the class's own module, not a package above it."""
-    return any(
-        isinstance(step, Construct) and step.target.rpartition(".")[0] in modules
-        for step in body.steps
-    )
+def _conflicts(
+    runs: dict[str, tuple[RunRecord, Check]],
+    ref: str,
+    kind: ResultKind,
+    replay: list[str],
+    stale: frozenset[str],
+    native: tuple[str, NativeRun] | None,
+) -> list[str]:
+    """The fresh evidence that disagrees with a result, kept with it and not routed. For a supported bug, the runs that pass
+    the obligation and a passing native run. For an established or model result, the runs that mismatch it without being
+    corroborated and the refuted proofs, outside its replay. A gap disagrees with nothing it shows."""
+    fresh = {digest: item for digest, item in runs.items() if digest not in stale}
+    if kind is ResultKind.BUG:
+        found = [
+            digest
+            for digest, (run, check) in fresh.items()
+            if digest not in replay and passes(run, check, ref)
+        ]
+        if (
+            native is not None
+            and native[0] not in stale
+            and native[1].outcome is NativeOutcome.PASSED
+        ):
+            found.append(native[0])
+    elif kind in (ResultKind.ESTABLISHED, ResultKind.MODEL_RESULT_WITH_GAP):
+        found = [
+            digest
+            for digest, (run, check) in fresh.items()
+            if digest not in replay
+            and (
+                bool(unmatched(run, check, ref))
+                or (run.proof is not None and run.proof.status is ProofStatus.REFUTED)
+            )
+        ]
+    else:
+        found = []
+    return list(dict.fromkeys(found))
+
+
+def _links(check: Check) -> list[ModelLink]:
+    return check.body.model_of if isinstance(check.body, ProofBody) else []
+
+
+def _coverage(runs: dict[str, tuple[RunRecord, Check]], replay: list[str], *, trace: bool) -> str:
+    """The coverage of the replayed trace checks (trace) or proof checks, sorted and joined; none when there is no such check."""
+    checks = [runs[run][1] for run in replay if (runs[run][1].kind is CheckKind.TRACE) is trace]
+    if not checks:
+        return "none"
+    return "; ".join(sorted({check.coverage for check in checks if check.coverage})) or "not stated"
+
+
+def _exercises(body: TraceBody, cut: str | None, link: ModelLink) -> bool:
+    """Whether a trace calls the link's operation on an object its construct step built as the link's target, in a step
+    before the cut. Constructing the object alone exercises nothing, and a call on another object of another class does not."""
+    built: dict[str, str] = {}  # construct step ID -> the class it built
+    for step in body.steps:
+        if step.id == cut:
+            return False
+        if isinstance(step, Construct):
+            built[step.id] = step.target
+        elif (
+            isinstance(step, Call)
+            and built.get(step.receiver) == link.target
+            and step.method == link.operation
+        ):
+            return True
+    return False
 
 
 def _tying(
     runs: dict[str, tuple[RunRecord, Check]], ref: str, replay: list[str], stale: frozenset[str]
-) -> str | None:
-    """The obligation's passing trace that calls into the code the replayed proofs' models stand for, or None. A proof
-    names its model's code in model_of; a trace reaches it when it constructs an object from that module."""
-    modules: set[str] = set()
+) -> tuple[list[str], list[ModelLink]]:
+    """The passing traces that exercise the replayed proofs' model links, and the links no trace exercises. A link is
+    exercised by a non-stale trace that passes the obligation; different links may be exercised by different traces."""
+    traces = [
+        (digest, check.body, cut_step(run, check))
+        for digest, (run, check) in runs.items()
+        if digest not in stale  # a stale trace ties nothing: the proof is then a model result
+        and check.kind is CheckKind.TRACE
+        and isinstance(check.body, TraceBody)
+        and passes(run, check, ref)
+    ]
+    ties: list[str] = []
+    loose: list[ModelLink] = []
     for run in replay:
-        body = runs[run][1].body
-        if isinstance(body, ProofBody):
-            modules.update(_module(source.path) for source in body.model_of)
-    if not modules:
-        return None
-    for digest, (run, check) in runs.items():
-        if (
-            digest not in stale  # a stale trace ties nothing: the proof is then a model result
-            and check.kind is CheckKind.TRACE
-            and isinstance(check.body, TraceBody)
-            and _reaches(check.body, modules)
-            and passes(run, check, ref)
-        ):
-            return digest
-    return None
+        for link in _links(runs[run][1]):
+            digest = next((name for name, body, cut in traces if _exercises(body, cut, link)), None)
+            if digest is None:
+                loose.append(link)
+            elif digest not in ties:
+                ties.append(digest)
+    return ties, loose

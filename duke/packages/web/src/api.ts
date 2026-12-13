@@ -1,4 +1,4 @@
-import type { AuditProgress, CasHistory, ReportPage, ReportEvidence, ReportReplay, ReviewProgress, SourceExcerpt, AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditListItem, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, Project, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
+import type { AuditProgress, CasHistory, NativeEvidence, ReportPage, ReportEvidence, ReportReplay, ReviewProgress, SourceExcerpt, AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditListItem, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, Project, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
 let csrf = '';
 let pendingNonce: string | null = null;
 // The launch nonce is single use: it is posted once and then dropped.
@@ -72,7 +72,7 @@ export async function getReportPage(id: string, digest: string, offset = 0) {
   return page;
 }
 export const getEvidence = (id: string, digest: string, run: string) =>
-  request<ReportEvidence>(`/audits/${segment(id)}/evidence?${new URLSearchParams({ digest, run })}`);
+  request<ReportEvidence | NativeEvidence>(`/audits/${segment(id)}/evidence?${new URLSearchParams({ digest, run })}`);
 // A replay re-runs a recorded check on the pinned revision. It is a POST because it runs work, and it stores nothing.
 export const replayEvidence = (id: string, digest: string, run: string) => post<ReportReplay>(`/audits/${segment(id)}/replay`, { digest, run });
 export const getSourceExcerpt = (id: string, digest: string, path: string, first: number, last: number) =>

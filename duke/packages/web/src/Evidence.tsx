@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import type { ReportEvidence } from '@hypertrial/contracts';
+import type { NativeEvidence, ReportEvidence } from '@hypertrial/contracts';
 import { getEvidence, replayEvidence } from './api';
 import { proofLabels, replayDiffSteps, replaySteps, replaySummary, type ReplayStep } from './report-model';
-import { evidenceFields, operationLabel } from './report-workspace-model';
+import { checkerText, evidenceFields, nativeOutcomeLabel, operationLabel } from './report-workspace-model';
 import { ErrorNotice } from './ui';
 
 export const evidenceQuery = (auditId: string, digest: string, run: string) => ({
@@ -17,31 +17,49 @@ interface EvidenceProps {
   auditId: string;
   digest: string;
   runs: string[];
+  // Runs, and the native run, that disagree with the result. Each opens like a run and is marked as a conflict.
+  conflicts?: string[];
+  // The obligation's statement, shown beside a proof's checked statement so a weaker theorem is visible.
+  statement?: string;
   highlightFor?: string;
 }
-export function EvidenceView({ auditId, digest, runs, highlightFor }: EvidenceProps) {
-  if (!runs.length) return <p>No evidence runs are recorded.</p>;
+export function EvidenceView({ auditId, digest, runs, conflicts = [], statement, highlightFor }: EvidenceProps) {
+  const replayed = [...new Set(runs)];
+  const conflicting = [...new Set(conflicts)].filter((run) => !replayed.includes(run));
+  if (!replayed.length && !conflicting.length) return <p>No evidence runs are recorded.</p>;
   return (
     <>
-      {[...new Set(runs)].map((run, i) => (
+      {replayed.map((run, i) => (
         <EvidenceRun
           key={`${digest}:${run}`}
           auditId={auditId}
           digest={digest}
           run={run}
+          statement={statement}
           highlightFor={i === 0 ? highlightFor : undefined}
         />
+      ))}
+      {conflicting.map((run) => (
+        <EvidenceRun key={`conflict:${digest}:${run}`} auditId={auditId} digest={digest} run={run} statement={statement} conflicting />
       ))}
     </>
   );
 }
 
-function EvidenceRun({ auditId, digest, run, highlightFor }: Omit<EvidenceProps, 'runs'> & { run: string }) {
+function EvidenceRun({
+  auditId,
+  digest,
+  run,
+  statement,
+  conflicting = false,
+  highlightFor,
+}: Omit<EvidenceProps, 'runs' | 'conflicts'> & { run: string; conflicting?: boolean }) {
   const [open, setOpen] = useState(false);
   const query = useQuery({ ...evidenceQuery(auditId, digest, run), enabled: open || !!highlightFor });
   const evidence = query.data;
-  const steps = evidence?.check.kind === 'trace' ? replaySteps(evidence.check, evidence.run) : [];
+  const steps = evidence && 'run' in evidence && evidence.check.kind === 'trace' ? replaySteps(evidence.check, evidence.run) : [];
   const mismatch = highlightFor && steps.find((step) => step.matched === false && step.obligations.includes(highlightFor));
+  const outcome = evidence && ('native' in evidence ? nativeOutcomeLabel(evidence.native.outcome) : evidence.run.outcome);
   return (
     <div className="rw-evidence">
       {mismatch && (
@@ -55,7 +73,8 @@ function EvidenceRun({ auditId, digest, run, highlightFor }: Omit<EvidenceProps,
           {open ? 'Hide Evidence' : 'Show Evidence'}
         </button>
         <code title={run}>Run {run.slice(0, 10)}</code>
-        {evidence && <span>{evidence.run.outcome}</span>}
+        {conflicting && <span className="rw-conflict">Conflicts With This Result</span>}
+        {outcome && <span>{outcome}</span>}
       </div>
       {query.isFetching && <p role="status">Loading evidence…</p>}
       {query.error && (
@@ -66,7 +85,18 @@ function EvidenceRun({ auditId, digest, run, highlightFor }: Omit<EvidenceProps,
           </button>
         </>
       )}
-      {open && evidence && <EvidenceDetails auditId={auditId} digest={digest} evidence={evidence} steps={steps} runDigest={run} />}
+      {open && evidence && 'native' in evidence && <NativeDetails native={evidence.native} />}
+      {open && evidence && 'run' in evidence && (
+        <EvidenceDetails
+          auditId={auditId}
+          digest={digest}
+          evidence={evidence}
+          steps={steps}
+          runDigest={run}
+          statement={statement}
+          replayable={!conflicting}
+        />
+      )}
     </div>
   );
 }
@@ -96,18 +126,39 @@ function Outcomes({ step, replayed }: { step: ReplayStep; replayed?: string | nu
 const proofText = (proof: { status: keyof typeof proofLabels } | null | undefined) =>
   proof ? proofLabels[proof.status] : 'Proof result unavailable';
 
+// The target's own tests are not a trace or proof: no check, no replay, only the outcome, the command and its output.
+function NativeDetails({ native }: { native: NativeEvidence['native'] }) {
+  return (
+    <section className="rw-record">
+      <h4>Target's Own Tests</h4>
+      <p>{nativeOutcomeLabel(native.outcome)}</p>
+      <p>
+        <code>{native.command.join(' ')}</code>
+      </p>
+      <details>
+        <summary>Recorded Output</summary>
+        <pre>{native.output || 'No output recorded.'}</pre>
+      </details>
+    </section>
+  );
+}
+
 function EvidenceDetails({
   auditId,
   digest,
   evidence,
   steps,
   runDigest,
+  statement,
+  replayable,
 }: {
   auditId: string;
   digest: string;
   evidence: ReportEvidence;
   steps: ReplayStep[];
   runDigest: string;
+  statement?: string;
+  replayable: boolean;
 }) {
   const { check, run } = evidence;
   const fields = evidenceFields(evidence);
@@ -117,17 +168,19 @@ function EvidenceDetails({
   const compared = check.kind === 'trace' && result?.replayed ? replayDiffSteps(check, run, result.replayed, result.differences) : undefined;
   return (
     <section className="rw-record">
-      <div className="section-actions">
-        <button
-          className="button secondary"
-          aria-label={`Replay Run ${runDigest.slice(0, 10)}`}
-          disabled={replay.isPending}
-          onClick={() => replay.mutate()}
-        >
-          Replay
-        </button>
-        <span aria-live="polite">{replay.isPending && 'Replaying…'}</span>
-      </div>
+      {replayable && (
+        <div className="section-actions">
+          <button
+            className="button secondary"
+            aria-label={`Replay Run ${runDigest.slice(0, 10)}`}
+            disabled={replay.isPending}
+            onClick={() => replay.mutate()}
+          >
+            Replay
+          </button>
+          <span aria-live="polite">{replay.isPending && 'Replaying…'}</span>
+        </div>
+      )}
       <ErrorNotice error={replay.error} />
       {result?.replayed && <p role="status">{replaySummary(result.differences.length)}</p>}
       {result && !result.replayed && (
@@ -170,6 +223,12 @@ function EvidenceDetails({
       ) : (
         <>
           <h4>{check.kind === 'lean' ? 'Lean Proof' : 'Z3 Proof'}</h4>
+          {statement && (
+            <>
+              <strong>Obligation</strong>
+              <p>{statement}</p>
+            </>
+          )}
           {result?.replayed ? (
             <>
               <p>Recorded · {proofText(run.proof)}</p>
@@ -185,6 +244,40 @@ function EvidenceDetails({
               <pre>{fields.counterexample}</pre>
             </>
           )}
+          <strong>Checked Statement</strong>
+          <pre>{check.body.stated_property}</pre>
+          {check.kind === 'lean' && check.body.theorem && (
+            <p>
+              Theorem <code>{check.body.theorem}</code>
+            </p>
+          )}
+          <strong>Assumptions</strong>
+          {check.body.assumptions.length ? (
+            <ul>
+              {check.body.assumptions.map((assumption, i) => (
+                <li key={i}>{assumption}</li>
+              ))}
+            </ul>
+          ) : (
+            <p>None stated</p>
+          )}
+          <strong>Model Links</strong>
+          {check.body.model_of.length ? (
+            <ul>
+              {check.body.model_of.map((link, i) => (
+                <li key={i}>
+                  <code>
+                    {link.target}.{link.operation}
+                  </code>{' '}
+                  · <code>{`${link.path}${link.lines ? `:${link.lines.join('–')}` : ''}`}</code> · {link.transitions}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No model link</p>
+          )}
+          <strong>Checker</strong>
+          <p>{checkerText(run.tool.checker)}</p>
           <details>
             <summary>Proof Body</summary>
             <pre>{JSON.stringify(check.body, null, 2)}</pre>

@@ -5,6 +5,7 @@ real agent would read them. The fake runner synthesises each trace's observation
 to replay with the defects a test seeds into it, using the same comparison the harness uses."""
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ from builders import fas as make_fas
 from builders import run as make_run
 from helpers import commit, git
 
-from hypertrial.audit import engine, human, ivl, trace_harness
+from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
 from hypertrial.audit.ledger import Ledger, passes, starting_failure, unmatched
@@ -33,6 +34,8 @@ from hypertrial.audit.records import (
     GapLabel,
     HoldAction,
     InventoryKind,
+    NativeOutcome,
+    NativeRun,
     Obligation,
     Observed,
     ProofBody,
@@ -245,6 +248,14 @@ BACKLOG_CHECK = _trace(
 )
 TIE_STEPS = [_construct("mk"), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
 TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", [{"e": REJECTED}])
+# The operation the bound's model stands for: a trace ties it only by calling enqueue on the class it names.
+MODEL = {
+    "path": QUEUE_PATH,
+    "lines": [6, 8],
+    "target": "waiting_queue.WaitingQueue",
+    "operation": "enqueue",
+    "transitions": "entries grow by one per enqueue and never pass the capacity",
+}
 Z3 = {
     "id": "bound-z3",
     "kind": "z3",
@@ -253,7 +264,8 @@ Z3 = {
     "body": {
         "source": "(declare-const n Int)\n(assert (>= n 0))\n(assert (! (not (>= (+ n 1) 1)) :named negated_property))\n(check-sat)\n",
         "stated_property": "a count plus one is at least the count",
-        "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+        "assumptions": ["the count is never negative"],
+        "model_of": [MODEL],
     },
 }
 
@@ -269,11 +281,14 @@ def worked_round(tie=True):
     return proposal(WORKED, BACKLOG_CHECK, Z3, *([TIE] if tie else []))
 
 
-def qualify_all(verdict="qualified", notes=""):
+CONFIRMED = {"statesObligation": True, "notWeaker": True, "assumptionsAcceptable": True}
+
+
+def qualify_all(verdict="qualified", notes="", **answers):
     def answer(material):
         return {
             "verdicts": [
-                {"id": check["id"], "verdict": verdict, "notes": notes}
+                {"id": check["id"], "verdict": verdict, "notes": notes, **CONFIRMED, **answers}
                 for check in material["artifact"]["checks"]
             ],
             "issues": [],
@@ -452,8 +467,13 @@ class FakeRunner:
         z3="validated",
         errors=(),
         errors_once=(),
+        native=(NativeOutcome.PASSED, 0, "2 passed"),
+        clean=(),
     ):
         self.defects = dict(defects or {})
+        self.native = native
+        self.clean = set(clean)  # checks that run without the seeded defects
+        self.native_runs: list[list[str]] = []
         self.stops = dict(stops or {})
         self.errors = set(errors)
         self.errors_once = set(errors_once)
@@ -481,7 +501,7 @@ class FakeRunner:
         return True
 
     def run_trace(self, repo, revision, image, check, *, timeout):
-        defects = {} if self.flaky and self.trace_runs else self.defects
+        defects = {} if check.id in self.clean or (self.flaky and self.trace_runs) else self.defects
         self.trace_runs.append(check.id)
         run = trace_run(revision, check, defects, self.stops.get(check.id))
         first_run_errors = check.id in self.errors_once and self.trace_runs.count(check.id) == 1
@@ -516,6 +536,17 @@ class FakeRunner:
             "tool": TOOL_LEAN,
         }
 
+    def run_native(self, repo, revision, image, command, *, timeout):
+        self.native_runs.append(command)
+        outcome, returncode, output = self.native
+        return {
+            "revision": revision,
+            "image": image,
+            "outcome": outcome,
+            "returncode": returncode,
+            "output": output,
+        }
+
     def audit_lean(self, body):
         return {"status": "accepted", "detail": "fake audit"}
 
@@ -525,6 +556,7 @@ class FakeRunner:
             run_trace=self.run_trace,
             run_z3=self.run_z3,
             run_lean=self.run_lean,
+            run_native=self.run_native,
             audit_lean=self.audit_lean,
             z3_image=self.z3_image,
             lean_image=self.lean_image,
@@ -548,9 +580,13 @@ def repo(tmp_path):
     return make_repo(tmp_path)
 
 
-def new_store(tmp_path, root, revision, budget=None, paths=()):
+def new_store(tmp_path, root, revision, budget=None, paths=(), native_command=()):
     audit = make_audit(
-        repo=str(root), revision=revision, scope={"paths": list(paths)}, budget=budget or BUDGET
+        repo=str(root),
+        revision=revision,
+        scope={"paths": list(paths)},
+        budget=budget or BUDGET,
+        native_command=list(native_command),
     )
     return Store.create(tmp_path / "state", audit)
 
@@ -1419,9 +1455,9 @@ def test_a_fidelity_issue_sends_the_fas_back_to_derivation_with_its_reason(repo,
     store = new_store(tmp_path, root, revision)
     issue = {
         "verdicts": [
-            {"id": "queue-trace", "verdict": "qualified", "notes": ""},
-            {"id": "bound-z3", "verdict": "qualified", "notes": ""},
-            {"id": "bound-trace", "verdict": "qualified", "notes": ""},
+            {"id": "queue-trace", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-z3", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-trace", "verdict": "qualified", "notes": "", **CONFIRMED},
         ],
         "issues": [
             {
@@ -1568,7 +1604,7 @@ def test_a_cas_amendment_that_replaces_a_corroborated_obligation_keeps_its_findi
 
     row = next(row for row in draft.results if row.obligation == REJECTS)
     assert row.result is ResultKind.GAP and not row.fresh
-    assert row.limits == REPLACED
+    assert row.limits == [REPLACED]
     assert REJECTS in {store.get(digest, Finding).obligation for digest in draft.findings}
     assert REJECTS in {
         store.get(digest, Gap).ref
@@ -1608,8 +1644,9 @@ def test_a_re_audit_shows_the_prior_result_of_an_unchanged_obligation_as_a_stale
 
     row = rows(store)[BACKLOG]
     assert row.result is ResultKind.GAP and not row.fresh
-    assert "prior audit aud-1" in row.limits and f"at revision {prior_revision}" in row.limits
-    assert "reported this obligation as established" in row.limits
+    (note,) = [limit for limit in row.limits if limit.startswith("The prior audit")]
+    assert "prior audit aud-1" in note and f"at revision {prior_revision}" in note
+    assert "reported this obligation as established" in note
     assert rows(store)[REJECTS].result is ResultKind.BUG
     draft = store.get(store.head().report, Report)
     assert any(
@@ -1631,7 +1668,7 @@ LEAN = {
         "theorem": "bound",
         "allowed_imports": [],
         "permitted_axioms": [],
-        "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+        "model_of": [MODEL],
     },
 }
 
@@ -1701,7 +1738,7 @@ def _lean_check(stated, source=None, obligations=(BOUND,)):
             "theorem": "bound",
             "allowed_imports": [],
             "permitted_axioms": [],
-            "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+            "model_of": [MODEL],
         },
     }
 
@@ -1805,7 +1842,12 @@ def test_a_trace_that_does_not_reach_the_model_does_not_tie_it(repo, tmp_path):
     store = new_store(tmp_path, root, revision)
     untouched = {
         **Z3,
-        "body": {**Z3["body"], "model_of": [{"path": "src/other/__init__.py", "lines": [1, 1]}]},
+        "body": {
+            **Z3["body"],
+            "model_of": [
+                {**MODEL, "path": "src/other/__init__.py", "lines": [1, 1], "target": "other.Thing"}
+            ],
+        },
     }
     (repo[0] / "src" / "other").mkdir()
     (repo[0] / "src" / "other" / "__init__.py").write_text("X = 1\n")
@@ -1820,6 +1862,122 @@ def test_a_trace_that_does_not_reach_the_model_does_not_tie_it(repo, tmp_path):
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+# A trace that constructs the modelled class and calls only its length: it exercises nothing of the model's operation.
+LENGTH = _trace(
+    "bound-length",
+    [BOUND],
+    [_construct("mk"), _call("n", "mk", "__len__", _returns(0), [BOUND])],
+    "the length of a new queue",
+    [{"n": _returns(5)}],
+)
+# The modelled call comes after a setup step that does not match, so the run's cut comes before it.
+AFTER_CUT = _trace(
+    "bound-after-cut",
+    [BOUND],
+    [
+        _construct("mk"),
+        _call("pre", "mk", "enqueue", NONE, [], ["Z"]),
+        _call("e", "mk", "enqueue", NONE, [BOUND], ["A"]),
+    ],
+    "one enqueue after a setup step",
+    [{"e": REJECTED}],
+)
+
+
+@pytest.mark.parametrize("answer", ["statesObligation", "notWeaker", "assumptionsAcceptable"])
+def test_a_proof_a_reviewer_does_not_confirm_is_neither_stored_nor_run(repo, tmp_path, answer):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    name = re.sub(r"([A-Z])", lambda m: "_" + m.group(1).lower(), answer)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3), proposal(Z3)],
+                "checks.qualify": qualify_all(**{answer: False}),
+            }
+        )
+    )
+    fake = FakeRunner()
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 2
+    assert f"not true: {name}" in backend.tasks("checks.propose")[1].prompt
+    assert fake.z3_runs == []
+    assert not any(BOUND in check.obligations for check in stored(store, Check))
+    assert rows(store)[BOUND].result is ResultKind.GAP
+    reasons = [gap.reason for gap in gaps_of(store) if gap.ref == BOUND]
+    assert any("No check qualified after 2 revisions" in reason for reason in reasons)
+    assert any(f"tests {BOUND}" in reason and f"not true: {name}" in reason for reason in reasons)
+
+
+def test_a_proof_whose_statement_states_the_obligation_is_stored_and_run(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner()
+
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3)]}))
+
+    drive(store, backend, fake)
+
+    assert fake.z3_runs == ["bound-z3"]
+    assert any(BOUND in check.obligations for check in stored(store, Check))
+    qualified = material(backend.tasks("checks.qualify")[0].prompt)["artifact"]["checks"]
+    (proof,) = [check for check in qualified if check["id"] == "bound-z3"]
+    assert proof["body"]["assumptions"] == ["the count is never negative"]
+    assert proof["body"]["model_of"][0]["operation"] == "enqueue"
+
+
+def test_a_replayed_proof_limits_its_result_to_its_assumptions(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3)]})),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assumed = [
+        limit for limit in row.limits if limit.startswith("holds only under its assumptions")
+    ]
+    assert assumed == ["holds only under its assumptions: the count is never negative"]
+
+
+def test_a_model_whose_modelled_operation_no_trace_calls_is_a_model_result_with_a_gap(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, LENGTH)]})),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_modelled_call_after_the_runs_cut_does_not_tie_the_model(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, AFTER_CUT)]})),
+        FakeRunner(defects={"pre": REJECTED}),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert any("not exercised in the target" in limit for limit in row.limits)
 
 
 def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(repo, tmp_path):
@@ -1866,9 +2024,9 @@ def test_a_gap_verdict_on_one_check_does_not_gap_an_obligation_another_check_tes
     verdicts = {
         "verdicts": [
             {"id": "queue-trace", "verdict": "gap", "notes": "needs a clock"},
-            {"id": "queue-backlog", "verdict": "qualified", "notes": ""},
-            {"id": "bound-z3", "verdict": "qualified", "notes": ""},
-            {"id": "bound-trace", "verdict": "qualified", "notes": ""},
+            {"id": "queue-backlog", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-z3", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-trace", "verdict": "qualified", "notes": "", **CONFIRMED},
         ],
         "issues": [],
     }
@@ -2163,7 +2321,10 @@ def test_a_row_names_the_coverage_of_every_check_it_replays_whatever_the_citatio
         FakeRunner(),
     )
 
-    assert rows(store)[BOUND].coverage == "every integer count; one enqueue"
+    assert rows(store)[BOUND].formal_coverage == "every integer count"
+    assert rows(store)[BOUND].concrete_coverage == "one enqueue"
+    assert rows(store)[REJECTS].formal_coverage == "none"
+    assert rows(store)[REJECTS].concrete_coverage == "fill, reject, drain"
 
 
 def test_a_returned_fas_version_keeps_the_merges_of_the_version_it_refers():
@@ -2295,7 +2456,7 @@ def test_a_lean_statement_about_a_declared_constant_is_not_refused_as_trivial():
 def test_a_model_tied_only_to_a_package_above_its_module_is_not_tied(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
-    # The model stands for the package's __init__.py, so a trace must construct from that module, not from queue.py.
+    # The model names waiting_queue.WaitingQueue; a trace that names the class by its defining module does not match it.
     deeper = json.loads(
         json.dumps(TIE).replace("waiting_queue.WaitingQueue", "waiting_queue.queue.WaitingQueue")
     )
@@ -2374,6 +2535,12 @@ def test_a_trace_check_that_names_a_proof_field_is_refused():
         ivl._body(
             ivl.CheckOut.model_validate({**WORKED, "body": {**WORKED["body"], "source": "x"}})
         )
+    with pytest.raises(ValueError, match="does not take assumptions"):
+        ivl._body(
+            ivl.CheckOut.model_validate(
+                {**WORKED, "body": {**WORKED["body"], "assumptions": ["x"]}}
+            )
+        )
 
 
 def test_a_z3_check_that_sends_an_initial_state_is_refused():
@@ -2450,7 +2617,7 @@ def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_p
 
 def _verdicts(*rows):
     """A qualify answer: one verdict per check, each with its obligations; the rows override the defaults."""
-    defaults = {"verdict": "qualified", "notes": "", "obligations": []}
+    defaults = {"verdict": "qualified", "notes": "", "obligations": [], **CONFIRMED}
     return {
         "verdicts": [{**defaults, **row} for row in rows],
         "issues": [],
@@ -2607,3 +2774,339 @@ def test_a_refused_check_does_not_discard_the_round_its_siblings_run_in(repo, tm
     assert len(first.checks) == 2
     assert "queue.unknown@1" in first.notes
     assert "queue.unknown@1" in backend.tasks("checks.propose")[1].prompt
+
+
+NATIVE = ["uv", "run", "pytest", "tests/unit"]
+# The worked rejection's trace, run clean: it passes the obligation the seeded drop contradicts.
+CLEAN = {**WORKED, "id": "queue-clean"}
+# A backlog trace whose first step mismatches, so the loop corroborates nothing from it.
+BROKEN = _trace(
+    "queue-broken", [BACKLOG], _steps(with_full=False), "fill, drain", [{"dr1": _returns("X")}]
+)
+
+
+def named(store, kind):
+    """Every stored record of a kind, by digest."""
+    found = {}
+    for name in store._names():
+        try:
+            found[name] = store.get(name, kind)
+        except ValueError:
+            continue
+    return found
+
+
+def supports_from_passing_runs(material):
+    """A Generator that cites only the runs that passed, so a mismatching run stays uncorroborated."""
+    artifact = material["artifact"]
+    passing = [run for run in artifact["runs"] if run["outcome"] == "passed"]
+    return finding_for({"artifact": {**artifact, "runs": passing}})
+
+
+def bug_with_clean_run_and_native(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, TIE, CLEAN)]})),
+        FakeRunner(defects={"d": DROPPED}, clean=(CLEAN["id"],)),
+    )
+    return store
+
+
+def test_a_native_command_runs_once_across_rounds_and_is_reported(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+    fake = FakeRunner()
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3), proposal(Z3)],
+                "checks.qualify": qualify_all(statesObligation=False),
+            }
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 2
+    assert fake.native_runs == [NATIVE]
+    ((digest, record),) = named(store, NativeRun).items()
+    assert record.outcome is NativeOutcome.PASSED and record.command == NATIVE
+    report = store.get(store.head().report, Report)
+    assert report.native == digest and digest in report.depends
+    assert report.summary.endswith("The target's own tests passed.")
+
+
+@pytest.mark.parametrize(
+    ("native", "sentence"),
+    [
+        ((NativeOutcome.FAILED, 1, "1 failed"), "The target's own tests failed."),
+        (
+            (NativeOutcome.ERROR, None, "uv is not installed in the runner"),
+            "The target's own tests could not be run: uv is not installed in the runner.",
+        ),
+    ],
+)
+def test_a_native_run_that_fails_or_cannot_run_is_recorded_and_the_audit_goes_on(
+    repo, tmp_path, native, sentence
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+
+    audit = drive(store, Answering(script()), FakeRunner(native=native))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert store.get(store.head().report, Report).summary.endswith(sentence)
+    ((_, record),) = named(store, NativeRun).items()
+    assert record.outcome is native[0]
+
+
+def test_no_native_command_never_calls_the_runner(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner()
+
+    drive(store, Answering(script()), fake)
+
+    assert fake.native_runs == []
+    assert named(store, NativeRun) == {}
+    report = store.get(store.head().report, Report)
+    assert report.native is None and "target's own tests" not in report.summary
+
+
+def test_a_supported_bug_keeps_its_passing_run_and_the_passing_native_run_as_conflicts(
+    repo, tmp_path
+):
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+
+    row = rows(store)[REJECTS]
+    assert row.result is ResultKind.BUG
+    (clean,) = [d for d, check in named(store, Check).items() if check.id == CLEAN["id"]]
+    clean_runs = [d for d, run in named(store, RunRecord).items() if run.check == clean]
+    ((native_digest, _),) = named(store, NativeRun).items()
+    assert clean_runs and set(clean_runs) <= set(row.conflicts)
+    assert native_digest in row.conflicts
+    assert not set(row.conflicts) & set(row.replay)
+
+
+def test_an_established_result_keeps_an_uncorroborated_mismatch_as_a_conflict(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(
+                **{
+                    "checks.propose": [proposal(WORKED, BACKLOG_CHECK, BROKEN, Z3, TIE)],
+                    "findings.propose": supports_from_passing_runs,
+                }
+            )
+        ),
+        FakeRunner(defects={"dr1": _returns("X")}, clean=(WORKED["id"], BACKLOG_CHECK["id"])),
+    )
+
+    row = rows(store)[BACKLOG]
+    assert row.result is ResultKind.ESTABLISHED
+    (broken,) = [d for d, check in named(store, Check).items() if check.id == BROKEN["id"]]
+    broken_runs = [d for d, run in named(store, RunRecord).items() if run.check == broken]
+    assert broken_runs and set(broken_runs) <= set(row.conflicts)
+    assert not set(broken_runs) & set(row.replay)
+
+
+def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path):
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    digest = store.head().report
+    report = store.get(digest, Report)
+    row = next(item for item in report.results if item.obligation == REJECTS)
+    export.write(state, store, store.get(store.head().audit, Audit).id, report, digest)
+
+    audit_id = store.get(store.head().audit, Audit).id
+    document = json.loads((state / "reports" / audit_id / "report.json").read_text())
+    assert report.native in document["records"]
+    assert document["records"][report.native]["outcome"] == "passed"
+    assert set(row.conflicts) <= set(document["records"])
+    page = export.page(store, report, digest)
+    assert "Conflicting evidence" in page
+    assert "The target's own tests passed" in page
+
+
+def test_the_export_names_no_audit_record_and_no_repository_path(repo, tmp_path):
+    root, _ = repo
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    digest = store.head().report
+    report = store.get(digest, Report)
+    export.write(state, store, store.get(store.head().audit, Audit).id, report, digest)
+
+    audit_id = store.get(store.head().audit, Audit).id
+    exported = (state / "reports" / audit_id / "report.json").read_text()
+    assert store.head().audit not in json.loads(exported)["records"]
+    assert str(root) not in exported
+    assert str(root) not in export.page(store, report, digest)
+
+
+# A proof whose model names a class no trace constructs, so no trace can tie it.
+UNTIED_PROOF = {
+    **Z3,
+    "id": "bound-untied",
+    "body": {**Z3["body"], "model_of": [{**MODEL, "target": "other.Thing"}]},
+}
+# A proof with two modelled operations; the trace above exercises only enqueue.
+TWO_OPERATIONS = {
+    **Z3,
+    "id": "bound-two",
+    "body": {**Z3["body"], "model_of": [MODEL, {**MODEL, "operation": "dequeue"}]},
+}
+DEQUEUE = _trace(
+    "bound-dequeue",
+    [BOUND],
+    [_construct("mk"), _call("dq", "mk", "dequeue", _returns("X"), [BOUND])],
+    "one dequeue",
+    [{"dq": _returns("Y")}],
+)
+# The model's operation is called on an object of another class, so the call exercises nothing.
+OTHER_RECEIVER = _trace(
+    "bound-other-receiver",
+    [BOUND],
+    [
+        _construct("mk"),
+        {**_construct("other"), "target": "waiting_queue.Other"},
+        _call("e", "other", "enqueue", NONE, [BOUND], ["A"]),
+    ],
+    "one enqueue on another class",
+    [{"e": REJECTED}],
+)
+
+
+def test_a_replayed_proof_no_trace_ties_leaves_the_obligation_a_model_result(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, UNTIED_PROOF, TIE)]})
+        ),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_proof_with_two_operations_is_a_model_result_when_one_is_not_exercised(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, TWO_OPERATIONS, TIE)]})
+        ),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_proof_with_two_operations_is_established_when_two_traces_exercise_them(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(
+                **{
+                    "checks.propose": [
+                        proposal(WORKED, BACKLOG_CHECK, TWO_OPERATIONS, TIE, DEQUEUE)
+                    ]
+                }
+            )
+        ),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.ESTABLISHED
+    assert not any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_call_on_another_class_does_not_tie_the_model(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, OTHER_RECEIVER)]})
+        ),
+        FakeRunner(),
+    )
+
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def test_a_native_run_is_not_run_again_after_a_budget_raise(repo, tmp_path):
+    root, revision = repo
+    store = new_store(
+        tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1}, native_command=NATIVE
+    )
+    fake = FakeRunner()
+    undecided = {
+        "open": True
+    }  # the first round leaves every obligation open, so the round cap holds the audit
+
+    def findings(material):
+        if undecided["open"]:
+            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
+        return finding_for(material)
+
+    backend = Answering(
+        script(**{"checks.propose": [worked_round(), worked_round()], "findings.propose": findings})
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    undecided["open"] = False
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert fake.native_runs == [NATIVE]
+    ((digest, _),) = named(store, NativeRun).items()
+    assert store.get(store.head().report, Report).native == digest
+
+
+def test_a_blocked_behavioural_obligation_whose_other_check_was_refused_holds_for_its_checker(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    # Every open obligation is blocked on the missing z3 checker; the trace that also tests the rejection is refused.
+    z3_for_rejection = {**Z3, "id": "reject-z3", "obligations": [REJECTS]}
+    z3_for_backlog = {**Z3, "id": "backlog-z3", "obligations": [BACKLOG]}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(_reject_only(), z3_for_rejection, z3_for_backlog, Z3)],
+                "checks.qualify": _verdicts(
+                    {"id": "queue-reject", "verdict": "revise", "notes": "again"}
+                ),
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(missing=("z3",)))
+
+    assert len(backend.tasks("checks.propose")) == 1
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.OPEN_SETTINGS
