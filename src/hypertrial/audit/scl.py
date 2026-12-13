@@ -925,6 +925,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     handoff = Handoff(
         audit=ctx.audit.id,
         revision=ctx.audit.revision,
+        scope=ctx.audit.scope,
         inventory=pinned.digest,
         cas=head.approved_cas,
         fas=digest,
