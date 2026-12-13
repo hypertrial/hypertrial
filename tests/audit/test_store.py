@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from builders import (
     FAKE_DIGEST,
+    assumption,
     audit,
     cas,
     check,
@@ -149,6 +150,14 @@ def test_a_gap_ref_must_name_one_of_its_dependencies(store, chain):
         store.put(gap(ref="o1@1", depends=[]))
     assert store.put(gap(ref="o1@1", depends=[chain["obl"]]))
     assert store.put(gap(ref="c1", depends=[chain["c1"]]))
+
+
+def test_a_cas_version_lists_every_assumption_its_claims_cite(store):
+    rests = store.put(assumption(id="a1"))
+    cites = store.put(claim(id="c9", assumptions=[rests]))
+    with pytest.raises(ValueError, match="claim assumption names"):
+        store.put(cas(claims=[cites]))
+    assert store.put(cas(claims=[cites], assumptions=[rests]))
 
 
 def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chain):

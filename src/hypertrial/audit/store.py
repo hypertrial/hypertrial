@@ -313,6 +313,9 @@ class Store:
                     "assumption ID",
                 )
                 known = set(ids)
+                assumed = set(record.assumptions)
+                for claim in record.claims:
+                    _within(self._load(claim, Claim).assumptions, assumed, "claim assumption")
                 for coverage in record.coverage.values():
                     _within(coverage.claim_ids, known, "coverage")
                 for intent in record.held:

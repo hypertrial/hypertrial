@@ -130,7 +130,7 @@ def test_an_amendment_that_rests_only_on_code_is_refused_before_judgment(repo_wi
     assert audit.status is AuditStatus.HELD
     assert audit.hold_action is HoldAction.EDIT_SPECIFICATION
     assert (
-        "claim c1 rests only on code, and code alone cannot change approved intent"
+        "claim c1 cites only code or sources of unknown basis, and code alone cannot change approved intent"
         in audit.hold_reason
     )
     assert tasks(backend)[-1] == "cas.amend"  # the judgment is never asked

@@ -29,6 +29,7 @@ from .cas import (
     claim_wire,
     claims_wire,
     coverage_wire,
+    digest_of,
     ids_of,
     line_count,
     load,
@@ -42,6 +43,7 @@ from .engine import in_scope as items_in_scope
 from .ledger import Ledger, ref_of
 from .records import (
     ID,
+    Basis,
     CasVersion,
     Claim,
     ClaimKind,
@@ -525,7 +527,7 @@ def _unqualifiable(content: Content) -> list[str]:
     return ["the CAS maps no in-scope item to a claim, so it cannot qualify"]
 
 
-def _dedupe(sources: list[Source]) -> list[Source]:
+def _dedupe[S: (Source, Place)](sources: list[S]) -> list[S]:
     """Each distinct citation once: the same path and lines is the same text."""
     return list({(source.path, source.lines): source for source in sources}.values())
 
@@ -615,6 +617,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
             material=True,
             claim_ids=[hit.claim_id],
             example=hit.outcome,
+            # A hit that names no claim of this draft is held as it stands: there is no claim to infer intent about.
+            judge=hit.claim_id in claim_ids,
         )
         for hit in hits
     ] + [
@@ -636,11 +640,22 @@ def draft_cas(ctx: Context) -> Status | Hold:
         question = item.question.strip()
         if not question or question in open_questions:
             continue
-        if asked == MAX_NEW_QUESTIONS:
-            break
-        asked += 1
         open_questions.add(question)
         affected = _affected(claim_ids, item.claim_ids)
+        # Past the round's question cap, an item is held unjudged, as an insufficiently supported one is.
+        if not item.judge or asked == MAX_NEW_QUESTIONS:
+            held.append(
+                HeldIntent(
+                    kind=item.kind,
+                    question=question,
+                    consequence=item.consequence,
+                    material=item.material,
+                    example=item.example,
+                    affected_claim_ids=affected,
+                )
+            )
+            continue
+        asked += 1
         ids = ids_of(content.assumptions)
         claims = [claim_wire(claim, ids) for claim in content.claims if claim.id in affected]
         inferred = ctx.ask(
@@ -664,33 +679,36 @@ def draft_cas(ctx: Context) -> Status | Hold:
             sources=sources,
             parse=JudgeOut.model_validate,
         )
-        held_item = HeldIntent(
-            kind=item.kind,
-            question=question,
-            consequence=item.consequence,
-            material=item.material,
-            example=item.example,
-            affected_claim_ids=affected,
-        )
-        if judged.verdict == "supported":
-            assumed = "; ".join(inferred.assumptions) or "none"
+        intent = inferred.intent.strip()
+        premises = [text.strip() for text in inferred.assumptions if text.strip()]
+        # A blank intent cannot be a resolution, so it is held unresolved whatever the verdict.
+        resolved = judged.verdict == "supported" and bool(intent)
+        if resolved:
             supported.append(
                 f"Supported intent for {', '.join(affected) or 'the CAS'}: {question} "
-                f"Intent: {inferred.intent}. Assumptions: {assumed}."
+                f"Intent: {intent}. Assumptions: {'; '.join(premises) or 'none'}."
             )
-            held_item = held_item.model_copy(
-                update={"resolution": inferred.intent, "assumptions": inferred.assumptions}
+        held.append(
+            HeldIntent(
+                kind=item.kind,
+                question=question,
+                consequence=item.consequence,
+                material=item.material,
+                example=item.example,
+                affected_claim_ids=affected,
+                resolution=intent if resolved else None,
+                assumptions=premises if resolved else [],
             )
-        held.append(held_item)
+        )
     for row in qualified.disagreements:
         statement = row.statement.strip()
         if not statement or statement in open_questions:
             continue
         open_questions.add(statement)
-        cited = _citable_sources(row.sources, citable)
+        cited = _dedupe(_citable_sources(row.sources, citable))
         if len(cited) < 2:
             dropped.append(
-                "A disagreement was dropped: fewer than two of its sources can be cited. "
+                "A disagreement was dropped: fewer than two distinct sources can be cited. "
                 f"{statement}"
             )
             continue
@@ -738,6 +756,7 @@ class _Pending:
     material: bool
     claim_ids: list[str]
     example: str | None = None
+    judge: bool = True  # False: held as it stands, with no inference or judgment
 
 
 def _affected(claim_ids: set[str], named: list[str]) -> list[str]:
@@ -784,7 +803,9 @@ def _challenge(ctx: Context, content: Content, sources: list[Source]) -> list[Hi
         parse=ChallengeOut.model_validate,
     )
     challenged = {claim.id for claim in claims}
-    return [hit for hit in answer.hits if hit.claim_id in challenged]
+    known = {claim.id for claim in content.claims}
+    # A hit on a claim the draft does not have is kept, to be held as it stands; one on a claim already named is dropped.
+    return [hit for hit in answer.hits if hit.claim_id in challenged or hit.claim_id not in known]
 
 
 def _generate(
@@ -1262,10 +1283,13 @@ def _amend(
     claims, assumptions, problems = bind(
         claim_rows, assumption_rows, content.assumptions, pinned.citable()
     )
-    if not answer.claims and not answer.assumptions:
+    # What an amendment changes is decided by digest: a claim re-listed unchanged is not a change, and a claim that
+    # rests on a changed assumption is one, though the model did not list it.
+    approved_claims, approved_assumptions = set(approved.claims), set(approved.assumptions)
+    amended_claims = [claim for claim in claims if digest_of(claim) not in approved_claims]
+    changed = {row.id for row in assumptions if digest_of(row) not in approved_assumptions}
+    if not amended_claims and not changed:
         problems.append("it changes no claim")
-    changed = {row.id for row in answer.claims}
-    amended_claims = [claim for claim in claims if claim.id in changed]
     amended = Content(
         claims=claims,
         coverage=content.coverage,
@@ -1274,11 +1298,16 @@ def _amend(
         assumptions=assumptions,
     )
     kinds = {item.path: item.kind for item in pinned.inventory.items}
-    # Code shows what the software does, not what it is meant to do, so it cannot change approved intent alone.
+    # Code shows what the software does, not what it is meant to do: an amended claim needs a document or test source
+    # with observation or inference basis, since code alone, or a source of unknown basis, cannot change approved intent.
     problems += [
-        f"claim {claim.id} rests only on code, and code alone cannot change approved intent"
+        f"claim {claim.id} cites only code or sources of unknown basis, and code alone cannot change approved intent"
         for claim in amended_claims
-        if all(kinds.get(source.path) is InventoryKind.CODE for source in claim.sources)
+        if not any(
+            kinds.get(source.path) is not InventoryKind.CODE
+            and source.basis in (Basis.OBSERVATION, Basis.INFERENCE)
+            for source in claim.sources
+        )
     ]
     if problems:
         return Hold(
@@ -1286,7 +1315,6 @@ def _amend(
             HoldAction.EDIT_SPECIFICATION,
         )
     ids = ids_of(assumptions)
-    changed_assumptions = {row.id for row in answer.assumptions}
     judged = ctx.ask(
         "discriminator",
         "cas.amendment.judge",
@@ -1297,7 +1325,7 @@ def _amend(
                 "assumptions": [
                     assumption_wire(assumption, ids)
                     for assumption in assumptions
-                    if assumption.id in changed_assumptions
+                    if assumption.id in changed
                 ],
             },
         },

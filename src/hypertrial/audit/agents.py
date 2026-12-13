@@ -152,8 +152,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "generator",
         "Draft an amendment to the approved CAS that resolves the deficiency: the changed or added claims, and the "
         "justification from the sources. An implementation defect alone is not a justification. Each changed or added "
-        "claim cites at least one document or test source: code alone cannot change approved intent. "
-        + RULES,
+        "claim cites at least one document or test source with basis observation or inference: code alone, or a source of "
+        "unknown basis, cannot change approved intent. A claim that rests on a changed assumption is changed too, and needs "
+        "such a source as well. " + RULES,
     ),
     "cas.amendment.judge": (
         "discriminator",

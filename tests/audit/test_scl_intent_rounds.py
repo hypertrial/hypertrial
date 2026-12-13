@@ -66,8 +66,10 @@ def test_a_round_infers_at_most_two_new_questions_however_many_the_qualifier_rai
     run(store, backend)
 
     assert tasks(backend).count("intent.infer") == 2
+    # The questions past the cap are held unresolved and unjudged, not dropped.
     held = store.get(store.head().cas, CasVersion).held
-    assert [item.question for item in held] == ["Question 0?", "Question 1?"]
+    assert [item.question for item in held] == [f"Question {n}?" for n in range(4)]
+    assert [item.resolution for item in held] == [None] * 4
 
 
 def test_the_qualifier_is_shown_the_open_questions_so_it_does_not_ask_them_again(repo, tmp_path):

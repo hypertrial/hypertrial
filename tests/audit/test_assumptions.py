@@ -14,13 +14,22 @@ from test_scl_fas import (
     deficient_run,
     material,
     new_audit,
+    obligations_of,
     run,
+    tasks,
 )
 
 from hypertrial.audit import cas
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.cas import AssumptionIn, Citable, ClaimIn, Content
-from hypertrial.audit.records import Assumption, CasVersion, Claim, FasVersion, Obligation
+from hypertrial.audit.records import (
+    Assumption,
+    AuditStatus,
+    CasVersion,
+    Claim,
+    FasVersion,
+    Obligation,
+)
 
 A_TEXT = "The queue has one consumer at a time."
 A_CHANGED = "The queue has at most two consumers at a time."
@@ -35,7 +44,15 @@ ASSUMPTION_A = {
     "dependsOn": [],
 }
 ASSUMPTION_B = {**ASSUMPTION_A, "id": "a2", "text": B_TEXT}
-C1 = {**DRAFT["claims"][0], "assumptions": ["a1"]}
+C1_CODE = {**DRAFT["claims"][0], "assumptions": ["a1"]}  # cites code only
+# A claim that rests on a document as well as the code: an amendment of its assumption alone may change it.
+C1 = {
+    **C1_CODE,
+    "sources": [
+        *C1_CODE["sources"],
+        {"path": "docs/queue.md", "lines": [1, 1], "basis": "observation"},
+    ],
+}
 C2 = DRAFT["claims"][1]
 DRAFT_A = {"claims": [C1, C2], "assumptions": [ASSUMPTION_A], "coverage": DRAFT["coverage"]}
 # An amendment that changes only the assumption: no claim is listed, so the claims change by their digests alone.
@@ -44,6 +61,8 @@ AMEND_A = {
     "assumptions": [{**ASSUMPTION_A, "text": A_CHANGED}],
     "justification": "JUSTIFICATION-MARKER: the sources show two readers",
 }
+# The amendment that changes only the assumption, and lists c2 unchanged as well.
+AMEND_RELISTED = {**AMEND_A, "claims": [C2]}
 # A depends on B, and the change is to B alone.
 DRAFT_AB = {
     "claims": [C1, C2],
@@ -90,7 +109,13 @@ def test_the_fas_derivation_is_shown_the_text_of_the_assumptions_its_claims_name
     store = new_audit(tmp_path, root, revision)
     run(
         store,
-        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+        FakeBackend(
+            {
+                "cas.draft": DRAFT_A,
+                "cas.challenge": NO_HITS,
+                "cas.qualify": QUALIFIED,
+            }
+        ),
     )
     approve(store, store.head().cas)
     backend = FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED})
@@ -114,7 +139,13 @@ def test_changing_an_assumption_after_verification_marks_its_dependents_stale(
     store = new_audit(tmp_path, root, revision)
     run(
         store,
-        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+        FakeBackend(
+            {
+                "cas.draft": DRAFT_A,
+                "cas.challenge": NO_HITS,
+                "cas.qualify": QUALIFIED,
+            }
+        ),
     )
     approve(store, store.head().cas)
     approved_cas = store.head().approved_cas
@@ -134,10 +165,15 @@ def test_changing_an_assumption_after_verification_marks_its_dependents_stale(
     assert after["c2"] == before["c2"]  # c2 cites nothing that changed
     stale = store.stale()
     assert approved_cas in stale
+    assert fas_digest in stale  # the FAS version derived from the old CAS
     assert obligations["o1"] in stale
     assert all(digest in stale for digest in chain)
     assert obligations["o2"] not in stale
     assert store.head().approved_cas not in stale
+
+    # The approved CAS now has no FAS: the next run derives one, whose c1 obligation rests on the new claim digest.
+    run(store, FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED}))
+    assert obligations_of(store, store.head().fas)["o1"].depends == [after["c1"]]
 
 
 def test_changing_an_assumption_another_rests_on_changes_the_claim_and_its_dependents(
@@ -147,7 +183,13 @@ def test_changing_an_assumption_another_rests_on_changes_the_claim_and_its_depen
     store = new_audit(tmp_path, root, revision)
     run(
         store,
-        FakeBackend({"cas.draft": DRAFT_AB, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+        FakeBackend(
+            {
+                "cas.draft": DRAFT_AB,
+                "cas.challenge": NO_HITS,
+                "cas.qualify": QUALIFIED,
+            }
+        ),
     )
     approve(store, store.head().cas)
     approved_cas = store.head().approved_cas
@@ -276,3 +318,48 @@ def test_an_assumption_a_claim_cites_cannot_be_removed(tmp_path):
         ValueError, match="assumption a1 is cited by claim c1, so it cannot be removed"
     ):
         cas.apply_edits(content, edits, CITABLE)
+
+
+CODE_ONLY = [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}]
+UNKNOWN_BASIS = [*CODE_ONLY, {"path": "docs/queue.md", "lines": [1, 1], "basis": "unknown"}]
+
+
+@pytest.mark.parametrize(
+    "sources", [CODE_ONLY, UNKNOWN_BASIS], ids=["code only", "a document of unknown basis"]
+)
+def test_an_assumption_only_amendment_is_refused_when_a_claim_resting_on_it_has_no_stated_source(
+    repo_with_doc, tmp_path, sources
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    draft = {**DRAFT_A, "claims": [{**C1_CODE, "sources": sources}, C2]}
+    run(
+        store, FakeBackend({"cas.draft": draft, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )
+    approve(store, store.head().cas)
+
+    backend, audit = deficient_run(store, AMEND_JUDGE_READY, amend=AMEND_A)
+
+    assert audit.status is AuditStatus.HELD
+    assert "claim c1 cites only code or sources of unknown basis" in audit.hold_reason
+    assert "cas.amendment.judge" not in tasks(backend)  # refused before judgment
+
+
+def test_a_claim_the_amendment_re_lists_unchanged_is_not_shown_to_the_judge(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    run(
+        store,
+        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+    )
+    approve(store, store.head().cas)
+
+    backend, audit = deficient_run(store, AMEND_JUDGE_READY, amend=AMEND_RELISTED)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    judge = next(call for call in backend.calls if call.task == "cas.amendment.judge")
+    shown = material(judge.prompt)["artifact"]["amendment"]
+    assert [claim["id"] for claim in shown["claims"]] == ["c1"]  # c2 is the same record as before
+    assert [row["id"] for row in shown["assumptions"]] == ["a1"]

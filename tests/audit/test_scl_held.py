@@ -33,6 +33,7 @@ from hypertrial.audit.records import (
     Qualification,
     Source,
 )
+from hypertrial.audit.scl import MAX_NEW_QUESTIONS
 
 HIT_QUESTION = "Should a full queue drop its oldest entry?"
 HIT = {
@@ -234,7 +235,7 @@ def test_a_disagreement_with_fewer_than_two_citable_sources_is_dropped_with_a_no
     assert held(store) == []
     notes = cas.view(store, store.head().cas)["qualification"]["notes"]
     assert (
-        f"A disagreement was dropped: fewer than two of its sources can be cited. {DISAGREEMENT['statement']}"
+        f"A disagreement was dropped: fewer than two distinct sources can be cited. {DISAGREEMENT['statement']}"
         in notes
     )
 
@@ -355,8 +356,110 @@ def test_a_disagreement_needs_two_sources_each_stating_one_side():
         "consequence": "Order changes.",
         "material": True,
     }
-    with pytest.raises(ValidationError, match="at least two sources"):
+    with pytest.raises(ValidationError, match="at least two distinct sources"):
         HeldIntent(**kwargs, sources=[Source(path="src/queue.py")])
+    same_place = Source(path="src/queue.py", lines=(1, 2))
+    with pytest.raises(ValidationError, match="at least two distinct sources"):
+        HeldIntent(**kwargs, sources=[same_place, same_place])
     assert HeldIntent(
         **kwargs, sources=[Source(path="src/queue.py"), Source(path="src/queue.py", lines=(1, 2))]
     ).sources
+
+
+def test_past_the_round_cap_the_hits_beyond_it_are_held_unjudged_and_shown(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    hits = [{**HIT, "question": f"Question {n}?", "outcome": f"Outcome {n}"} for n in (1, 2, 3)]
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": {"hits": hits},
+            "cas.qualify": {"verdict": "qualified"},
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(backend).count("intent.infer") == MAX_NEW_QUESTIONS  # only the first two are asked
+    assert tasks(backend).count("intent.judge") == MAX_NEW_QUESTIONS
+    items = held(store)
+    assert [item["question"] for item in items] == ["Question 1?", "Question 2?", "Question 3?"]
+    assert all(item["affectedClaimIds"] == ["c1"] for item in items)
+    assert items[2]["kind"] == "weakness" and items[2]["resolution"] is None
+    assert items[2]["example"] == "Outcome 3" and items[2]["consequence"] == HIT["consequence"]
+    assert items[2]["material"] is True
+
+
+def test_a_hit_on_a_claim_the_draft_does_not_have_is_held_unjudged_with_no_claim(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": {"hits": [{**HIT, "claimId": "zz"}]},
+            "cas.qualify": {"verdict": "qualified"},
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "supported", "notes": ""},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(backend) == ["cas.draft", "cas.qualify", "cas.challenge"]  # no infer or judge
+    [item] = held(store)
+    assert item["question"] == HIT_QUESTION and item["kind"] == "weakness"
+    assert item["affectedClaimIds"] == [] and item["resolution"] is None
+
+
+def test_a_supported_verdict_with_a_blank_intent_is_held_unresolved_and_the_audit_continues(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": {"hits": [HIT]},
+            "cas.qualify": {"verdict": "qualified"},
+            "intent.infer": {**INTENT, "intent": "   "},
+            "intent.judge": {"verdict": "supported", "notes": ""},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    [item] = held(store)
+    assert item["resolution"] is None and item["assumptions"] == []
+
+
+def test_a_disagreement_citing_one_place_twice_is_dropped_with_a_note(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    one_place = {
+        **DISAGREEMENT,
+        "sources": [
+            {"path": "src/queue.py", "lines": [1, 1]},
+            {"path": "src/queue.py", "lines": [1, 1]},
+        ],
+    }
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "qualified", "disagreements": [one_place]},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and held(store) == []
+    notes = cas.view(store, store.head().cas)["qualification"]["notes"]
+    assert (
+        f"A disagreement was dropped: fewer than two distinct sources can be cited. {DISAGREEMENT['statement']}"
+        in notes
+    )

@@ -406,8 +406,11 @@ class HeldIntent(Record):
 
     @model_validator(mode="after")
     def _disagreement(self) -> Self:
-        if self.kind is HeldKind.DISAGREEMENT and len(self.sources) < 2:
-            raise ValueError("a disagreement needs at least two sources, each stating one side")
+        places = {(source.path, source.lines) for source in self.sources}
+        if self.kind is HeldKind.DISAGREEMENT and len(places) < 2:
+            raise ValueError(
+                "a disagreement needs at least two distinct sources, each stating one side"
+            )
         return self
 
 
