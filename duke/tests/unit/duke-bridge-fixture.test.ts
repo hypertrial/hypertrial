@@ -45,6 +45,11 @@ const resultMethods: Record<string, string> = {
   auditGetPublished: 'audit.get',
   auditGetReaudit: 'audit.get',
   casViewHeld: 'cas.get',
+  auditProgress: 'audit.progress',
+  sourceExcerpt: 'source.excerpt',
+  casHistory: 'cas.history',
+  reportView: 'report.view',
+  reportEvidence: 'report.evidence',
 };
 const errorExamples = ['conflictError', 'apiKeyInvalidError', 'tooLargeError', 'noRunError'];
 // Requests, and a proof-tool status Duke reads only as the lean field of system.status (tested below).

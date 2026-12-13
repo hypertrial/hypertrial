@@ -8,7 +8,11 @@ export default function DeleteAuditDialog({ audit, close, deleted }: { audit: Pi
   const client = useQueryClient();
   const remove = useMutation({
     mutationFn: () => deleteAudit(audit.id),
-    onSuccess: deleted,
+    onSuccess: () => {
+      client.removeQueries({ queryKey: ['chat-draft', audit.id] });
+      client.removeQueries({ queryKey: ['review-progress', audit.id] });
+      deleted();
+    },
     onSettled: () => void client.invalidateQueries({ queryKey: ['audits'] }),
   });
   return <Dialog title="Delete Audit?" close={close} locked={remove.isPending}>

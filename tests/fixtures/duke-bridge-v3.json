@@ -32,7 +32,12 @@
     "decision.commit",
     "repo.tree",
     "chat.send",
-    "chat.history"
+    "chat.history",
+    "audit.progress",
+    "report.view",
+    "report.evidence",
+    "source.excerpt",
+    "cas.history"
   ],
   "examples": {
     "startResponse": {
@@ -902,6 +907,165 @@
         "reportDigest": "2222222222222222222222222222222222222222222222222222222222222222"
       },
       "report": null
+    },
+    "auditProgress": {
+      "claims": 1,
+      "obligations": null,
+      "checks": null,
+      "settled": null
+    },
+    "sourceExcerpt": {
+      "revision": "1111111111111111111111111111111111111111",
+      "path": "src/queue.py",
+      "first": 1,
+      "last": 2,
+      "total": 2,
+      "text": "def put(item):\n    return item\n"
+    },
+    "casHistory": {
+      "versions": [
+        {
+          "digest": "3333333333333333333333333333333333333333333333333333333333333333",
+          "version": 1,
+          "status": "qualified"
+        }
+      ],
+      "partial": false
+    },
+    "reportView": {
+      "digest": "2222222222222222222222222222222222222222222222222222222222222222",
+      "revision": "1111111111111111111111111111111111111111",
+      "scope": {
+        "paths": [],
+        "note": ""
+      },
+      "cas": "3333333333333333333333333333333333333333333333333333333333333333",
+      "fas": "4444444444444444444444444444444444444444444444444444444444444444",
+      "summary": "One established observation",
+      "state": "draft",
+      "total": 1,
+      "offset": 0,
+      "next": null,
+      "results": [
+        {
+          "obligation": "o1@1",
+          "cornerstone": false,
+          "result": "established",
+          "evidence": "behavioral",
+          "coverage": "Queue construction",
+          "limits": "Empty queue",
+          "applicability": "implementation",
+          "fresh": true,
+          "replay": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ]
+        }
+      ],
+      "obligations": [
+        {
+          "id": "o1",
+          "version": 1,
+          "statement": "Queue order",
+          "claim_ids": [
+            "c1"
+          ],
+          "assumptions": [],
+          "cornerstone": false,
+          "evidence": "behavioral",
+          "qualification": {
+            "status": "unqualified",
+            "notes": ""
+          },
+          "depends": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "findings": [],
+      "gaps": [],
+      "missing": []
+    },
+    "reportEvidence": {
+      "run": {
+        "check": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "revision": "1111111111111111111111111111111111111111",
+        "image": "python:3.12",
+        "tool": {
+          "package_version": "1.0.0",
+          "package_digest": "9999999999999999999999999999999999999999999999999999999999999999",
+          "harness_sha256": null,
+          "checker": null,
+          "image_id": null,
+          "interpreter": null
+        },
+        "entry_point": "Queue",
+        "observations": [
+          {
+            "step": "s1",
+            "observation": "empty",
+            "expected": {
+              "kind": "returns",
+              "value": null
+            },
+            "observed": {
+              "kind": "returns",
+              "value": null
+            },
+            "sha256": null,
+            "matched": true
+          }
+        ],
+        "unattempted": [],
+        "outcome": "passed",
+        "limits": [],
+        "proof": null,
+        "depends": [
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        ]
+      },
+      "check": {
+        "id": "check1",
+        "kind": "trace",
+        "obligations": [
+          "o1@1"
+        ],
+        "body": {
+          "entry_point": "Queue",
+          "initial_state": {},
+          "preconditions": [],
+          "steps": [
+            {
+              "op": "construct",
+              "id": "s1",
+              "target": "Queue",
+              "args": [],
+              "expect": {
+                "observation": "empty",
+                "obligations": [
+                  "o1@1"
+                ],
+                "outcome": {
+                  "kind": "returns",
+                  "value": null
+                }
+              }
+            }
+          ]
+        },
+        "controls": {
+          "known_good": [],
+          "known_bad": []
+        },
+        "coverage": "",
+        "qualification": {
+          "status": "unqualified",
+          "notes": ""
+        },
+        "depends": [
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      }
     }
   }
 }

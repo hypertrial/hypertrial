@@ -1,0 +1,482 @@
+import { useEffect, useState } from 'react';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import type { AuditDetail } from '@hypertrial/contracts';
+import { getCas, getReportPage } from './api';
+import DecisionDialog from './DecisionDialog';
+import ReportFile from './ReportFile';
+import { EvidenceView } from './Evidence';
+import { projectHref } from './ProjectPanel';
+import { outcomeCounts, refOf } from './report-workspace-model';
+import { ErrorNotice } from './ui';
+import { ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import './report-workspace.css';
+
+export function useReportPages(auditId: string, digest: string | undefined) {
+  return useInfiniteQuery({
+    queryKey: ['report-view', auditId, digest],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => getReportPage(auditId, digest!, pageParam),
+    getNextPageParam: (page) => page.next ?? undefined,
+    enabled: !!digest,
+    staleTime: Infinity,
+  });
+}
+
+export default function ReportWorkspace({ audit, published }: { audit: AuditDetail; published: boolean }) {
+  const { id: projectId } = useParams();
+  const digest = audit.report?.digest;
+  const pages = useReportPages(audit.id, digest);
+  const progress = useReviewProgress(audit.id, 'report', digest ?? '');
+  const { ask } = useWorkspace();
+  const [params, setParams] = useSearchParams();
+  const [completing, setCompleting] = useState(false);
+  const [filter, setFilter] = useState('');
+  const [viewFilter, setViewFilter] = useState('all');
+  const [notice, setNotice] = useState<string>();
+  const all = pages.data?.pages ?? [];
+  const first = all[0];
+  const cas = useQuery({
+    queryKey: ['report-cas', audit.id, first?.cas],
+    queryFn: () => getCas(audit.id, first!.cas),
+    enabled: !!first?.cas,
+    staleTime: Infinity,
+  });
+  const results = all.flatMap((page) => page.results);
+  const obligations = all.flatMap((page) => page.obligations);
+  const findings = all.flatMap((page) => page.findings);
+  const gaps = all.flatMap((page) => page.gaps);
+  const deepLink = params.get('finding') ?? progress.selected;
+  const requested =
+    findings.find((item) => item.id === deepLink)?.digest ??
+    deepLink ??
+    results.find((row) => row.fresh && row.result === 'bug')?.obligation ??
+    results.find((row) => row.fresh && (row.result === 'gap' || row.result === 'model_result_with_gap'))?.obligation ??
+    results[0]?.obligation ??
+    findings[0]?.digest ??
+    gaps[0]?.digest;
+  const byObligation = new Map(results.map((row) => [row.obligation, row]));
+  const byReference = new Map(obligations.map((item) => [refOf(item), item]));
+  const loaded =
+    requested &&
+    (byObligation.has(requested) ||
+      findings.some((item) => item.digest === requested) ||
+      gaps.some((item) => item.digest === requested));
+  useEffect(() => {
+    if (deepLink && !loaded && pages.hasNextPage && !pages.isFetchingNextPage && !pages.isFetchNextPageError)
+      void pages.fetchNextPage();
+  }, [deepLink, loaded, pages.hasNextPage, pages.isFetchingNextPage, pages.isFetchNextPageError, pages.fetchNextPage]);
+  const select = (id: string) => {
+    progress.select(id);
+    setParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set('finding', id);
+        return next;
+      },
+      { preventScrollReset: true }
+    );
+  };
+  if (!digest)
+    return (
+      <section>
+        <h2>Report</h2>
+        <p>The report is not ready to show.</p>
+      </section>
+    );
+  const counts = outcomeCounts(results, gaps.length);
+  const statusOf = (ref: string) => {
+    const row = byObligation.get(ref);
+    return row ? (row.fresh ? 'current' : 'historical') : 'unavailable';
+  };
+  const entries = [
+    ...results.map((row) => ({
+      id: row.obligation,
+      text: byReference.get(row.obligation)?.statement,
+      group: row.result,
+      label: `${row.result.replaceAll('_', ' ')} · ${row.obligation}`,
+      search: `${row.obligation} ${row.result} ${byReference.get(row.obligation)?.statement ?? ''}`,
+      status: row.fresh ? 'current' : 'historical',
+      priority: row.result === 'bug' ? 0 : row.result === 'gap' || row.result === 'model_result_with_gap' ? 1 : 3,
+    })),
+    ...findings.map((row) => ({
+      id: row.digest,
+      text: row.statement,
+      group: 'finding',
+      label: `Finding · ${row.id}`,
+      search: `${row.id} ${row.statement} ${row.obligation}`,
+      status: statusOf(row.obligation),
+      priority: row.verdict === 'contradicts' ? 0 : 2,
+    })),
+    ...gaps.map((row) => ({
+      id: row.digest,
+      text: row.reason,
+      group: 'record',
+      label: `Gap Record · ${row.ref}`,
+      search: `${row.ref} ${row.reason} ${row.label}`,
+      status: statusOf(row.ref),
+      priority: 1,
+    })),
+  ].sort((a, b) => a.priority - b.priority);
+  const shown = entries.filter(
+    (entry) =>
+      entry.search.toLowerCase().includes(filter.trim().toLowerCase()) &&
+      (viewFilter === 'all' ||
+        (viewFilter === 'unreviewed'
+          ? !progress.reviewed.includes(entry.id)
+          : (entry.status === viewFilter &&
+              (entry.status !== 'historical' || !['finding', 'record'].includes(entry.group))) ||
+            (entry.group === viewFilter && (entry.status === 'current' || entry.group === 'record'))))
+  );
+  // Filtering previews a visible item without overwriting the saved selection or deep link.
+  const filtering = viewFilter !== 'all' || !!filter.trim();
+  const selected = filtering && !shown.some((entry) => entry.id === requested) ? shown[0]?.id : requested;
+  const result = selected ? byObligation.get(selected) : undefined;
+  const finding = findings.find((item) => item.digest === selected);
+  const gap = gaps.find((item) => item.digest === selected);
+  const obligation = byReference.get(result?.obligation ?? finding?.obligation ?? gap?.ref ?? '');
+  const groups = [
+    ['bug', 'Bugs', counts.bugs],
+    ['gap', 'Gap Outcomes', counts.gapOutcomes],
+    ['established', 'Established', counts.established],
+    ['model_result_with_gap', 'Model Only', counts.model],
+    ['record', 'Gap Records', counts.gapRecords],
+    ['historical', 'Historical Outcomes', counts.historical],
+  ] as const;
+  const related = findings.filter((item) => item.obligation === result?.obligation);
+  const relatedGaps = gaps.filter((item) => item.ref === result?.obligation);
+  const reproductions = related.flatMap((item) =>
+    item.reproduction && item.state === 'corroborated' && item.verdict === 'contradicts' ? [item.reproduction] : []
+  );
+  const runs = [...new Set([...reproductions, ...(result?.replay ?? []), ...related.flatMap((f) => f.runs)])];
+  const nav = (
+    <div className="rw-nav">
+      <h3>Report Items</h3>
+      <label>
+        Search Report
+        <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} />
+      </label>
+      <label>
+        Filter Items
+        <select value={viewFilter} onChange={(event) => setViewFilter(event.target.value)}>
+          <option value="all">All Items</option>
+          <option value="current">Current</option>
+          {groups.map(([group, label]) => (
+            <option key={group} value={group}>
+              {label}
+            </option>
+          ))}
+          <option value="unavailable">Status Unavailable</option>
+          <option value="unreviewed">Unreviewed</option>
+        </select>
+      </label>
+      <p>
+        {entries.filter((entry) => progress.reviewed.includes(entry.id)).length} of {entries.length} loaded items reviewed
+      </p>
+      {(['current', 'unavailable', 'historical'] as const).map(
+        (status) =>
+          shown.some((entry) => entry.status === status) && (
+            <div key={status}>
+              <h4>
+                {status === 'historical'
+                  ? 'Historical or Replaced'
+                  : status === 'unavailable'
+                    ? 'Status Unavailable'
+                    : 'Current'}
+              </h4>
+              {shown
+                .filter((entry) => entry.status === status)
+                .map((entry) => (
+                  <button
+                    key={entry.id}
+                    data-review-item
+                    aria-current={selected === entry.id ? 'true' : undefined}
+                    onClick={() => select(entry.id)}
+                    data-group={entry.group}
+                  >
+                    <strong>
+                      {progress.reviewed.includes(entry.id) ? '✓ ' : ''}
+                      {entry.label}
+                    </strong>
+                    <span>{entry.text}</span>
+                  </button>
+                ))}
+            </div>
+          )
+      )}
+      {!shown.length && <p role="status">No loaded items match.</p>}
+      {pages.hasNextPage && (
+        <button className="button secondary" disabled={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
+          Load More
+        </button>
+      )}
+    </div>
+  );
+  const actions = !published && (
+    <>
+      <span>
+        {pages.hasNextPage
+          ? `Loaded ${entries.length} of ${first?.total} items. Completion publishes the entire report.`
+          : `${entries.filter((entry) => progress.reviewed.includes(entry.id)).length} of ${entries.length} items reviewed · Completion publishes this report.`}
+      </span>
+      <button className="button primary" disabled={!first || !!pages.error} onClick={() => setCompleting(true)}>
+        Mark Review Complete
+      </button>
+    </>
+  );
+  return (
+    <section className="report-workspace">
+      <header>
+        <div className="section-head">
+          <h2>{published ? 'Published Report' : 'Report Review'}</h2>
+          {published && (
+            <div className="section-actions">
+              {projectId && (
+                <Link
+                  className="button secondary"
+                  to={`${projectHref(projectId)}/compare?to=${encodeURIComponent(audit.id)}`}
+                >
+                  Compare Reports
+                </Link>
+              )}
+              <ReportFile auditId={audit.id} htmlPath={audit.report?.htmlPath} />
+            </div>
+          )}
+        </div>
+        {first && (
+          <>
+            <p>{first.summary}</p>
+            <p>
+              Scope · {first.scope.paths.length ? first.scope.paths.join(', ') : 'Whole repository'}
+              {first.scope.note && ' · ' + first.scope.note}
+            </p>
+            {pages.hasNextPage && <p>Totals cover loaded items only.</p>}
+            <div className="rw-counts" aria-label="Filter report items">
+              {groups.map(([group, label, count]) => (
+                <button
+                  key={group}
+                  data-group={group}
+                  disabled={count === 0 && viewFilter !== group}
+                  aria-pressed={viewFilter === group}
+                  onClick={() => {
+                    const filter = viewFilter === group ? 'all' : group;
+                    setViewFilter(filter);
+                    setFilter('');
+                    const match = entries.find(
+                      (entry) =>
+                        filter === 'all' ||
+                        (filter === 'historical'
+                          ? entry.status === filter && entry.group !== 'record' && entry.group !== 'finding'
+                          : entry.group === filter && (filter === 'record' || entry.status === 'current'))
+                    );
+                    if (match) select(match.id);
+                  }}
+                >
+                  <strong>{count}</strong>
+                  {count === 1 ? label.replace(/s$/, '') : label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </header>
+      <ErrorNotice error={pages.error} />
+      <ErrorNotice error={progress.error} />
+      {notice && <p role="status">{notice}</p>}
+      {pages.isPending && <p role="status">Loading report…</p>}
+      {first && (
+        <ReviewLayout nav={nav} actions={actions}>
+          <div className="rw-detail">
+            {all.some((page) => page.missing.length) && (
+              <p role="status">Some report records are unavailable: {all.flatMap((page) => page.missing).join(', ')}</p>
+            )}
+            {pages.hasNextPage && <p>Showing loaded report items. Load more to review the complete report.</p>}
+            {!result && !finding && !gap && (
+              <p>
+                {selected
+                  ? 'This item is not in the loaded report.'
+                  : filtering
+                    ? 'No matching report items.'
+                    : 'No report items recorded.'}
+              </p>
+            )}
+            {result && (
+              <div className="rw-result-label">
+                <strong data-group={result.fresh ? result.result : 'historical'}>
+                  {result.result === 'bug' ? 'Supported bug' : result.result.replaceAll('_', ' ')}
+                </strong>
+                <code>{result.obligation}</code>
+                <span>{result.fresh ? 'Current' : 'Out of date'}</span>
+              </div>
+            )}
+            {obligation && <h3 className="rw-statement">{obligation.statement}</h3>}
+            {result && (
+              <>
+                {related.map((item) => (
+                  <div key={item.digest} className="rw-finding">
+                    <p>{item.statement}</p>
+                    <small>
+                      {item.id} · {item.verdict} · {item.state}
+                      {item.reproduction && (
+                        <>
+                          {' '}
+                          · Reproduction <code title={item.reproduction}>{item.reproduction.slice(0, 10)}</code>
+                        </>
+                      )}
+                    </small>
+                  </div>
+                ))}
+                {relatedGaps.map((item) => (
+                  <p key={item.digest}>
+                    {item.label} · {item.reason}
+                  </p>
+                ))}
+                <dl className="rw-facts">
+                  <div>
+                    <dt>Coverage</dt>
+                    <dd>{result.coverage || 'Not recorded'}</dd>
+                  </div>
+                  <div>
+                    <dt>Limits</dt>
+                    <dd>{result.limits || 'None recorded'}</dd>
+                  </div>
+                  <div>
+                    <dt>Evidence</dt>
+                    <dd>
+                      {result.evidence} · {result.applicability}
+                    </dd>
+                  </div>
+                </dl>
+                {result.result === 'established' && <p>Established within the recorded checks and their limits.</p>}
+                <EvidenceView
+                  auditId={audit.id}
+                  digest={digest}
+                  runs={runs}
+                  highlightFor={result.fresh && result.result === 'bug' ? result.obligation : undefined}
+                />
+                {pages.hasNextPage && <p>More related records may appear on later pages.</p>}
+              </>
+            )}
+            {finding && (
+              <>
+                <h3>Finding · {finding.id}</h3>
+                <p>{finding.statement}</p>
+                <p>
+                  {finding.verdict} · {finding.state} ·{' '}
+                  {statusOf(finding.obligation) === 'historical'
+                    ? 'Historical or replaced'
+                    : statusOf(finding.obligation) === 'unavailable'
+                      ? 'Freshness unavailable'
+                      : 'Current'}
+                </p>
+                {finding.reproduction && (
+                  <p>
+                    Reproduction: <code>{finding.reproduction}</code>
+                  </p>
+                )}
+                <EvidenceView auditId={audit.id} digest={digest} runs={finding.runs} />
+              </>
+            )}
+            {gap && (
+              <>
+                <h3>Gap Record · {gap.label}</h3>
+                <p>
+                  {statusOf(gap.ref) === 'historical'
+                    ? 'Historical or replaced'
+                    : statusOf(gap.ref) === 'unavailable'
+                      ? 'Freshness unavailable'
+                      : 'Current'}
+                </p>
+                <p>{gap.reason}</p>
+                <p>
+                  <code>{gap.ref}</code>
+                </p>
+              </>
+            )}
+            {obligation && (
+              <>
+                {obligation.assumptions.length > 0 && <p>Assumptions · {obligation.assumptions.join(', ')}</p>}
+                {statusOf(refOf(obligation)) === 'current' ? (
+                  <Specification
+                    auditId={audit.id}
+                    casDigest={first.cas}
+                    claimIds={obligation.claim_ids}
+                    cas={cas.data}
+                    error={cas.error}
+                  />
+                ) : (
+                  <p className="notice">
+                    The original specification mapping is unavailable for this historical or unverified result. Referenced
+                    claims · {obligation.claim_ids.join(', ') || 'None'}
+                  </p>
+                )}
+              </>
+            )}
+            {(result || finding || gap) && selected && (
+              <div className="section-actions">
+                <button className="button secondary" onClick={() => progress.toggle(selected)}>
+                  {progress.reviewed.includes(selected) ? 'Mark Unreviewed' : 'Mark Reviewed'}
+                </button>
+                <button className="button secondary" onClick={() => ask(`Report item ${selected}`)}>
+                  Ask About This
+                </button>
+              </div>
+            )}
+          </div>
+        </ReviewLayout>
+      )}
+      {completing && (
+        <DecisionDialog
+          kind="review.complete"
+          audit={audit}
+          digest={digest}
+          close={() => setCompleting(false)}
+          refused={setNotice}
+        />
+      )}
+    </section>
+  );
+}
+
+function Specification({
+  auditId,
+  casDigest,
+  claimIds,
+  cas,
+  error,
+}: {
+  auditId: string;
+  casDigest: string;
+  claimIds: string[];
+  cas: Awaited<ReturnType<typeof getCas>> | undefined;
+  error: unknown;
+}) {
+  const claims = cas?.claims.filter((claim) => claimIds.includes(claim.id)) ?? [];
+  return (
+    <section className="rw-mapping">
+      <h3>Specification Mapping</h3>
+      <ErrorNotice error={error} />
+      {!cas && !error && <p>Loading specification…</p>}
+      {cas && claims.length === 0 && <p>No mapped claims available.</p>}
+      {claims.map((claim) => (
+        <div key={claim.id}>
+          <p>
+            <code>{claim.id}</code> · {claim.text} · {claim.kind}
+          </p>
+          {claim.acceptance.length > 0 && <p>Acceptance: {claim.acceptance.join('; ')}</p>}
+          {claim.assumptions.length > 0 && <p>Assumptions: {claim.assumptions.join('; ')}</p>}
+          {claim.dependsOn.length > 0 && <p>Dependencies: {claim.dependsOn.join(', ')}</p>}
+          {claim.sources.map((source, i) => (
+            <details key={`${source.path}-${i}`}>
+              <summary>
+                {source.path}
+                {source.lines && `:${source.lines.join('–')}`}
+              </summary>
+              <SourcePreview auditId={auditId} digest={casDigest} path={source.path} lines={source.lines} />
+            </details>
+          ))}
+        </div>
+      ))}
+    </section>
+  );
+}

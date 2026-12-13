@@ -123,11 +123,11 @@ function Replay({ auditId, name, runs }: { auditId: string; name: string; runs: 
       {view.steps.length > 0 && <table className="replay-table" aria-label={`${name}, run ${index + 1}`}>
         <thead><tr><th>Step</th><th>Observation</th><th>Obligations</th><th>Expected</th><th>Observed</th></tr></thead>
         <tbody>{view.steps.map(step => <tr key={step.step} className={step.matched === false ? 'mismatch' : undefined}>
-          <td><code>{step.step}</code></td>
-          <td><code>{step.observation}</code></td>
-          <td><code>{step.obligations.join(', ')}</code></td>
-          <td>{step.expected}</td>
-          <td>{step.observed ?? 'Not reached'}{step.matched === false && <span className="mismatch-mark"> · Does not match</span>}</td>
+          <td data-label="Step"><code>{step.step}</code></td>
+          <td data-label="Observation"><code>{step.observation}</code></td>
+          <td data-label="Obligations"><code>{step.obligations.join(', ')}</code></td>
+          <td data-label="Expected">{step.expected}</td>
+          <td data-label="Observed">{step.observed ?? 'Not reached'}{step.matched === false && <span className="mismatch-mark"> · Does not match</span>}</td>
         </tr>)}</tbody>
       </table>}
     </>}

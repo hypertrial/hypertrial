@@ -6,6 +6,8 @@ import { useAuditActions } from './audit-actions';
 import { canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, nextClaimId, parseSources, removeClaimEdit, resolveHeldEdit, statusSentence, updateClaimEdit, type Claim, type Coverage, type Edit } from './audit-model';
 import DecisionDialog from './DecisionDialog';
 import { Dialog, ErrorNotice } from './ui';
+import { useWorkspace } from './workspace';
+import ClaimWorkspace from './ClaimWorkspace';
 
 type Open =
   | { kind: 'claim'; claim?: Claim }
@@ -20,12 +22,13 @@ const sourceText = (claim: Claim) => claim.sources.map(source => source.lines ? 
 
 // The specification of a held or awaiting audit: its held items, claims, coverage, and the one approval action.
 // Each edit is a single request against the current version's digest, so a stale view is refused rather than merged.
-export default function CasReview({ audit, cas, editable }: { audit: AuditDetail; cas: CasView; editable: boolean }) {
+export default function CasReview({ audit, cas, editable, busy = false }: { audit: AuditDetail; cas: CasView; editable: boolean; busy?: boolean }) {
   const { run, refresh } = useAuditActions(audit.id);
-  const [open, setOpen] = useState<Open>();
+  const { review } = useWorkspace();
+  const [open, setOpen] = useState<Open & { snapshot: CasView }>();
   const [notice, setNotice] = useState<string>();
   const save = useMutation({
-    mutationFn: (edit: Edit) => editCas(audit.id, { baseDigest: cas.digest, edits: [edit] }),
+    mutationFn: ({ baseDigest, edit }: { baseDigest: string; edit: Edit }) => editCas(audit.id, { baseDigest, edits: [edit] }),
     // Returning the reload keeps the save pending until the new digest is loaded, so the next edit cannot send the old one.
     onSuccess: () => { setOpen(undefined); return refresh(); },
     // A refused edit means the specification moved on: the page reloads it and says so, and the dialog closes.
@@ -34,12 +37,15 @@ export default function CasReview({ audit, cas, editable }: { audit: AuditDetail
     },
   });
   // A reset while a save is pending would re-enable the controls before the new version loads.
-  const show = (next: Open) => { if (save.isPending) return; save.reset(); setNotice(undefined); setOpen(next); };
+  const show = (next: Open) => { if (save.isPending) return; save.reset(); setNotice(undefined); setOpen({ ...next, snapshot: cas }); };
+  const submitEdit = (edit: Edit) => {
+    if (open && !save.isPending) save.mutate({ baseDigest: open.snapshot.digest, edit });
+  };
   const saveProblem = save.error ? editFailure(save.error instanceof RequestError ? save.error.status : undefined) : undefined;
   const rows = claimRows(cas.claims);
   const groups = coverageGroups(cas.coverage);
   const needsCheck = cas.qualification.status !== 'qualified' || cas.stale;
-  const approvable = canApprove(audit, cas);
+  const approvable = !busy && canApprove(audit, cas);
   const edited = audit.status === 'drafting_cas';
   const heldItems = cas.held.map((item, index) => ({ ...item, index }));
   return <section className="audit-section" aria-labelledby="cas-title">
@@ -51,14 +57,15 @@ export default function CasReview({ audit, cas, editable }: { audit: AuditDetail
     {notice && <div className="notice" role="status"><p>{notice}</p></div>}
     {edited && <div className="notice" role="status">
       <p>The specification changed. Check it again before approving.</p>
-      <div className="section-actions"><button className="button secondary" disabled={run.isPending} onClick={() => run.mutate()}>Check Specification Again</button></div>
+      <div className="section-actions"><button className="button secondary" disabled={run.isPending || busy} onClick={() => run.mutate()}>Check Specification Again</button></div>
     </div>}
     {!edited && needsCheck && <div className="notice" role="status">
       <p>The specification must be checked again before you can approve it.</p>
       {cas.qualification.notes && <p>{cas.qualification.notes}</p>}
-      <div className="section-actions"><button className="button secondary" disabled={run.isPending} onClick={() => run.mutate()}>Check Specification Again</button></div>
+      <div className="section-actions"><button className="button secondary" disabled={run.isPending || busy} onClick={() => run.mutate()}>Check Specification Again</button></div>
     </div>}
     <ErrorNotice error={run.error}/>
+    {review ? <ClaimWorkspace key={cas.digest} audit={audit} cas={cas} editable={editable} pending={save.isPending} approvable={approvable} busy={busy} show={show}/> : <>
     {heldItems.length > 0 && <div className="held-list">
       <h3>Held Items</h3>
       {heldItems.map(item => <div className="held-item" key={item.index}>
@@ -100,21 +107,22 @@ export default function CasReview({ audit, cas, editable }: { audit: AuditDetail
       </li>)}</ul>
     </div>)}
     {audit.status === 'awaiting_cas_approval' && <div className="approve-bar">
-      <p className="claim-meta">{approvable ? 'Approval records exactly this version.' : 'Approval opens when the specification is checked and qualified.'}</p>
+      <p className="claim-meta">{busy ? 'Approval is unavailable while another audit is running.' : approvable ? 'Approval records exactly this version.' : 'Approval opens when the specification is checked and qualified.'}</p>
       <button className="button primary" disabled={!approvable || save.isPending} onClick={() => show({ kind: 'approve' })}>Approve Specification</button>
     </div>}
-    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={cas.claims} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
+    </>}
+    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={open.snapshot.claims} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
     {open?.kind === 'remove' && <Dialog title="Remove Claim?" close={() => setOpen(undefined)} locked={save.isPending}>
       <p className="dialog-copy">Claim <code>{open.claim.id}</code> is removed from the specification.</p>
       <ErrorNotice error={saveProblem}/>
       <div className="dialog-actions">
         <button className="button secondary" data-autofocus onClick={() => setOpen(undefined)}>Cancel</button>
-        <button className="button primary" disabled={save.isPending} onClick={() => save.mutate(removeClaimEdit(open.claim.id))}>Remove Claim</button>
+        <button className="button primary" disabled={save.isPending} onClick={() => submitEdit(removeClaimEdit(open.claim.id))}>Remove Claim</button>
       </div>
     </Dialog>}
-    {open?.kind === 'coverage' && <CoverageDialog cas={cas} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
-    {open?.kind === 'resolve' && <ResolveDialog question={cas.held[open.index].question} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
-    {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} digest={cas.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
+    {open?.kind === 'coverage' && <CoverageDialog cas={open.snapshot} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'resolve' && <ResolveDialog question={open.snapshot.held[open.index].question} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} digest={open.snapshot.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
   </section>;
 }
 

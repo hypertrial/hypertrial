@@ -7,12 +7,15 @@ import { runningAuditOf, spendAcross } from './audit-model';
 import ProjectAudits from './ProjectAudits';
 import RunningAuditNote, { runningNoteId } from './RunningAuditNote';
 import { Dialog, Empty, ErrorNotice } from './ui';
+import { useWorkspace } from './workspace';
+import './workflow-review.css';
 
 export function projectHref(id: string) { return '/projects/' + encodeURIComponent(id); }
 export function auditHref(projectId: string, auditId: string) { return `${projectHref(projectId)}/audits/${encodeURIComponent(auditId)}`; }
 
 // The project page: its name and spend, Start Audit, Details, and the list of its audits.
 export default function ProjectPanel({ data }: { data: Snapshot }) {
+  const { review } = useWorkspace();
   const { id } = useParams();
   const project = data.projects.find(item => item.id === id);
   const audits = useQuery({ queryKey: ['audits', id], queryFn: () => listProjectAudits(id!), enabled: !!project });
@@ -20,11 +23,11 @@ export default function ProjectPanel({ data }: { data: Snapshot }) {
   const everyAudit = useQuery({ queryKey: ['audits'], queryFn: listAudits, enabled: !!project });
   const busy = runningAuditOf(everyAudit.data?.audits ?? []);
   if (!project) return <Empty title="Project Not Found"><Link to="/">Return to Home</Link></Empty>;
-  return <div className="page">
+  return <div className={`page ${review ? "workflow-review workflow-project" : ""}`}>
     <header className="page-header">
-      <div className="page-topline"><Link className="back-link" to="/">‹ Home</Link></div>
+      <div className="page-topline"><Link className="back-link" to="/">{review ? '‹ Inbox' : '‹ Home'}</Link></div>
       <div className="page-title-row">
-        <h1>{project.name}</h1>
+        <div>{review && <p className="workflow-eyebrow">Project</p>}<h1>{project.name}</h1></div>
         {busy ? <button className="button primary" disabled aria-describedby={runningNoteId(busy.id)}>Start Audit</button> : <Link className="button primary" to={`${projectHref(project.id)}/audits/new`}>Start Audit</Link>}
       </div>
       {busy && <RunningAuditNote audit={busy} projects={data.projects}/>}
@@ -79,7 +82,7 @@ function RemoveRepository({ project }: { project: Project }) {
   return <>
     <button className="button secondary" onClick={() => setConfirm(true)}>Remove Repository</button>
     {confirm && <Dialog title="Remove Repository?" close={() => setConfirm(false)}>
-      <p className="dialog-copy">Duke stops tracking {project.name}. The repository on disk is not changed.</p>
+      <p className="dialog-copy">Hypertrial stops tracking {project.name}. The repository on disk is not changed.</p>
       <ErrorNotice error={remove.error}/>
       <div className="dialog-actions">
         <button className="button secondary" data-autofocus onClick={() => setConfirm(false)}>Cancel</button>

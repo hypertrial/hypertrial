@@ -31,7 +31,7 @@ export function KeychainSection({ status, signedIn }: { status: ApiKeyStatus; si
   const showForm = !status.error && (!status.set || replacing);
 
   return <section className="settings-section keychain-section" aria-labelledby={titleId}>
-    <div><h2 id={titleId}>Claude API Key</h2><p>Hypertrial keeps the key in your macOS Keychain. Duke never stores or shows it.</p></div>
+    <div><h2 id={titleId}>Claude API Key</h2><p>Use <code>ant auth login</code> in Terminal or save an API key in macOS Keychain. Only the last four characters of a saved key are shown.</p></div>
     <div>
       {status.error
         ? <><span className="status status-error"><span className="status-dot"/>{status.error}</span><p>Unlock your login keychain, then select Check Again.</p></>
@@ -58,7 +58,7 @@ export function KeychainSection({ status, signedIn }: { status: ApiKeyStatus; si
         </div>}
     </div>
     {confirmClear && <Dialog title="Clear Claude API Key?" close={() => setConfirmClear(false)}>
-      <p className="dialog-copy">Hypertrial deletes the key from your macOS Keychain. Runs that need it cannot start until you save a key again.</p>
+      <p className="dialog-copy">Hypertrial deletes the key from your macOS Keychain. You will need an active ant sign-in or another key for future runs.</p>
       <ErrorNotice error={clear.error}/>
       <div className="dialog-actions">
         <button className="button secondary" data-autofocus onClick={() => setConfirmClear(false)}>Cancel</button>

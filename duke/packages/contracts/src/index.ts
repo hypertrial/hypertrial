@@ -5,7 +5,7 @@ export { auditHoldActions, auditHoldSentences, defaultAuditBudget, type AuditHol
 
 // Duke's API shapes and the Hypertrial bridge results Duke reads. Bridge results are checked here as Hypertrial returns them.
 export interface Project { id: string; name: string; path: string; branch: string; baseRevision: string; createdAt: string }
-export interface Settings { theme: 'system' | 'dark' | 'light' }
+export interface Settings { theme: 'system' | 'dark' | 'light'; workspace?: 'classic' | 'review'; density?: 'compact' | 'comfortable'; sidebarCollapsed?: boolean; navigationWidth?: number; inspectorWidth?: number; auditDefaults?: AuditBudget }
 // Hypertrial names the next runner action; Duke keys guidance on it, never on message text.
 export type NextAction = 'install_colima' | 'start_runner' | 'recreate_runner' | 'build_image' | 'build_lean_image' | 'build_z3_image' | 'none';
 export interface ReadinessCheck { id: string; label: string; status: 'ready' | 'missing' | 'error' | 'unknown'; detail: string; next?: NextAction }
@@ -30,7 +30,8 @@ export interface AuditEvent { auditId: string; status: AuditStatus }
 
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
 export const renameProjectSchema = z.object({ name: z.string().trim().min(1) }).strict();
-export const settingsSchema = z.object({ theme: z.enum(['system', 'dark', 'light']).optional() }).strict();
+export const budgetWireSchema = z.object({ dollars: z.number().positive(), wallClockSeconds: z.number().positive(), sclRounds: z.number().int().min(1), ivlRounds: z.number().int().min(1) }).strict();
+export const settingsSchema = z.object({ theme: z.enum(['system', 'dark', 'light']).optional(), workspace: z.enum(['classic', 'review']).optional(), density: z.enum(['compact', 'comfortable']).optional(), sidebarCollapsed: z.boolean().optional(), navigationWidth: z.number().int().min(160).max(600).optional(), inspectorWidth: z.number().int().min(200).max(800).optional(), auditDefaults: budgetWireSchema.optional() }).strict();
 export const runnerStartSchema = z.object({ recreate: z.boolean().optional() }).strict();
 export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-ant-[A-Za-z0-9_-]{20,300}$/) }).strict();
 
@@ -83,6 +84,7 @@ const auditRowSchema = z.object({
   model: z.string().min(1),
   created: z.string().min(1),
   spentDollars: z.number().nonnegative(),
+  needsRecheck: z.literal(true).optional(),
 }).strict();
 // The list's row. stoppedByUser: Cancel stopped the audit, so it needs nothing from a person. counts and htmlPath are set once the report is published.
 const auditSummarySchema = auditRowSchema.extend({
@@ -90,7 +92,6 @@ const auditSummarySchema = auditRowSchema.extend({
   counts: z.object({ bugs: z.number().int().nonnegative(), established: z.number().int().nonnegative(), modelResults: z.number().int().nonnegative(), gaps: z.number().int().nonnegative() }).strict().optional(),
   htmlPath: z.string().min(1).optional(),
 }).strict();
-export const budgetWireSchema = z.object({ dollars: z.number().positive(), wallClockSeconds: z.number().positive(), sclRounds: z.number().int().min(1), ivlRounds: z.number().int().min(1) }).strict();
 const meterWireSchema = z.object({
   spentDollars: z.number().nonnegative(),
   elapsedSeconds: z.number().nonnegative(),
@@ -200,6 +201,55 @@ export const commitDecisionSchema = z.object({ token: z.string().min(1).max(256)
 export const inventoryQuerySchema = z.object({ offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(1000).default(100) }).strict();
 export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).strict();
 
+const stringList = z.array(z.string());
+const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), coverage: z.string(), limits: z.string(), applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema) }).passthrough();
+const obligationRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), version: z.number().int().positive(), statement: z.string(), assumptions: stringList, evidence: z.enum(['behavioral', 'proof']), claim_ids: stringList, cornerstone: z.boolean() }).passthrough();
+const findingRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), obligation: z.string(), verdict: z.enum(['supports', 'contradicts', 'open']), state: z.enum(['candidate', 'corroborated', 'rejected']), statement: z.string(), runs: z.array(sha256Schema), reproduction: sha256Schema.nullable() }).passthrough();
+const gapRecordSchema = z.object({ digest: sha256Schema, ref: z.string(), label: z.enum(['inconclusive', 'unsupported', 'unattempted']), reason: z.string() }).passthrough();
+const reportPageSchema = z.object({ digest: sha256Schema, revision: commitIdSchema, scope: scopeWireSchema, cas: sha256Schema, fas: sha256Schema, summary: z.string(), state: z.enum(['draft', 'published']), total: z.number().int().nonnegative(), offset: z.number().int().nonnegative(), next: z.number().int().nonnegative().nullable(), results: z.array(resultRecordSchema), obligations: z.array(obligationRecordSchema), findings: z.array(findingRecordSchema), gaps: z.array(gapRecordSchema), missing: z.array(z.string()) }).strict();
+const outcomeSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('returns'), value: z.unknown() }).passthrough(), z.object({ kind: z.literal('raises'), exception: z.string() }).passthrough()]);
+const traceStep = z.object({
+  id: z.string(), args: z.array(z.unknown()),
+  expect: z.object({ observation: z.string(), obligations: stringList, outcome: outcomeSchema }),
+}).passthrough();
+const traceBody = z.object({
+  entry_point: z.string(), initial_state: z.record(z.string(), z.unknown()), preconditions: stringList,
+  steps: z.array(z.discriminatedUnion('op', [
+    traceStep.extend({ op: z.literal('construct'), target: z.string() }),
+    traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string() }),
+  ])).min(1),
+}).passthrough();
+const reportEvidenceSchema = z.object({
+  run: z.object({
+    check: sha256Schema, outcome: z.enum(['passed', 'failed', 'error', 'stopped']),
+    observations: z.array(z.object({ step: z.string(), observation: z.string(), observed: outcomeSchema, matched: z.boolean() }).passthrough()),
+    unattempted: stringList, limits: stringList.optional(),
+    proof: z.object({
+      status: z.enum(['validated', 'refuted', 'unknown', 'rejected', 'incomplete']),
+      detail: z.string(), counterexample: z.string().nullable().optional(),
+    }).passthrough().nullable(),
+  }).passthrough(),
+  check: z.discriminatedUnion('kind', [
+    z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
+    z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: z.record(z.string(), z.unknown()) }).passthrough(),
+  ]),
+}).strict();
+const sourceExcerptSchema = z.object({ revision: commitIdSchema, path: z.string().min(1), first: z.number().int().positive(), last: z.number().int().positive(), total: z.number().int().nonnegative(), text: z.string() }).strict();
+const casHistorySchema = z.object({ versions: z.array(z.object({ digest: sha256Schema, version: z.number().int().positive(), status: z.string() }).strict()), partial: z.boolean() }).strict();
+const countSchema = z.number().int().nonnegative().nullable();
+const auditProgressSchema = z.object({ claims: countSchema, obligations: countSchema, checks: countSchema, settled: countSchema }).strict();
+export const reportQuerySchema = z.object({ digest: sha256Schema, offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(100).default(50) }).strict();
+export const evidenceQuerySchema = z.object({ digest: sha256Schema, run: sha256Schema }).strict();
+export const sourceQuerySchema = z.object({ digest: sha256Schema, path: z.string().min(1).max(4096), first: z.coerce.number().int().positive(), last: z.coerce.number().int().positive() }).strict().refine(v => v.last >= v.first && v.last - v.first < 200, 'Provide a range of at most 200 lines.');
+export const reviewProgressQuerySchema = z.object({ kind: z.enum(['cas', 'report']), digest: sha256Schema }).strict();
+export const reviewProgressPatchSchema = z.object({ selected: z.string().min(1).max(512).nullable().optional(), item: z.string().min(1).max(512).optional(), reviewed: z.boolean().optional() }).strict().refine(v => (v.item === undefined) === (v.reviewed === undefined) && (v.selected !== undefined || v.item !== undefined), 'Provide selected and/or item with reviewed.');
+export type ReportPage = z.infer<typeof reportPageSchema>;
+export type ReportEvidence = z.infer<typeof reportEvidenceSchema>;
+export type SourceExcerpt = z.infer<typeof sourceExcerptSchema>;
+export type CasHistory = z.infer<typeof casHistorySchema>;
+export type AuditProgress = z.infer<typeof auditProgressSchema>;
+export interface ReviewProgress { reviewed: string[]; selected: string | null }
+
 export type AuditStatus = z.infer<typeof auditStatusSchema>;
 export type AuditSummary = z.infer<typeof auditSummarySchema>;
 // An audit as Duke lists it: its summary, its project, and its number within the project (Audit 7).
@@ -236,6 +286,11 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'cas.get' || method === 'cas.edit') return casViewSchema.parse(value);
   if (method === 'decision.prepare') return decisionPreparedSchema.parse(value);
   if (method === 'decision.commit') return auditSummarySchema.parse(value);
+  if (method === 'report.view') return reportPageSchema.parse(value);
+  if (method === 'report.evidence') return reportEvidenceSchema.parse(value);
+  if (method === 'source.excerpt') return sourceExcerptSchema.parse(value);
+  if (method === 'cas.history') return casHistorySchema.parse(value);
+  if (method === 'audit.progress') return auditProgressSchema.parse(value);
   if (method === 'inventory.get') return inventoryWireSchema.parse(value);
   if (method === 'record.get') return z.record(z.string(), z.unknown()).parse(value);
   if (method === 'operation.get') return operationReceiptSchema.parse(value);

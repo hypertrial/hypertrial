@@ -1,0 +1,8 @@
+.claim-workspace-list { list-style: none; padding: 0; }
+.claim-workspace-list button { display: grid; width: 100%; gap: .25rem; text-align: left; padding: .65rem; background: transparent; color: inherit; border: 1px solid transparent; border-radius: .4rem; cursor: pointer; overflow-wrap: anywhere; }
+.claim-workspace-list button.selected { border-color: currentColor; }
+.claim-workspace-list small { opacity: .7; }
+.claim-workspace-body { min-width: 0; overflow-wrap: anywhere; }
+.claim-workspace-body section, .claim-workspace-body article { margin-block: 1.5rem; }
+.claim-workspace-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.claim-workspace .section-actions button { display: inline-flex; gap: .35rem; align-items: center; }

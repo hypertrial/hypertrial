@@ -1,0 +1,407 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useLocation, useSearchParams } from 'react-router-dom';
+import { Check, MessageSquare } from 'lucide-react';
+import type { AuditDetail, CasView } from '@hypertrial/contracts';
+import { getCas, getCasHistory } from './api';
+import { claimRows, coverageLabels, type Claim } from './audit-model';
+import { ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import './claim-workspace.css';
+import { claimChanged, claimPriority } from './claim-review-model';
+
+type Action =
+  | { kind: 'claim'; claim?: Claim }
+  | { kind: 'remove'; claim: Claim }
+  | { kind: 'coverage'; path?: string }
+  | { kind: 'resolve'; index: number }
+  | { kind: 'approve' };
+
+export default function ClaimWorkspace({
+  audit,
+  cas,
+  editable,
+  pending,
+  approvable,
+  busy,
+  show,
+}: {
+  audit: AuditDetail;
+  cas: CasView;
+  editable: boolean;
+  pending: boolean;
+  approvable: boolean;
+  busy: boolean;
+  show: (action: Action) => void;
+}) {
+  const { ask } = useWorkspace();
+  const progress = useReviewProgress(audit.id, 'cas', cas.digest);
+  const history = useQuery({ queryKey: ['cas-history', audit.id], queryFn: () => getCasHistory(audit.id) });
+  const [comparison, setComparison] = useState('');
+  const prior = useQuery({
+    queryKey: ['cas', audit.id, comparison],
+    queryFn: () => getCas(audit.id, comparison),
+    enabled: !!comparison,
+  });
+  const [source, setSource] = useState<Claim['sources'][number]>();
+  const [filter, setFilter] = useState('');
+  const rows = useMemo(() => claimRows(cas.claims), [cas.claims]);
+  const [params, setParams] = useSearchParams();
+  const linkedClaim = params.get('claim');
+  const ordered = [...rows].sort(
+    (a, b) => claimPriority(a.claim, cas, prior.data) - claimPriority(b.claim, cas, prior.data)
+  );
+  const choose = (id: string) => {
+    progress.select(id);
+    const next = new URLSearchParams(params);
+    next.set('claim', id);
+    setParams(next, { preventScrollReset: true });
+    setSource(undefined);
+  };
+  const changed = (claim: Claim) => claimChanged(claim, prior.data);
+  const [kind, setKind] = useState('all');
+  const location = useLocation();
+  useEffect(() => {
+    if (!linkedClaim || !location.state?.fromChat) return;
+    setFilter('');
+    setKind('all');
+    const frame = requestAnimationFrame(() => {
+      const article = document.getElementById(`claim-${linkedClaim}`);
+      article?.scrollIntoView({ block: 'center' });
+      article?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [location.key, location.state, linkedClaim]);
+  const sorted = ordered.filter(
+    ({ claim }) =>
+      (kind === 'all' ||
+        claim.kind === kind ||
+        (kind === 'changed' && changed(claim)) ||
+        (kind === 'unreviewed' && !progress.reviewed.includes(claim.id))) &&
+      `${claim.id} ${claim.text}`.toLowerCase().includes(filter.toLowerCase())
+  );
+  const selected = sorted.find(({ claim }) => claim.id === (linkedClaim || progress.selected))?.claim ?? sorted[0]?.claim;
+  useEffect(() => {
+    setSource(undefined);
+  }, [audit.id, cas.digest, selected?.id]);
+  const previous = prior.data?.claims.find((claim) => claim.id === selected?.id);
+  const nextUnreviewed = sorted.find(({ claim }) => claim.id !== selected?.id && !progress.reviewed.includes(claim.id));
+  const openHeld = cas.held.map((item, index) => ({ ...item, index })).filter((item) => !item.resolution);
+  const resolvedHeld = cas.held.map((item, index) => ({ ...item, index })).filter((item) => item.resolution);
+  const heldList = (items: typeof openHeld) =>
+    items.map((item) => (
+      <li key={item.index}>
+        <p>{item.question}</p>
+        <small>Affects {item.affectedClaimIds.join(', ') || 'no claims'}</small>
+        {item.resolution && <p>Resolution: {item.resolution}</p>}
+        {item.assumptions.length > 0 && <p>Assumptions: {item.assumptions.join('; ')}</p>}
+        {editable && !item.resolution && (
+          <button
+            className="button secondary"
+            disabled={pending}
+            onClick={() => show({ kind: 'resolve', index: item.index })}
+          >
+            Resolve
+          </button>
+        )}
+      </li>
+    ));
+  return (
+    <div className="claim-workspace">
+      <ReviewLayout
+        nav={
+          <>
+            <h3>
+              Claims <span className="count">{cas.claims.length}</span>
+            </h3>
+            <label>
+              Search Claims
+              <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search claims" />
+            </label>
+            <label>
+              Filter Claims
+              <select value={kind} onChange={(event) => setKind(event.target.value)}>
+                <option value="all">All Claims</option>
+                <option value="unknown">Unknown</option>
+                <option value="inference">Inference</option>
+                <option value="observation">Observation</option>
+                <option value="changed" disabled={!prior.data}>
+                  Changed
+                </option>
+                <option value="unreviewed">Unreviewed</option>
+              </select>
+            </label>
+            <p className="claim-meta">
+              {progress.reviewed.filter((id) => cas.claims.some((claim) => claim.id === id)).length} of {cas.claims.length}{' '}
+              reviewed
+            </p>
+            <button
+              className="button secondary"
+              data-review-item
+              disabled={!nextUnreviewed}
+              onClick={() => nextUnreviewed && choose(nextUnreviewed.claim.id)}
+            >
+              Next Unreviewed Claim
+            </button>
+            <p>
+              <a href="#claim-open-questions">Open Questions ({openHeld.length})</a> ·{' '}
+              <a href="#claim-coverage">Coverage Map ({Object.keys(cas.coverage).length})</a>
+            </p>
+            {progress.error && <p role="status">Review progress is unavailable.</p>}
+            <ol className="claim-workspace-list">
+              {sorted.map(({ claim }) => (
+                <li key={claim.id}>
+                  <button
+                    type="button"
+                    data-review-item
+                    className={selected?.id === claim.id ? 'selected' : ''}
+                    onClick={() => choose(claim.id)}
+                    aria-current={selected?.id === claim.id ? 'true' : undefined}
+                  >
+                    <span>
+                      {progress.reviewed.includes(claim.id) ? '✓ ' : ''}
+                      {claim.id}
+                    </span>
+                    <small>
+                      {claim.kind}
+                      {changed(claim) ? ' · Changed' : ''}
+                    </small>
+                    <span>{claim.text}</span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+            {editable && (
+              <button className="button secondary" disabled={pending} onClick={() => show({ kind: 'claim' })}>
+                Add Claim
+              </button>
+            )}
+          </>
+        }
+        actions={
+          audit.status === 'awaiting_cas_approval' && (
+            <>
+              <span>
+                {busy
+                  ? 'Approval is unavailable while another audit is running.'
+                  : approvable
+                    ? 'Approval records exactly this version.'
+                    : 'Approval opens when the specification is checked and qualified.'}
+              </span>
+              <button className="button primary" disabled={!approvable || pending} onClick={() => show({ kind: 'approve' })}>
+                Approve Specification
+              </button>
+            </>
+          )
+        }
+      >
+        <div className="claim-workspace-body">
+          <label>
+            Compare With Version
+            <select
+              value={comparison}
+              onChange={(event) => {
+                setComparison(event.target.value);
+                if (!event.target.value && kind === 'changed') setKind('all');
+              }}
+            >
+              <option value="">No comparison</option>
+              {history.data?.versions
+                .filter((version) => version.digest !== cas.digest)
+                .map((version) => (
+                  <option key={version.digest} value={version.digest}>
+                    Version {version.version} · {version.digest.slice(0, 12)} · {version.status}
+                  </option>
+                ))}
+            </select>
+          </label>
+          {history.error && <p>Version history is unavailable.</p>}
+          {history.data?.partial && <p>Version history is partial.</p>}
+          {prior.error && <p>Comparison is unavailable.</p>}
+          {selected ? (
+            <article id={`claim-${selected.id}`} tabIndex={-1}>
+              <div className="section-head">
+                <h3>{selected.id}</h3>
+                <span className={`kind kind-${selected.kind}`}>{selected.kind}</span>
+              </div>
+              <p>{selected.text}</p>
+              {comparison && prior.data && (
+                <div className="notice">
+                  <strong>{previous ? (changed(selected) ? 'Changed Claim' : 'Unchanged Claim') : 'Added Claim'}</strong>
+                  {previous && changed(selected) && <ClaimDiff before={previous} after={selected} />}
+                </div>
+              )}
+              <Field name="Acceptance" values={selected.acceptance} />
+              <Field name="Assumptions" values={selected.assumptions} />
+              <h4>Dependencies</h4>
+              {selected.dependsOn.length ? (
+                <ul>
+                  {selected.dependsOn.map((id) => (
+                    <li key={id}>
+                      {cas.claims.some((claim) => claim.id === id) ? (
+                        <button
+                          className="button ghost"
+                          onClick={() => {
+                            setKind('all');
+                            setFilter('');
+                            choose(id);
+                          }}
+                        >
+                          {id}
+                        </button>
+                      ) : (
+                        id
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>None recorded.</p>
+              )}
+              <h4>Sources</h4>
+              {selected.sources.length ? (
+                <ul>
+                  {selected.sources.map((item, index) => (
+                    <li key={`${item.path}-${index}`}>
+                      <button className="button ghost" onClick={() => setSource(item)}>
+                        {item.path}
+                        {item.lines && `:${item.lines[0]}-${item.lines[1]}`}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>No sources recorded.</p>
+              )}
+              {source && (
+                <SourcePreview
+                  key={`${selected.id}-${source.path}-${source.lines?.join('-')}`}
+                  auditId={audit.id}
+                  digest={cas.digest}
+                  path={source.path}
+                  lines={source.lines}
+                  autoOpen
+                />
+              )}
+              <div className="section-actions">
+                <button className="button secondary" onClick={() => progress.toggle(selected.id)}>
+                  <Check size={16} /> {progress.reviewed.includes(selected.id) ? 'Mark Unreviewed' : 'Mark Reviewed'}
+                </button>
+                <button className="button secondary" onClick={() => ask(`Claim ${selected.id}: ${selected.text}`)}>
+                  <MessageSquare size={16} /> Ask About Claim
+                </button>
+                {editable && (
+                  <>
+                    <button
+                      className="button secondary"
+                      disabled={pending}
+                      onClick={() => show({ kind: 'claim', claim: selected })}
+                    >
+                      Edit Claim
+                    </button>
+                    <button
+                      className="button ghost"
+                      disabled={pending}
+                      onClick={() => show({ kind: 'remove', claim: selected })}
+                    >
+                      Remove Claim
+                    </button>
+                  </>
+                )}
+              </div>
+            </article>
+          ) : (
+            <p role="status">{cas.claims.length ? 'No matching claims.' : 'The specification has no claims.'}</p>
+          )}
+          {prior.data && (
+            <section>
+              <h3>Removed Claims</h3>
+              {prior.data.claims
+                .filter((claim) => !cas.claims.some((item) => item.id === claim.id))
+                .map((claim) => (
+                  <p key={claim.id}>
+                    <code>{claim.id}</code> {claim.text}
+                  </p>
+                ))}
+              {prior.data.claims.every((claim) => cas.claims.some((item) => item.id === claim.id)) && <p>None.</p>}
+            </section>
+          )}
+          <section id="claim-open-questions">
+            <h3>
+              Open Questions <span className="count">{openHeld.length}</span>
+            </h3>
+            {openHeld.length ? <ul>{heldList(openHeld)}</ul> : <p>None recorded.</p>}
+            <h3>Resolved Intent</h3>
+            {resolvedHeld.length ? <ul>{heldList(resolvedHeld)}</ul> : <p>None recorded.</p>}
+          </section>
+          <section id="claim-coverage">
+            <div className="section-head">
+              <h3>
+                Specification Coverage Map <span className="count">{Object.keys(cas.coverage).length}</span>
+              </h3>
+              {editable && (
+                <button className="button secondary" disabled={pending} onClick={() => show({ kind: 'coverage' })}>
+                  Set Coverage
+                </button>
+              )}
+            </div>
+            <p className="claim-meta">Mapping is separate from verification coverage.</p>
+            {Object.entries(cas.coverage).map(([path, item]) => (
+              <div key={path}>
+                <code>{path}</code> — {coverageLabels[item.status]} {item.claimIds.join(', ')}{' '}
+                {editable && (
+                  <button className="button ghost" disabled={pending} onClick={() => show({ kind: 'coverage', path })}>
+                    Edit
+                  </button>
+                )}
+              </div>
+            ))}
+          </section>
+        </div>
+      </ReviewLayout>
+    </div>
+  );
+}
+function Field({ name, values }: { name: string; values: string[] }) {
+  return (
+    <>
+      <h4>{name}</h4>
+      {values.length ? (
+        <ul>
+          {values.map((value, index) => (
+            <li key={index}>{value}</li>
+          ))}
+        </ul>
+      ) : (
+        <p>None recorded.</p>
+      )}
+    </>
+  );
+}
+
+function ClaimDiff({ before, after }: { before: Claim; after: Claim }) {
+  const fields: [string, string, string][] = [
+    ['Text', before.text, after.text],
+    ['Kind', before.kind, after.kind],
+    ['Parent', before.parent ?? 'None', after.parent ?? 'None'],
+    ['Sources', before.sources.map(sourceLabel).join('; ') || 'None', after.sources.map(sourceLabel).join('; ') || 'None'],
+    ['Acceptance', before.acceptance.join('; ') || 'None', after.acceptance.join('; ') || 'None'],
+    ['Assumptions', before.assumptions.join('; ') || 'None', after.assumptions.join('; ') || 'None'],
+    ['Dependencies', before.dependsOn.join('; ') || 'None', after.dependsOn.join('; ') || 'None'],
+  ];
+  return (
+    <dl>
+      {fields
+        .filter(([, old, current]) => old !== current)
+        .map(([name, old, current]) => (
+          <div key={name}>
+            <dt>{name}</dt>
+            <dd>Previous: {old}</dd>
+            <dd>Current: {current}</dd>
+          </div>
+        ))}
+    </dl>
+  );
+}
+function sourceLabel(source: Claim['sources'][number]) {
+  return source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '');
+}

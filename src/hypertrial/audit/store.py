@@ -217,6 +217,8 @@ class Store:
         )
         self._check_pointers(head)
         write_record(self.path / HEAD, json_bytes(head.model_dump(mode="json")))
+        if cas is not None and current.get("cas") != cas:
+            self.record_event("cas.head", cas)
         return head
 
     def record_event(self, kind: str, record_digest: str = "", note: str = "") -> Event:

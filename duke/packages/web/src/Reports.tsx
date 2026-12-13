@@ -6,9 +6,12 @@ import { auditTitle, countsSentence, formatDate } from './audit-model';
 import { auditHref } from './ProjectPanel';
 import ReportFile from './ReportFile';
 import { ErrorNotice } from './ui';
+import { useWorkspace } from './workspace';
+import './workflow-review.css';
 
 // Every published audit across projects, newest first by creation. The filter matches a project's name, or the revision as its row shows it, ignoring case.
 export default function Reports({ data, audits }: { data: Snapshot; audits: UseQueryResult<{ audits: AuditListItem[] }> }) {
+  const { review } = useWorkspace();
   const [filter, setFilter] = useState('');
   // An audit row names its project; an audit whose project is gone has nothing to open.
   const projects = new Map(data.projects.map(project => [project.id, project]));
@@ -18,8 +21,8 @@ export default function Reports({ data, audits }: { data: Snapshot; audits: UseQ
   const query = filter.trim().toLowerCase();
   // A revision matches by the prefix the row shows, so a query never matches text the row does not show.
   const shown = published.filter(({ audit, project }) => project.name.toLowerCase().includes(query) || audit.revision.slice(0, 7).toLowerCase().startsWith(query));
-  return <div className="page">
-    <header className="page-header"><h1>Reports</h1></header>
+  return <div className={`page ${review ? "workflow-review workflow-reports" : ""}`}>
+    <header className="page-header">{review && <p className="workflow-eyebrow">Library</p>}<h1>Reports</h1>{review && <p className="page-description">Published audit results, ready to revisit and share.</p>}</header>
     <ErrorNotice error={audits.error}/>
     {audits.isPending && <p className="page-description" role="status">Loading reports…</p>}
     {audits.isSuccess && !published.length && <div className="quiet-state">

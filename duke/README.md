@@ -1,16 +1,24 @@
-# Duke
+# Hypertrial for Mac
 
-Duke is the local Hypertrial interface. It runs on this Mac and reads everything from the Hypertrial core, which owns every audit, runner and record.
+Duke launches the local Hypertrial interface. Start it with `make dev` from the repository root or `make open` here. Use `make stop` to stop it. The launcher and development commands keep the Duke name.
 
-- **Home.** What needs you, with Dismiss and Restore; what is running; and the latest finished audits.
-- **Reports.** Every published audit across projects, filtered by project or revision, with Open Report, Open HTML and Reveal File.
-- **Projects.** Add a local Git repository. Each project lists its audits, numbered from 1 within the project.
-- **Start Audit.** Choose a revision, a scope (the whole repository or the paths you check), a model and a budget. A new revision of a repository can start from the last approved specification of an earlier audit.
-- **Specification.** Review the drafted claims and coverage, edit them, resolve held items, and approve the specification.
-- **Report.** Review the draft report, replay each bug's reproduction, and mark the review complete.
-- **Audit chat.** Ask questions about an audit. Proposed changes apply only when you choose Apply Changes.
-- **Delete.** Delete an audit that is neither running nor published.
-- **Automatic setup.** Starting an audit starts the Docker runner and builds the proof images as needed. A failed step is listed on Home until it succeeds.
-- **Settings.** Start and stop the Docker runner, build the Z3 and Lean proof-tool images, and set the Claude API key.
+## Review a project
 
-Run `make dev` from the repository root (or `make open` here) to start it and open it in your browser; `make stop` stops it. `make check` runs typecheck and unit tests, and `make verify` runs the browser tests.
+1. Open **Inbox** and add a local Git repository. The inbox lists decisions, holds, active work and recent reports. Dismissals can be restored.
+2. Select **Start Audit** in a project. Check the resolved commit, scope, model, and spending, time and round limits. The selected commit stays pinned if a branch moves while the form is open. Starting the audit can start the Docker runner, build missing images and spend from the budget. On a budget hold, raise the exhausted limits for the phase you are resuming.
+3. Review the specification. Filter by claim kind or review status, follow dependencies and inspect cited source at the pinned revision. Compare stored versions when available. Resolve open questions and recheck saved edits. If the specification changes while you edit, review the new version before trying again. Approving the displayed version starts the next run.
+4. Review the draft report. Select an outcome to inspect limits, mismatches and linked evidence. Unreached steps and historical results are identified separately. Completing review publishes a frozen report. New offline HTML exports include the evidence, and previous exports keep their original format.
+5. Compare published reports from one project. Inspect scope, trace inputs and limits before interpreting a change. Manual pairings are advisory. **Prepare Re-Audit** carries forward the selected target's scope when available and starts at the current repository head. Review the form before starting.
+
+**Chat** opens one metered thread per audit. A claim link opens the claim in the current specification when the stored record matches. For older citations, expand **Full Record** to inspect the original assumptions and acceptance criteria. A proposed edit requires **Apply Changes**.
+
+Review markers and selections are local to the audit and exact artifact digest. They have no effect on approvals or evidence. Deleting an unpublished, idle audit also clears its markers.
+
+## Navigation and settings
+
+- Use **⌘ K** or **Ctrl K** for projects, audits, revisions and actions. Use the arrow keys and Enter to choose a result. Escape closes search.
+- Drag a divider or focus it and use Left and Right. At phone widths, select an item to move to its details and use **Back to List** to return.
+- **Settings → Appearance → Workspace** switches between Review and Classic without moving projects or changing audit records. Review is the default when no preference has been saved. Theme, density, panel widths and audit defaults are saved locally.
+- Settings also shows the runner, proof tools, Claude access and diagnostics. Use an existing `ant auth login` session or set a key in macOS Keychain.
+
+See the [workspace specification](../docs/review-workspace.md) for read contracts, compatibility and verification. Run `make check` for types and unit tests or `make verify` for the browser suite too.

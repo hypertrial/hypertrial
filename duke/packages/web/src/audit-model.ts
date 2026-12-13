@@ -29,15 +29,15 @@ export const formatTime = (iso: string) => new Date(iso).toLocaleTimeString(unde
 export const auditTitle = (projectName: string, audit: Pick<AuditListItem, 'number' | 'revision'>) => `${projectName} · Audit ${audit.number} · ${audit.revision.slice(0, 7)}`;
 
 // An audit is live while Duke prepares it to run (preparing is set) or Hypertrial runs it. Hypertrial runs one audit at a time.
-export const isLiveAudit = (audit: Pick<AuditListItem, 'status' | 'preparing'>) => !!audit.preparing || isRunningStatus(audit.status);
+export const isLiveAudit = (audit: Pick<AuditListItem, 'status' | 'preparing' | 'needsRecheck'>) => !!audit.preparing || (!audit.needsRecheck && isRunningStatus(audit.status));
 // The live audit other than the one named, which blocks starting or resuming another. Only one audit can run at a time.
 export const runningAuditOf = <T extends Pick<AuditListItem, 'id' | 'status' | 'preparing'>>(audits: T[], exceptId?: string) => audits.find(audit => audit.id !== exceptId && isLiveAudit(audit));
 
 // The fields that say how an audit reads in a list or a header. stoppedByUser is on list rows only; preparing is set while Duke prepares a run.
-type AuditState = Pick<AuditSummary, 'status'> & { stoppedByUser?: boolean; preparing?: string };
+type AuditState = Pick<AuditSummary, 'status' | 'needsRecheck'> & { stoppedByUser?: boolean; preparing?: string };
 // Audits the sidebar lists under their project: live, or waiting for a person. An audit Cancel stopped needs nothing.
 const waitingForPerson = (audit: AuditState) =>
-  audit.status === 'awaiting_cas_approval' || audit.status === 'awaiting_review' || audit.status === 'interrupted' || (audit.status === 'held' && !audit.stoppedByUser);
+  !!audit.needsRecheck || audit.status === 'awaiting_cas_approval' || audit.status === 'awaiting_review' || audit.status === 'interrupted' || (audit.status === 'held' && !audit.stoppedByUser);
 export const isActiveAudit = (audit: AuditState) => isLiveAudit(audit) || waitingForPerson(audit);
 
 // The colour of an audit's status: info while it is live, success when published, quiet when stopped, attention otherwise.
@@ -49,7 +49,7 @@ export function auditTone(audit: AuditState): Tone {
   return 'attention';
 }
 // The status as a list shows it. A held audit that Cancel stopped reads as Stopped, not as Held; one being prepared reads as Getting Ready.
-export const auditStatusText = (audit: AuditState) => audit.preparing ? 'Getting Ready' : audit.stoppedByUser ? 'Stopped' : statusLabels[audit.status];
+export const auditStatusText = (audit: AuditState) => audit.preparing ? 'Getting Ready' : audit.needsRecheck ? 'Needs Recheck' : audit.stoppedByUser ? 'Stopped' : statusLabels[audit.status];
 
 // Resume continues a run that stopped: an interruption, a hold that needs only a resume, or an audit Stop stopped. Not while Duke is preparing it.
 export const canResumeAudit = (audit: Pick<AuditSummary, 'status' | 'holdAction' | 'stoppedByUser'> & { preparing?: string }) =>

@@ -108,3 +108,10 @@ describe('deriveNeeds', () => {
     expect(items[2].detail).toBe('The audit stopped before it finished. Resume it to continue.');
   });
 });
+
+it('keeps idle human edits in the inbox without claiming approval is available', () => {
+  const edit = { ...audit('edit', 'drafting_cas'), needsRecheck: true as const };
+  const input = { projects: [project], readiness: ready, audits: [edit, audit('running', 'drafting_cas')] };
+  expect(deriveNeeds(input).items.map(item => [item.auditId, item.action])).toEqual([['edit', 'Review Edits']]);
+  expect(deriveNeeds({ ...input, audits: [{ ...edit, preparing: 'Checking the runner' }] }).items).toEqual([]);
+});

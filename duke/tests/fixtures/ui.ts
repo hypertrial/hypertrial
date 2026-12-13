@@ -7,7 +7,7 @@ export const readiness = [
   { id: 'core', label: 'Hypertrial Connection', status: 'ready', detail: 'Connected to Hypertrial.' },
   { id: 'runner', label: 'Runner', status: 'ready', detail: 'Runner is running.', next: 'none' },
 ];
-export const snapshot = { projects: [project], readiness, settings: { theme: 'system' }, revision: 1 };
+export const snapshot = { projects: [project], readiness, settings: { theme: 'system', workspace: 'classic' }, revision: 1 };
 export const emptySnapshot = { ...snapshot, projects: [] };
 export const needsEmpty = { items: [], dismissed: [] };
 export const runningSystem = {

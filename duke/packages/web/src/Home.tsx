@@ -7,9 +7,12 @@ import { auditStatusText, auditTitle, auditTone, countsSentence, currentSentence
 import { auditHref } from './ProjectPanel';
 import Stepper from './Stepper';
 import { ErrorNotice, Status } from './ui';
+import { useWorkspace } from './workspace';
+import './workflow-review.css';
 
 // The home route: what needs you first, what is running, and what finished recently. Each audit row opens its audit.
 export default function Home({ data, needs, audits, add }: { data: Snapshot; needs: UseQueryResult<NeedsList>; audits: UseQueryResult<{ audits: AuditListItem[] }>; add: () => void }) {
+  const { review } = useWorkspace();
   const client = useQueryClient();
   const [showDismissed, setShowDismissed] = useState(false);
   const items = needs.data?.items ?? [];
@@ -25,8 +28,8 @@ export default function Home({ data, needs, audits, add }: { data: Snapshot; nee
   const newestFirst = (a: { audit: AuditListItem }, b: { audit: AuditListItem }) => Date.parse(b.audit.created) - Date.parse(a.audit.created);
   const running = named.filter(({ audit }) => isLiveAudit(audit)).sort(newestFirst);
   const finished = named.filter(({ audit }) => audit.status === 'published').sort(newestFirst).slice(0, 5);
-  return <div className="page">
-    <header className="page-header"><h1>Home</h1></header>
+  return <div className={`page ${review ? "workflow-review workflow-home" : ""}`}>
+    <header className="page-header">{review && <p className="workflow-eyebrow">Your Workspace</p>}<h1>{review ? "Inbox" : "Home"}</h1>{review && <p className="page-description">The decisions, active work and results that need your attention.</p>}</header>
 
     <section className="home-section" aria-labelledby="needs-title">
       <h2 id="needs-title">{heading}</h2>
@@ -37,7 +40,7 @@ export default function Home({ data, needs, audits, add }: { data: Snapshot; nee
       {needs.isSuccess && !data.projects.length && <div className="quiet-state">
         <div>
           <strong>No Projects Yet</strong>
-          <p>Add a repository to start.</p>
+          <p>{review ? "Connect a local repository, choose a revision and scope, and start your first audit." : "Add a repository to start."}</p>
           <div className="section-actions"><button className="button secondary" onClick={add}>Add Repository</button></div>
         </div>
       </div>}

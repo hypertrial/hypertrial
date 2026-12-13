@@ -1,0 +1,46 @@
+/* Review-mode surfaces for the inbox, history, setup and live run. */
+.workflow-review .workflow-eyebrow {
+  margin: 0 0 .45rem;
+  color: var(--muted, #777);
+  font-size: .72rem;
+  font-weight: 700;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+}
+.workflow-review .page-header { margin-bottom: 2rem; }
+.workflow-review .home-section, .workflow-review .project-section { margin-top: 2rem; }
+.workflow-review .work-list, .workflow-review .audit-list { border-radius: .7rem; overflow: hidden; }
+.workflow-review .work-row, .workflow-review .audit-row { padding: 1.15rem; }
+.workflow-review .work-main, .workflow-review .audit-main { min-width: 0; overflow-wrap: anywhere; }
+.workflow-review .quiet-state { padding: 2rem; border-radius: .7rem; }
+.workflow-review .workflow-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.workflow-sort { display: flex; align-items: center; gap: .6rem; font-size: .85rem; }
+.workflow-compare, .workflow-setup-note { border: 1px solid var(--line); border-radius: .7rem; padding: 1rem 1.2rem; margin: 1rem 0; }
+.workflow-compare { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.workflow-compare p { margin: .25rem 0 0; font-size: .85rem; }
+.workflow-compare-controls { display: flex; align-items: end; gap: .6rem; }
+.workflow-compare-controls label { display: grid; gap: .25rem; font-size: .8rem; }
+.workflow-setup .audit-section { border: 1px solid var(--line); border-radius: .7rem; padding: 1.3rem; margin-bottom: 1rem; }
+.workflow-setup-note { line-height: 1.5; }
+.workflow-running .workflow-progress-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .7rem; margin: 1rem 0 1.5rem; }
+.workflow-progress-counts > div { border: 1px solid var(--line); border-radius: .6rem; padding: .8rem; display: grid; gap: .2rem; }
+.workflow-progress-counts strong { font-size: 1.5rem; }
+.workflow-progress-counts span { font-size: .8rem; }
+@media (max-width: 700px) {
+  .workflow-compare, .workflow-compare-controls { align-items: stretch; flex-direction: column; }
+  .workflow-review .workflow-section-heading { align-items: start; flex-wrap: wrap; }
+  .workflow-running .workflow-progress-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workflow-review .work-row, .workflow-review .audit-row { gap: .8rem; }
+}
+.ht .workflow-setup .audit-form { max-width: none; display: grid; column-gap: 1.25rem; grid-template-columns: minmax(0,1fr); }
+.ht .workflow-setup .audit-form > * { grid-column: 1 / -1; }
+.ht .workflow-setup .audit-section { margin: 0 0 1.25rem; }
+.ht .workflow-setup .workflow-setup-note { background: var(--sidebar); border: none; margin-top: 0; }
+.ht .workflow-setup .audit-form input[type=checkbox] { width: auto; accent-color: var(--accent); }
+.ht .setup-confirmation { color: var(--muted); font-size: var(--type-control); text-align: end; }
+.ht .workflow-compare-controls label { margin-bottom: 0; }
+.ht .work-row:last-child, .ht .audit-row:last-child { border-bottom-color: transparent; }
+@media (min-width: 1150px) {
+  .ht .workflow-setup .audit-form { grid-template-columns: minmax(0,1.3fr) minmax(0,1fr); }
+  .ht .workflow-setup .audit-form > .audit-section { grid-column: auto; }
+}

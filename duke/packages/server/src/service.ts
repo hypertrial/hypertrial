@@ -83,7 +83,7 @@ export class DukeService {
   all<T>(kind: string): T[] { return (this.db.prepare('SELECT value FROM records WHERE kind=? ORDER BY rowid').all(kind) as { value: string }[]).map(row => JSON.parse(row.value)); }
   put(kind: string, id: string, value: unknown) { this.db.prepare('INSERT OR REPLACE INTO records VALUES (?,?,?)').run(kind, id, JSON.stringify(value)); }
   // Stored settings may carry keys from older builds; only the current ones are read.
-  settings(): Settings { const stored = this.get<Partial<Settings>>('settings', 'settings') ?? {}; return { theme: stored.theme ?? 'system' }; }
+  settings(): Settings { const stored = this.get<Partial<Settings>>('settings', 'settings') ?? {}; return { theme: stored.theme ?? 'system', ...(stored.workspace !== undefined && { workspace: stored.workspace }), ...(stored.density !== undefined && { density: stored.density }), ...(stored.sidebarCollapsed !== undefined && { sidebarCollapsed: stored.sidebarCollapsed }), ...(stored.navigationWidth !== undefined && { navigationWidth: stored.navigationWidth }), ...(stored.inspectorWidth !== undefined && { inspectorWidth: stored.inspectorWidth }), ...(stored.auditDefaults !== undefined && { auditDefaults: stored.auditDefaults }) }; }
   updateSettings(input: Partial<Settings>) { const result = { ...this.settings(), ...input }; this.put('settings', 'settings', result); this.changed(); return result; }
   private changed() { if (this.closed || this.refreshTimer) return; this.refreshTimer = setTimeout(() => { this.refreshTimer = undefined; this.revision++; for (const listener of this.listeners) listener(this.revision); }, 80); }
   subscribe(listener: (revision: number) => void) { this.listeners.add(listener); listener(this.revision); return () => this.listeners.delete(listener); }
@@ -180,16 +180,20 @@ export class DukeService {
   }
   async createAudit(projectId: string, input: CreateAuditInput) {
     const { path } = this.project(projectId);
-    const audit = await this.bridge.call('audit.create', { ...input, repo: path, budget: { ...defaultAuditBudget, ...input.budget } });
+    if (input.priorAuditId && (await this.registeredAudit(input.priorAuditId)).repo !== path) {
+      throw new ServiceError('Choose a prior audit from this project.', 400);
+    }
+    const audit = await this.bridge.call('audit.create', { ...input, repo: path, budget: { ...defaultAuditBudget, ...this.settings().auditDefaults, ...input.budget } });
     this.changed(); return audit;
   }
   async audit(auditId: string) { return this.presented(await this.bridge.call('audit.get', { auditId }) as AuditDetail); }
   // A run with no live run in Duke reads as interrupted: the process that ran it is gone. A reserved run is live, and while Duke prepares it, it names the step.
   // The stored status it was interrupted in is kept as the detail's meter.resumeFrom, which names the stage it stopped at.
-  private presented<T extends Pick<AuditSummary, 'id' | 'status' | 'holdAction'> & { meter?: AuditDetail['meter'] }>(audit: T): T & { preparing?: string; runError?: string } {
+  private presented<T extends Pick<AuditSummary, 'id' | 'status' | 'holdAction' | 'needsRecheck'> & { meter?: AuditDetail['meter'] }>(audit: T): T & { preparing?: string; runError?: string } {
     const runError = this.runErrors.get(audit.id);
     const shown: T & { runError?: string } = runError ? { ...audit, runError } : audit;
     if (this.auditRun?.auditId === audit.id) return this.auditRun.preparing ? { ...shown, preparing: this.auditRun.preparing } : shown;
+    if (audit.needsRecheck && audit.status === 'drafting_cas') return shown;
     if (!runningStatuses.includes(audit.status)) return shown;
     return { ...shown, status: 'interrupted', holdAction: 'resume', ...(audit.meter ? { meter: { ...audit.meter, resumeFrom: audit.status } } : {}) };
   }
@@ -219,6 +223,7 @@ export class DukeService {
     await this.bridge.call('audit.delete', { auditId });
     this.db.prepare("DELETE FROM records WHERE kind='audit-number' AND id=?").run(auditId);
     this.clearDismissals(auditId);
+    this.db.prepare("DELETE FROM records WHERE kind='review-progress' AND id LIKE ? ESCAPE '\\'").run(`${auditId.replace(/[\\%_]/g, '\\$&')}/%`);
     this.runErrors.delete(auditId);
     this.changed();
   }
@@ -337,6 +342,42 @@ export class DukeService {
   }
   async cancelAudit(auditId: string) { const audit = await this.bridge.call('audit.cancel', { auditId }); this.changed(); return audit; }
   async setAuditBudget(auditId: string, budget: AuditBudget) { const audit = await this.bridge.call('audit.setBudget', { auditId, budget }); this.changed(); return audit; }
+  // These reads are scoped to audits belonging to registered projects before forwarding.
+  private async registeredAudit(auditId: string) {
+    const audit = await this.bridge.call('audit.get', { auditId }) as AuditDetail;
+    if (audit.id !== auditId || !this.all<Project>('project').some(project => project.path === audit.repo)) throw new ServiceError('Audit not found.', 404);
+    return audit;
+  }
+  async reportView(auditId: string, query: { digest: string; offset: number; limit: number }) { await this.registeredAudit(auditId); return this.bridge.call('report.view', { auditId, ...query }); }
+  async reportEvidence(auditId: string, query: { digest: string; run: string }) { await this.registeredAudit(auditId); return this.bridge.call('report.evidence', { auditId, ...query }); }
+  async sourceExcerpt(auditId: string, query: { digest: string; path: string; first: number; last: number }) { await this.registeredAudit(auditId); return this.bridge.call('source.excerpt', { auditId, ...query }); }
+  async casHistory(auditId: string) { await this.registeredAudit(auditId); return this.bridge.call('cas.history', { auditId }); }
+  async auditProgress(auditId: string) { await this.registeredAudit(auditId); return this.bridge.call('audit.progress', { auditId }); }
+  private async progressKey(auditId: string, kind: 'cas' | 'report', digest: string) {
+    const audit = await this.registeredAudit(auditId);
+    // Core verifies its head pointers on audit.get. Only historical digests need a second membership check.
+    if (kind === 'cas' && digest !== audit.head.cas) await this.bridge.call('cas.get', { auditId, digest });
+    if (kind === 'report' && digest !== audit.head.report) await this.bridge.call('report.view', { auditId, digest, offset: 0, limit: 1 });
+    return `${auditId}/${kind}/${digest}`;
+  }
+  async reviewProgress(auditId: string, kind: 'cas' | 'report', digest: string) {
+    const key = await this.progressKey(auditId, kind, digest);
+    return this.get<{ reviewed: string[]; selected: string | null }>('review-progress', key) ?? { reviewed: [], selected: null };
+  }
+  async updateReviewProgress(auditId: string, kind: 'cas' | 'report', digest: string, patch: { selected?: string | null; item?: string; reviewed?: boolean }) {
+    const key = await this.progressKey(auditId, kind, digest);
+    const result = this.db.transaction(() => {
+      const current = this.get<{ reviewed: string[]; selected: string | null }>('review-progress', key) ?? { reviewed: [], selected: null };
+      const reviewed = new Set(current.reviewed);
+      if (patch.item !== undefined) { if (patch.reviewed) reviewed.add(patch.item); else reviewed.delete(patch.item); }
+      const next = { reviewed: [...reviewed], selected: patch.selected === undefined ? current.selected : patch.selected };
+      this.put('review-progress', key, next);
+      return next;
+    }).immediate();
+    // A personal review marker is not a workspace revision. Broadcasting it
+    // would refresh every audit and its evidence on each navigation click.
+    return result;
+  }
   inventory(auditId: string, offset: number, limit: number) { return this.bridge.call('inventory.get', { auditId, offset, limit }); }
   record(auditId: string, digest: string) { return this.bridge.call('record.get', { auditId, digest }); }
   cas(auditId: string, digest?: string) { return this.bridge.call('cas.get', { auditId, digest }); }

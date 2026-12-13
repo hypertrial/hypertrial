@@ -123,6 +123,7 @@ export class FakeAudits {
   constructor(private readonly page: Page) {
     // The claim c1 as a record, so a chat link to it can find the claim in the specification.
     this.records.set(digest('a'), { id: 'c1', text: 'Queue entries are ordered by arrival.' });
+    this.records.set(digest('1'), { claims: [digest('a'), digest('b')] });
   }
 
   // Serves every /api/v1 route the audit screens use. Requests are recorded for the spec to assert on.

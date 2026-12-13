@@ -43,7 +43,9 @@ export function deriveNeeds(input: NeedsInput): NeedsList {
   if (setup) items.push({ id: 'setup:mac', kind: 'setup', title: 'This Mac Is Not Ready', detail: setup, action: 'Open Settings', href: '/settings' });
   // An audit belongs to the project it is listed under. A stopped audit is one the person cancelled, and a preparing one is Duke's to finish: neither needs anything from them.
   for (const audit of input.audits) {
-    const need = auditNeeds[audit.status];
+    const need = audit.needsRecheck && audit.status === 'drafting_cas'
+      ? { kind: 'approve-cas' as const, detail: () => 'Your edits need a new specification check before approval.', action: 'Review Edits' }
+      : auditNeeds[audit.status];
     const project = input.projects.find(candidate => candidate.id === audit.projectId);
     if (!need || !project || audit.stoppedByUser || audit.preparing) continue;
     const id = `${need.kind}:${audit.id}`;

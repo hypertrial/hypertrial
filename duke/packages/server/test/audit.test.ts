@@ -77,6 +77,36 @@ async function tick(ms: number) {
 const auditSummary = (overrides: Record<string, unknown> = {}) => ({ ...examples.auditCreated, ...overrides });
 
 describe('audit routes', () => {
+  it('validates workspace reads and persists markers by exact audit and digest', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, repo: project.path });
+      s.handlers['cas.get'] = params => ({ ...examples.casView, digest: params.digest });
+      const url = `/api/v1/audits/${auditId}/review-progress?kind=cas&digest=${digest}`;
+      expect(await (await s.get(url)).json()).toEqual({ reviewed: [], selected: null });
+      expect(await (await s.send('PATCH', url, { item: 'claim-1', reviewed: true, selected: 'claim-1' })).json()).toEqual({ reviewed: ['claim-1'], selected: 'claim-1' });
+      expect(await (await s.send('PATCH', url, { selected: null })).json()).toEqual({ reviewed: ['claim-1'], selected: null });
+      expect(await (await s.get(url.replace(digest, otherDigest))).json()).toEqual({ reviewed: [], selected: null });
+      expect((await s.send('PATCH', url, { item: 'claim-1' })).status).toBe(400);
+      expect((await s.get(`/api/v1/audits/${auditId}/source?digest=${digest}&path=a&first=1&last=201`)).status).toBe(400);
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, repo: '/unregistered' });
+      expect((await s.get(url)).status).toBe(404);
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, repo: project.path });
+      s.handlers['audit.delete'] = () => null;
+      expect((await s.send('DELETE', `/api/v1/audits/${auditId}`)).status).toBe(204);
+      expect(await (await s.get(url)).json()).toEqual({ reviewed: [], selected: null });
+    } finally { await s.server.close(); }
+  });
+
+  it('shows an idle edited CAS as drafting, not interrupted', async () => {
+    const s = await signIn();
+    try {
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, status: 'drafting_cas', needsRecheck: true });
+      expect(await (await s.get(`/api/v1/audits/${auditId}`)).json()).toMatchObject({ status: 'drafting_cas', needsRecheck: true });
+    } finally { await s.server.close(); }
+  });
+
   it('refuses a mutation without the CSRF token or the session', async () => {
     const s = await signIn();
     const project = await registerProject(s);
@@ -119,6 +149,7 @@ describe('audit routes', () => {
       const created = await s.send('POST', `/api/v1/projects/${project.id}/audits`, { revision, scope: { paths: ['src'], note: 'queue' }, model: 'claude-haiku-5-5' });
       expect(created.status).toBe(201);
       expect(s.call).toHaveBeenLastCalledWith('audit.create', { repo: project.path, revision, scope: { paths: ['src'], note: 'queue' }, model: 'claude-haiku-5-5', budget: defaultAuditBudget });
+      s.handlers['audit.get'] = params => ({ ...examples.auditGet, id: params.auditId, repo: project.path });
       await s.send('POST', `/api/v1/projects/${project.id}/audits`, { revision, scope: { paths: [], note: '' }, model: 'claude-haiku-5-5', budget: { dollars: 5 }, priorAuditId: 'audit-0a1b2c3d4e5f6070' });
       expect(s.call).toHaveBeenLastCalledWith('audit.create', expect.objectContaining({ budget: { ...defaultAuditBudget, dollars: 5 }, priorAuditId: 'audit-0a1b2c3d4e5f6070' }));
     } finally { s.server.close(); }
@@ -404,11 +435,26 @@ describe('audit routes', () => {
     const s = await signIn();
     try {
       const project = await registerProject(s);
+      s.handlers['audit.get'] = params => ({ ...examples.auditGet, id: params.auditId, repo: project.path });
       s.handlers['audit.create'] = params => ({ ...examples.auditCreated, prior: params.priorAuditId });
       const created = await s.send('POST', `/api/v1/projects/${project.id}/audits`, { revision, scope: { paths: [], note: '' }, model: 'claude-haiku-5-5', priorAuditId: 'audit-1a2b3c4d5e6f7081' });
       expect(created.status).toBe(201);
       expect(s.call).toHaveBeenCalledWith('audit.create', expect.objectContaining({ priorAuditId: 'audit-1a2b3c4d5e6f7081' }));
     } finally { s.server.close(); }
+  });
+
+  it('refuses to seed a re-audit from another registered project before creation', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      const other = await registerProject(s);
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, repo: other.path });
+      const response = await s.send('POST', `/api/v1/projects/${project.id}/audits`, {
+        revision, scope: { paths: [], note: '' }, model: 'claude-haiku-5-5', priorAuditId: auditId,
+      });
+      expect(response.status).toBe(400);
+      expect(s.call).not.toHaveBeenCalledWith('audit.create', expect.anything());
+    } finally { await s.server.close(); }
   });
 
   it('sends a chat message to the audit, reads its history, and refuses a message over 4000 characters without asking Hypertrial', async () => {

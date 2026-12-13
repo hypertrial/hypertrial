@@ -1,5 +1,7 @@
 # Hypertrial v1 design
 
+The [review workspace](review-workspace.md) defines the application layout, inspection contracts, preview and acceptance criteria for this workflow.
+
 Hypertrial audits existing software. Duke is its only human interface. Mentat agents (Generators and Discriminators) work with the user throughout an audit. This document is the specification every change is written against. It mirrors the Notion page "Hypertrial v1 Design" and its workflow diagram, plus the implementation decisions taken on 2026-12-11.
 
 ## Audit at a glance

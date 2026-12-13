@@ -68,7 +68,7 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
     if (result) { setStartedOperation(result.operationId); setConfirmRecreate(false); }
   };
   return <>
-    <p className="page-description">Duke runs checks in a Docker runner on this Mac.</p>
+    <p className="page-description">Hypertrial runs checks in a Docker runner on this Mac.</p>
     <div className="section-actions"><button className="button secondary" disabled={busy || system.isFetching} onClick={() => void system.refetch()}>Check Again</button></div>
     {!confirmRecreate && <ErrorNotice error={error}/>}
     {system.isError && <ErrorNotice error={system.error}/>}
@@ -102,6 +102,14 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
       </div>
     </section>}
     {status && <KeychainSection status={status.apiKey} signedIn={status.claude.ready}/>}
+    {status && <details className="diagnostics">
+      <summary>Diagnostics</summary>
+      <dl className="review-scope">
+        <div><dt>Hypertrial</dt><dd>{status.core.version}</dd></div>
+        <div><dt>Package Digest</dt><dd><code>{status.core.packageDigest}</code></dd></div>
+        <div><dt>Claude Access</dt><dd>{status.claude.detail}</dd></div>
+      </dl>
+    </details>}
     {confirmRecreate && <Dialog title="Recreate Runner?" close={() => setConfirmRecreate(false)}>
       <p className="dialog-copy">Deletes the runner VM and all its images.</p>
       <ErrorNotice error={error}/>

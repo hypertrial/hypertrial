@@ -16,6 +16,7 @@
     "check": "sh scripts/verify"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.56.1",
     "@types/node": "^24.10.0",
     "tsx": "^4.20.6",

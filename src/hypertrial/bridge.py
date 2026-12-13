@@ -11,7 +11,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import colima, identity, image, image_templates, keychain, process, proof_checker
+from . import colima, gitio, identity, image, image_templates, keychain, process, proof_checker
 from .agent_claude import MODELS, ClaudeAgent, claude_status
 from .audit import cas, chat, engine, execute, export, human
 from .audit.agents import Backend, ClaudeBackend
@@ -20,10 +20,19 @@ from .audit.records import (
     Audit,
     AuditStatus,
     Budget,
+    CasVersion,
+    Check,
+    Claim,
+    FasVersion,
+    Finding,
+    Gap,
     Inventory,
+    Obligation,
     Report,
     ReportState,
     ResultKind,
+    ResultRow,
+    RunRecord,
     Scope,
 )
 from .audit.store import Store, list_audits
@@ -55,6 +64,11 @@ _ALLOWED = {
     "inventory.get": {"auditId", "offset", "limit"},
     "record.get": {"auditId", "digest"},
     "cas.get": {"auditId", "digest"},
+    "cas.history": {"auditId"},
+    "report.view": {"auditId", "digest", "offset", "limit"},
+    "report.evidence": {"auditId", "digest", "run"},
+    "source.excerpt": {"auditId", "digest", "path", "first", "last"},
+    "audit.progress": {"auditId"},
     "cas.edit": {"auditId", "baseDigest", "edits"},
     "decision.prepare": {"auditId", "kind", "digest"},
     "decision.commit": {"token", "requestId"},
@@ -284,6 +298,8 @@ def _store_summary(store, state):
         **_audit_summary(audit, engine.read_meter(store)),
         "stoppedByUser": audit.status is AuditStatus.HELD and audit.hold_reason == engine.CANCELLED,
     }
+    if _needs_recheck(store, head, audit):
+        summary["needsRecheck"] = True
     if head.report is not None:
         report = store.get(head.report, Report)
         if report.state is ReportState.PUBLISHED:
@@ -298,6 +314,14 @@ def _store_summary(store, state):
             if page is not None:
                 summary["htmlPath"] = page
     return summary
+
+
+def _needs_recheck(store, head, audit):
+    if head.cas is None or audit.status is not AuditStatus.DRAFTING_CAS:
+        return False
+    if engine.read_meter(store).running is not None:
+        return False
+    return any(event.kind == "cas.edit" and event.record == head.cas for event in store.events())
 
 
 @contextmanager
@@ -814,6 +838,7 @@ class Bridge:
                 prior["reportDigest"] = prior_head.report
         return {
             **_audit_summary(audit, meter),
+            **({"needsRecheck": True} if _needs_recheck(store, head, audit) else {}),
             "report": report,
             "prior": prior,
             "head": {
@@ -941,6 +966,254 @@ class Bridge:
         except FileNotFoundError as exc:
             raise BridgeNotFound("Unknown CAS version") from exc
 
+    def _workspace_report(self, store, digest):
+        try:
+            report = store.get(digest, Report)
+        except (FileNotFoundError, ValueError) as exc:
+            raise BridgeNotFound("Unknown report") from exc
+        if report.audit != store.get(store.head().audit, Audit).id:
+            raise BridgeNotFound("Unknown report")
+        return report
+
+    def report_view(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest = _string(params, "digest", maximum=64)
+        report = self._workspace_report(store, digest)
+        offset, limit = params.get("offset", 0), params.get("limit", 50)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer from 1 to 100")
+        entries = (
+            [("result", row) for row in report.results]
+            + [("finding", name) for name in report.findings]
+            + [("gap", name) for name in report.gaps]
+        )
+        base = {
+            "digest": digest,
+            "revision": report.revision,
+            "scope": report.scope.model_dump(mode="json"),
+            "cas": report.cas,
+            "fas": report.fas,
+            "summary": report.summary,
+            "state": report.state,
+            "total": len(entries),
+            "offset": offset,
+        }
+
+        def make(count):
+            value = {
+                **base,
+                "next": offset + count if offset + count < len(entries) else None,
+                "results": [],
+                "obligations": [],
+                "findings": [],
+                "gaps": [],
+                "missing": [],
+            }
+            refs = set()
+            for kind, item in entries[offset : offset + count]:
+                if isinstance(item, ResultRow):
+                    value["results"].append(item.model_dump(mode="json"))
+                    refs.add(item.obligation)
+                else:
+                    try:
+                        record = store.get(item, Finding if kind == "finding" else Gap)
+                        value[kind + "s"].append({**record.model_dump(mode="json"), "digest": item})
+                    except (OSError, ValueError):
+                        value["missing"].append(item)
+            if refs:
+                # Replaced obligations are linked by the report's gap and finding records,
+                # rather than by its current FAS. Follow only report-owned links.
+                candidates = []
+                try:
+                    candidates.extend(store.get(report.fas, FasVersion).obligations)
+                except (OSError, ValueError):
+                    value["missing"].append(report.fas)
+                for name in report.gaps:
+                    try:
+                        gap = store.get(name, Gap)
+                        if gap.ref in refs:
+                            candidates.extend(gap.depends)
+                    except (OSError, ValueError):
+                        value["missing"].append(name)
+                for name in report.findings:
+                    try:
+                        finding = store.get(name, Finding)
+                        if finding.obligation not in refs:
+                            continue
+                        for run_name in finding.runs:
+                            try:
+                                run = store.get(run_name, RunRecord)
+                            except (OSError, ValueError):
+                                value["missing"].append(run_name)
+                                continue
+                            try:
+                                candidates.extend(store.get(run.check, Check).depends)
+                            except (OSError, ValueError):
+                                value["missing"].append(run.check)
+                    except (OSError, ValueError):
+                        value["missing"].append(name)
+                resolved = set()
+                for name in dict.fromkeys(candidates):
+                    try:
+                        obligation = store.get(name, Obligation)
+                        ref = f"{obligation.id}@{obligation.version}"
+                        if ref in refs:
+                            value["obligations"].append(
+                                {**obligation.model_dump(mode="json"), "digest": name}
+                            )
+                            resolved.add(ref)
+                    except (OSError, ValueError):
+                        value["missing"].append(name)
+                value["missing"].extend(f"obligation:{ref}" for ref in sorted(refs - resolved))
+                value["missing"] = list(dict.fromkeys(value["missing"]))
+            return value
+
+        count = min(limit, max(0, len(entries) - offset))
+        while True:
+            value = make(count)
+            if len(json_bytes({"id": "x" * 256, "result": value})) <= MAX_MESSAGE:
+                return value
+            if count <= 1:
+                raise TooLarge("A report entry exceeds the frame limit")
+            count //= 2
+
+    def report_evidence(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        report = self._workspace_report(store, _string(params, "digest", maximum=64))
+        run = _string(params, "run", maximum=64)
+        linked = {name for row in report.results for name in row.replay}
+        for name in report.findings:
+            try:
+                linked.update(store.get(name, Finding).runs)
+            except (OSError, ValueError):
+                pass
+        if run not in linked:
+            raise BridgeNotFound("Run is not linked from this report")
+        try:
+            record = store.get(run, RunRecord)
+            return {
+                "run": record.model_dump(mode="json"),
+                "check": store.get(record.check, Check).model_dump(mode="json"),
+            }
+        except (OSError, ValueError) as exc:
+            raise BridgeNotFound("Evidence is unavailable") from exc
+
+    def source_excerpt(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        digest, path = _string(params, "digest", maximum=64), _string(params, "path")
+        first, last = params.get("first"), params.get("last")
+        if (
+            type(first) is not int
+            or type(last) is not int
+            or first < 1
+            or last < first
+            or last - first >= 200
+        ):
+            raise ValueError("first and last must name at most 200 inclusive lines")
+        try:
+            version = store.get(digest, CasVersion)
+            if not any(
+                source.path == path
+                for name in version.claims
+                for source in store.get(name, Claim).sources
+            ):
+                raise BridgeNotFound("Source is not cited by this CAS")
+            audit = store.get(store.head().audit, Audit)
+            meter = engine.read_meter(store)
+            if meter.inventory is None:
+                raise BridgeNotFound("Pinned inventory is unavailable")
+            inventory = store.get(meter.inventory, Inventory)
+            items = [
+                item
+                for item in engine.in_scope(inventory, audit.scope.paths)
+                if item.path == path and not item.symlink
+            ]
+            if inventory.revision != audit.revision or len(items) != 1:
+                raise BridgeNotFound("Source is not in the pinned scope")
+            _, blob, data = gitio.read_file_entry(Path(audit.repo), audit.revision, path)
+            if blob != items[0].blob_digest:
+                raise BridgeNotFound("Pinned source identity changed")
+            text = data.decode("utf-8")
+            lines = text.split("\n")
+            if lines[-1] == "":
+                lines.pop()
+            if last > len(lines):
+                raise ValueError("line range exceeds source length")
+            return {
+                "revision": audit.revision,
+                "path": path,
+                "first": first,
+                "last": last,
+                "total": len(lines),
+                "text": "\n".join(lines[first - 1 : last])
+                + ("\n" if last < len(lines) or text.endswith("\n") else ""),
+            }
+        except (FileNotFoundError, UnicodeDecodeError) as exc:
+            raise BridgeNotFound("Source is unavailable") from exc
+
+    def cas_history(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        # Prefer actual head transitions, even when the legacy inventory scan
+        # must stop early. Older stores may only contain recoverable snapshots.
+        head = store.head()
+        known = [name for name in (head.cas, head.approved_cas) if name]
+        known.extend(
+            event.record
+            for event in reversed(store.events())
+            if event.kind in {"cas.head", "cas.edit"} and event.record
+        )
+        names = list(dict.fromkeys([*known, *store._names()]))
+        partial = len(names) > 5000
+        versions = []
+        for name in names[:5000]:
+            try:
+                version = store.get(name, CasVersion)
+            except (OSError, ValueError):
+                continue
+            versions.append(
+                {"digest": name, "version": version.version, "status": version.qualification.status}
+            )
+        versions.sort(key=lambda item: (item["version"], item["digest"]), reverse=True)
+        if len(versions) > 200:
+            partial = True
+            versions = versions[:200]
+        return {"versions": versions, "partial": partial}
+
+    def audit_progress(self, params):
+        store = _open_audit(self.state, _audit_id(params))
+        head = store.head()
+        stale = store.stale()
+        cas = store.get(head.cas, CasVersion) if head.cas and head.cas not in stale else None
+        fas = store.get(head.fas, FasVersion) if head.fas and head.fas not in stale else None
+        # A new CAS may be awaiting qualification while the old FAS is still at head.
+        if not cas or (fas and fas.cas != head.cas):
+            fas = None
+        claims = len(cas.claims) if cas else None
+        obligations = len(fas.obligations) if fas else None
+        settled = None
+        if fas and head.report and head.report not in stale:
+            report = store.get(head.report, Report)
+            if report.cas == head.cas and report.fas == head.fas:
+                try:
+                    current = {
+                        f"{obligation.id}@{obligation.version}": name
+                        for name in fas.obligations
+                        for obligation in [store.get(name, Obligation)]
+                    }
+                    settled = sum(
+                        1
+                        for row in report.results
+                        if row.fresh
+                        and row.obligation in current
+                        and current[row.obligation] not in stale
+                    )
+                except (OSError, ValueError):
+                    pass  # An incomplete FAS cannot provide an authoritative count.
+        # No head pointer identifies all checks in progress.
+        return {"claims": claims, "obligations": obligations, "checks": None, "settled": settled}
+
     def cas_edit(self, params):
         store = _open_audit(self.state, _audit_id(params))
         digest = human.edit_cas(
@@ -1033,6 +1306,16 @@ class Bridge:
             return self.record_get(params)
         if method == "cas.get":
             return self.cas_get(params)
+        if method == "cas.history":
+            return self.cas_history(params)
+        if method == "report.view":
+            return self.report_view(params)
+        if method == "report.evidence":
+            return self.report_evidence(params)
+        if method == "source.excerpt":
+            return self.source_excerpt(params)
+        if method == "audit.progress":
+            return self.audit_progress(params)
         if method == "cas.edit":
             return self.cas_edit(params)
         if method == "decision.prepare":

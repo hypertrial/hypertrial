@@ -5,6 +5,7 @@ runs nothing: every string an agent or the repository produced is escaped before
 """
 
 import html
+import json
 import shutil
 from pathlib import Path
 
@@ -36,51 +37,157 @@ def linked_records(store: Store, report: Report) -> dict[str, dict]:
     return found
 
 
-def _table(headers: list[str], rows: list[list[str]]) -> str:
-    head = "".join(f"<th>{html.escape(header)}</th>" for header in headers)
-    body = "".join(
-        "<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in row) + "</tr>" for row in rows
+def _text(value: object) -> str:
+    return html.escape(str(value))
+
+
+def _json(value: object) -> str:
+    return html.escape(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = False) -> str:
+    """One linked run, with its comparisons and complete stored records."""
+    try:
+        run = store.read_json(name)
+    except (OSError, ValueError):
+        return (
+            f"<details><summary>Run {_text(name)}</summary><p>Run record unavailable.</p></details>"
+        )
+    check_digest = run.get("check")
+    check = None
+    if isinstance(check_digest, str):
+        try:
+            check = store.read_json(check_digest)
+        except (OSError, ValueError):
+            pass
+    # A shared trace can pass one obligation and fail another. Keep the full
+    # record below, but only call out mismatches that test this result.
+    relevant = {
+        step["id"]
+        for step in (check or {}).get("body", {}).get("steps", [])
+        if obligation in step["expect"]["obligations"]
+    }
+    observations = []
+    for observation in run.get("observations", []):
+        if observation.get("matched") is False and observation.get("step") in relevant:
+            observations.append(
+                f"<li><strong>Step {_text(observation.get('step', 'unknown'))}, "
+                f"observation {_text(observation.get('observation', 'unknown'))}</strong>"
+                f"<dl><dt>Expected</dt><dd><code>{_json(observation.get('expected'))}</code></dd>"
+                f"<dt>Observed</dt><dd><code>{_json(observation.get('observed'))}</code></dd></dl></li>"
+            )
+    mismatches = "".join(observations)
+    if mismatches:
+        mismatches = f"<h4>Recorded mismatches</h4><ul>{mismatches}</ul>"
+    unattempted = run.get("unattempted", [])
+    unreached = (
+        "<h4>Unreached steps</h4><ul>"
+        + "".join(f"<li>{_text(step)}</li>" for step in unattempted)
+        + "</ul>"
+        if unattempted
+        else ""
     )
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+    check_record = (
+        f"<pre>{_json(check)}</pre>" if check is not None else "<p>Check record unavailable.</p>"
+    )
+    label = "Reproduction run" if reproduction else "Run"
+    return (
+        f"<details><summary>{label} {_text(name)} · {_text(run.get('outcome', 'unknown'))}</summary>"
+        f"<p>Revision: <code>{_text(run.get('revision', 'unknown'))}</code><br>"
+        f"Check: <code>{_text(check_digest or 'unavailable')}</code></p>"
+        f"{mismatches}{unreached}"
+        f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre>"
+        f"<h4>Complete check and trace or proof</h4>{check_record}</details>"
+    )
 
 
 def page(store: Store, report: Report, digest: str) -> str:
-    findings = [store.get(name, Finding) for name in report.findings]
-    gaps = [store.get(name, Gap) for name in report.gaps]
-    results = _table(
-        ["Obligation", "Result", "Applicability", "Fresh", "Coverage", "Limits"],
-        [
-            [
-                row.obligation,
-                str(row.result),
-                row.applicability,
-                "yes" if row.fresh else "no",
-                row.coverage,
-                row.limits,
+    findings = [(name, store.get(name, Finding)) for name in report.findings]
+    gaps = [(name, store.get(name, Gap)) for name in report.gaps]
+    current = [row for row in report.results if row.fresh]
+    historical = [row for row in report.results if not row.fresh]
+    counts = (
+        ("Supported bugs", sum(row.result == "bug" for row in current)),
+        ("Established", sum(row.result == "established" for row in current)),
+        ("Model results with gaps", sum(row.result == "model_result_with_gap" for row in current)),
+        ("Gap outcomes", sum(row.result == "gap" for row in current)),
+        ("Separate gap records", len(gaps)),
+        ("Historical or stale results", len(historical)),
+    )
+    tally = "".join(f"<li><strong>{count}</strong> {_text(label)}</li>" for label, count in counts)
+
+    def rows(items):
+        cards = []
+        for row in items:
+            linked_findings = [
+                (name, item) for name, item in findings if item.obligation == row.obligation
             ]
-            for row in report.results
-        ],
-    )
-    finding_table = _table(
-        ["Obligation", "Verdict", "State", "Statement"],
-        [
-            [item.obligation, str(item.verdict), str(item.state), item.statement]
-            for item in findings
-        ],
-    )
-    gap_table = _table(
-        ["Reference", "Label", "Reason"],
-        [[gap.ref, str(gap.label), gap.reason] for gap in gaps],
+            runs = list(
+                dict.fromkeys(
+                    [*row.replay, *(name for _, item in linked_findings for name in item.runs)]
+                )
+            )
+            descriptions = "".join(
+                f"<li><strong>{_text(item.verdict)} · {_text(item.state)}</strong>: "
+                f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span></li>'
+                for name, item in linked_findings
+            )
+            finding_html = f"<h4>Findings</h4><ul>{descriptions}</ul>" if descriptions else ""
+            reproductions = {item.reproduction for _, item in linked_findings if item.reproduction}
+            evidence = "".join(
+                _evidence(store, name, row.obligation, reproduction=name in reproductions)
+                for name in runs
+            )
+            if not evidence:
+                evidence = "<p>No linked runs were recorded for this result.</p>"
+            cards.append(
+                f"<article><h3>{_text(row.obligation)}</h3>"
+                f"<p><strong>{_text(row.result)}</strong> · {_text(row.applicability)} · "
+                f"{'current' if row.fresh else 'historical or stale'}</p>"
+                f"<dl><dt>Evidence standard</dt><dd>{_text(row.evidence)}</dd>"
+                f"<dt>Coverage</dt><dd>{_text(row.coverage)}</dd>"
+                f"<dt>Limits</dt><dd>{_text(row.limits)}</dd></dl>"
+                f"{finding_html}<h4>Technical evidence</h4>{evidence}</article>"
+            )
+        return "".join(cards) or "<p>None recorded.</p>"
+
+    gap_items = (
+        "".join(
+            f"<li><strong>{_text(gap.ref)} · {_text(gap.label)}</strong>: {_text(gap.reason)} "
+            f'<span class="digest">Gap {_text(name)}</span></li>'
+            for name, gap in gaps
+        )
+        or "<li>None recorded.</li>"
     )
     scope = ", ".join(report.scope.paths) or "the whole revision"
+    # The server permits static inline CSS; the document remains readable without it.
+    style = """<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { max-width: 76rem; margin: auto; padding: 1rem; overflow-wrap: anywhere; }
+code, pre, .digest { overflow-wrap: anywhere; word-break: break-word; }
+pre { white-space: pre-wrap; padding: .8rem; border: 1px solid; border-radius: .4rem; }
+ul.counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .6rem; padding: 0; list-style: none; }
+ul.counts li, article { border: 1px solid; border-radius: .5rem; padding: .8rem; }
+ul.counts strong { display: block; font-size: 1.6rem; }
+article { margin: 1rem 0; } dt { font-weight: bold; } dd { margin: 0 0 .6rem; }
+details { margin: .6rem 0; padding: .5rem; border: 1px solid; border-radius: .4rem; }
+summary { cursor: pointer; overflow-wrap: anywhere; } .digest { display: block; font-size: .85em; }
+</style>"""
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
-        f"<title>Audit {html.escape(report.audit)} report</title></head><body>\n"
-        f"<h1>Audit report</h1>\n<p>{html.escape(report.summary)}</p>\n"
-        f"<p>Audit {html.escape(report.audit)} at revision {html.escape(report.revision)}; "
-        f"scope: {html.escape(scope)}.</p>\n"
-        f"<h2>Results</h2>\n{results}\n<h2>Findings</h2>\n{finding_table}\n"
-        f"<h2>Gaps</h2>\n{gap_table}\n<p>Report digest {html.escape(digest)}</p>\n</body></html>\n"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>Audit {_text(report.audit)} report</title>{style}</head><body><main>\n"
+        f"<h1>Audit report</h1><p>{_text(report.summary)}</p>"
+        f'<ul class="counts">{tally}</ul>'
+        f"<p>Audit {_text(report.audit)} at revision <code>{_text(report.revision)}</code>; "
+        f"scope: {_text(scope)}.</p>"
+        f"<h2>Current outcomes</h2>{rows(current)}"
+        f"<h2>Separate gap records</h2><ul>{gap_items}</ul>"
+        f"<h2>Historical and stale results</h2><p>These results are retained as context; "
+        f"they do not establish the current implementation.</p>{rows(historical)}"
+        f"<footer><h2>Report provenance</h2><p>Report digest <code>{_text(digest)}</code><br>"
+        f"CAS <code>{_text(report.cas)}</code><br>FAS <code>{_text(report.fas)}</code></p></footer>"
+        "</main></body></html>\n"
     )
 
 

@@ -48,7 +48,7 @@ export default function DecisionDialog({ kind, audit, digest, close, refused }: 
   return <Dialog title={kind === 'cas.approval' ? 'Approve Specification' : 'Complete Review'} close={close} locked={commit.isPending || prepare.isPending}>
     {!summary && <p className="dialog-copy" role="status">Preparing…</p>}
     {summary && <>
-      <p className="dialog-copy">{kind === 'cas.approval' ? 'You are approving exactly this version.' : 'You are completing review of exactly this report.'}</p>
+      <p className="dialog-copy">{kind === 'cas.approval' ? 'You are approving exactly this version. Approval starts the next run and can spend the remaining audit budget.' : 'You are completing review of exactly this report. This publishes a frozen report.'}</p>
       <dl className="review-scope">
         {cas && <>
           <div><dt>Version</dt><dd>{cas.version}</dd></div>

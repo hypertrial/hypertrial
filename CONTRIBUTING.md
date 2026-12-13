@@ -7,7 +7,7 @@ uv sync --locked
 scripts/verify-fast
 ```
 
-`make help` lists the Make targets that wrap these commands. Run `scripts/verify` before pushing. The hosted CI check only parses tracked Python and checks commit whitespace; it does not run the gates.
+`make help` lists the Make targets that wrap these commands. Run `scripts/verify` before pushing. Hosted CI checks tracked Python syntax and commit whitespace, then typechecks, tests and builds Duke in a separate job. Run the Core suite and browser checks locally.
 
 ## Docker runner
 

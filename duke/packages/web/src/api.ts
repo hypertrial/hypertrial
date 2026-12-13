@@ -1,4 +1,4 @@
-import type { AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditListItem, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, Project, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
+import type { AuditProgress, CasHistory, ReportPage, ReportEvidence, ReviewProgress, SourceExcerpt, AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditListItem, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, Project, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
 let csrf = '';
 let pendingNonce: string | null = null;
 // The launch nonce is single use: it is posted once and then dropped.
@@ -60,3 +60,27 @@ export function onAuditEvent(events: EventSource, listener: (event: AuditEvent) 
   events.addEventListener(auditEventName, handler);
   return () => events.removeEventListener(auditEventName, handler);
 }
+
+// Artifact reads pin the digest even when the head changes during review.
+export const getProgress = (id: string) => request<AuditProgress>(`/audits/${segment(id)}/progress`);
+export const getCasHistory = (id: string) => request<CasHistory>(`/audits/${segment(id)}/cas/history`);
+export async function getReportPage(id: string, digest: string, offset = 0) {
+  const page = await request<ReportPage>(`/audits/${segment(id)}/report-view?${new URLSearchParams({ digest, offset: String(offset), limit: '50' })}`);
+  if (page.digest !== digest || page.offset !== offset || (page.next !== null && (page.next <= offset || page.next >= page.total))) {
+    throw new Error('The report page does not match the requested snapshot. Reload the report.');
+  }
+  return page;
+}
+export const getEvidence = (id: string, digest: string, run: string) =>
+  request<ReportEvidence>(`/audits/${segment(id)}/evidence?${new URLSearchParams({ digest, run })}`);
+export const getSourceExcerpt = (id: string, digest: string, path: string, first: number, last: number) =>
+  request<SourceExcerpt>(`/audits/${segment(id)}/source?${new URLSearchParams({ digest, path, first: String(first), last: String(last) })}`);
+
+export type ReviewKind = 'cas' | 'report';
+export type ReviewUpdate = { selected: string } | { item: string; reviewed: boolean };
+const progressPath = (id: string, kind: ReviewKind, digest: string) =>
+  `/audits/${segment(id)}/review-progress?${new URLSearchParams({ kind, digest })}`;
+export const getReviewProgress = (id: string, kind: ReviewKind, digest: string) =>
+  request<ReviewProgress>(progressPath(id, kind, digest));
+export const updateReviewProgress = (id: string, kind: ReviewKind, digest: string, change: ReviewUpdate) =>
+  patch<ReviewProgress>(progressPath(id, kind, digest), change);

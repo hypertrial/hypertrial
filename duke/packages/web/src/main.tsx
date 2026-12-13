@@ -7,6 +7,9 @@ import './styles.css';
 import './home.css';
 import './settings.css';
 import './audit.css';
+import '@fontsource-variable/geist';
+import '@fontsource-variable/geist-mono';
+import './workspace.css';
 
 // Keep the nonce out of the router and history: it is read once, then the URL is cleared before render.
 if (location.pathname === '/launch') {

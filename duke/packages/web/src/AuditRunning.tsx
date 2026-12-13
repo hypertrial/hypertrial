@@ -1,26 +1,34 @@
+import { useQuery } from '@tanstack/react-query';
 import type { AuditDetail } from '@hypertrial/contracts';
 import { useAuditActions } from './audit-actions';
 import { currentSentence, eventSentence, formatTime, isRunningStatus, money } from './audit-model';
 import { ErrorNotice } from './ui';
+import { getProgress } from './api';
+import { useWorkspace } from './workspace';
+import './workflow-review.css';
 
 // The view while a run is live, or while Duke prepares it. Progress arrives by refetching the audit.
 // Stop is offered once Hypertrial runs the audit; a preparation has no run to stop yet.
 export default function AuditRunning({ audit }: { audit: AuditDetail }) {
+  const { review } = useWorkspace();
+  const progress = useQuery({ queryKey: ['progress', audit.id], queryFn: () => getProgress(audit.id), enabled: review, refetchInterval: review ? 5000 : false });
   const { cancel } = useAuditActions(audit.id);
   const { meter, budget } = audit;
   const stoppable = !audit.preparing && isRunningStatus(audit.status);
   const events = audit.events.flatMap(event => { const text = eventSentence(event); return text ? [{ at: event.at, text }] : []; });
+  const duration = (seconds: number) => seconds < 60 ? Math.floor(seconds) + 's' : Math.floor(seconds / 60) + 'm ' + Math.floor(seconds % 60) + 's';
   const minutes = (seconds: number) => Math.round(seconds / 60);
-  return <section className="audit-section run-panel" aria-label="Progress">
+  return <section className={`audit-section run-panel ${review ? "workflow-review workflow-running" : ""}`} aria-label="Progress">
     <p className="run-now" role="status">{currentSentence(audit)}</p>
+    {review && <><p className="workflow-eyebrow">Live Progress</p><div className="workflow-progress-counts">{([['Claims', progress.data?.claims], ['Obligations', progress.data?.obligations], ['Checks', progress.data?.checks], ['Settled', progress.data?.settled]] as const).map(([label, count]) => <div key={label}><strong>{count ?? '—'}</strong><span>{label}</span></div>)}</div>{progress.isError && <p className="page-description" role="status">Progress counts are unavailable. Activity and usage remain visible below.</p>}</>}
     <div className="meters">
       <Meter label="Spend" value={meter.spentDollars} max={budget.dollars} text={`${money(meter.spentDollars)} of ${money(budget.dollars)}`}/>
-      <Meter label="Time" value={minutes(meter.elapsedSeconds)} max={minutes(budget.wallClockSeconds)} text={`${minutes(meter.elapsedSeconds)} of ${minutes(budget.wallClockSeconds)} minutes`}/>
+      <Meter label="Time" value={meter.elapsedSeconds} max={budget.wallClockSeconds} text={review ? `${duration(meter.elapsedSeconds)} of ${duration(budget.wallClockSeconds)}` : `${minutes(meter.elapsedSeconds)} of ${minutes(budget.wallClockSeconds)} minutes`}/>
     </div>
     <small className="rounds">Specification rounds {meter.rounds.scl} of {budget.sclRounds} · Verification rounds {meter.rounds.ivl} of {budget.ivlRounds}</small>
     {stoppable && <div className="section-actions"><button className="button secondary" disabled={cancel.isPending} onClick={() => cancel.mutate()}>Stop Audit</button></div>}
     <ErrorNotice error={cancel.error}/>
-    <details className="activity">
+    <details className="activity" open={review ? true : undefined}>
       <summary>Activity Log</summary>
       {events.length === 0 && <p className="page-description">Nothing has happened yet.</p>}
       {events.length > 0 && <ol className="run-log">
