@@ -301,6 +301,8 @@ class ClaudeAgent:
                 failure["usage_unknown"] = True
                 if state.get("started"):  # message_start arrived: its partial usage is billed
                     failure["usage"] = _partial_usage(state["stream"])
+            if isinstance(exc, anthropic.AuthenticationError):
+                failure["credential_rejected"] = True  # the fix is in Settings, not a resume
             if cancelled:
                 failure["cancelled"] = True
             if isinstance(exc, _Unmetered):

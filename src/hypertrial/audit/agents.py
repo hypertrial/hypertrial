@@ -348,7 +348,9 @@ class ClaudeBackend:
             model=self.model,
             answer=result.get("answer", ""),
             error=result.get("error"),
-            action=HoldAction.OPEN_SETTINGS if result.get("error") == NO_KEY else HoldAction.RESUME,
+            action=HoldAction.OPEN_SETTINGS
+            if result.get("error") == NO_KEY or result.get("credential_rejected")
+            else HoldAction.RESUME,
         )
 
 
