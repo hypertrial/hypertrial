@@ -7,7 +7,7 @@ import { getCas, getCasHistory } from './api';
 import { basisLabels, claimRows, coverageLabels, exampleLabels, sourceLabel, type Assumption, type Claim, type Example } from './audit-model';
 import { AssumptionList, ExampleList, HeldFacts, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
 import './claim-workspace.css';
-import { claimChanged, claimPriority } from './claim-review-model';
+import { casChanges, claimChanged, claimPriority, type CasChange } from './claim-review-model';
 
 type Action =
   | { kind: 'claim'; claim?: Claim }
@@ -59,7 +59,7 @@ export default function ClaimWorkspace({
     setParams(next, { preventScrollReset: true });
     setSource(undefined);
   };
-  const changed = (claim: Claim) => claimChanged(claim, prior.data);
+  const changed = (claim: Claim) => claimChanged(claim, prior.data, cas);
   const [kind, setKind] = useState('all');
   const location = useLocation();
   useEffect(() => {
@@ -243,6 +243,16 @@ export default function ClaimWorkspace({
           {history.error && <p>Version history is unavailable.</p>}
           {history.data?.partial && <p>Version history is partial.</p>}
           {prior.error && <p>Comparison is unavailable.</p>}
+          {prior.data && (
+            <WhatChanged
+              changes={casChanges(cas, prior.data)}
+              select={(id) => {
+                setKind('all');
+                setFilter('');
+                choose(id);
+              }}
+            />
+          )}
           {selected ? (
             <article id={`claim-${selected.id}`} tabIndex={-1}>
               <div className="section-head">
@@ -428,6 +438,35 @@ function Field({ name, values }: { name: string; values: string[] }) {
   );
 }
 
+// What changed from the comparison version: each change as one sentence, with the claims it affects, which select that claim.
+function WhatChanged({ changes, select }: { changes: CasChange[]; select: (id: string) => void }) {
+  return (
+    <section className="notice" aria-labelledby="what-changed-title">
+      <h3 id="what-changed-title">What Changed</h3>
+      {changes.length ? (
+        <ul>
+          {changes.map((change, index) => (
+            <li key={index}>
+              <p>{change.text}</p>
+              {change.claimIds.length > 0 && (
+                <p className="claim-meta">
+                  Affects{' '}
+                  {change.claimIds.map((id) => (
+                    <button key={id} className="button ghost" aria-label={`Show Claim ${id}`} onClick={() => select(id)}>
+                      {id}
+                    </button>
+                  ))}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>No change in permitted behaviour, restrictions or assumptions.</p>
+      )}
+    </section>
+  );
+}
 function ClaimDiff({ before, after }: { before: Claim; after: Claim }) {
   const fields: [string, string, string][] = [
     ['Text', before.text, after.text],

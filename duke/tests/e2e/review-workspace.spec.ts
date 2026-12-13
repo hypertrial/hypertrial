@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { FakeAudits, auditId, casView, detail, head, reportDigest, reportRecords } from '../fixtures/audit';
+import { FakeAudits, assumptions, auditId, casView, claims, detail, head, reportDigest, reportRecords } from '../fixtures/audit';
 import { project, runningSystem, snapshot } from '../fixtures/ui';
 
 const path = `/projects/${project.id}/audits/${auditId}`;
@@ -286,6 +286,35 @@ test('a reviewer changes one example of a claim, and the edit saves that example
     { kind: 'accepted', start: 'Queue holds A, then B', action: 'Dequeue', result: 'A is returned' },
     { kind: 'forbidden', start: 'Queue holds A, then B', action: 'Dequeue', result: 'B is returned twice' },
   ]);
+});
+
+test('a comparison states each changed example and assumption, and selects an affected claim from the summary', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  const currentDigest = '2'.repeat(64);
+  // Version 2 changes one accepted example of c2 and the text of assumption a1, which c2 cites.
+  const changedClaims = claims.map((claim) =>
+    claim.id === 'c2'
+      ? { ...claim, examples: claim.examples.map((example) => (example.kind === 'accepted' ? { ...example, result: 'A is returned once and the queue stays empty' } : example)) }
+      : claim
+  );
+  const changedAssumptions = assumptions.map((item) => ({ ...item, version: 2, text: 'Two consumers never read at once.' }));
+  fake.casViews.set(auditId, casView({ digest: currentDigest, version: 2, claims: changedClaims, assumptions: changedAssumptions }));
+  // Version 1 is the comparison: the history lists it, and a read of it returns the first version.
+  await page.route('**/api/v1/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/cas/history'))
+      return route.fulfill({ json: { versions: [{ digest: currentDigest, version: 2, status: 'unqualified' }, { digest: casDigest, version: 1, status: 'qualified' }], partial: false } });
+    if (url.pathname.endsWith('/cas') && url.searchParams.get('digest') === casDigest) return route.fulfill({ json: casView() });
+    return route.fallback();
+  });
+  await page.goto(`${path}?claim=c1`);
+  await page.getByLabel('Compare With Version').selectOption(casDigest);
+  const summary = page.getByRole('region', { name: 'What Changed' });
+  await expect(summary.getByText('Claim c2 changed what it accepts: now Queue holds A → Dequeue twice → A is returned once and the queue stays empty, was Queue holds A → Dequeue twice → A is returned once, then the queue is empty.')).toBeVisible();
+  await expect(summary.getByText('Assumption a1 changed from version 1 to version 2 (text).')).toBeVisible();
+  await summary.getByRole('button', { name: 'Show Claim c2', exact: true }).first().click();
+  await expect(page).toHaveURL(/claim=c2/);
+  await expect(page.locator('article#claim-c2')).toBeVisible();
 });
 
 test('a reviewer edits an assumption text, and the edit saves it by ID as set_assumption', async ({ page }) => {
