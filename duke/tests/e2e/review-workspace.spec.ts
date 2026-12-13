@@ -90,6 +90,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
           next: null,
           obligations,
           findings: [{ ...records.get('e'.repeat(64)), digest: 'e'.repeat(64) }],
+          rejected: [{ ...records.get('0'.repeat(64)), digest: '0'.repeat(64) }],
           gaps: [{ ...records.get('f'.repeat(64)), digest: 'f'.repeat(64) }],
           missing: missing ? ['missing-run'] : [],
         },
@@ -139,6 +140,18 @@ test('a result lists what it does not cover as separate items', async ({ page })
   await page.getByRole('button', { name: /model result with gap · o2@1/i }).click();
   const facts = page.locator('.rw-facts > div', { has: page.getByText('Not Covered', { exact: true }) });
   await expect(facts.locator('li')).toHaveText(['Model only.']);
+});
+
+test('rejected findings sit in a collapsed section, and opening it shows each review with its reason', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const section = page.locator('details.rw-rejected');
+  await expect(section.locator('summary')).toHaveText('Rejected Findings · 1');
+  await expect(section.getByText('The second entry may come back last.')).toBeHidden();
+  await section.locator('summary').click();
+  await expect(section.getByText('The second entry may come back last.')).toBeVisible();
+  await expect(section.getByText('Blind review, assessed open')).toBeVisible();
+  await expect(section.getByText('assessed open: the runs do not settle it')).toBeVisible();
 });
 
 test('a result shows its conflicting evidence, and each conflict opens without a Replay button', async ({ page }) => {
@@ -556,6 +569,7 @@ test('thirteen gap outcomes keep review completion inside the initial viewport',
         results,
         obligations,
         findings: [],
+        rejected: [],
         gaps: [],
         missing: [],
       },
@@ -621,6 +635,7 @@ test('comparison shows scope and trace input differences, limits reports to this
         results: [{ ...baseReport.results[0], replay: ['d'.repeat(64)] }],
         obligations: [obligation],
         findings: [],
+        rejected: [],
         gaps: [],
         missing: [],
       },

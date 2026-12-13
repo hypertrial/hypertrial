@@ -94,6 +94,15 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
     unattempted: [], limits: [], proof: null, depends: [digest('c')],
   });
   records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: [digest('d')], reproduction: digest('d'), cited: [], critiques: [], depends: [digest('d')] });
+  // A candidate the blind first review did not agree with, so it is rejected; the report keeps it with its reasons.
+  records.set(digest('0'), {
+    id: 'f2', obligation: 'o1@1', verdict: 'contradicts', state: 'rejected', statement: 'The second entry may come back last.', proposer: 'findings.propose', runs: [digest('d')], reproduction: digest('d'), cited: [],
+    critiques: [
+      { agent: 'findings.assess.1', verdict: 'rejected', notes: 'assessed open: the runs do not settle it', blind: true, assessed: 'open' },
+      { agent: 'findings.corroborate.2', verdict: 'reproduced', notes: 'the fresh run shows the same mismatch', blind: false, assessed: null },
+    ],
+    depends: [digest('d')],
+  });
   records.set(digest('f'), { ref: 'o2@1', label: 'unattempted', reason: 'No trace reaches this model yet.', depends: [] });
   // The target's own tests, which passed: a native run that disagrees with a supported bug is shown as a conflict.
   records.set(digest('n'), { command: ['uv', 'run', 'pytest', 'tests/unit'], revision: head, image: 'python:3.12', outcome: 'passed', returncode: 0, output: '3 passed in 0.12s', depends: [digest('4')] });
@@ -103,7 +112,7 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
       { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')], conflicts: bug ? [digest('g'), digest('n')] : [] },
       { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['Model only.'], applicability: 'model', fresh: false, replay: [], conflicts: [] },
     ],
-    findings: bug ? [digest('e')] : [], gaps: [digest('f')], state: 'draft', frozen_digest: null,
+    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('f')], state: 'draft', frozen_digest: null,
     depends: [],
   });
   return records;

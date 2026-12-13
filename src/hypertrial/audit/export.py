@@ -110,6 +110,29 @@ def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = 
     )
 
 
+def _rejected(store: Store, name: str) -> str:
+    """One rejected finding: its obligation, its proposed verdict and statement, each review with its reason, and its runs."""
+    finding = store.get(name, Finding)
+    reviews = "".join(
+        f"<li><strong>{_text(critique.agent)}</strong>"
+        + (f" · blind review, assessed {_text(critique.assessed)}" if critique.blind else "")
+        + f" · {_text(critique.verdict)}: {_text(critique.notes)}</li>"
+        for critique in finding.critiques
+    )
+    evidence = "".join(
+        _evidence(store, run, finding.obligation, reproduction=run == finding.reproduction)
+        for run in finding.runs
+    )
+    return (
+        f"<article><h3>{_text(finding.obligation)}</h3>"
+        f"<p><strong>Proposed {_text(finding.verdict)}</strong> · {_text(finding.state)} · "
+        f'<span class="digest">Finding {_text(name)}</span></p>'
+        f"<p>{_text(finding.statement)}</p>"
+        f"<h4>Reviews</h4><ul>{reviews}</ul>"
+        f"<h4>Technical evidence</h4>{evidence}</article>"
+    )
+
+
 def page(store: Store, report: Report, digest: str) -> str:
     findings = [(name, store.get(name, Finding)) for name in report.findings]
     gaps = [(name, store.get(name, Gap)) for name in report.gaps]
@@ -172,6 +195,7 @@ def page(store: Store, report: Report, digest: str) -> str:
         )
         or "<li>None recorded.</li>"
     )
+    rejected = "".join(_rejected(store, name) for name in report.rejected) or "<p>None.</p>"
     scope = ", ".join(report.scope.paths) or "the whole revision"
     # The server permits static inline CSS; the document remains readable without it.
     style = """<style>
@@ -220,6 +244,7 @@ summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
         f"<h2>Separate gap records</h2><ul>{gap_items}</ul>"
         f"<h2>Historical and stale results</h2><p>These results are retained as context; "
         f"they do not establish the current implementation.</p>{rows(historical)}"
+        f"<h2>Rejected findings</h2>{rejected}"
         f"<footer><h2>Report provenance</h2><p>Report digest <code>{_text(digest)}</code><br>"
         f"CAS <code>{_text(report.cas)}</code><br>FAS <code>{_text(report.fas)}</code></p></footer>"
         "</main></body></html>\n"

@@ -82,6 +82,18 @@ def _observed(matched: bool) -> list[dict]:
             ],
         ),
         finding(state="rejected", critiques=[{"agent": "engine", "verdict": "rejected"}]),
+        finding(
+            state="rejected",
+            critiques=[
+                {
+                    "agent": "findings.assess.1",
+                    "verdict": "rejected",
+                    "blind": True,
+                    "assessed": "open",
+                },
+                {"agent": "findings.corroborate.2", "verdict": "reproduced"},
+            ],
+        ),
         proof_run(),
         proof_run(
             proof={"status": "refuted", "detail": "z3 found a model", "counterexample": "(x)"},
@@ -290,6 +302,9 @@ def test_result_rows_default_to_not_fresh():
         lambda: finding(state="corroborated", critiques=[{"agent": "d2", "verdict": "rejected"}]),
         lambda: finding(state="corroborated", critiques=[{"agent": "p1", "verdict": "reproduced"}]),
         lambda: finding(critiques=[{"agent": "d2", "verdict": "maybe"}]),  # not a verdict
+        # A blind critique names its own verdict, and only a blind one does.
+        lambda: finding(critiques=[{"agent": "d1", "verdict": "rejected", "blind": True}]),
+        lambda: finding(critiques=[{"agent": "d1", "verdict": "rejected", "assessed": "open"}]),
         # A4: merge targets are distinct refs.
         lambda: fas(obligations=[FAKE_DIGEST], merges={"o1@1": ["o1@2", "o1@2"]}),
         lambda: InventoryItem(path="a.py", kind="code", blob_digest="a" * 40, symlink=True),
@@ -310,6 +325,7 @@ def test_result_rows_default_to_not_fresh():
                 "fas": FAKE_DIGEST,
                 "results": [],
                 "findings": [],
+                "rejected": [],
                 "gaps": [],
                 "state": "published",  # a published report names its frozen draft
                 "depends": [FAKE_DIGEST, FAKE_DIGEST],

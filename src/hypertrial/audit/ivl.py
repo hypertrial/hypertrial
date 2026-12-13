@@ -379,6 +379,25 @@ CONFIRM_SCHEMA = _object(
         "notes": STRING,
     }
 )
+# The blind first review: the Discriminator's own verdict, with the fields the engine checks on a positive review.
+ASSESS_SCHEMA = _object(
+    {
+        "verdict": _choice("supports", "contradicts", "open"),
+        "reproduced": {
+            **BOOLEAN,
+            "description": "for contradicts: whether a fresh run shows the same mismatch as the original run",
+        },
+        "exercised": {
+            **BOOLEAN,
+            "description": "for supports: whether the observed steps exercise the obligation's statement",
+        },
+        "steps": {
+            **STRINGS,
+            "description": "for supports: the bare step_id values (e.g. s2) of the matched steps that test this obligation",
+        },
+        "notes": STRING,
+    }
+)
 
 
 class OutcomeOut(Wire):
@@ -491,6 +510,14 @@ class CorroborateOut(Wire):
 
 class ConfirmOut(Wire):
     verdict: Literal["confirmed", "rejected"]
+    exercised: bool = False
+    steps: list[str] = []
+    notes: str = ""
+
+
+class AssessOut(Wire):
+    verdict: Literal["supports", "contradicts", "open"]
+    reproduced: bool = False
     exercised: bool = False
     steps: list[str] = []
     notes: str = ""
@@ -1132,9 +1159,12 @@ def _cited_problems(
     return problems, cited, [] if problems else citations
 
 
-def _exercise_problem(judged: ConfirmOut, known, cited: list[str], ref: str) -> str | None:
-    """The engine's check on a confirmation: the observed steps must exercise the obligation. A validated proof exercises
-    its statement by itself; otherwise each step the confirmation names must be a matched step that tests it."""
+def _exercise_problem(
+    judged: ConfirmOut | AssessOut, known, cited: list[str], ref: str
+) -> str | None:
+    """The engine's check on a positive review of a supports finding: the observed steps must exercise the obligation. A
+    validated proof exercises its statement by itself; otherwise each step the review names must be a matched step that
+    tests it."""
     if not judged.exercised:
         return "the observed steps do not exercise the obligation's statement"
     proven = any(validated(known[digest][0]) for digest in cited)
@@ -1152,6 +1182,51 @@ def _exercise_problem(judged: ConfirmOut, known, cited: list[str], ref: str) -> 
     return None
 
 
+def _assess(
+    ctx: Context,
+    obligation: Obligation,
+    material: list[Source],
+    shown: list[dict[str, Any]],
+    proposed: Verdict,
+    known,
+    cited: list[str],
+    ref: str,
+) -> Critique:
+    """The blind first review: a Discriminator assesses the obligation from the runs shown, never the Generator's proposal.
+    Its verdict counts only when it is the proposed one and passes the engine's check on a positive review. Any other answer
+    is a negative critique that says what the reviewer concluded."""
+    out = ctx.ask(
+        "discriminator",
+        "findings.assess",
+        artifact={"review": 1, "obligation": _obligation_wire(obligation), "runs": shown},
+        schema=ASSESS_SCHEMA,
+        sources=material,
+        parse=AssessOut.model_validate,
+    )
+    assessed = Verdict(out.verdict)
+    if assessed is not proposed:
+        return Critique(
+            agent="findings.assess.1",
+            verdict=CritiqueVerdict.REJECTED,
+            notes=f"assessed {assessed.value}: {out.notes}",
+            blind=True,
+            assessed=assessed,
+        )
+    if proposed is Verdict.CONTRADICTS:
+        trouble = None if out.reproduced else "the fresh run did not show the same mismatch"
+        positive = CritiqueVerdict.REPRODUCED
+    else:
+        trouble = _exercise_problem(out, known, cited, ref)
+        positive = CritiqueVerdict.CONFIRMED
+    return Critique(
+        agent="findings.assess.1",
+        verdict=CritiqueVerdict.REJECTED if trouble else positive,
+        notes=trouble or out.notes,
+        blind=True,
+        assessed=assessed,
+    )
+
+
 def _finding(
     ctx: Context,
     runner: Runner,
@@ -1161,9 +1236,11 @@ def _finding(
     obligation: Obligation,
     fresh: list[tuple[str, RunRecord, Check]],
 ) -> None:
-    """Propose a finding on one obligation from its runs, then corroborate it: a contradiction is reproduced in a fresh
-    run and judged twice, a supports finding is confirmed twice by separate Discriminators. Its verdict and its state are
-    stored as a Finding. The sources are the obligation's own claims."""
+    """Propose a finding on one obligation from its runs, then review it twice. A contradiction is reproduced in a fresh
+    run. The first review is blind: it assesses the runs without the proposal, and the finding is positive only when its
+    verdict matches the proposal. The second review sees the proposal, as a corroboration (a contradiction) or a
+    confirmation (a supports finding). Both are stored as critiques. Its verdict and its state are stored as a Finding.
+    The sources are the obligation's own claims."""
     ref = ref_of(obligation)
     material = _material(ctx, _claims(ctx, [obligation]))
     history = ledger.fresh_runs_of(digest, ref)
@@ -1218,59 +1295,55 @@ def _finding(
                 _run_wire(primary, original, check, ref),
                 _run_wire(reproduction, again, check, ref),
             ]
-            for index in (1, 2):  # two separate Discriminator calls, each in a fresh context
-                judged = ctx.ask(
-                    "discriminator",
-                    "findings.corroborate",
-                    artifact={
-                        "review": index,
-                        "obligation": _obligation_wire(obligation),
-                        "finding": {"statement": answer.statement, "verdict": verdict},
-                        "runs": shown,
-                    },
-                    schema=CORROBORATE_SCHEMA,
-                    sources=material,
-                    parse=CorroborateOut.model_validate,
-                )
-                critiques.append(
-                    Critique(
-                        agent=f"findings.corroborate.{index}",
-                        verdict=CritiqueVerdict(judged.verdict),
-                        notes=judged.notes,
-                    )
-                )
-            if all(critique.verdict in CORROBORATING for critique in critiques):
-                state = FindingState.CORROBORATED
-    else:  # supports
-        shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
-        for index in (1, 2):  # two separate Discriminator calls, each in a fresh context
+            critiques.append(_assess(ctx, obligation, material, shown, verdict, known, cited, ref))
             judged = ctx.ask(
                 "discriminator",
-                "findings.confirm",
+                "findings.corroborate",
                 artifact={
-                    "review": index,
+                    "review": 2,
                     "obligation": _obligation_wire(obligation),
                     "finding": {"statement": answer.statement, "verdict": verdict},
                     "runs": shown,
                 },
-                schema=CONFIRM_SCHEMA,
+                schema=CORROBORATE_SCHEMA,
                 sources=material,
-                parse=ConfirmOut.model_validate,
-            )
-            trouble = (
-                _exercise_problem(judged, known, cited, ref)
-                if judged.verdict == "confirmed"
-                else None
+                parse=CorroborateOut.model_validate,
             )
             critiques.append(
                 Critique(
-                    agent=f"findings.confirm.{index}",
-                    verdict=CritiqueVerdict.REJECTED
-                    if trouble
-                    else CritiqueVerdict(judged.verdict),
-                    notes=trouble or judged.notes,
+                    agent="findings.corroborate.2",
+                    verdict=CritiqueVerdict(judged.verdict),
+                    notes=judged.notes,
                 )
             )
+            if all(critique.verdict in CORROBORATING for critique in critiques):
+                state = FindingState.CORROBORATED
+    else:  # supports
+        shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
+        critiques.append(_assess(ctx, obligation, material, shown, verdict, known, cited, ref))
+        judged = ctx.ask(
+            "discriminator",
+            "findings.confirm",
+            artifact={
+                "review": 2,
+                "obligation": _obligation_wire(obligation),
+                "finding": {"statement": answer.statement, "verdict": verdict},
+                "runs": shown,
+            },
+            schema=CONFIRM_SCHEMA,
+            sources=material,
+            parse=ConfirmOut.model_validate,
+        )
+        trouble = (
+            _exercise_problem(judged, known, cited, ref) if judged.verdict == "confirmed" else None
+        )
+        critiques.append(
+            Critique(
+                agent="findings.confirm.2",
+                verdict=CritiqueVerdict.REJECTED if trouble else CritiqueVerdict(judged.verdict),
+                notes=trouble or judged.notes,
+            )
+        )
         if all(critique.verdict in CONFIRMING for critique in critiques):
             state = FindingState.CORROBORATED
     ctx.put(

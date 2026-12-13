@@ -685,6 +685,17 @@ class Critique(Record):
     agent: Text  # the Discriminator that qualified or reproduced the finding
     verdict: CritiqueVerdict
     notes: str = ""
+    # The first review is blind: it saw the obligation and its runs, never the proposal, and `assessed` is its own verdict.
+    blind: bool = False
+    assessed: Verdict | None = (
+        None  # None when the review saw the proposal, and for an engine critique
+    )
+
+    @model_validator(mode="after")
+    def _blind(self) -> Self:
+        if self.blind != (self.assessed is not None):
+            raise ValueError("only a blind critique names its own assessed verdict")
+        return self
 
 
 class Cite(Record):
@@ -774,6 +785,8 @@ class Report(Record):
     summary: Text  # a plain statement of the outcome, including when no supported bugs were found
     results: list[ResultRow]
     findings: list[Digest]
+    # the audit's rejected findings on the FAS's obligations, kept with their reasons and evidence
+    rejected: list[Digest]
     gaps: list[Digest]
     native: Digest | None = (
         None  # the target's own test run of this audit, when a command was given
@@ -784,11 +797,19 @@ class Report(Record):
 
     @property
     def expected_depends(self) -> list[str]:
-        """The digests this report rests on, in order: CAS, FAS, findings, gaps, replay runs, conflicts, the native run,
-        then the draft."""
+        """The digests this report rests on, in order: CAS, FAS, findings, rejected findings, gaps, replay runs, conflicts,
+        the native run, then the draft."""
         replay = [digest for row in self.results for digest in row.replay]
         conflicts = [digest for row in self.results for digest in row.conflicts]
-        expected = [self.cas, self.fas, *self.findings, *self.gaps, *replay, *conflicts]
+        expected = [
+            self.cas,
+            self.fas,
+            *self.findings,
+            *self.rejected,
+            *self.gaps,
+            *replay,
+            *conflicts,
+        ]
         if self.native is not None:
             expected.append(self.native)
         if self.frozen_digest is not None:

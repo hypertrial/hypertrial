@@ -273,6 +273,7 @@ def report(**changes) -> Report:
         "summary": "No supported bugs.",
         "results": [],
         "findings": [],
+        "rejected": [],
         "gaps": [],
         "state": "draft",
         "depends": [FAKE_DIGEST, OTHER_DIGEST],

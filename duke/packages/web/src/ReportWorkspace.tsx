@@ -8,6 +8,7 @@ import ReportFile from './ReportFile';
 import { EvidenceView } from './Evidence';
 import { projectHref } from './ProjectPanel';
 import { outcomeCounts, refOf } from './report-workspace-model';
+import { reviewLabel } from './report-model';
 import { ErrorNotice } from './ui';
 import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
 import { basisLabels } from './audit-model';
@@ -46,6 +47,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   const results = all.flatMap((page) => page.results);
   const obligations = all.flatMap((page) => page.obligations);
   const findings = all.flatMap((page) => page.findings);
+  const rejected = all.flatMap((page) => page.rejected);
   const gaps = all.flatMap((page) => page.gaps);
   const deepLink = params.get('finding') ?? progress.selected;
   const requested =
@@ -225,6 +227,39 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
           )}
         </div>
       )}
+      <details className="rw-rejected">
+        <summary>Rejected Findings · {rejected.length}</summary>
+        {rejected.map((item) => (
+          <div key={item.digest} className="rw-finding">
+            <p>{item.statement}</p>
+            <dl className="rw-facts">
+              <div>
+                <dt>Obligation</dt>
+                <dd>
+                  <code>{item.obligation}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>Proposed Verdict</dt>
+                <dd>{item.verdict}</dd>
+              </div>
+            </dl>
+            <ul>
+              {item.critiques.map((critique, i) => (
+                <li key={i}>
+                  <strong>{reviewLabel(critique)}</strong> · {critique.verdict}: {critique.notes}
+                </li>
+              ))}
+            </ul>
+            <EvidenceView
+              auditId={audit.id}
+              digest={digest}
+              runs={item.runs}
+              statement={byReference.get(item.obligation)?.statement}
+            />
+          </div>
+        ))}
+      </details>
       {pages.hasNextPage && (
         <button className="button secondary" disabled={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
           Load More

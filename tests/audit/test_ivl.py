@@ -363,6 +363,26 @@ def finding_for(material):
     }
 
 
+def assess(material):
+    """The blind first review, read from the runs alone: the verdict the runs show, as an independent reviewer would give it."""
+    answer = finding_for(material)
+    if answer["verdict"] == "contradicts":
+        return {
+            "verdict": "contradicts",
+            "reproduced": True,
+            "notes": "the fresh run shows the same mismatch",
+        }
+    if answer["verdict"] == "supports":
+        confirmed = confirm(material)
+        return {
+            "verdict": "supports",
+            "exercised": confirmed["exercised"],
+            "steps": confirmed["steps"],
+            "notes": "the runs meet the obligation",
+        }
+    return {"verdict": "open", "notes": "the runs do not settle it"}
+
+
 def corroborate(material):
     return {"verdict": "reproduced", "notes": "the fresh run shows the same mismatch"}
 
@@ -386,6 +406,7 @@ def script(**overrides):
         "checks.propose": [worked_round()],
         "checks.qualify": qualify_all(),
         "findings.propose": finding_for,
+        "findings.assess": assess,
         "findings.corroborate": corroborate,
         "findings.confirm": confirm,
     }
@@ -661,7 +682,9 @@ def test_the_worked_example_corroborates_the_rejection_and_establishes_the_rest(
     assert store.get(store.head().report, Report).summary.startswith("1 supported bug")
     # The bug is reproduced by a second run of the same check and judged by two separate Discriminators.
     assert fake.trace_runs.count("queue-trace") == 2
-    assert len(backend.tasks("findings.corroborate")) == 2
+    # Every finding gets a blind first review; only the contradiction is corroborated by a second review that sees it.
+    assert len(backend.tasks("findings.assess")) == 3
+    assert len(backend.tasks("findings.corroborate")) == 1
     (bug,) = [
         f
         for f in stored(store, Finding)
@@ -672,6 +695,13 @@ def test_the_worked_example_corroborates_the_rejection_and_establishes_the_rest(
         and bug.reproduction is not None
         and len(bug.critiques) == 2
     )
+    blind, second = bug.critiques
+    assert (blind.agent, blind.blind, blind.assessed) == (
+        "findings.assess.1",
+        True,
+        Verdict.CONTRADICTS,
+    )
+    assert (second.agent, second.blind, second.assessed) == ("findings.corroborate.2", False, None)
     assert not gaps_of(store)
 
 
@@ -973,13 +1003,62 @@ def test_one_discriminator_that_rejects_leaves_the_bug_uncorroborated(repo, tmp_
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
     reject = {"verdict": "rejected", "notes": "the witness is the test's own doing"}
-    backend = Answering(script(**{"findings.corroborate": [corroborate, reject]}))
+    backend = Answering(script(**{"findings.corroborate": reject}))
 
     drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
     assert finding.state is FindingState.REJECTED
     assert len(finding.critiques) == 2
+
+
+@pytest.mark.parametrize("defects", [{"d": DROPPED}, None], ids=["contradicts", "supports"])
+def test_the_blind_review_is_shown_the_runs_and_never_the_proposal(repo, tmp_path, defects):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def worded(material):
+        return {**finding_for(material), "statement": "PROPOSED-WORDING"}
+
+    backend = Answering(script(**{"findings.propose": worded}))
+    drive(store, backend, FakeRunner(defects=defects))
+
+    blind = backend.tasks("findings.assess")
+    assert blind and all("PROPOSED-WORDING" not in call.prompt for call in blind)
+    for call in blind:
+        assert set(material(call.prompt)["artifact"]) == {"review", "obligation", "runs"}
+
+
+@pytest.mark.parametrize(
+    "blind",
+    [
+        {"verdict": "open", "notes": "the runs do not settle it"},
+        {"verdict": "supports", "exercised": True, "steps": [], "notes": "the runs meet it"},
+    ],
+    ids=["open", "opposite"],
+)
+def test_a_blind_review_that_disagrees_rejects_the_finding_and_both_reviews_are_kept(
+    repo, tmp_path, blind
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    backend = Answering(script(**{"findings.assess": blind}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
+    assert finding.state is FindingState.REJECTED and finding.verdict is Verdict.CONTRADICTS
+    first, second = finding.critiques
+    assert (first.agent, first.blind, first.assessed) == (
+        "findings.assess.1",
+        True,
+        Verdict(blind["verdict"]),
+    )
+    assert first.verdict is CritiqueVerdict.REJECTED
+    assert first.notes == f"assessed {blind['verdict']}: {blind['notes']}"
+    assert (second.agent, second.blind, second.assessed) == ("findings.corroborate.2", False, None)
+    assert second.verdict is CritiqueVerdict.REPRODUCED
+    assert len(backend.tasks("findings.corroborate")) == 1
 
 
 def test_a_missing_z3_image_stops_only_its_check_and_holds_once_only_the_proof_is_left(
@@ -2031,8 +2110,8 @@ def test_a_supported_finding_is_confirmed_by_two_separate_discriminators(repo, t
     supported = [f for f in stored(store, Finding) if f.verdict.value == "supports"]
     assert supported
     for finding in supported:
-        assert {c.agent for c in finding.critiques} == {"findings.confirm.1", "findings.confirm.2"}
-    assert len(backend.tasks("findings.confirm")) == 2 * len(supported)
+        assert {c.agent for c in finding.critiques} == {"findings.assess.1", "findings.confirm.2"}
+    assert len(backend.tasks("findings.confirm")) == len(supported)
 
 
 def test_a_gap_verdict_on_one_check_does_not_gap_an_obligation_another_check_tests(repo, tmp_path):
@@ -2297,13 +2376,13 @@ EXPECTED_CALLS = [
     "checks.propose",
     "checks.qualify",
     "findings.propose",
-    "findings.corroborate",
+    "findings.assess",
     "findings.corroborate",
     "findings.propose",
-    "findings.confirm",
+    "findings.assess",
     "findings.confirm",
     "findings.propose",
-    "findings.confirm",
+    "findings.assess",
     "findings.confirm",
 ]
 
@@ -2434,6 +2513,7 @@ def test_a_confirmation_that_says_the_steps_do_not_exercise_the_obligation_is_re
         for finding in _findings_of(store)
         if finding.verdict is Verdict.SUPPORTS
         for critique in finding.critiques
+        if critique.agent == "findings.confirm.2"
     ]
     assert notes and all("do not exercise" in note for note in notes)
 

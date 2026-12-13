@@ -1,4 +1,4 @@
-"""The draft audit report: one result row per FAS obligation, the corroborated findings, every gap, and the summary.
+"""The draft audit report: one result row per FAS obligation, the corroborated and rejected findings, every gap, and the summary.
 
 build_draft runs once every obligation is settled, at the end of the Implementation Verification Loop. It stores the draft
 and makes it the head's report. A result whose inputs are stale is shown with fresh false, and it is a gap rather than
@@ -142,7 +142,7 @@ def build_draft(ctx: "Context") -> Report:
     native = ledger.native()
     rows: list[ResultRow] = []
     findings: list[str] = []
-    rejected = 0
+    rejected: list[str] = []
     current = {ref_of(ctx.get(digest, Obligation)) for digest in fas.obligations}
     claims = {ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims}
     gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current | claims]
@@ -150,10 +150,10 @@ def build_draft(ctx: "Context") -> Report:
     for digest in fas.obligations:
         obligation = ctx.get(digest, Obligation)
         ref = ref_of(obligation)
-        rejected += sum(
-            1
-            for _, finding in ledger.findings(digest, ref)
-            if finding.state is FindingState.REJECTED
+        rejected.extend(
+            name
+            for name, finding in ledger.findings(digest, ref)
+            if finding.state is FindingState.REJECTED and name not in stale
         )
         # A prior-result note this builder wrote earlier is not a reason of its own, so a rebuilt draft is the same.
         obligation_gaps = [
@@ -301,7 +301,7 @@ def build_draft(ctx: "Context") -> Report:
         f"{counts[ResultKind.BUG]} supported bug(s), "
         f"{counts[ResultKind.MODEL_RESULT_WITH_GAP]} model result(s) with gaps, "
         f"{counts[ResultKind.GAP]} gap result(s). {len(gaps)} gap record(s) and "
-        f"{rejected} rejected candidate finding(s) are listed."
+        f"{len(rejected)} rejected candidate finding(s) are listed."
     )
     if bugs_found:
         summary = (
@@ -321,6 +321,7 @@ def build_draft(ctx: "Context") -> Report:
                 head.approved_cas,
                 head.fas,
                 *findings,
+                *rejected,
                 *gaps,
                 *replay_all,
                 *conflicts_all,
@@ -339,6 +340,7 @@ def build_draft(ctx: "Context") -> Report:
         summary=summary,
         results=rows,
         findings=findings,
+        rejected=rejected,
         gaps=gaps,
         native=native[0] if native else None,
         state=ReportState.DRAFT,
