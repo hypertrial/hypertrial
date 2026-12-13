@@ -176,6 +176,9 @@ def _summary(store: Store, digest: str) -> dict[str, Any]:
         "digest": digest,
         "claims": len(content.claims),
         "heldItems": sum(1 for item in content.held if item.resolution is None),
+        "materialHeldItems": sum(
+            1 for item in content.held if item.resolution is None and item.material
+        ),
         "coverage": {
             "mapped": counts[CoverageStatus.MAPPED],
             "unresolved": counts[CoverageStatus.UNRESOLVED],

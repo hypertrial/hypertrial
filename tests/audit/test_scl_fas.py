@@ -5,7 +5,7 @@ import json
 from types import SimpleNamespace
 
 from builders import audit as make_audit
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit import engine, human, scl
 from hypertrial.audit.agents import FakeBackend
@@ -32,16 +32,21 @@ DRAFT = {
             "id": "c1",
             "text": "Queue entries are returned in arrival order.",
             "kind": "observation",
-            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+            "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
         {
             "id": "c2",
             "text": "Put returns the item it was given.",
             "kind": "observation",
-            "sources": [{"path": "src/queue.py", "lines": [2, 2]}],
+            "sources": [{"path": "src/queue.py", "lines": [2, 2], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
     ],
-    "coverage": [{"path": "src/queue.py", "claimIds": ["c1", "c2"]}],
+    "coverage": [
+        {"path": "src/queue.py", "claimIds": ["c1", "c2"]},
+        {"path": "docs/queue.md", "claimIds": []},
+    ],
 }
 QUALIFIED = {"verdict": "qualified"}
 OBLIGATION_1 = {
@@ -71,7 +76,11 @@ AMENDED_C1 = {
     "id": "c1",
     "text": AMENDED_TEXT,
     "kind": "observation",
-    "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+    "sources": [
+        {"path": "src/queue.py", "lines": [1, 2], "basis": "observation"},
+        {"path": "docs/queue.md", "lines": [1, 1], "basis": "observation"},
+    ],
+    "examples": CLAIM_EXAMPLES,
 }
 AMEND = {
     "claims": [AMENDED_C1],
@@ -88,6 +97,7 @@ UNRESOLVED_DRAFT = {
     **DRAFT,
     "coverage": [
         {"path": "src/queue.py", "claimIds": ["c1"]},
+        {"path": "docs/queue.md", "claimIds": []},
         {"path": "README.md", "claimIds": []},
     ],
 }
@@ -136,13 +146,16 @@ def approve(store, digest, request_id="approve-1"):
 
 def approved(store):
     """Draft and qualify the two-claim CAS, approve it, and return its digest."""
-    run(store, FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED}))
+    run(
+        store, FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )
     approve(store, store.head().cas)
     return store.head().approved_cas
 
 
-def deficient_run(store, judge):
-    """Derive a FAS that refines once, then finds the approved CAS deficient in c1. The amendment is judged by `judge`."""
+def deficient_run(store, judge, amend=AMEND):
+    """Derive a FAS that refines once, then finds the approved CAS deficient in c1. The amendment `amend` is judged by
+    `judge`."""
     backend = Watch(
         {
             "fas.derive": FAS,
@@ -151,8 +164,9 @@ def deficient_run(store, judge):
                 {"verdict": "refine", "notes": "tighten o1"},
                 {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
             ],
-            "cas.amend": AMEND,
+            "cas.amend": amend,
             "cas.amendment.judge": judge,
+            "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         },
         store=store,
@@ -181,9 +195,9 @@ def obligations_of(store, fas_digest):
 
 
 def test_a_refined_fas_qualifies_into_a_handoff_and_keeps_the_version_of_unchanged_obligations(
-    repo, tmp_path
+    repo_with_doc, tmp_path
 ):
-    root, revision = repo
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved_cas = approved(store)
     backend = FakeBackend(
@@ -220,14 +234,14 @@ def test_a_refined_fas_qualifies_into_a_handoff_and_keeps_the_version_of_unchang
     assert handoff.inventory == read_meter(store).inventory
     assert handoff.cas == approved_cas == head.approved_cas
     assert handoff.fas == head.fas
-    assert handoff.unresolved == [] and handoff.gaps == [] and handoff.held == []
+    assert handoff.unresolved == ["docs/queue.md"] and handoff.gaps == [] and handoff.held == []
     assert "deriving_fas -> verifying" in [e.note for e in store.events() if e.kind == "step"]
 
 
 def test_a_cas_deficiency_amends_the_approved_cas_and_the_approval_does_not_carry_over(
-    repo, tmp_path
+    repo_with_doc, tmp_path
 ):
-    root, revision = repo
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved_cas = approved(store)
 
@@ -255,9 +269,9 @@ def test_a_cas_deficiency_amends_the_approved_cas_and_the_approval_does_not_carr
 
 
 def test_once_the_amendment_is_approved_only_the_obligations_on_the_changed_claim_stay_stale(
-    repo, tmp_path
+    repo_with_doc, tmp_path
 ):
-    root, revision = repo
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved_cas = approved(store)
     deficient_run(store, AMEND_JUDGE_READY)
@@ -288,8 +302,10 @@ def test_once_the_amendment_is_approved_only_the_obligations_on_the_changed_clai
     assert after["o2"].version == 1  # its claim did not: the same version
 
 
-def test_the_amendment_judge_receives_no_run_data_and_no_generator_justification(repo, tmp_path):
-    root, revision = repo
+def test_the_amendment_judge_receives_no_run_data_and_no_generator_justification(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved(store)
 
@@ -304,14 +320,14 @@ def test_the_amendment_judge_receives_no_run_data_and_no_generator_justification
     ]
     assert [claim["id"] for claim in sent["artifact"]["amendment"]["claims"]] == ["c1"]
     assert "JUSTIFICATION-MARKER" not in judge.prompt  # the Generator's justification stays out
-    assert all(source["path"] == "src/queue.py" for source in sent["sources"])
+    assert {source["path"] for source in sent["sources"]} == {"src/queue.py", "docs/queue.md"}
     assert judge.role == "discriminator"
 
 
 def test_an_amendment_judged_unqualified_holds_with_its_reason_and_keeps_the_approved_cas(
-    repo, tmp_path
+    repo_with_doc, tmp_path
 ):
-    root, revision = repo
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved_cas = approved(store)
     reason = "the amendment is not justified by the sources"
@@ -343,9 +359,9 @@ def test_an_amendment_judged_unqualified_holds_with_its_reason_and_keeps_the_app
 
 
 def test_an_approved_cas_that_goes_stale_while_deriving_holds_the_next_run_before_any_call(
-    repo, tmp_path
+    repo_with_doc, tmp_path
 ):
-    root, revision = repo
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved_cas = approved(store)
     store.mark_stale(store.get(approved_cas, CasVersion).claims[0])
@@ -362,8 +378,10 @@ def test_an_approved_cas_that_goes_stale_while_deriving_holds_the_next_run_befor
     assert store.head().fas is None
 
 
-def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_continue(repo, tmp_path):
-    root, revision = repo
+def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_continue(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 2})
     approved(store)  # the draft used round 1 of 2
     refine = {"verdict": "refine", "notes": "tighten o2"}
@@ -386,8 +404,10 @@ def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_conti
     assert "handoff" in kinds(store)
 
 
-def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gaps(repo, tmp_path):
-    root, _ = repo
+def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gaps(
+    repo_with_doc, tmp_path
+):
+    root, _ = repo_with_doc
     (root / "README.md").write_text(
         "# Queue\n"
     )  # a second in-scope file, which the draft leaves unresolved
@@ -397,9 +417,17 @@ def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gap
         FakeBackend(
             {
                 "cas.draft": UNRESOLVED_DRAFT,
+                "cas.challenge": NO_HITS,
                 "cas.qualify": {
                     "verdict": "qualified",
-                    "unclearIntent": [{"question": QUESTION, "claimIds": ["c1", "c2"]}],
+                    "unclearIntent": [
+                        {
+                            "question": QUESTION,
+                            "claimIds": ["c1", "c2"],
+                            "consequence": "Restarts would reorder the queue.",
+                            "material": True,
+                        }
+                    ],
                 },
                 "intent.infer": INTENT,
                 "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -414,7 +442,7 @@ def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gap
     assert audit.resume_from is AuditStatus.VERIFYING
     [event] = [event for event in store.events() if event.kind == "handoff"]
     handoff = store.get(event.record, Handoff)
-    assert handoff.unresolved == ["README.md"]
+    assert handoff.unresolved == ["README.md", "docs/queue.md"]
     # One gap per affected claim: a held item on two claims once stopped the handoff with an invalid gap reference.
     gaps = [store.get(digest, Gap) for digest in handoff.gaps]
     assert [(gap.ref, gap.label, gap.reason) for gap in gaps] == [
@@ -434,22 +462,29 @@ def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
     git(root, "config", "user.email", "test@example.test")
     (root / "src").mkdir()
     (root / "src" / "queue.py").write_text("def put(item):\n    return item\n")
-    (root / "src" / "extra.py").write_text("EXTRA_MARKER = 1\n")
+    (root / "docs").mkdir()
+    (root / "docs" / "extra.md").write_text("EXTRA_MARKER = 1\n")
     store = new_audit(tmp_path, root, commit(root))
     approved_draft = {
         **DRAFT,
         "coverage": [
             {"path": "src/queue.py", "claimIds": ["c1", "c2"]},
-            {"path": "src/extra.py", "claimIds": []},
+            {"path": "docs/extra.md", "claimIds": []},
         ],
     }
-    run(store, FakeBackend({"cas.draft": approved_draft, "cas.qualify": QUALIFIED}))
+    run(
+        store,
+        FakeBackend(
+            {"cas.draft": approved_draft, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        ),
+    )
     approve(store, store.head().cas)
     amend_citing_extra = {
         "claims": [
             {
                 **AMENDED_C1,
-                "sources": [{"path": "src/extra.py", "lines": [1, 1]}],
+                "sources": [{"path": "docs/extra.md", "lines": [1, 1], "basis": "observation"}],
+                "examples": CLAIM_EXAMPLES,
             }
         ],
         "justification": "the extra module fixes the empty-queue return value",
@@ -464,6 +499,7 @@ def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
             ],
             "cas.amend": amend_citing_extra,
             "cas.amendment.judge": AMEND_JUDGE_READY,
+            "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         }
     )
@@ -517,7 +553,7 @@ def test_a_refinement_that_changes_an_obligation_with_a_corroborated_finding_is_
 
 
 def test_a_settled_obligation_is_kept_by_every_refinement_round_of_the_same_cas(
-    repo, tmp_path, monkeypatch
+    repo_with_doc, tmp_path, monkeypatch
 ):
     # The ledger's corroboration is stubbed: a real finding needs a whole check chain, and this test is about the FAS.
     monkeypatch.setattr(scl.Ledger, "corroborated", lambda self, digest, ref: ref == "o1@1")
@@ -527,7 +563,7 @@ def test_a_settled_obligation_is_kept_by_every_refinement_round_of_the_same_cas(
             OBLIGATION_2,
         ]
     }
-    root, revision = repo
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved(store)
     backend = FakeBackend(

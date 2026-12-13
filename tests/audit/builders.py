@@ -6,7 +6,10 @@ with Store.put, so each dependency is a stored record (see test_store.py).
 
 from datetime import UTC, datetime
 
+from helpers import CLAIM_EXAMPLES
+
 from hypertrial.audit.records import (
+    Assumption,
     Audit,
     CasVersion,
     Check,
@@ -49,16 +52,34 @@ def claim(**changes) -> Claim:
         "id": "c1",
         "text": "Queue entries are ordered by arrival.",
         "kind": "observation",
-        "sources": [{"path": "src/queue.py", "lines": [3, 9]}],
+        "sources": [{"path": "src/queue.py", "lines": [3, 9], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
-    return Claim.model_validate({**fields, **changes})
+    fields.update(changes)
+    if "assumptions" in changes and "depends" not in changes:
+        fields["depends"] = changes["assumptions"]
+    return Claim.model_validate(fields)
+
+
+def assumption(**changes) -> Assumption:
+    fields = {
+        "id": "a1",
+        "version": 1,
+        "text": "The queue is never read by two consumers at once.",
+        "justification": "The only reader is the worker loop in src/queue.py.",
+        "scope": "The in-process queue.",
+        "invalidated_when": "A second consumer reads the queue.",
+        "depends": [],
+    }
+    fields.update(changes)
+    return Assumption.model_validate(fields)
 
 
 def cas(**changes) -> CasVersion:
-    fields = {"version": 1, "claims": [], "coverage": {}, "depends": []}
+    fields = {"version": 1, "claims": [], "assumptions": [], "coverage": {}, "depends": []}
     fields.update(changes)
-    if "claims" in changes and "depends" not in changes:
-        fields["depends"] = changes["claims"]
+    if ("claims" in changes or "assumptions" in changes) and "depends" not in changes:
+        fields["depends"] = [*fields["claims"], *fields["assumptions"]]
     return CasVersion.model_validate(fields)
 
 

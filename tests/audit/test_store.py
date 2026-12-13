@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from builders import (
     FAKE_DIGEST,
+    assumption,
     audit,
     cas,
     check,
@@ -151,6 +152,14 @@ def test_a_gap_ref_must_name_one_of_its_dependencies(store, chain):
     assert store.put(gap(ref="c1", depends=[chain["c1"]]))
 
 
+def test_a_cas_version_lists_every_assumption_its_claims_cite(store):
+    rests = store.put(assumption(id="a1"))
+    cites = store.put(claim(id="c9", assumptions=[rests]))
+    with pytest.raises(ValueError, match="claim assumption names"):
+        store.put(cas(claims=[cites]))
+    assert store.put(cas(claims=[cites], assumptions=[rests]))
+
+
 def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chain):
     other_c1 = store.put(claim(id="c1", text="Another claim with the same ID."))
     with pytest.raises(ValueError, match="duplicate claim ID"):
@@ -166,7 +175,15 @@ def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chai
         store.put(
             cas(
                 claims=[chain["c1"]],
-                held=[{"question": "is it FIFO?", "affected_claim_ids": ["c9"]}],
+                held=[
+                    {
+                        "kind": "question",
+                        "question": "is it FIFO?",
+                        "consequence": "FIFO breaks.",
+                        "material": True,
+                        "affected_claim_ids": ["c9"],
+                    }
+                ],
             )
         )
     with pytest.raises(ValueError, match="claim merge names"):
@@ -175,7 +192,15 @@ def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chai
         cas(
             claims=[chain["c1"]],
             coverage={"src/queue.py": {"status": "mapped", "claim_ids": ["c1"]}},
-            held=[{"question": "is it FIFO?", "affected_claim_ids": ["c1"]}],
+            held=[
+                {
+                    "kind": "question",
+                    "question": "is it FIFO?",
+                    "consequence": "FIFO breaks.",
+                    "material": True,
+                    "affected_claim_ids": ["c1"],
+                }
+            ],
             merges={"c0": ["c1"]},
         )
     )

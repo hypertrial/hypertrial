@@ -3,7 +3,7 @@ hand-off to verification. Each answer is scripted per task, and the Discriminato
 
 import pytest
 from builders import audit as make_audit
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 from test_scl_intent import material
 
 from hypertrial.audit import engine, human
@@ -24,7 +24,8 @@ DRAFT = {
             "id": "c1",
             "text": "Queue entries are returned in arrival order.",
             "kind": "observation",
-            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+            "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         }
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
@@ -92,14 +93,14 @@ def discriminator_prompts(backend):
 def test_a_draft_that_qualifies_rests_at_the_approval_gate(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    backend = FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
 
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
     version = store.get(store.head().cas, CasVersion)
     assert version.qualification.status is QualStatus.QUALIFIED
-    assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify"]
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify", "cas.challenge"]
 
 
 def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_never_sees_them(
@@ -111,6 +112,7 @@ def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_neve
         {
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
             "cas.qualify": [{"verdict": "refine", "notes": "tighten c1 wording"}, QUALIFIED],
         }
     )
@@ -129,9 +131,16 @@ def test_an_engine_check_failure_is_fed_back_as_a_note(repo, tmp_path):
     store = new_audit(tmp_path, root, revision)
     bad = {
         **DRAFT,
-        "claims": [{**DRAFT["claims"][0], "sources": [{"path": "src/queue.py", "lines": [1, 99]}]}],
+        "claims": [
+            {
+                **DRAFT["claims"][0],
+                "sources": [{"path": "src/queue.py", "lines": [1, 99], "basis": "observation"}],
+            }
+        ],
     }
-    backend = FakeBackend({"cas.draft": bad, "cas.refine": DRAFT, "cas.qualify": QUALIFIED})
+    backend = FakeBackend(
+        {"cas.draft": bad, "cas.refine": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+    )
 
     audit = run(store, backend)
 
@@ -158,7 +167,8 @@ def test_in_scope_coverage_that_is_missing_is_fed_back_and_set_unresolved(tmp_pa
                 "id": "c2",
                 "text": "The README names the queue.",
                 "kind": "observation",
-                "sources": [{"path": "README.md", "lines": [1, 1]}],
+                "sources": [{"path": "README.md", "lines": [1, 1], "basis": "observation"}],
+                "examples": CLAIM_EXAMPLES,
             }
         ],
         "coverage": [{"path": "README.md", "claimIds": ["c2"]}],
@@ -167,7 +177,9 @@ def test_in_scope_coverage_that_is_missing_is_fed_back_and_set_unresolved(tmp_pa
         "claims": DRAFT["claims"] + readme["claims"],
         "coverage": DRAFT["coverage"] + readme["coverage"],
     }
-    backend = FakeBackend({"cas.draft": DRAFT, "cas.refine": both, "cas.qualify": QUALIFIED})
+    backend = FakeBackend(
+        {"cas.draft": DRAFT, "cas.refine": both, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+    )
 
     audit = run(store, backend)
 
@@ -180,7 +192,11 @@ def test_the_round_cap_holds_a_draft_that_still_needs_refining(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
     backend = FakeBackend(
-        {"cas.draft": DRAFT, "cas.qualify": {"verdict": "refine", "notes": "more"}}
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "refine", "notes": "more"},
+        }
     )
 
     audit = run(store, backend)
@@ -206,7 +222,9 @@ def test_material_over_400_kb_holds_the_audit_before_any_call(repo, tmp_path):
 def test_an_approved_cas_derives_the_fas_and_hands_off_to_verification(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    run(store, FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED}))
+    run(
+        store, FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )
     approve(store, store.head().cas)
 
     backend = FakeBackend({"fas.derive": FAS, "fas.qualify": {"verdict": "qualified"}})
@@ -228,7 +246,7 @@ def test_the_drafter_is_given_the_text_of_every_in_scope_file_not_only_code_test
     root, _ = repo
     (root / "Makefile").write_text("check:\n\tuv run pytest\n")
     store = new_audit(tmp_path, root, commit(root, "Add a Makefile"))
-    backend = FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
 
     run(store, backend)
 

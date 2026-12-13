@@ -33,8 +33,20 @@ RULES = (
     "claims. Claims state what the in-scope code and tests do and what the documents require. A file that only "
     "configures, locks or describes the build, its dependencies or the repository is mapped in coverage to the claim "
     "that depends on it; it needs a claim of its own only when it states a requirement. Every claim cites sources (path "
-    "and line range) and is labelled observation, inference or unknown. Cite the line numbers shown beside each source "
-    "line. Do not treat current behaviour as intended behaviour without evidence of intent. Cover every item in the scope "
+    "and line range) and labels its claim kind observation, inference or unknown. Each source also has a basis: "
+    "observation when the source states or shows the behaviour directly, inference when the claim is concluded from it, "
+    "unknown when you could not tell. Cite the line numbers shown beside each source line. Do not treat current behaviour "
+    "as intended behaviour without evidence of intent. A claim of kind observation or inference states behaviour and "
+    "gives examples: at least one accepted example and one forbidden example, and boundary examples where an edge case "
+    "matters. An accepted example is a starting condition, an action and the result the claim requires; a forbidden "
+    "example is a starting condition, an action and the result the claim rules out; a boundary example sits at the edge "
+    "of the claim. Give each example an explicit starting condition and an explicit result, such as start 'queue holds "
+    "A, B, C', action 'enqueue D', result 'QueueFull, contents unchanged', never a restatement of the claim. A claim of "
+    "kind unknown needs no examples. Assumptions: state each premise a claim rests on once, as an assumption with an id, "
+    "its text, a justification from the sources, the scope it applies to, and what would invalidate it, all in plain "
+    "words. dependsOn lists the assumptions an assumption rests on. A claim cites an assumption by its id in its "
+    "assumptions list and never restates the assumption as claim text. Every assumption must be cited by a claim, or "
+    "depended on by an assumption that is. Cover every item in the scope "
     "list: map each item to the claim IDs that concern it; an item no claim concerns is unresolved."
 )
 # Each task's role and instruction. A Discriminator's tasks judge an artifact from its sources alone.
@@ -44,7 +56,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Answer a question about this audit's report and artifacts, in plain words. Use only the material and the index "
         "given; say when they do not answer it. You may propose CAS edits, but you do not apply them: each entry of edits "
         "is one JSON object of the edit_vocabulary schema, written as JSON text, and an update_claim carries the whole "
-        "claim with its unchanged fields copied from the index. Name each record you rely on by its digest in links, and only digests from the index.",
+        "claim with its unchanged fields copied from the index. Name assumptions by ID, never by digest. Name each record you rely on by its digest in links, and only digests from the index.",
     ),
     "cas.draft": (
         "generator",
@@ -56,18 +68,36 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Refine the previous CAS version to fix the blocking defects in the notes, and nothing else. Each note names a "
         "defect the Discriminator or the checks found: correct the claim it names, or map the item it names. Add a claim "
         "only when a note says an in-scope item or behaviour has no claim, never to restate a fix. Leave every other claim "
-        "as it is, with the same id, text, kind, sources, parent, dependsOn and assumptions. A supported intent is an "
+        "as it is, with the same id, text, kind, sources, examples, parent, dependsOn and assumptions, and each assumption "
+        "unchanged with the same id and text. A supported intent is an "
         "assumption the affected claims must state. " + RULES,
     ),
     "cas.qualify": (
         "discriminator",
         "Qualify this CAS against the sources. It is qualified when it has no blocking defect. A blocking defect is an "
         "in-scope item that no claim concerns, a cited line range that does not support its claim, an observation the "
-        "sources do not show, an unknown label on a claim that the cited sources settle, or a claim that states unsupported "
-        "behaviour as intended. Answer refine only when there is one, and list each blocking defect in notes on its own "
+        "sources do not show, an unknown label on a claim that the cited sources settle, a claim that states unsupported "
+        "behaviour as intended, an assumption its justification does not support, or an example that does not agree with its claim: check each example against the claim, and "
+        "its starting condition and result against the sources. Answer refine only when there is one, and list each blocking defect in notes on its own "
         "line, naming the claim IDs it concerns and the fix. Do not raise wording, style or depth points. List an unclear "
         "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "
-        "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions.",
+        "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions. "
+        "For each, say what would change in the audit depending on the answer (consequence), whether that answer changes "
+        "what behaviour the audit accepts or forbids (material), and a concrete example when one helps. List a "
+        "disagreement only when two places in the documentation, tests, code or earlier decisions contradict each other "
+        "about the behaviour: as its statement, the sources that each state one side (at least two, each with its path "
+        "and line range), the claim IDs it affects and its consequence. A disagreement is never a blocking defect, so it "
+        "never makes the verdict refine, and you do not settle it.",
+    ),
+    "cas.challenge": (
+        "discriminator",
+        "Challenge each behavioural claim given, in two ways. A weakness is a plausible outcome that the claim should "
+        "forbid, which its own text and examples nevertheless allow. An overconstraint is a valid alternative behaviour "
+        "that the claim's own text and examples exclude. Make at most one challenge of each kind per claim, and report a "
+        "hit only when the claim's own text and examples really allow or exclude that outcome: judge the claim as written, "
+        "not the outcome you would prefer. Each hit gives the claim ID, its kind, the outcome as an explicit starting "
+        "condition, action and result, the question a person must answer, and what would change in the audit depending on "
+        "the answer. No hit is the normal answer: return an empty list when no claim fails this way.",
     ),
     "intent.infer": (
         "generator",
@@ -94,7 +124,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "target or a tool configuration does, what a test suite checks, what a source file contains or imports) gets no "
         "obligation, and neither does a grouping, documentation, process, licence or packaging claim: record each as an "
         "unattached entry whose reason says what a check cannot reach. A claim over every sequence "
-        "of operations is split into its base case and its inductive step, each an obligation.",
+        "of operations is split into its base case and its inductive step, each an obligation. Claims name their "
+        "assumptions by ID, and the artifact's assumptions give each one's text, scope and invalidatedWhen, so read a "
+        "claim's premises from them.",
     ),
     "fas.refine": (
         "generator",
@@ -112,13 +144,17 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "ID, and name the fix. Scope limits already stated in an obligation's assumptions are not defects, and wording or "
         "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
         "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
-        "badly built check is a refine, never a cas_deficiency. Otherwise answer qualified.",
+        "badly built check is a refine, never a cas_deficiency. Claims name their assumptions by ID, and the artifact's "
+        "assumptions give each one's text, scope and invalidatedWhen, so read a claim's premises from them. Otherwise "
+        "answer qualified.",
     ),
     "cas.amend": (
         "generator",
         "Draft an amendment to the approved CAS that resolves the deficiency: the changed or added claims, and the "
-        "justification from the sources. An implementation defect alone is not a justification. "
-        + RULES,
+        "justification from the sources. An implementation defect alone is not a justification. Each changed or added "
+        "claim cites at least one document or test source with basis observation or inference: code alone, or a source of "
+        "unknown basis, cannot change approved intent. A claim that rests on a changed assumption is changed too, and needs "
+        "such a source as well. " + RULES,
     ),
     "cas.amendment.judge": (
         "discriminator",

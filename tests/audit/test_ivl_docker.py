@@ -4,6 +4,7 @@ are scripted as in test_ivl.py, so this checks the verifier's evidence, not a mo
 from pathlib import Path
 
 import pytest
+from helpers import CLAIM_EXAMPLES
 from test_ivl import (
     BACKLOG,
     BOUND,
@@ -38,22 +39,25 @@ DRAFT = {
             "id": "c1",
             "text": "A full queue rejects a new entry with QueueFull.",
             "kind": "observation",
-            "sources": [{"path": QUEUE_FILE, "lines": [42, 43]}],
+            "sources": [{"path": QUEUE_FILE, "lines": [42, 43], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
         {
             "id": "c2",
             "text": "Entries already queued stay in order when a new entry is rejected.",
             "kind": "observation",
             "sources": [
-                {"path": QUEUE_FILE, "lines": [36, 44]},
-                {"path": QUEUE_FILE, "lines": [46, 53]},
+                {"path": QUEUE_FILE, "lines": [36, 44], "basis": "observation"},
+                {"path": QUEUE_FILE, "lines": [46, 53], "basis": "observation"},
             ],
+            "examples": CLAIM_EXAMPLES,
         },
         {
             "id": "c3",
             "text": "The queue never holds more than its capacity.",
             "kind": "observation",
-            "sources": [{"path": QUEUE_FILE, "lines": [42, 44]}],
+            "sources": [{"path": QUEUE_FILE, "lines": [42, 44], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
     ],
     "coverage": [{"path": QUEUE_FILE, "claimIds": ["c1", "c2", "c3"]}],

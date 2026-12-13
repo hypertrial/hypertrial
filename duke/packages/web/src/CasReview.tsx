@@ -3,22 +3,25 @@ import { useMutation } from '@tanstack/react-query';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
 import { editCas, RequestError } from './api';
 import { useAuditActions } from './audit-actions';
-import { canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, nextClaimId, parseSources, removeClaimEdit, resolveHeldEdit, statusSentence, updateClaimEdit, type Claim, type Coverage, type Edit } from './audit-model';
+import { basisLabels, canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, exampleLabels, nextClaimId, nextId, parseSources, removeAssumptionEdit, removeClaimEdit, resolveHeldEdit, setAssumptionEdit, sourceLabel, statusSentence, updateClaimEdit, type Assumption, type Basis, type Claim, type Coverage, type Edit, type Example } from './audit-model';
 import DecisionDialog from './DecisionDialog';
 import { Dialog, ErrorNotice } from './ui';
-import { useWorkspace } from './workspace';
+import { AssumptionList, ExampleList, HeldFacts, useWorkspace } from './workspace';
 import ClaimWorkspace from './ClaimWorkspace';
 
 type Open =
   | { kind: 'claim'; claim?: Claim }
   | { kind: 'remove'; claim: Claim }
+  | { kind: 'assumption'; assumption?: Assumption }
+  | { kind: 'remove-assumption'; assumption: Assumption }
   | { kind: 'coverage'; path?: string }
   | { kind: 'resolve'; index: number }
   | { kind: 'approve' };
 
 const coverageStatuses: Coverage[] = ['mapped', 'unresolved', 'out_of_scope'];
-const lines = (text: string) => text.split('\n').map(line => line.trim()).filter(Boolean);
-const sourceText = (claim: Claim) => claim.sources.map(source => source.lines ? `${source.path}:${source.lines[0]}-${source.lines[1]}` : source.path).join('\n');
+const toggle = (ids: string[], id: string) => (ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id]);
+// A source row in the claim editor: a path with optional lines, and the basis the source gives the claim.
+type SourceRow = { text: string; basis: Basis };
 
 // The specification of a held or awaiting audit: its held items, claims, coverage, and the one approval action.
 // Each edit is a single request against the current version's digest, so a stale view is refused rather than merged.
@@ -47,7 +50,6 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
   const needsCheck = cas.qualification.status !== 'qualified' || cas.stale;
   const approvable = !busy && canApprove(audit, cas);
   const edited = audit.status === 'drafting_cas';
-  const heldItems = cas.held.map((item, index) => ({ ...item, index }));
   return <section className="audit-section" aria-labelledby="cas-title">
     <div className="section-head">
       <h2 id="cas-title">Specification</h2>
@@ -66,16 +68,21 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
     </div>}
     <ErrorNotice error={run.error}/>
     {review ? <ClaimWorkspace key={cas.digest} audit={audit} cas={cas} editable={editable} pending={save.isPending} approvable={approvable} busy={busy} show={show}/> : <>
-    {heldItems.length > 0 && <div className="held-list">
+    {cas.held.length > 0 && <div className="held-list">
       <h3>Held Items</h3>
-      {heldItems.map(item => <div className="held-item" key={item.index}>
-        <p>{item.question}</p>
-        <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
+      {cas.held.map((item, position) => <div className="held-item" key={item.index}>
+        <HeldFacts item={item}/>
         {item.resolution && <p className="claim-meta">Resolved: {item.resolution}</p>}
         {item.resolution && item.assumptions.length > 0 && <p className="claim-meta">Assumes: {item.assumptions.join('; ')}</p>}
-        {editable && !item.resolution && <button className="button secondary" disabled={save.isPending} aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
+        {editable && !item.resolution && <button className="button secondary" disabled={save.isPending} aria-label={`Resolve Held Item ${position + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
       </div>)}
     </div>}
+    <div className="section-head">
+      <h3>Assumptions</h3>
+      {editable && <button className="button secondary" disabled={save.isPending} onClick={() => show({ kind: 'assumption' })}>Add Assumption</button>}
+    </div>
+    {cas.assumptions.length === 0 && <p className="claim-meta">None recorded.</p>}
+    <AssumptionList assumptions={cas.assumptions} pending={save.isPending} edit={editable ? assumption => show({ kind: 'assumption', assumption }) : undefined} remove={editable ? assumption => show({ kind: 'remove-assumption', assumption }) : undefined}/>
     <div className="section-head">
       <h3>Claims</h3>
       {editable && <button className="button secondary" disabled={save.isPending} onClick={() => show({ kind: 'claim' })}>Add Claim</button>}
@@ -85,9 +92,9 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       {rows.map(({ claim, depth }) => <li className="claim" id={`claim-${claim.id}`} key={claim.id} style={{ paddingInlineStart: depth * 22 }}>
         <div className="claim-head"><code>{claim.id}</code><span className={`kind kind-${claim.kind}`}>{claim.kind}</span></div>
         <p>{claim.text}</p>
-        {claim.sources.length > 0 && <p className="claim-meta">Sources: {claim.sources.map(source => source.lines ? `${source.path}:${source.lines[0]}-${source.lines[1]}` : source.path).join(', ')}</p>}
-        {claim.acceptance.length > 0 && <p className="claim-meta">Acceptance: {claim.acceptance.join('; ')}</p>}
-        {claim.assumptions.length > 0 && <p className="claim-meta">Assumptions: {claim.assumptions.join('; ')}</p>}
+        {claim.sources.length > 0 && <p className="claim-meta">Sources: {claim.sources.map((source, index) => <span key={index}>{index > 0 && ', '}{sourceLabel(source)} <small>{basisLabels[source.basis]}</small></span>)}</p>}
+        {claim.examples.length > 0 && <ExampleList examples={claim.examples}/>}
+        {claim.assumptions.length > 0 && <p className="claim-meta">Assumptions: {claim.assumptions.join(', ')}</p>}
         {editable && <div className="claim-actions">
           <button className="button ghost" disabled={save.isPending} aria-label={`Edit Claim ${claim.id}`} onClick={() => show({ kind: 'claim', claim })}>Edit</button>
           <button className="button ghost" disabled={save.isPending} aria-label={`Remove Claim ${claim.id}`} onClick={() => show({ kind: 'remove', claim })}>Remove</button>
@@ -111,7 +118,16 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       <button className="button primary" disabled={!approvable || save.isPending} onClick={() => show({ kind: 'approve' })}>Approve Specification</button>
     </div>}
     </>}
-    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={open.snapshot.claims} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'claim' && <ClaimDialog claim={open.claim} claims={open.snapshot.claims} assumptions={open.snapshot.assumptions} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'assumption' && <AssumptionDialog assumption={open.assumption} assumptions={open.snapshot.assumptions} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'remove-assumption' && <Dialog title="Remove Assumption?" close={() => setOpen(undefined)} locked={save.isPending}>
+      <p className="dialog-copy">Assumption <code>{open.assumption.id}</code> is removed from the specification.</p>
+      <ErrorNotice error={saveProblem}/>
+      <div className="dialog-actions">
+        <button className="button secondary" data-autofocus disabled={save.isPending} onClick={() => setOpen(undefined)}>Cancel</button>
+        <button className="button destructive" disabled={save.isPending} onClick={() => submitEdit(removeAssumptionEdit(open.assumption.id))}>Remove Assumption</button>
+      </div>
+    </Dialog>}
     {open?.kind === 'remove' && <Dialog title="Remove Claim?" close={() => setOpen(undefined)} locked={save.isPending}>
       <p className="dialog-copy">Claim <code>{open.claim.id}</code> is removed from the specification.</p>
       <ErrorNotice error={saveProblem}/>
@@ -121,27 +137,40 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       </div>
     </Dialog>}
     {open?.kind === 'coverage' && <CoverageDialog cas={open.snapshot} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
-    {open?.kind === 'resolve' && <ResolveDialog question={open.snapshot.held[open.index].question} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'resolve' && <ResolveDialog question={open.snapshot.held.find(item => item.index === open.index)?.question ?? ''} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
     {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} digest={open.snapshot.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
   </section>;
 }
 
-function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: Claim; claims: Claim[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
+function ClaimDialog({ claim, claims, assumptions, pending, error, close, save }: { claim?: Claim; claims: Claim[]; assumptions: Assumption[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
   const id = claim?.id ?? nextClaimId(claims);
   // A claim cannot be its own parent or a parent of one of its descendants, so those are not offered.
   const excluded = descendantIds(claims, id);
   const [text, setText] = useState(claim?.text ?? '');
   const [kind, setKind] = useState<Claim['kind']>(claim?.kind ?? 'observation');
   const [parent, setParent] = useState(claim?.parent ?? '');
-  const [sources, setSources] = useState(claim ? sourceText(claim) : '');
-  const [acceptance, setAcceptance] = useState(claim?.acceptance.join('\n') ?? '');
-  const [assumptions, setAssumptions] = useState(claim?.assumptions.join('\n') ?? '');
+  const [sources, setSources] = useState<SourceRow[]>(claim?.sources.map(source => ({ text: sourceLabel(source), basis: source.basis })) ?? []);
+  const [examples, setExamples] = useState<Example[]>(claim?.examples ?? []);
+  const [cited, setCited] = useState<string[]>(claim?.assumptions ?? []);
   const [problem, setProblem] = useState<string>();
+  const changeSource = (index: number, change: Partial<SourceRow>) => setSources(rows => rows.map((row, i) => (i === index ? { ...row, ...change } : row)));
+  const changeExample = (index: number, change: Partial<Example>) => setExamples(rows => rows.map((row, i) => (i === index ? { ...row, ...change } : row)));
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    const parsed = parseSources(sources);
-    if (parsed.error) { setProblem(parsed.error); return; }
-    const next: Claim = { id, parent: parent || null, text: text.trim(), kind, sources: parsed.sources, acceptance: lines(acceptance), dependsOn: claim?.dependsOn ?? [], assumptions: lines(assumptions) };
+    const parsed = sources.map(row => ({ basis: row.basis, ...parseSources(row.text) }));
+    const failed = parsed.find(row => row.error);
+    if (failed) { setProblem(failed.error); return; }
+    if (examples.some(example => !example.start.trim() || !example.action.trim() || !example.result.trim())) { setProblem('Each example needs a start, an action and a result.'); return; }
+    // The engine refuses this too, but its refusal says only that the entries are wrong; this one says why.
+    const accepted = examples.some(example => example.kind === 'accepted');
+    const forbidden = examples.some(example => example.kind === 'forbidden');
+    if (kind !== 'unknown' && !(accepted && forbidden)) { setProblem('A claim of kind observation or inference needs an accepted and a forbidden example.'); return; }
+    const next: Claim = {
+      id, parent: parent || null, text: text.trim(), kind,
+      sources: parsed.flatMap(row => row.sources.map(source => ({ ...source, basis: row.basis }))),
+      examples: examples.map(example => ({ kind: example.kind, start: example.start.trim(), action: example.action.trim(), result: example.result.trim() })),
+      dependsOn: claim?.dependsOn ?? [], assumptions: cited,
+    };
     save(claim ? updateClaimEdit(next) : addClaimEdit(next));
   };
   return <Dialog title={claim ? 'Edit Claim' : 'Add Claim'} close={close} locked={pending}>
@@ -154,13 +183,70 @@ function ClaimDialog({ claim, claims, pending, error, close, save }: { claim?: C
       <label>Parent Claim<select value={parent} onChange={event => setParent(event.target.value)}>
         <option value="">None</option>{claims.filter(item => !excluded.has(item.id)).map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
       </select></label>
-      <label>Sources, One Per Line<textarea rows={3} placeholder="src/queue.py:1-2" value={sources} onChange={event => setSources(event.target.value)}/></label>
-      <label>Acceptance, One Per Line<textarea rows={2} value={acceptance} onChange={event => setAcceptance(event.target.value)}/></label>
-      <label>Assumptions, One Per Line<textarea rows={2} value={assumptions} onChange={event => setAssumptions(event.target.value)}/></label>
+      <fieldset>
+        <legend>Sources</legend>
+        {sources.map((row, index) => <div className="claim-row" key={index}>
+          <label>Source Path<input value={row.text} placeholder="src/queue.py:1-2" onChange={event => changeSource(index, { text: event.target.value })}/></label>
+          <label>Basis<select value={row.basis} onChange={event => changeSource(index, { basis: event.target.value as Basis })}>
+            {Object.entries(basisLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+          <button type="button" className="button ghost" disabled={pending} aria-label={`Remove Source ${index + 1}`} onClick={() => setSources(rows => rows.filter((_, i) => i !== index))}>Remove Source</button>
+        </div>)}
+        <button type="button" className="button secondary" disabled={pending} onClick={() => setSources(rows => [...rows, { text: '', basis: 'observation' }])}>Add Source</button>
+      </fieldset>
+      <fieldset>
+        <legend>Examples</legend>
+        {examples.map((example, index) => <div className="claim-row" key={index}>
+          <label>Example Kind<select value={example.kind} onChange={event => changeExample(index, { kind: event.target.value as Example['kind'] })}>
+            {Object.entries(exampleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+          <label>Start<textarea rows={2} value={example.start} onChange={event => changeExample(index, { start: event.target.value })}/></label>
+          <label>Action<textarea rows={2} value={example.action} onChange={event => changeExample(index, { action: event.target.value })}/></label>
+          <label>Result<textarea rows={2} value={example.result} onChange={event => changeExample(index, { result: event.target.value })}/></label>
+          <button type="button" className="button ghost" disabled={pending} aria-label={`Remove Example ${index + 1}`} onClick={() => setExamples(rows => rows.filter((_, i) => i !== index))}>Remove Example</button>
+        </div>)}
+        <button type="button" className="button secondary" disabled={pending} onClick={() => setExamples(rows => [...rows, { kind: 'accepted', start: '', action: '', result: '' }])}>Add Example</button>
+      </fieldset>
+      <fieldset>
+        <legend>Assumptions</legend>
+        {assumptions.length === 0 && <p className="claim-meta">The specification has no assumptions.</p>}
+        {assumptions.map(item => <label key={item.id}><input type="checkbox" checked={cited.includes(item.id)} disabled={pending} onChange={() => setCited(ids => toggle(ids, item.id))}/> {item.id} <small>{item.text}</small></label>)}
+      </fieldset>
       <ErrorNotice error={problem ?? error}/>
       <div className="dialog-actions">
         <button type="button" className="button secondary" onClick={close} disabled={pending}>Cancel</button>
         <button className="button primary" disabled={pending || !text.trim()}>Save Claim</button>
+      </div>
+    </form>
+  </Dialog>;
+}
+
+function AssumptionDialog({ assumption, assumptions, pending, error, close, save }: { assumption?: Assumption; assumptions: Assumption[]; pending: boolean; error: unknown; close: () => void; save: (edit: Edit) => void }) {
+  const id = assumption?.id ?? nextId('a', assumptions.map(item => item.id));
+  const [text, setText] = useState(assumption?.text ?? '');
+  const [justification, setJustification] = useState(assumption?.justification ?? '');
+  const [scope, setScope] = useState(assumption?.scope ?? '');
+  const [invalidatedWhen, setInvalidatedWhen] = useState(assumption?.invalidatedWhen ?? '');
+  const [dependsOn, setDependsOn] = useState<string[]>(assumption?.dependsOn ?? []);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    save(setAssumptionEdit({ id, text: text.trim(), justification: justification.trim(), scope: scope.trim(), invalidatedWhen: invalidatedWhen.trim(), dependsOn }));
+  };
+  return <Dialog title={assumption ? 'Edit Assumption' : 'Add Assumption'} close={close} locked={pending}>
+    <form onSubmit={submit}>
+      <p className="dialog-copy">Assumption <code>{id}</code></p>
+      <label>Assumption Text<textarea data-autofocus required rows={2} value={text} onChange={event => setText(event.target.value)}/></label>
+      <label>Justification<textarea required rows={2} value={justification} onChange={event => setJustification(event.target.value)}/></label>
+      <label>Scope<textarea required rows={2} value={scope} onChange={event => setScope(event.target.value)}/></label>
+      <label>Invalidated When<textarea required rows={2} value={invalidatedWhen} onChange={event => setInvalidatedWhen(event.target.value)}/></label>
+      <fieldset>
+        <legend>Depends On</legend>
+        {assumptions.filter(item => item.id !== id).map(item => <label key={item.id}><input type="checkbox" checked={dependsOn.includes(item.id)} disabled={pending} onChange={() => setDependsOn(ids => toggle(ids, item.id))}/> {item.id}</label>)}
+      </fieldset>
+      <ErrorNotice error={error}/>
+      <div className="dialog-actions">
+        <button type="button" className="button secondary" onClick={close} disabled={pending}>Cancel</button>
+        <button className="button primary" disabled={pending || !text.trim() || !justification.trim() || !scope.trim() || !invalidatedWhen.trim()}>Save Assumption</button>
       </div>
     </form>
   </Dialog>;

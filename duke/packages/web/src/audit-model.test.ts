@@ -1,9 +1,9 @@
 import type { AuditListItem, CasView } from '@hypertrial/contracts';
 import { describe, expect, it } from 'vitest';
-import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, countsSentence, coverageEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
+import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, countsSentence, coverageEdit, nextId, removeAssumptionEdit, setAssumptionEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
-  id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [],
+  id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [], dependsOn: [], assumptions: [],
 });
 
 describe('statusSentence', () => {
@@ -88,10 +88,15 @@ describe('edit construction', () => {
     expect(removeClaimEdit('c1')).toEqual({ op: 'remove_claim', id: 'c1', mergedInto: [] });
     expect(coverageEdit('src/queue.py', 'mapped', ['c1'])).toEqual({ op: 'set_coverage', path: 'src/queue.py', status: 'mapped', claimIds: ['c1'] });
     expect(resolveHeldEdit(0, 'Arrival order is intended.')).toEqual({ op: 'resolve_held', index: 0, resolution: 'Arrival order is intended.' });
+    const a1 = { id: 'a1', text: 'One consumer.', justification: 'The worker is the only reader.', scope: 'The queue.', invalidatedWhen: 'A second reader starts.', dependsOn: [] };
+    expect(setAssumptionEdit(a1)).toEqual({ op: 'set_assumption', assumption: a1 });
+    expect(removeAssumptionEdit('a1')).toEqual({ op: 'remove_assumption', id: 'a1' });
   });
   it('gives a new claim the next free cN identifier', () => {
     expect(nextClaimId([])).toBe('c1');
     expect(nextClaimId([claim('c1'), claim('c7'), claim('custom')])).toBe('c8');
+    expect(nextId('a', [])).toBe('a1');
+    expect(nextId('a', ['a1', 'a4', 'c9'])).toBe('a5');
   });
   it('parses sources as path or path:first-last, and refuses paths outside the repository', () => {
     expect(parseSources('src/queue.py:3-9\nsrc/app.py')).toEqual({ sources: [{ path: 'src/queue.py', lines: [3, 9] }, { path: 'src/app.py', lines: null }] });
@@ -141,6 +146,8 @@ describe('editSentence', () => {
     expect(editSentence({ op: 'remove_claim', id: 'c2', mergedInto: [] })).toBe('Remove claim c2');
     expect(editSentence({ op: 'set_coverage', path: 'src/queue.py', status: 'mapped', claimIds: ['c1'] })).toBe('Set the coverage of src/queue.py to mapped');
     expect(editSentence({ op: 'resolve_held', index: 0, resolution: 'Yes.' })).toBe('Resolve held item 1: Yes.');
+    expect(editSentence({ op: 'set_assumption', assumption: { id: 'a1', text: 'One consumer.' } })).toBe('Set assumption a1: One consumer.');
+    expect(editSentence({ op: 'remove_assumption', id: 'a1' })).toBe('Remove assumption a1');
   });
 });
 

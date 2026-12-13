@@ -4,16 +4,18 @@ import { useLocation, useSearchParams } from 'react-router-dom';
 import { Check, MessageSquare } from 'lucide-react';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
 import { getCas, getCasHistory } from './api';
-import { claimRows, coverageLabels, type Claim } from './audit-model';
-import { ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import { basisLabels, claimRows, coverageLabels, exampleLabels, sourceLabel, type Assumption, type Claim, type Example } from './audit-model';
+import { AssumptionList, ExampleList, HeldFacts, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
 import './claim-workspace.css';
-import { claimChanged, claimPriority } from './claim-review-model';
+import { casChanges, claimChanged, claimPriority, type CasChange } from './claim-review-model';
 
 type Action =
   | { kind: 'claim'; claim?: Claim }
   | { kind: 'remove'; claim: Claim }
   | { kind: 'coverage'; path?: string }
   | { kind: 'resolve'; index: number }
+  | { kind: 'assumption'; assumption?: Assumption }
+  | { kind: 'remove-assumption'; assumption: Assumption }
   | { kind: 'approve' };
 
 export default function ClaimWorkspace({
@@ -57,7 +59,7 @@ export default function ClaimWorkspace({
     setParams(next, { preventScrollReset: true });
     setSource(undefined);
   };
-  const changed = (claim: Claim) => claimChanged(claim, prior.data);
+  const changed = (claim: Claim) => claimChanged(claim, prior.data, cas);
   const [kind, setKind] = useState('all');
   const location = useLocation();
   useEffect(() => {
@@ -85,13 +87,12 @@ export default function ClaimWorkspace({
   }, [audit.id, cas.digest, selected?.id]);
   const previous = prior.data?.claims.find((claim) => claim.id === selected?.id);
   const nextUnreviewed = sorted.find(({ claim }) => claim.id !== selected?.id && !progress.reviewed.includes(claim.id));
-  const openHeld = cas.held.map((item, index) => ({ ...item, index })).filter((item) => !item.resolution);
-  const resolvedHeld = cas.held.map((item, index) => ({ ...item, index })).filter((item) => item.resolution);
+  const openHeld = cas.held.filter((item) => !item.resolution);
+  const resolvedHeld = cas.held.filter((item) => item.resolution);
   const heldList = (items: typeof openHeld) =>
     items.map((item) => (
       <li key={item.index}>
-        <p>{item.question}</p>
-        <small>Affects {item.affectedClaimIds.join(', ') || 'no claims'}</small>
+        <HeldFacts item={item} />
         {item.resolution && <p>Resolution: {item.resolution}</p>}
         {item.assumptions.length > 0 && <p>Assumptions: {item.assumptions.join('; ')}</p>}
         {editable && !item.resolution && (
@@ -153,6 +154,7 @@ export default function ClaimWorkspace({
             </button>
             <p>
               <a href="#claim-open-questions">Open Questions ({openHeld.length})</a> ·{' '}
+              <a href="#claim-assumptions">Assumptions ({cas.assumptions.length})</a> ·{' '}
               <a href="#claim-coverage">Coverage Map ({Object.keys(cas.coverage).length})</a>
             </p>
             {progress.error && <p role="status">Review progress is unavailable.</p>}
@@ -241,6 +243,16 @@ export default function ClaimWorkspace({
           {history.error && <p>Version history is unavailable.</p>}
           {history.data?.partial && <p>Version history is partial.</p>}
           {prior.error && <p>Comparison is unavailable.</p>}
+          {prior.data && (
+            <WhatChanged
+              changes={casChanges(cas, prior.data)}
+              select={(id) => {
+                setKind('all');
+                setFilter('');
+                choose(id);
+              }}
+            />
+          )}
           {selected ? (
             <article id={`claim-${selected.id}`} tabIndex={-1}>
               <div className="section-head">
@@ -254,7 +266,8 @@ export default function ClaimWorkspace({
                   {previous && changed(selected) && <ClaimDiff before={previous} after={selected} />}
                 </div>
               )}
-              <Field name="Acceptance" values={selected.acceptance} />
+              <h4>Examples</h4>
+              {selected.examples.length ? <ExampleList examples={selected.examples} /> : <p>None recorded.</p>}
               <Field name="Assumptions" values={selected.assumptions} />
               <h4>Dependencies</h4>
               {selected.dependsOn.length ? (
@@ -289,7 +302,8 @@ export default function ClaimWorkspace({
                       <button className="button ghost" onClick={() => setSource(item)}>
                         {item.path}
                         {item.lines && `:${item.lines[0]}-${item.lines[1]}`}
-                      </button>
+                      </button>{' '}
+                      <small>{basisLabels[item.basis]}</small>
                     </li>
                   ))}
                 </ul>
@@ -357,6 +371,28 @@ export default function ClaimWorkspace({
             <h3>Resolved Intent</h3>
             {resolvedHeld.length ? <ul>{heldList(resolvedHeld)}</ul> : <p>None recorded.</p>}
           </section>
+          <section id="claim-assumptions">
+            <div className="section-head">
+              <h3>
+                Assumptions <span className="count">{cas.assumptions.length}</span>
+              </h3>
+              {editable && (
+                <button className="button secondary" disabled={pending} onClick={() => show({ kind: 'assumption' })}>
+                  Add Assumption
+                </button>
+              )}
+            </div>
+            {cas.assumptions.length ? (
+              <AssumptionList
+                assumptions={cas.assumptions}
+                pending={pending}
+                edit={editable ? (assumption) => show({ kind: 'assumption', assumption }) : undefined}
+                remove={editable ? (assumption) => show({ kind: 'remove-assumption', assumption }) : undefined}
+              />
+            ) : (
+              <p>None recorded.</p>
+            )}
+          </section>
           <section id="claim-coverage">
             <div className="section-head">
               <h3>
@@ -402,13 +438,42 @@ function Field({ name, values }: { name: string; values: string[] }) {
   );
 }
 
+// What changed from the comparison version: each change as one sentence, with the claims it affects, which select that claim.
+function WhatChanged({ changes, select }: { changes: CasChange[]; select: (id: string) => void }) {
+  return (
+    <section className="notice" aria-labelledby="what-changed-title">
+      <h3 id="what-changed-title">What Changed</h3>
+      {changes.length ? (
+        <ul>
+          {changes.map((change, index) => (
+            <li key={index}>
+              <p>{change.text}</p>
+              {change.claimIds.length > 0 && (
+                <p className="claim-meta">
+                  Affects{' '}
+                  {change.claimIds.map((id) => (
+                    <button key={id} className="button ghost" aria-label={`Show Claim ${id}`} onClick={() => select(id)}>
+                      {id}
+                    </button>
+                  ))}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>No change in permitted behaviour, restrictions or assumptions.</p>
+      )}
+    </section>
+  );
+}
 function ClaimDiff({ before, after }: { before: Claim; after: Claim }) {
   const fields: [string, string, string][] = [
     ['Text', before.text, after.text],
     ['Kind', before.kind, after.kind],
     ['Parent', before.parent ?? 'None', after.parent ?? 'None'],
-    ['Sources', before.sources.map(sourceLabel).join('; ') || 'None', after.sources.map(sourceLabel).join('; ') || 'None'],
-    ['Acceptance', before.acceptance.join('; ') || 'None', after.acceptance.join('; ') || 'None'],
+    ['Sources', before.sources.map(sourceDiff).join('; ') || 'None', after.sources.map(sourceDiff).join('; ') || 'None'],
+    ['Examples', before.examples.map(exampleDiff).join('; ') || 'None', after.examples.map(exampleDiff).join('; ') || 'None'],
     ['Assumptions', before.assumptions.join('; ') || 'None', after.assumptions.join('; ') || 'None'],
     ['Dependencies', before.dependsOn.join('; ') || 'None', after.dependsOn.join('; ') || 'None'],
   ];
@@ -426,6 +491,9 @@ function ClaimDiff({ before, after }: { before: Claim; after: Claim }) {
     </dl>
   );
 }
-function sourceLabel(source: Claim['sources'][number]) {
-  return source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '');
+function sourceDiff(source: Claim['sources'][number]) {
+  return `${sourceLabel(source)} ${basisLabels[source.basis]}`;
+}
+function exampleDiff(example: Example) {
+  return `${exampleLabels[example.kind]}: ${example.start}, ${example.action}, ${example.result}`;
 }

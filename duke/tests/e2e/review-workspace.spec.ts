@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { FakeAudits, auditId, casView, detail, head, reportDigest, reportRecords } from '../fixtures/audit';
+import { FakeAudits, assumptions, auditId, casView, claims, detail, head, reportDigest, reportRecords } from '../fixtures/audit';
 import { project, runningSystem, snapshot } from '../fixtures/ui';
 
 const path = `/projects/${project.id}/audits/${auditId}`;
@@ -19,7 +19,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
               text: 'longidentifier'.repeat(80),
               kind: 'observation',
               sources: [],
-              acceptance: [],
+              examples: [],
               dependsOn: [],
               assumptions: [],
             },
@@ -269,6 +269,75 @@ test('an edit stays bound to its original version after a background refresh', a
   expect(fake.casViews.get(auditId)?.version).toBe(2);
 });
 
+test('a reviewer changes one example of a claim, and the edit saves that example with its claim', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto(`${path}?claim=c1`);
+  await page.getByRole('button', { name: 'Edit Claim', exact: true }).click();
+  await page.getByLabel('Result').nth(1).fill('B is returned twice');
+  await page.getByRole('button', { name: 'Save Claim' }).click();
+  await expect(page.locator('.audit-version')).toHaveText('Version 2');
+  await expect(page.getByText('B is returned twice')).toBeVisible();
+  const edit = fake.requests.filter((r) => r.path.endsWith('/cas/edits')).at(-1)?.body as {
+    edits: { op: string; claim: { id: string; examples: unknown[] } }[];
+  };
+  expect(edit.edits[0].op).toBe('update_claim');
+  expect(edit.edits[0].claim.id).toBe('c1');
+  expect(edit.edits[0].claim.examples).toEqual([
+    { kind: 'accepted', start: 'Queue holds A, then B', action: 'Dequeue', result: 'A is returned' },
+    { kind: 'forbidden', start: 'Queue holds A, then B', action: 'Dequeue', result: 'B is returned twice' },
+  ]);
+});
+
+test('a comparison states each changed example and assumption, and selects an affected claim from the summary', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  const currentDigest = '2'.repeat(64);
+  // Version 2 changes one accepted example of c2 and the text of assumption a1, which c2 cites.
+  const changedClaims = claims.map((claim) =>
+    claim.id === 'c2'
+      ? { ...claim, examples: claim.examples.map((example) => (example.kind === 'accepted' ? { ...example, result: 'A is returned once and the queue stays empty' } : example)) }
+      : claim
+  );
+  const changedAssumptions = assumptions.map((item) => ({ ...item, version: 2, text: 'Two consumers never read at once.' }));
+  fake.casViews.set(auditId, casView({ digest: currentDigest, version: 2, claims: changedClaims, assumptions: changedAssumptions }));
+  // Version 1 is the comparison: the history lists it, and a read of it returns the first version.
+  await page.route('**/api/v1/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/cas/history'))
+      return route.fulfill({ json: { versions: [{ digest: currentDigest, version: 2, status: 'unqualified' }, { digest: casDigest, version: 1, status: 'qualified' }], partial: false } });
+    if (url.pathname.endsWith('/cas') && url.searchParams.get('digest') === casDigest) return route.fulfill({ json: casView() });
+    return route.fallback();
+  });
+  await page.goto(`${path}?claim=c1`);
+  await page.getByLabel('Compare With Version').selectOption(casDigest);
+  const summary = page.getByRole('region', { name: 'What Changed' });
+  await expect(summary.getByText('Claim c2 changed what it accepts: now Queue holds A → Dequeue twice → A is returned once and the queue stays empty, was Queue holds A → Dequeue twice → A is returned once, then the queue is empty.')).toBeVisible();
+  await expect(summary.getByText('Assumption a1 changed from version 1 to version 2 (text).')).toBeVisible();
+  await summary.getByRole('button', { name: 'Show Claim c2', exact: true }).first().click();
+  await expect(page).toHaveURL(/claim=c2/);
+  await expect(page.locator('article#claim-c2')).toBeVisible();
+});
+
+test('a reviewer edits an assumption text, and the edit saves it by ID as set_assumption', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto(`${path}?claim=c2`);
+  await page.getByRole('button', { name: 'Edit Assumption a1', exact: true }).click();
+  await page.getByLabel('Assumption Text').fill('Two consumers never read at once.');
+  await page.getByRole('button', { name: 'Save Assumption' }).click();
+  await expect(page.locator('.audit-version')).toHaveText('Version 2');
+  const edit = fake.requests.filter((r) => r.path.endsWith('/cas/edits')).at(-1)?.body as {
+    edits: { op: string; assumption: unknown }[];
+  };
+  expect(edit.edits[0].op).toBe('set_assumption');
+  expect(edit.edits[0].assumption).toEqual({
+    id: 'a1',
+    text: 'Two consumers never read at once.',
+    justification: 'The only reader is the worker loop.',
+    scope: 'The in-process queue.',
+    invalidatedWhen: 'A second reader starts.',
+    dependsOn: [],
+  });
+});
+
 test('filtering claims and report outcomes keeps item actions on the visible selection', async ({ page }) => {
   const { fake } = await reviewFixture(page);
   await page.goto(path + '?claim=c2');
@@ -308,7 +377,7 @@ test('a chat link on a phone reveals the cited claim even when filters hide it',
 test('a chat citation to an older claim with identical text opens the exact linked record', async ({ page }) => {
   const { fake } = await reviewFixture(page);
   const old = '5'.repeat(64);
-  fake.records.set(old, { ...fake.records.get('a'.repeat(64)), acceptance: ['Original acceptance criterion'] });
+  fake.records.set(old, { ...fake.records.get('a'.repeat(64)), examples: [{ kind: 'accepted', start: 'Original start', action: 'Original action', result: 'Original result' }] });
   fake.chats.set(auditId, [
     { role: 'assistant', text: 'Earlier draft', links: [{ digest: old, kind: 'claim', label: 'Previous claim' }] },
   ]);
@@ -317,7 +386,7 @@ test('a chat citation to an older claim with identical text opens the exact link
   await page.getByRole('button', { name: 'Previous claim' }).click();
   const record = page.getByRole('dialog', { name: 'Linked Record' });
   await record.getByText('Full Record').click();
-  await expect(record.getByText(/Original acceptance criterion/)).toBeVisible();
+  await expect(record.getByText(/Original start/)).toBeVisible();
   await expect(page).toHaveURL(path);
 });
 
@@ -434,7 +503,7 @@ test('thirty claims keep the approval action inside the initial viewport', async
     text: `Claim ${i + 1}`,
     kind: 'observation',
     sources: [],
-    acceptance: [],
+    examples: [],
     dependsOn: [],
     assumptions: [],
   }));

@@ -3,7 +3,7 @@ the life of a single-use token."""
 
 import pytest
 from builders import audit as make_audit
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial import decision_store, decisions
 from hypertrial.audit import engine, human
@@ -22,7 +22,8 @@ DRAFT = {
             "id": "c1",
             "text": "Queue entries are returned in arrival order.",
             "kind": "observation",
-            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+            "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         }
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
@@ -70,7 +71,9 @@ def run(store, backend):
 
 def drafted(store):
     """A CAS qualified and awaiting its approval; returns its digest."""
-    audit = run(store, FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED}))
+    audit = run(
+        store, FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     return store.head().cas
 
@@ -96,7 +99,9 @@ def test_a_second_edit_before_the_next_run_is_accepted(store):
 def test_prepare_refuses_a_digest_that_is_no_longer_the_head(store, state):
     old = drafted(store)
     human.edit_cas(store, old, EDIT)
-    run(store, FakeBackend({"cas.qualify": QUALIFIED}))  # the edited version is requalified
+    run(
+        store, FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )  # the edited version is requalified
 
     with pytest.raises(Refused) as caught:
         human.prepare_decision(state, store, "cas.approval", old)

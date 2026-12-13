@@ -94,6 +94,21 @@ class ClaimKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+class Basis(StrEnum):
+    """How a claim source bears on its claim: it shows the behaviour, the claim is concluded from it, or the Generator could
+    not tell."""
+
+    OBSERVATION = "observation"
+    INFERENCE = "inference"
+    UNKNOWN = "unknown"
+
+
+class ExampleKind(StrEnum):
+    ACCEPTED = "accepted"
+    FORBIDDEN = "forbidden"
+    BOUNDARY = "boundary"
+
+
 class CoverageStatus(StrEnum):
     MAPPED = "mapped"
     UNRESOLVED = "unresolved"
@@ -295,10 +310,39 @@ class Source(Record):
         return self
 
 
+class ClaimSource(Source):
+    basis: Basis
+
+
 class ModelLink(Source):
     target: Text  # the dotted path of the class the model stands for, as a trace's construct step names it
     operation: MethodName  # the method the model's transition stands for
     transitions: Text  # the state changes the model captures, in words
+
+
+class Example(Record):
+    kind: ExampleKind
+    start: Text  # the starting condition
+    action: Text
+    result: Text
+
+
+class Assumption(Record):
+    """A premise a version's claims rest on. Its digest covers its dependencies, so a change to one reaches every claim
+    that cites it, directly or through `depends`."""
+
+    id: Ident
+    version: int = Field(ge=1)
+    text: Text
+    justification: Text  # why the sources make it reasonable
+    scope: Text  # where it applies, in words
+    invalidated_when: Text  # what would make it false, in words
+    depends: list[Digest]  # digests of the Assumption records it rests on
+
+    @model_validator(mode="after")
+    def _links(self) -> Self:
+        _unique(self.depends, "assumption dependency")
+        return self
 
 
 class Claim(Record):
@@ -306,16 +350,20 @@ class Claim(Record):
     parent: Ident | None = None
     text: Text
     kind: ClaimKind
-    sources: list[Source] = Field(min_length=1)
-    acceptance: list[Text] = []
+    sources: list[ClaimSource] = Field(min_length=1)
+    examples: list[Example] = []
     depends_on: list[Ident] = []  # claim IDs
-    assumptions: list[Text] = []
+    assumptions: list[Digest] = []  # digests of the Assumption records this claim rests on
+    depends: list[Digest] = []  # the same digests: staleness walks depends
 
     @model_validator(mode="after")
     def _links(self) -> Self:
         _unique(self.depends_on, "claim dependency")
+        _unique(self.assumptions, "claim assumption")
         if self.parent == self.id or self.id in self.depends_on:
             raise ValueError("a claim cannot be its own parent or dependency")
+        if self.depends != self.assumptions:
+            raise ValueError("depends must list the assumption digests, in order")
         return self
 
 
@@ -331,14 +379,39 @@ class Coverage(Record):
         return self
 
 
-class HeldIntent(Record):
-    """A question about intent that the CAS raised. A supported intent is kept with its resolution and assumptions, so later
-    rounds do not infer it again; an unresolved item is still held at approval."""
+class HeldKind(StrEnum):
+    """What a held item raises: a question about intent, a weakness (a forbidden outcome a claim allows), an overconstraint
+    (a valid alternative a claim excludes), or a disagreement between sources."""
 
+    QUESTION = "question"
+    WEAKNESS = "weakness"
+    OVERCONSTRAINT = "overconstraint"
+    DISAGREEMENT = "disagreement"
+
+
+class HeldIntent(Record):
+    """An item the CAS holds for a person: a question about intent, a weakness or overconstraint in a claim, or a disagreement
+    between sources. A supported intent is kept with its resolution and assumptions, so later rounds do not infer it again;
+    an unresolved item is still held at approval."""
+
+    kind: HeldKind
     question: Text
+    consequence: Text  # what would change in the audit depending on the answer
+    material: bool  # the answer changes what behaviour the audit accepts or forbids
+    example: Text | None = None  # a concrete case, when useful
     affected_claim_ids: list[Ident] = []
     resolution: Text | None = None  # None while the item is still held
     assumptions: list[Text] = []  # what the resolution rests on
+    sources: list[Source] = []  # a disagreement's sources, each a place that states one side
+
+    @model_validator(mode="after")
+    def _disagreement(self) -> Self:
+        places = {(source.path, source.lines) for source in self.sources}
+        if self.kind is HeldKind.DISAGREEMENT and len(places) < 2:
+            raise ValueError(
+                "a disagreement needs at least two distinct sources, each stating one side"
+            )
+        return self
 
 
 class Qualification(Record):
@@ -349,6 +422,9 @@ class Qualification(Record):
 class CasVersion(Record):
     version: int = Field(ge=1)
     claims: list[Digest]  # digests of the Claim records in this version
+    assumptions: list[
+        Digest
+    ]  # digests of the Assumption records in this version, in dependency order
     coverage: dict[RelPath, Coverage]  # keyed by inventory path
     held: list[HeldIntent] = []
     merges: dict[Ident, list[Ident]] = {}  # prior claim ID to the claim IDs it became
@@ -358,8 +434,9 @@ class CasVersion(Record):
     @model_validator(mode="after")
     def _depends_on_claims(self) -> Self:
         _unique(self.claims, "claim digest")
-        if self.depends != self.claims:
-            raise ValueError("depends must list the claim digests, in order")
+        _unique(self.assumptions, "assumption digest")
+        if self.depends != [*self.claims, *self.assumptions]:
+            raise ValueError("depends must list the claim digests, then the assumption digests")
         return self
 
 

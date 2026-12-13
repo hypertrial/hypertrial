@@ -354,7 +354,7 @@ describe('audit routes', () => {
       expect((await s.get(`/api/v1/audits/${auditId}/cas?digest=${digest}`)).status).toBe(200);
       expect(s.call).toHaveBeenLastCalledWith('cas.get', { auditId, digest });
       expect((await s.get(`/api/v1/audits/${auditId}/cas?digest=nope`)).status).toBe(400);
-      const edit = { op: 'update_claim', claim: { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [], acceptance: [], dependsOn: [], assumptions: [] } };
+      const edit = { op: 'update_claim', claim: { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [], examples: [], dependsOn: [], assumptions: [] } };
       const edited = await s.send('POST', `/api/v1/audits/${auditId}/cas/edits`, { baseDigest: digest, edits: [edit] });
       expect(edited.status).toBe(200);
       expect(await edited.json()).toEqual(examples.casEdited);

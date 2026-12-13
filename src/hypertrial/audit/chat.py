@@ -95,12 +95,14 @@ def _index(ctx: engine.Context) -> dict:
     index: dict = {}
     if head.cas is not None:
         version = ctx.get(head.cas, CasVersion)
+        content = cas.load(ctx, version)
+        ids = cas.ids_of(content.assumptions)
         index["claims"] = [
             # The whole claim, not only its text: an update_claim edit replaces the claim, so it must be able to copy it.
-            {"digest": digest, **cas.claim_wire(claim)}
-            for digest in version.claims
-            for claim in [ctx.get(digest, Claim)]
+            {"digest": digest, **cas.claim_wire(claim, ids)}
+            for digest, claim in zip(version.claims, content.claims, strict=True)
         ]
+        index["assumptions"] = cas.assumptions_wire(content)
     if head.fas is not None:
         fas = ctx.get(head.fas, FasVersion)
         index["obligations"] = [

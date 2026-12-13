@@ -1,6 +1,7 @@
 """Merges and versions across refinement rounds: a merge survives a round that does not restate it, a claim that vanishes
 without one is a note, and an obligation that returns after removal continues its versions."""
 
+from helpers import CLAIM_EXAMPLES, NO_HITS
 from test_scl_fas import (
     FAS,
     OBLIGATION_1,
@@ -20,7 +21,8 @@ def claim(claim_id):
         "id": claim_id,
         "text": f"Claim {claim_id} about the queue.",
         "kind": "observation",
-        "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+        "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
 
 
@@ -39,6 +41,7 @@ def test_a_merge_survives_a_refine_round_that_does_not_restate_it(repo, tmp_path
         {
             "cas.draft": TWO,
             "cas.refine": [ONE_MERGED, ONE],
+            "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "merge c2 away"},
                 {"verdict": "refine", "notes": "tighten c1"},
@@ -60,6 +63,7 @@ def test_a_claim_that_vanishes_without_a_merge_is_a_note_for_the_next_round(repo
         {
             "cas.draft": TWO,
             "cas.refine": [ONE, ONE_MERGED],
+            "cas.challenge": NO_HITS,
             "cas.qualify": [{"verdict": "refine", "notes": "tighten"}, QUALIFIED],
         }
     )
@@ -72,8 +76,8 @@ def test_a_claim_that_vanishes_without_a_merge_is_a_note_for_the_next_round(repo
     assert store.get(store.head().cas, CasVersion).merges == {"c2": ["c1"]}
 
 
-def test_an_obligation_that_returns_after_removal_continues_its_versions(repo, tmp_path):
-    root, revision = repo
+def test_an_obligation_that_returns_after_removal_continues_its_versions(repo_with_doc, tmp_path):
+    root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
     approved(store)
     removed = {

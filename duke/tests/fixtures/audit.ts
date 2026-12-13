@@ -15,15 +15,18 @@ const refs = {
 };
 
 export const claims = [
-  { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [] },
-  { id: 'c2', parent: 'c1', text: 'Each entry is returned once.', kind: 'inference', sources: [], acceptance: ['Dequeue returns the oldest entry'], dependsOn: [], assumptions: ['One consumer'] },
+  { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [{ kind: 'accepted', start: 'Queue holds A, then B', action: 'Dequeue', result: 'A is returned' }, { kind: 'forbidden', start: 'Queue holds A, then B', action: 'Dequeue', result: 'B is returned' }], dependsOn: [], assumptions: [] },
+  { id: 'c2', parent: 'c1', text: 'Each entry is returned once.', kind: 'inference', sources: [], examples: [{ kind: 'accepted', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned once, then the queue is empty' }, { kind: 'forbidden', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned twice' }], dependsOn: [], assumptions: ['a1'] },
+];
+export const assumptions = [
+  { id: 'a1', version: 1, text: 'One consumer', justification: 'The only reader is the worker loop.', scope: 'The in-process queue.', invalidatedWhen: 'A second reader starts.', dependsOn: [] },
 ];
 
 export function casView(overrides: Record<string, unknown> = {}) {
   return {
     digest: digest('1'), version: 1, approved: false, stale: false,
     qualification: { status: 'qualified', notes: '' },
-    claims, coverage: { 'src/queue.py': { status: 'mapped', claimIds: ['c1'] }, 'docs/guide.md': { status: 'unresolved', claimIds: [] } },
+    claims, assumptions, coverage: { 'src/queue.py': { status: 'mapped', claimIds: ['c1'] }, 'docs/guide.md': { status: 'unresolved', claimIds: [] } },
     held: [], merges: {},
     ...overrides,
   };
@@ -261,7 +264,7 @@ export class FakeAudits {
         const cas = this.casViews.get(id)!;
         return reply({
           token, expiresAt: '2026-12-11T12:05:00+00:00',
-          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.length, coverage: countCoverage(cas), revision: audit.revision, scope },
+          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.filter((item: Json) => !item.resolution).length, materialHeldItems: cas.held.filter((item: Json) => !item.resolution && item.material).length, coverage: countCoverage(cas), revision: audit.revision, scope },
         });
       }
     }
@@ -329,7 +332,7 @@ export class FakeAudits {
       if (edit.op === 'add_claim') cas.claims = [...cas.claims, edit.claim];
       if (edit.op === 'remove_claim') cas.claims = cas.claims.filter((claim: Json) => claim.id !== edit.id);
       if (edit.op === 'set_coverage') cas.coverage = { ...cas.coverage, [edit.path]: { status: edit.status, claimIds: edit.claimIds } };
-      if (edit.op === 'resolve_held') cas.held = cas.held.map((item: Json, index: number) => (index === edit.index ? { ...item, resolution: edit.resolution } : item));
+      if (edit.op === 'resolve_held') cas.held = cas.held.map((item: Json) => (item.index === edit.index ? { ...item, resolution: edit.resolution } : item));
     }
     cas.version += 1;
     cas.digest = digest(String(cas.version + 1));

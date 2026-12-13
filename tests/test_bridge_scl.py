@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 from test_bridge_audit import create, drafting_backend, wait
 
 from hypertrial.audit.agents import FakeBackend
@@ -20,7 +20,8 @@ CLAIM = {
     "id": "c1",
     "text": "Queue entries are returned in arrival order.",
     "kind": "observation",
-    "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+    "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+    "examples": CLAIM_EXAMPLES,
 }
 
 
@@ -126,7 +127,10 @@ def test_a_human_edit_is_requalified_before_it_can_be_approved(repo, state):
         )
 
     bridge = Bridge(
-        state, audit_backend=lambda audit, spent: FakeBackend({"cas.qualify": QUALIFIED})
+        state,
+        audit_backend=lambda audit, spent: FakeBackend(
+            {"cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        ),
     )
     assert run_audit(bridge, audit_id, "run-2")["status"] == "awaiting_cas_approval"
     requalified = bridge.call("cas.get", {"auditId": audit_id})["digest"]

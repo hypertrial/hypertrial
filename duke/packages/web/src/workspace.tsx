@@ -3,6 +3,7 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from '@tansta
 import type { ReviewProgress, Settings, Snapshot } from '@hypertrial/contracts';
 import { PanelLeft, X } from 'lucide-react';
 import { getReviewProgress, getSourceExcerpt, patch, updateReviewProgress, type ReviewKind, type ReviewUpdate } from './api';
+import { exampleLabels, heldKindLabels, sourceLabel, type Assumption, type Example, type HeldItem } from './audit-model';
 import { ErrorNotice } from './ui';
 
 interface Workspace {
@@ -235,6 +236,66 @@ export function SourcePreview({ autoOpen = false, ...props }: Citation & { autoO
       </button>
       {open && <Excerpt key={JSON.stringify(props)} {...props} />}
     </div>
+  );
+}
+// A claim's examples, each as its kind, then its starting condition, action and result.
+export function ExampleList({ examples }: { examples: Example[] }) {
+  return (
+    <ul className="claim-examples">
+      {examples.map((example, index) => (
+        <li key={index}>
+          <strong>{exampleLabels[example.kind]}</strong>
+          <dl>
+            <dt>Start</dt>
+            <dd>{example.start}</dd>
+            <dt>Action</dt>
+            <dd>{example.action}</dd>
+            <dt>Result</dt>
+            <dd>{example.result}</dd>
+          </dl>
+        </li>
+      ))}
+    </ul>
+  );
+}
+// A held item's facts: its kind, its question, what the answer would change, an example, the claims it affects and its sources.
+export function HeldFacts({ item }: { item: HeldItem }) {
+  return (
+    <>
+      <span className="kind">{heldKindLabels[item.kind]}</span>
+      <p>{item.question}</p>
+      <p className="claim-meta">Consequence: {item.consequence}</p>
+      {item.example && <p className="claim-meta">Example: {item.example}</p>}
+      <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
+      {item.sources.length > 0 && <p className="claim-meta">Sources: {item.sources.map((source, index) => <span key={index}>{index > 0 && ', '}{sourceLabel(source)}</span>)}</p>}
+    </>
+  );
+}
+// The assumptions of a version: each with the reason it is reasonable, where it applies and what would invalidate it.
+export function AssumptionList({ assumptions, edit, remove, pending = false }: { assumptions: Assumption[]; edit?: (assumption: Assumption) => void; remove?: (assumption: Assumption) => void; pending?: boolean }) {
+  return (
+    <ul>
+      {assumptions.map(assumption => (
+        <li key={assumption.id}>
+          <code>{assumption.id}</code> <small>Version {assumption.version}</small>
+          <p>{assumption.text}</p>
+          <dl>
+            <dt>Justification</dt>
+            <dd>{assumption.justification}</dd>
+            <dt>Scope</dt>
+            <dd>{assumption.scope}</dd>
+            <dt>Invalidated When</dt>
+            <dd>{assumption.invalidatedWhen}</dd>
+            <dt>Depends On</dt>
+            <dd>{assumption.dependsOn.length ? assumption.dependsOn.join(', ') : 'None'}</dd>
+          </dl>
+          {(edit || remove) && <div className="claim-actions">
+            {edit && <button className="button ghost" disabled={pending} aria-label={`Edit Assumption ${assumption.id}`} onClick={() => edit(assumption)}>Edit</button>}
+            {remove && <button className="button ghost" disabled={pending} aria-label={`Remove Assumption ${assumption.id}`} onClick={() => remove(assumption)}>Remove</button>}
+          </div>}
+        </li>
+      ))}
+    </ul>
   );
 }
 function Excerpt({ auditId, digest, path, lines }: Citation) {
