@@ -355,8 +355,12 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                 ))}
                 <dl className="rw-facts">
                   <div>
-                    <dt>Coverage</dt>
-                    <dd>{result.coverage || 'Not recorded'}</dd>
+                    <dt>Proof Coverage</dt>
+                    <dd>{result.formal_coverage || 'Not recorded'}</dd>
+                  </div>
+                  <div>
+                    <dt>Run Coverage</dt>
+                    <dd>{result.concrete_coverage || 'Not recorded'}</dd>
                   </div>
                   <div>
                     <dt>Limits</dt>

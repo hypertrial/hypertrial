@@ -4,9 +4,9 @@ import { buildReportView, readReplay, replayDiffSteps, replaySteps, replaySummar
 const report: ReportRecord = {
   audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], gaps: [],
   results: [
-    { obligation: 'o1@1', cornerstone: true, result: 'established', evidence: 'behavioral', coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [] },
-    { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', coverage: 'src/model.py', limits: 'model only', applicability: 'model', fresh: false, replay: [] },
-    { obligation: 'o3@1', cornerstone: false, result: 'gap', evidence: 'behavioral', coverage: 'docs', limits: '', applicability: 'implementation', fresh: false, replay: [] },
+    { obligation: 'o1@1', cornerstone: true, result: 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: '', applicability: 'implementation', fresh: true, replay: [] },
+    { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: 'model only', applicability: 'model', fresh: false, replay: [] },
+    { obligation: 'o3@1', cornerstone: false, result: 'gap', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'docs', limits: '', applicability: 'implementation', fresh: false, replay: [] },
   ],
 };
 const obligations = { 'o1@1': 'Dequeue returns the oldest entry.', 'o2@1': 'The model keeps arrival order.', 'o3@1': 'Docs describe the queue.' };

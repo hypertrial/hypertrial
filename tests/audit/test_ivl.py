@@ -245,6 +245,14 @@ BACKLOG_CHECK = _trace(
 )
 TIE_STEPS = [_construct("mk"), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
 TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", [{"e": REJECTED}])
+# The operation the bound's model stands for: a trace ties it only by calling enqueue on the class it names.
+MODEL = {
+    "path": QUEUE_PATH,
+    "lines": [6, 8],
+    "target": "waiting_queue.WaitingQueue",
+    "operation": "enqueue",
+    "transitions": "entries grow by one per enqueue and never pass the capacity",
+}
 Z3 = {
     "id": "bound-z3",
     "kind": "z3",
@@ -253,7 +261,8 @@ Z3 = {
     "body": {
         "source": "(declare-const n Int)\n(assert (>= n 0))\n(assert (! (not (>= (+ n 1) 1)) :named negated_property))\n(check-sat)\n",
         "stated_property": "a count plus one is at least the count",
-        "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+        "assumptions": ["the count is never negative"],
+        "model_of": [MODEL],
     },
 }
 
@@ -269,11 +278,14 @@ def worked_round(tie=True):
     return proposal(WORKED, BACKLOG_CHECK, Z3, *([TIE] if tie else []))
 
 
-def qualify_all(verdict="qualified", notes=""):
+CONFIRMED = {"statesObligation": True, "notWeaker": True, "assumptionsAcceptable": True}
+
+
+def qualify_all(verdict="qualified", notes="", **answers):
     def answer(material):
         return {
             "verdicts": [
-                {"id": check["id"], "verdict": verdict, "notes": notes}
+                {"id": check["id"], "verdict": verdict, "notes": notes, **CONFIRMED, **answers}
                 for check in material["artifact"]["checks"]
             ],
             "issues": [],
@@ -1419,9 +1431,9 @@ def test_a_fidelity_issue_sends_the_fas_back_to_derivation_with_its_reason(repo,
     store = new_store(tmp_path, root, revision)
     issue = {
         "verdicts": [
-            {"id": "queue-trace", "verdict": "qualified", "notes": ""},
-            {"id": "bound-z3", "verdict": "qualified", "notes": ""},
-            {"id": "bound-trace", "verdict": "qualified", "notes": ""},
+            {"id": "queue-trace", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-z3", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-trace", "verdict": "qualified", "notes": "", **CONFIRMED},
         ],
         "issues": [
             {
@@ -1631,7 +1643,7 @@ LEAN = {
         "theorem": "bound",
         "allowed_imports": [],
         "permitted_axioms": [],
-        "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+        "model_of": [MODEL],
     },
 }
 
@@ -1701,7 +1713,7 @@ def _lean_check(stated, source=None, obligations=(BOUND,)):
             "theorem": "bound",
             "allowed_imports": [],
             "permitted_axioms": [],
-            "model_of": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+            "model_of": [MODEL],
         },
     }
 
@@ -1805,7 +1817,12 @@ def test_a_trace_that_does_not_reach_the_model_does_not_tie_it(repo, tmp_path):
     store = new_store(tmp_path, root, revision)
     untouched = {
         **Z3,
-        "body": {**Z3["body"], "model_of": [{"path": "src/other/__init__.py", "lines": [1, 1]}]},
+        "body": {
+            **Z3["body"],
+            "model_of": [
+                {**MODEL, "path": "src/other/__init__.py", "lines": [1, 1], "target": "other.Thing"}
+            ],
+        },
     }
     (repo[0] / "src" / "other").mkdir()
     (repo[0] / "src" / "other" / "__init__.py").write_text("X = 1\n")
@@ -1820,6 +1837,107 @@ def test_a_trace_that_does_not_reach_the_model_does_not_tie_it(repo, tmp_path):
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+# A trace that constructs the modelled class and calls only its length: it exercises nothing of the model's operation.
+LENGTH = _trace(
+    "bound-length",
+    [BOUND],
+    [_construct("mk"), _call("n", "mk", "__len__", _returns(0), [BOUND])],
+    "the length of a new queue",
+    [{"n": _returns(5)}],
+)
+# The modelled call comes after a setup step that does not match, so the run's cut comes before it.
+AFTER_CUT = _trace(
+    "bound-after-cut",
+    [BOUND],
+    [
+        _construct("mk"),
+        _call("pre", "mk", "enqueue", NONE, [], ["Z"]),
+        _call("e", "mk", "enqueue", NONE, [BOUND], ["A"]),
+    ],
+    "one enqueue after a setup step",
+    [{"e": REJECTED}],
+)
+
+
+def test_a_proof_whose_statement_does_not_state_the_obligation_is_neither_stored_nor_run(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3), proposal(Z3)],
+                "checks.qualify": qualify_all(statesObligation=False),
+            }
+        )
+    )
+    fake = FakeRunner()
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 2
+    assert "not true: states_obligation" in backend.tasks("checks.propose")[1].prompt
+    assert fake.z3_runs == []
+    assert not any(BOUND in check.obligations for check in stored(store, Check))
+    assert rows(store)[BOUND].result is ResultKind.GAP
+    assert any(
+        "No check qualified after 2 revisions" in gap.reason
+        for gap in gaps_of(store)
+        if gap.ref == BOUND
+    )
+
+
+def test_a_proof_whose_statement_states_the_obligation_is_stored_and_run(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner()
+
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3)]}))
+
+    drive(store, backend, fake)
+
+    assert fake.z3_runs == ["bound-z3"]
+    assert any(BOUND in check.obligations for check in stored(store, Check))
+    qualified = material(backend.tasks("checks.qualify")[0].prompt)["artifact"]["checks"]
+    (proof,) = [check for check in qualified if check["id"] == "bound-z3"]
+    assert proof["body"]["assumptions"] == ["the count is never negative"]
+    assert proof["body"]["model_of"][0]["operation"] == "enqueue"
+
+
+def test_a_model_whose_modelled_operation_no_trace_calls_is_a_model_result_with_a_gap(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, LENGTH)]})),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert "not exercised in the target" in row.limits
+
+
+def test_a_modelled_call_after_the_runs_cut_does_not_tie_the_model(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, AFTER_CUT)]})),
+        FakeRunner(defects={"pre": REJECTED}),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert "not exercised in the target" in row.limits
 
 
 def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(repo, tmp_path):
@@ -1866,9 +1984,9 @@ def test_a_gap_verdict_on_one_check_does_not_gap_an_obligation_another_check_tes
     verdicts = {
         "verdicts": [
             {"id": "queue-trace", "verdict": "gap", "notes": "needs a clock"},
-            {"id": "queue-backlog", "verdict": "qualified", "notes": ""},
-            {"id": "bound-z3", "verdict": "qualified", "notes": ""},
-            {"id": "bound-trace", "verdict": "qualified", "notes": ""},
+            {"id": "queue-backlog", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-z3", "verdict": "qualified", "notes": "", **CONFIRMED},
+            {"id": "bound-trace", "verdict": "qualified", "notes": "", **CONFIRMED},
         ],
         "issues": [],
     }
@@ -2163,7 +2281,10 @@ def test_a_row_names_the_coverage_of_every_check_it_replays_whatever_the_citatio
         FakeRunner(),
     )
 
-    assert rows(store)[BOUND].coverage == "every integer count; one enqueue"
+    assert rows(store)[BOUND].formal_coverage == "every integer count"
+    assert rows(store)[BOUND].concrete_coverage == "one enqueue"
+    assert rows(store)[REJECTS].formal_coverage == "none"
+    assert rows(store)[REJECTS].concrete_coverage == "fill, reject, drain"
 
 
 def test_a_returned_fas_version_keeps_the_merges_of_the_version_it_refers():
@@ -2295,7 +2416,7 @@ def test_a_lean_statement_about_a_declared_constant_is_not_refused_as_trivial():
 def test_a_model_tied_only_to_a_package_above_its_module_is_not_tied(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
-    # The model stands for the package's __init__.py, so a trace must construct from that module, not from queue.py.
+    # The model names waiting_queue.WaitingQueue; a trace that names the class by its defining module does not match it.
     deeper = json.loads(
         json.dumps(TIE).replace("waiting_queue.WaitingQueue", "waiting_queue.queue.WaitingQueue")
     )
@@ -2374,6 +2495,12 @@ def test_a_trace_check_that_names_a_proof_field_is_refused():
         ivl._body(
             ivl.CheckOut.model_validate({**WORKED, "body": {**WORKED["body"], "source": "x"}})
         )
+    with pytest.raises(ValueError, match="does not take assumptions"):
+        ivl._body(
+            ivl.CheckOut.model_validate(
+                {**WORKED, "body": {**WORKED["body"], "assumptions": ["x"]}}
+            )
+        )
 
 
 def test_a_z3_check_that_sends_an_initial_state_is_refused():
@@ -2450,7 +2577,7 @@ def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_p
 
 def _verdicts(*rows):
     """A qualify answer: one verdict per check, each with its obligations; the rows override the defaults."""
-    defaults = {"verdict": "qualified", "notes": "", "obligations": []}
+    defaults = {"verdict": "qualified", "notes": "", "obligations": [], **CONFIRMED}
     return {
         "verdicts": [{**defaults, **row} for row in rows],
         "issues": [],

@@ -62,6 +62,7 @@ from .records import (
     HoldAction,
     Inventory,
     InventoryKind,
+    ModelLink,
     Obligation,
     Observation,
     ProofBody,
@@ -78,7 +79,6 @@ from .records import (
     Verdict,
 )
 from .records import AuditStatus as Status
-from .records import Source as RecordSource
 
 MAX_BATCH = 4  # obligations one round proposes checks for
 UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap is recorded
@@ -139,6 +139,7 @@ def _choice(*values: str) -> dict[str, Any]:
 
 
 STRING = {"type": "string"}
+BOOLEAN = {"type": "boolean"}
 STRINGS = _array(STRING)
 # Structured outputs take no free-form value and no unions of objects, and each nullable type multiplies the compiled grammar,
 # so every field here is required and non-null: a field that does not apply is "" or []. An arbitrary JSON value travels as
@@ -203,6 +204,18 @@ MODEL_OF = _array(
                 **_array({"type": "integer"}),
                 "description": "[first, last], 1-based and inclusive; [] cites the whole file",
             },
+            "target": {
+                **STRING,
+                "description": "the dotted path of the class the model stands for, as a construct step names it",
+            },
+            "operation": {
+                **STRING,
+                "description": "the method the model's transition stands for, a public name as a call step names it",
+            },
+            "transitions": {
+                **STRING,
+                "description": "the state changes the model captures, in plain words",
+            },
         }
     )
 )
@@ -237,9 +250,13 @@ BODY = _object(
             **STRINGS,
             "description": "lean only: the axioms the theorem may depend on; [] otherwise",
         },
+        "assumptions": {
+            **STRINGS,
+            "description": "z3 or lean only: the premises the proof rests on, in plain words (z3: the asserts besides the negated property; lean: the theorem's hypotheses); [] otherwise",
+        },
         "model_of": {
             **MODEL_OF,
-            "description": "z3 or lean only: the code this proof's model stands for; [] makes the result a model result, and [] for a trace",
+            "description": "z3 or lean only: the operation this proof's model stands for, with its class and state changes; [] makes the result a model result, and [] for a trace",
         },
     }
 )
@@ -286,6 +303,18 @@ QUALIFY_SCHEMA = _object(
                     "obligations": {
                         **STRINGS,
                         "description": "for qualified: the tagged obligation refs this check soundly tests; [] means all",
+                    },
+                    "statesObligation": {
+                        **BOOLEAN,
+                        "description": "a proof check, qualified: true when the checked statement says what the obligation says",
+                    },
+                    "notWeaker": {
+                        **BOOLEAN,
+                        "description": "a proof check, qualified: true when the checked statement is not a weaker or unrelated property",
+                    },
+                    "assumptionsAcceptable": {
+                        **BOOLEAN,
+                        "description": "a proof check, qualified: true when its premises are ones the approved claims allow",
                     },
                 }
             )
@@ -373,6 +402,9 @@ class StepOut(Wire):
 class ModelOfOut(Wire):
     path: str
     lines: list[int] = []  # [first, last], 1-based and inclusive; [] for the whole file
+    target: str
+    operation: str
+    transitions: str
 
 
 class BodyOut(Wire):
@@ -384,6 +416,7 @@ class BodyOut(Wire):
     theorem: str = ""  # lean only
     allowed_imports: list[str] = []
     permitted_axioms: list[str] = []
+    assumptions: list[str] = []
     model_of: list[ModelOfOut] = []
 
 
@@ -416,6 +449,11 @@ class VerdictOut(Wire):
     verdict: Literal["qualified", "revise", "gap"]
     notes: str = ""
     obligations: list[str] = []
+    # a proof check's answers: the statement says what the obligation says, it is not weaker or unrelated, and its
+    # premises are ones the approved claims allow
+    states_obligation: bool = False
+    not_weaker: bool = False
+    assumptions_acceptable: bool = False
 
 
 class IssueOut(Wire):
@@ -724,8 +762,9 @@ def _proof_body(out: BodyOut) -> ProofBody:
         theorem=out.theorem or None,
         allowed_imports=out.allowed_imports,
         permitted_axioms=out.permitted_axioms,
+        assumptions=out.assumptions,
         model_of=[
-            RecordSource.model_validate({"path": item.path, "lines": item.lines or None})
+            ModelLink.model_validate({**item.model_dump(), "lines": item.lines or None})
             for item in out.model_of
         ],
     )
@@ -738,6 +777,7 @@ PROOF_FIELDS = (
     "theorem",
     "allowed_imports",
     "permitted_axioms",
+    "assumptions",
     "model_of",
 )
 
@@ -844,6 +884,19 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
         coverage=check.coverage,
         depends=depends,
     )
+
+
+def _unconfirmed(check: Check, row: VerdictOut) -> list[str]:
+    """The answers a qualified proof check's Discriminator did not confirm. A proof is qualified only when all three hold;
+    a trace and a check not qualified have none."""
+    if row.verdict != "qualified" or not isinstance(check.body, ProofBody):
+        return []
+    answers = {
+        "states_obligation": row.states_obligation,
+        "not_weaker": row.not_weaker,
+        "assumptions_acceptable": row.assumptions_acceptable,
+    }
+    return [name for name, answer in answers.items() if not answer]
 
 
 def _reached(run: RunRecord, check: Check, ref: str) -> bool:
@@ -1488,12 +1541,18 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     gapped: list[tuple[Check, str]] = []  # a gap verdict settles nothing by itself: see below
     for check in checks:
         row = rows.get(check.id)
+        unconfirmed = [] if row is None else _unconfirmed(check, row)
         if row is None:
             notes_out.append(f"check {check.id} got no verdict")
         elif row.verdict == "gap":
             gapped.append((check, row.notes or "not checkable this way"))
-        elif row.verdict == "revise":
-            notes_out.append(f"check {check.id}: {row.notes or 'revise it'}")
+        elif row.verdict == "revise" or unconfirmed:
+            notes_out.append(
+                f"check {check.id}: {row.notes or 'revise it'}"
+                if row.verdict == "revise"
+                else f"check {check.id}: the reviewer did not confirm that the proof states the obligation; "
+                f"not true: {', '.join(unconfirmed)}"
+            )
         else:
             sound = [
                 ref for ref in check.obligations if not row.obligations or ref in row.obligations

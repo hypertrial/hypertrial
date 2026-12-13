@@ -286,6 +286,12 @@ class Source(Record):
         return self
 
 
+class ModelLink(Source):
+    target: Text  # the dotted path of the class the model stands for, as a trace's construct step names it
+    operation: MethodName  # the method the model's transition stands for
+    transitions: Text  # the state changes the model captures, in words
+
+
 class Claim(Record):
     id: Ident
     parent: Ident | None = None
@@ -468,9 +474,10 @@ class ProofBody(Record):
     theorem: Ident | None = None  # lean: the approved theorem the solution must prove
     allowed_imports: list[Text] = []  # lean: the modules the solution may import
     permitted_axioms: list[Text] = []  # lean: the axioms the theorem may depend on
-    model_of: list[
-        Source
-    ]  # the code this proof's model stands for; empty makes the result a model result
+    # the premises the proof rests on, in words: z3 the other asserts, lean the theorem's hypotheses
+    assumptions: list[Text] = []
+    # the operations this proof's model stands for; empty makes the result a model result
+    model_of: list[ModelLink]
 
 
 class Controls(Record):
@@ -651,7 +658,8 @@ class ResultRow(Record):
     cornerstone: bool
     result: ResultKind
     evidence: Evidence
-    coverage: str
+    formal_coverage: str  # the coverage of the proof checks it replays, or "none"
+    concrete_coverage: str  # the coverage of the trace checks it replays, or "none"
     limits: str
     applicability: Text  # model or implementation
     fresh: bool = False  # the result was produced against the current inputs

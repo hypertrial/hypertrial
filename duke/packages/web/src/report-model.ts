@@ -7,7 +7,8 @@ export interface ResultRecord {
   cornerstone: boolean;
   result: 'established' | 'bug' | 'model_result_with_gap' | 'gap';
   evidence: string;
-  coverage: string;
+  formal_coverage: string;
+  concrete_coverage: string;
   limits: string;
   applicability: string;
   fresh: boolean;

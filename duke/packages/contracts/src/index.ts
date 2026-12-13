@@ -202,7 +202,7 @@ export const inventoryQuerySchema = z.object({ offset: z.coerce.number().int().m
 export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).strict();
 
 const stringList = z.array(z.string());
-const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), coverage: z.string(), limits: z.string(), applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema) }).passthrough();
+const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), formal_coverage: z.string(), concrete_coverage: z.string(), limits: z.string(), applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema) }).passthrough();
 const obligationRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), version: z.number().int().positive(), statement: z.string(), assumptions: stringList, evidence: z.enum(['behavioral', 'proof']), claim_ids: stringList, cornerstone: z.boolean() }).passthrough();
 const findingRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), obligation: z.string(), verdict: z.enum(['supports', 'contradicts', 'open']), state: z.enum(['candidate', 'corroborated', 'rejected']), statement: z.string(), runs: z.array(sha256Schema), reproduction: sha256Schema.nullable() }).passthrough();
 const gapRecordSchema = z.object({ digest: sha256Schema, ref: z.string(), label: z.enum(['inconclusive', 'unsupported', 'unattempted']), reason: z.string() }).passthrough();

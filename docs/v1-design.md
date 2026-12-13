@@ -56,7 +56,7 @@ FAS rules: obligations are atomic, independently assessable, versioned, linked t
 | Node | Role | Outcome edges |
 |---|---|---|
 | Propose Checks and Stateful Traces (start small, cornerstones first) | Generator | `Proposed Checks` → Qualify Checks |
-| Independently Qualify Checks: coverage, controls, FAS applicability | Discriminator | → Checks Qualified? |
+| Independently Qualify Checks: coverage, controls, FAS applicability and, for a proof, its statement, not-weaker and assumptions answers | Discriminator | → Checks Qualified? |
 | Checks Qualified? | engine | `Yes` → Run; `Check Needs Revision` → Propose Checks; `Record Gap for This Obligation` → Route |
 | Run Qualified Checks | trusted runner / trusted checker | → Propose Findings |
 | Propose Findings per FAS Obligation | Generator | `Proposed Findings + Evidence` → Corroborate |
@@ -69,15 +69,15 @@ FAS rules: obligations are atomic, independently assessable, versioned, linked t
 Check rules:
 - A **trace** is declarative data: entry point, initial state, and ordered steps with inputs and expected observations. The starting conditions are steps too: setup steps establish them and name no obligation. Every step and observation has an ID, and each observation that assesses an obligation names the exact FAS obligation versions it tests. A fixed trusted harness interprets it inside the sandbox against the pinned revision. Agents never write executed code. v1 supports Python targets.
 - A trace is qualified only after its declared known-good and known-bad observation sequences are accepted and rejected by the comparator.
-- A **proof** (Z3 or Lean) establishes its stated model property within its assumptions. An implementation claim also needs model-to-code evidence; without it the result is a model result with a gap.
+- A **proof** (Z3 or Lean) establishes its stated model property within its assumptions. A proof is qualified only when the Discriminator confirms three answers: its statement says what the obligation says, it is not a weaker or unrelated property, and its assumptions are ones the approved claims allow. An unconfirmed answer makes the check a revision, so a proof of `n >= 0 implies n + 1 >= 1` never qualifies for a capacity bound. An implementation claim also needs model-to-code evidence; without it the result is a model result with a gap.
 - If a step blocks further execution, completed observations are kept, later steps are marked unattempted and the affected obligations stay open.
 - One trace can yield different outcomes for different obligations.
 - A supported bug requires a second, separate Discriminator that reproduces the behavior or evaluates a concrete witness. Only corroborated mismatches against the approved CAS are bugs.
-- Passing results count only within their coverage. A result's coverage is the coverage of every check it replays, sorted and joined. Conflicting evidence is preserved.
+- Passing results count only within their coverage. A result records two coverages: formal coverage, the coverage of the proof checks it replays, and concrete coverage, the coverage of the trace checks it replays. Each is sorted and joined, and is `none` when it replays no check of that kind. Conflicting evidence is preserved.
 - A run that errored supports nothing: no finding may cite it as evidence, and its obligations stay open until a later run settles them or they get a gap.
 - A z3 script is read as SMT-LIB terms. It asserts exactly one negated property, written `(assert (! (not P) :named negated_property))` with P one term that reaches a declared constant or function directly or through define-fun bodies. That assertion sits at the top of the assertion stack, before the single check-sat. Unsat validates it only when the premises alone are satisfiable, the premises with P asserted are satisfiable, and P does not hold for every model without the premises (a tautology). Otherwise the result is rejected as vacuous.
 - A Lean statement must state the obligation and may not be a trivial truth: one with no binders that names no constant the approved source declares is refused. The engine audits an approved statement before any run. Whether a statement states the obligation rests on the Discriminator, and each proof run records that limit.
-- A proof-evidence obligation is established only by a validated proof and a passing trace that calls into the code its model stands for. A refuted proof is a bug only when a trace reproduces its counterexample; otherwise it is a model result with a gap.
+- A proof-evidence obligation is established only by a validated proof and a passing trace that exercises the operation its model stands for: the trace constructs the class the model names and calls the model's operation on that object before the run's cut. Constructing the class alone ties nothing. When a replayed proof names a model and no passing trace exercises it, the result is a model result with a gap, and its limits say the modelled operation was not exercised in the target. A refuted proof is a bug only when a trace reproduces its counterexample; otherwise it is a model result with a gap.
 - A supported finding needs two separate Discriminator confirmations, each judging that the observed steps exercise the obligation. The engine checks that each named step is a matched step tagged to it.
 - The Generator and the Discriminators read a run's observations in the order they ran, up to the last step that tests the obligation. Steps that test it are marked; the others are context that shows the state the trace had reached (at most 40, the nearest). Only marked steps can be cited or named.
 - An obligation that two rounds have tried without a settling result gets a gap. A gap verdict on one check gaps only obligations that no other qualified check tests.
@@ -88,15 +88,15 @@ A FAS version that an issue returns to SCL carries the merges of the version it 
 - A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error with its reason, so it is never an observation and cannot support a contradiction. An exception raised by the target's own code is an observation.
 - A call whose returned value JSON cannot carry is not comparable: the step is left unattempted, so the obligation stays open rather than being judged. A construct step still matches on its summary.
 - A run's cut is its first step, in trace order, that did not match: a mismatch, an unattempted step or a missing one. Only the cut can contradict an obligation, and only when the cut is a mismatch tested by that obligation. A step after the cut ran from a state the trace did not reach, so it is evidence for nothing: an obligation passes a run only when every step that tests it lies before the cut. An obligation that is not passed and not contradicted stays open, and its gap names the cut as the starting condition not reached.
-- A trace tests a model only when it constructs an object from the module the model's model_of names.
+- A proof's model_of lists the operations its model stands for. Each link gives the code (path and lines), the class as a trace's construct step names it (target), the method its transition stands for (operation), and the state changes it captures (transitions). A trace ties a model only when it exercises a link as described above.
 
 ## Records
 
 | Record | Required contents |
 |---|---|
 | SCL → IVL | Pinned revision and scope, coverage map, approved CAS with claim IDs, exact FAS obligation IDs, versions, statements and assumptions, and gaps |
-| IVL → Duke Review | Qualified check and replay record: FAS and CAS links, captured revision and environment, checker and toolchain identity, entry point, initial state, ordered steps and inputs with the setup steps that establish the starting conditions, fixtures, step and observation IDs, expected and observed results, status, output or witness, dependencies, coverage, limits and gaps |
-| Audit Report | Links to scope, revision, coverage map, approved CAS, qualified FAS, supported bugs and established results. Each supported bug links the affected obligation and corroborating evidence. Each cornerstone obligation shows result, evidence type, replay materials, coverage, limits, model or implementation applicability, and freshness |
+| IVL → Duke Review | Qualified check and replay record: FAS and CAS links, captured revision and environment, checker and toolchain identity, entry point, initial state, ordered steps and inputs with the setup steps that establish the starting conditions, fixtures, step and observation IDs, expected and observed results, status, output or witness, proof assumptions and model links, dependencies, formal and concrete coverage, limits and gaps |
+| Audit Report | Links to scope, revision, coverage map, approved CAS, qualified FAS, supported bugs and established results. Each supported bug links the affected obligation and corroborating evidence. Each cornerstone obligation shows result, evidence type, replay materials, formal and concrete coverage, limits, model or implementation applicability, and freshness |
 
 Every record names the digests of the records it depends on. When an input changes, historical evidence stays pinned and dependent conclusions are marked stale (claim → obligation → check → run → finding).
 

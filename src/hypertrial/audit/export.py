@@ -145,7 +145,8 @@ def page(store: Store, report: Report, digest: str) -> str:
                 f"<p><strong>{_text(row.result)}</strong> · {_text(row.applicability)} · "
                 f"{'current' if row.fresh else 'historical or stale'}</p>"
                 f"<dl><dt>Evidence standard</dt><dd>{_text(row.evidence)}</dd>"
-                f"<dt>Coverage</dt><dd>{_text(row.coverage)}</dd>"
+                f"<dt>Proof coverage</dt><dd>{_text(row.formal_coverage)}</dd>"
+                f"<dt>Run coverage</dt><dd>{_text(row.concrete_coverage)}</dd>"
                 f"<dt>Limits</dt><dd>{_text(row.limits)}</dd></dl>"
                 f"{finding_html}<h4>Technical evidence</h4>{evidence}</article>"
             )
