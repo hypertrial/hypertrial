@@ -497,6 +497,11 @@ function Specification({
   error: unknown;
 }) {
   const claims = cas?.claims.filter((claim) => claimIds.includes(claim.id)) ?? [];
+  // An assumption is its ID and its text, so a reader need not look it up in the specification.
+  const assumptionLabel = (id: string) => {
+    const text = cas?.assumptions.find((item) => item.id === id)?.text;
+    return text ? `${id}: ${text}` : id;
+  };
   return (
     <section className="rw-mapping">
       <h3>Specification Mapping</h3>
@@ -509,7 +514,7 @@ function Specification({
             <code>{claim.id}</code> · {claim.text} · {claim.kind}
           </p>
           {claim.examples.length > 0 && <ExampleList examples={claim.examples} />}
-          {claim.assumptions.length > 0 && <p>Assumptions: {claim.assumptions.join('; ')}</p>}
+          {claim.assumptions.length > 0 && <p>Assumptions: {claim.assumptions.map(assumptionLabel).join('; ')}</p>}
           {claim.dependsOn.length > 0 && <p>Dependencies: {claim.dependsOn.join(', ')}</p>}
           {claim.sources.map((source, i) => (
             <details key={`${source.path}-${i}`}>

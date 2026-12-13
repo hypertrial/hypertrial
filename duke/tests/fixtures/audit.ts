@@ -264,7 +264,7 @@ export class FakeAudits {
         const cas = this.casViews.get(id)!;
         return reply({
           token, expiresAt: '2026-12-11T12:05:00+00:00',
-          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.length, coverage: countCoverage(cas), revision: audit.revision, scope },
+          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.filter((item: Json) => !item.resolution).length, materialHeldItems: cas.held.filter((item: Json) => !item.resolution && item.material).length, coverage: countCoverage(cas), revision: audit.revision, scope },
         });
       }
     }
@@ -332,7 +332,7 @@ export class FakeAudits {
       if (edit.op === 'add_claim') cas.claims = [...cas.claims, edit.claim];
       if (edit.op === 'remove_claim') cas.claims = cas.claims.filter((claim: Json) => claim.id !== edit.id);
       if (edit.op === 'set_coverage') cas.coverage = { ...cas.coverage, [edit.path]: { status: edit.status, claimIds: edit.claimIds } };
-      if (edit.op === 'resolve_held') cas.held = cas.held.map((item: Json, index: number) => (index === edit.index ? { ...item, resolution: edit.resolution } : item));
+      if (edit.op === 'resolve_held') cas.held = cas.held.map((item: Json) => (item.index === edit.index ? { ...item, resolution: edit.resolution } : item));
     }
     cas.version += 1;
     cas.digest = digest(String(cas.version + 1));

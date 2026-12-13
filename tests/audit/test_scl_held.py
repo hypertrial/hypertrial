@@ -1,0 +1,362 @@
+"""Held items beyond unclear intent: a challenge hit runs the intent loop, a disagreement is held without judgment, the approval
+summary counts what is still held, and the view ranks held items and names each by its stored index."""
+
+import pytest
+from helpers import CLAIM_EXAMPLES, NO_HITS
+from pydantic import ValidationError
+from test_scl_intent import (
+    DRAFT,
+    INTENT,
+    UNCLEAR,
+    approve,
+    audit_of,
+    material,
+    new_audit,
+    run,
+    tasks,
+)
+
+from hypertrial.audit import cas, human
+from hypertrial.audit.agents import FakeBackend
+from hypertrial.audit.cas import EDITS, Citable, Content, apply_edits
+from hypertrial.audit.records import (
+    AuditStatus,
+    Basis,
+    CasVersion,
+    Claim,
+    ClaimKind,
+    ClaimSource,
+    Example,
+    ExampleKind,
+    HeldIntent,
+    HeldKind,
+    Qualification,
+    Source,
+)
+
+HIT_QUESTION = "Should a full queue drop its oldest entry?"
+HIT = {
+    "claimId": "c1",
+    "kind": "weakness",
+    "outcome": "The queue holds A and B when full, then C is enqueued and A is dropped",
+    "question": HIT_QUESTION,
+    "consequence": "A full queue would drop an entry the claim does not allow.",
+}
+C2 = {
+    "id": "c2",
+    "text": "Dequeue returns the first entry.",
+    "kind": "observation",
+    "sources": [{"path": "src/queue.py", "lines": [2, 2], "basis": "observation"}],
+    "examples": CLAIM_EXAMPLES,
+    "dependsOn": ["c1"],
+}
+TWO_CLAIMS = {
+    "claims": [DRAFT["claims"][0], C2],
+    "coverage": [{"path": "src/queue.py", "claimIds": ["c1", "c2"]}],
+}
+DISAGREEMENT = {
+    "statement": "Dequeue returns arrival order in the code but priority order in the comments.",
+    "sources": [
+        {"path": "src/queue.py", "lines": [1, 1]},
+        {"path": "src/queue.py", "lines": [1, 2]},
+    ],
+    "claimIds": ["c1"],
+    "consequence": "Every dequeue would change order.",
+}
+
+
+def held(store):
+    return cas.view(store, store.head().cas)["held"]
+
+
+def challenges(backend):
+    return [call for call in backend.calls if call.task == "cas.challenge"]
+
+
+def test_a_supported_hit_sends_a_qualified_draft_back_to_refinement_with_its_reason(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": DRAFT,
+            "cas.challenge": {"hits": [HIT]},
+            "cas.qualify": [{"verdict": "qualified"}, {"verdict": "qualified"}],
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "supported", "notes": ""},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    # Once c1 is named by a held weakness, the second qualified round has no claim left to challenge.
+    assert tasks(backend) == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.challenge",
+        "intent.infer",
+        "intent.judge",
+        "cas.refine",
+        "cas.qualify",
+    ]
+    refine = next(call for call in backend.calls if call.task == "cas.refine")
+    assert HIT_QUESTION in material(refine.prompt)["notes"]
+    [item] = held(store)
+    assert item["kind"] == "weakness" and item["material"] is True
+    assert item["question"] == HIT_QUESTION and item["example"] == HIT["outcome"]
+    assert item["resolution"] == INTENT["intent"] and item["affectedClaimIds"] == ["c1"]
+
+
+def test_an_unsupported_hit_is_held_with_its_kind_and_approval_is_still_possible(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    overconstrained = {**HIT, "kind": "overconstraint", "outcome": "A queue of one is refused"}
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": {"hits": [overconstrained]},
+            "cas.qualify": {"verdict": "qualified"},
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    assert tasks(backend) == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.challenge",
+        "intent.infer",
+        "intent.judge",
+    ]
+    [item] = held(store)
+    assert item["kind"] == "overconstraint" and item["resolution"] is None
+    assert item["example"] == "A queue of one is refused" and item["material"] is True
+    approve(store, store.head().cas)
+    assert audit_of(store).status is AuditStatus.DERIVING_FAS
+
+
+def test_a_claim_already_named_by_a_held_hit_is_not_challenged_again(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": TWO_CLAIMS,
+            "cas.refine": TWO_CLAIMS,
+            "cas.challenge": [{"hits": [HIT]}, {"hits": []}],
+            "cas.qualify": [{"verdict": "qualified"}, {"verdict": "qualified"}],
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "supported", "notes": ""},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    first, second = challenges(backend)
+    assert [c["id"] for c in material(first.prompt)["artifact"]["claims"]] == ["c1", "c2"]
+    assert [c["id"] for c in material(second.prompt)["artifact"]["claims"]] == ["c2"]
+
+
+def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [{"verdict": "refine", "notes": "tighten c1"}, {"verdict": "qualified"}],
+        }
+    )
+
+    run(store, backend)
+
+    assert tasks(backend) == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.refine",
+        "cas.qualify",
+        "cas.challenge",
+    ]
+
+
+def test_a_disagreement_with_two_sources_is_held_unjudged_and_shown_with_them(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "qualified", "disagreements": [DISAGREEMENT]},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(backend) == ["cas.draft", "cas.qualify", "cas.challenge"]  # no infer or judge
+    [item] = held(store)
+    assert item["kind"] == "disagreement" and item["material"] is True
+    assert item["question"] == DISAGREEMENT["statement"]
+    assert item["consequence"] == DISAGREEMENT["consequence"]
+    assert item["affectedClaimIds"] == ["c1"] and item["resolution"] is None
+    assert item["sources"] == [
+        {"path": "src/queue.py", "lines": [1, 1]},
+        {"path": "src/queue.py", "lines": [1, 2]},
+    ]
+
+
+def test_a_disagreement_with_fewer_than_two_citable_sources_is_dropped_with_a_note(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    one_source = {
+        **DISAGREEMENT,
+        "sources": [
+            {"path": "src/queue.py", "lines": [1, 2]},
+            {"path": "src/missing.py", "lines": None},  # not in the pinned inventory
+        ],
+    }
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "qualified", "disagreements": [one_source]},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    assert held(store) == []
+    notes = cas.view(store, store.head().cas)["qualification"]["notes"]
+    assert (
+        f"A disagreement was dropped: fewer than two of its sources can be cited. {DISAGREEMENT['statement']}"
+        in notes
+    )
+
+
+def test_the_approval_summary_counts_the_unresolved_held_items_and_how_many_are_material(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    run(
+        store,
+        FakeBackend(
+            {
+                "cas.draft": DRAFT,
+                "cas.challenge": NO_HITS,
+                "cas.qualify": {
+                    "verdict": "qualified",
+                    "unclearIntent": [{**UNCLEAR, "material": False}],
+                    "disagreements": [DISAGREEMENT],
+                },
+                "intent.infer": INTENT,
+                "intent.judge": {"verdict": "insufficient", "notes": ""},
+            }
+        ),
+    )
+
+    _, _, summary = human.prepare_decision(
+        store.path.parent.parent, store, "cas.approval", store.head().cas
+    )
+
+    assert summary["heldItems"] == 2 and summary["materialHeldItems"] == 1
+    approve(store, store.head().cas)  # a held disagreement does not block approval
+    assert audit_of(store).status is AuditStatus.DERIVING_FAS
+
+
+def stored_cas(store, held_items):
+    """A stored CAS version of two claims, c2 depending on c1, with the held items given."""
+
+    def claim(cid, depends_on=()):
+        return Claim(
+            id=cid,
+            text=f"Claim {cid}.",
+            kind=ClaimKind.OBSERVATION,
+            sources=[ClaimSource(path="src/queue.py", lines=(1, 2), basis=Basis.OBSERVATION)],
+            examples=[
+                Example(kind=ExampleKind.ACCEPTED, start="s", action="a", result="r"),
+                Example(kind=ExampleKind.FORBIDDEN, start="s", action="a", result="x"),
+            ],
+            depends_on=list(depends_on),
+        )
+
+    content = Content(
+        claims=[claim("c1"), claim("c2", ["c1"])],
+        coverage={},
+        held=held_items,
+        merges={},
+        assumptions=[],
+    )
+    return cas.save(store.put, content, version=1, qualification=Qualification())
+
+
+def item(question, claim_ids, *, material=True, resolution=None):
+    return HeldIntent(
+        kind=HeldKind.QUESTION,
+        question=question,
+        consequence="It changes the claims.",
+        material=material,
+        affected_claim_ids=claim_ids,
+        resolution=resolution,
+        assumptions=[],
+    )
+
+
+def test_held_items_are_ranked_and_named_by_their_stored_index_for_a_resolve(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    digest = stored_cas(
+        store,
+        [
+            item("Q0 is not material", ["c2"], material=False),  # stored 0
+            item("Q1 touches c1 and c2", ["c1"]),  # stored 1: c2 depends on c1, so two claims
+            item("Q2 touches c2", ["c2"]),  # stored 2
+            item("Q3 is resolved", ["c1"], resolution="Yes."),  # stored 3
+        ],
+    )
+
+    view = cas.view(store, digest)
+
+    assert [(row["index"], row["question"]) for row in view["held"]] == [
+        (1, "Q1 touches c1 and c2"),
+        (2, "Q2 touches c2"),
+        (0, "Q0 is not material"),
+        (3, "Q3 is resolved"),
+    ]
+    # Resolving the second-ranked item names its stored index, 2, not its position.
+    second = view["held"][1]["index"]
+    [edit] = EDITS.validate_python(
+        [{"op": "resolve_held", "index": second, "resolution": "Arrival order is intended."}]
+    )
+    citable = Citable(
+        known=frozenset({"src/queue.py"}),
+        in_scope=frozenset({"src/queue.py"}),
+        lines=lambda path: 2,
+    )
+    resolved = apply_edits(cas.load(store, store.get(digest, CasVersion)), [edit], citable)
+    assert [row.resolution for row in resolved.held] == [
+        None,
+        None,
+        "Arrival order is intended.",
+        "Yes.",
+    ]
+
+
+def test_a_disagreement_needs_two_sources_each_stating_one_side():
+    kwargs = {
+        "kind": HeldKind.DISAGREEMENT,
+        "question": "Which order?",
+        "consequence": "Order changes.",
+        "material": True,
+    }
+    with pytest.raises(ValidationError, match="at least two sources"):
+        HeldIntent(**kwargs, sources=[Source(path="src/queue.py")])
+    assert HeldIntent(
+        **kwargs, sources=[Source(path="src/queue.py"), Source(path="src/queue.py", lines=(1, 2))]
+    ).sources

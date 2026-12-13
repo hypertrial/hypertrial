@@ -5,7 +5,7 @@ import { Check, MessageSquare } from 'lucide-react';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
 import { getCas, getCasHistory } from './api';
 import { basisLabels, claimRows, coverageLabels, exampleLabels, sourceLabel, type Assumption, type Claim, type Example } from './audit-model';
-import { AssumptionList, ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import { AssumptionList, ExampleList, HeldFacts, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
 import './claim-workspace.css';
 import { claimChanged, claimPriority } from './claim-review-model';
 
@@ -87,13 +87,12 @@ export default function ClaimWorkspace({
   }, [audit.id, cas.digest, selected?.id]);
   const previous = prior.data?.claims.find((claim) => claim.id === selected?.id);
   const nextUnreviewed = sorted.find(({ claim }) => claim.id !== selected?.id && !progress.reviewed.includes(claim.id));
-  const openHeld = cas.held.map((item, index) => ({ ...item, index })).filter((item) => !item.resolution);
-  const resolvedHeld = cas.held.map((item, index) => ({ ...item, index })).filter((item) => item.resolution);
+  const openHeld = cas.held.filter((item) => !item.resolution);
+  const resolvedHeld = cas.held.filter((item) => item.resolution);
   const heldList = (items: typeof openHeld) =>
     items.map((item) => (
       <li key={item.index}>
-        <p>{item.question}</p>
-        <small>Affects {item.affectedClaimIds.join(', ') || 'no claims'}</small>
+        <HeldFacts item={item} />
         {item.resolution && <p>Resolution: {item.resolution}</p>}
         {item.assumptions.length > 0 && <p>Assumptions: {item.assumptions.join('; ')}</p>}
         {editable && !item.resolution && (

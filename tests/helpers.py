@@ -47,3 +47,7 @@ def replaced_loose_object(repo, oid, kind, content):
         path.chmod(0o644)
         path.write_bytes(original)
         path.chmod(mode)
+
+
+# The challenge answer of a round that finds no claim failing, for tests that do not test challenges.
+NO_HITS = {"hits": []}

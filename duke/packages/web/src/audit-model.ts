@@ -6,6 +6,7 @@ export type Claim = CasView['claims'][number];
 export type Assumption = CasView['assumptions'][number];
 export type Edit = Record<string, unknown>;
 export type Coverage = CasView['coverage'][string]['status'];
+export type HeldItem = CasView['held'][number];
 
 export const runningStatuses: AuditStatus[] = ['drafting_cas', 'deriving_fas', 'verifying'];
 export const isRunningStatus = (status: AuditStatus) => runningStatuses.includes(status);
@@ -218,12 +219,14 @@ export function coverageGroups(coverage: CasView['coverage']) {
   return groups;
 }
 
-export const sourceLabel = (source: Claim['sources'][number]) => source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '');
+export const sourceLabel = (source: Pick<Claim['sources'][number], 'path' | 'lines'>) => source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '');
 export const coverageLabels: Record<Coverage, string> = { mapped: 'Mapped', unresolved: 'Unresolved', out_of_scope: 'Out of Scope' };
 export type Basis = Claim['sources'][number]['basis'];
 export type Example = Claim['examples'][number];
 export const basisLabels: Record<Basis, string> = { observation: 'Observation', inference: 'Inference', unknown: 'Unknown' };
 export const exampleLabels: Record<Example['kind'], string> = { accepted: 'Accepted', forbidden: 'Forbidden', boundary: 'Boundary' };
+// A held item's kind: a question about intent, a claim that allows an outcome it should forbid (too loose), a claim that excludes a valid alternative (too strict), or a conflict between sources.
+export const heldKindLabels: Record<HeldItem['kind'], string> = { question: 'Question', weakness: 'Too Loose', overconstraint: 'Too Strict', disagreement: 'Disagreement' };
 
 // A new ID with a prefix: one more than the highest prefixN already in use, so IDs stay unique across edits.
 export function nextId(prefix: string, ids: string[]): string {

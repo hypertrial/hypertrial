@@ -5,7 +5,7 @@ import json
 from types import SimpleNamespace
 
 from builders import audit as make_audit
-from helpers import CLAIM_EXAMPLES, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit import engine, human, scl
 from hypertrial.audit.agents import FakeBackend
@@ -146,7 +146,9 @@ def approve(store, digest, request_id="approve-1"):
 
 def approved(store):
     """Draft and qualify the two-claim CAS, approve it, and return its digest."""
-    run(store, FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED}))
+    run(
+        store, FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )
     approve(store, store.head().cas)
     return store.head().approved_cas
 
@@ -164,6 +166,7 @@ def deficient_run(store, judge, amend=AMEND):
             ],
             "cas.amend": amend,
             "cas.amendment.judge": judge,
+            "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         },
         store=store,
@@ -414,9 +417,17 @@ def test_a_held_intent_and_unresolved_coverage_reach_the_handoff_as_recorded_gap
         FakeBackend(
             {
                 "cas.draft": UNRESOLVED_DRAFT,
+                "cas.challenge": NO_HITS,
                 "cas.qualify": {
                     "verdict": "qualified",
-                    "unclearIntent": [{"question": QUESTION, "claimIds": ["c1", "c2"]}],
+                    "unclearIntent": [
+                        {
+                            "question": QUESTION,
+                            "claimIds": ["c1", "c2"],
+                            "consequence": "Restarts would reorder the queue.",
+                            "material": True,
+                        }
+                    ],
                 },
                 "intent.infer": INTENT,
                 "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -461,7 +472,12 @@ def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
             {"path": "docs/extra.md", "claimIds": []},
         ],
     }
-    run(store, FakeBackend({"cas.draft": approved_draft, "cas.qualify": QUALIFIED}))
+    run(
+        store,
+        FakeBackend(
+            {"cas.draft": approved_draft, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        ),
+    )
     approve(store, store.head().cas)
     amend_citing_extra = {
         "claims": [
@@ -483,6 +499,7 @@ def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
             ],
             "cas.amend": amend_citing_extra,
             "cas.amendment.judge": AMEND_JUDGE_READY,
+            "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         }
     )

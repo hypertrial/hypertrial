@@ -27,6 +27,7 @@ from .records import (
     HeldIntent,
     Qualification,
     Record,
+    Source,
 )
 from .store import Store
 
@@ -264,14 +265,49 @@ def coverage_wire(coverage: Coverage) -> dict[str, Any]:
     return {"status": coverage.status, "claimIds": coverage.claim_ids}
 
 
-def held_wire(item: HeldIntent) -> dict[str, Any]:
+def held_wire(item: HeldIntent, index: int) -> dict[str, Any]:
     return {
+        "index": index,  # the item's stored position, which a resolve_held edit names
+        "kind": item.kind,
         "question": item.question,
+        "consequence": item.consequence,
+        "material": item.material,
+        "example": item.example,
         "affectedClaimIds": item.affected_claim_ids,
         "resolution": item.resolution,
         # Only a supported item's assumptions are in force; a held item has none yet.
         "assumptions": item.assumptions if item.resolution is not None else [],
+        "sources": [
+            {"path": source.path, "lines": list(source.lines) if source.lines else None}
+            for source in item.sources
+        ],
     }
+
+
+def reached(claims: list[Claim], claim_ids: list[str]) -> set[str]:
+    """The claims named, and every claim that depends on one of them through depends_on or parent, transitively."""
+    found = set(claim_ids)
+    grew = True
+    while grew:
+        linked = {claim.id for claim in claims if {claim.parent, *claim.depends_on} & found}
+        grew = not linked <= found
+        found |= linked
+    return found
+
+
+def ranked_held(content: Content) -> list[tuple[int, HeldIntent]]:
+    """The held items in the order a person reads them, each with its stored index: unresolved before resolved, material
+    before not, then the most claims touched (counting the claims that depend on them), then stored order."""
+    order = sorted(
+        range(len(content.held)),
+        key=lambda index: (
+            content.held[index].resolution is not None,
+            not content.held[index].material,
+            -len(reached(content.claims, content.held[index].affected_claim_ids)),
+            index,
+        ),
+    )
+    return [(index, content.held[index]) for index in order]
 
 
 def view(store: Store, digest_: str) -> dict[str, Any]:
@@ -290,7 +326,7 @@ def view(store: Store, digest_: str) -> dict[str, Any]:
         "claims": claims_wire(content),
         "assumptions": assumptions_wire(content),
         "coverage": {path: coverage_wire(cover) for path, cover in content.coverage.items()},
-        "held": [held_wire(item) for item in content.held],
+        "held": [held_wire(item, index) for index, item in ranked_held(content)],
         "merges": content.merges,
     }
 
@@ -463,6 +499,22 @@ def bind(
     return built, records, problems
 
 
+def source_problem(source: Source, citable: Citable) -> str | None:
+    """Why a source cannot be cited, as the rest of its sentence, or None when it can: its path is pinned and in scope, it
+    is readable text, and its lines exist."""
+    if source.path not in citable.known:
+        return f"cites {source.path}, which is not in the pinned inventory"
+    if source.path not in citable.in_scope:
+        return f"cites {source.path}, which is out of scope"
+    try:
+        count = citable.lines(source.path)
+    except ValueError:
+        return f"cites {source.path}, which is not readable text"
+    if source.lines and source.lines[1] > count:
+        return f"cites lines {source.lines[0]}-{source.lines[1]} of {source.path}, which has {count} lines"
+    return None
+
+
 def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
     """The checks on claims: each cited path is pinned, in scope and readable, its lines exist, named claims are in the
     version, and a behavioural claim has an accepted and a forbidden example."""
@@ -485,24 +537,9 @@ def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
             )
     for claim in claims:
         for source in claim.sources:
-            if source.path not in citable.known:
-                problems.append(
-                    f"claim {claim.id} cites {source.path}, which is not in the pinned inventory"
-                )
-                continue
-            if source.path not in citable.in_scope:
-                problems.append(f"claim {claim.id} cites {source.path}, which is out of scope")
-                continue
-            try:
-                count = citable.lines(source.path)
-            except ValueError:
-                problems.append(f"claim {claim.id} cites {source.path}, which is not readable text")
-                continue
-            if source.lines and source.lines[1] > count:
-                problems.append(
-                    f"claim {claim.id} cites lines {source.lines[0]}-{source.lines[1]} of {source.path}, "
-                    f"which has {count} lines"
-                )
+            problem = source_problem(source, citable)
+            if problem:
+                problems.append(f"claim {claim.id} {problem}")
         named = [*([claim.parent] if claim.parent else []), *claim.depends_on]
         for other in named:
             if other not in ids:

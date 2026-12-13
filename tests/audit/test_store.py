@@ -166,7 +166,15 @@ def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chai
         store.put(
             cas(
                 claims=[chain["c1"]],
-                held=[{"question": "is it FIFO?", "affected_claim_ids": ["c9"]}],
+                held=[
+                    {
+                        "kind": "question",
+                        "question": "is it FIFO?",
+                        "consequence": "FIFO breaks.",
+                        "material": True,
+                        "affected_claim_ids": ["c9"],
+                    }
+                ],
             )
         )
     with pytest.raises(ValueError, match="claim merge names"):
@@ -175,7 +183,15 @@ def test_a_cas_version_has_unique_claim_ids_and_resolving_references(store, chai
         cas(
             claims=[chain["c1"]],
             coverage={"src/queue.py": {"status": "mapped", "claim_ids": ["c1"]}},
-            held=[{"question": "is it FIFO?", "affected_claim_ids": ["c1"]}],
+            held=[
+                {
+                    "kind": "question",
+                    "question": "is it FIFO?",
+                    "consequence": "FIFO breaks.",
+                    "material": True,
+                    "affected_claim_ids": ["c1"],
+                }
+            ],
             merges={"c0": ["c1"]},
         )
     )

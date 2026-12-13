@@ -6,7 +6,7 @@ import { useAuditActions } from './audit-actions';
 import { basisLabels, canApprove, claimRows, coverageEdit, coverageGroups, coverageLabels, addClaimEdit, descendantIds, editFailure, exampleLabels, nextClaimId, nextId, parseSources, removeAssumptionEdit, removeClaimEdit, resolveHeldEdit, setAssumptionEdit, sourceLabel, statusSentence, updateClaimEdit, type Assumption, type Basis, type Claim, type Coverage, type Edit, type Example } from './audit-model';
 import DecisionDialog from './DecisionDialog';
 import { Dialog, ErrorNotice } from './ui';
-import { AssumptionList, ExampleList, useWorkspace } from './workspace';
+import { AssumptionList, ExampleList, HeldFacts, useWorkspace } from './workspace';
 import ClaimWorkspace from './ClaimWorkspace';
 
 type Open =
@@ -50,7 +50,6 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
   const needsCheck = cas.qualification.status !== 'qualified' || cas.stale;
   const approvable = !busy && canApprove(audit, cas);
   const edited = audit.status === 'drafting_cas';
-  const heldItems = cas.held.map((item, index) => ({ ...item, index }));
   return <section className="audit-section" aria-labelledby="cas-title">
     <div className="section-head">
       <h2 id="cas-title">Specification</h2>
@@ -69,14 +68,13 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
     </div>}
     <ErrorNotice error={run.error}/>
     {review ? <ClaimWorkspace key={cas.digest} audit={audit} cas={cas} editable={editable} pending={save.isPending} approvable={approvable} busy={busy} show={show}/> : <>
-    {heldItems.length > 0 && <div className="held-list">
+    {cas.held.length > 0 && <div className="held-list">
       <h3>Held Items</h3>
-      {heldItems.map(item => <div className="held-item" key={item.index}>
-        <p>{item.question}</p>
-        <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
+      {cas.held.map((item, position) => <div className="held-item" key={item.index}>
+        <HeldFacts item={item}/>
         {item.resolution && <p className="claim-meta">Resolved: {item.resolution}</p>}
         {item.resolution && item.assumptions.length > 0 && <p className="claim-meta">Assumes: {item.assumptions.join('; ')}</p>}
-        {editable && !item.resolution && <button className="button secondary" disabled={save.isPending} aria-label={`Resolve Held Item ${item.index + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
+        {editable && !item.resolution && <button className="button secondary" disabled={save.isPending} aria-label={`Resolve Held Item ${position + 1}`} onClick={() => show({ kind: 'resolve', index: item.index })}>Resolve</button>}
       </div>)}
     </div>}
     <div className="section-head">
@@ -139,7 +137,7 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       </div>
     </Dialog>}
     {open?.kind === 'coverage' && <CoverageDialog cas={open.snapshot} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
-    {open?.kind === 'resolve' && <ResolveDialog question={open.snapshot.held[open.index].question} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
+    {open?.kind === 'resolve' && <ResolveDialog question={open.snapshot.held.find(item => item.index === open.index)?.question ?? ''} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}
     {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} digest={open.snapshot.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
   </section>;
 }

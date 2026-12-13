@@ -4,7 +4,7 @@ import io
 import json
 
 import pytest
-from helpers import CLAIM_EXAMPLES, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.store import Store
@@ -77,7 +77,12 @@ INTENT = {
     "assumptions": ["the log is append-only"],
     "evidence": ["src/queue.py"],
 }
-UNCLEAR = {"question": "Does the queue keep arrival order across a restart?", "claimIds": ["c1"]}
+UNCLEAR = {
+    "question": "Does the queue keep arrival order across a restart?",
+    "claimIds": ["c1"],
+    "consequence": "Restarts would reorder the queue.",
+    "material": True,
+}
 
 
 def bridge_with(state, answers):
@@ -88,7 +93,13 @@ def bridge_with(state, answers):
 def audit_at_approval(state, root, answers=None, **overrides):
     """An audit drafted to the CAS approval gate, as a run leaves it."""
     bridge = bridge_with(
-        state, {"cas.draft": DRAFT, "cas.qualify": {"verdict": "qualified"}, **(answers or {})}
+        state,
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "qualified"},
+            **(answers or {}),
+        },
     )
     params = {
         "repo": str(root),
@@ -224,6 +235,7 @@ def test_cas_get_exposes_the_assumptions_of_a_resolved_held_item(repo, state):
     root, _ = repo
     answers = {
         "cas.refine": DRAFT,
+        "cas.challenge": NO_HITS,
         "cas.qualify": [
             {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
             {"verdict": "qualified"},

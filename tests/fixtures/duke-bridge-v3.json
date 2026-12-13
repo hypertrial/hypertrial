@@ -685,6 +685,7 @@
         "digest": "1111111111111111111111111111111111111111111111111111111111111111",
         "claims": 1,
         "heldItems": 0,
+        "materialHeldItems": 0,
         "coverage": {
           "mapped": 1,
           "unresolved": 0,
@@ -750,13 +751,27 @@
       },
       "held": [
         {
+          "index": 0,
+          "kind": "question",
           "question": "Does arrival order hold across a restart?",
+          "consequence": "A restart would reorder the queue.",
+          "material": true,
+          "example": "Two entries are queued, the process restarts, and the first is dequeued.",
           "affectedClaimIds": [
             "c1"
           ],
           "resolution": "Arrival order holds only within one process.",
           "assumptions": [
             "the queue is in memory only"
+          ],
+          "sources": [
+            {
+              "path": "src/queue.py",
+              "lines": [
+                1,
+                2
+              ]
+            }
           ]
         }
       ],

@@ -379,14 +379,36 @@ class Coverage(Record):
         return self
 
 
-class HeldIntent(Record):
-    """A question about intent that the CAS raised. A supported intent is kept with its resolution and assumptions, so later
-    rounds do not infer it again; an unresolved item is still held at approval."""
+class HeldKind(StrEnum):
+    """What a held item raises: a question about intent, a weakness (a forbidden outcome a claim allows), an overconstraint
+    (a valid alternative a claim excludes), or a disagreement between sources."""
 
+    QUESTION = "question"
+    WEAKNESS = "weakness"
+    OVERCONSTRAINT = "overconstraint"
+    DISAGREEMENT = "disagreement"
+
+
+class HeldIntent(Record):
+    """An item the CAS holds for a person: a question about intent, a weakness or overconstraint in a claim, or a disagreement
+    between sources. A supported intent is kept with its resolution and assumptions, so later rounds do not infer it again;
+    an unresolved item is still held at approval."""
+
+    kind: HeldKind
     question: Text
+    consequence: Text  # what would change in the audit depending on the answer
+    material: bool  # the answer changes what behaviour the audit accepts or forbids
+    example: Text | None = None  # a concrete case, when useful
     affected_claim_ids: list[Ident] = []
     resolution: Text | None = None  # None while the item is still held
     assumptions: list[Text] = []  # what the resolution rests on
+    sources: list[Source] = []  # a disagreement's sources, each a place that states one side
+
+    @model_validator(mode="after")
+    def _disagreement(self) -> Self:
+        if self.kind is HeldKind.DISAGREEMENT and len(self.sources) < 2:
+            raise ValueError("a disagreement needs at least two sources, each stating one side")
+        return self
 
 
 class Qualification(Record):

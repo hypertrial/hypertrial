@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from helpers import CLAIM_EXAMPLES, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit import engine
 from hypertrial.audit.agents import FakeBackend
@@ -61,7 +61,10 @@ DRAFT = {
 
 def drafting_backend(spent=0.0):
     """Answers the CAS draft and its qualification, so a run reaches the approval gate."""
-    return FakeBackend({"cas.draft": DRAFT, "cas.qualify": {"verdict": "qualified"}}, spent=spent)
+    return FakeBackend(
+        {"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": {"verdict": "qualified"}},
+        spent=spent,
+    )
 
 
 def make_bridge(state, backend=None):

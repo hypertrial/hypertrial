@@ -2,7 +2,7 @@
 deficiency that names no approved claim, and the gate on verification."""
 
 import pytest
-from helpers import CLAIM_EXAMPLES, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 from test_scl_fas import FAS, QUALIFIED, approved, run
 from test_scl_intent import new_audit
 
@@ -59,7 +59,12 @@ def test_a_claim_citing_an_out_of_scope_file_is_a_note_and_the_round_refines(tmp
         "coverage": [{"path": "src/queue.py", "claimIds": []}],
     }
     backend = FakeBackend(
-        {"cas.draft": cites_readme, "cas.refine": QUEUE_ONLY, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": cites_readme,
+            "cas.refine": QUEUE_ONLY,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
@@ -97,7 +102,14 @@ def test_a_file_that_is_not_utf8_is_other_and_a_claim_citing_it_is_a_note(tmp_pa
         "claims": QUEUE_ONLY["claims"],
         "coverage": [*QUEUE_ONLY["coverage"], {"path": "src/bad.py", "claimIds": []}],
     }
-    backend = FakeBackend({"cas.draft": cites_bad, "cas.refine": refined, "cas.qualify": QUALIFIED})
+    backend = FakeBackend(
+        {
+            "cas.draft": cites_bad,
+            "cas.refine": refined,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
+    )
 
     audit = run(store, backend)
 
@@ -110,12 +122,19 @@ def test_an_empty_cas_cannot_qualify_and_is_refined(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
     empty = {"claims": [], "coverage": [{"path": "src/queue.py", "claimIds": []}]}
-    backend = FakeBackend({"cas.draft": empty, "cas.refine": QUEUE_ONLY, "cas.qualify": QUALIFIED})
+    backend = FakeBackend(
+        {
+            "cas.draft": empty,
+            "cas.refine": QUEUE_ONLY,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
+    )
 
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    assert tasks(backend) == ["cas.draft", "cas.refine", "cas.qualify"]
+    assert tasks(backend) == ["cas.draft", "cas.refine", "cas.qualify", "cas.challenge"]
     refine = next(call for call in backend.calls if call.task == "cas.refine")
     assert "maps no in-scope item to a claim, so it cannot qualify" in refine.prompt
 
@@ -128,7 +147,12 @@ def test_a_behavioural_claim_without_a_forbidden_example_is_a_draft_problem(repo
         "coverage": QUEUE_ONLY["coverage"],
     }
     backend = FakeBackend(
-        {"cas.draft": no_forbidden, "cas.refine": QUEUE_ONLY, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": no_forbidden,
+            "cas.refine": QUEUE_ONLY,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
@@ -138,6 +162,7 @@ def test_a_behavioural_claim_without_a_forbidden_example_is_a_draft_problem(repo
         "cas.draft",
         "cas.refine",
         "cas.qualify",
+        "cas.challenge",
     ]  # the draft is refined, never qualified
     refine = next(call for call in backend.calls if call.task == "cas.refine")
     assert (
@@ -153,7 +178,9 @@ def test_an_unknown_claim_needs_no_examples(repo, tmp_path):
         "claims": [{**QUEUE_ONLY["claims"][0], "kind": "unknown", "examples": []}],
         "coverage": QUEUE_ONLY["coverage"],
     }
-    backend = FakeBackend({"cas.draft": unknown, "cas.qualify": QUALIFIED})
+    backend = FakeBackend(
+        {"cas.draft": unknown, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+    )
 
     assert run(store, backend).status is AuditStatus.AWAITING_CAS_APPROVAL
     assert tasks(backend) == ["cas.draft", "cas.qualify"]

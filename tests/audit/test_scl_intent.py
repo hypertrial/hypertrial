@@ -4,7 +4,7 @@ person's edit, a re-audit seeded from the prior approved CAS, and inventory outs
 import json
 
 from builders import audit as make_audit
-from helpers import CLAIM_EXAMPLES, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit import cas, engine, human
 from hypertrial.audit.agents import FakeBackend
@@ -33,7 +33,12 @@ DRAFT = {
 }
 QUALIFIED = {"verdict": "qualified"}
 QUESTION = "Does the queue keep arrival order across a restart?"
-UNCLEAR = {"question": QUESTION, "claimIds": ["c1"]}
+UNCLEAR = {
+    "question": QUESTION,
+    "claimIds": ["c1"],
+    "consequence": "Restarts would reorder held entries.",
+    "material": True,
+}
 INTENT = {
     "intent": "Arrival order survives a restart because the log is replayed in order.",
     "assumptions": ["the log is append-only"],
@@ -93,6 +98,7 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
         {
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
             "cas.qualify": [{"verdict": "qualified", "unclearIntent": [UNCLEAR]}, QUALIFIED],
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "supported", "notes": ""},
@@ -105,10 +111,12 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
     assert tasks(backend) == [
         "cas.draft",
         "cas.qualify",
+        "cas.challenge",
         "intent.infer",
         "intent.judge",
         "cas.refine",
         "cas.qualify",
+        "cas.challenge",
     ]
     refine = next(call for call in backend.calls if call.task == "cas.refine")
     assert INTENT["intent"] in refine.prompt and INTENT["assumptions"][0] in refine.prompt
@@ -123,6 +131,7 @@ def test_an_insufficient_intent_is_held_on_the_cas_and_approval_is_still_possibl
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
             "cas.qualify": {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
@@ -132,10 +141,27 @@ def test_an_insufficient_intent_is_held_on_the_cas_and_approval_is_still_possibl
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
-    assert tasks(backend) == ["cas.draft", "cas.qualify", "intent.infer", "intent.judge"]
+    assert tasks(backend) == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.challenge",
+        "intent.infer",
+        "intent.judge",
+    ]
     view = cas.view(store, store.head().cas)
     assert view["held"] == [
-        {"question": QUESTION, "affectedClaimIds": ["c1"], "resolution": None, "assumptions": []}
+        {
+            "index": 0,
+            "kind": "question",
+            "question": QUESTION,
+            "consequence": UNCLEAR["consequence"],
+            "material": True,
+            "example": None,
+            "affectedClaimIds": ["c1"],
+            "resolution": None,
+            "assumptions": [],
+            "sources": [],
+        }
     ]
     assert view["qualification"]["status"] == "qualified"
     approve(store, store.head().cas)
@@ -153,6 +179,7 @@ def test_a_held_item_resolved_by_a_cas_edit_requalifies_as_a_new_version_with_it
         FakeBackend(
             {
                 "cas.draft": DRAFT,
+                "cas.challenge": NO_HITS,
                 "cas.qualify": {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
                 "intent.infer": INTENT,
                 "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -172,11 +199,14 @@ def test_a_held_item_resolved_by_a_cas_edit_requalifies_as_a_new_version_with_it
     assert edited["version"] == 2 and edited["qualification"]["status"] == "unqualified"
     assert edited["held"][0]["resolution"] == resolution
 
-    backend = FakeBackend({"cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    assert tasks(backend) == ["cas.qualify"]  # only the requalification: no new intent round
+    assert tasks(backend) == [
+        "cas.qualify",
+        "cas.challenge",
+    ]  # only the requalification: no new intent round
     requalified = cas.view(store, store.head().cas)
     assert requalified["version"] == 2 and requalified["qualification"]["status"] == "qualified"
     assert requalified["held"][0]["resolution"] == resolution
@@ -185,12 +215,14 @@ def test_a_held_item_resolved_by_a_cas_edit_requalifies_as_a_new_version_with_it
 def test_a_re_audit_seeds_its_first_draft_from_the_prior_approved_cas(repo, tmp_path):
     root, revision = repo
     prior = new_audit(tmp_path, root, revision)
-    run(prior, FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED}))
+    run(
+        prior, FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    )
     approve(prior, prior.head().cas)
     assert prior.head().approved_cas is not None
 
     store = new_audit(tmp_path, root, revision, prior=prior.path.name, audit_id="aud-2")
-    backend = FakeBackend({"cas.draft": DRAFT, "cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
     run(store, backend)
 
     draft = next(call for call in backend.calls if call.task == "cas.draft")
@@ -223,12 +255,16 @@ def test_an_inventory_item_outside_the_scope_is_out_of_scope_whatever_the_genera
             {"path": "src2/extra.py", "claimIds": []},
         ],
     }
-    backend = FakeBackend({"cas.draft": listed, "cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.draft": listed, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
 
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    assert tasks(backend) == ["cas.draft", "cas.qualify"]  # the out-of-scope rows raised no note
+    assert tasks(backend) == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.challenge",
+    ]  # the out-of-scope rows raised no note
     coverage = store.get(store.head().cas, CasVersion).coverage
     assert coverage["README.md"].status is CoverageStatus.OUT_OF_SCOPE
     assert coverage["README.md"].claim_ids == []
@@ -265,7 +301,9 @@ def test_the_cas_discriminator_is_shown_the_text_of_every_file_a_claim_cites(tmp
             {"path": "pyproject.toml", "claimIds": ["c1"]},
         ],
     }
-    backend = FakeBackend({"cas.draft": cites_config, "cas.qualify": QUALIFIED})
+    backend = FakeBackend(
+        {"cas.draft": cites_config, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+    )
 
     run(store, backend)
 

@@ -9,9 +9,12 @@ Each round's checks are made by the engine and never by an agent; a failed check
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from pydantic import Field, ValidationError
+
 from .. import identity
 from .agents import Source
 from .cas import (
+    BEHAVIOURAL,
     AssumptionIn,
     Citable,
     ClaimIn,
@@ -32,6 +35,7 @@ from .cas import (
     reason,
     rows,
     save,
+    source_problem,
 )
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
@@ -49,6 +53,7 @@ from .records import (
     GapLabel,
     Handoff,
     HeldIntent,
+    HeldKind,
     HoldAction,
     Inventory,
     InventoryItem,
@@ -60,6 +65,7 @@ from .records import (
     ToolIdentity,
 )
 from .records import AuditStatus as Status
+from .records import Source as Place
 
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
@@ -87,14 +93,16 @@ def _choice(*values: str) -> dict[str, Any]:
 
 STRING = {"type": "string"}
 STRINGS = _array(STRING)
+LINES = {
+    "type": ["array", "null"],
+    "items": {"type": "integer"},
+    "description": "[first, last], 1-based and inclusive; null cites the whole file",
+}
+CITATION = _object({"path": STRING, "lines": LINES})
 SOURCE = _object(
     {
         "path": STRING,
-        "lines": {
-            "type": ["array", "null"],
-            "items": {"type": "integer"},
-            "description": "[first, last], 1-based and inclusive; null cites the whole file",
-        },
+        "lines": LINES,
         "basis": {
             **_choice("observation", "inference", "unknown"),
             "description": "observation: the source states or shows the behaviour; inference: the claim is concluded from "
@@ -170,15 +178,72 @@ DRAFT_SCHEMA = _object(
         "merges": MERGES,
     }
 )
+UNCLEAR_SCHEMA = _object(
+    {
+        "question": STRING,
+        "claimIds": {**STRINGS, "description": "the claims the question affects"},
+        "consequence": {
+            **STRING,
+            "description": "what would change in the audit depending on the answer",
+        },
+        "material": {
+            "type": "boolean",
+            "description": "true when the answer changes what behaviour the audit accepts or forbids",
+        },
+        "example": {
+            "type": ["string", "null"],
+            "description": "a concrete case the question turns on, or null",
+        },
+    }
+)
+DISAGREEMENT_SCHEMA = _object(
+    {
+        "statement": {**STRING, "description": "the contradiction, in one sentence"},
+        "sources": {
+            **_array(CITATION),
+            "description": "at least two places, each stating one side of the contradiction",
+        },
+        "claimIds": {**STRINGS, "description": "the claims the contradiction affects"},
+        "consequence": {
+            **STRING,
+            "description": "what would change in the audit depending on which side holds",
+        },
+    }
+)
 QUALIFY_SCHEMA = _object(
     {
         "verdict": _choice("qualified", "refine"),
         "notes": STRING,
         "unclearIntent": {
-            **_array(_object({"question": STRING, "claimIds": STRINGS})),
-            "description": "intent questions the claims leave open, each with the claim IDs it affects",
+            **_array(UNCLEAR_SCHEMA),
+            "description": "intent questions the claims leave open",
+        },
+        "disagreements": {
+            **_array(DISAGREEMENT_SCHEMA),
+            "description": "documentation, tests, code or earlier decisions that contradict each other",
         },
     }
+)
+HIT_SCHEMA = _object(
+    {
+        "claimId": STRING,
+        "kind": {
+            **_choice("weakness", "overconstraint"),
+            "description": "weakness: an outcome the claim should forbid but allows; overconstraint: a valid alternative the claim excludes",
+        },
+        "outcome": {
+            **STRING,
+            "description": "the outcome as an explicit starting condition, action and result",
+        },
+        "question": STRING,
+        "consequence": {
+            **STRING,
+            "description": "what would change in the audit depending on the answer",
+        },
+    }
+)
+CHALLENGE_SCHEMA = _object(
+    {"hits": {**_array(HIT_SCHEMA), "description": "empty when no claim fails"}}
 )
 INFER_SCHEMA = _object({"intent": STRING, "assumptions": STRINGS, "evidence": STRINGS})
 JUDGE_SCHEMA = _object({"verdict": _choice("supported", "insufficient"), "notes": STRING})
@@ -234,12 +299,40 @@ class DraftOut(Wire):
 class Unclear(Wire):
     question: str
     claim_ids: list[str] = []
+    consequence: str = Field(min_length=1)
+    material: bool
+    example: str | None = None
+
+
+class Citation(Wire):
+    path: str
+    lines: list[int] | None = None
+
+
+class Disagreement(Wire):
+    statement: str
+    sources: list[Citation] = []
+    claim_ids: list[str] = []
+    consequence: str = Field(min_length=1)
 
 
 class QualifyOut(Wire):
     verdict: Literal["qualified", "refine"]
     notes: str = ""
     unclear_intent: list[Unclear] = []
+    disagreements: list[Disagreement] = []
+
+
+class Hit(Wire):
+    claim_id: str
+    kind: Literal["weakness", "overconstraint"]
+    outcome: str = Field(min_length=1)
+    question: str
+    consequence: str = Field(min_length=1)
+
+
+class ChallengeOut(Wire):
+    hits: list[Hit] = []
 
 
 class InferOut(Wire):
@@ -510,12 +603,36 @@ def draft_cas(ctx: Context) -> Status | Hold:
             "The specification has no claims, so it cannot be qualified",
             HoldAction.EDIT_SPECIFICATION,
         )
+    hits = _challenge(ctx, content, sources) if qualified.verdict == "qualified" else []
     held = list(content.held)
     open_questions = {item.question for item in held}
     claim_ids = {claim.id for claim in content.claims}
+    pending = [
+        _Pending(
+            kind=HeldKind(hit.kind),
+            question=hit.question,
+            consequence=hit.consequence,
+            material=True,
+            claim_ids=[hit.claim_id],
+            example=hit.outcome,
+        )
+        for hit in hits
+    ] + [
+        _Pending(
+            kind=HeldKind.QUESTION,
+            question=item.question,
+            consequence=item.consequence,
+            material=item.material,
+            claim_ids=item.claim_ids,
+            example=(item.example or "").strip() or None,
+        )
+        for item in qualified.unclear_intent
+    ]
+    citable = pinned.citable()
     supported: list[str] = []
+    dropped: list[str] = []
     asked = 0
-    for item in qualified.unclear_intent:
+    for item in pending:
         question = item.question.strip()
         if not question or question in open_questions:
             continue
@@ -523,7 +640,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
             break
         asked += 1
         open_questions.add(question)
-        affected = [cid for cid in dict.fromkeys(item.claim_ids) if cid in claim_ids]
+        affected = _affected(claim_ids, item.claim_ids)
         ids = ids_of(content.assumptions)
         claims = [claim_wire(claim, ids) for claim in content.claims if claim.id in affected]
         inferred = ctx.ask(
@@ -547,22 +664,46 @@ def draft_cas(ctx: Context) -> Status | Hold:
             sources=sources,
             parse=JudgeOut.model_validate,
         )
+        held_item = HeldIntent(
+            kind=item.kind,
+            question=question,
+            consequence=item.consequence,
+            material=item.material,
+            example=item.example,
+            affected_claim_ids=affected,
+        )
         if judged.verdict == "supported":
             assumed = "; ".join(inferred.assumptions) or "none"
             supported.append(
                 f"Supported intent for {', '.join(affected) or 'the CAS'}: {question} "
                 f"Intent: {inferred.intent}. Assumptions: {assumed}."
             )
-            held.append(
-                HeldIntent(
-                    question=question,
-                    affected_claim_ids=affected,
-                    resolution=inferred.intent,
-                    assumptions=inferred.assumptions,
-                )
+            held_item = held_item.model_copy(
+                update={"resolution": inferred.intent, "assumptions": inferred.assumptions}
             )
-        else:
-            held.append(HeldIntent(question=question, affected_claim_ids=affected))
+        held.append(held_item)
+    for row in qualified.disagreements:
+        statement = row.statement.strip()
+        if not statement or statement in open_questions:
+            continue
+        open_questions.add(statement)
+        cited = _citable_sources(row.sources, citable)
+        if len(cited) < 2:
+            dropped.append(
+                "A disagreement was dropped: fewer than two of its sources can be cited. "
+                f"{statement}"
+            )
+            continue
+        held.append(
+            HeldIntent(
+                kind=HeldKind.DISAGREEMENT,
+                question=statement,
+                consequence=row.consequence,
+                material=True,
+                affected_claim_ids=_affected(claim_ids, row.claim_ids),
+                sources=cited,
+            )
+        )
     shaped = Content(
         claims=content.claims,
         coverage=content.coverage,
@@ -572,16 +713,78 @@ def draft_cas(ctx: Context) -> Status | Hold:
     )
     if qualified.verdict == "refine" or supported:
         reasons = [qualified.notes.strip()] if qualified.verdict == "refine" else []
-        notes = "\n".join([*reasons, *supported]) or REFINE_FALLBACK
+        notes = "\n".join([*reasons, *supported, *dropped]) or REFINE_FALLBACK
         _set_cas(ctx, shaped, version=version, qualification=Qualification(notes=notes))
         return Status.DRAFTING_CAS
     _set_cas(
         ctx,
         shaped,
         version=version,
-        qualification=Qualification(status=QualStatus.QUALIFIED, notes=qualified.notes),
+        qualification=Qualification(
+            status=QualStatus.QUALIFIED, notes="\n".join([qualified.notes, *dropped]).strip()
+        ),
     )
     return Status.AWAITING_CAS_APPROVAL
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """A question about intent that the round infers and judges: an unclear intent the qualifier raised, or a hit of
+    challenge. It becomes a held item, resolved when the judgment supports it."""
+
+    kind: HeldKind
+    question: str
+    consequence: str
+    material: bool
+    claim_ids: list[str]
+    example: str | None = None
+
+
+def _affected(claim_ids: set[str], named: list[str]) -> list[str]:
+    """The named claims that exist in the CAS, once each, in the order named."""
+    return [cid for cid in dict.fromkeys(named) if cid in claim_ids]
+
+
+def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
+    """The disagreement's sources the specification can cite at this revision: each in scope, readable, with its lines."""
+    places: list[Place] = []
+    for row in rows:
+        try:
+            place = Place.model_validate({"path": row.path, "lines": row.lines})
+        except ValidationError:
+            continue
+        if source_problem(place, citable) is None:
+            places.append(place)
+    return places
+
+
+def _challenge(ctx: Context, content: Content, sources: list[Source]) -> list[Hit]:
+    """The Discriminator's challenges of the behavioural claims that no held weakness or overconstraint already names."""
+    named = {
+        cid
+        for item in content.held
+        if item.kind in (HeldKind.WEAKNESS, HeldKind.OVERCONSTRAINT)
+        for cid in item.affected_claim_ids
+    }
+    claims = [
+        claim for claim in content.claims if claim.kind in BEHAVIOURAL and claim.id not in named
+    ]
+    if not claims:
+        return []
+    ids = ids_of(content.assumptions)
+    answer = ctx.ask(
+        "discriminator",
+        "cas.challenge",
+        artifact={
+            "claims": [claim_wire(claim, ids) for claim in claims],
+            "assumptions": assumptions_wire(content),
+        },
+        schema=CHALLENGE_SCHEMA,
+        sources=sources,
+        parse=ChallengeOut.model_validate,
+    )
+    challenged = {claim.id for claim in claims}
+    return [hit for hit in answer.hits if hit.claim_id in challenged]
 
 
 def _generate(
@@ -637,6 +840,19 @@ def _generate(
     return Content(
         claims=claims, coverage=coverage, held=kept, merges=merges, assumptions=assumptions
     ), (problems + more + extra + lost)
+
+
+def _assumption_texts(content: Content) -> list[dict[str, str]]:
+    """The CAS assumptions a FAS round reads its claims' assumption IDs against."""
+    return [
+        {
+            "id": row.id,
+            "text": row.text,
+            "scope": row.scope,
+            "invalidatedWhen": row.invalidated_when,
+        }
+        for row in content.assumptions
+    ]
 
 
 def _cited(ctx: Context, claims: list[Claim]) -> list[Source]:
@@ -835,6 +1051,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     previous = [ctx.get(d, Obligation) for d in fas.obligations] if fas is not None else []
     artifact = {
         "claims": claims_wire(content),
+        "assumptions": _assumption_texts(content),
         "previous": [_obligation_wire(obligation) for obligation in previous],
     }
     refining = (
@@ -901,6 +1118,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
         artifact={
             "obligations": [_obligation_wire(obligation) for obligation in records],
             "claims": [claim_wire(claim, ids_of(content.assumptions)) for claim in cited_claims],
+            "assumptions": _assumption_texts(content),
         },
         schema=FAS_QUALIFY_SCHEMA,
         sources=_cited(ctx, cited_claims),

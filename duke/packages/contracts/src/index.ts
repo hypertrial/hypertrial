@@ -136,6 +136,19 @@ const casAssumptionSchema = z.object({
   invalidatedWhen: z.string().min(1),
   dependsOn: z.array(z.string()),
 }).strict();
+// A held item in the order a person reads them; index is its stored position, which resolve_held names.
+const casHeldSchema = z.object({
+  index: z.number().int().nonnegative(),
+  kind: z.enum(['question', 'weakness', 'overconstraint', 'disagreement']),
+  question: z.string().min(1),
+  consequence: z.string().min(1),
+  material: z.boolean(),
+  example: z.string().min(1).nullable(),
+  affectedClaimIds: z.array(z.string()),
+  resolution: z.string().min(1).nullable(),
+  assumptions: z.array(z.string()),
+  sources: z.array(z.object({ path: z.string().min(1), lines: z.array(z.number().int().positive()).length(2).nullable() }).strict()),
+}).strict();
 const casViewSchema = z.object({
   digest: sha256Schema,
   version: z.number().int().positive(),
@@ -145,7 +158,7 @@ const casViewSchema = z.object({
   claims: z.array(casClaimSchema),
   assumptions: z.array(casAssumptionSchema),
   coverage: z.record(z.string(), z.object({ status: z.enum(['mapped', 'unresolved', 'out_of_scope']), claimIds: z.array(z.string()) }).strict()),
-  held: z.array(z.object({ question: z.string().min(1), affectedClaimIds: z.array(z.string()), resolution: z.string().min(1).nullable(), assumptions: z.array(z.string()) }).strict()),
+  held: z.array(casHeldSchema),
   merges: z.record(z.string(), z.array(z.string())),
 }).strict();
 const scopeWireSchema = z.object({ paths: z.array(z.string().min(1)), note: z.string() }).strict();
@@ -154,6 +167,7 @@ const casDecisionSummarySchema = z.object({
   digest: sha256Schema,
   claims: z.number().int().nonnegative(),
   heldItems: z.number().int().nonnegative(),
+  materialHeldItems: z.number().int().nonnegative(),
   coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
   revision: commitIdSchema,
   scope: scopeWireSchema,

@@ -3,7 +3,7 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from '@tansta
 import type { ReviewProgress, Settings, Snapshot } from '@hypertrial/contracts';
 import { PanelLeft, X } from 'lucide-react';
 import { getReviewProgress, getSourceExcerpt, patch, updateReviewProgress, type ReviewKind, type ReviewUpdate } from './api';
-import { exampleLabels, type Assumption, type Example } from './audit-model';
+import { exampleLabels, heldKindLabels, sourceLabel, type Assumption, type Example, type HeldItem } from './audit-model';
 import { ErrorNotice } from './ui';
 
 interface Workspace {
@@ -256,6 +256,19 @@ export function ExampleList({ examples }: { examples: Example[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+// A held item's facts: its kind, its question, what the answer would change, an example, the claims it affects and its sources.
+export function HeldFacts({ item }: { item: HeldItem }) {
+  return (
+    <>
+      <span className="kind">{heldKindLabels[item.kind]}</span>
+      <p>{item.question}</p>
+      <p className="claim-meta">Consequence: {item.consequence}</p>
+      {item.example && <p className="claim-meta">Example: {item.example}</p>}
+      <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>
+      {item.sources.length > 0 && <p className="claim-meta">Sources: {item.sources.map((source, index) => <span key={index}>{index > 0 && ', '}{sourceLabel(source)}</span>)}</p>}
+    </>
   );
 }
 // The assumptions of a version: each with the reason it is reasonable, where it applies and what would invalidate it.

@@ -22,7 +22,8 @@ describe('claim review comparison', () => {
     expect(claimChanged({ ...claim, id: 'c2' }, cas)).toBe(true);
   });
   it('prioritizes open intent, unknowns, inferences and changes', () => {
-    const held = { ...cas, held: [{ question: 'Why?', affectedClaimIds: ['c1'], resolution: null, assumptions: [] }] };
+    const open = { index: 0, kind: 'question', question: 'Why?', consequence: 'The order changes.', material: true, example: null, affectedClaimIds: ['c1'], resolution: null, assumptions: [], sources: [] };
+    const held = { ...cas, held: [open] } as unknown as CasView;
     expect(claimPriority(claim, held)).toBe(0);
     expect(claimPriority({ ...claim, kind: 'unknown' }, cas)).toBe(1);
     expect(claimPriority({ ...claim, kind: 'inference' }, cas)).toBe(2);

@@ -54,7 +54,8 @@ export default function DecisionDialog({ kind, audit, digest, close, refused }: 
           <div><dt>Version</dt><dd>{cas.version}</dd></div>
           <div><dt>Version Fingerprint</dt><dd className="fingerprint"><code>{cas.digest}</code></dd></div>
           <div><dt>Claims</dt><dd>{cas.claims}</dd></div>
-          <div><dt>Held Items</dt><dd>{cas.heldItems}</dd></div>
+          <div><dt>Unresolved Held Items</dt><dd>{cas.heldItems}</dd></div>
+          <div><dt>Unresolved Material Items</dt><dd>{cas.materialHeldItems}</dd></div>
           <div><dt>Coverage</dt><dd>{cas.coverage.mapped} mapped · {cas.coverage.unresolved} unresolved · {cas.coverage.outOfScope} out of scope</dd></div>
         </>}
         {review && <>

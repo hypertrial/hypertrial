@@ -81,7 +81,23 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "its starting condition and result against the sources. Answer refine only when there is one, and list each blocking defect in notes on its own "
         "line, naming the claim IDs it concerns and the fix. Do not raise wording, style or depth points. List an unclear "
         "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "
-        "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions.",
+        "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions. "
+        "For each, say what would change in the audit depending on the answer (consequence), whether that answer changes "
+        "what behaviour the audit accepts or forbids (material), and a concrete example when one helps. List a "
+        "disagreement only when two places in the documentation, tests, code or earlier decisions contradict each other "
+        "about the behaviour: as its statement, the sources that each state one side (at least two, each with its path "
+        "and line range), the claim IDs it affects and its consequence. A disagreement is never a blocking defect, so it "
+        "never makes the verdict refine, and you do not settle it.",
+    ),
+    "cas.challenge": (
+        "discriminator",
+        "Challenge each behavioural claim given, in two ways. A weakness is a plausible outcome that the claim should "
+        "forbid, which its own text and examples nevertheless allow. An overconstraint is a valid alternative behaviour "
+        "that the claim's own text and examples exclude. Make at most one challenge of each kind per claim, and report a "
+        "hit only when the claim's own text and examples really allow or exclude that outcome: judge the claim as written, "
+        "not the outcome you would prefer. Each hit gives the claim ID, its kind, the outcome as an explicit starting "
+        "condition, action and result, the question a person must answer, and what would change in the audit depending on "
+        "the answer. No hit is the normal answer: return an empty list when no claim fails this way.",
     ),
     "intent.infer": (
         "generator",
@@ -108,7 +124,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "target or a tool configuration does, what a test suite checks, what a source file contains or imports) gets no "
         "obligation, and neither does a grouping, documentation, process, licence or packaging claim: record each as an "
         "unattached entry whose reason says what a check cannot reach. A claim over every sequence "
-        "of operations is split into its base case and its inductive step, each an obligation.",
+        "of operations is split into its base case and its inductive step, each an obligation. Claims name their "
+        "assumptions by ID, and the artifact's assumptions give each one's text, scope and invalidatedWhen, so read a "
+        "claim's premises from them.",
     ),
     "fas.refine": (
         "generator",
@@ -126,7 +144,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "ID, and name the fix. Scope limits already stated in an obligation's assumptions are not defects, and wording or "
         "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
         "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
-        "badly built check is a refine, never a cas_deficiency. Otherwise answer qualified.",
+        "badly built check is a refine, never a cas_deficiency. Claims name their assumptions by ID, and the artifact's "
+        "assumptions give each one's text, scope and invalidatedWhen, so read a claim's premises from them. Otherwise "
+        "answer qualified.",
     ),
     "cas.amend": (
         "generator",

@@ -1,6 +1,7 @@
 """A supported intent is kept on the CAS with its resolution and assumptions, and a question already answered is not
 inferred again when the qualifier raises it in a later round."""
 
+from helpers import NO_HITS
 from test_scl_intent import DRAFT, INTENT, QUESTION, UNCLEAR, material, new_audit, run, tasks
 
 from hypertrial.audit.agents import FakeBackend
@@ -16,6 +17,7 @@ def test_a_supported_intent_is_judged_with_its_assumptions_and_kept_resolved_on_
         {
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
@@ -42,10 +44,19 @@ def test_a_supported_intent_is_judged_with_its_assumptions_and_kept_resolved_on_
 def test_a_round_infers_at_most_two_new_questions_however_many_the_qualifier_raises(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    questions = [{"question": f"Question {n}?", "claimIds": ["c1"]} for n in range(4)]
+    questions = [
+        {
+            "question": f"Question {n}?",
+            "claimIds": ["c1"],
+            "consequence": "It changes c1.",
+            "material": False,
+        }
+        for n in range(4)
+    ]
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
             "cas.qualify": {"verdict": "qualified", "unclearIntent": questions},
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -66,6 +77,7 @@ def test_the_qualifier_is_shown_the_open_questions_so_it_does_not_ask_them_again
         {
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
                     "verdict": "refine",

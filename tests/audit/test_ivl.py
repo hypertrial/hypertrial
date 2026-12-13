@@ -13,7 +13,7 @@ from builders import audit as make_audit
 from builders import check as make_check
 from builders import fas as make_fas
 from builders import run as make_run
-from helpers import CLAIM_EXAMPLES, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
@@ -148,7 +148,13 @@ FAS = {
     ]
 }
 QUALIFIED = {"verdict": "qualified"}
-SCL = {"cas.draft": DRAFT, "cas.qualify": QUALIFIED, "fas.derive": FAS, "fas.qualify": QUALIFIED}
+SCL = {
+    "cas.draft": DRAFT,
+    "cas.challenge": NO_HITS,
+    "cas.qualify": QUALIFIED,
+    "fas.derive": FAS,
+    "fas.qualify": QUALIFIED,
+}
 
 
 def _step(sid, op, outcome, obligations, **fields):
@@ -1509,9 +1515,17 @@ def test_a_held_intent_on_a_claim_reaches_the_report_as_a_gap_named_by_the_claim
     backend = Answering(
         script(
             **{
+                "cas.challenge": NO_HITS,
                 "cas.qualify": {
                     "verdict": "qualified",
-                    "unclearIntent": [{"question": HELD_QUESTION, "claimIds": ["c1"]}],
+                    "unclearIntent": [
+                        {
+                            "question": HELD_QUESTION,
+                            "claimIds": ["c1"],
+                            "consequence": "Restarts would reorder the queue.",
+                            "material": True,
+                        }
+                    ],
                 },
                 "intent.infer": {
                     "intent": "Arrival order survives a restart.",
@@ -2277,6 +2291,7 @@ def test_a_rerun_that_errors_again_gaps_the_obligation_in_the_rerun_round(repo, 
 EXPECTED_CALLS = [
     "cas.draft",
     "cas.qualify",
+    "cas.challenge",
     "fas.derive",
     "fas.qualify",
     "checks.propose",

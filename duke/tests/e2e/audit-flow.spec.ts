@@ -5,6 +5,11 @@ import { project } from '../fixtures/ui';
 const auditPath = `/projects/${project.id}/audits/${auditId}`;
 const digest = (char: string) => char.repeat(64);
 const editedNotice = 'The specification changed. Check it again before approving.';
+// A held item as Hypertrial sends it: its stored index, its kind and what the answer would change.
+const heldItem = (overrides: Record<string, unknown>) => ({
+  index: 0, kind: 'question', consequence: 'Arrival order would change.', material: true, example: null,
+  affectedClaimIds: ['c1'], resolution: null, assumptions: [], sources: [], ...overrides,
+});
 
 // An audit whose report is ready for review, with its records served from the fake.
 function reportDetail(overrides: Record<string, unknown> = {}) {
@@ -101,7 +106,7 @@ test('a budget hold says what it needs, shows the engine reason beneath, and the
 
 test('a held intent item is listed at the specification and resolved with an answer', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [{ question: 'Is arrival order intended?', affectedClaimIds: ['c1'], resolution: null, assumptions: [] }] }));
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [heldItem({ question: 'Is arrival order intended?' })] }));
   await fake.install();
   await page.goto(auditPath);
   await expect(page.getByRole('heading', { name: 'Held Items', exact: true })).toBeVisible();
@@ -117,9 +122,37 @@ test('a held intent item is listed at the specification and resolved with an ans
   });
 });
 
+test('held items are listed in the order Hypertrial ranks them, with their kind and consequence, and resolving the second sends its stored index', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  // Ranked first: a weakness with a concrete example, stored at index 1. Second: a question stored at index 0.
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [
+    heldItem({ index: 1, kind: 'weakness', question: 'Does a full queue drop its oldest entry?', consequence: 'Full queues would drop entries.', example: 'A full queue of A and B drops A.' }),
+    heldItem({ index: 0, kind: 'question', question: 'Is arrival order intended?', consequence: 'Arrival order would change.', material: false }),
+  ] }));
+  await fake.install();
+  await page.goto(auditPath);
+  const items = page.locator('.held-item');
+  await expect(items).toHaveCount(2);
+  await expect(items.nth(0)).toContainText('Too Loose');
+  await expect(items.nth(0)).toContainText('Does a full queue drop its oldest entry?');
+  await expect(items.nth(0)).toContainText('Consequence: Full queues would drop entries.');
+  await expect(items.nth(0)).toContainText('Example: A full queue of A and B drops A.');
+  await expect(items.nth(1)).toContainText('Question');
+  await expect(items.nth(1)).toContainText('Consequence: Arrival order would change.');
+  await page.getByRole('button', { name: 'Resolve Held Item 2', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Resolve Held Item', exact: true });
+  await expect(dialog).toContainText('Is arrival order intended?');
+  await dialog.getByLabel('Resolution').fill('Arrival order is intended.');
+  await dialog.getByRole('button', { name: 'Save Resolution', exact: true }).click();
+  await expect(page.getByText(editedNotice, { exact: true })).toBeVisible();
+  expect(fake.requests.find(request => request.path === `/audits/${auditId}/cas/edits`)?.body).toEqual({
+    baseDigest: digest('1'), edits: [{ op: 'resolve_held', index: 0, resolution: 'Arrival order is intended.' }],
+  });
+});
+
 test('a resolved held item offers no Resolve action', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [{ question: 'Is arrival order intended?', affectedClaimIds: ['c1'], resolution: 'Yes.', assumptions: ['the queue is in memory only'] }] }));
+  fake.seed(detail({ status: 'awaiting_cas_approval' }), casView({ held: [heldItem({ question: 'Is arrival order intended?', resolution: 'Yes.', assumptions: ['the queue is in memory only'] })] }));
   await fake.install();
   await page.goto(auditPath);
   await expect(page.getByText('Resolved: Yes.')).toBeVisible();

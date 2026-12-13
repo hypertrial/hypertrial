@@ -28,7 +28,8 @@ The inventory lists every tracked file at the pinned commit, classified as code,
 | Node | Role | Outcome edges |
 |---|---|---|
 | Draft / Refine Minimal Hierarchical CAS | Generator | → Qualify CAS |
-| Qualify CAS: check scope coverage and gaps | Discriminator | → CAS Qualified Within Scope?; `Unclear intent` → Infer Intent |
+| Qualify CAS: check scope coverage and gaps | Discriminator | → CAS Qualified Within Scope?; `Unclear intent` → Infer Intent; `Disagreement` → Held, unjudged |
+| Challenge Behavioural Claims (only when qualified) | Discriminator | `Weakness` or `Overconstraint` hit → Infer Intent; `No hit` → CAS Qualified Within Scope? |
 | CAS Qualified Within Scope? | engine | `Refine CAS` → Draft; `Yes` → Approve CAS in Duke? |
 | Infer Intent: gather evidence, record assumptions | Generator | → Intent Supported? |
 | Intent Supported? | Discriminator | `Supported; refine CAS` → Draft; `Insufficient evidence` → Held |
@@ -48,7 +49,9 @@ CAS rules:
 - When claims are merged, the mapping of every prior obligation, assumption and known counterexample to the merged claims is kept.
 - The coverage map marks every in-scope inventory item as mapped (to claim IDs), unresolved, or out of scope. Specification coverage and verification coverage are tracked separately.
 - A hand edit or a chat-proposed edit creates a new CAS version, which must be qualified again before it can be approved.
-- Held intent items are shown at CAS review. The human may resolve one by editing a claim, or approve with them left as recorded gaps.
+- Held items are shown at CAS review, ranked: unresolved before resolved, material before not, then by the number of claims each touches (counting the claims that depend on them). Each has a kind (question, weakness, overconstraint or disagreement), its consequence, an example when one helps, the claims it affects and, for a disagreement, its sources. A person resolves each one by editing a claim, or approve with them left as recorded gaps. The approval summary states how many are unresolved and how many of those are material; they do not block approval.
+- A qualified CAS is challenged once more. Each behavioural claim is tested for a weakness (an outcome it should forbid that its text and examples allow) and for an overconstraint (a valid alternative its text and examples exclude). A hit goes through the same inference and judgment as an unclear intent: a supported one sends the draft back for refinement, and an unsupported one is held as material. A claim named by a held weakness or overconstraint is not challenged again, and a round infers at most two questions, hits first.
+- A disagreement between documentation, tests, code or earlier decisions is held with its sources, which must be at least two that the specification can cite. It is not inferred or judged, and a person resolves it. A disagreement with fewer citable sources is dropped with a note.
 - An implementation defect alone cannot justify a CAS amendment. An amendment whose changed or added claim cites only code is refused before judgment, since code alone cannot change approved intent. The current CAS stays in force until the amended version is approved. Affected FAS obligations are rederived and requalified before verification resumes.
 
 FAS rules: obligations are atomic, independently assessable, versioned, linked to CAS claim IDs, and carry their assumptions, an evidence standard (behavioral or proof) and a cornerstone flag (reusable invariants, or claims other conclusions depend on).

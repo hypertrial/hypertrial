@@ -4,12 +4,15 @@ with content, and the rules on the ID rows refuse a version that does not hold t
 import pytest
 from builders import check, finding
 from builders import run as record_run
+from helpers import NO_HITS
 from test_scl_fas import (
     AMEND_JUDGE_READY,
     DRAFT,
+    FAS,
     QUALIFIED,
     approve,
     deficient_run,
+    material,
     new_audit,
     run,
 )
@@ -80,12 +83,39 @@ def verified_chain(store, obligation_digest):
     return [check_digest, run_digest, finding_digest]
 
 
+def test_the_fas_derivation_is_shown_the_text_of_the_assumptions_its_claims_name(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    run(
+        store,
+        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+    )
+    approve(store, store.head().cas)
+    backend = FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED})
+
+    run(store, backend)
+
+    derive = next(call for call in backend.calls if call.task == "fas.derive")
+    [assumption] = material(derive.prompt)["artifact"]["assumptions"]
+    assert assumption == {
+        "id": "a1",
+        "text": A_TEXT,
+        "scope": ASSUMPTION_A["scope"],
+        "invalidatedWhen": ASSUMPTION_A["invalidatedWhen"],
+    }
+
+
 def test_changing_an_assumption_after_verification_marks_its_dependents_stale(
     repo_with_doc, tmp_path
 ):
     root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
-    run(store, FakeBackend({"cas.draft": DRAFT_A, "cas.qualify": QUALIFIED}))
+    run(
+        store,
+        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+    )
     approve(store, store.head().cas)
     approved_cas = store.head().approved_cas
     before = claim_digests(store, approved_cas)
@@ -115,7 +145,10 @@ def test_changing_an_assumption_another_rests_on_changes_the_claim_and_its_depen
 ):
     root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision)
-    run(store, FakeBackend({"cas.draft": DRAFT_AB, "cas.qualify": QUALIFIED}))
+    run(
+        store,
+        FakeBackend({"cas.draft": DRAFT_AB, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+    )
     approve(store, store.head().cas)
     approved_cas = store.head().approved_cas
     before = claim_digests(store, approved_cas)
