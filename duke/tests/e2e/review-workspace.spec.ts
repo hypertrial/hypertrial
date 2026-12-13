@@ -243,6 +243,38 @@ test('a chat citation to an older claim with identical text opens the exact link
   await expect(page).toHaveURL(path);
 });
 
+test('a replay shows whether a recorded run still holds, which steps differ, and what is missing', async ({ page }) => {
+  const { fake } = await reviewFixture(page, true);
+  const records = reportRecords();
+  const check = records.get('c'.repeat(64))!;
+  const recorded = records.get('d'.repeat(64))!;
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Show Evidence' }).first().click();
+  const replay = page.getByRole('button', { name: 'Replay Run dddddddddd' }).first();
+
+  fake.replay = { recorded, check, replayed: recorded, differences: [], missing: null };
+  await replay.click();
+  await expect(page.getByText('Replay matched the recorded run.')).toBeVisible();
+  await expect(page.getByText('Differs', { exact: true })).toHaveCount(0);
+
+  const changed = structuredClone(recorded);
+  changed.observations[1].observed = { kind: 'returns', value: 'a' };
+  changed.observations[1].matched = true;
+  fake.replay = { recorded, check, replayed: changed, differences: [{ step: 's2', observation: 'e2', recorded: recorded.observations[1], replayed: changed.observations[1] }], missing: null };
+  await replay.click();
+  await expect(page.getByText('Replay differs from the recorded run in 1 place(s).')).toBeVisible();
+  await expect(page.locator('.rw-trace li').nth(1).getByText('Differs', { exact: true })).toBeVisible();
+  await expect(page.locator('.rw-trace li').nth(0).getByText('Differs', { exact: true })).toHaveCount(0);
+  await expect(page.locator('.rw-trace li').nth(1).getByText('Replayed')).toBeVisible();
+
+  const gap = 'The runner cannot replay this check: The runner VM is not running';
+  fake.replay = { recorded, check, replayed: null, differences: [], missing: gap };
+  await replay.click();
+  await expect(page.getByText(gap)).toBeVisible();
+  await expect(page.getByText('Recorded Trace')).toBeVisible();
+  await expect(replay).toBeEnabled();
+});
+
 test('the highlighted mismatch belongs to the selected obligation in a shared trace', async ({ page }) => {
   await reviewFixture(page, true);
   const records = reportRecords();

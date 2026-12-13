@@ -472,6 +472,28 @@ describe('audit routes', () => {
     } finally { s.server.close(); }
   });
 
+  it('replays a linked run as a same-origin mutation with its CSRF token, validates its body, and passes Hypertrial refusals through', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, repo: project.path });
+      const replayed = { recorded: examples.reportEvidence.run, check: examples.reportEvidence.check, replayed: null, differences: [], missing: 'The replay did not finish in 0.05 seconds' };
+      s.handlers['report.replay'] = () => replayed;
+      const response = await s.send('POST', `/api/v1/audits/${auditId}/replay`, { digest, run: otherDigest });
+      expect(response.status).toBe(200);
+      expect(s.call).toHaveBeenCalledWith('report.replay', { auditId, digest, run: otherDigest });
+      expect(await response.json()).toEqual(replayed);
+      s.call.mockClear();
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/replay`, { digest, run: 'not-a-digest' })).status).toBe(400);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/replay`, { digest, run: otherDigest }, { 'x-csrf-token': 'wrong' })).status).toBe(403);
+      expect(s.call).not.toHaveBeenCalledWith('report.replay', expect.anything());
+      s.handlers['report.replay'] = () => { throw new CoreError('Another audit is already running. Wait for it to finish.', 'conflict', 'run-1', auditId); };
+      const refused = await s.send('POST', `/api/v1/audits/${auditId}/replay`, { digest, run: otherDigest });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ error: busy });
+    } finally { await s.server.close(); }
+  });
+
   it('answers a chat refused by Hypertrial as a conflict, with its plain reason', async () => {
     const s = await signIn();
     vi.spyOn(console, 'error').mockImplementation(() => {});

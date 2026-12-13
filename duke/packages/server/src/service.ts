@@ -350,6 +350,8 @@ export class DukeService {
   }
   async reportView(auditId: string, query: { digest: string; offset: number; limit: number }) { await this.registeredAudit(auditId); return this.bridge.call('report.view', { auditId, ...query }); }
   async reportEvidence(auditId: string, query: { digest: string; run: string }) { await this.registeredAudit(auditId); return this.bridge.call('report.evidence', { auditId, ...query }); }
+  // A replay stores nothing, so it changes no audit and emits no change.
+  async reportReplay(auditId: string, query: { digest: string; run: string }) { await this.registeredAudit(auditId); return this.bridge.call('report.replay', { auditId, ...query }); }
   async sourceExcerpt(auditId: string, query: { digest: string; path: string; first: number; last: number }) { await this.registeredAudit(auditId); return this.bridge.call('source.excerpt', { auditId, ...query }); }
   async casHistory(auditId: string) { await this.registeredAudit(auditId); return this.bridge.call('cas.history', { auditId }); }
   async auditProgress(auditId: string) { await this.registeredAudit(auditId); return this.bridge.call('audit.progress', { auditId }); }

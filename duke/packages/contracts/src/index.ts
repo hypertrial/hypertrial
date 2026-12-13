@@ -219,20 +219,30 @@ const traceBody = z.object({
     traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string() }),
   ])).min(1),
 }).passthrough();
-const reportEvidenceSchema = z.object({
-  run: z.object({
-    check: sha256Schema, outcome: z.enum(['passed', 'failed', 'error', 'stopped']),
-    observations: z.array(z.object({ step: z.string(), observation: z.string(), observed: outcomeSchema, matched: z.boolean() }).passthrough()),
-    unattempted: stringList, limits: stringList.optional(),
-    proof: z.object({
-      status: z.enum(['validated', 'refuted', 'unknown', 'rejected', 'incomplete']),
-      detail: z.string(), counterexample: z.string().nullable().optional(),
-    }).passthrough().nullable(),
-  }).passthrough(),
-  check: z.discriminatedUnion('kind', [
-    z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
-    z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: z.record(z.string(), z.unknown()) }).passthrough(),
-  ]),
+const observationSchema = z.object({ step: z.string(), observation: z.string(), observed: outcomeSchema, matched: z.boolean() }).passthrough();
+const proofStatusSchema = z.enum(['validated', 'refuted', 'unknown', 'rejected', 'incomplete']);
+const runSchema = z.object({
+  check: sha256Schema, outcome: z.enum(['passed', 'failed', 'error', 'stopped']),
+  observations: z.array(observationSchema),
+  unattempted: stringList, limits: stringList.optional(),
+  proof: z.object({
+    status: proofStatusSchema,
+    detail: z.string(), counterexample: z.string().nullable().optional(),
+  }).passthrough().nullable(),
+}).passthrough();
+const checkSchema = z.discriminatedUnion('kind', [
+  z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
+  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: z.record(z.string(), z.unknown()) }).passthrough(),
+]);
+const reportEvidenceSchema = z.object({ run: runSchema, check: checkSchema }).strict();
+// A step difference carries the observations; a proof difference, with no step, carries the two statuses.
+const replayDifferenceSchema = z.object({
+  step: z.string().nullable(), observation: z.string().nullable(),
+  recorded: z.union([observationSchema, proofStatusSchema, z.null()]), replayed: z.union([observationSchema, proofStatusSchema, z.null()]),
+}).strict();
+const reportReplaySchema = z.object({
+  recorded: runSchema, check: checkSchema, replayed: runSchema.nullable(),
+  differences: z.array(replayDifferenceSchema), missing: z.string().nullable(),
 }).strict();
 const sourceExcerptSchema = z.object({ revision: commitIdSchema, path: z.string().min(1), first: z.number().int().positive(), last: z.number().int().positive(), total: z.number().int().nonnegative(), text: z.string() }).strict();
 const casHistorySchema = z.object({ versions: z.array(z.object({ digest: sha256Schema, version: z.number().int().positive(), status: z.string() }).strict()), partial: z.boolean() }).strict();
@@ -245,6 +255,7 @@ export const reviewProgressQuerySchema = z.object({ kind: z.enum(['cas', 'report
 export const reviewProgressPatchSchema = z.object({ selected: z.string().min(1).max(512).nullable().optional(), item: z.string().min(1).max(512).optional(), reviewed: z.boolean().optional() }).strict().refine(v => (v.item === undefined) === (v.reviewed === undefined) && (v.selected !== undefined || v.item !== undefined), 'Provide selected and/or item with reviewed.');
 export type ReportPage = z.infer<typeof reportPageSchema>;
 export type ReportEvidence = z.infer<typeof reportEvidenceSchema>;
+export type ReportReplay = z.infer<typeof reportReplaySchema>;
 export type SourceExcerpt = z.infer<typeof sourceExcerptSchema>;
 export type CasHistory = z.infer<typeof casHistorySchema>;
 export type AuditProgress = z.infer<typeof auditProgressSchema>;
@@ -288,6 +299,7 @@ export function validateBridgeResult(method: string, value: unknown): any {
   if (method === 'decision.commit') return auditSummarySchema.parse(value);
   if (method === 'report.view') return reportPageSchema.parse(value);
   if (method === 'report.evidence') return reportEvidenceSchema.parse(value);
+  if (method === 'report.replay') return reportReplaySchema.parse(value);
   if (method === 'source.excerpt') return sourceExcerptSchema.parse(value);
   if (method === 'cas.history') return casHistorySchema.parse(value);
   if (method === 'audit.progress') return auditProgressSchema.parse(value);

@@ -118,6 +118,8 @@ export class FakeAudits {
   private issued = 0;
   // While set, a run stays in its preparation until releasePreparation(), so the page can show the step Duke is taking.
   holdPreparation = false;
+  // The answer to a replay of a run. A replay stores nothing, so the records do not change; a spec sets the answer it needs.
+  replay: Json | null = null;
   // A decision token is single use and names the digest it was prepared for.
   private readonly tokens = new Map<string, { auditId: string; kind: string; digest: string; used: boolean }>();
   constructor(private readonly page: Page) {
@@ -235,6 +237,7 @@ export class FakeAudits {
         return reply({ ...audit, cancelRequested: true });
       }
       if (action === 'budget') { audit.budget = body; return reply(audit); }
+      if (action === 'replay') return this.replay ? reply(this.replay) : reply({ error: 'Replay is unavailable.' }, 409);
       // The exported page and Finder's reveal of its file: both exist only for an audit with an export.
       if (action === 'report.html' || action === 'reveal') {
         if (!audit.report?.htmlPath) return reply({ error: 'This audit has no exported report.' }, 404);

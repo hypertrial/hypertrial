@@ -67,6 +67,12 @@ describe('shared Hypertrial bridge fixture', () => {
   it('validates the unsupported-host lean status as the lean field of system.status', () => {
     expect(() => validateBridgeResult('system.status', { ...valueOf(fixture.examples.systemStatusLean), lean: fixture.examples.leanStatusUnsupportedHost })).not.toThrow();
   });
+  it('validates a report.replay result that replays the reportEvidence example', () => {
+    const evidence = valueOf(fixture.examples.reportEvidence) as { run: unknown; check: unknown };
+    const replay = { recorded: evidence.run, check: evidence.check, replayed: evidence.run, differences: [], missing: null };
+    expect(() => validateBridgeResult('report.replay', replay)).not.toThrow();
+    expect(() => validateBridgeResult('report.replay', { ...replay, replayed: null, missing: 'The replay did not finish in 0.05 seconds' })).not.toThrow();
+  });
   it('accepts the empty result of audit.delete', () => {
     expect(validateBridgeResult('audit.delete', null)).toBeNull();
   });
