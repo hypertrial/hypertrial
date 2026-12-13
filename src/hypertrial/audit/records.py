@@ -700,8 +700,8 @@ class Proposal(Record):
     obligations: list[Digest] = Field(min_length=1)  # digests of the Obligation records asked about
     checks: list[Digest] = []  # digests of the qualified Check records this round stored
     blocked: dict[
-        str, str
-    ] = {}  # obligation ref -> the missing checker's reason, for a check this round could not run
+        str, CheckKind
+    ] = {}  # obligation ref -> the missing checker, for a check this round could not run
     notes: str = ""  # the problems the next round refines from; empty when nothing needs refining
     depends: list[Digest]
 

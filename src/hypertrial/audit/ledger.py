@@ -15,6 +15,7 @@ from ..canonical import json_bytes
 from .records import (
     Call,
     Check,
+    CheckKind,
     Finding,
     FindingState,
     Gap,
@@ -70,6 +71,8 @@ def passes(run: RunRecord, check: Check, ref: str) -> bool:
     """Whether a run passes an obligation: a validated proof of it, or a trace in which the obligation has a tagged step and
     every tagged step lies before the run's cut. A run can pass one obligation and fail another, so passing is judged per
     obligation."""
+    if run.outcome is RunOutcome.ERROR:
+        return False
     if run.proof is not None:
         return run.proof.status is ProofStatus.VALIDATED
     expected = set(expecting_steps(check, ref))
@@ -197,6 +200,15 @@ class Ledger:
             if ref not in proposal.blocked
             and not any(ref in self._refs(digest) for digest in proposal.checks)
         ]
+
+    def blocked_kind(self, obligation: str, ref: str) -> CheckKind | None:
+        """The checker kind that blocked the obligation's check in its latest round that blocked one, or None."""
+        for _, proposal in sorted(
+            self.proposals(obligation), key=lambda item: item[1].round, reverse=True
+        ):
+            if ref in proposal.blocked:
+                return CheckKind(proposal.blocked[ref])
+        return None
 
     def _refs(self, check_digest: str) -> list[str]:
         return list(self._ctx.get(check_digest, Check).obligations)

@@ -1043,6 +1043,81 @@ def test_the_round_cap_holds_for_a_missing_checker_that_blocks_an_open_obligatio
     assert audit.hold_reason == LEAN_MISSING and audit.hold_action is HoldAction.OPEN_SETTINGS
 
 
+def test_a_checker_block_carries_over_three_rounds_while_the_checker_is_missing(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner(defects={"d": DROPPED}, stops={"queue-reject": "d"}, missing=("lean",))
+    rounds = []
+
+    def propose(material):
+        rounds.append(material)
+        if len(rounds) == 1:
+            return proposal(_reject_only(), Z3, LEAN_BACKLOG)
+        if len(rounds) == 3:
+            fake.stops.pop("queue-reject")  # the trace can reach d from round three on
+        return proposal(_reject_only())  # later rounds propose only the rejection check
+
+    def revise(
+        material,
+    ):  # round two's rejection check is not qualified, so it does not count as a try
+        return {
+            "verdicts": [
+                {"id": check["id"], "verdict": "revise", "notes": "revise it"}
+                for check in material["artifact"]["checks"]
+            ],
+            "issues": [],
+        }
+
+    backend = Answering(
+        script(
+            **{"checks.propose": propose, "checks.qualify": [qualify_all(), revise, qualify_all()]}
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert len(backend.tasks("checks.propose")) == 3
+    assert any(
+        f.obligation == REJECTS and f.state is FindingState.CORROBORATED
+        for f in stored(store, Finding)
+    )
+    assert audit.status is AuditStatus.HELD
+    assert audit.hold_reason == LEAN_MISSING and audit.hold_action is HoldAction.OPEN_SETTINGS
+    assert not [gap for gap in gaps_of(store) if gap.ref == BACKLOG]
+
+
+def test_a_errored_run_passes_nothing_whatever_it_observed():
+    check = _tagged_trace({"s2": [REJECTS]}, [REJECTS])
+    run = _order_run(set()).model_copy(update={"outcome": RunOutcome.ERROR})
+    assert all(item.matched for item in run.observations)
+    assert not passes(run, check, REJECTS)
+
+
+def test_a_stopped_run_passes_an_obligation_whose_tagged_steps_precede_its_cut():
+    check = _tagged_trace({"s2": [REJECTS]}, [REJECTS])
+    run = make_run(
+        observations=[
+            {
+                "step": "s1",
+                "observation": "s1.o",
+                "expected": NONE,
+                "observed": NONE,
+                "matched": True,
+            },
+            {
+                "step": "s2",
+                "observation": "s2.o",
+                "expected": NONE,
+                "observed": NONE,
+                "matched": True,
+            },
+        ],
+        unattempted=["s3", "s4"],
+        outcome="stopped",
+    )
+    assert passes(run, check, REJECTS)
+
+
 def _order_trace():
     """Enqueue B and C (BACKLOG on s2 and s3), then enqueue D into a full queue (REJECTS on s4), expecting QueueFull."""
 
