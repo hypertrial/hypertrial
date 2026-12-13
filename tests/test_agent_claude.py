@@ -527,6 +527,7 @@ def test_error_text_is_redacted_and_cut_to_500_characters(fake_messages):
     for secret in (KEY, "abc.def", jwt, "sk-provider-secret-123"):
         assert secret not in result["error"]
     assert "[redacted]" in result["error"]
+    assert result["credential_rejected"] is True
 
 
 def test_cancel_mid_stream_closes_the_open_stream(fake_messages):

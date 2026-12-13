@@ -120,12 +120,15 @@ def test_a_missing_api_key_holds_for_the_settings_page(repo, tmp_path):
     assert audit.hold_action is HoldAction.OPEN_SETTINGS
 
 
-def test_the_claude_backend_reports_a_missing_key_as_an_open_settings_failure():
+@pytest.mark.parametrize(
+    "failure", [{"error": NO_KEY}, {"error": "invalid x-api-key", "credential_rejected": True}]
+)
+def test_the_claude_backend_reports_a_missing_or_rejected_key_as_an_open_settings_failure(failure):
     class Cap:
         spent_dollars = 0.0
 
         def run(self, system, prompt, schema, *, timeout_seconds, max_tokens):
-            return {"status": "failed", "error": NO_KEY}
+            return {"status": "failed", **failure}
 
     settled = ClaudeBackend("claude-haiku-5-5", Cap()).send(
         "generator", "cas.draft", "s", "p", {}, 60
