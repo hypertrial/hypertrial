@@ -201,7 +201,7 @@ test('a proof run shows its checked statement beside the obligation, its assumpt
   const proof = page.locator('.rw-record', { has: page.getByText('Checked Statement', { exact: true }) });
   await expect(proof.getByText('Obligation', { exact: true })).toBeVisible();
   await expect(proof.getByText('Dequeue returns the oldest entry.')).toBeVisible();
-  await expect(proof.getByText('Every dequeue returns the oldest entry of a non-empty queue.')).toBeVisible();
+  await expect(proof.getByText('Every dequeue returns the oldest entry of a non-empty queue.', { exact: true })).toBeVisible();
   await expect(proof.getByText('One consumer', { exact: true })).toBeVisible();
   await expect(proof.locator('code', { hasText: 'Queue.dequeue' })).toBeVisible();
   await expect(proof.getByText('z3 4.13.4', { exact: true })).toBeVisible();
