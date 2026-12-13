@@ -87,8 +87,13 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "it rests on, states its assumptions, and gives an evidence standard and a cornerstone flag (true for a reusable "
         "invariant or a claim other conclusions depend on). Use proof for a property of a model or of the code that a z3 or "
         "lean check can state, such as a size bound or FIFO order over the stated model; otherwise behavioral. Derive an "
-        "obligation only for a claim that states checkable behaviour. A grouping, documentation, process, licence or "
-        "packaging claim gets no obligation: record it as an unattached entry that gives the reason. A claim over every sequence "
+        "obligation only for a claim that states checkable behaviour. A check can do three things and nothing else: call "
+        "the public classes and functions of the audited package and compare what they return or raise, run a z3 script, "
+        "or check a lean proof. It cannot run a command, a make target, a build or the repository's own tests, and it "
+        "cannot read a source, configuration or documentation file. A claim that only those could settle (what a make "
+        "target or a tool configuration does, what a test suite checks, what a source file contains or imports) gets no "
+        "obligation, and neither does a grouping, documentation, process, licence or packaging claim: record each as an "
+        "unattached entry whose reason says what a check cannot reach. A claim over every sequence "
         "of operations is split into its base case and its inductive step, each an obligation.",
     ),
     "fas.refine": (
@@ -103,7 +108,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "discriminator",
         "Qualify the obligations for fidelity to the CAS claims they cite. Answer refine only for blocking defects: an "
         "obligation whose statement is false for its cited claims or sources, is broader than them, bundles claims that one "
-        "check cannot qualify, or cannot be assessed. List each blocking defect on its own line, starting with the obligation "
+        "check cannot qualify, or cannot be assessed. A claim left unattached because no check can reach it (a check only calls the package's public classes and functions, runs z3 or checks lean) is not a defect. List each blocking defect on its own line, starting with the obligation "
         "ID, and name the fix. Scope limits already stated in an obligation's assumptions are not defects, and wording or "
         "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
         "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
