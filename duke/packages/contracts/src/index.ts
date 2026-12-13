@@ -122,8 +122,8 @@ const casClaimSchema = z.object({
   parent: z.string().min(1).nullable(),
   text: z.string().min(1),
   kind: z.enum(['observation', 'inference', 'unknown']),
-  sources: z.array(z.object({ path: z.string().min(1), lines: z.array(z.number().int().positive()).length(2).nullable() }).strict()),
-  acceptance: z.array(z.string()),
+  sources: z.array(z.object({ path: z.string().min(1), lines: z.array(z.number().int().positive()).length(2).nullable(), basis: z.enum(['observation', 'inference', 'unknown']) }).strict()),
+  examples: z.array(z.object({ kind: z.enum(['accepted', 'forbidden', 'boundary']), start: z.string().min(1), action: z.string().min(1), result: z.string().min(1) }).strict()),
   dependsOn: z.array(z.string()),
   assumptions: z.array(z.string()),
 }).strict();

@@ -10,7 +10,7 @@ Duke launches the local Hypertrial interface. Start it with `make dev` from the 
 4. Review the draft report. Select an outcome to inspect limits, mismatches and linked evidence. Unreached steps and historical results are identified separately. **Replay** re-runs one recorded check on its pinned revision beside the recorded run. It stores nothing, and missing replay material is shown as a gap. Completing review publishes a frozen report. New offline HTML exports include the evidence, and previous exports keep their original format.
 5. Compare published reports from one project. Inspect scope, trace inputs and limits before interpreting a change. Manual pairings are advisory. **Prepare Re-Audit** carries forward the selected target's scope when available and starts at the current repository head. Review the form before starting.
 
-**Chat** opens one metered thread per audit. A claim link opens the claim in the current specification when the stored record matches. For older citations, expand **Full Record** to inspect the original assumptions and acceptance criteria. A proposed edit requires **Apply Changes**.
+**Chat** opens one metered thread per audit. A claim link opens the claim in the current specification when the stored record matches. For older citations, expand **Full Record** to inspect the original assumptions and examples. A proposed edit requires **Apply Changes**.
 
 Review markers and selections are local to the audit and exact artifact digest. They have no effect on approvals or evidence. Deleting an unpublished, idle audit also clears its markers.
 

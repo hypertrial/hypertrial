@@ -9,7 +9,8 @@ import { EvidenceView } from './Evidence';
 import { projectHref } from './ProjectPanel';
 import { outcomeCounts, refOf } from './report-workspace-model';
 import { ErrorNotice } from './ui';
-import { ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import { basisLabels } from './audit-model';
 import './report-workspace.css';
 
 export function useReportPages(auditId: string, digest: string | undefined) {
@@ -507,14 +508,14 @@ function Specification({
           <p>
             <code>{claim.id}</code> · {claim.text} · {claim.kind}
           </p>
-          {claim.acceptance.length > 0 && <p>Acceptance: {claim.acceptance.join('; ')}</p>}
+          {claim.examples.length > 0 && <ExampleList examples={claim.examples} />}
           {claim.assumptions.length > 0 && <p>Assumptions: {claim.assumptions.join('; ')}</p>}
           {claim.dependsOn.length > 0 && <p>Dependencies: {claim.dependsOn.join(', ')}</p>}
           {claim.sources.map((source, i) => (
             <details key={`${source.path}-${i}`}>
               <summary>
                 {source.path}
-                {source.lines && `:${source.lines.join('–')}`}
+                {source.lines && `:${source.lines.join('–')}`} <small>{basisLabels[source.basis]}</small>
               </summary>
               <SourcePreview auditId={auditId} digest={casDigest} path={source.path} lines={source.lines} />
             </details>

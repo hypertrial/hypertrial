@@ -3,6 +3,17 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
+# The examples a behavioural claim needs: one the claim requires, and one it rules out.
+CLAIM_EXAMPLES = [
+    {"kind": "accepted", "start": "queue holds A", "action": "dequeue", "result": "A is returned"},
+    {
+        "kind": "forbidden",
+        "start": "queue holds A, B",
+        "action": "dequeue",
+        "result": "B is returned",
+    },
+]
+
 
 def git(repo, *args):
     return subprocess.run(

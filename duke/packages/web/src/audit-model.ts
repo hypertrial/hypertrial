@@ -217,7 +217,12 @@ export function coverageGroups(coverage: CasView['coverage']) {
   return groups;
 }
 
+export const sourceLabel = (source: Claim['sources'][number]) => source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '');
 export const coverageLabels: Record<Coverage, string> = { mapped: 'Mapped', unresolved: 'Unresolved', out_of_scope: 'Out of Scope' };
+export type Basis = Claim['sources'][number]['basis'];
+export type Example = Claim['examples'][number];
+export const basisLabels: Record<Basis, string> = { observation: 'Observation', inference: 'Inference', unknown: 'Unknown' };
+export const exampleLabels: Record<Example['kind'], string> = { accepted: 'Accepted', forbidden: 'Forbidden', boundary: 'Boundary' };
 
 // A new claim ID: one more than the highest cN already in use, so IDs stay unique across edits.
 export function nextClaimId(claims: Claim[]): string {

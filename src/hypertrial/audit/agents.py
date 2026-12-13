@@ -33,8 +33,16 @@ RULES = (
     "claims. Claims state what the in-scope code and tests do and what the documents require. A file that only "
     "configures, locks or describes the build, its dependencies or the repository is mapped in coverage to the claim "
     "that depends on it; it needs a claim of its own only when it states a requirement. Every claim cites sources (path "
-    "and line range) and is labelled observation, inference or unknown. Cite the line numbers shown beside each source "
-    "line. Do not treat current behaviour as intended behaviour without evidence of intent. Cover every item in the scope "
+    "and line range) and labels its claim kind observation, inference or unknown. Each source also has a basis: "
+    "observation when the source states or shows the behaviour directly, inference when the claim is concluded from it, "
+    "unknown when you could not tell. Cite the line numbers shown beside each source line. Do not treat current behaviour "
+    "as intended behaviour without evidence of intent. A claim of kind observation or inference states behaviour and "
+    "gives examples: at least one accepted example and one forbidden example, and boundary examples where an edge case "
+    "matters. An accepted example is a starting condition, an action and the result the claim requires; a forbidden "
+    "example is a starting condition, an action and the result the claim rules out; a boundary example sits at the edge "
+    "of the claim. Give each example an explicit starting condition and an explicit result, such as start 'queue holds "
+    "A, B, C', action 'enqueue D', result 'QueueFull, contents unchanged', never a restatement of the claim. A claim of "
+    "kind unknown needs no examples. Cover every item in the scope "
     "list: map each item to the claim IDs that concern it; an item no claim concerns is unresolved."
 )
 # Each task's role and instruction. A Discriminator's tasks judge an artifact from its sources alone.
@@ -56,15 +64,16 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Refine the previous CAS version to fix the blocking defects in the notes, and nothing else. Each note names a "
         "defect the Discriminator or the checks found: correct the claim it names, or map the item it names. Add a claim "
         "only when a note says an in-scope item or behaviour has no claim, never to restate a fix. Leave every other claim "
-        "as it is, with the same id, text, kind, sources, parent, dependsOn and assumptions. A supported intent is an "
+        "as it is, with the same id, text, kind, sources, examples, parent, dependsOn and assumptions. A supported intent is an "
         "assumption the affected claims must state. " + RULES,
     ),
     "cas.qualify": (
         "discriminator",
         "Qualify this CAS against the sources. It is qualified when it has no blocking defect. A blocking defect is an "
         "in-scope item that no claim concerns, a cited line range that does not support its claim, an observation the "
-        "sources do not show, an unknown label on a claim that the cited sources settle, or a claim that states unsupported "
-        "behaviour as intended. Answer refine only when there is one, and list each blocking defect in notes on its own "
+        "sources do not show, an unknown label on a claim that the cited sources settle, a claim that states unsupported "
+        "behaviour as intended, or an example that does not agree with its claim: check each example against the claim, and "
+        "its starting condition and result against the sources. Answer refine only when there is one, and list each blocking defect in notes on its own "
         "line, naming the claim IDs it concerns and the fix. Do not raise wording, style or depth points. List an unclear "
         "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "
         "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions.",
@@ -117,7 +126,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     "cas.amend": (
         "generator",
         "Draft an amendment to the approved CAS that resolves the deficiency: the changed or added claims, and the "
-        "justification from the sources. An implementation defect alone is not a justification. "
+        "justification from the sources. An implementation defect alone is not a justification. Each changed or added "
+        "claim cites at least one document or test source: code alone cannot change approved intent. "
         + RULES,
     ),
     "cas.amendment.judge": (

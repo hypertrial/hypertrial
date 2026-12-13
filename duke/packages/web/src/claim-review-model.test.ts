@@ -9,7 +9,7 @@ const claim: Claim = {
   text: 'Original',
   kind: 'observation',
   sources: [],
-  acceptance: [],
+  examples: [],
   dependsOn: [],
   assumptions: [],
 };

@@ -3,6 +3,7 @@ import { useMutation, useMutationState, useQuery, useQueryClient } from '@tansta
 import type { ReviewProgress, Settings, Snapshot } from '@hypertrial/contracts';
 import { PanelLeft, X } from 'lucide-react';
 import { getReviewProgress, getSourceExcerpt, patch, updateReviewProgress, type ReviewKind, type ReviewUpdate } from './api';
+import { exampleLabels, type Example } from './audit-model';
 import { ErrorNotice } from './ui';
 
 interface Workspace {
@@ -235,6 +236,26 @@ export function SourcePreview({ autoOpen = false, ...props }: Citation & { autoO
       </button>
       {open && <Excerpt key={JSON.stringify(props)} {...props} />}
     </div>
+  );
+}
+// A claim's examples, each as its kind, then its starting condition, action and result.
+export function ExampleList({ examples }: { examples: Example[] }) {
+  return (
+    <ul className="claim-examples">
+      {examples.map((example, index) => (
+        <li key={index}>
+          <strong>{exampleLabels[example.kind]}</strong>
+          <dl>
+            <dt>Start</dt>
+            <dd>{example.start}</dd>
+            <dt>Action</dt>
+            <dd>{example.action}</dd>
+            <dt>Result</dt>
+            <dd>{example.result}</dd>
+          </dl>
+        </li>
+      ))}
+    </ul>
   );
 }
 function Excerpt({ auditId, digest, path, lines }: Citation) {

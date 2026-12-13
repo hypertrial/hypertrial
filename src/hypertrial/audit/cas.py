@@ -13,11 +13,13 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from pydantic.alias_generators import to_camel
 
 from .records import (
+    Basis,
     CasVersion,
     Claim,
     ClaimKind,
     Coverage,
     CoverageStatus,
+    ExampleKind,
     HeldIntent,
     Qualification,
     Record,
@@ -40,6 +42,14 @@ class Wire(BaseModel):
 class SourceIn(Wire):
     path: str
     lines: list[int] | None = None  # [first, last], 1-based and inclusive
+    basis: Basis
+
+
+class ExampleIn(Wire):
+    kind: ExampleKind
+    start: str
+    action: str
+    result: str
 
 
 class ClaimIn(Wire):
@@ -48,7 +58,7 @@ class ClaimIn(Wire):
     text: str
     kind: ClaimKind
     sources: list[SourceIn] = []
-    acceptance: list[str] = []
+    examples: list[ExampleIn] = []
     depends_on: list[str] = []
     assumptions: list[str] = []
 
@@ -148,10 +158,14 @@ def claim_wire(claim: Claim) -> dict[str, Any]:
         "text": claim.text,
         "kind": claim.kind,
         "sources": [
-            {"path": source.path, "lines": list(source.lines) if source.lines else None}
+            {
+                "path": source.path,
+                "lines": list(source.lines) if source.lines else None,
+                "basis": source.basis,
+            }
             for source in claim.sources
         ],
-        "acceptance": claim.acceptance,
+        "examples": [example.model_dump() for example in claim.examples],
         "dependsOn": claim.depends_on,
         "assumptions": claim.assumptions,
     }
@@ -221,9 +235,13 @@ def reason(exc: ValueError) -> str:
     return str(exc)[:200]
 
 
+# The claim kinds that state behaviour, so each needs an accepted and a forbidden example. An unknown claim asserts none.
+BEHAVIOURAL = frozenset({ClaimKind.OBSERVATION, ClaimKind.INFERENCE})
+
+
 def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
-    """The checks on claims: each cited path is pinned, in scope and readable, its lines exist, and named claims are in
-    the version."""
+    """The checks on claims: each cited path is pinned, in scope and readable, its lines exist, named claims are in the
+    version, and a behavioural claim has an accepted and a forbidden example."""
     problems: list[str] = []
     ids = {claim.id for claim in claims}
     parents = {claim.id: claim.parent for claim in claims}
@@ -236,6 +254,11 @@ def claim_problems(claims: list[Claim], citable: Citable) -> list[str]:
                 break
             seen.add(ancestor)
             ancestor = parents[ancestor]
+        kinds = {example.kind for example in claim.examples}
+        if claim.kind in BEHAVIOURAL and not {ExampleKind.ACCEPTED, ExampleKind.FORBIDDEN} <= kinds:
+            problems.append(
+                f"claim {claim.id} states behaviour, so it needs an accepted and a forbidden example"
+            )
     for claim in claims:
         for source in claim.sources:
             if source.path not in citable.known:

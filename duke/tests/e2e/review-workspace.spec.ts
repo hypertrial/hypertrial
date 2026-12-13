@@ -19,7 +19,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
               text: 'longidentifier'.repeat(80),
               kind: 'observation',
               sources: [],
-              acceptance: [],
+              examples: [],
               dependsOn: [],
               assumptions: [],
             },
@@ -269,6 +269,25 @@ test('an edit stays bound to its original version after a background refresh', a
   expect(fake.casViews.get(auditId)?.version).toBe(2);
 });
 
+test('a reviewer changes one example of a claim, and the edit saves that example with its claim', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto(`${path}?claim=c1`);
+  await page.getByRole('button', { name: 'Edit Claim', exact: true }).click();
+  await page.getByLabel('Result').nth(1).fill('B is returned twice');
+  await page.getByRole('button', { name: 'Save Claim' }).click();
+  await expect(page.locator('.audit-version')).toHaveText('Version 2');
+  await expect(page.getByText('B is returned twice')).toBeVisible();
+  const edit = fake.requests.filter((r) => r.path.endsWith('/cas/edits')).at(-1)?.body as {
+    edits: { op: string; claim: { id: string; examples: unknown[] } }[];
+  };
+  expect(edit.edits[0].op).toBe('update_claim');
+  expect(edit.edits[0].claim.id).toBe('c1');
+  expect(edit.edits[0].claim.examples).toEqual([
+    { kind: 'accepted', start: 'Queue holds A, then B', action: 'Dequeue', result: 'A is returned' },
+    { kind: 'forbidden', start: 'Queue holds A, then B', action: 'Dequeue', result: 'B is returned twice' },
+  ]);
+});
+
 test('filtering claims and report outcomes keeps item actions on the visible selection', async ({ page }) => {
   const { fake } = await reviewFixture(page);
   await page.goto(path + '?claim=c2');
@@ -308,7 +327,7 @@ test('a chat link on a phone reveals the cited claim even when filters hide it',
 test('a chat citation to an older claim with identical text opens the exact linked record', async ({ page }) => {
   const { fake } = await reviewFixture(page);
   const old = '5'.repeat(64);
-  fake.records.set(old, { ...fake.records.get('a'.repeat(64)), acceptance: ['Original acceptance criterion'] });
+  fake.records.set(old, { ...fake.records.get('a'.repeat(64)), examples: [{ kind: 'accepted', start: 'Original start', action: 'Original action', result: 'Original result' }] });
   fake.chats.set(auditId, [
     { role: 'assistant', text: 'Earlier draft', links: [{ digest: old, kind: 'claim', label: 'Previous claim' }] },
   ]);
@@ -317,7 +336,7 @@ test('a chat citation to an older claim with identical text opens the exact link
   await page.getByRole('button', { name: 'Previous claim' }).click();
   const record = page.getByRole('dialog', { name: 'Linked Record' });
   await record.getByText('Full Record').click();
-  await expect(record.getByText(/Original acceptance criterion/)).toBeVisible();
+  await expect(record.getByText(/Original start/)).toBeVisible();
   await expect(page).toHaveURL(path);
 });
 
@@ -434,7 +453,7 @@ test('thirty claims keep the approval action inside the initial viewport', async
     text: `Claim ${i + 1}`,
     kind: 'observation',
     sources: [],
-    acceptance: [],
+    examples: [],
     dependsOn: [],
     assumptions: [],
   }));

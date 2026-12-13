@@ -558,10 +558,11 @@
           "lines": [
             3,
             9
-          ]
+          ],
+          "basis": "observation"
         }
       ],
-      "acceptance": [],
+      "examples": [],
       "depends_on": [],
       "assumptions": []
     },
@@ -600,10 +601,11 @@
               "lines": [
                 1,
                 2
-              ]
+              ],
+              "basis": "observation"
             }
           ],
-          "acceptance": [],
+          "examples": [],
           "dependsOn": [],
           "assumptions": []
         }
@@ -640,10 +642,11 @@
               "lines": [
                 1,
                 2
-              ]
+              ],
+              "basis": "observation"
             }
           ],
-          "acceptance": [],
+          "examples": [],
           "dependsOn": [],
           "assumptions": []
         }
@@ -712,10 +715,11 @@
               "lines": [
                 1,
                 2
-              ]
+              ],
+              "basis": "observation"
             }
           ],
-          "acceptance": [],
+          "examples": [],
           "dependsOn": [],
           "assumptions": []
         }

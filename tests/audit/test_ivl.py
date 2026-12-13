@@ -13,7 +13,7 @@ from builders import audit as make_audit
 from builders import check as make_check
 from builders import fas as make_fas
 from builders import run as make_run
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, commit, git
 
 from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
@@ -102,19 +102,22 @@ DRAFT = {
             "id": "c1",
             "text": "A full queue rejects a new entry with QueueFull.",
             "kind": "observation",
-            "sources": [{"path": QUEUE_PATH, "lines": [10, 13]}],
+            "sources": [{"path": QUEUE_PATH, "lines": [10, 13], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
         {
             "id": "c2",
             "text": "Entries already queued stay in order when a new entry is rejected.",
             "kind": "observation",
-            "sources": [{"path": QUEUE_PATH, "lines": [15, 16]}],
+            "sources": [{"path": QUEUE_PATH, "lines": [15, 16], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
         {
             "id": "c3",
             "text": "The queue never holds more than its capacity.",
             "kind": "observation",
-            "sources": [{"path": QUEUE_PATH, "lines": [6, 8]}],
+            "sources": [{"path": QUEUE_PATH, "lines": [6, 8], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         },
     ],
     "coverage": [{"path": QUEUE_PATH, "claimIds": ["c1", "c2", "c3"]}],

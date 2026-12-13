@@ -15,8 +15,8 @@ const refs = {
 };
 
 export const claims = [
-  { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [] },
-  { id: 'c2', parent: 'c1', text: 'Each entry is returned once.', kind: 'inference', sources: [], acceptance: ['Dequeue returns the oldest entry'], dependsOn: [], assumptions: ['One consumer'] },
+  { id: 'c1', parent: null, text: 'Queue entries are ordered by arrival.', kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [{ kind: 'accepted', start: 'Queue holds A, then B', action: 'Dequeue', result: 'A is returned' }, { kind: 'forbidden', start: 'Queue holds A, then B', action: 'Dequeue', result: 'B is returned' }], dependsOn: [], assumptions: [] },
+  { id: 'c2', parent: 'c1', text: 'Each entry is returned once.', kind: 'inference', sources: [], examples: [{ kind: 'accepted', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned once, then the queue is empty' }, { kind: 'forbidden', start: 'Queue holds A', action: 'Dequeue twice', result: 'A is returned twice' }], dependsOn: [], assumptions: ['One consumer'] },
 ];
 
 export function casView(overrides: Record<string, unknown> = {}) {

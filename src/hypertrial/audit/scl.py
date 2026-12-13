@@ -45,6 +45,7 @@ from .records import (
     HoldAction,
     Inventory,
     InventoryItem,
+    InventoryKind,
     Obligation,
     Qualification,
     QualStatus,
@@ -79,25 +80,41 @@ def _choice(*values: str) -> dict[str, Any]:
 
 STRING = {"type": "string"}
 STRINGS = _array(STRING)
+SOURCE = _object(
+    {
+        "path": STRING,
+        "lines": {
+            "type": ["array", "null"],
+            "items": {"type": "integer"},
+            "description": "[first, last], 1-based and inclusive; null cites the whole file",
+        },
+        "basis": {
+            **_choice("observation", "inference", "unknown"),
+            "description": "observation: the source states or shows the behaviour; inference: the claim is concluded from "
+            "it; unknown: you could not tell",
+        },
+    }
+)
+EXAMPLE = _object(
+    {
+        "kind": {
+            **_choice("accepted", "forbidden", "boundary"),
+            "description": "accepted: the claim requires the result; forbidden: the claim rules the result out; boundary: "
+            "an edge case the claim settles",
+        },
+        "start": {**STRING, "description": "the explicit starting condition"},
+        "action": STRING,
+        "result": {**STRING, "description": "the explicit result of the action"},
+    }
+)
 CLAIM = _object(
     {
         "id": STRING,
         "parent": {"type": ["string", "null"]},
         "text": STRING,
         "kind": _choice("observation", "inference", "unknown"),
-        "sources": _array(
-            _object(
-                {
-                    "path": STRING,
-                    "lines": {
-                        "type": ["array", "null"],
-                        "items": {"type": "integer"},
-                        "description": "[first, last], 1-based and inclusive; null cites the whole file",
-                    },
-                }
-            )
-        ),
-        "acceptance": STRINGS,
+        "sources": _array(SOURCE),
+        "examples": _array(EXAMPLE),
         "dependsOn": STRINGS,
         "assumptions": STRINGS,
     }
@@ -995,12 +1012,19 @@ def _amend(
     claims, problems = _claims(pinned, rows)
     if not answer.claims:
         problems.append("it changes no claim")
+    amended_claims = [claim for claim in claims if claim.id in changed]
+    kinds = {item.path: item.kind for item in pinned.inventory.items}
+    # Code shows what the software does, not what it is meant to do, so it cannot change approved intent alone.
+    problems += [
+        f"claim {claim.id} rests only on code, and code alone cannot change approved intent"
+        for claim in amended_claims
+        if all(kinds.get(source.path) is InventoryKind.CODE for source in claim.sources)
+    ]
     if problems:
         return Hold(
             f"The proposed specification amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
             HoldAction.EDIT_SPECIFICATION,
         )
-    amended_claims = [claim for claim in claims if claim.id in changed]
     judged = ctx.ask(
         "discriminator",
         "cas.amendment.judge",

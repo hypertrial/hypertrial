@@ -177,7 +177,16 @@ def test_result_rows_default_to_not_fresh():
         lambda: audit(scope={"paths": ["../outside"], "note": ""}),
         lambda: audit(scope={"paths": ["src", "src"], "note": ""}),
         lambda: claim(sources=[]),
-        lambda: claim(sources=[{"path": "src/queue.py", "lines": [9, 3]}]),
+        lambda: claim(sources=[{"path": "src/queue.py", "lines": [9, 3], "basis": "observation"}]),
+        lambda: claim(
+            sources=[{"path": "src/queue.py", "lines": [3, 9]}]
+        ),  # a source needs its basis
+        lambda: claim(
+            examples=[{"kind": "accepted", "start": "", "action": "dequeue", "result": "A"}]
+        ),
+        lambda: claim(
+            examples=[{"kind": "maybe", "start": "A", "action": "dequeue", "result": "A"}]
+        ),
         lambda: claim(depends_on=["c1"]),
         lambda: claim(parent="c1"),
         lambda: Coverage(status="mapped"),

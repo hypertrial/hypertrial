@@ -74,7 +74,7 @@ def test_proposed_edits_are_offered_against_the_head_and_nothing_is_applied(repo
         '"update_claim"' in backend.calls[-1].prompt
     )  # the edit vocabulary is given with the question
     assert (
-        '"acceptance"' in backend.calls[-1].prompt
+        '"examples"' in backend.calls[-1].prompt
     )  # and each claim whole, so an update can copy it
     assert store.head().cas == head_cas
     assert [record for record in store.events() if record.kind == "cas.edit"] == versions

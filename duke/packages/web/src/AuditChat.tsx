@@ -56,7 +56,7 @@ export default function AuditChat({ audit, editable, context, clearContext, onCl
   // A claim link scrolls to the claim in the specification; any other link opens the record itself.
   const open = async (link: Link) => {
     if (link.kind === 'claim') {
-      // The same claim ID and text can survive changes to acceptance criteria or sources.
+      // The same claim ID and text can survive changes to examples or sources.
       // Follow a citation in the current view only if it includes the exact stored record.
       const casKey = ['cas', audit.id];
       const cas = client.getQueryData<CasView>(casKey);
@@ -119,7 +119,7 @@ export default function AuditChat({ audit, editable, context, clearContext, onCl
   </section>;
 }
 
-// Retain the full record for historical citations, including assumptions and acceptance criteria.
+// Retain the full record for historical citations, including assumptions and examples.
 function RecordDialog({ auditId, link, close }: { auditId: string; link: Link; close: () => void }) {
   const record = useQuery({ queryKey: ['record', auditId, link.digest], queryFn: () => getRecord(auditId, link.digest) });
   const fields = Object.entries(record.data ?? {}).filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value));

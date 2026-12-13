@@ -6,6 +6,8 @@ with Store.put, so each dependency is a stored record (see test_store.py).
 
 from datetime import UTC, datetime
 
+from helpers import CLAIM_EXAMPLES
+
 from hypertrial.audit.records import (
     Audit,
     CasVersion,
@@ -49,7 +51,8 @@ def claim(**changes) -> Claim:
         "id": "c1",
         "text": "Queue entries are ordered by arrival.",
         "kind": "observation",
-        "sources": [{"path": "src/queue.py", "lines": [3, 9]}],
+        "sources": [{"path": "src/queue.py", "lines": [3, 9], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
     return Claim.model_validate({**fields, **changes})
 

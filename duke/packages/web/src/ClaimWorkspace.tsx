@@ -4,8 +4,8 @@ import { useLocation, useSearchParams } from 'react-router-dom';
 import { Check, MessageSquare } from 'lucide-react';
 import type { AuditDetail, CasView } from '@hypertrial/contracts';
 import { getCas, getCasHistory } from './api';
-import { claimRows, coverageLabels, type Claim } from './audit-model';
-import { ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
+import { basisLabels, claimRows, coverageLabels, exampleLabels, sourceLabel, type Claim, type Example } from './audit-model';
+import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
 import './claim-workspace.css';
 import { claimChanged, claimPriority } from './claim-review-model';
 
@@ -254,7 +254,8 @@ export default function ClaimWorkspace({
                   {previous && changed(selected) && <ClaimDiff before={previous} after={selected} />}
                 </div>
               )}
-              <Field name="Acceptance" values={selected.acceptance} />
+              <h4>Examples</h4>
+              {selected.examples.length ? <ExampleList examples={selected.examples} /> : <p>None recorded.</p>}
               <Field name="Assumptions" values={selected.assumptions} />
               <h4>Dependencies</h4>
               {selected.dependsOn.length ? (
@@ -289,7 +290,8 @@ export default function ClaimWorkspace({
                       <button className="button ghost" onClick={() => setSource(item)}>
                         {item.path}
                         {item.lines && `:${item.lines[0]}-${item.lines[1]}`}
-                      </button>
+                      </button>{' '}
+                      <small>{basisLabels[item.basis]}</small>
                     </li>
                   ))}
                 </ul>
@@ -407,8 +409,8 @@ function ClaimDiff({ before, after }: { before: Claim; after: Claim }) {
     ['Text', before.text, after.text],
     ['Kind', before.kind, after.kind],
     ['Parent', before.parent ?? 'None', after.parent ?? 'None'],
-    ['Sources', before.sources.map(sourceLabel).join('; ') || 'None', after.sources.map(sourceLabel).join('; ') || 'None'],
-    ['Acceptance', before.acceptance.join('; ') || 'None', after.acceptance.join('; ') || 'None'],
+    ['Sources', before.sources.map(sourceDiff).join('; ') || 'None', after.sources.map(sourceDiff).join('; ') || 'None'],
+    ['Examples', before.examples.map(exampleDiff).join('; ') || 'None', after.examples.map(exampleDiff).join('; ') || 'None'],
     ['Assumptions', before.assumptions.join('; ') || 'None', after.assumptions.join('; ') || 'None'],
     ['Dependencies', before.dependsOn.join('; ') || 'None', after.dependsOn.join('; ') || 'None'],
   ];
@@ -426,6 +428,9 @@ function ClaimDiff({ before, after }: { before: Claim; after: Claim }) {
     </dl>
   );
 }
-function sourceLabel(source: Claim['sources'][number]) {
-  return source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '');
+function sourceDiff(source: Claim['sources'][number]) {
+  return `${sourceLabel(source)} ${basisLabels[source.basis]}`;
+}
+function exampleDiff(example: Example) {
+  return `${exampleLabels[example.kind]}: ${example.start}, ${example.action}, ${example.result}`;
 }

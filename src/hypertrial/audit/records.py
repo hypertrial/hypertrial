@@ -94,6 +94,21 @@ class ClaimKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+class Basis(StrEnum):
+    """How a claim source bears on its claim: it shows the behaviour, the claim is concluded from it, or the Generator could
+    not tell."""
+
+    OBSERVATION = "observation"
+    INFERENCE = "inference"
+    UNKNOWN = "unknown"
+
+
+class ExampleKind(StrEnum):
+    ACCEPTED = "accepted"
+    FORBIDDEN = "forbidden"
+    BOUNDARY = "boundary"
+
+
 class CoverageStatus(StrEnum):
     MAPPED = "mapped"
     UNRESOLVED = "unresolved"
@@ -295,10 +310,21 @@ class Source(Record):
         return self
 
 
+class ClaimSource(Source):
+    basis: Basis
+
+
 class ModelLink(Source):
     target: Text  # the dotted path of the class the model stands for, as a trace's construct step names it
     operation: MethodName  # the method the model's transition stands for
     transitions: Text  # the state changes the model captures, in words
+
+
+class Example(Record):
+    kind: ExampleKind
+    start: Text  # the starting condition
+    action: Text
+    result: Text
 
 
 class Claim(Record):
@@ -306,8 +332,8 @@ class Claim(Record):
     parent: Ident | None = None
     text: Text
     kind: ClaimKind
-    sources: list[Source] = Field(min_length=1)
-    acceptance: list[Text] = []
+    sources: list[ClaimSource] = Field(min_length=1)
+    examples: list[Example] = []
     depends_on: list[Ident] = []  # claim IDs
     assumptions: list[Text] = []
 

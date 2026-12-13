@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, countsSentence, coverageEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
-  id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [],
+  id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [], dependsOn: [], assumptions: [],
 });
 
 describe('statusSentence', () => {

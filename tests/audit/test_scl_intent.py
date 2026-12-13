@@ -4,7 +4,7 @@ person's edit, a re-audit seeded from the prior approved CAS, and inventory outs
 import json
 
 from builders import audit as make_audit
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, commit, git
 
 from hypertrial.audit import cas, engine, human
 from hypertrial.audit.agents import FakeBackend
@@ -25,7 +25,8 @@ DRAFT = {
             "id": "c1",
             "text": "Queue entries are returned in arrival order.",
             "kind": "observation",
-            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+            "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         }
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
@@ -255,7 +256,8 @@ def test_the_cas_discriminator_is_shown_the_text_of_every_file_a_claim_cites(tmp
                 "id": "c1",
                 "text": "The project requires Python 3.12 or later.",
                 "kind": "observation",
-                "sources": [{"path": "pyproject.toml", "lines": [2, 2]}],
+                "sources": [{"path": "pyproject.toml", "lines": [2, 2], "basis": "observation"}],
+                "examples": CLAIM_EXAMPLES,
             }
         ],
         "coverage": [

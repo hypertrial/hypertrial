@@ -42,12 +42,13 @@ The inventory lists every tracked file at the pinned commit, classified as code,
 
 CAS rules:
 - The smallest defensible set of distinct claims for the scope, grouped under a few top-level claims. Each behavior has one canonical claim with a stable ID. Shared requirements and dependencies are linked.
-- Every claim cites sources and is labelled observation, inference or unknown.
+- Every claim cites sources and is labelled observation, inference or unknown. Each source also carries its basis: observation (the source states or shows the behaviour), inference (the claim is concluded from it) or unknown.
+- A claim of kind observation or inference states behaviour and needs at least one accepted and one forbidden example; a boundary example is optional. Each example is a kind, a starting condition, an action and a result. A claim of kind unknown needs no examples.
 - When claims are merged, the mapping of every prior obligation, assumption and known counterexample to the merged claims is kept.
 - The coverage map marks every in-scope inventory item as mapped (to claim IDs), unresolved, or out of scope. Specification coverage and verification coverage are tracked separately.
 - A hand edit or a chat-proposed edit creates a new CAS version, which must be qualified again before it can be approved.
 - Held intent items are shown at CAS review. The human may resolve one by editing a claim, or approve with them left as recorded gaps.
-- An implementation defect alone cannot justify a CAS amendment. The current CAS stays in force until the amended version is approved. Affected FAS obligations are rederived and requalified before verification resumes.
+- An implementation defect alone cannot justify a CAS amendment. An amendment whose changed or added claim cites only code is refused before judgment, since code alone cannot change approved intent. The current CAS stays in force until the amended version is approved. Affected FAS obligations are rederived and requalified before verification resumes.
 
 FAS rules: obligations are atomic, independently assessable, versioned, linked to CAS claim IDs, and carry their assumptions, an evidence standard (behavioral or proof) and a cornerstone flag (reusable invariants, or claims other conclusions depend on).
 

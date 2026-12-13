@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from helpers import commit, git
+from helpers import CLAIM_EXAMPLES, commit, git
 
 from hypertrial.audit import engine
 from hypertrial.audit.agents import FakeBackend
@@ -51,7 +51,8 @@ DRAFT = {
             "id": "c1",
             "text": "Queue entries are ordered by arrival.",
             "kind": "observation",
-            "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+            "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
         }
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],

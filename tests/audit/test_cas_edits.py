@@ -3,6 +3,7 @@ breaks a reference or a citation is refused whole."""
 
 import pytest
 from builders import claim
+from helpers import CLAIM_EXAMPLES
 
 from hypertrial.audit.cas import EDITS, Citable, Content, apply_edits
 
@@ -48,7 +49,8 @@ def test_a_new_claim_cannot_reuse_the_id_of_a_merged_claim():
         "id": "c9",
         "text": "Again.",
         "kind": "observation",
-        "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+        "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
     with pytest.raises(ValueError, match="merged claim"):
         apply_edits(
@@ -86,7 +88,8 @@ def test_a_version_that_breaks_a_reference_or_a_citation_is_refused_whole():
         "parent": "nope",
         "text": "Child.",
         "kind": "observation",
-        "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+        "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
     with pytest.raises(ValueError, match="names nope"):
         apply_edits(content(), edits([{"op": "add_claim", "claim": bad_parent}]), CITABLE)
@@ -95,7 +98,8 @@ def test_a_version_that_breaks_a_reference_or_a_citation_is_refused_whole():
         "id": "c4",
         "text": "Elsewhere.",
         "kind": "observation",
-        "sources": [{"path": "docs/x.md", "lines": [1, 1]}],
+        "sources": [{"path": "docs/x.md", "lines": [1, 1], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
     with pytest.raises(ValueError, match="not in the pinned inventory"):
         apply_edits(content(), edits([{"op": "add_claim", "claim": outside}]), CITABLE)
@@ -106,7 +110,8 @@ def test_a_valid_edit_returns_the_new_version():
         "id": "c4",
         "text": "Fine.",
         "kind": "observation",
-        "sources": [{"path": "src/queue.py", "lines": [1, 2]}],
+        "sources": [{"path": "src/queue.py", "lines": [1, 2], "basis": "observation"}],
+        "examples": CLAIM_EXAMPLES,
     }
 
     out = apply_edits(content(), edits([{"op": "add_claim", "claim": good}]), CITABLE)
