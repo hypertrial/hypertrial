@@ -714,6 +714,7 @@ class Handoff(Record):
 
     audit: Ident
     revision: ObjectId
+    scope: Scope  # the audit's scope, as approved with the CAS
     inventory: Digest  # the pinned Inventory record
     cas: Digest  # the approved CAS version
     fas: Digest  # the qualified FAS version derived from it
