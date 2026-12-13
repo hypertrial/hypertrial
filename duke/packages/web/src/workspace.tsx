@@ -8,7 +8,7 @@ import { ErrorNotice } from './ui';
 interface Workspace {
   settings: Settings;
   review: boolean;
-  save: (change: Partial<Settings>, done?: () => void) => void;
+  save: (change: Partial<Settings>) => void;
   ask: (context: string) => void;
 }
 export const WorkspaceContext = createContext<Workspace>({
@@ -21,10 +21,12 @@ export const WorkspaceContext = createContext<Workspace>({
 export const reviewEnabled = (settings: Settings) => settings.workspace !== 'classic';
 export const useWorkspace = () => useContext(WorkspaceContext);
 
-export function WorkspaceProvider({ settings, children }: { settings: Settings; children: ReactNode }) {
+// Serialize writes to the same settings record, but keep each form's result independent.
+export function useSaveSettings(group: 'appearance' | 'defaults') {
   const client = useQueryClient();
-  const save = useMutation({
+  return useMutation({
     scope: { id: 'preferences' },
+    mutationKey: ['preferences', group],
     mutationFn: (change: Partial<Settings>) => patch<Settings>('/settings', change),
     onSuccess: async (next) => {
       await client.cancelQueries({ queryKey: ['state'] });
@@ -32,13 +34,17 @@ export function WorkspaceProvider({ settings, children }: { settings: Settings; 
       await client.invalidateQueries({ queryKey: ['state'] });
     },
   });
+}
+
+export function WorkspaceProvider({ settings, children }: { settings: Settings; children: ReactNode }) {
+  const save = useSaveSettings('appearance');
   return (
     <WorkspaceContext.Provider
       value={{
         review: reviewEnabled(settings),
         settings,
         ask: () => {},
-        save: (change, done) => save.mutate(change, { onSuccess: done }),
+        save: save.mutate,
       }}
     >
       <ErrorNotice error={save.error} />
@@ -140,7 +146,17 @@ export function Resizer({
   );
 }
 
-export function ReviewLayout({ nav, children, actions }: { nav: ReactNode; children: ReactNode; actions?: ReactNode }) {
+export function ReviewLayout({
+  title,
+  nav,
+  children,
+  actions,
+}: {
+  title: ReactNode;
+  nav: ReactNode;
+  children: ReactNode;
+  actions?: ReactNode;
+}) {
   const { settings } = useWorkspace();
   const [width, setWidth] = useState(settings.navigationWidth ?? 284);
   const [collapsed, setCollapsed] = useState(false);
@@ -158,10 +174,13 @@ export function ReviewLayout({ nav, children, actions }: { nav: ReactNode; child
     <div className="review-frame">
       <div className="review-split" data-collapsed={collapsed} style={{ '--review-nav': width + 'px' } as CSSProperties}>
         <div className="review-rail">
-          <button className="text-button rail-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
-            <PanelLeft size={16} />
-            {collapsed ? 'Show List' : 'Hide List'}
-          </button>
+          <div className="review-rail-head">
+            {!collapsed && <h3>{title}</h3>}
+            <button className="text-button rail-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+              <PanelLeft size={16} />
+              {collapsed ? 'Show List' : 'Hide List'}
+            </button>
+          </div>
           {!collapsed && (
             <nav
               aria-label="Review items"
@@ -175,25 +194,27 @@ export function ReviewLayout({ nav, children, actions }: { nav: ReactNode; child
           )}
         </div>
         {!collapsed && <Resizer side="navigationWidth" value={width} resize={setWidth} />}
-        <div ref={reading} tabIndex={-1} className="review-reading">
-          {children}
-          {!collapsed && (
-            <button
-              className="text-button back-to-list"
-              onClick={() => {
-                list.current?.scrollIntoView({ block: 'start' });
-                (
-                  list.current?.querySelector<HTMLElement>('button[aria-current="true"]') ??
-                  list.current?.querySelector('input')
-                )?.focus();
-              }}
-            >
-              Back to List
-            </button>
-          )}
+        <div className="review-detail">
+          <div ref={reading} tabIndex={-1} className="review-reading">
+            {!collapsed && (
+              <button
+                className="text-button back-to-list"
+                onClick={() => {
+                  const item =
+                    list.current?.querySelector<HTMLElement>('button[aria-current="true"]') ??
+                    list.current?.querySelector('input');
+                  item?.scrollIntoView({ block: 'center' });
+                  item?.focus({ preventScroll: true });
+                }}
+              >
+                Back to List
+              </button>
+            )}
+            {children}
+          </div>
+          {actions && <div className="review-actions">{actions}</div>}
         </div>
       </div>
-      {actions && <div className="review-actions">{actions}</div>}
     </div>
   );
 }

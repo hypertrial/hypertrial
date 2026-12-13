@@ -64,7 +64,12 @@ function AuditSetupForm({ project, projects }: { project: Project; projects: Pro
   const note = noteChoice ?? priorScope.data?.note ?? '';
   const [model, setModel] = useState<string>();
   const [budget, setBudget] = useState(() => Object.fromEntries(budgetFields.map(([key]) => [key, String((settings.auditDefaults ?? defaultAuditBudget)[key])])) as Record<(typeof budgetFields)[number][0], string>);
-  const chosenModel = model ?? models.find(item => item.id === 'claude-haiku-5-5')?.id ?? models[0]?.id ?? '';
+  const preferredModel = model ?? models.find(item => item.id === 'claude-haiku-5-5')?.id ?? models[0]?.id;
+  const chosenModel = models.find(item => item.id === preferredModel)?.id ?? '';
+  const budgetError = parseBudget(budget).error;
+  const emptyScope = !loadingScope && !whole && picked.size === 0;
+  const blocked = priorMismatch || !everyAudit.isSuccess || !!busy || !chosenRevision || !chosenModel || loadingScope ||
+    (scopeMissing && !confirmNewScope) || emptyScope || !!budgetError;
   const tree = useQuery({ queryKey: ['tree', project.id, chosenRevision], queryFn: () => getRepoTree(project.id, chosenRevision), enabled: !!chosenRevision });
   // A second submit before the first settles would create a second audit, so the form refuses it.
   const submitting = useRef(false);
@@ -114,22 +119,22 @@ function AuditSetupForm({ project, projects }: { project: Project; projects: Pro
       <h1>Start Audit</h1>{review && <p className="page-description">Choose exactly what to inspect and set limits before starting.</p>}
     </header>
     <div className="page-body">
-      <form className="audit-form" onSubmit={event => {
+      <form className="audit-form" aria-busy={start.isPending} onSubmit={event => {
         event.preventDefault();
-        if (submitting.current) return;
+        if (submitting.current || blocked) return;
         submitting.current = true;
         start.mutate(undefined, { onError: () => { submitting.current = false; } });
       }}>
-        {review && <p className="workflow-setup-note">Hypertrial pins this revision and prepares the tools needed for the audit automatically. Starting an audit may use your configured model and budget.</p>}
+        {review && <p className="workflow-setup-note">Hypertrial pins your revision and prepares the tools automatically. The audit can use the selected model up to your spending limit.</p>}
         {loadingScope && <p role="status">Loading the previous scope…</p>}
         {priorMismatch && <ErrorNotice error={priorScope.error}/>}
-        {scopeMissing && !priorMismatch && <div className="notice"><p role="status">The previous scope is unavailable. Choose a scope below.</p><label><input type="checkbox" checked={confirmNewScope} onChange={event => setConfirmNewScope(event.target.checked)}/> Use the new scope I selected</label></div>}
+        {scopeMissing && !priorMismatch && <div className="notice"><p role="status">The previous scope is unavailable. Choose a scope below.</p><label><input type="checkbox" disabled={start.isPending} checked={confirmNewScope} onChange={event => setConfirmNewScope(event.target.checked)}/> Use the new scope I selected</label></div>}
         {priorAuditId && <p className="notice" role="status">The last approved specification will be the starting point. It must be checked and approved again.</p>}
         <section className="audit-section" aria-labelledby="scope-title">
           <h2 id="scope-title">Revision & Scope</h2>
-          <ErrorNotice error={refs.error}/>
+          <ErrorNotice error={refs.error} retry={() => void refs.refetch()}/>
           <label>Revision
-            <select value={chosenRevision} disabled={!chosenRevision} onChange={event => setRevision(event.target.value)}>
+            <select value={chosenRevision} disabled={!chosenRevision || start.isPending} onChange={event => setRevision(event.target.value)}>
               {!chosenRevision && <option value="">Choose a revision</option>}
               {pinnedOnly && <option value={chosenRevision}>Pinned commit · {chosenRevision.slice(0, 12)}</option>}
               <optgroup label="Branches">{branches.map(item => <option key={'branch-' + item.name} value={item.commit}>{item.name}</option>)}</optgroup>
@@ -137,42 +142,55 @@ function AuditSetupForm({ project, projects }: { project: Project; projects: Pro
               <optgroup label="Recent Commits">{recent.map(item => <option key={'commit-' + item.commit} value={item.commit}>{item.subject}</option>)}</optgroup>
             </select>
           </label>
-          <p className="page-description">Resolved commit <code className="resolved-commit">{chosenRevision || 'Loading…'}</code></p>
-          <fieldset className="scope-picker" disabled={loadingScope}>
+          <p className="page-description">Resolved commit <code className="resolved-commit">{chosenRevision || (refs.isPending ? 'Loading…' : 'Unavailable')}</code></p>
+          <fieldset className="scope-picker" disabled={loadingScope || start.isPending} aria-describedby="scope-hint" aria-invalid={emptyScope}>
             <legend>Scope</legend>
             <div className="scope-row">
               <span className="scope-toggle" aria-hidden="true"/>
               <label><input type="checkbox" aria-label="Whole Repository" checked={whole} onChange={event => { setWhole(event.target.checked); if (event.target.checked) setPicked(new Set()); }}/> Whole Repository</label>
             </div>
-            <ErrorNotice error={tree.error}/>
+            <ErrorNotice error={tree.error} retry={() => void tree.refetch()}/>
             {entries.length > 0 && renderLevel('', entries)}
             {review && !whole && [...picked].filter(path => !entries.some(entry => entry.path === path)).map(path => <div className="scope-row" key={path}><span className="scope-toggle" aria-hidden="true"/><label><input type="checkbox" checked onChange={() => pick(path)}/> {path} <small>(not shown in this tree)</small></label></div>)}
           </fieldset>
-          <p id="scope-hint" className="page-description">Pick the paths to audit, or keep Whole Repository checked. The engine checks each path against the revision when the audit runs.</p>
+          <p id="scope-hint" className={emptyScope ? 'error' : 'page-description'} role="status">
+            {emptyScope ? 'Select at least one path or choose Whole Repository.' : 'Hypertrial checks the selected paths against the pinned revision when the audit runs.'}
+          </p>
           <label>Note
-            <textarea rows={2} value={note} disabled={loadingScope} onChange={event => setNote(event.target.value)}/>
+            <textarea rows={2} value={note} disabled={loadingScope || start.isPending} onChange={event => setNote(event.target.value)}/>
           </label>
         </section>
         <section className="audit-section" aria-labelledby="budget-title">
           <h2 id="budget-title">Model & Budget</h2>
           <label>Model
-            <select value={chosenModel} disabled={!models.length} onChange={event => setModel(event.target.value)}>
+            <select value={chosenModel} disabled={!models.length || start.isPending} onChange={event => setModel(event.target.value)}>
+              {!chosenModel && <option value="" disabled>{models.length ? 'Model unavailable. Choose another.' : 'No model selected'}</option>}
               {models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
             </select>
           </label>
-          {!models.length && system.isSuccess && <p className="page-description">Sign in with ant or add a Claude API key in Settings to choose a model.</p>}
+          {system.isSuccess && !system.data.claude.ready && <p className="notice" role="status">
+            Claude access is unavailable. Check your sign-in or API key in <Link className="text-button" to="/settings" target="_blank" rel="noopener">Settings (Opens in a New Tab)</Link> before starting.
+          </p>}
+          {system.isSuccess && !models.length && <ErrorNotice error="No models are available." retry={() => void system.refetch()}/>}
           <div className="form-grid">
             {budgetFields.map(([key, label]) => <label key={key}>{label}
-              <input type="number" min="0" step={key === 'dollars' ? '0.01' : '1'} value={budget[key]} onChange={event => setBudget({ ...budget, [key]: event.target.value })}/>
+              <input type="number" required disabled={start.isPending} min={key === 'dollars' ? '0.01' : '1'} step={key === 'dollars' ? '0.01' : '1'} value={budget[key]}
+                onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
+                onChange={event => setBudget({ ...budget, [key]: event.target.value })}/>
             </label>)}
           </div>
+          <ErrorNotice error={budgetError}/>
         </section>
-        {review && <p className="setup-confirmation">Start at <code>{chosenRevision.slice(0, 8)}</code> · {whole ? 'Whole repository' : `${picked.size} selected paths`} · Up to ${budget.dollars} and {budget.wallClockSeconds} seconds</p>}
-        <ErrorNotice error={system.error ?? start.error}/>
+        <ErrorNotice error={system.error} retry={() => void system.refetch()}/>
+        {everyAudit.isPending && <p role="status">Checking for running audits…</p>}
+        <ErrorNotice error={everyAudit.isError && 'Couldn’t check for running audits.'} retry={() => void everyAudit.refetch()}/>
+        <ErrorNotice error={start.error}/>
+        {start.isPending && <p role="status">Creating the audit and preparing the run…</p>}
         {busy && <RunningAuditNote audit={busy} projects={projects}/>}
-        <div className="dialog-actions">
-          <Link className="button secondary" to={projectHref(project.id)}>Cancel</Link>
-          <button className="button primary" disabled={priorMismatch || start.isPending || !!busy || !chosenRevision || !chosenModel || loadingScope || (scopeMissing && !confirmNewScope)} aria-describedby={busy ? runningNoteId(busy.id) : undefined}>Start Audit</button>
+        <div className="dialog-actions setup-actions">
+          {review && !blocked && <p className="setup-confirmation">Start at <code>{chosenRevision.slice(0, 8)}</code> · {whole ? 'Whole repository' : `${picked.size} selected ${picked.size === 1 ? 'path' : 'paths'}`} · Up to ${budget.dollars} and {budget.wallClockSeconds} seconds</p>}
+          {!start.isPending && <Link className="button secondary" to={projectHref(project.id)}>Cancel</Link>}
+          <button className="button primary" disabled={blocked || start.isPending} aria-describedby={busy ? runningNoteId(busy.id) : undefined}>Start Audit</button>
         </div>
       </form>
     </div>

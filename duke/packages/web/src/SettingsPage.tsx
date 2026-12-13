@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from 'react';
+import { useIsMutating } from '@tanstack/react-query';
 import type { Settings } from '@hypertrial/contracts';
 import { defaultAuditBudget } from '@hypertrial/contracts/constants';
 import { parseBudget, type BudgetForm } from './audit-model';
-import { useWorkspace } from './workspace';
+import { useSaveSettings, useWorkspace } from './workspace';
 import { ErrorNotice } from './ui';
 
 const limits: [keyof BudgetForm, string][] = [
@@ -14,10 +15,12 @@ const limits: [keyof BudgetForm, string][] = [
 
 export default function SettingsPage({ children }: { children: ReactNode }) {
   const { settings, review, save } = useWorkspace();
+  const defaults = useSaveSettings('defaults');
+  // Still protect an in-flight save if Settings was closed and reopened.
+  const savingDefaults = useIsMutating({ mutationKey: ['preferences', 'defaults'] }) > 0;
   const budget = settings.auditDefaults ?? defaultAuditBudget;
   const [changes, setChanges] = useState<Partial<BudgetForm>>({});
   const [error, setError] = useState<string>();
-  const [saved, setSaved] = useState(false);
   return (
     <div className="page settings-page">
       <h1>Settings</h1>
@@ -69,16 +72,14 @@ export default function SettingsPage({ children }: { children: ReactNode }) {
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              if (savingDefaults) return;
               const form = Object.fromEntries(
                 limits.map(([key]) => [key, changes[key] ?? String(budget[key])])
               ) as unknown as BudgetForm;
               const parsed = parseBudget(form);
               setError(parsed.error);
               if (parsed.budget) {
-                save({ auditDefaults: parsed.budget }, () => {
-                  setChanges({});
-                  setSaved(true);
-                });
+                defaults.mutate({ auditDefaults: parsed.budget }, { onSuccess: () => setChanges({}) });
               }
             }}
           >
@@ -88,22 +89,27 @@ export default function SettingsPage({ children }: { children: ReactNode }) {
                   {title}
                   <input
                     required
+                    disabled={savingDefaults}
                     type="number"
                     step={key === 'dollars' ? '0.01' : '1'}
                     min={key === 'dollars' ? '0.01' : '1'}
                     value={changes[key] ?? budget[key]}
                     onChange={(e) => {
-                      setSaved(false);
+                      defaults.reset();
+                      setError(undefined);
                       setChanges({ ...changes, [key]: e.target.value });
                     }}
                   />
                 </label>
               ))}
             </div>
-            <ErrorNotice error={error} />
+            <ErrorNotice error={error ?? defaults.error} />
             <div className="section-actions">
-              <button className="button primary">Save Defaults</button>
-              {saved && <span role="status">Defaults saved.</span>}
+              <button className="button primary" disabled={savingDefaults}>
+                Save Defaults
+              </button>
+              {savingDefaults && <span role="status">Saving defaults…</span>}
+              {defaults.isSuccess && <span role="status">Defaults saved.</span>}
             </div>
           </form>
         </section>

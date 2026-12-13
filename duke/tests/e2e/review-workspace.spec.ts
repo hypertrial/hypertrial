@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { FakeAudits, auditId, casView, detail, head, reportDigest, reportRecords } from '../fixtures/audit';
-import { project, snapshot } from '../fixtures/ui';
+import { project, runningSystem, snapshot } from '../fixtures/ui';
 
 const path = `/projects/${project.id}/audits/${auditId}`;
 const casDigest = '1'.repeat(64);
@@ -544,7 +544,10 @@ test('phone drawer exposes the project links and restores keyboard focus on Esca
   await reviewFixture(page);
   await page.goto(path);
   const toggle = page.getByRole('button', { name: 'Toggle Navigation' });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByRole('link', { name: 'Inbox' })).toBeFocused();
   const link = page.getByRole('link', { name: 'Settings', exact: true });
   await expect(link).toBeInViewport();
   await page.keyboard.press('Escape');
@@ -553,4 +556,286 @@ test('phone drawer exposes the project links and restores keyboard focus on Esca
   await toggle.click();
   await page.getByRole('link', { name: 'Inbox' }).click();
   await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+});
+
+for (const report of [false, true]) {
+  test(
+    'short phone exposes the first ' + (report ? 'report item' : 'claim') + ' below its filters and returns to it',
+    async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 660 });
+      await reviewFixture(page, report);
+      await page.goto(path);
+      const list = page.getByRole('navigation', { name: 'Review items' });
+      const selected = list.locator('button[aria-current="true"]');
+      await expect(selected).toBeVisible();
+      // Scrolling only the document must expose an actual choice, even with a short viewport.
+      await list.evaluate((node) => node.scrollIntoView({ block: 'start' }));
+      await expect(selected).toBeInViewport({ ratio: 1 });
+      await expect
+        .poll(() =>
+          selected.evaluate((node) => {
+            const rect = node.getBoundingClientRect();
+            return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          })
+        )
+        .toBe(true);
+      await selected.click();
+      await expect(page.locator('.review-reading')).toBeFocused();
+      await page.getByRole('button', { name: 'Back to List' }).click();
+      await expect(selected).toBeFocused();
+      const search = page.getByLabel(report ? 'Search Report' : 'Search Claims');
+      await search.fill('no-such-item');
+      await page.getByRole('button', { name: 'Clear Filters' }).click();
+      await expect(search).toHaveValue('');
+      await expect(search).toBeFocused();
+      await expect(selected).toBeVisible();
+    }
+  );
+}
+
+test('removing chat context preserves the question and sends only the remaining draft', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { fake } = await reviewFixture(page);
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Ask About Claim' }).click();
+  const question = page.getByRole('textbox', { name: 'Question', exact: true });
+  await question.fill('Which paths were read?');
+  await page.getByRole('button', { name: 'Remove Context' }).click();
+  await expect(question).toBeFocused();
+  await expect(question).toHaveValue('Which paths were read?');
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await expect
+    .poll(() => fake.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/chat')).map((r) => r.body))
+    .toEqual([{ message: 'Which paths were read?' }]);
+});
+
+test('review overflow menus dismiss outside and return from a cancelled deletion to the visible summary', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { mutations } = await reviewFixture(page);
+  await page.goto('/projects/p1');
+  const menu = page.getByLabel('More for Audit 1');
+  await menu.click();
+  const remove = page.getByRole('button', { name: 'Delete', exact: true });
+  await expect(remove).toBeVisible();
+  await expect(remove).toBeInViewport({ ratio: 1 });
+  expect(
+    await remove.evaluate((button) => {
+      const label = document.createRange();
+      label.selectNodeContents(button);
+      return label.getClientRects().length;
+    })
+  ).toBe(1);
+  await page.getByRole('heading', { name: 'Audits', exact: true }).click();
+  await expect(remove).toBeHidden();
+  await menu.focus();
+  await page.keyboard.press('Enter');
+  await remove.click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+  await expect(remove).toBeHidden();
+  expect(mutations).toEqual([]);
+});
+
+test('first-audit shortcut leads to setup and invalid limits or empty scope prevent submission', async ({ page }) => {
+  const { fake, mutations } = await reviewFixture(page);
+  fake.audits.clear();
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Set Up Audit for Clamp' }).click();
+  await expect(page).toHaveURL(/\/projects\/p1\/audits\/new$/);
+  const start = page.getByRole('button', { name: 'Start Audit', exact: true });
+  const whole = page.getByLabel('Whole Repository');
+  await whole.uncheck();
+  await expect(start).toBeDisabled();
+  await expect(page.getByText('Select at least one path or choose Whole Repository.')).toBeVisible();
+  const directory = page.getByRole('checkbox', { name: 'src', exact: true });
+  await directory.check();
+  await expect(start).toBeEnabled();
+  const budget = page.getByLabel('Dollar Budget');
+  await budget.fill('0');
+  await expect(page.getByRole('alert')).toContainText('above zero');
+  await expect(start).toBeDisabled();
+  await budget.fill('2');
+  await expect(start).toBeEnabled();
+  const scan = await new AxeBuilder({ page }).withRules(['target-size', 'label-content-name-mismatch']).analyze();
+  expect(scan.violations).toEqual([]);
+  expect(mutations).toEqual([]);
+});
+
+test('only activating Start Audit submits the limits, including from the keyboard', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto('/projects/p1/audits/new');
+  const start = page.getByRole('button', { name: 'Start Audit', exact: true });
+  await expect(start).toBeEnabled();
+  const budget = page.getByLabel('Dollar Budget');
+  await budget.fill('15');
+  await budget.press('Enter');
+  await expect(budget).toBeFocused();
+  await budget.fill('17');
+  await expect(start).toBeEnabled();
+  await start.press('Enter');
+  await expect(page).toHaveURL(path);
+  const creates = fake.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/audits'));
+  expect(creates.map((r) => r.body?.budget.dollars)).toEqual([17]);
+});
+
+test('setup shows missing Claude access even when model options are available', async ({ page }) => {
+  const { mutations } = await reviewFixture(page);
+  const claude = { ...runningSystem.claude, ready: false, detail: 'No Claude sign-in or API key.' };
+  await page.route('**/api/v1/system', (route) => route.fulfill({ json: { ...runningSystem, claude } }));
+  await page.goto('/projects/p1/audits/new');
+  const section = page.getByRole('region', { name: 'Model & Budget' });
+  await expect(section.getByLabel('Model')).toHaveValue(claude.models[0].id);
+  const settings = section.getByRole('link', { name: /Settings/ });
+  await expect(settings).toHaveAttribute('href', '/settings');
+  await expect(settings).toHaveAttribute('target', '_blank');
+  expect(mutations).toEqual([]);
+});
+
+test('setup requires a new choice if the selected model disappears on refresh', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  const sonnet = { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' };
+  const claude = { ...runningSystem.claude, models: [...runningSystem.claude.models, sonnet] };
+  await page.route('**/api/v1/system', (route) => route.fulfill({ json: { ...runningSystem, claude } }));
+  await page.goto('/projects/p1/audits/new');
+  const model = page.getByRole('combobox', { name: 'Model' });
+  await model.selectOption(sonnet.id);
+  claude.models = runningSystem.claude.models;
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+  await expect(model).toHaveValue('');
+  const start = page.getByRole('button', { name: 'Start Audit', exact: true });
+  await expect(start).toBeDisabled();
+  await model.selectOption(claude.models[0].id);
+  await start.click();
+  await expect(page).toHaveURL(path);
+  const creates = fake.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/audits'));
+  expect(creates.map((r) => r.body?.model)).toEqual([claude.models[0].id]);
+});
+
+test('setup must check for running audits before creating one and retry only the read', async ({ page }) => {
+  const { mutations } = await reviewFixture(page);
+  let unavailable = true;
+  await page.route('**/api/v1/audits', (route) =>
+    unavailable ? route.fulfill({ status: 503, json: { error: 'Audits unavailable.' } }) : route.fallback()
+  );
+  await page.goto('/projects/p1/audits/new');
+  const start = page.getByRole('button', { name: 'Start Audit', exact: true });
+  await expect(page.getByRole('alert')).toContainText('running');
+  await expect(start).toBeDisabled();
+  unavailable = false;
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await expect(start).toBeEnabled();
+  expect(mutations).toEqual([]);
+});
+
+test('a failed session refresh preserves the audit form until sign-in succeeds', async ({ page }) => {
+  const { mutations } = await reviewFixture(page);
+  await page.goto('/projects/p1/audits/new');
+  const note = page.getByRole('textbox', { name: 'Note', exact: true });
+  await note.fill('Review only the changed paths.');
+  let signedIn = false;
+  const expired = { status: 401, json: { error: 'Not signed in.' } };
+  await page.route('**/api/v1/state', (route) => (signedIn ? route.fallback() : route.fulfill(expired)));
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill(signedIn ? { json: { csrfToken: 'replacement' } } : expired)
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+  const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+  const failed = page.waitForResponse('**/api/v1/session');
+  await refresh.click();
+  await failed;
+  await expect(page.getByText(/Couldn’t reconnect.*Click Duke in the Dock/)).toBeVisible();
+  await expect(note).toHaveValue('Review only the changed paths.');
+  signedIn = true;
+  await refresh.click();
+  await expect(refresh).toBeHidden();
+  await expect(note).toHaveValue('Review only the changed paths.');
+  expect(mutations).toEqual([]);
+  const created = page.waitForRequest((req) => req.method() === 'POST' && req.url().endsWith('/audits'));
+  await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
+  expect((await created).headers()['x-csrf-token']).toBe('replacement');
+});
+
+test('a pending repository registration cannot be cancelled or accidentally resubmitted', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  fake.audits.clear();
+  let attempts = 0;
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/v1/projects', async (route) => {
+    attempts++;
+    await waiting;
+    await route.fulfill({ status: 400, json: { error: 'Choose a Git repository.' } });
+  });
+  await page.goto('/');
+  const add = page.getByRole('button', { name: 'Add Repository', exact: true });
+  await add.click();
+  const dialog = page.getByRole('dialog');
+  const input = dialog.getByLabel('Repository Path');
+  await input.fill('/tmp/demo');
+  await input.press('Enter');
+  try {
+    await expect(input).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(dialog.getByRole('alert')).toContainText('Choose a Git repository.');
+  await expect(input).toHaveValue('/tmp/demo');
+  await expect(input).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await expect(add).toBeFocused();
+  expect(attempts).toBe(1);
+});
+
+test('saving defaults protects the draft and keeps failures visible across appearance changes', async ({ page }) => {
+  await reviewFixture(page);
+  let settings = { ...snapshot.settings, workspace: 'review' };
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/v1/state', (route) => route.fulfill({ json: { ...snapshot, settings } }));
+  let attempts = 0;
+  await page.route('**/api/v1/settings', async (route) => {
+    const change = route.request().postDataJSON();
+    if (change.auditDefaults && ++attempts === 1) {
+      await waiting;
+      return route.fulfill({ status: 503, json: { error: 'Could not save budget defaults.' } });
+    }
+    settings = { ...settings, ...change };
+    await route.fulfill({ json: settings });
+  });
+  await page.goto('/settings');
+  const budget = page.getByLabel('Dollar Budget');
+  await budget.fill('23');
+  const save = page.getByRole('button', { name: 'Save Defaults' });
+  await save.click();
+  try {
+    await expect(save).toBeDisabled();
+    await expect(budget).toBeDisabled();
+    await expect(page.getByText('Saving defaults…')).toBeVisible();
+    await page.getByLabel('Theme').selectOption('dark');
+  } finally {
+    release();
+  }
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const failure = page.locator('form').getByRole('alert');
+  await expect(failure).toContainText('Could not save budget defaults.');
+  await expect(page.getByText('Defaults saved.')).toBeHidden();
+  await expect(budget).toHaveValue('23');
+  await save.click();
+  await expect(page.getByText('Defaults saved.')).toBeVisible();
+  await expect(failure).toBeHidden();
+  expect(attempts).toBe(2);
+  await expect(budget).toHaveValue('23');
+  await budget.fill('33');
+  await expect(page.getByText('Defaults saved.')).toBeHidden();
 });

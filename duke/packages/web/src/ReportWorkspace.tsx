@@ -151,60 +151,79 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   const runs = [...new Set([...reproductions, ...(result?.replay ?? []), ...related.flatMap((f) => f.runs)])];
   const nav = (
     <div className="rw-nav">
-      <h3>Report Items</h3>
-      <label>
-        Search Report
-        <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} />
-      </label>
-      <label>
-        Filter Items
-        <select value={viewFilter} onChange={(event) => setViewFilter(event.target.value)}>
-          <option value="all">All Items</option>
-          <option value="current">Current</option>
-          {groups.map(([group, label]) => (
-            <option key={group} value={group}>
-              {label}
-            </option>
-          ))}
-          <option value="unavailable">Status Unavailable</option>
-          <option value="unreviewed">Unreviewed</option>
-        </select>
-      </label>
+      <div className="review-filters">
+        <label>
+          Search Report
+          <input type="search" placeholder="ID or text" value={filter} onChange={(event) => setFilter(event.target.value)} />
+        </label>
+        <label>
+          Filter Items
+          <select value={viewFilter} onChange={(event) => setViewFilter(event.target.value)}>
+            <option value="all">All Items</option>
+            <option value="current">Current</option>
+            {groups.map(([group, label]) => (
+              <option key={group} value={group}>
+                {label}
+              </option>
+            ))}
+            <option value="unavailable">Status Unavailable</option>
+            <option value="unreviewed">Unreviewed</option>
+          </select>
+        </label>
+      </div>
       <p>
         {entries.filter((entry) => progress.reviewed.includes(entry.id)).length} of {entries.length} loaded items reviewed
       </p>
-      {(['current', 'unavailable', 'historical'] as const).map(
-        (status) =>
-          shown.some((entry) => entry.status === status) && (
-            <div key={status}>
-              <h4>
-                {status === 'historical'
-                  ? 'Historical or Replaced'
-                  : status === 'unavailable'
-                    ? 'Status Unavailable'
-                    : 'Current'}
-              </h4>
-              {shown
-                .filter((entry) => entry.status === status)
-                .map((entry) => (
-                  <button
-                    key={entry.id}
-                    data-review-item
-                    aria-current={selected === entry.id ? 'true' : undefined}
-                    onClick={() => select(entry.id)}
-                    data-group={entry.group}
-                  >
-                    <strong>
-                      {progress.reviewed.includes(entry.id) ? '✓ ' : ''}
-                      {entry.label}
-                    </strong>
-                    <span>{entry.text}</span>
-                  </button>
-                ))}
-            </div>
-          )
+      <div className="review-items">
+        {(['current', 'unavailable', 'historical'] as const).map(
+          (status) =>
+            shown.some((entry) => entry.status === status) && (
+              <div key={status}>
+                <h4>
+                  {status === 'historical'
+                    ? 'Historical or Replaced'
+                    : status === 'unavailable'
+                      ? 'Status Unavailable'
+                      : 'Current'}
+                </h4>
+                {shown
+                  .filter((entry) => entry.status === status)
+                  .map((entry) => (
+                    <button
+                      key={entry.id}
+                      data-review-item
+                      aria-current={selected === entry.id ? 'true' : undefined}
+                      onClick={() => select(entry.id)}
+                      data-group={entry.group}
+                    >
+                      <strong>
+                        {progress.reviewed.includes(entry.id) ? '✓ ' : ''}
+                        {entry.label}
+                      </strong>
+                      <span>{entry.text}</span>
+                    </button>
+                  ))}
+              </div>
+            )
+        )}
+      </div>
+      {!shown.length && (
+        <div className="review-no-results">
+          <p role="status">No loaded items match.</p>
+          {filtering && (
+            <button
+              className="text-button"
+              onClick={(event) => {
+                setFilter('');
+                setViewFilter('all');
+                event.currentTarget.closest('nav')?.querySelector('input')?.focus();
+              }}
+            >
+              Clear Filters
+            </button>
+          )}
+        </div>
       )}
-      {!shown.length && <p role="status">No loaded items match.</p>}
       {pages.hasNextPage && (
         <button className="button secondary" disabled={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
           Load More
@@ -251,7 +270,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
               {first.scope.note && ' · ' + first.scope.note}
             </p>
             {pages.hasNextPage && <p>Totals cover loaded items only.</p>}
-            <div className="rw-counts" aria-label="Filter report items">
+            <div className="rw-counts" role="group" aria-label="Filter report items">
               {groups.map(([group, label, count]) => (
                 <button
                   key={group}
@@ -280,12 +299,15 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
           </>
         )}
       </header>
-      <ErrorNotice error={pages.error} />
+      <ErrorNotice
+        error={pages.error}
+        retry={() => (pages.isFetchNextPageError ? void pages.fetchNextPage() : void pages.refetch())}
+      />
       <ErrorNotice error={progress.error} />
       {notice && <p role="status">{notice}</p>}
       {pages.isPending && <p role="status">Loading report…</p>}
       {first && (
-        <ReviewLayout nav={nav} actions={actions}>
+        <ReviewLayout title="Report Items" nav={nav} actions={actions}>
           <div className="rw-detail">
             {all.some((page) => page.missing.length) && (
               <p role="status">Some report records are unavailable: {all.flatMap((page) => page.missing).join(', ')}</p>

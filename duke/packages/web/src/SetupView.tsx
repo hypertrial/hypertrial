@@ -72,7 +72,7 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
     <div className="section-actions"><button className="button secondary" disabled={busy || system.isFetching} onClick={() => void system.refetch()}>Check Again</button></div>
     {!confirmRecreate && <ErrorNotice error={error}/>}
     {system.isError && <ErrorNotice error={system.error}/>}
-    {!status && !system.isError && <p className="page-description">Checking the runner…</p>}
+    {!status && !system.isError && <p className="page-description" role="status">Checking the runner…</p>}
     {runner && <section className="settings-section" aria-labelledby="setup-runner">
       <div><h2 id="setup-runner">Runner</h2><p>The Docker VM that runs checks.</p></div>
       <div>
@@ -110,10 +110,10 @@ export default function SetupView({ act, busy, error }: { act: Act; busy: boolea
         <div><dt>Claude Access</dt><dd>{status.claude.detail}</dd></div>
       </dl>
     </details>}
-    {confirmRecreate && <Dialog title="Recreate Runner?" close={() => setConfirmRecreate(false)}>
+    {confirmRecreate && <Dialog title="Recreate Runner?" locked={busy} close={() => setConfirmRecreate(false)}>
       <p className="dialog-copy">Deletes the runner VM and all its images.</p>
       <ErrorNotice error={error}/>
-      <div className="dialog-actions"><button className="button secondary" data-autofocus onClick={() => setConfirmRecreate(false)}>Cancel</button><button className="button primary" disabled={busy} onClick={() => void startRunner(true)}>Recreate Runner</button></div>
+      <div className="dialog-actions"><button className="button secondary" data-autofocus disabled={busy} onClick={() => setConfirmRecreate(false)}>Cancel</button><button className="button destructive" disabled={busy} onClick={() => void startRunner(true)}>Recreate Runner</button></div>
     </Dialog>}
   </>;
 }

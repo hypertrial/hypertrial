@@ -55,3 +55,20 @@ test('a 401 from /state after a restart shows the Dock state', async ({ page }) 
   await expect(page.getByRole('paragraph').filter({ hasText: 'Click Duke in the Dock to sign in.' })).toBeVisible();
   await expect(page.getByText('Couldn’t load workspace state.')).toHaveCount(0);
 });
+
+test('Try Again immediately reloads workspace state after a new session', async ({page}) => {
+  let sessions = 0;
+  await page.route('**/api/v1/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if(path.endsWith('/events')) return route.abort();
+    if(path.endsWith('/session')) return route.fulfill({json:{csrfToken:'fixture-' + ++sessions}});
+    if(path.endsWith('/state')) return sessions > 1 ? route.fulfill({json:snapshot}) : route.fulfill({status:401,json:{error:'Session expired.'}});
+    if(path.endsWith('/audits')) return route.fulfill({json:{audits:[]}});
+    if(path.endsWith('/system')) return route.fulfill({status:503,json:{error:'Unavailable'}});
+    return route.fulfill({json:needsEmpty});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Try Again'}).click();
+  await expect(page.getByRole('heading',{name:'Home',exact:true})).toBeVisible({timeout:3000});
+  expect(sessions).toBe(2);
+});

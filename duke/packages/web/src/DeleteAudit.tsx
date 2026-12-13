@@ -20,7 +20,7 @@ export default function DeleteAuditDialog({ audit, close, deleted }: { audit: Pi
     <ErrorNotice error={remove.error}/>
     <div className="dialog-actions">
       <button className="button secondary" data-autofocus onClick={close} disabled={remove.isPending}>Cancel</button>
-      <button className="button primary" disabled={remove.isPending} onClick={() => remove.mutate()}>Delete Audit</button>
+      <button className="button destructive" disabled={remove.isPending} onClick={() => remove.mutate()}>Delete Audit</button>
     </div>
   </Dialog>;
 }

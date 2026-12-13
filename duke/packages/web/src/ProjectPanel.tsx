@@ -80,13 +80,13 @@ function RemoveRepository({ project }: { project: Project }) {
     onSuccess: () => { void client.invalidateQueries({ queryKey: ['state'] }); navigate('/'); },
   });
   return <>
-    <button className="button secondary" onClick={() => setConfirm(true)}>Remove Repository</button>
-    {confirm && <Dialog title="Remove Repository?" close={() => setConfirm(false)}>
+    <button className="button secondary" onClick={() => { remove.reset(); setConfirm(true); }}>Remove Repository</button>
+    {confirm && <Dialog title="Remove Repository?" locked={remove.isPending} close={() => setConfirm(false)}>
       <p className="dialog-copy">Hypertrial stops tracking {project.name}. The repository on disk is not changed.</p>
       <ErrorNotice error={remove.error}/>
       <div className="dialog-actions">
-        <button className="button secondary" data-autofocus onClick={() => setConfirm(false)}>Cancel</button>
-        <button className="button primary" disabled={remove.isPending} onClick={() => remove.mutate()}>Remove Repository</button>
+        <button className="button secondary" data-autofocus disabled={remove.isPending} onClick={() => setConfirm(false)}>Cancel</button>
+        <button className="button destructive" disabled={remove.isPending} onClick={() => remove.mutate()}>{remove.isPending ? "Removing Repository…" : "Remove Repository"}</button>
       </div>
     </Dialog>}
   </>;

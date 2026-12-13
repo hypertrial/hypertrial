@@ -4,7 +4,8 @@ import { Link } from 'react-router-dom';
 import type { AuditListItem, NeedsList, Project, Snapshot } from '@hypertrial/contracts';
 import { dismissNeed, getAudit, restoreNeed } from './api';
 import { auditStatusText, auditTitle, auditTone, countsSentence, currentSentence, isLiveAudit, money, spendAcross, statusSentence } from './audit-model';
-import { auditHref } from './ProjectPanel';
+import { FolderGit2, ArrowRight } from 'lucide-react';
+import { auditHref, projectHref } from './ProjectPanel';
 import Stepper from './Stepper';
 import { ErrorNotice, Status } from './ui';
 import { useWorkspace } from './workspace';
@@ -28,19 +29,21 @@ export default function Home({ data, needs, audits, add }: { data: Snapshot; nee
   const newestFirst = (a: { audit: AuditListItem }, b: { audit: AuditListItem }) => Date.parse(b.audit.created) - Date.parse(a.audit.created);
   const running = named.filter(({ audit }) => isLiveAudit(audit)).sort(newestFirst);
   const finished = named.filter(({ audit }) => audit.status === 'published').sort(newestFirst).slice(0, 5);
+  const firstRun = review && (!data.projects.length || (audits.isSuccess && !audits.data.audits.length));
+  const showNeeds = !firstRun || !needs.isSuccess || items.length > 0 || dismissed.length > 0;
   return <div className={`page ${review ? "workflow-review workflow-home" : ""}`}>
-    <header className="page-header">{review && <p className="workflow-eyebrow">Your Workspace</p>}<h1>{review ? "Inbox" : "Home"}</h1>{review && <p className="page-description">The decisions, active work and results that need your attention.</p>}</header>
+    <header className="page-header">{review && <p className="workflow-eyebrow">Your Workspace</p>}<h1>{review ? "Inbox" : "Home"}</h1>{review && !firstRun && <p className="page-description">Decisions, active audits and recent reports.</p>}</header>
 
-    <section className="home-section" aria-labelledby="needs-title">
+    {showNeeds && <section className="home-section" aria-labelledby="needs-title">
       <h2 id="needs-title">{heading}</h2>
       <ErrorNotice error={dismiss.error ?? restore.error}/>
       {needs.isPending && <p className="page-description" role="status">Checking…</p>}
-      {needs.isError && <p className="page-description" role="status">Couldn’t load what needs you. <button className="button ghost" onClick={() => void needs.refetch()}>Retry</button></p>}
-      {needs.isSuccess && !items.length && data.projects.length > 0 && <p className="quiet-line">Nothing is waiting for you right now.</p>}
-      {needs.isSuccess && !data.projects.length && <div className="quiet-state">
+      <ErrorNotice error={needs.isError && 'Couldn’t load what needs you.'} retry={() => void needs.refetch()}/>
+      {!review && needs.isSuccess && !items.length && data.projects.length > 0 && <p className="quiet-line">Nothing is waiting for you right now.</p>}
+      {!review && needs.isSuccess && !data.projects.length && <div className="quiet-state">
         <div>
           <strong>No Projects Yet</strong>
-          <p>{review ? "Connect a local repository, choose a revision and scope, and start your first audit." : "Add a repository to start."}</p>
+          <p>Add a repository to start.</p>
           <div className="section-actions"><button className="button secondary" onClick={add}>Add Repository</button></div>
         </div>
       </div>}
@@ -62,11 +65,13 @@ export default function Home({ data, needs, audits, add }: { data: Snapshot; nee
           </li>)}
         </ul>}
       </>}
-    </section>
-
+    </section>}
+    {firstRun && <FirstAudit projects={data.projects} add={add}/>}
+    {audits.isPending && <p role="status">Loading audits…</p>}
+    {audits.isError && <ErrorNotice error="Couldn’t load audits." retry={() => void audits.refetch()}/>}
+    {!firstRun && audits.data && <>
     <section className="home-section" aria-labelledby="running-title">
       <h2 id="running-title">Running Now</h2>
-      {audits.isError && <p className="page-description" role="status">Couldn’t load audits.</p>}
       {audits.isSuccess && !running.length && <p className="quiet-line">Nothing is running.</p>}
       {running.length > 0 && <ul className="work-list">
         {running.map(({ audit, project }) => <RunningRow key={audit.id} audit={audit} project={project}/>)}
@@ -74,7 +79,10 @@ export default function Home({ data, needs, audits, add }: { data: Snapshot; nee
     </section>
 
     <section className="home-section" aria-labelledby="finished-title">
-      <h2 id="finished-title">Recently Finished</h2>
+      <div className="page-title-row">
+        <h2 id="finished-title">Recently Finished</h2>
+        {review && finished.length > 0 && <Link className="text-button" to="/reports">All Reports</Link>}
+      </div>
       {audits.isSuccess && !finished.length && <p className="quiet-line">No audits have finished yet.</p>}
       {finished.length > 0 && <ul className="work-list">
         {finished.map(({ audit, project }) => {
@@ -87,7 +95,23 @@ export default function Home({ data, needs, audits, add }: { data: Snapshot; nee
       </ul>}
       {audits.isSuccess && audits.data.audits.length > 0 && <p className="quiet-line">Total spent: {spendAcross(audits.data.audits)}</p>}
     </section>
+    </>}
   </div>;
+}
+
+function FirstAudit({ projects, add }: { projects: Project[]; add: () => void }) {
+  return <section className="first-audit" aria-labelledby="first-title">
+    <FolderGit2 size={26} aria-hidden="true"/>
+    <h2 id="first-title">{projects.length ? 'Set Up Your First Audit' : 'Connect Your First Repository'}</h2>
+    <p>{projects.length ? 'Choose a project to review the revision, scope and spending limits before you start.' : 'Add a local Git repository. You’ll choose a revision, the files to check and a spending limit before the audit starts.'}</p>
+    {!projects.length
+      ? <button className="button primary" onClick={add}>Add Repository</button>
+      : <ul className="work-list">{projects.map(project =>
+        <li key={project.id} className="work-row">
+          <div className="work-main"><strong>{project.name}</strong><small>{project.path}</small></div>
+          <Link className="button primary" to={projectHref(project.id) + '/audits/new'} aria-label={'Set Up Audit for ' + project.name}>Set Up Audit <ArrowRight size={16}/></Link>
+        </li>)}</ul>}
+  </section>;
 }
 
 // A live audit in Running Now: its stage, the one sentence on what it is doing, and its spend. Only one audit runs, so its detail is read here.

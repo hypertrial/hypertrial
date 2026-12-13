@@ -12,8 +12,18 @@
 .workflow-review .work-list, .workflow-review .audit-list { border-radius: .7rem; overflow: hidden; }
 .workflow-review .work-row, .workflow-review .audit-row { padding: 1.15rem; }
 .workflow-review .work-main, .workflow-review .audit-main { min-width: 0; overflow-wrap: anywhere; }
-.workflow-review .quiet-state { padding: 2rem; border-radius: .7rem; }
-.workflow-review .workflow-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.workflow-review .quiet-state { padding: clamp(1rem, 3vw, 2rem); border-radius: .7rem; }
+.first-audit { padding: clamp(1.25rem, 3.2vw, 2.5rem); margin-block: 2rem; border-radius: var(--radius-lg); background: var(--sidebar); }
+.first-audit > svg { color: var(--link); margin-bottom: .85rem; }
+.first-audit h2 { font-size: 1.3rem; }
+.first-audit > p { max-width: 56ch; color: var(--muted); margin: .5rem 0 1.25rem; }
+.first-audit .work-list { max-width: 46rem; }
+.first-audit .work-main small { font-family: var(--mono); }
+.workflow-home .home-section .page-title-row { margin-bottom: .75rem; }
+.workflow-home .home-section .page-title-row a:hover { text-decoration: underline; }
+.workflow-reports .quiet-state p + .button { margin-top: .75rem; }
+.ht .workflow-reports .report-filter { margin-block: 1.5rem 1rem; }
+.workflow-review .workflow-section-heading { margin-bottom: .75rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
 .workflow-sort { display: flex; align-items: center; gap: .6rem; font-size: .85rem; }
 .workflow-compare, .workflow-setup-note { border: 1px solid var(--line); border-radius: .7rem; padding: 1rem 1.2rem; margin: 1rem 0; }
 .workflow-compare { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
@@ -36,8 +46,18 @@
 .ht .workflow-setup .audit-form > * { grid-column: 1 / -1; }
 .ht .workflow-setup .audit-section { margin: 0 0 1.25rem; }
 .ht .workflow-setup .workflow-setup-note { background: var(--sidebar); border: none; margin-top: 0; }
-.ht .workflow-setup .audit-form input[type=checkbox] { width: auto; accent-color: var(--accent); }
-.ht .setup-confirmation { color: var(--muted); font-size: var(--type-control); text-align: end; }
+.ht .workflow-setup .scope-picker { margin-bottom: .6rem; }
+.ht .workflow-setup #scope-hint { margin-bottom: 1rem; font-size: var(--type-small); }
+.ht .workflow-setup .resolved-commit { font-size: var(--type-small); }
+.ht .workflow-setup .page-description { overflow-wrap: anywhere; }
+.ht .setup-actions { gap: .75rem; align-items: center; margin-top: 0; border-top: 1px solid var(--line); padding-block: 1rem; }
+.ht .setup-confirmation { margin-right: auto; color: var(--muted); font-size: var(--type-control); }
+.ht .setup-actions .error { width: 100%; }
+@media (max-width: 700px) {
+  .ht .workflow-setup .audit-section { padding: 1rem; }
+  .ht .setup-confirmation { flex-basis: 100%; }
+  .ht .setup-actions .button { flex: 1; }
+}
 .ht .workflow-compare-controls label { margin-bottom: 0; }
 .ht .work-row:last-child, .ht .audit-row:last-child { border-bottom-color: transparent; }
 @media (min-width: 1150px) {

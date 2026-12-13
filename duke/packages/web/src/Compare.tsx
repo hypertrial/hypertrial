@@ -95,7 +95,7 @@ export default function Compare({ data }: { data: Snapshot }) {
         <h1>Compare Reports</h1>
         <p>Compare published snapshots from this project. A missing finding does not prove a fix.</p>
       </header>
-      <ErrorNotice error={audits.error} />
+      <ErrorNotice error={audits.error} retry={() => void audits.refetch()} />
       {audits.isPending && <p role="status">Loading reports…</p>}
       {published.length < 2 && audits.isSuccess && <p>Publish two reports in this project to compare them.</p>}
       {published.length >= 2 && (
@@ -126,8 +126,8 @@ export default function Compare({ data }: { data: Snapshot }) {
           {(!published.some((a) => a.id === from) || !published.some((a) => a.id === to) || from === to) && (
             <p role="alert">Choose two different published reports in this project.</p>
           )}
-          <ErrorNotice error={source.error} />
-          <ErrorNotice error={target.error} />
+          <ErrorNotice error={source.error} retry={() => void source.refetch()} />
+          <ErrorNotice error={target.error} retry={() => void target.refetch()} />
           {valid && (target.isPending || source.isPending) && <p role="status">Reading both published snapshots…</p>}
           {left && right && (
             <>

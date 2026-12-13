@@ -13,7 +13,7 @@ type Proposal = NonNullable<ChatTurn['proposedEdits']>;
 
 // Questions about the audit, answered from its own records. The model's text is shown as plain text; its links open
 // the record they name. A proposed change is offered only where the specification is editable, and applied only when the person chooses to.
-export default function AuditChat({ audit, editable, context, onClaimOpen }: { audit: AuditDetail; editable: boolean; context?: string; onClaimOpen?: () => void }) {
+export default function AuditChat({ audit, editable, context, clearContext, onClaimOpen }: { audit: AuditDetail; editable: boolean; context?: string; clearContext?: () => void; onClaimOpen?: () => void }) {
   const { review } = useWorkspace();
   const client = useQueryClient();
   const { refresh } = useAuditActions(audit.id);
@@ -81,10 +81,11 @@ export default function AuditChat({ audit, editable, context, onClaimOpen }: { a
     setLinked(link);
   };
   const turns = history.data?.turns ?? [];
-  return <section className="audit-section" aria-labelledby="chat-title">
-    <h2 id="chat-title">Ask About This Audit</h2>
+  return <section className="audit-section" aria-labelledby={review && onClaimOpen ? undefined : 'chat-title'}>
+    {!(review && onClaimOpen) && <h2 id="chat-title">Ask About This Audit</h2>}
     {review && <p className="claim-meta">One thread for this audit. Sending uses the audit budget. {money(Math.max(0, audit.budget.dollars - audit.meter.spentDollars))} remaining.</p>}
-    {history.error && <ErrorNotice error={history.error}/>}
+    {history.isPending && <p role="status">Loading questions…</p>}
+    <ErrorNotice error={history.error} retry={() => void history.refetch()}/>
     {history.data && turns.length === 0 && <p className="claim-meta">No questions yet.</p>}
     <ol className="chat-thread">{turns.map((turn, index) => <li className={`chat-turn chat-${turn.role}`} key={index}>
       <p className="chat-text">{turn.text}</p>
@@ -102,10 +103,16 @@ export default function AuditChat({ audit, editable, context, onClaimOpen }: { a
     {sending && <p role="status">Sending question…</p>}
     {!sending && latestSend?.status === 'error' && <p className="notice" role="status">{latestSend.error instanceof RequestError && latestSend.error.status === 409 ? latestSend.error.message : 'The question did not send. Try again.'}</p>}
     {unavailable && <p className="page-description">{audit.meter.running !== null ? 'Chat is not available while a run is live.' : 'Chat is not available because the budget is used up. Raise the budget to ask a question.'}</p>}
-    {context && <p className="claim-meta">Context: {context}</p>}
     <form className="chat-form" onSubmit={event => { event.preventDefault(); if (message.trim() && question.length <= 4000 && !unavailable && client.isMutating({ mutationKey, exact: true }) === 0) ask.mutate({ auditId: audit.id, text: question, draft: message }); }}>
+      {context && <div className="chat-context">
+        <p className="claim-meta">Context: {context}</p>
+        <button type="button" className="text-button" onClick={event => {
+          event.currentTarget.form?.querySelector('textarea')?.focus();
+          clearContext?.();
+        }}>Remove Context</button>
+      </div>}
       <label>Question<textarea rows={2} maxLength={4000} value={message} disabled={unavailable} onChange={event => setMessage(event.target.value)}/></label>
-      {question.length > 4000 && <p role="status">The question and context must fit within 4,000 characters.</p>}
+      {question.length > 4000 && <p role="status">The question and context exceed 4,000 characters by {question.length - 4000}. Shorten the question or remove the context.</p>}
       <div className="section-actions"><button className="button primary" disabled={unavailable || sending || !message.trim() || question.length > 4000}>Ask</button></div>
     </form>
     {linked && <RecordDialog auditId={audit.id} link={linked} close={() => setLinked(undefined)}/>}

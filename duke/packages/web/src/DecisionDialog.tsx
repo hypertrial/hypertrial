@@ -70,8 +70,8 @@ export default function DecisionDialog({ kind, audit, digest, close, refused }: 
       </dl>
     </>}
     <div className="dialog-actions">
-      <button className="button secondary" onClick={close} disabled={commit.isPending}>Cancel</button>
-      {summary && <button className="button primary" data-autofocus disabled={commit.isPending} onClick={approve}>{kind === 'cas.approval' ? 'Approve Specification' : 'Mark Review Complete'}</button>}
+      <button className="button secondary" onClick={close} disabled={prepare.isPending || commit.isPending}>Cancel</button>
+      {summary && <button className="button primary" disabled={commit.isPending} onClick={approve}>{kind === 'cas.approval' ? 'Approve Specification' : 'Mark Review Complete'}</button>}
     </div>
   </Dialog>;
 }

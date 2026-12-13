@@ -162,22 +162,44 @@ def page(store: Store, report: Report, digest: str) -> str:
     scope = ", ".join(report.scope.paths) or "the whole revision"
     # The server permits static inline CSS; the document remains readable without it.
     style = """<style>
-:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
-body { max-width: 76rem; margin: auto; padding: 1rem; overflow-wrap: anywhere; }
+:root {
+  color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5;
+  --line: light-dark(#dce1ec, #424a60); --panel: light-dark(#f4f6fb, #202840);
+  --muted: light-dark(#535e77, #acb7d2); --accent: light-dark(#334d93, #adcaff);
+  color: light-dark(#191d38, #eff2ff); background: light-dark(white, #161b2c);
+}
+body { max-width: 68rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); overflow-wrap: anywhere; }
+h1, h2, h3, h4 { line-height: 1.25; letter-spacing: -.025em; margin-bottom: .5rem; }
+h1, h3, p { margin-top: 0; } h2 { margin-top: 2rem; font-size: 1.3rem; }
+header strong { color: var(--accent); } header p { max-width: 72ch; }
 code, pre, .digest { overflow-wrap: anywhere; word-break: break-word; }
-pre { white-space: pre-wrap; padding: .8rem; border: 1px solid; border-radius: .4rem; }
-ul.counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .6rem; padding: 0; list-style: none; }
-ul.counts li, article { border: 1px solid; border-radius: .5rem; padding: .8rem; }
-ul.counts strong { display: block; font-size: 1.6rem; }
-article { margin: 1rem 0; } dt { font-weight: bold; } dd { margin: 0 0 .6rem; }
-details { margin: .6rem 0; padding: .5rem; border: 1px solid; border-radius: .4rem; }
-summary { cursor: pointer; overflow-wrap: anywhere; } .digest { display: block; font-size: .85em; }
+pre { white-space: pre-wrap; padding: .8rem; background: var(--panel); border-radius: .4rem; }
+ul { padding-left: 1.25rem; }
+.counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; padding: 0; list-style: none; }
+.counts li { padding: .75rem; background: var(--panel); border-radius: .5rem; font-size: .9rem; }
+.counts strong { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+article { border: 1px solid var(--line); border-radius: .6rem; padding: 1rem; margin: 1rem 0; }
+dt { color: var(--muted); font-size: .875rem; font-weight: 600; } dd { margin: 0 0 .6rem; }
+details { border-top: 1px solid var(--line); }
+summary { cursor: pointer; color: var(--accent); padding-block: .75rem; }
+summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.digest, footer { display: block; font-size: .85rem; color: var(--muted); }
+@media (max-width: 38rem) { .counts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@page { margin: 14mm; }
+@media print {
+  :root { color-scheme: light; --muted: #333; --accent: #191d38; }
+  body { padding: 0; font-size: 10pt; }
+  .counts li { border: 1px solid var(--line); }
+  h1, h2, h3, h4, dt, summary { break-after: avoid; }
+  .counts, article:not(:has(details[open])), footer { break-inside: avoid; }
+  pre { font-size: 8pt; }
+}
 </style>"""
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>Audit {_text(report.audit)} report</title>{style}</head><body><main>\n"
-        f"<h1>Audit report</h1><p>{_text(report.summary)}</p>"
+        f"<header><strong>Hypertrial</strong><h1>Audit report</h1><p>{_text(report.summary)}</p></header>"
         f'<ul class="counts">{tally}</ul>'
         f"<p>Audit {_text(report.audit)} at revision <code>{_text(report.revision)}</code>; "
         f"scope: {_text(scope)}.</p>"

@@ -49,3 +49,20 @@ test('at 800px the menu closes when the link to the open page is chosen', async 
   await expect(menu).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByRole('link', { name: 'Home', exact: true })).toBeHidden();
 });
+
+test('Classic mobile backdrop closes the menu and restores the page', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mock(page, snapshot);
+  await page.goto('/');
+  const menu = page.getByRole('button', { name: 'Menu', exact: true });
+  await menu.click();
+  await expect(page.getByRole('link', { name: 'Home', exact: true })).toBeFocused();
+  await page.mouse.click(180, 810);
+  await expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await expect(menu).toBeFocused();
+  await expect(page.getByRole('main')).toBeVisible();
+  await menu.click();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+  await expect(page.getByRole('main')).toBeVisible();
+});

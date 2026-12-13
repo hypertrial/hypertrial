@@ -103,7 +103,7 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       {groups[status].length === 0 && <p className="claim-meta">No paths.</p>}
       <ul>{groups[status].map(row => <li key={row.path}>
         <code>{row.path}</code> {row.claimIds.length > 0 && <small>Claims {row.claimIds.join(', ')}</small>}
-        {editable && <button className="button ghost" disabled={save.isPending} aria-label={`Set Coverage for ${row.path}`} onClick={() => show({ kind: 'coverage', path: row.path })}>Edit</button>}
+        {editable && <button className="button ghost" disabled={save.isPending} aria-label={`Edit Coverage for ${row.path}`} onClick={() => show({ kind: 'coverage', path: row.path })}>Edit</button>}
       </li>)}</ul>
     </div>)}
     {audit.status === 'awaiting_cas_approval' && <div className="approve-bar">
@@ -116,8 +116,8 @@ export default function CasReview({ audit, cas, editable, busy = false }: { audi
       <p className="dialog-copy">Claim <code>{open.claim.id}</code> is removed from the specification.</p>
       <ErrorNotice error={saveProblem}/>
       <div className="dialog-actions">
-        <button className="button secondary" data-autofocus onClick={() => setOpen(undefined)}>Cancel</button>
-        <button className="button primary" disabled={save.isPending} onClick={() => submitEdit(removeClaimEdit(open.claim.id))}>Remove Claim</button>
+        <button className="button secondary" data-autofocus disabled={save.isPending} onClick={() => setOpen(undefined)}>Cancel</button>
+        <button className="button destructive" disabled={save.isPending} onClick={() => submitEdit(removeClaimEdit(open.claim.id))}>Remove Claim</button>
       </div>
     </Dialog>}
     {open?.kind === 'coverage' && <CoverageDialog cas={open.snapshot} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={submitEdit}/>}

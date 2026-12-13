@@ -47,22 +47,22 @@ export function KeychainSection({ status, signedIn }: { status: ApiKeyStatus; si
           <input id={fieldId} type="password" autoComplete="off" spellCheck={false} required value={secret} disabled={save.isPending} onChange={event => setSecret(event.target.value)}/>
           <div className="section-actions">
             <button className="button primary" type="submit" disabled={save.isPending}>Set</button>
-            {status.set && <button className="button secondary" type="button" onClick={() => setReplacing(false)}>Cancel</button>}
+            {status.set && <button className="button secondary" type="button" disabled={save.isPending} onClick={() => { setSecret(''); save.reset(); setReplacing(false); }}>Cancel</button>}
           </div>
         </form>
         : status.error
           ? <div className="section-actions"><button className="button secondary" onClick={() => void refresh()}>Check Again</button></div>
           : <div className="section-actions">
           <button className="button secondary" onClick={() => setReplacing(true)}>Replace</button>
-          <button className="button secondary" onClick={() => setConfirmClear(true)}>Clear</button>
+          <button className="button secondary" onClick={() => { clear.reset(); setConfirmClear(true); }}>Clear</button>
         </div>}
     </div>
-    {confirmClear && <Dialog title="Clear Claude API Key?" close={() => setConfirmClear(false)}>
+    {confirmClear && <Dialog title="Clear Claude API Key?" locked={clear.isPending} close={() => setConfirmClear(false)}>
       <p className="dialog-copy">Hypertrial deletes the key from your macOS Keychain. You will need an active ant sign-in or another key for future runs.</p>
       <ErrorNotice error={clear.error}/>
       <div className="dialog-actions">
-        <button className="button secondary" data-autofocus onClick={() => setConfirmClear(false)}>Cancel</button>
-        <button className="button primary" disabled={clear.isPending} onClick={() => clear.mutate()}>Clear</button>
+        <button className="button secondary" data-autofocus disabled={clear.isPending} onClick={() => setConfirmClear(false)}>Cancel</button>
+        <button className="button destructive" disabled={clear.isPending} onClick={() => clear.mutate()}>Clear</button>
       </div>
     </Dialog>}
   </section>;

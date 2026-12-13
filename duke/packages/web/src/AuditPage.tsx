@@ -13,7 +13,7 @@ import ReportView from './ReportView';
 import RunningAuditNote, { runningNoteId } from './RunningAuditNote';
 import Stepper from './Stepper';
 import { projectHref } from './ProjectPanel';
-import { Dialog, Empty, ErrorNotice, Status } from './ui';
+import { closeActionMenu, Dialog, Empty, ErrorNotice, Status } from './ui';
 
 import { Copy, MessageSquare, MoreHorizontal, X } from 'lucide-react';
 import { Resizer, useWorkspace, WorkspaceContext } from './workspace';
@@ -37,7 +37,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
     media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
-  useEffect(() => { if (chat !== undefined) inspector.current?.focus(); }, [chat, small]);
+  useEffect(() => { if (chat !== undefined) inspector.current?.focus(); }, [chat !== undefined, small]);
   const navigate = useNavigate();
   const project = data.projects.find(item => item.id === id);
   const detail = useQuery({
@@ -57,7 +57,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
   const cas = useQuery({ queryKey: ['cas', auditId], queryFn: () => getCas(auditId!), enabled: needsSpecification });
   if (!project) return <Empty title="Project Not Found"><Link to="/">Return to Home</Link></Empty>;
   if (otherProject || (detail.error instanceof RequestError && detail.error.status === 404)) return <Empty title="Audit Not Found"><Link to={projectHref(project.id)}>Return to the Project</Link></Empty>;
-  if (!audit) return <div className="page"><div className="page-body">{detail.error ? <ErrorNotice error={detail.error}/> : <p className="page-description" role="status">Loading audit…</p>}</div></div>;
+  if (!audit) return <div className="page"><div className="page-body">{detail.error ? <ErrorNotice error={detail.error} retry={() => void detail.refetch()}/> : <p className="page-description" role="status">Loading audit…</p>}</div></div>;
   // A specification edited by a person leaves the audit drafting, with nothing running; it is checked again from its review.
   // A preparation is a run, so it shows the running view whatever the audit's status says.
   const editing = (!!audit.needsRecheck || isEditedSpecification(audit, cas.data)) && !audit.preparing;
@@ -71,8 +71,8 @@ export default function AuditPage({ data }: { data: Snapshot }) {
   const canChat = !running && (specification || audit.status === 'held' || report);
   const panelOpen = canChat && review && chat !== undefined;
   const closeChat = () => { setChat(undefined); chatTrigger.current?.focus(); };
-  const thread = canChat && <AuditChat audit={audit} context={chat} onClaimOpen={small ? closeChat : undefined} editable={specification || (audit.status === 'held' && audit.holdAction === 'edit_specification')}/>;
-  const remove = summary && canDeleteAudit(state) && <button className="button ghost danger" onClick={() => setDeleting(true)}>Delete Audit</button>;
+  const thread = canChat && <AuditChat audit={audit} context={chat} clearContext={() => setChat('')} onClaimOpen={small ? closeChat : undefined} editable={specification || (audit.status === 'held' && audit.holdAction === 'edit_specification')}/>;
+  const remove = summary && canDeleteAudit(state) && <button className="button ghost danger" onClick={event => { closeActionMenu(event.currentTarget); setDeleting(true); }}>Delete Audit</button>;
   const status = <Status value={auditTone(state)} label={auditStatusText(state)}/>;
   const title = summary ? `Audit ${summary.number}` : 'Audit';
   return <WorkspaceContext.Provider value={{ ...workspace, ask: setChat }}>
@@ -105,7 +105,7 @@ export default function AuditPage({ data }: { data: Snapshot }) {
           {!running && audit.status === 'interrupted' && <InterruptedView audit={audit} busy={other}/>}
           {!running && audit.status === 'incomplete' && <IncompleteView audit={audit} projectId={project.id}/>}
           {specification && cas.data && <CasReview audit={audit} cas={cas.data} editable busy={!!other}/>}
-          {specification && !cas.data && (cas.error ? <ErrorNotice error={cas.error}/> : <p role="status">Loading specification…</p>)}
+          {specification && !cas.data && (cas.error ? <ErrorNotice error={cas.error} retry={() => void cas.refetch()}/> : <p role="status">Loading specification…</p>)}
           {report && (review ? <Suspense fallback={<p role="status">Loading report…</p>}><ReportWorkspace key={audit.report?.digest} audit={audit} published={published}/></Suspense> : <ReportView audit={audit} published={published}/>)}
           {!review && <>{thread}{remove && <div className="section-actions audit-footer">{remove}</div>}</>}
           {deleting && summary && <DeleteAuditDialog audit={summary} close={() => setDeleting(false)} deleted={() => navigate(projectHref(project.id))}/>}

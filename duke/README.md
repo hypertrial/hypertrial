@@ -14,11 +14,18 @@ Duke launches the local Hypertrial interface. Start it with `make dev` from the 
 
 Review markers and selections are local to the audit and exact artifact digest. They have no effect on approvals or evidence. Deleting an unpublished, idle audit also clears its markers.
 
+## Before starting an audit
+
+If Hypertrial cannot check for a running audit, select **Retry**. This repeats the check without starting a run. If Claude access is missing, open **Settings** from the model section in a new tab. Return to the setup form and confirm the model and limits. Pressing Enter in a limit field leaves the form open. Activate **Start Audit** to submit it.
+
+If your session expires, open Duke from the Dock, then select **Refresh** in the original tab to keep your draft. Refresh only retries reads.
+
 ## Navigation and settings
 
 - Use **⌘ K** or **Ctrl K** for projects, audits, revisions and actions. Use the arrow keys and Enter to choose a result. Escape closes search.
 - Drag a divider or focus it and use Left and Right. At phone widths, select an item to move to its details and use **Back to List** to return.
 - **Settings → Appearance → Workspace** switches between Review and Classic without moving projects or changing audit records. Review is the default when no preference has been saved. Theme, density, panel widths and audit defaults are saved locally.
+- In **Audit Defaults**, wait for **Defaults saved**. If saving fails, the form keeps your edits and shows the error even if you change the theme. Select **Save Defaults** to try again.
 - Settings also shows the runner, proof tools, Claude access and diagnostics. Use an existing `ant auth login` session or set a key in macOS Keychain.
 
 See the [workspace specification](../docs/review-workspace.md) for read contracts, compatibility and verification. Run `make check` for types and unit tests or `make verify` for the browser suite too.

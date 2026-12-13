@@ -54,10 +54,15 @@
 .scope-tree{list-style:none;margin:0;padding:0}
 .scope-tree .scope-tree{padding-left:28px}
 .scope-tree > li{margin:2px 0}
-.scope-row{display:flex;align-items:center;gap:4px}
-.scope-toggle{flex:none;width:28px;height:28px;padding:0;text-align:center}
-.scope-row label{display:flex;align-items:center;gap:6px;margin:0;font-size:var(--type-control);color:var(--text)}
-.scope-picker input[type=checkbox]{width:auto;margin:0;padding:0;flex:none}
+.scope-row{display:flex;align-items:center;gap:8px;min-height:2.5rem}
+.scope-row .scope-toggle{flex:none;width:2.25rem;height:2.25rem;padding:0;text-align:center;font-size:1.05rem}
+.scope-row label{display:flex;align-items:center;gap:10px;cursor:pointer;min-height:2.5rem;margin:0;font-size:var(--type-control);color:var(--text)}
+.scope-picker input[type=checkbox],.audit-form .notice input[type=checkbox]{inline-size:1.5rem;block-size:1.5rem;display:inline-block;vertical-align:middle;margin:0;padding:0;flex:none;accent-color:var(--accent)}
+.scope-row:focus-within,.scope-row:hover{background:var(--soft);border-radius:var(--radius)}
+@media(max-width:620px){
+  .scope-row label,.scope-row .scope-toggle{min-height:2.75rem}
+  .scope-tree .scope-tree{padding-left:1rem}
+}
 .chat-thread{list-style:none;margin:0 0 16px;padding:0}
 .chat-turn{padding:10px 0;border-bottom:1px solid var(--line)}
 .chat-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--type-control);margin:0 0 6px}

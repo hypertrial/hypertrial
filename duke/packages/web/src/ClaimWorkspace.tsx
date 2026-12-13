@@ -77,7 +77,7 @@ export default function ClaimWorkspace({
         claim.kind === kind ||
         (kind === 'changed' && changed(claim)) ||
         (kind === 'unreviewed' && !progress.reviewed.includes(claim.id))) &&
-      `${claim.id} ${claim.text}`.toLowerCase().includes(filter.toLowerCase())
+      `${claim.id} ${claim.text}`.toLowerCase().includes(filter.trim().toLowerCase())
   );
   const selected = sorted.find(({ claim }) => claim.id === (linkedClaim || progress.selected))?.claim ?? sorted[0]?.claim;
   useEffect(() => {
@@ -108,28 +108,37 @@ export default function ClaimWorkspace({
   return (
     <div className="claim-workspace">
       <ReviewLayout
+        title={
+          <>
+            Claims <span className="count">{cas.claims.length}</span>
+          </>
+        }
         nav={
           <>
-            <h3>
-              Claims <span className="count">{cas.claims.length}</span>
-            </h3>
-            <label>
-              Search Claims
-              <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search claims" />
-            </label>
-            <label>
-              Filter Claims
-              <select value={kind} onChange={(event) => setKind(event.target.value)}>
-                <option value="all">All Claims</option>
-                <option value="unknown">Unknown</option>
-                <option value="inference">Inference</option>
-                <option value="observation">Observation</option>
-                <option value="changed" disabled={!prior.data}>
-                  Changed
-                </option>
-                <option value="unreviewed">Unreviewed</option>
-              </select>
-            </label>
+            <div className="review-filters">
+              <label>
+                Search Claims
+                <input
+                  type="search"
+                  value={filter}
+                  onChange={(event) => setFilter(event.target.value)}
+                  placeholder="ID or text"
+                />
+              </label>
+              <label>
+                Filter Claims
+                <select value={kind} onChange={(event) => setKind(event.target.value)}>
+                  <option value="all">All Claims</option>
+                  <option value="unknown">Unknown</option>
+                  <option value="inference">Inference</option>
+                  <option value="observation">Observation</option>
+                  <option value="changed" disabled={!prior.data}>
+                    Changed
+                  </option>
+                  <option value="unreviewed">Unreviewed</option>
+                </select>
+              </label>
+            </div>
             <p className="claim-meta">
               {progress.reviewed.filter((id) => cas.claims.some((claim) => claim.id === id)).length} of {cas.claims.length}{' '}
               reviewed
@@ -147,7 +156,22 @@ export default function ClaimWorkspace({
               <a href="#claim-coverage">Coverage Map ({Object.keys(cas.coverage).length})</a>
             </p>
             {progress.error && <p role="status">Review progress is unavailable.</p>}
-            <ol className="claim-workspace-list">
+            {sorted.length === 0 && cas.claims.length > 0 && (
+              <div className="review-no-results">
+                <p role="status">No matching claims.</p>
+                <button
+                  className="text-button"
+                  onClick={(event) => {
+                    setKind('all');
+                    setFilter('');
+                    event.currentTarget.closest('nav')?.querySelector('input')?.focus();
+                  }}
+                >
+                  Clear Filters
+                </button>
+              </div>
+            )}
+            <ol className="claim-workspace-list review-items">
               {sorted.map(({ claim }) => (
                 <li key={claim.id}>
                   <button
@@ -310,7 +334,7 @@ export default function ClaimWorkspace({
               </div>
             </article>
           ) : (
-            <p role="status">{cas.claims.length ? 'No matching claims.' : 'The specification has no claims.'}</p>
+            <p>{cas.claims.length ? 'Change the filters to review a claim.' : 'The specification has no claims.'}</p>
           )}
           {prior.data && (
             <section>

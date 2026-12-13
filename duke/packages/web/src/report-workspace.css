@@ -20,7 +20,7 @@
 .rw-counts button:enabled[data-group=bug], .rw-result-label [data-group=bug] { color: var(--danger); background: var(--danger-tint); }
 .rw-counts button:enabled[data-group=gap], .rw-result-label [data-group=gap], .rw-result-label [data-group=model_result_with_gap] { color: var(--warning); background: var(--warning-tint); }
 .rw-counts button:enabled[data-group=established], .rw-result-label [data-group=established] { color: var(--success); background: var(--success-tint); }
-.rw-nav > div { display: grid; grid-template-columns: minmax(0,1fr); gap: .25rem; }
+.rw-nav .review-items > div { display: grid; grid-template-columns: minmax(0,1fr); gap: .25rem; }
 .rw-nav h4 { margin: .7rem 0 .25rem; color: var(--muted); }
 .rw-nav p { color: var(--muted); font-size: var(--type-small); }
 .rw-nav button strong { display: block; font-size: var(--type-caption); font-weight: 620; text-transform: capitalize; }
