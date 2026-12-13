@@ -609,7 +609,64 @@ def test_a_negative_control_for_one_obligation_does_not_cover_another(packages):
     ok, reasons = execute.controls_ok(body, controls, ["queue.enqueue@1", "queue.dequeue@1"])
     assert not ok
     assert reasons == [
-        "no known-bad sequence differs at an observation of obligation queue.dequeue@1"
+        "no known-bad sequence first differs at an observation of obligation queue.dequeue@1"
+    ]
+
+
+def test_a_known_bad_sequence_whose_first_difference_is_setup_covers_no_obligation(packages):
+    body = TraceBody.model_validate(
+        {
+            "entry_point": "harness_queue_ok.WaitingQueue",
+            "steps": [
+                _record_construct(),
+                _record_call("a", []),
+                _record_call("d", ["queue.enqueue@1"]),
+            ],
+        }
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            # changes only the setup step: it is rejected, but it covers no obligation
+            "known_bad": [_sequence(body, {"a": _raises("harness_queue_ok.QueueFull")})],
+        }
+    )
+    ok, reasons = execute.controls_ok(body, controls, ["queue.enqueue@1"])
+    assert not ok
+    assert reasons == [
+        "no known-bad sequence first differs at an observation of obligation queue.enqueue@1"
+    ]
+
+
+def test_a_known_bad_sequence_changing_setup_and_a_tagged_step_does_not_cover_the_tagged_one(
+    packages,
+):
+    body = TraceBody.model_validate(
+        {
+            "entry_point": "harness_queue_ok.WaitingQueue",
+            "steps": [
+                _record_construct(),
+                _record_call("a", []),
+                _record_call("d", ["queue.enqueue@1"]),
+            ],
+        }
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            # changes the setup step a and the tagged step d: the first difference is a
+            "known_bad": [
+                _sequence(
+                    body,
+                    {"a": _raises("harness_queue_ok.QueueFull"), "d": _returns(None)},
+                )
+            ],
+        }
+    )
+    ok, reasons = execute.controls_ok(body, controls, ["queue.enqueue@1"])
+    assert not ok
+    assert reasons == [
+        "no known-bad sequence first differs at an observation of obligation queue.enqueue@1"
     ]
 
 

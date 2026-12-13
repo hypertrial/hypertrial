@@ -302,7 +302,7 @@ def controls_ok(body: TraceBody, controls: Controls, refs: list[str]) -> tuple[b
     """Whether the controls qualify a trace check for the obligation refs it names, with the reasons not.
 
     Every control sequence must first be complete for the trace. Then the comparator must accept every known-good sequence,
-    reject every known-bad one, and reject at an observation tagged with each ref through some known-bad sequence, so that
+    reject every known-bad one, and for each ref some known-bad sequence must first differ at a step tagged with it, so that
     changing one obligation's outcome is detected on its own. Pure and container-free. Both kinds of sequence must be
     declared, so a comparator that accepts everything fails.
     """
@@ -321,7 +321,9 @@ def controls_ok(body: TraceBody, controls: Controls, refs: list[str]) -> tuple[b
             reasons.append(
                 f"known-good sequence {index} is rejected: step {rejected[0]} does not meet its expectation"
             )
-    differing: list[set[str]] = []  # the steps each complete known-bad sequence mismatches
+    first_differing: list[
+        str
+    ] = []  # the first step each complete known-bad sequence mismatches, in trace order
     for index, sequence in enumerate(controls.known_bad):
         problem = _incomplete(body, sequence)
         if problem is not None:
@@ -330,11 +332,13 @@ def controls_ok(body: TraceBody, controls: Controls, refs: list[str]) -> tuple[b
         mismatched = _mismatched(body, sequence)
         if not mismatched:
             reasons.append(f"known-bad sequence {index} is accepted")
-        differing.append(set(mismatched))
+        first_differing.extend(mismatched[:1])
     for ref in refs:
         tagged = {step.id for step in body.steps if ref in step.expect.obligations}
-        if not any(tagged & steps for steps in differing):
-            reasons.append(f"no known-bad sequence differs at an observation of obligation {ref}")
+        if not any(step in tagged for step in first_differing):
+            reasons.append(
+                f"no known-bad sequence first differs at an observation of obligation {ref}"
+            )
     return not reasons, reasons
 
 

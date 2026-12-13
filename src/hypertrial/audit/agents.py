@@ -178,8 +178,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
         "API, and that the check applies to the obligation as written. The harness reads a public attribute with a call step whose "
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
-        "step is setup for the steps after it: tagging it to the obligations those steps test is correct, and is not a reason "
-        'to reject it. Reject a call step tagged to an obligation it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states '
+        "step is setup and names no obligation, and so is a call step that only prepares the starting conditions: such a step "
+        "names no refs, and a call step that names none is not a reason to reject it. Reject a call step tagged to an obligation "
+        'it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states '
         "the obligation itself. A check that soundly tests some of its tagged obligations is qualified for those: list their refs "
         "in obligations, and say in notes why the others are not tested. Revise only when it tests none of them soundly. A trace "
         "tagged to a proof obligation is a witness for it, and is not a reason to revise. Answer each check qualified, revise with notes, or "

@@ -48,43 +48,43 @@ def expecting_steps(check: Check, ref: str) -> list[str]:
     ]
 
 
-def first_mismatch(run: RunRecord, check: Check) -> str | None:
-    """The step of the run's first mismatch in trace order, or None. Only this step can contradict an obligation: a step
-    after it ran from a state the trace did not reach."""
+def cut_step(run: RunRecord, check: Check) -> str | None:
+    """The first step of a trace, in trace order, that the run did not observe matching: a mismatch, an unattempted step or
+    a missing one. Steps after it ran from a state the trace did not reach, so they are evidence for nothing. None for a
+    proof, or a run that matched every step."""
     if not isinstance(check.body, TraceBody):
         return None
-    mismatched = {item.step for item in run.observations if not item.matched}
-    return next((step.id for step in check.body.steps if step.id in mismatched), None)
+    matched = {item.step for item in run.observations if item.matched}
+    return next((step.id for step in check.body.steps if step.id not in matched), None)
 
 
-def _after(check: Check, first: str | None) -> set[str]:
-    """The steps of a trace after its first mismatch; none when the run had no mismatch."""
-    if first is None or not isinstance(check.body, TraceBody):
+def _from_cut(check: Check, cut: str | None) -> set[str]:
+    """The cut step and the steps after it; none when the run has no cut."""
+    if cut is None or not isinstance(check.body, TraceBody):
         return set()
     ids = [step.id for step in check.body.steps]
-    return set(ids[ids.index(first) + 1 :])
+    return set(ids[ids.index(cut) :])
 
 
 def passes(run: RunRecord, check: Check, ref: str) -> bool:
-    """Whether a run passes an obligation: a validated proof of it, or a trace in which every step that expects it ran and
-    matched. An obligation tested only after the run's first mismatch is not passed: it ran from a state the trace did not
-    reach. A run can pass one obligation and fail another, so passing is judged per obligation."""
+    """Whether a run passes an obligation: a validated proof of it, or a trace in which the obligation has a tagged step and
+    every tagged step lies before the run's cut. A run can pass one obligation and fail another, so passing is judged per
+    obligation."""
     if run.proof is not None:
         return run.proof.status is ProofStatus.VALIDATED
     expected = set(expecting_steps(check, ref))
-    matched = {item.step for item in run.observations if item.matched}
-    after = _after(check, first_mismatch(run, check))
-    return bool(expected) and expected <= matched and not expected <= after
+    return bool(expected) and not expected & _from_cut(check, cut_step(run, check))
 
 
 def starting_failure(run: RunRecord, check: Check, ref: str) -> str | None:
-    """The first mismatched step when the obligation is tested only after it, so its starting condition was not reached;
-    None otherwise."""
-    expected = set(expecting_steps(check, ref))
-    first = first_mismatch(run, check)
-    if first is None or not expected or not expected <= _after(check, first):
+    """The run's cut step when it is the obligation's starting condition: a tagged step lies at or after the cut and the cut
+    contradicts nothing for the obligation. None otherwise."""
+    cut = cut_step(run, check)
+    if cut is None or not set(expecting_steps(check, ref)) & _from_cut(check, cut):
         return None
-    return first
+    if unmatched(run, check, ref):
+        return None
+    return cut
 
 
 def validated(run: RunRecord) -> bool:
@@ -93,15 +93,15 @@ def validated(run: RunRecord) -> bool:
 
 
 def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str, str | None]]:
-    """The obligation's first mismatched step, when it is one of the obligation's steps, as (observation ID, observed
-    outcome): what a reproduction must match again, the same observation with the same observed value. A later
-    mismatch contradicts nothing."""
-    first = first_mismatch(run, check)
+    """The run's cut step, when it is a mismatch of one of the obligation's steps, as (observation ID, observed outcome):
+    what a reproduction must match again, the same observation with the same observed value. Only the cut can contradict:
+    an unattempted cut contradicts nothing, and a later mismatch contradicts nothing."""
+    cut = cut_step(run, check)
     steps = set(expecting_steps(check, ref))
     return frozenset(
         (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode(), item.sha256)
         for item in run.observations
-        if item.step == first and item.step in steps and not item.matched
+        if item.step == cut and item.step in steps and not item.matched
     )
 
 
@@ -189,11 +189,13 @@ class Ledger:
         ]
 
     def unqualified(self, obligation: str, ref: str) -> list[Proposal]:
-        """The proposals that asked about the obligation and stored no check that tests it."""
+        """The proposals that asked about the obligation and stored no check that tests it. A round whose check a missing
+        checker blocked is not one: the check was never judged."""
         return [
             proposal
             for _, proposal in self.proposals(obligation)
-            if not any(ref in self._refs(digest) for digest in proposal.checks)
+            if ref not in proposal.blocked
+            and not any(ref in self._refs(digest) for digest in proposal.checks)
         ]
 
     def _refs(self, check_digest: str) -> list[str]:
