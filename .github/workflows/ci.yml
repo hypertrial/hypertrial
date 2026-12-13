@@ -12,7 +12,7 @@ jobs:
   test:
     name: Core checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -30,6 +30,10 @@ jobs:
               compile(Path(name).read_bytes(), name, 'exec', dont_inherit=True)
           PY
           git diff --check HEAD^1 HEAD
+      - name: Install uv
+        run: pipx install uv==0.11.13
+      - name: Lint, type check and tests
+        run: make check
 
   duke:
     name: Duke checks
