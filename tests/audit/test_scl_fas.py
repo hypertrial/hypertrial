@@ -216,6 +216,7 @@ def test_a_refined_fas_qualifies_into_a_handoff_and_keeps_the_version_of_unchang
     handoff = store.get(event.record, Handoff)
     assert handoff.audit == audit.id
     assert handoff.revision == audit.revision
+    assert handoff.scope == audit.scope
     assert handoff.inventory == read_meter(store).inventory
     assert handoff.cas == approved_cas == head.approved_cas
     assert handoff.fas == head.fas
