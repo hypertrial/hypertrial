@@ -602,7 +602,6 @@ class NativeRun(Record):
     outcome: NativeOutcome
     returncode: int | None  # None when the command did not complete
     output: str  # the last characters of its combined output, or the reason it could not run; may be empty
-    depends: list[Digest]  # the audit record
 
 
 class Critique(Record):

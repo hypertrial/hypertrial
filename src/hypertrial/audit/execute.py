@@ -17,6 +17,7 @@ from pathlib import Path
 from .. import colima, identity, image, package_digest, proof_checker
 from ..image_templates import Z3, Z3_ARCHIVE_SHA256, Z3_TAG, Z3_VERSION
 from ..runner import docker, inspect_image, local_context
+from ..runtime import redact
 from ..worker_docker import DockerWorker
 from . import trace_harness
 from .records import (
@@ -251,7 +252,7 @@ def _cancel_when_operation_cancels(worker: DockerWorker, context, stop: threadin
 
 
 def _run_worker(
-    worker: DockerWorker, repo: Path, revision: str, argv: list[str], timeout: int
+    worker: DockerWorker, repo: Path, revision: str, argv: list[str], timeout: int, **options
 ) -> dict:
     stop = threading.Event()
     watcher = threading.Thread(
@@ -261,7 +262,7 @@ def _run_worker(
     )
     watcher.start()
     try:
-        return worker.run(repo, revision, argv, timeout_seconds=timeout)
+        return worker.run(repo, revision, argv, timeout_seconds=timeout, **options)
     finally:
         stop.set()
         watcher.join()
@@ -310,7 +311,7 @@ def run_native(repo: Path, revision: str, image: str, command: list[str], *, tim
     worker = DockerWorker(
         {"runner": "docker", "context": colima.CONTEXT, "image_id": image, "limits": TRACE_LIMITS}
     )
-    result = _run_worker(worker, repo, revision, command, timeout)
+    result = _run_worker(worker, repo, revision, command, timeout, tail=True)
     proof_checker.checkpoint()  # a cancel that arrived during the run discards its result
     if result["status"] in ("succeeded", "failed"):
         code = result["returncode"]
@@ -321,7 +322,7 @@ def run_native(repo: Path, revision: str, image: str, command: list[str], *, tim
             "image": image,
             "outcome": outcome,
             "returncode": code,
-            "output": output[-NATIVE_OUTPUT:],
+            "output": redact(output[-NATIVE_OUTPUT:]),
         }
     reason = result.get("reason") or "the command did not complete"
     return {
@@ -329,7 +330,7 @@ def run_native(repo: Path, revision: str, image: str, command: list[str], *, tim
         "image": image,
         "outcome": NativeOutcome.ERROR,
         "returncode": None,
-        "output": reason[:NATIVE_OUTPUT],
+        "output": redact(reason[:NATIVE_OUTPUT]),
     }
 
 

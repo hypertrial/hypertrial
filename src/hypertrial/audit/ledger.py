@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 T = TypeVar("T", bound=Record)
 RERUN = "rerun"  # the event kind for a check the loop ran again after its only run errored
+NATIVE = "native"  # the event kind for the target's own test run, which no record depends on
 
 
 def ref_of(obligation) -> str:
@@ -117,6 +118,7 @@ class Ledger:
         self._dependents = ctx.dependents()
         self._stale = ctx.stale()
         self._reruns = {event.record for event in ctx.events() if event.kind == RERUN}
+        self._natives = [event.record for event in ctx.events() if event.kind == NATIVE]
 
     def _all(self, digest: str, kind: type[T]) -> list[tuple[str, T]]:
         found: list[tuple[str, T]] = []
@@ -167,9 +169,8 @@ class Ledger:
         return list(seen.items())
 
     def native(self) -> tuple[str, NativeRun] | None:
-        """The target's own test run of this audit, which depends on the audit record; None until it has run."""
-        found = self._all(self._ctx.head().audit, NativeRun)
-        return found[0] if found else None
+        """The target's own test run of this audit, found by its journal event; None until it has run."""
+        return next(((name, self._ctx.get(name, NativeRun)) for name in self._natives), None)
 
     def gaps(self, obligation: str, ref: str) -> list[tuple[str, Gap]]:
         return [(name, gap) for name, gap in self._all(obligation, Gap) if gap.ref == ref]

@@ -215,15 +215,12 @@ def build_draft(ctx: "Context") -> Report:
             )
             kind = ResultKind.BUG if trace_bug else ResultKind.MODEL_RESULT_WITH_GAP
         else:
-            tie = _tying(runs, ref, replay, stale)
-            if tie is not None and tie not in replay:
-                replay.append(tie)
-            kind = (
-                ResultKind.ESTABLISHED
-                if tie is not None or not proofs
-                else ResultKind.MODEL_RESULT_WITH_GAP
-            )
-            unexercised = tie is None and any(_links(runs[run][1]) for run in proofs)
+            ties, loose = _tying(runs, ref, replay, stale)
+            tied = not loose and all(_links(runs[run][1]) for run in proofs)
+            if tied:
+                replay.extend(digest for digest in ties if digest not in replay)
+            kind = ResultKind.ESTABLISHED if tied else ResultKind.MODEL_RESULT_WITH_GAP
+            unexercised = bool(loose)
         applicability = "model" if kind is ResultKind.MODEL_RESULT_WITH_GAP else "implementation"
         inputs = {
             digest,
@@ -374,7 +371,11 @@ def _conflicts(
     corroborated and the refuted proofs, outside its replay. A gap disagrees with nothing it shows."""
     fresh = {digest: item for digest, item in runs.items() if digest not in stale}
     if kind is ResultKind.BUG:
-        found = [digest for digest, (run, check) in fresh.items() if passes(run, check, ref)]
+        found = [
+            digest
+            for digest, (run, check) in fresh.items()
+            if digest not in replay and passes(run, check, ref)
+        ]
         if (
             native is not None
             and native[0] not in stale
@@ -408,18 +409,19 @@ def _coverage(runs: dict[str, tuple[RunRecord, Check]], replay: list[str], *, tr
     return "; ".join(sorted({check.coverage for check in checks if check.coverage})) or "not stated"
 
 
-def _exercises(body: TraceBody, cut: str | None, links: list[ModelLink]) -> bool:
-    """Whether a trace calls a link's operation on an object it constructs as the link's target, in a step before the cut.
-    Constructing the object alone exercises nothing."""
+def _exercises(body: TraceBody, cut: str | None, link: ModelLink) -> bool:
+    """Whether a trace calls the link's operation on an object its construct step built as the link's target, in a step
+    before the cut. Constructing the object alone exercises nothing, and a call on another object of another class does not."""
     built: dict[str, str] = {}  # construct step ID -> the class it built
     for step in body.steps:
         if step.id == cut:
             return False
         if isinstance(step, Construct):
             built[step.id] = step.target
-        elif isinstance(step, Call) and any(
-            built.get(step.receiver) == link.target and step.method == link.operation
-            for link in links
+        elif (
+            isinstance(step, Call)
+            and built.get(step.receiver) == link.target
+            and step.method == link.operation
         ):
             return True
     return False
@@ -427,20 +429,24 @@ def _exercises(body: TraceBody, cut: str | None, links: list[ModelLink]) -> bool
 
 def _tying(
     runs: dict[str, tuple[RunRecord, Check]], ref: str, replay: list[str], stale: frozenset[str]
-) -> str | None:
-    """The obligation's passing trace that exercises an operation the replayed proofs' models stand for, or None. A proof
-    names its model's operation and class in model_of; a trace exercises it when it calls the operation on an object it
-    constructs as that class, before the run's cut."""
-    links = [link for run in replay for link in _links(runs[run][1])]
-    if not links:
-        return None
-    for digest, (run, check) in runs.items():
-        if (
-            digest not in stale  # a stale trace ties nothing: the proof is then a model result
-            and check.kind is CheckKind.TRACE
-            and isinstance(check.body, TraceBody)
-            and _exercises(check.body, cut_step(run, check), links)
-            and passes(run, check, ref)
-        ):
-            return digest
-    return None
+) -> tuple[list[str], list[ModelLink]]:
+    """The passing traces that exercise the replayed proofs' model links, and the links no trace exercises. A link is
+    exercised by a non-stale trace that passes the obligation; different links may be exercised by different traces."""
+    traces = [
+        (digest, check.body, cut_step(run, check))
+        for digest, (run, check) in runs.items()
+        if digest not in stale  # a stale trace ties nothing: the proof is then a model result
+        and check.kind is CheckKind.TRACE
+        and isinstance(check.body, TraceBody)
+        and passes(run, check, ref)
+    ]
+    ties: list[str] = []
+    loose: list[ModelLink] = []
+    for run in replay:
+        for link in _links(runs[run][1]):
+            digest = next((name for name, body, cut in traces if _exercises(body, cut, link)), None)
+            if digest is None:
+                loose.append(link)
+            elif digest not in ties:
+                ties.append(digest)
+    return ties, loose

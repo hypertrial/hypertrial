@@ -200,7 +200,6 @@ def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(r
         outcome="failed",
         returncode=1,
         output="1 failed",
-        depends=[store.head().audit],
     )
     native_digest = store.put(native)
     row = ResultRow(

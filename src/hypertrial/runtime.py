@@ -84,6 +84,13 @@ def git(repo: Path, *args: str) -> str:
         raise GitCommandError(str(exc)) from exc
 
 
+def redact(text: str) -> str:
+    """The text with the value of each secret-looking key (a token, password or API key) hidden."""
+    return re.sub(
+        r"(?i)(api[_-]?key|authorization|token|password)([\s:=]+)[^\s,}]+", r"\1\2[redacted]", text
+    )
+
+
 class CommandFailed(RuntimeError):
     def __init__(self, message: str, code: int, stdout: str, stderr: str) -> None:
         super().__init__(message)
@@ -117,6 +124,7 @@ class Cancellable:
         timeout: int,
         stdin: Any = None,
         env: dict[str, str] | None = None,
+        tail: bool = False,  # keep only the last OUTPUT_LIMIT bytes of each stream, decoded with replacement
     ) -> str:
         with self._lock:
             if self._cancelled:
@@ -149,22 +157,20 @@ class Cancellable:
                             data = output[key.fileobj]
                             data.extend(chunk)
                             if len(data) > OUTPUT_LIMIT:
-                                raise RuntimeError("execution output exceeded limit")
+                                if not tail:
+                                    raise RuntimeError("execution output exceeded limit")
+                                del data[:-OUTPUT_LIMIT]
             code = child.wait(timeout=max(0.01, deadline - time.monotonic()))
             if code:
                 stderr = output[child.stderr].decode("utf-8", "replace")[-2000:]
-                detail = re.sub(
-                    r"(?i)(api[_-]?key|authorization|token|password)([\s:=]+)[^\s,}]+",
-                    r"\1\2[redacted]",
-                    stderr[-3000:],
-                )
+                detail = redact(stderr[-3000:])
                 raise CommandFailed(
                     f"{argv[0]} failed ({code}): {detail}",
                     code,
                     output[child.stdout].decode("utf-8", "replace"),
                     output[child.stderr].decode("utf-8", "replace"),
                 )
-            return output[child.stdout].decode("utf-8", "strict")
+            return output[child.stdout].decode("utf-8", "replace" if tail else "strict")
         finally:
             try:
                 with self._lock:

@@ -5,6 +5,7 @@ real agent would read them. The fake runner synthesises each trace's observation
 to replay with the defects a test seeds into it, using the same comparison the harness uses."""
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -1885,16 +1886,16 @@ AFTER_CUT = _trace(
 )
 
 
-def test_a_proof_whose_statement_does_not_state_the_obligation_is_neither_stored_nor_run(
-    repo, tmp_path
-):
+@pytest.mark.parametrize("answer", ["statesObligation", "notWeaker", "assumptionsAcceptable"])
+def test_a_proof_a_reviewer_does_not_confirm_is_neither_stored_nor_run(repo, tmp_path, answer):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
+    name = re.sub(r"([A-Z])", lambda m: "_" + m.group(1).lower(), answer)
     backend = Answering(
         script(
             **{
                 "checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3), proposal(Z3)],
-                "checks.qualify": qualify_all(statesObligation=False),
+                "checks.qualify": qualify_all(**{answer: False}),
             }
         )
     )
@@ -1904,15 +1905,13 @@ def test_a_proof_whose_statement_does_not_state_the_obligation_is_neither_stored
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert len(backend.tasks("checks.propose")) == 2
-    assert "not true: states_obligation" in backend.tasks("checks.propose")[1].prompt
+    assert f"not true: {name}" in backend.tasks("checks.propose")[1].prompt
     assert fake.z3_runs == []
     assert not any(BOUND in check.obligations for check in stored(store, Check))
     assert rows(store)[BOUND].result is ResultKind.GAP
-    assert any(
-        "No check qualified after 2 revisions" in gap.reason
-        for gap in gaps_of(store)
-        if gap.ref == BOUND
-    )
+    reasons = [gap.reason for gap in gaps_of(store) if gap.ref == BOUND]
+    assert any("No check qualified after 2 revisions" in reason for reason in reasons)
+    assert any(f"tests {BOUND}" in reason and f"not true: {name}" in reason for reason in reasons)
 
 
 def test_a_proof_whose_statement_states_the_obligation_is_stored_and_run(repo, tmp_path):
@@ -2930,4 +2929,235 @@ def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path
     assert report.native in document["records"]
     assert document["records"][report.native]["outcome"] == "passed"
     assert set(row.conflicts) <= set(document["records"])
-    assert "Conflicting evidence" in export.page(store, report, digest)
+    page = export.page(store, report, digest)
+    assert "Conflicting evidence" in page
+    assert "The target's own tests passed" in page
+
+
+def test_the_export_names_no_audit_record_and_no_repository_path(repo, tmp_path):
+    root, _ = repo
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    digest = store.head().report
+    report = store.get(digest, Report)
+    export.write(state, store, store.get(store.head().audit, Audit).id, report, digest)
+
+    audit_id = store.get(store.head().audit, Audit).id
+    exported = (state / "reports" / audit_id / "report.json").read_text()
+    assert store.head().audit not in json.loads(exported)["records"]
+    assert str(root) not in exported
+    assert str(root) not in export.page(store, report, digest)
+
+
+# A proof whose model names a class no trace constructs, so no trace can tie it.
+UNTIED_PROOF = {
+    **Z3,
+    "id": "bound-untied",
+    "body": {**Z3["body"], "model_of": [{**MODEL, "target": "other.Thing"}]},
+}
+# A proof with two modelled operations; the trace above exercises only enqueue.
+TWO_OPERATIONS = {
+    **Z3,
+    "id": "bound-two",
+    "body": {**Z3["body"], "model_of": [MODEL, {**MODEL, "operation": "dequeue"}]},
+}
+DEQUEUE = _trace(
+    "bound-dequeue",
+    [BOUND],
+    [_construct("mk"), _call("dq", "mk", "dequeue", _returns("X"), [BOUND])],
+    "one dequeue",
+    [{"dq": _returns("Y")}],
+)
+# The model's operation is called on an object of another class, so the call exercises nothing.
+OTHER_RECEIVER = _trace(
+    "bound-other-receiver",
+    [BOUND],
+    [
+        _construct("mk"),
+        {**_construct("other"), "target": "waiting_queue.Other"},
+        _call("e", "other", "enqueue", NONE, [BOUND], ["A"]),
+    ],
+    "one enqueue on another class",
+    [{"e": REJECTED}],
+)
+
+
+def test_a_replayed_proof_no_trace_ties_leaves_the_obligation_a_model_result(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, UNTIED_PROOF, TIE)]})
+        ),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_proof_with_two_operations_is_a_model_result_when_one_is_not_exercised(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, TWO_OPERATIONS, TIE)]})
+        ),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_proof_with_two_operations_is_established_when_two_traces_exercise_them(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(
+                **{
+                    "checks.propose": [
+                        proposal(WORKED, BACKLOG_CHECK, TWO_OPERATIONS, TIE, DEQUEUE)
+                    ]
+                }
+            )
+        ),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assert row.result is ResultKind.ESTABLISHED
+    assert not any("not exercised in the target" in limit for limit in row.limits)
+
+
+def test_a_call_on_another_class_does_not_tie_the_model(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, OTHER_RECEIVER)]})
+        ),
+        FakeRunner(),
+    )
+
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def test_a_native_run_is_not_run_again_after_a_budget_raise(repo, tmp_path):
+    root, revision = repo
+    store = new_store(
+        tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1}, native_command=NATIVE
+    )
+    fake = FakeRunner()
+    undecided = {
+        "open": True
+    }  # the first round leaves every obligation open, so the round cap holds the audit
+
+    def findings(material):
+        if undecided["open"]:
+            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
+        return finding_for(material)
+
+    backend = Answering(
+        script(**{"checks.propose": [worked_round(), worked_round()], "findings.propose": findings})
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    undecided["open"] = False
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert fake.native_runs == [NATIVE]
+    ((digest, _),) = named(store, NativeRun).items()
+    assert store.get(store.head().report, Report).native == digest
+
+
+def test_a_native_run_gets_the_time_left_and_records_an_error_when_none_is_left():
+    class Runner:
+        calls: list[int] = []
+
+        def run_native(self, repo, revision, image, command, *, timeout):
+            self.calls.append(timeout)
+            return {
+                "revision": revision,
+                "image": image,
+                "outcome": "passed",
+                "returncode": 0,
+                "output": "",
+            }
+
+    class Journal:
+        def __init__(self, seconds):
+            self.seconds, self.puts, self.recorded = seconds, [], []
+            self.audit = SimpleNamespace(native_command=NATIVE, repo="/repo", revision="1" * 40)
+
+        def dependents(self):
+            return {}
+
+        def stale(self):
+            return frozenset()
+
+        def events(self):
+            return []
+
+        def seconds_left(self):
+            return self.seconds
+
+        def put(self, record):
+            self.puts.append(record)
+            return f"digest-{len(self.puts)}"
+
+        def event(self, kind, digest):
+            self.recorded.append((kind, digest))
+
+    runner = Runner()
+    ctx = Journal(7.5)
+    ivl._native(ctx, runner, IMAGE)
+    assert runner.calls == [7]
+
+    ctx = Journal(0.5)
+    ivl._native(ctx, runner, IMAGE)
+    assert runner.calls == [7]
+    (record,) = ctx.puts
+    assert record.outcome is NativeOutcome.ERROR and record.output == "no time left in the budget"
+    assert ctx.recorded == [("native", "digest-1")]
+
+
+def test_a_blocked_behavioural_obligation_whose_other_check_was_refused_holds_for_its_checker(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    # Every open obligation is blocked on the missing z3 checker; the trace that also tests the rejection is refused.
+    z3_for_rejection = {**Z3, "id": "reject-z3", "obligations": [REJECTS]}
+    z3_for_backlog = {**Z3, "id": "backlog-z3", "obligations": [BACKLOG]}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(_reject_only(), z3_for_rejection, z3_for_backlog, Z3)],
+                "checks.qualify": _verdicts(
+                    {"id": "queue-reject", "verdict": "revise", "notes": "again"}
+                ),
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(missing=("z3",)))
+
+    assert len(backend.tasks("checks.propose")) == 1
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.OPEN_SETTINGS

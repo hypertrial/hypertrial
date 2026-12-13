@@ -53,6 +53,15 @@ def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = 
         return (
             f"<details><summary>Run {_text(name)}</summary><p>Run record unavailable.</p></details>"
         )
+    if "command" in run:  # a native run: the target's own tests, not a check of the obligation
+        words = {"passed": "passed", "failed": "failed"}.get(
+            str(run.get("outcome")), "could not be run"
+        )
+        return (
+            f"<details><summary>The target's own tests {words}</summary>"
+            f"<p>Run {_text(name)} · command <code>{_text(' '.join(run['command']))}</code></p>"
+            f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre></details>"
+        )
     check_digest = run.get("check")
     check = None
     if isinstance(check_digest, str):

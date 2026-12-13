@@ -27,6 +27,7 @@ from .cas import Wire, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
 from .ledger import (
+    NATIVE,
     RERUN,
     Ledger,
     cut_step,
@@ -63,6 +64,7 @@ from .records import (
     Inventory,
     InventoryKind,
     ModelLink,
+    NativeOutcome,
     NativeRun,
     Obligation,
     Observation,
@@ -650,20 +652,30 @@ def _image(ctx: Context, runner: Runner) -> str | Hold:
 
 
 def _native(ctx: Context, runner: Runner, image: str) -> None:
-    """Run the target's own test command once per audit and store its record. The record is found by the audit it depends
-    on, so a resumed or held audit does not run it again; a failed or errored run never holds the audit."""
+    """Run the target's own test command once per audit and store its record. The record is found by its journal event, so
+    a resumed or held audit does not run it again; a failed or errored run never holds the audit."""
     command = ctx.audit.native_command
     if not command or Ledger(ctx).native() is not None:
         return
-    fields = runner.run_native(
-        Path(ctx.audit.repo),
-        ctx.audit.revision,
-        image,
-        command,
-        timeout=execute.NATIVE_SECONDS,
-    )
-    digest = ctx.put(NativeRun(command=command, depends=[ctx.head().audit], **fields))
-    ctx.event("native", digest)
+    left = ctx.seconds_left()
+    if left < 1:
+        fields = {
+            "revision": ctx.audit.revision,
+            "image": image,
+            "outcome": NativeOutcome.ERROR,
+            "returncode": None,
+            "output": "no time left in the budget",
+        }
+    else:
+        fields = runner.run_native(
+            Path(ctx.audit.repo),
+            ctx.audit.revision,
+            image,
+            command,
+            timeout=int(min(execute.NATIVE_SECONDS, left)),
+        )
+    digest = ctx.put(NativeRun(command=command, **fields))
+    ctx.event(NATIVE, digest)
 
 
 def _probe(probe: Callable[[], str]) -> str | None:
@@ -1571,8 +1583,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             notes_out.append(
                 f"check {check.id}: {row.notes or 'revise it'}"
                 if row.verdict == "revise"
-                else f"check {check.id}: the reviewer did not confirm that the proof states the obligation; "
-                f"not true: {', '.join(unconfirmed)}"
+                else f"check {check.id} tests {', '.join(check.obligations)}: the reviewer did not confirm that the "
+                f"proof states the obligation; not true: {', '.join(unconfirmed)}"
             )
         else:
             sound = [
@@ -1625,7 +1637,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         )
         return _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
 
-    runnable = {ref for check in checks for ref in check.obligations}
+    runnable = {ref for _, check in stored for ref in check.obligations}
     return _held(
         ctx,
         fas,

@@ -473,8 +473,9 @@ class FakeWorker:
         FakeWorker.created.append(self)
         self.calls = []
 
-    def run(self, repo, rev, argv, *, timeout_seconds):
+    def run(self, repo, rev, argv, *, timeout_seconds, **options):
         self.calls.append((repo, rev, list(argv), timeout_seconds))
+        self.options = options
         if FakeWorker.result is not None:
             return FakeWorker.result
         return {
@@ -657,6 +658,7 @@ def test_run_native_runs_the_argv_in_the_image_on_the_pinned_commit(worker, tmp_
     (created,) = worker.created
     assert created.profile["image_id"] == "sha256:" + "d" * 64
     assert created.calls == [(tmp_path, REVISION, NATIVE, 300)]
+    assert created.options == {"tail": True}
     assert result == {
         "revision": REVISION,
         "image": "sha256:" + "d" * 64,

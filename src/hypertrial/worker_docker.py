@@ -116,7 +116,15 @@ class DockerWorker(Cancellable):
             raise RuntimeError("worker containers could not be listed")
         return out.decode("ascii").split()
 
-    def run(self, repo: Path, rev: str, argv: list[str], *, timeout_seconds: int = 600) -> dict:
+    def run(
+        self,
+        repo: Path,
+        rev: str,
+        argv: list[str],
+        *,
+        timeout_seconds: int = 600,
+        tail: bool = False,
+    ) -> dict:
         if (
             not isinstance(argv, list)
             or not argv
@@ -149,7 +157,9 @@ class DockerWorker(Cancellable):
                     if self._cancelled:
                         raise RuntimeError("operation cancelled")
                 tools = self._tools(profile)
-                result = self._container(profile, argv, archive, timeout_seconds=timeout_seconds)
+                result = self._container(
+                    profile, argv, archive, timeout_seconds=timeout_seconds, tail=tail
+                )
             if result["abnormal"]:
                 return {"status": "incomplete", "reason": result["abnormal"]}
             if (
@@ -201,7 +211,13 @@ class DockerWorker(Cancellable):
         }
 
     def _container(
-        self, profile: dict, argv: list[str], archive: bytes, *, timeout_seconds: int
+        self,
+        profile: dict,
+        argv: list[str],
+        archive: bytes,
+        *,
+        timeout_seconds: int,
+        tail: bool = False,
     ) -> dict:
         """Create, stage and run one container, then remove it; return its exit and output."""
         limits = profile["limits"]
@@ -248,6 +264,7 @@ class DockerWorker(Cancellable):
                         ["docker", "--context", colima.CONTEXT, "start", "-a", "-i", name],
                         stdin=stdin,
                         timeout=timeout_seconds + 15,
+                        tail=tail,
                     )
                     code, stderr = 0, ""
                 except CommandFailed as exc:
