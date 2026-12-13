@@ -3087,57 +3087,6 @@ def test_a_native_run_is_not_run_again_after_a_budget_raise(repo, tmp_path):
     assert store.get(store.head().report, Report).native == digest
 
 
-def test_a_native_run_gets_the_time_left_and_records_an_error_when_none_is_left():
-    class Runner:
-        calls: list[int] = []
-
-        def run_native(self, repo, revision, image, command, *, timeout):
-            self.calls.append(timeout)
-            return {
-                "revision": revision,
-                "image": image,
-                "outcome": "passed",
-                "returncode": 0,
-                "output": "",
-            }
-
-    class Journal:
-        def __init__(self, seconds):
-            self.seconds, self.puts, self.recorded = seconds, [], []
-            self.audit = SimpleNamespace(native_command=NATIVE, repo="/repo", revision="1" * 40)
-
-        def dependents(self):
-            return {}
-
-        def stale(self):
-            return frozenset()
-
-        def events(self):
-            return []
-
-        def seconds_left(self):
-            return self.seconds
-
-        def put(self, record):
-            self.puts.append(record)
-            return f"digest-{len(self.puts)}"
-
-        def event(self, kind, digest):
-            self.recorded.append((kind, digest))
-
-    runner = Runner()
-    ctx = Journal(7.5)
-    ivl._native(ctx, runner, IMAGE)
-    assert runner.calls == [7]
-
-    ctx = Journal(0.5)
-    ivl._native(ctx, runner, IMAGE)
-    assert runner.calls == [7]
-    (record,) = ctx.puts
-    assert record.outcome is NativeOutcome.ERROR and record.output == "no time left in the budget"
-    assert ctx.recorded == [("native", "digest-1")]
-
-
 def test_a_blocked_behavioural_obligation_whose_other_check_was_refused_holds_for_its_checker(
     repo, tmp_path
 ):

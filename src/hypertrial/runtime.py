@@ -159,7 +159,11 @@ class Cancellable:
                             if len(data) > OUTPUT_LIMIT:
                                 if not tail:
                                     raise RuntimeError("execution output exceeded limit")
-                                del data[:-OUTPUT_LIMIT]
+                                if len(data) > 2 * OUTPUT_LIMIT:  # trim in bulk, not on every read
+                                    del data[:-OUTPUT_LIMIT]
+            if tail:
+                for data in output.values():
+                    del data[:-OUTPUT_LIMIT]
             code = child.wait(timeout=max(0.01, deadline - time.monotonic()))
             if code:
                 stderr = output[child.stderr].decode("utf-8", "replace")[-2000:]

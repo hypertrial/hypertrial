@@ -303,6 +303,16 @@ def run_trace(repo: Path, revision: str, image: str, check: Check, *, timeout: i
     return {**base, **fields, "tool": _tool(source, image, interpreter)}
 
 
+def _native_output(stdout: str, stderr: str) -> str:
+    """The redacted output a native record keeps, within NATIVE_OUTPUT: the end of each stream when both have text, so
+    the test summary on stdout is not pushed out by stderr, else the end of the one that has text."""
+    out, err = redact(stdout), redact(stderr)
+    if out and err:
+        half = (NATIVE_OUTPUT - 1) // 2  # one character is the newline between the two
+        return f"{out[-half:]}\n{err[-half:]}"
+    return (out or err)[-NATIVE_OUTPUT:]
+
+
 def run_native(repo: Path, revision: str, image: str, command: list[str], *, timeout: int) -> dict:
     """Run the target's own test command, an argv, in the image against the pinned commit; return the NativeRun fields
     that describe the run (not command or depends). A command that finishes is passed or failed by its exit code; one
@@ -315,14 +325,13 @@ def run_native(repo: Path, revision: str, image: str, command: list[str], *, tim
     proof_checker.checkpoint()  # a cancel that arrived during the run discards its result
     if result["status"] in ("succeeded", "failed"):
         code = result["returncode"]
-        output = result["stdout"] + result["stderr"]
         outcome = NativeOutcome.PASSED if code == 0 else NativeOutcome.FAILED
         return {
             "revision": revision,
             "image": image,
             "outcome": outcome,
             "returncode": code,
-            "output": redact(output[-NATIVE_OUTPUT:]),
+            "output": _native_output(result["stdout"], result["stderr"]),
         }
     reason = result.get("reason") or "the command did not complete"
     return {
@@ -330,7 +339,7 @@ def run_native(repo: Path, revision: str, image: str, command: list[str], *, tim
         "image": image,
         "outcome": NativeOutcome.ERROR,
         "returncode": None,
-        "output": redact(reason[:NATIVE_OUTPUT]),
+        "output": redact(reason)[:NATIVE_OUTPUT],
     }
 
 

@@ -64,7 +64,6 @@ from .records import (
     Inventory,
     InventoryKind,
     ModelLink,
-    NativeOutcome,
     NativeRun,
     Obligation,
     Observation,
@@ -657,23 +656,13 @@ def _native(ctx: Context, runner: Runner, image: str) -> None:
     command = ctx.audit.native_command
     if not command or Ledger(ctx).native() is not None:
         return
-    left = ctx.seconds_left()
-    if left < 1:
-        fields = {
-            "revision": ctx.audit.revision,
-            "image": image,
-            "outcome": NativeOutcome.ERROR,
-            "returncode": None,
-            "output": "no time left in the budget",
-        }
-    else:
-        fields = runner.run_native(
-            Path(ctx.audit.repo),
-            ctx.audit.revision,
-            image,
-            command,
-            timeout=int(min(execute.NATIVE_SECONDS, left)),
-        )
+    fields = runner.run_native(
+        Path(ctx.audit.repo),
+        ctx.audit.revision,
+        image,
+        command,
+        timeout=execute.NATIVE_SECONDS,
+    )
     digest = ctx.put(NativeRun(command=command, **fields))
     ctx.event(NATIVE, digest)
 

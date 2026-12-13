@@ -679,8 +679,48 @@ def test_run_native_maps_a_failed_command_to_failed_and_keeps_the_end_of_its_out
     }
     result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
     assert result["outcome"] is NativeOutcome.FAILED and result["returncode"] == 1
-    assert len(result["output"]) == execute.NATIVE_OUTPUT
+    assert len(result["output"]) <= execute.NATIVE_OUTPUT
     assert result["output"].endswith("FAILED tests/unit/test_x.py")
+
+
+def test_run_native_keeps_the_end_of_each_stream_so_stderr_cannot_push_out_the_summary(
+    worker, tmp_path
+):
+    worker.result = {
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "x" * 3000 + "2 failed",
+        "stderr": "e" * 9000,
+    }
+    result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
+    assert result["output"] == worker.result["stdout"][-1999:] + "\n" + "e" * 1999
+    assert "2 failed" in result["output"]
+    assert len(result["output"]) <= execute.NATIVE_OUTPUT
+
+
+def test_run_native_keeps_only_the_end_of_stdout_when_stderr_is_empty(worker, tmp_path):
+    worker.result = {
+        "status": "succeeded",
+        "returncode": 0,
+        "stdout": "a" * 5000 + "END",
+        "stderr": "",
+    }
+    result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
+    assert result["output"] == "a" * (execute.NATIVE_OUTPUT - 3) + "END"
+
+
+def test_run_native_redacts_a_secret_before_the_cut_even_when_its_value_is_after_it(
+    worker, tmp_path
+):
+    worker.result = {
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "token=" + " " * 5000 + "SECRETVALUE",
+        "stderr": "",
+    }
+    result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
+    assert "SECRETVALUE" not in result["output"]
+    assert "[redacted]" in result["output"]
 
 
 def test_run_native_maps_a_command_that_cannot_complete_to_error_with_its_reason(worker, tmp_path):

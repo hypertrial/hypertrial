@@ -387,7 +387,7 @@ def test_image_build_failure_keeps_the_end_of_the_log(repo, monkeypatch):
 
 
 def test_a_verbose_stream_fails_by_default_and_keeps_its_tail_when_asked():
-    argv = [sys.executable, "-c", "import sys; sys.stdout.write('a' * 1_500_000 + 'END')"]
+    argv = [sys.executable, "-c", "import sys; sys.stdout.write('a' * 3_000_000 + 'END')"]
     with pytest.raises(RuntimeError, match="exceeded limit"):
         Cancellable()._execute(argv, timeout=30)
     output = Cancellable()._execute(argv, timeout=30, tail=True)
