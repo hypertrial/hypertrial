@@ -235,7 +235,7 @@ def result_row(**changes) -> ResultRow:
         "evidence": "behavioral",
         "formal_coverage": "none",
         "concrete_coverage": "queue",
-        "limits": "one queue",
+        "limits": ["one queue"],
         "applicability": "implementation",
     }
     return ResultRow.model_validate({**fields, **changes})

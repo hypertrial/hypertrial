@@ -95,8 +95,12 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
         },
       });
     }
-    if (action.endsWith('/evidence'))
-      return route.fulfill({ json: { run: records.get('d'.repeat(64)), check: records.get('c'.repeat(64)) } });
+    if (action.endsWith('/evidence')) {
+      const recorded = records.get(url.searchParams.get('run') ?? 'd'.repeat(64))!;
+      // A native run is not a run: it has no check to show or replay.
+      if ('command' in recorded) return route.fulfill({ json: { native: recorded } });
+      return route.fulfill({ json: { run: recorded, check: records.get('c'.repeat(64)) } });
+    }
     return route.fallback();
   });
   return { fake, progress, mutations };
@@ -127,6 +131,80 @@ test('report distinguishes model-only and stale outcomes and exposes unreached e
   await expect(page.locator('.rw-mapping')).toHaveCount(0);
   await expect(page.getByText(/Model only/)).toBeVisible();
   expect(mutations.every((entry) => entry.includes('/review-progress'))).toBe(true);
+});
+
+test('a result lists what it does not cover as separate items', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  await page.getByRole('button', { name: /model result with gap · o2@1/i }).click();
+  const facts = page.locator('.rw-facts > div', { has: page.getByText('Not Covered', { exact: true }) });
+  await expect(facts.locator('li')).toHaveText(['Model only.']);
+});
+
+test('a result shows its conflicting evidence, and each conflict opens without a Replay button', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const count = page.locator('.rw-facts > div', { has: page.getByText('Conflicting Evidence', { exact: true }) });
+  await expect(count).toContainText('2');
+  const conflicts = page.locator('.rw-evidence', { hasText: 'Conflicts With This Result' });
+  await expect(conflicts).toHaveCount(2);
+  const trace = conflicts.first();
+  await trace.getByRole('button', { name: 'Show Evidence' }).click();
+  await expect(trace.getByRole('heading', { name: 'Recorded Trace' })).toBeVisible();
+  await expect(trace.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+  const native = conflicts.last();
+  await native.getByRole('button', { name: 'Show Evidence' }).click();
+  await expect(native.getByRole('heading', { name: "Target's Own Tests" })).toBeVisible();
+  await expect(native.locator('.rw-record p').filter({ hasText: /^Passed$/ })).toBeVisible();
+  await expect(native.locator('code', { hasText: 'uv run pytest tests/unit' })).toBeVisible();
+  await expect(native.getByText('3 passed in 0.12s')).toHaveCount(1);
+  await expect(native.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+});
+
+test('a proof run shows its checked statement beside the obligation, its assumptions and its checker', async ({ page }) => {
+  await reviewFixture(page, true);
+  const check = {
+    id: 'z1',
+    kind: 'z3',
+    obligations: ['o1@1'],
+    controls: { known_good: [], known_bad: [] },
+    coverage: 'src/queue.py',
+    qualification: { status: 'qualified', notes: '' },
+    depends: ['7'.repeat(64)],
+    body: {
+      source: '(assert (! (not true) :named negated_property))',
+      stated_property: 'Every dequeue returns the oldest entry of a non-empty queue.',
+      assumptions: ['One consumer'],
+      model_of: [{ path: 'src/queue.py', lines: [1, 2], target: 'Queue', operation: 'dequeue', transitions: 'removes the head' }],
+    },
+  };
+  const run = {
+    check: 'h'.repeat(64),
+    revision: head,
+    image: 'hypertrial-z3:4.13.4',
+    tool: { package_version: '0.1.3', package_digest: '9'.repeat(64), checker: { engine: 'z3', version: '4.13.4', image_id: 'sha256:1' } },
+    outcome: 'passed',
+    observations: [],
+    unattempted: [],
+    limits: [],
+    proof: { status: 'validated', detail: 'z3 proved the negation unsatisfiable', counterexample: null },
+    depends: ['h'.repeat(64)],
+  };
+  // The bug row's replayed run is served as this proof, so the proof section is the one under test.
+  await page.route('**/api/v1/audits/*/evidence**', (route) =>
+    new URL(route.request().url()).searchParams.get('run') === 'd'.repeat(64)
+      ? route.fulfill({ json: { run, check } })
+      : route.fallback()
+  );
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Show Evidence' }).first().click();
+  const proof = page.locator('.rw-record', { has: page.getByText('Checked Statement', { exact: true }) });
+  await expect(proof.getByText('Obligation', { exact: true })).toBeVisible();
+  await expect(proof.getByText('Dequeue returns the oldest entry.')).toBeVisible();
+  await expect(proof.getByText('Every dequeue returns the oldest entry of a non-empty queue.')).toBeVisible();
+  await expect(proof.getByText('One consumer', { exact: true })).toBeVisible();
+  await expect(proof.locator('code', { hasText: 'Queue.dequeue' })).toBeVisible();
+  await expect(proof.getByText('z3 4.13.4', { exact: true })).toBeVisible();
 });
 
 for (const width of [320, 390, 768, 1024, 1440, 1920]) {
@@ -381,7 +459,7 @@ test('thirteen gap outcomes keep review completion inside the initial viewport',
       evidence: 'behavioral',
       formal_coverage: 'none',
       concrete_coverage: '',
-      limits: '',
+      limits: [],
       applicability: 'implementation',
       fresh: true,
       replay: [],
@@ -713,6 +791,28 @@ test('only activating Start Audit submits the limits, including from the keyboar
   await expect(page).toHaveURL(path);
   const creates = fake.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/audits'));
   expect(creates.map((r) => r.body?.budget.dollars)).toEqual([17]);
+});
+
+test('setup sends the test command trimmed', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto('/projects/p1/audits/new');
+  const command = page.getByLabel('Test Command');
+  await expect(command).toHaveAccessibleDescription(/Hypertrial runs this once inside the audit/);
+  await command.fill('  uv run pytest tests/unit  ');
+  await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
+  await expect(page).toHaveURL(path);
+  const creates = fake.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/audits'));
+  expect(creates.map((r) => r.body?.nativeCommand)).toEqual(['uv run pytest tests/unit']);
+});
+
+test('setup sends no test command when the field is blank', async ({ page }) => {
+  const { fake } = await reviewFixture(page);
+  await page.goto('/projects/p1/audits/new');
+  await page.getByLabel('Test Command').fill('   ');
+  await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
+  await expect(page).toHaveURL(path);
+  const creates = fake.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/audits'));
+  expect(creates.map((r) => 'nativeCommand' in (r.body ?? {}))).toEqual([false]);
 });
 
 test('setup shows missing Claude access even when model options are available', async ({ page }) => {

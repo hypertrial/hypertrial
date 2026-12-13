@@ -133,6 +133,7 @@ def page(store: Store, report: Report, digest: str) -> str:
                 for name, item in linked_findings
             )
             finding_html = f"<h4>Findings</h4><ul>{descriptions}</ul>" if descriptions else ""
+            limits = "".join(f"<li>{_text(limit)}</li>" for limit in row.limits)
             reproductions = {item.reproduction for _, item in linked_findings if item.reproduction}
             evidence = "".join(
                 _evidence(store, name, row.obligation, reproduction=name in reproductions)
@@ -149,7 +150,7 @@ def page(store: Store, report: Report, digest: str) -> str:
                 f"<dl><dt>Evidence standard</dt><dd>{_text(row.evidence)}</dd>"
                 f"<dt>Proof coverage</dt><dd>{_text(row.formal_coverage)}</dd>"
                 f"<dt>Run coverage</dt><dd>{_text(row.concrete_coverage)}</dd>"
-                f"<dt>Limits</dt><dd>{_text(row.limits)}</dd></dl>"
+                f"<dt>Limits</dt><dd><ul>{limits or '<li>none</li>'}</ul></dd></dl>"
                 f"{finding_html}{conflict_html}<h4>Technical evidence</h4>{evidence}</article>"
             )
         return "".join(cards) or "<p>None recorded.</p>"

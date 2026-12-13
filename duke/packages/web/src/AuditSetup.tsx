@@ -62,6 +62,7 @@ function AuditSetupForm({ project, projects }: { project: Project; projects: Pro
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [noteChoice, setNote] = useState<string>();
   const note = noteChoice ?? priorScope.data?.note ?? '';
+  const [testCommand, setTestCommand] = useState('');
   const [model, setModel] = useState<string>();
   const [budget, setBudget] = useState(() => Object.fromEntries(budgetFields.map(([key]) => [key, String((settings.auditDefaults ?? defaultAuditBudget)[key])])) as Record<(typeof budgetFields)[number][0], string>);
   const preferredModel = model ?? models.find(item => item.id === 'claude-haiku-5-5')?.id ?? models[0]?.id;
@@ -82,7 +83,8 @@ function AuditSetupForm({ project, projects }: { project: Project; projects: Pro
       if (!whole && paths.length === 0) throw new Error('Pick a path, or audit the whole repository.');
       const parsed = parseBudget(budget);
       if (parsed.error || !parsed.budget) throw new Error(parsed.error);
-      const audit = await createAudit(project.id, { revision: chosenRevision, scope: { paths, note }, model: chosenModel, budget: parsed.budget, priorAuditId });
+      const command = testCommand.trim();
+      const audit = await createAudit(project.id, { revision: chosenRevision, scope: { paths, note }, model: chosenModel, budget: parsed.budget, priorAuditId, ...(command ? { nativeCommand: command } : {}) });
       // A run that does not start leaves the audit to its page, which offers Resume Audit.
       await runAudit(audit.id).catch(() => undefined);
       return audit;
@@ -159,6 +161,10 @@ function AuditSetupForm({ project, projects }: { project: Project; projects: Pro
           <label>Note
             <textarea rows={2} value={note} disabled={loadingScope || start.isPending} onChange={event => setNote(event.target.value)}/>
           </label>
+          <label>Test Command
+            <input type="text" value={testCommand} disabled={start.isPending} aria-describedby="test-command-hint" onChange={event => setTestCommand(event.target.value)}/>
+          </label>
+          <p id="test-command-hint" className="page-description">Optional. Hypertrial runs this once inside the audit’s sandbox and records the result, for example uv run pytest tests/unit.</p>
         </section>
         <section className="audit-section" aria-labelledby="budget-title">
           <h2 id="budget-title">Model & Budget</h2>

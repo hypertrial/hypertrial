@@ -123,8 +123,7 @@ def _noted(
     gaps.append(
         ctx.put(Gap(ref=row.obligation, label=GapLabel.INCONCLUSIVE, reason=note, depends=[digest]))
     )
-    limits = note if row.limits == "none" else f"{row.limits}; {note}"
-    return row.model_copy(update={"fresh": False, "limits": limits})
+    return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
 
 
 def build_draft(ctx: "Context") -> Report:
@@ -182,9 +181,9 @@ def build_draft(ctx: "Context") -> Report:
         proofs = [run for run in replay if runs[run][1].kind is not CheckKind.TRACE]
         proven = any(validated(runs[run][0]) for run in proofs)
         if not chosen or (obligation.evidence is Evidence.PROOF and not proven and not bugs):
-            reason = "; ".join(ctx.get(name, Gap).reason for name in obligation_gaps) or (
+            reasons = [ctx.get(name, Gap).reason for name in obligation_gaps] or [
                 f"{ref} needs a validated proof, and its runs show none"
-            )
+            ]
             rows.append(
                 _noted(
                     ctx,
@@ -199,7 +198,7 @@ def build_draft(ctx: "Context") -> Report:
                         evidence=obligation.evidence,
                         formal_coverage="none",
                         concrete_coverage="none",
-                        limits=reason,
+                        limits=reasons,
                         applicability="none",
                         fresh=digest not in stale,
                     ),
@@ -246,7 +245,13 @@ def build_draft(ctx: "Context") -> Report:
             )
             gaps.append(stale_gap)
         run_limits = [limit for run in replay for limit in runs[run][0].limits]
-        limits = "; ".join(dict.fromkeys([*run_limits, *([UNEXERCISED] if unexercised else [])]))
+        assumed = [
+            f"holds only under its assumptions: {'; '.join(check.body.assumptions)}"
+            for check in {runs[run][0].check: runs[run][1] for run in proofs}.values()
+            if isinstance(check.body, ProofBody) and check.body.assumptions
+        ]
+        unexercised_limits: list[str] = [UNEXERCISED] if unexercised else []
+        limits = list(dict.fromkeys([*run_limits, *assumed, *unexercised_limits]))
         rows.append(
             _noted(
                 ctx,
@@ -262,7 +267,7 @@ def build_draft(ctx: "Context") -> Report:
                     formal_coverage=_coverage(runs, replay, trace=False),
                     concrete_coverage=_coverage(runs, replay, trace=True),
                     conflicts=_conflicts(runs, ref, kind, replay, stale, native),
-                    limits=limits or "none",
+                    limits=limits,
                     applicability="none" if kind is ResultKind.GAP else applicability,
                     fresh=fresh,
                     replay=[] if kind is ResultKind.GAP else replay,
@@ -284,7 +289,7 @@ def build_draft(ctx: "Context") -> Report:
                 evidence=obligation.evidence,
                 formal_coverage="none",
                 concrete_coverage="none",
-                limits=REPLACED,
+                limits=[REPLACED],
                 applicability="none",
                 fresh=False,
             )

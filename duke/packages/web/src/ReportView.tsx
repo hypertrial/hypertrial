@@ -82,7 +82,7 @@ function ResultList({ auditId, rows }: { auditId: string; rows: ResultLine[] }) 
   if (rows.length === 0) return <p className="claim-meta">None.</p>;
   return <ul className="report-list">{rows.map(row => <li key={row.obligation}>
     <p>{row.statement} <code>{row.obligation}</code></p>
-    {row.limits && <small className="claim-meta">Limits: {row.limits}</small>}
+    {row.limits.length > 0 && <small className="claim-meta">Limits: {row.limits.join('; ')}</small>}
     {!row.fresh && <span className="out-of-date">Out of date</span>}
     <ReplayControl auditId={auditId} name={row.obligation} runs={row.replay}/>
   </li>)}</ul>;

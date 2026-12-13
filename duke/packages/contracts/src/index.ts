@@ -203,7 +203,7 @@ export const inventoryQuerySchema = z.object({ offset: z.coerce.number().int().m
 export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).strict();
 
 const stringList = z.array(z.string());
-const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), formal_coverage: z.string(), concrete_coverage: z.string(), limits: z.string(), applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema), conflicts: z.array(sha256Schema) }).passthrough();
+const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), formal_coverage: z.string(), concrete_coverage: z.string(), limits: stringList, applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema), conflicts: z.array(sha256Schema) }).passthrough();
 const obligationRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), version: z.number().int().positive(), statement: z.string(), assumptions: stringList, evidence: z.enum(['behavioral', 'proof']), claim_ids: stringList, cornerstone: z.boolean() }).passthrough();
 const findingRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), obligation: z.string(), verdict: z.enum(['supports', 'contradicts', 'open']), state: z.enum(['candidate', 'corroborated', 'rejected']), statement: z.string(), runs: z.array(sha256Schema), reproduction: sha256Schema.nullable() }).passthrough();
 const gapRecordSchema = z.object({ digest: sha256Schema, ref: z.string(), label: z.enum(['inconclusive', 'unsupported', 'unattempted']), reason: z.string() }).passthrough();
@@ -226,16 +226,28 @@ const runSchema = z.object({
   check: sha256Schema, outcome: z.enum(['passed', 'failed', 'error', 'stopped']),
   observations: z.array(observationSchema),
   unattempted: stringList, limits: stringList.optional(),
+  // A proof run records the checker that decided it; a trace run records null.
+  tool: z.object({ checker: z.record(z.string(), z.unknown()).nullable().optional() }).passthrough(),
   proof: z.object({
     status: proofStatusSchema,
     detail: z.string(), counterexample: z.string().nullable().optional(),
   }).passthrough().nullable(),
 }).passthrough();
+const modelLinkSchema = z.object({ path: z.string(), lines: z.tuple([z.number(), z.number()]).nullable().optional(), target: z.string(), operation: z.string(), transitions: z.string() }).passthrough();
+const proofBodySchema = z.object({ stated_property: z.string(), theorem: z.string().nullable().optional(), assumptions: stringList, model_of: z.array(modelLinkSchema) }).passthrough();
 const checkSchema = z.discriminatedUnion('kind', [
   z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
-  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: z.record(z.string(), z.unknown()) }).passthrough(),
+  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: proofBodySchema }).passthrough(),
 ]);
-const reportEvidenceSchema = z.object({ run: runSchema, check: checkSchema }).strict();
+const runEvidenceSchema = z.object({ run: runSchema, check: checkSchema }).strict();
+// A native run is the target's own test run. It is not a trace or proof run, so it has no check and no replay.
+const nativeEvidenceSchema = z.object({
+  native: z.object({
+    command: stringList.min(1), revision: z.string(), image: z.string(), outcome: z.enum(['passed', 'failed', 'error']),
+    returncode: z.number().int().nullable(), output: z.string(), depends: z.array(sha256Schema),
+  }).passthrough(),
+}).strict();
+const reportEvidenceSchema = z.union([runEvidenceSchema, nativeEvidenceSchema]);
 // A step difference carries the observations; a proof difference, with no step, carries the two statuses.
 const replayDifferenceSchema = z.object({
   step: z.string().nullable(), observation: z.string().nullable(),
@@ -255,7 +267,8 @@ export const sourceQuerySchema = z.object({ digest: sha256Schema, path: z.string
 export const reviewProgressQuerySchema = z.object({ kind: z.enum(['cas', 'report']), digest: sha256Schema }).strict();
 export const reviewProgressPatchSchema = z.object({ selected: z.string().min(1).max(512).nullable().optional(), item: z.string().min(1).max(512).optional(), reviewed: z.boolean().optional() }).strict().refine(v => (v.item === undefined) === (v.reviewed === undefined) && (v.selected !== undefined || v.item !== undefined), 'Provide selected and/or item with reviewed.');
 export type ReportPage = z.infer<typeof reportPageSchema>;
-export type ReportEvidence = z.infer<typeof reportEvidenceSchema>;
+export type ReportEvidence = z.infer<typeof runEvidenceSchema>;
+export type NativeEvidence = z.infer<typeof nativeEvidenceSchema>;
 export type ReportReplay = z.infer<typeof reportReplaySchema>;
 export type SourceExcerpt = z.infer<typeof sourceExcerptSchema>;
 export type CasHistory = z.infer<typeof casHistorySchema>;

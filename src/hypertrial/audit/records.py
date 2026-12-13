@@ -679,7 +679,8 @@ class ResultRow(Record):
     evidence: Evidence
     formal_coverage: str  # the coverage of the proof checks it replays, or "none"
     concrete_coverage: str  # the coverage of the trace checks it replays, or "none"
-    limits: str
+    # what the result does not cover, one sentence each; empty when nothing is recorded
+    limits: list[Text]
     applicability: Text  # model or implementation
     fresh: bool = False  # the result was produced against the current inputs
     replay: list[Digest] = []  # run digests that replay the result

@@ -1603,7 +1603,7 @@ def test_a_cas_amendment_that_replaces_a_corroborated_obligation_keeps_its_findi
 
     row = next(row for row in draft.results if row.obligation == REJECTS)
     assert row.result is ResultKind.GAP and not row.fresh
-    assert row.limits == REPLACED
+    assert row.limits == [REPLACED]
     assert REJECTS in {store.get(digest, Finding).obligation for digest in draft.findings}
     assert REJECTS in {
         store.get(digest, Gap).ref
@@ -1643,8 +1643,9 @@ def test_a_re_audit_shows_the_prior_result_of_an_unchanged_obligation_as_a_stale
 
     row = rows(store)[BACKLOG]
     assert row.result is ResultKind.GAP and not row.fresh
-    assert "prior audit aud-1" in row.limits and f"at revision {prior_revision}" in row.limits
-    assert "reported this obligation as established" in row.limits
+    (note,) = [limit for limit in row.limits if limit.startswith("The prior audit")]
+    assert "prior audit aud-1" in note and f"at revision {prior_revision}" in note
+    assert "reported this obligation as established" in note
     assert rows(store)[REJECTS].result is ResultKind.BUG
     draft = store.get(store.head().report, Report)
     assert any(
@@ -1931,6 +1932,23 @@ def test_a_proof_whose_statement_states_the_obligation_is_stored_and_run(repo, t
     assert proof["body"]["model_of"][0]["operation"] == "enqueue"
 
 
+def test_a_replayed_proof_limits_its_result_to_its_assumptions(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3)]})),
+        FakeRunner(),
+    )
+
+    row = rows(store)[BOUND]
+    assumed = [
+        limit for limit in row.limits if limit.startswith("holds only under its assumptions")
+    ]
+    assert assumed == ["holds only under its assumptions: the count is never negative"]
+
+
 def test_a_model_whose_modelled_operation_no_trace_calls_is_a_model_result_with_a_gap(
     repo, tmp_path
 ):
@@ -1945,7 +1963,7 @@ def test_a_model_whose_modelled_operation_no_trace_calls_is_a_model_result_with_
 
     row = rows(store)[BOUND]
     assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
-    assert "not exercised in the target" in row.limits
+    assert any("not exercised in the target" in limit for limit in row.limits)
 
 
 def test_a_modelled_call_after_the_runs_cut_does_not_tie_the_model(repo, tmp_path):
@@ -1960,7 +1978,7 @@ def test_a_modelled_call_after_the_runs_cut_does_not_tie_the_model(repo, tmp_pat
 
     row = rows(store)[BOUND]
     assert row.result is ResultKind.MODEL_RESULT_WITH_GAP
-    assert "not exercised in the target" in row.limits
+    assert any("not exercised in the target" in limit for limit in row.limits)
 
 
 def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(repo, tmp_path):

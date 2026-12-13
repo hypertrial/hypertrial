@@ -957,7 +957,7 @@
           "formal_coverage": "none",
           "concrete_coverage": "Queue construction",
           "conflicts": [],
-          "limits": "Empty queue",
+          "limits": ["Empty queue"],
           "applicability": "implementation",
           "fresh": true,
           "replay": [

@@ -1,4 +1,4 @@
-import type { ReportEvidence, ReportPage } from '@hypertrial/contracts';
+import type { NativeEvidence, ReportEvidence, ReportPage } from '@hypertrial/contracts';
 
 export type Obligation = ReportPage['obligations'][number];
 export type Result = ReportPage['results'][number];
@@ -44,6 +44,14 @@ export function outcomeCounts(results: Result[], gapRecords: number) {
     historical: results.filter((r) => !r.fresh).length,
     gapRecords,
   };
+}
+// The target's own tests, in words. A run that could not complete is not a failed test run.
+export const nativeOutcomeLabel = (outcome: NativeEvidence['native']['outcome']) =>
+  ({ passed: 'Passed', failed: 'Failed', error: 'Could Not Run' })[outcome];
+// The checker a proof run recorded, by its engine and version.
+export function checkerText(checker: Record<string, unknown> | null | undefined) {
+  if (typeof checker?.engine !== 'string') return 'Not recorded';
+  return [checker.engine, checker.version].filter((part) => part != null).join(' ');
 }
 // Check bodies retain the stored fields; render them as data rather than executing them.
 export function evidenceFields(evidence: ReportEvidence) {

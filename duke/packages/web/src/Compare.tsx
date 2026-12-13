@@ -272,7 +272,7 @@ function Unpaired({ obligation, report }: { obligation: Obligation; report: Load
           <p>
             Outcome: {result.result.replaceAll('_', ' ')} · Proof Coverage: {result.formal_coverage || 'Not recorded'} · Run Coverage:{' '}
             {result.concrete_coverage || 'Not recorded'} · Limits:{' '}
-            {result.limits || 'Not recorded'}
+            {result.limits.join('; ') || 'Not recorded'}
           </p>
           <EvidenceView
             auditId={report.audit.id}
@@ -308,7 +308,8 @@ function Pair({
   const readInputs = async (report: Loaded, runs: string[]) => {
     const records: ReportEvidence[] = [];
     for (const run of runs) {
-      records.push(await client.fetchQuery(evidenceQuery(report.audit.id, report.pages[0].digest, run)));
+      // Replayed runs are never native runs, so the record is a run.
+      records.push((await client.fetchQuery(evidenceQuery(report.audit.id, report.pages[0].digest, run))) as ReportEvidence);
     }
     return records;
   };
@@ -372,7 +373,7 @@ function Pair({
               <>
                 <p>Proof Coverage · {result.formal_coverage || 'Not recorded'}</p>
                 <p>Run Coverage · {result.concrete_coverage || 'Not recorded'}</p>
-                <p>Limits · {result.limits || 'Not recorded'}</p>
+                <p>Limits · {result.limits.join('; ') || 'Not recorded'}</p>
                 <p>Applies to · {result.applicability}</p>
                 <EvidenceView auditId={report.audit.id} digest={report.pages[0].digest} runs={runs} />
               </>

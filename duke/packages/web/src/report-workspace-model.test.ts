@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { ReportEvidence } from '@hypertrial/contracts';
 import {
   changedInputs,
+  checkerText,
   evidenceFields,
+  nativeOutcomeLabel,
   outcomeCounts,
   pairObligations,
   partitionObligations,
@@ -23,7 +25,7 @@ const result = (id: string, fresh: boolean, kind: Result['result'] = 'establishe
   evidence: 'behavioral',
   formal_coverage: 'none',
   concrete_coverage: '',
-  limits: '',
+  limits: [],
   applicability: 'implementation',
   fresh,
   replay: [],
@@ -79,7 +81,7 @@ describe('evidence fields', () => {
           ],
         },
       },
-      run: { check: 'hash', outcome: 'stopped', observations: [], unattempted: ['s'], proof: null },
+      run: { check: 'hash', tool: { checker: null }, outcome: 'stopped', observations: [], unattempted: ['s'], proof: null },
     } satisfies ReportEvidence;
     const fields = evidenceFields(evidence);
     expect(fields.steps[0]).toMatchObject({ op: 'call', receiver: 'c', method: 'f', args: [1] });
@@ -87,9 +89,19 @@ describe('evidence fields', () => {
   });
   it('retains the proof body and counterexample', () => {
     const evidence = {
-      check: { id: 'check', kind: 'z3', body: { source: '(assert false)', stated_property: 'x > 0', model_of: ['x.py'] } },
+      check: {
+        id: 'check',
+        kind: 'z3',
+        body: {
+          source: '(assert false)',
+          stated_property: 'x > 0',
+          assumptions: ['x is an integer'],
+          model_of: [{ path: 'x.py', lines: [3, 9], target: 'Counter', operation: 'add', transitions: 'adds one' }],
+        },
+      },
       run: {
         check: 'hash',
+        tool: { checker: { engine: 'z3', version: '4.13.4' } },
         outcome: 'failed',
         observations: [],
         unattempted: [],
@@ -97,9 +109,19 @@ describe('evidence fields', () => {
       },
     } satisfies ReportEvidence;
     expect(evidenceFields(evidence)).toMatchObject({
-      body: { stated_property: 'x > 0', model_of: ['x.py'] },
+      body: { stated_property: 'x > 0', model_of: [{ path: 'x.py', operation: 'add' }] },
       counterexample: 'x = 0',
     });
+  });
+});
+describe('evidence labels', () => {
+  it('says what a native run and a proof checker recorded, in words', () => {
+    expect(nativeOutcomeLabel('passed')).toBe('Passed');
+    expect(nativeOutcomeLabel('failed')).toBe('Failed');
+    expect(nativeOutcomeLabel('error')).toBe('Could Not Run');
+    expect(checkerText({ engine: 'z3', version: '4.13.4', image_id: 'sha256:a' })).toBe('z3 4.13.4');
+    expect(checkerText({ engine: 'lean-comparator' })).toBe('lean-comparator');
+    expect(checkerText(null)).toBe('Not recorded');
   });
 });
 
@@ -123,7 +145,7 @@ it('compares recorded inputs even when the outcome and coverage match', () => {
           ],
         },
       },
-      run: { check: 'hash', outcome: 'passed', observations: [], unattempted: [], proof: null },
+      run: { check: 'hash', tool: { checker: null }, outcome: 'passed', observations: [], unattempted: [], proof: null },
     }) satisfies ReportEvidence;
   expect(changedInputs([trace(1)], [trace(2)])).toEqual(['operations or arguments']);
   expect(changedInputs([trace(1)], [trace(1, { size: 2 })])).toEqual(['initial state']);

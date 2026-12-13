@@ -28,6 +28,7 @@ from .audit.records import (
     Finding,
     Gap,
     Inventory,
+    NativeRun,
     Obligation,
     Report,
     ReportState,
@@ -1137,17 +1138,22 @@ class Bridge:
                 raise TooLarge("A report entry exceeds the frame limit")
             count //= 2
 
-    def _linked_run(self, params):
-        """The run a report links, its check, and the store: a run the report does not link is refused."""
+    def _report_runs(self, params):
+        """The store, the report, and the runs it links for replay: its replay runs and its findings' runs."""
         store = _open_audit(self.state, _audit_id(params))
         report = self._workspace_report(store, _string(params, "digest", maximum=64))
-        run = _string(params, "run", maximum=64)
         linked = {name for row in report.results for name in row.replay}
         for name in report.findings:
             try:
                 linked.update(store.get(name, Finding).runs)
             except (OSError, ValueError):
                 pass
+        return store, report, linked
+
+    def _linked_run(self, params):
+        """The run a report links for replay, its check, and the store. A conflict is not replayed."""
+        store, _, linked = self._report_runs(params)
+        run = _string(params, "run", maximum=64)
         if run not in linked:
             raise BridgeNotFound("Run is not linked from this report")
         try:
@@ -1158,7 +1164,19 @@ class Bridge:
         return store, record, check
 
     def report_evidence(self, params):
-        _, record, check = self._linked_run(params)
+        """A run or native run the report links, either for replay or as a conflict; a conflict is shown, not replayed."""
+        store, report, linked = self._report_runs(params)
+        run = _string(params, "run", maximum=64)
+        conflicts = {name for row in report.results for name in row.conflicts}
+        if run not in linked | conflicts:
+            raise BridgeNotFound("Run is not linked from this report")
+        try:
+            if run == report.native:
+                return {"native": store.get(run, NativeRun).model_dump(mode="json")}
+            record = store.get(run, RunRecord)
+            check = store.get(record.check, Check)
+        except (OSError, ValueError) as exc:
+            raise BridgeNotFound("Evidence is unavailable") from exc
         return {"run": record.model_dump(mode="json"), "check": check.model_dump(mode="json")}
 
     def report_replay(self, params):
