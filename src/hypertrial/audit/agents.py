@@ -182,17 +182,22 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "findings.propose": (
         "generator",
-        "Read the runs of this obligation and say what they show. Answer supports when every cited run passed or validated "
-        "and the cited steps matched; contradicts when a cited observation did not match or a cited proof was refuted; "
+        "Read the runs of this obligation and say what they show. Answer supports when every cited run passed this obligation "
+        "(its tests_obligation steps all ran and matched) or validated, and the cited steps matched; contradicts when a cited observation did not match or a cited proof was refuted; "
         "open when the runs do not settle it. A supports finding on an obligation whose evidence is proof must cite a "
         "validated proof. Cite the run digests and the step and observation ids you rely on, and give a one-paragraph "
         "plain statement. Each observation shows its step_id and observation_id, the outcome that step expected, and what "
-        "it observed. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
+        "it observed. Observations are listed in the order they ran: those with tests_obligation true test this "
+        "obligation, and the others are context that shows the state the trace had reached. Cite only observations "
+        "with tests_obligation true. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
         "in the id fields.",
     ),
     "findings.corroborate": (
         "discriminator",
-        "Critique this contradiction from its observations, each with the outcome its step expected, and the sources. Answer "
+        "Critique this contradiction from its observations, each with the outcome its step expected, and the sources. "
+        "Observations with tests_obligation false are context: read them to judge whether the state the obligation "
+        "needs was reached before the mismatch. The mismatch itself must be an observation with tests_obligation true. "
+        "Answer "
         "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
         "claims, or rejected when it is not.",
@@ -202,7 +207,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Confirm that this supports finding meets its obligation's evidence standard: a behavioral obligation needs trace runs "
         "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Judge whether "
         "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the bare step_id values "
-        "(e.g. s2) of the matched steps that test it. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
+        "(e.g. s2) of the matched steps that test it. Observations are listed in the order they ran: name only steps with "
+        "tests_obligation true, and read the others as context for whether the state the statement needs was reached. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
         "and is exercised, else rejected with the reason.",
     ),
 }

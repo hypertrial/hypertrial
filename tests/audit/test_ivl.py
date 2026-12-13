@@ -270,8 +270,13 @@ def qualify_all(verdict="qualified", notes=""):
     return answer
 
 
+def _tested(run):
+    """The observations that test the obligation; the rest of a run is context."""
+    return [item for item in run["observations"] if item["tests_obligation"]]
+
+
 def _mismatched(run):
-    return any(not item["matched"] for item in run["observations"])
+    return any(not item["matched"] for item in _tested(run))
 
 
 def _refuted(run):
@@ -291,7 +296,7 @@ def finding_for(material):
             "runs": [run["digest"]],
             "cited": [
                 {"step": item["step_id"], "observation": item["observation_id"]}
-                for item in run["observations"]
+                for item in _tested(run)
                 if not item["matched"]
             ],
             "statement": f"The run shows {ref} broken.",
@@ -300,12 +305,7 @@ def finding_for(material):
         run
         for run in runs
         if (run["proof"] and run["proof"]["status"] == "validated")
-        or (
-            not run["proof"]
-            and run["observations"]
-            and not run["unattempted"]
-            and not _mismatched(run)
-        )
+        or (not run["proof"] and _tested(run) and not run["unattempted"] and not _mismatched(run))
     ]
     return {
         "verdict": "supports",
@@ -313,7 +313,7 @@ def finding_for(material):
         "cited": [
             {"step": item["step_id"], "observation": item["observation_id"]}
             for run in passing
-            for item in run["observations"]
+            for item in _tested(run)
         ],
         "statement": f"The runs meet {ref}.",
     }
@@ -326,7 +326,7 @@ def corroborate(material):
 def confirm(material):
     """Confirms a supports finding: the matched steps the runs show exercise the obligation, and name them."""
     runs = material["artifact"]["runs"]
-    matched = [item["step_id"] for run in runs for item in run["observations"] if item["matched"]]
+    matched = [item["step_id"] for run in runs for item in _tested(run) if item["matched"]]
     proven = any(run["proof"] and run["proof"]["status"] == "validated" for run in runs)
     return {
         "verdict": "confirmed",
@@ -1382,6 +1382,14 @@ def test_each_finding_judge_sees_the_expected_outcome_and_the_steps_operation(re
     assert observation["expected"] == REJECTED
     assert observation["op"] == "call" and observation["method"] == "enqueue"
     assert observation["args"] == ["D"]
+    # The judge also reads the steps that led there, marked as context, so it can tell the queue was full.
+    flags = {item["step_id"]: item["tests_obligation"] for item in seen[0]["observations"]}
+    before = list(flags)[: list(flags).index("d")]
+    assert flags["d"] is True and before == ["mk", "a", "b", "c"]
+    assert not any(flags[step] for step in before)
+    assert (
+        list(flags)[-1] == "d" and seen[0]["context_omitted"] == 0
+    )  # nothing after the last step that tests it
 
 
 def test_a_supported_finding_is_confirmed_by_two_separate_discriminators(repo, tmp_path):
@@ -1745,12 +1753,16 @@ def test_a_gap_in_the_round_after_a_settled_proof_is_held_when_its_checker_is_mi
     assert "backlog-z3" not in fake.z3_runs
 
 
-def test_a_confirmation_naming_a_step_that_does_not_test_the_obligation_is_rejected(repo, tmp_path):
+# "a" is a real matched step that the reviewer is shown as context for the rejection obligation.
+@pytest.mark.parametrize("step", ["no-such-step", "a"])
+def test_a_confirmation_naming_a_step_that_does_not_test_the_obligation_is_rejected(
+    repo, tmp_path, step
+):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
 
     def confirm_untagged(material):
-        return {"verdict": "confirmed", "exercised": True, "steps": ["no-such-step"], "notes": ""}
+        return {"verdict": "confirmed", "exercised": True, "steps": [step], "notes": ""}
 
     drive(
         store,
