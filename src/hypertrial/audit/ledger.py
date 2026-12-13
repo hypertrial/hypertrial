@@ -202,12 +202,15 @@ class Ledger:
         ]
 
     def blocked_kind(self, obligation: str, ref: str) -> CheckKind | None:
-        """The checker kind that blocked the obligation's check in its latest round that blocked one, or None."""
+        """The checker kind that blocks the ref, from its latest round that named it: a block carries over, and a round
+        that stored a check testing the ref without blocking it ends the block. None when no such round blocked it."""
         for _, proposal in sorted(
             self.proposals(obligation), key=lambda item: item[1].round, reverse=True
         ):
             if ref in proposal.blocked:
                 return CheckKind(proposal.blocked[ref])
+            if any(ref in self._refs(digest) for digest in proposal.checks):
+                return None
         return None
 
     def _refs(self, check_digest: str) -> list[str]:

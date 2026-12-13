@@ -1086,6 +1086,39 @@ def test_a_checker_block_carries_over_three_rounds_while_the_checker_is_missing(
     assert not [gap for gap in gaps_of(store) if gap.ref == BACKLOG]
 
 
+def test_a_block_ends_when_a_later_round_stores_a_runnable_check_for_the_same_ref(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    lean_reject = {**LEAN, "id": "reject-lean", "obligations": [REJECTS]}
+    # BACKLOG's trace stops at e, so the round stays open for REJECTS to be proposed again
+    fake = FakeRunner(
+        defects={"d": DROPPED},
+        stops={"queue-reject": "d", "queue-backlog": "e"},
+        missing=("lean",),
+    )
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    proposal(BACKLOG_CHECK, Z3, lean_reject),  # REJECTS is blocked on Lean
+                    proposal(
+                        _reject_only(), BACKLOG_CHECK
+                    ),  # a runnable trace for REJECTS, left open
+                    proposal(_reject_only(), BACKLOG_CHECK),
+                ]
+            }
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert len(backend.tasks("checks.propose")) == 3
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    gaps = {gap.ref: gap.reason for gap in gaps_of(store)}
+    assert set(gaps) == {REJECTS, BACKLOG}
+    assert "Lean" not in gaps[REJECTS]
+
+
 def test_a_errored_run_passes_nothing_whatever_it_observed():
     check = _tagged_trace({"s2": [REJECTS]}, [REJECTS])
     run = _order_run(set()).model_copy(update={"outcome": RunOutcome.ERROR})

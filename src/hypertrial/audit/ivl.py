@@ -1429,6 +1429,9 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         if ref_of(obligation) not in proposed
     ]
     unready.update(_unready(runner, {check.kind for check in checks}))
+    newly_blocked: set[str] = (
+        set()
+    )  # refs this round's own checks block, as opposed to a block carried over
     for check in checks:
         if check.kind in unready:
             problems.append(
@@ -1436,6 +1439,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 f"{unready[check.kind]}"
             )
             blocked.update({ref: check.kind for ref in check.obligations})
+            newly_blocked.update(check.obligations)
     checks = [check for check in checks if check.kind not in unready]
     if not checks:
         _proposal(ctx, batch_digests, [], "\n".join(problems), blocked)
@@ -1518,6 +1522,11 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             )
             stored.append((ctx.put(qualified_check), qualified_check))
     stored = list({digest: (digest, check) for digest, check in stored}.values())
+    # A runnable check stored this round ends a block carried over on its refs, so the round records it as unblocked.
+    for _, qualified_check in stored:
+        for ref in qualified_check.obligations:
+            if ref not in newly_blocked:
+                blocked.pop(ref, None)
     # A gap verdict gaps an obligation only when no qualified check, this round or earlier, tests it.
     stored_refs = {ref for _, check in stored for ref in check.obligations}
     current = Ledger(ctx)
