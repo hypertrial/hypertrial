@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..canonical import json_bytes
 from .records import (
+    Call,
     Check,
+    CheckKind,
     Finding,
     FindingState,
     Gap,
@@ -37,20 +39,55 @@ def ref_of(obligation) -> str:
 
 
 def expecting_steps(check: Check, ref: str) -> list[str]:
-    """The IDs of a trace's steps that expect the obligation ref; empty for a proof."""
+    """The IDs of a trace's call steps that expect the obligation ref; empty for a proof. Setup never tests one."""
     if not isinstance(check.body, TraceBody):
         return []
-    return [step.id for step in check.body.steps if ref in step.expect.obligations]
+    return [
+        step.id
+        for step in check.body.steps
+        if isinstance(step, Call) and ref in step.expect.obligations
+    ]
+
+
+def cut_step(run: RunRecord, check: Check) -> str | None:
+    """The first step of a trace, in trace order, that the run did not observe matching: a mismatch, an unattempted step or
+    a missing one. Steps after it ran from a state the trace did not reach, so they are evidence for nothing. None for a
+    proof, or a run that matched every step."""
+    if not isinstance(check.body, TraceBody):
+        return None
+    matched = {item.step for item in run.observations if item.matched}
+    return next((step.id for step in check.body.steps if step.id not in matched), None)
+
+
+def _from_cut(check: Check, cut: str | None) -> set[str]:
+    """The cut step and the steps after it; none when the run has no cut."""
+    if cut is None or not isinstance(check.body, TraceBody):
+        return set()
+    ids = [step.id for step in check.body.steps]
+    return set(ids[ids.index(cut) :])
 
 
 def passes(run: RunRecord, check: Check, ref: str) -> bool:
-    """Whether a run passes an obligation: a validated proof of it, or a trace in which every step that expects it ran and
-    matched. A run can pass one obligation and fail another, so passing is judged per obligation."""
+    """Whether a run passes an obligation: a validated proof of it, or a trace in which the obligation has a tagged step and
+    every tagged step lies before the run's cut. A run can pass one obligation and fail another, so passing is judged per
+    obligation."""
+    if run.outcome is RunOutcome.ERROR:
+        return False
     if run.proof is not None:
         return run.proof.status is ProofStatus.VALIDATED
     expected = set(expecting_steps(check, ref))
-    matched = {item.step for item in run.observations if item.matched}
-    return bool(expected) and expected <= matched
+    return bool(expected) and not expected & _from_cut(check, cut_step(run, check))
+
+
+def starting_failure(run: RunRecord, check: Check, ref: str) -> str | None:
+    """The run's cut step when it is the obligation's starting condition: a tagged step lies at or after the cut and the cut
+    contradicts nothing for the obligation. None otherwise."""
+    cut = cut_step(run, check)
+    if cut is None or not set(expecting_steps(check, ref)) & _from_cut(check, cut):
+        return None
+    if unmatched(run, check, ref):
+        return None
+    return cut
 
 
 def validated(run: RunRecord) -> bool:
@@ -59,13 +96,15 @@ def validated(run: RunRecord) -> bool:
 
 
 def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str, str | None]]:
-    """The obligation's steps that did not match, as (observation ID, observed outcome): what a reproduction must match
-    again, the same observation with the same observed value."""
+    """The run's cut step, when it is a mismatch of one of the obligation's steps, as (observation ID, observed outcome):
+    what a reproduction must match again, the same observation with the same observed value. Only the cut can contradict:
+    an unattempted cut contradicts nothing, and a later mismatch contradicts nothing."""
+    cut = cut_step(run, check)
     steps = set(expecting_steps(check, ref))
     return frozenset(
         (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode(), item.sha256)
         for item in run.observations
-        if item.step in steps and not item.matched
+        if item.step == cut and item.step in steps and not item.matched
     )
 
 
@@ -153,12 +192,26 @@ class Ledger:
         ]
 
     def unqualified(self, obligation: str, ref: str) -> list[Proposal]:
-        """The proposals that asked about the obligation and stored no check that tests it."""
+        """The proposals that asked about the obligation and stored no check that tests it. A round whose check a missing
+        checker blocked is not one: the check was never judged."""
         return [
             proposal
             for _, proposal in self.proposals(obligation)
-            if not any(ref in self._refs(digest) for digest in proposal.checks)
+            if ref not in proposal.blocked
+            and not any(ref in self._refs(digest) for digest in proposal.checks)
         ]
+
+    def blocked_kind(self, obligation: str, ref: str) -> CheckKind | None:
+        """The checker kind that blocks the ref, from its latest round that named it: a block carries over, and a round
+        that stored a check testing the ref without blocking it ends the block. None when no such round blocked it."""
+        for _, proposal in sorted(
+            self.proposals(obligation), key=lambda item: item[1].round, reverse=True
+        ):
+            if ref in proposal.blocked:
+                return CheckKind(proposal.blocked[ref])
+            if any(ref in self._refs(digest) for digest in proposal.checks):
+                return None
+        return None
 
     def _refs(self, check_digest: str) -> list[str]:
         return list(self._ctx.get(check_digest, Check).obligations)

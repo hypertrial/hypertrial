@@ -213,7 +213,7 @@ const traceStep = z.object({
   expect: z.object({ observation: z.string(), obligations: stringList, outcome: outcomeSchema }),
 }).passthrough();
 const traceBody = z.object({
-  entry_point: z.string(), initial_state: z.record(z.string(), z.unknown()), preconditions: stringList,
+  entry_point: z.string(), initial_state: z.record(z.string(), z.unknown()),
   steps: z.array(z.discriminatedUnion('op', [
     traceStep.extend({ op: z.literal('construct'), target: z.string() }),
     traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string() }),

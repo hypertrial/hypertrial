@@ -65,7 +65,6 @@ describe('evidence fields', () => {
         body: {
           entry_point: 'mod.C',
           initial_state: { x: 1 },
-          preconditions: ['ready'],
           steps: [
             {
               id: 's',
@@ -111,7 +110,6 @@ it('compares recorded inputs even when the outcome and coverage match', () => {
         body: {
           entry_point: 'Queue',
           initial_state: initial,
-          preconditions: [],
           steps: [
             {
               id: 's1',

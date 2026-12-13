@@ -131,7 +131,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. Use each obligation's ref "
         "exactly as given. A trace check is data that a fixed harness interprets. Its body fills entry_point (the dotted path "
         'of a class or function in one of the listed packages), initial_state (a JSON object as text, "{}" when none), '
-        "preconditions (plain sentences) and steps, in order. A step has op 'construct' or 'call'. A construct step binds an "
+        "steps, in order. Starting conditions must be trace steps, never free text: setup calls and observations such as reading "
+        "len(queue) come first. A step has op 'construct' or 'call'. A construct step binds an "
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
         'the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute\'s name with no parentheses (the step returns its value, it does not call it). method is a plain public name: it starts with a letter and holds only letters, digits and underscores, except that len(x) is a call step with method "__len__" and args []. '
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
@@ -142,12 +143,16 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "pkg.module and re-exported by pkg is pkg.module.Class, as the harness reports it). A construct step that returns an object JSON cannot carry expects its repr "
         'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. Every field '
         'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
-        'and method "", and a trace has no source. Every expect names at least one ref, each listed in the check\'s obligations, '
-        "and every listed obligation is tested by a step, so a construct step names the refs of the obligations its trace "
-        "tests. controls holds known_good, sequences the trace must accept, and known_bad, sequences that differ from the "
-        "expectations in some step and must be rejected; each sequence has one {step, "
+        'and method "", and a trace has no source. Each step that assesses an obligation names the refs it tests in expect, '
+        "each listed in the check's obligations, and every listed obligation is assessed by a call step. Setup steps name no "
+        "refs, since setup can neither establish nor contradict an obligation: a construct step is setup, and so is a call "
+        "that only prepares the starting conditions, such as enqueueing A or reading len(queue). controls holds known_good, sequences the trace must accept, and known_bad, "
+        "sequences that differ from the expectations in some step and must be rejected; each sequence has one {step, "
         "observation, outcome} for every step of the trace, in order, construct steps included (a construct step's entry "
-        "carries its own observation and outcome, the same as in expect). A z3 or lean check fills the proof fields and leaves controls empty. z3: source "
+        "carries its own observation and outcome, the same as in expect). A sequence that misses a step or names the wrong "
+        "step or observation ID is refused, and each listed obligation needs its own known_bad sequence whose first difference "
+        "from the expectations is at an observation tagged with that obligation: it changes the outcome of one assessed step "
+        "and leaves every step before it as expected. A z3 or lean check fills the proof fields and leaves controls empty. z3: source "
         "is an SMT-LIB2 script: declarations and premises, then exactly one (assert (! (not P) :named negated_property)) at the "
         "top level before the single (check-sat), where P is the property and names a declared constant. unsat validates it "
         "only if the same premises without that assertion are satisfiable and the property depends on a premise, so a property "
@@ -174,8 +179,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
         "API, and that the check applies to the obligation as written. The harness reads a public attribute with a call step whose "
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
-        "step is setup for the steps after it: tagging it to the obligations those steps test is correct, and is not a reason "
-        'to reject it. Reject a call step tagged to an obligation it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states '
+        "step is setup and names no obligation, and so is a call step that only prepares the starting conditions: such a step "
+        "names no refs, and a call step that names none is not a reason to reject it. Reject a call step tagged to an obligation "
+        'it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, judge that the stated property (the lean statement or the z3 assertion) states '
         "the obligation itself. A check that soundly tests some of its tagged obligations is qualified for those: list their refs "
         "in obligations, and say in notes why the others are not tested. Revise only when it tests none of them soundly. A trace "
         "tagged to a proof obligation is a witness for it, and is not a reason to revise. Answer each check qualified, revise with notes, or "

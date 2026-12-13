@@ -43,10 +43,11 @@ dependencies = []
 
 
 def _step(op, sid, outcome, **fields):
+    obligations = [] if op == "construct" else ["queue.bound@1"]
     return {
         "op": op,
         "id": sid,
-        "expect": {"observation": f"{sid}.o", "obligations": ["queue.bound@1"], "outcome": outcome},
+        "expect": {"observation": f"{sid}.o", "obligations": obligations, "outcome": outcome},
         **fields,
     }
 

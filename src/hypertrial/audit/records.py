@@ -403,9 +403,8 @@ Outcome = Annotated[Returns | Raises, Field(discriminator="kind")]
 
 class Expected(Record):
     observation: Ident
-    obligations: list[Ref] = Field(
-        min_length=1
-    )  # the exact obligation versions this observation tests
+    # the exact obligation versions this observation tests; setup steps name none
+    obligations: list[Ref] = []
     outcome: Outcome
 
 
@@ -421,6 +420,14 @@ class Construct(Record):
     target: Text  # class or function path
     args: list[JsonValue] = []
     expect: Expected
+
+    @model_validator(mode="after")
+    def _setup_only(self) -> Self:
+        if self.expect.obligations:
+            raise ValueError(
+                "a construct step tests no obligation: setup can neither establish nor contradict one"
+            )
+        return self
 
 
 class Call(Record):
@@ -438,7 +445,6 @@ Step = Annotated[Construct | Call, Field(discriminator="op")]
 class TraceBody(Record):
     entry_point: Text
     initial_state: dict[str, JsonValue] = {}
-    preconditions: list[Text] = []
     steps: list[Step] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -693,6 +699,9 @@ class Proposal(Record):
     round: int = Field(ge=1)
     obligations: list[Digest] = Field(min_length=1)  # digests of the Obligation records asked about
     checks: list[Digest] = []  # digests of the qualified Check records this round stored
+    blocked: dict[
+        str, CheckKind
+    ] = {}  # obligation ref -> the missing checker, for a check this round could not run
     notes: str = ""  # the problems the next round refines from; empty when nothing needs refining
     depends: list[Digest]
 

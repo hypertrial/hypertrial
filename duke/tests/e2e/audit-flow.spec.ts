@@ -305,7 +305,7 @@ test('an established result replays, and its replay shows the observation and ob
   await row.getByRole('button', { name: 'Replay', exact: true }).click();
   const table = row.getByRole('table', { name: 'o1@1, run 1', exact: true });
   await expect(table.getByRole('cell', { name: 'e2', exact: true })).toBeVisible();
-  await expect(table.getByRole('cell', { name: 'o1@1', exact: true })).toHaveCount(3);
+  await expect(table.getByRole('cell', { name: 'o1@1', exact: true })).toHaveCount(2);
   await expect(table.locator('tr', { hasText: 'e2' })).toContainText('Returns "a"');
   await expect(table.locator('tr.mismatch')).toHaveCount(0);
   // The model result has no replay runs, which is shown as a gap rather than a Replay button.

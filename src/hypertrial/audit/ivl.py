@@ -26,7 +26,17 @@ from .agents import Source
 from .cas import Wire, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
-from .ledger import RERUN, Ledger, expecting_steps, passes, ref_of, unmatched, validated
+from .ledger import (
+    RERUN,
+    Ledger,
+    cut_step,
+    expecting_steps,
+    passes,
+    ref_of,
+    starting_failure,
+    unmatched,
+    validated,
+)
 from .records import (
     CONFIRMING,
     CORROBORATING,
@@ -154,7 +164,10 @@ OUTCOME = _object(
 EXPECT = _object(
     {
         "observation": {**STRING, "description": "an ID unique in the trace"},
-        "obligations": {**STRINGS, "description": "the obligation refs this observation tests"},
+        "obligations": {
+            **STRINGS,
+            "description": "the obligation refs this observation tests; [] for a setup step, which tests none",
+        },
         "outcome": OUTCOME,
     }
 )
@@ -202,10 +215,6 @@ BODY = _object(
         "initial_state": {
             **JSON_TEXT,
             "description": 'trace only: a JSON object, as text: "{}" when there is none',
-        },
-        "preconditions": {
-            **STRINGS,
-            "description": "trace only: what the trace assumes, in plain words; [] otherwise",
         },
         "steps": {**_array(STEP), "description": "trace only: the ordered steps; [] otherwise"},
         "source": {
@@ -369,7 +378,6 @@ class ModelOfOut(Wire):
 class BodyOut(Wire):
     entry_point: str = ""
     initial_state: str = "{}"  # JSON text of an object
-    preconditions: list[str] = []
     steps: list[StepOut] = []
     source: str = ""
     stated_property: str = ""
@@ -620,6 +628,16 @@ def _checker_missing(runner: Runner, kinds: set[CheckKind]) -> str | None:
     return None
 
 
+def _unready(runner: Runner, kinds: set[CheckKind]) -> dict[CheckKind, str]:
+    """The plain reason each of these kinds' checker is not ready. Only the kinds that need an image are probed."""
+    unready = {}
+    for kind in kinds:
+        reason_text = _checker_missing(runner, {kind})
+        if reason_text is not None:
+            unready[kind] = reason_text
+    return unready
+
+
 def _notes(ledger: Ledger, batch: Sequence[tuple[str, Obligation]]) -> str | None:
     """The notes the latest round left for these obligations, which this round's proposal refines from."""
     latest = []
@@ -644,8 +662,11 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     expected = {ref for step in body.steps for ref in step.expect.obligations}
     if expected - set(refs):
         return f"steps expect obligations the check does not name: {', '.join(sorted(expected - set(refs)))}"
-    if set(refs) - expected:
-        return f"no step tests {', '.join(sorted(set(refs) - expected))}"
+    tested = {
+        ref for step in body.steps if isinstance(step, Call) for ref in step.expect.obligations
+    }
+    if set(refs) - tested:
+        return f"no call step tests {', '.join(sorted(set(refs) - tested))}"
     if len(body.steps) > trace_harness.MAX_STEPS:
         return f"the trace has more than {trace_harness.MAX_STEPS} steps"
     if len(json_bytes(body.model_dump(mode="json"))) > execute.MAX_TRACE_ARGUMENT:
@@ -692,7 +713,6 @@ def _trace_body(out: BodyOut) -> TraceBody:
     return TraceBody(
         entry_point=out.entry_point,
         initial_state=_json(out.initial_state),
-        preconditions=out.preconditions,
         steps=[_step_record(step) for step in out.steps],
     )
 
@@ -711,7 +731,7 @@ def _proof_body(out: BodyOut) -> ProofBody:
     )
 
 
-TRACE_FIELDS = ("entry_point", "preconditions", "steps")
+TRACE_FIELDS = ("entry_point", "steps")
 PROOF_FIELDS = (
     "source",
     "stated_property",
@@ -770,7 +790,7 @@ def _check(
             problem = _trace_problem(body, refs, packages)
             if problem is not None:
                 return f"check {row.id}: {problem}"
-            ok, reasons = execute.controls_ok(body, controls)
+            ok, reasons = execute.controls_ok(body, controls, refs)
             if not ok:
                 return f"check {row.id}: {'; '.join(reasons)}"
         else:
@@ -798,9 +818,9 @@ def _check(
 
 
 def _narrowed(check: Check, sound: list[str]) -> Check:
-    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A construct that
-    tests none of them is setup for the whole set; a call that tests none is refused, since its mismatch would be a
-    contradiction of a kept obligation it does not test. Raises ValueError when the narrowed check is not valid."""
+    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A call that tests
+    only obligations dropped here is refused, since its mismatch would be a contradiction of a kept obligation it does not
+    test; a setup step that tests none stays. Raises ValueError when the narrowed check is not valid."""
     depends = [
         digest for ref, digest in zip(check.obligations, check.depends, strict=True) if ref in sound
     ]
@@ -809,11 +829,11 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
         data = body.model_dump(mode="json")
         for step, dumped in zip(body.steps, data["steps"], strict=True):
             refs = [ref for ref in step.expect.obligations if ref in sound]
-            if not refs and isinstance(step, Call):
+            if not refs and step.expect.obligations:
                 raise ValueError(
                     f"step {step.id} tests only obligations this check was not qualified for"
                 )
-            dumped["expect"]["obligations"] = refs or sound
+            dumped["expect"]["obligations"] = refs
         body = TraceBody.model_validate(data)
     return Check(
         id=check.id,
@@ -841,12 +861,19 @@ def _gap(ctx: Context, digest: str, ref: str, label: GapLabel, text: str) -> Non
     ctx.event("gap", gap, text)
 
 
-def _proposal(ctx: Context, obligations: list[str], checks: list[str], notes: str) -> None:
+def _proposal(
+    ctx: Context,
+    obligations: list[str],
+    checks: list[str],
+    notes: str,
+    blocked: dict[str, CheckKind],
+) -> None:
     ctx.put(
         Proposal(
             round=ctx.meter.rounds["ivl"],
             obligations=obligations,
             checks=checks,
+            blocked=blocked,
             notes=notes,
             depends=[*obligations, *checks],
         )
@@ -854,12 +881,16 @@ def _proposal(ctx: Context, obligations: list[str], checks: list[str], notes: st
 
 
 def _unqualified_gaps(
-    ctx: Context, ledger: Ledger, batch: Sequence[tuple[str, Obligation]]
+    ctx: Context,
+    ledger: Ledger,
+    batch: Sequence[tuple[str, Obligation]],
+    blocked: dict[str, CheckKind],
 ) -> None:
-    """An obligation that stayed unqualified through its revisions gets a gap, with the last notes as the reason."""
+    """An obligation that stayed unqualified through its revisions gets a gap, with the last notes as the reason. An
+    obligation blocked on a missing checker is held, not gapped."""
     for digest, obligation in batch:
         ref = ref_of(obligation)
-        if ledger.settled(digest, ref):
+        if ledger.settled(digest, ref) or ref in blocked:
             continue
         rounds = ledger.unqualified(digest, ref)
         if len(rounds) >= UNQUALIFIED_LIMIT:
@@ -985,7 +1016,7 @@ def _cited_problems(
             problems.append(f"it cites {row.step}/{row.observation}, which is not a valid id")
             continue
         found = [
-            item
+            (digest, item)
             for digest in cited
             for item in runs[digest][0].observations
             if item.step in steps[digest]
@@ -996,15 +1027,31 @@ def _cited_problems(
         observed.extend(found)
         citations.append(citation)
     if out.verdict == "contradicts":
-        refuted = any(_mismatched(runs[digest][0], runs[digest][1], ref) for digest in cited)
-        if not refuted and not any(not item.matched for item in observed):
+        # Only a run's cut can contradict: a step after an earlier mismatch or unattempted step ran from a state the trace did
+        # not reach. A refuted proof stands on its own.
+        refuted = any(
+            runs[digest][0].proof is not None and _mismatched(runs[digest][0], runs[digest][1], ref)
+            for digest in cited
+        )
+        standing = [
+            (digest, item)
+            for digest, item in observed
+            if not item.matched and item.step == cut_step(runs[digest][0], runs[digest][1])
+        ]
+        for digest, item in observed:
+            if not item.matched and (digest, item) not in standing:
+                problems.append(
+                    f"it cites {item.step}/{item.observation}, which follows an earlier step that did not match or was not "
+                    "attempted, so it is no contradiction"
+                )
+        if not refuted and not standing:
             problems.append(
-                "a contradiction needs a cited observation that did not match, or a refuted proof"
+                "a contradiction needs the cited cut mismatch of a trace run, or a refuted proof"
             )
     elif out.verdict == "supports":
         if any(not passes(runs[digest][0], runs[digest][1], ref) for digest in cited):
             problems.append("a supports finding cites a run that did not pass the obligation")
-        if any(not item.matched for item in observed):
+        if any(not item.matched for _, item in observed):
             problems.append("a supports finding cites a step that did not match")
         if proof_required and not any(validated(runs[digest][0]) for digest in cited):
             problems.append("this obligation needs a validated proof, and the finding cites none")
@@ -1187,6 +1234,39 @@ def _refer_fas(ctx: Context, fas: FasVersion, note: str) -> Status:
     return Status.DERIVING_FAS
 
 
+def _held(
+    ctx: Context,
+    fas: FasVersion,
+    blocked: dict[str, CheckKind],
+    unready: dict[CheckKind, str],
+    runnable: set[str],
+    status: Status,
+) -> Status | Hold:
+    """The round's end. The audit holds for a missing checker when every open obligation is blocked on one: a check that
+    needs it tests the obligation, and no check that can run may settle it. A proof obligation needs its checker, so a
+    runnable check cannot settle it. Any other open obligation lets the loop go on. At the round cap no round can follow,
+    so a checker that blocks any open obligation holds the audit for it."""
+    if status is not Status.VERIFYING or not blocked:
+        return status
+    ledger = Ledger(ctx)
+    capped = ctx.meter.rounds["ivl"] >= ctx.audit.budget.ivl_rounds
+    reasons = []
+    for digest in fas.obligations:
+        obligation = ctx.get(digest, Obligation)
+        ref = ref_of(obligation)
+        if ledger.settled(digest, ref):
+            continue
+        if ref in blocked and (
+            capped or not (ref in runnable and obligation.evidence is not Evidence.PROOF)
+        ):
+            reasons.append(unready[blocked[ref]])
+        elif not capped:
+            return status
+    if not reasons:
+        return status
+    return Hold("; ".join(dict.fromkeys(reasons)), HoldAction.OPEN_SETTINGS)
+
+
 def _finished(ctx: Context, obligations: Sequence[str]) -> Status:
     """Draft the report once every obligation is settled; otherwise the loop runs another round."""
     ledger = Ledger(ctx)
@@ -1205,6 +1285,7 @@ def _settle(
     fas: FasVersion,
     stored: list[tuple[str, Check]],
     rerunning: set[str],
+    blocked: dict[str, CheckKind],
 ) -> Status:
     """Run the stored checks, then find and corroborate each pending obligation the runs test, and apply the gap rule.
     A propose round and a rerun round both end here. An obligation a check still due a rerun tests waits for that rerun,
@@ -1227,7 +1308,7 @@ def _settle(
     for digest, obligation in pending:
         ref = ref_of(obligation)
         tries = ledger.tried(digest, ref)
-        if ledger.settled(digest, ref) or len(tries) < UNQUALIFIED_LIMIT:
+        if ledger.settled(digest, ref) or len(tries) < UNQUALIFIED_LIMIT or ref in blocked:
             continue
         if any(check_digest not in rerunning for check_digest, _ in ledger.due_reruns(digest)):
             continue
@@ -1235,7 +1316,14 @@ def _settle(
         # A run that reached the obligation without settling it is inconclusive; one that stopped short left it unattempted.
         reached = any(_reached(run, check, ref) for _, run, check in runs)
         limits = list(dict.fromkeys(limit for _, run, _ in runs for limit in run.limits))
-        if ledger.findings(digest, ref):
+        # Every run that tests it started after a mismatch, so none could pass or contradict it.
+        failures = [starting_failure(run, check, ref) for _, run, check in runs]
+        failed = failures[0] if runs and all(failures) else None
+        if failed:
+            observed = any(item.step == failed for item in runs[0][1].observations)
+            how = "did not match" if observed else "was not attempted"
+            why = f"starting condition not reached: step {failed} {how}"
+        elif ledger.findings(digest, ref):
             why = "its findings were not corroborated"
         elif reached:
             why = "no finding was made"
@@ -1255,8 +1343,9 @@ def _settle(
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
     open obligations. A round in which a check's run errored repeats that check once and proposes nothing. A round
-    ends in another round, a returned FAS or CAS issue, or the draft report. The checkers a proof needs are probed before
-    the round is used, so a missing one holds without spending a round."""
+    ends in another round, a returned FAS or CAS issue, or the draft report. A check's checker is probed where the check
+    would run: a check whose checker is missing is not run, and the audit holds only when every open obligation is
+    blocked on a missing checker."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         return Hold("There are no qualified obligations to verify")
@@ -1273,26 +1362,39 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
-    if any(obligation.evidence is Evidence.PROOF for _, obligation in batch):
-        # Both checkers are required: the Generator chooses the kind after this probe.
-        missing = _checker_missing(runner, {CheckKind.Z3, CheckKind.LEAN})
-        if missing is not None:
-            return Hold(missing, HoldAction.OPEN_SETTINGS)
+    # A block carries over while its checker is missing: the round that proposed the check does not run again.
+    carried: dict[str, CheckKind] = {}
+    for digest, obligation in pending:
+        kind = ledger.blocked_kind(digest, ref_of(obligation))
+        if kind is not None:
+            carried[ref_of(obligation)] = kind
     rerun = {
         check_digest: check
         for digest, _ in pending
         for check_digest, check in ledger.due_reruns(digest)
     }
-    if rerun:
-        missing = _checker_missing(runner, {check.kind for check in rerun.values()})
-        if missing is not None:
-            return Hold(missing, HoldAction.OPEN_SETTINGS)
+    # A rerun or a carried block whose checker is missing waits, and the round goes on with the batch.
+    unready = _unready(runner, {check.kind for check in rerun.values()} | set(carried.values()))
+    blocked = {ref: kind for ref, kind in carried.items() if kind in unready}
+    blocked.update(
+        {
+            ref: check.kind
+            for check in rerun.values()
+            if check.kind in unready
+            for ref in check.obligations
+        }
+    )
+    ready = {
+        check_digest: check for check_digest, check in rerun.items() if check.kind not in unready
+    }
+    if ready:
         ctx.use_round()
-        status = _settle(ctx, runner, image, pending, fas, list(rerun.items()), set(rerun))
+        status = _settle(ctx, runner, image, pending, fas, list(ready.items()), set(ready), blocked)
         # Journaled last: a stop before this leaves the checks due, so the round is repeated.
-        for check_digest in rerun:
+        for check_digest in ready:
             ctx.event(RERUN, check_digest)
-        return status
+        runnable = {ref for check in ready.values() for ref in check.obligations}
+        return _held(ctx, fas, blocked, unready, runnable, status)
     packages = _packages(_inventory(ctx))
     notes = _notes(ledger, batch)
     ctx.use_round()
@@ -1326,14 +1428,23 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         for _, obligation in batch
         if ref_of(obligation) not in proposed
     ]
+    unready.update(_unready(runner, {check.kind for check in checks}))
+    newly_blocked: set[str] = (
+        set()
+    )  # refs this round's own checks block, as opposed to a block carried over
+    for check in checks:
+        if check.kind in unready:
+            problems.append(
+                f"check {check.id} is not run: it needs the {check.kind} checker, which is not ready: "
+                f"{unready[check.kind]}"
+            )
+            blocked.update({ref: check.kind for ref in check.obligations})
+            newly_blocked.update(check.obligations)
+    checks = [check for check in checks if check.kind not in unready]
     if not checks:
-        _proposal(ctx, batch_digests, [], "\n".join(problems))
-        _unqualified_gaps(ctx, Ledger(ctx), batch)
-        return _finished(ctx, fas.obligations)
-    # Every proposed checker must be ready before the check is qualified and run, whatever the batch's evidence standard.
-    missing = _checker_missing(runner, {check.kind for check in checks})
-    if missing is not None:
-        return Hold(missing, HoldAction.OPEN_SETTINGS)
+        _proposal(ctx, batch_digests, [], "\n".join(problems), blocked)
+        _unqualified_gaps(ctx, Ledger(ctx), batch, blocked)
+        return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
 
     touched_refs = {ref for check in checks for ref in check.obligations}
     asked = [obligation for _, obligation in pending if ref_of(obligation) in touched_refs]
@@ -1411,6 +1522,11 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             )
             stored.append((ctx.put(qualified_check), qualified_check))
     stored = list({digest: (digest, check) for digest, check in stored}.values())
+    # A runnable check stored this round ends a block carried over on its refs, so the round records it as unblocked.
+    for _, qualified_check in stored:
+        for ref in qualified_check.obligations:
+            if ref not in newly_blocked:
+                blocked.pop(ref, None)
     # A gap verdict gaps an obligation only when no qualified check, this round or earlier, tests it.
     stored_refs = {ref for _, check in stored for ref in check.obligations}
     current = Ledger(ctx)
@@ -1418,8 +1534,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         for ref in check.obligations:
             if ref not in stored_refs and not current.checks(open_refs[ref]):
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
-    _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out))
-    _unqualified_gaps(ctx, Ledger(ctx), batch)
+    _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
+    _unqualified_gaps(ctx, Ledger(ctx), batch, blocked)
     fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
     if fas_issues:
         note = "; ".join(
@@ -1429,4 +1545,12 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         )
         return _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
 
-    return _settle(ctx, runner, image, pending, fas, stored, set())
+    runnable = {ref for check in checks for ref in check.obligations}
+    return _held(
+        ctx,
+        fas,
+        blocked,
+        unready,
+        runnable,
+        _settle(ctx, runner, image, pending, fas, stored, set(), blocked),
+    )

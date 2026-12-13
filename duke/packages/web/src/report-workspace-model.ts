@@ -90,7 +90,6 @@ export function changedInputs(left: ReportEvidence[], right: ReportEvidence[]): 
     ],
     ['entry point', (e) => e.check.body.entry_point],
     ['initial state', (e) => e.check.body.initial_state],
-    ['preconditions', (e) => e.check.body.preconditions],
     [
       'operations or arguments',
       (e) => (e.check.kind === 'trace' ? e.check.body.steps.map(({ expect, ...input }) => input) : null),

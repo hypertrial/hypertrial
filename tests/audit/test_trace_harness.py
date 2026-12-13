@@ -515,10 +515,17 @@ def test_the_harness_runs_as_a_script_on_stdin_and_as_c_with_the_trace_as_argume
     assert json.loads(as_script.stdout)["outcome"] == "passed"
 
 
-def test_controls_accept_the_good_sequences_and_reject_the_bad_ones(packages):
-    body = TraceBody.model_validate(
+ENQUEUE = "queue.enqueue@1"
+
+
+def _worked_body() -> TraceBody:
+    return TraceBody.model_validate(
         {"entry_point": "harness_queue_ok.WaitingQueue", "steps": _record_steps()}
     )
+
+
+def test_controls_accept_the_good_sequences_and_reject_the_bad_ones(packages):
+    body = _worked_body()
     controls = Controls.model_validate(
         {
             "known_good": [
@@ -527,13 +534,144 @@ def test_controls_accept_the_good_sequences_and_reject_the_bad_ones(packages):
             "known_bad": [_sequence(body, {"d": _returns(None), "deq1": _returns("A")})],
         }
     )
-    assert execute.controls_ok(body, controls) == (True, [])
+    assert execute.controls_ok(body, controls, [ENQUEUE]) == (True, [])
+
+
+def test_a_complete_known_bad_sequence_that_changes_one_outcome_passes(packages):
+    body = _worked_body()
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            "known_bad": [_sequence(body, {"d": _returns(None)})],
+        }
+    )
+    assert execute.controls_ok(body, controls, [ENQUEUE]) == (True, [])
+
+
+def test_an_empty_known_bad_sequence_is_refused_as_structurally_invalid(packages):
+    body = _worked_body()
+    controls = Controls.model_validate({"known_good": [_sequence(body, {})], "known_bad": [[]]})
+    ok, reasons = execute.controls_ok(body, controls, [ENQUEUE])
+    assert not ok
+    assert (
+        f"known-bad control sequence 0 is incomplete: it has 0 observations for {len(body.steps)} steps"
+        in reasons
+    )
+
+
+def test_a_truncated_known_bad_sequence_is_refused_as_structurally_invalid(packages):
+    body = _worked_body()
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {})],
+            "known_bad": [_sequence(body, {"d": _returns(None)})[:-1]],
+        }
+    )
+    ok, reasons = execute.controls_ok(body, controls, [ENQUEUE])
+    assert not ok
+    assert any(
+        reason.startswith("known-bad control sequence 0 is incomplete: it has")
+        for reason in reasons
+    )
+
+
+def test_a_known_bad_sequence_with_an_unknown_observation_id_is_refused(packages):
+    body = _worked_body()
+    bad = _sequence(body, {"d": _returns(None)})
+    bad[4] = bad[4].model_copy(update={"observation": "no-such-observation"})
+    controls = Controls.model_validate({"known_good": [_sequence(body, {})], "known_bad": [bad]})
+    ok, reasons = execute.controls_ok(body, controls, [ENQUEUE])
+    assert not ok
+    assert (
+        "known-bad control sequence 0 is incomplete: step d names observation no-such-observation, not d.o"
+        in reasons
+    )
+
+
+def test_a_negative_control_for_one_obligation_does_not_cover_another(packages):
+    body = TraceBody.model_validate(
+        {
+            "entry_point": "harness_queue_ok.WaitingQueue",
+            "steps": [
+                _record_construct(),
+                _record_call("d", ["queue.enqueue@1"]),
+                _record_call("deq1", ["queue.dequeue@1"]),
+            ],
+        }
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            # changes only the enqueue observation
+            "known_bad": [_sequence(body, {"d": _returns(None)})],
+        }
+    )
+    ok, reasons = execute.controls_ok(body, controls, ["queue.enqueue@1", "queue.dequeue@1"])
+    assert not ok
+    assert reasons == [
+        "no known-bad sequence first differs at an observation of obligation queue.dequeue@1"
+    ]
+
+
+def test_a_known_bad_sequence_whose_first_difference_is_setup_covers_no_obligation(packages):
+    body = TraceBody.model_validate(
+        {
+            "entry_point": "harness_queue_ok.WaitingQueue",
+            "steps": [
+                _record_construct(),
+                _record_call("a", []),
+                _record_call("d", ["queue.enqueue@1"]),
+            ],
+        }
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            # changes only the setup step: it is rejected, but it covers no obligation
+            "known_bad": [_sequence(body, {"a": _raises("harness_queue_ok.QueueFull")})],
+        }
+    )
+    ok, reasons = execute.controls_ok(body, controls, ["queue.enqueue@1"])
+    assert not ok
+    assert reasons == [
+        "no known-bad sequence first differs at an observation of obligation queue.enqueue@1"
+    ]
+
+
+def test_a_known_bad_sequence_changing_setup_and_a_tagged_step_does_not_cover_the_tagged_one(
+    packages,
+):
+    body = TraceBody.model_validate(
+        {
+            "entry_point": "harness_queue_ok.WaitingQueue",
+            "steps": [
+                _record_construct(),
+                _record_call("a", []),
+                _record_call("d", ["queue.enqueue@1"]),
+            ],
+        }
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
+            # changes the setup step a and the tagged step d: the first difference is a
+            "known_bad": [
+                _sequence(
+                    body,
+                    {"a": _raises("harness_queue_ok.QueueFull"), "d": _returns(None)},
+                )
+            ],
+        }
+    )
+    ok, reasons = execute.controls_ok(body, controls, ["queue.enqueue@1"])
+    assert not ok
+    assert reasons == [
+        "no known-bad sequence first differs at an observation of obligation queue.enqueue@1"
+    ]
 
 
 def test_a_comparator_that_cannot_tell_good_from_bad_is_reported(packages, monkeypatch):
-    body = TraceBody.model_validate(
-        {"entry_point": "harness_queue_ok.WaitingQueue", "steps": _record_steps()}
-    )
+    body = _worked_body()
     controls = Controls.model_validate(
         {
             "known_good": [_sequence(body, {"d": _raises("harness_queue_ok.QueueFull")})],
@@ -541,26 +679,37 @@ def test_a_comparator_that_cannot_tell_good_from_bad_is_reported(packages, monke
         }
     )
     monkeypatch.setattr(trace_harness, "matches", lambda expected, observed: True)
-    ok, reasons = execute.controls_ok(body, controls)
+    ok, reasons = execute.controls_ok(body, controls, [ENQUEUE])
     assert not ok
-    assert reasons == ["known-bad sequence 0 is accepted"]
+    assert "known-bad sequence 0 is accepted" in reasons
 
 
 def test_controls_must_declare_both_kinds_of_sequence(packages):
-    body = TraceBody.model_validate(
-        {"entry_point": "harness_queue_ok.WaitingQueue", "steps": _record_steps()}
-    )
-    ok, reasons = execute.controls_ok(body, Controls())
-    assert not ok and len(reasons) == 2
+    ok, reasons = execute.controls_ok(_worked_body(), Controls(), [ENQUEUE])
+    assert not ok
+    assert "no known-good sequence is declared" in reasons
+    assert "no known-bad sequence is declared" in reasons
+
+
+def _record_construct() -> dict:
+    return next(step for step in _record_steps() if step["op"] == "construct")
+
+
+def _record_call(sid: str, obligations: list[str]) -> dict:
+    """The worked example's call step sid, re-tagged with the given obligations."""
+    step = next(step for step in _record_steps() if step["id"] == sid)
+    return {**step, "expect": {**step["expect"], "obligations": obligations}}
 
 
 def _record_steps() -> list[dict]:
-    """The worked example as TraceBody steps: the record model wants obligations and observation IDs."""
+    """The worked example as TraceBody steps: the record model wants obligations and observation IDs. Constructs test
+    nothing, so they carry none; every call tests the enqueue obligation."""
     steps = []
     for step in worked_example("harness_queue_ok")["steps"]:
+        obligations = [] if step["op"] == "construct" else [ENQUEUE]
         expect = {
             "observation": step["expect"]["observation"],
-            "obligations": ["queue.enqueue@1"],
+            "obligations": obligations,
             "outcome": step["expect"]["outcome"],
         }
         steps.append({**{k: v for k, v in step.items() if k != "expect"}, "expect": expect})

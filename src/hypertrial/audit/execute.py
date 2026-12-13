@@ -298,10 +298,13 @@ def run_trace(repo: Path, revision: str, image: str, check: Check, *, timeout: i
     return {**base, **fields, "tool": _tool(source, image, interpreter)}
 
 
-def controls_ok(body: TraceBody, controls: Controls) -> tuple[bool, list[str]]:
-    """Whether the comparator accepts every known-good sequence and rejects every known-bad one, with the reasons not.
+def controls_ok(body: TraceBody, controls: Controls, refs: list[str]) -> tuple[bool, list[str]]:
+    """Whether the controls qualify a trace check for the obligation refs it names, with the reasons not.
 
-    Pure and container-free. Both kinds of sequence must be declared, so a comparator that accepts everything fails.
+    Every control sequence must first be complete for the trace. Then the comparator must accept every known-good sequence,
+    reject every known-bad one, and for each ref some known-bad sequence must first differ at a step tagged with it, so that
+    changing one obligation's outcome is detected on its own. Pure and container-free. Both kinds of sequence must be
+    declared, so a comparator that accepts everything fails.
     """
     reasons: list[str] = []
     if not controls.known_good:
@@ -309,35 +312,58 @@ def controls_ok(body: TraceBody, controls: Controls) -> tuple[bool, list[str]]:
     if not controls.known_bad:
         reasons.append("no known-bad sequence is declared")
     for index, sequence in enumerate(controls.known_good):
-        problem = _sequence_problem(body, sequence)
+        problem = _incomplete(body, sequence)
         if problem is not None:
-            reasons.append(f"known-good sequence {index} is rejected: {problem}")
+            reasons.append(f"known-good control sequence {index} is incomplete: {problem}")
+            continue
+        rejected = _mismatched(body, sequence)
+        if rejected:
+            reasons.append(
+                f"known-good sequence {index} is rejected: step {rejected[0]} does not meet its expectation"
+            )
+    first_differing: list[
+        str
+    ] = []  # the first step each complete known-bad sequence mismatches, in trace order
     for index, sequence in enumerate(controls.known_bad):
-        if _sequence_problem(body, sequence) is None:
+        problem = _incomplete(body, sequence)
+        if problem is not None:
+            reasons.append(f"known-bad control sequence {index} is incomplete: {problem}")
+            continue
+        mismatched = _mismatched(body, sequence)
+        if not mismatched:
             reasons.append(f"known-bad sequence {index} is accepted")
+        first_differing.extend(mismatched[:1])
+    for ref in refs:
+        tagged = {step.id for step in body.steps if ref in step.expect.obligations}
+        if not any(step in tagged for step in first_differing):
+            reasons.append(
+                f"no known-bad sequence first differs at an observation of obligation {ref}"
+            )
     return not reasons, reasons
 
 
-def _sequence_problem(body: TraceBody, sequence: list[Observation]) -> str | None:
-    """Why the comparator rejects a complete observation sequence for the trace, or None when it accepts it."""
-    by_step: dict[str, Observation] = {}
-    for observation in sequence:
-        if observation.step in by_step:
-            return f"step {observation.step} is observed twice"
-        by_step[observation.step] = observation
-    for step in body.steps:
-        observation = by_step.pop(step.id, None)
-        if observation is None:
-            return f"step {step.id} has no observation"
+def _incomplete(body: TraceBody, sequence: list[Observation]) -> str | None:
+    """Why a control sequence is not one observation per trace step, in the trace's order with its observation IDs, or
+    None when it is. Outcomes are well-formed by the Observation record."""
+    if len(sequence) != len(body.steps):
+        return f"it has {len(sequence)} observations for {len(body.steps)} steps"
+    for position, (step, observation) in enumerate(zip(body.steps, sequence, strict=True)):
+        if observation.step != step.id:
+            return f"observation {position} is for step {observation.step}, where step {step.id} belongs"
         if observation.observation != step.expect.observation:
-            return f"step {step.id} names observation {observation.observation}"
+            return f"step {step.id} names observation {observation.observation}, not {step.expect.observation}"
+    return None
+
+
+def _mismatched(body: TraceBody, sequence: list[Observation]) -> list[str]:
+    """The IDs, in trace order, of the steps whose observation in a complete sequence the comparator does not match."""
+    return [
+        step.id
+        for step, observation in zip(body.steps, sequence, strict=True)
         if not trace_harness.matches(
             _expected(step.expect.outcome), _comparable(observation.outcome)
-        ):
-            return f"step {step.id} does not meet its expectation"
-    if by_step:
-        return f"observation for unknown step {next(iter(by_step))}"
-    return None
+        )
+    ]
 
 
 _Z3_NO_SOLVER = "The Z3 image is not built. Build it in Settings."

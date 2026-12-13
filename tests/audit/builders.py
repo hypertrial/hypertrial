@@ -92,7 +92,6 @@ def trace_body() -> dict:
     return {
         "entry_point": "queue.Queue",
         "initial_state": {"capacity": 1},
-        "preconditions": ["queue is empty"],
         "steps": [
             {
                 "op": "construct",
@@ -101,7 +100,7 @@ def trace_body() -> dict:
                 "args": [],
                 "expect": {
                     "observation": "obs1",
-                    "obligations": ["o1@1"],
+                    "obligations": [],
                     "outcome": _outcome(None),
                 },
             },

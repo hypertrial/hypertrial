@@ -67,7 +67,7 @@ FAS rules: obligations are atomic, independently assessable, versioned, linked t
 | Publish Reviewed Audit Report in Duke | engine | → IVL Complete, Audit Complete |
 
 Check rules:
-- A **trace** is declarative data: entry point, initial state and preconditions, ordered steps with inputs, and expected observations. Every step and observation has an ID, and each expected observation names the exact FAS obligation versions it tests. A fixed trusted harness interprets it inside the sandbox against the pinned revision. Agents never write executed code. v1 supports Python targets.
+- A **trace** is declarative data: entry point, initial state, and ordered steps with inputs and expected observations. The starting conditions are steps too: setup steps establish them and name no obligation. Every step and observation has an ID, and each observation that assesses an obligation names the exact FAS obligation versions it tests. A fixed trusted harness interprets it inside the sandbox against the pinned revision. Agents never write executed code. v1 supports Python targets.
 - A trace is qualified only after its declared known-good and known-bad observation sequences are accepted and rejected by the comparator.
 - A **proof** (Z3 or Lean) establishes its stated model property within its assumptions. An implementation claim also needs model-to-code evidence; without it the result is a model result with a gap.
 - If a step blocks further execution, completed observations are kept, later steps are marked unattempted and the affected obligations stay open.
@@ -83,10 +83,11 @@ Check rules:
 - An obligation that two rounds have tried without a settling result gets a gap. A gap verdict on one check gaps only obligations that no other qualified check tests.
 - A refinement of the same CAS keeps an obligation with a corroborated finding as it was; the change is refused and the FAS stays unqualified with the reason. A CAS amendment may replace such an obligation: its finding is marked stale and the report shows it as stale, never dropped.
 A FAS version that an issue returns to SCL carries the merges of the version it refers.
-- A batch that includes a proof obligation needs both the z3 and the Lean images ready before its round is used, so a missing image holds the audit without spending a round. This is deliberately stricter than a batch that needs only one checker.
+- A check needs only its own checker: a check whose z3 or Lean image is missing is not run, its obligations stay open with the missing checker named in the round's notes, and the audit holds for that checker only once every open obligation is blocked on a missing checker. Results already found stay stored.
 - Expected exceptions are named by their module-qualified class, bare for builtins. The harness allows only names whose defining module is inside the allowed packages, and a package's modules must come from its own directory under a target root (a namespace package from its directories). A package named like a standard library module is not traced.
 - A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error with its reason, so it is never an observation and cannot support a contradiction. An exception raised by the target's own code is an observation.
 - A call whose returned value JSON cannot carry is not comparable: the step is left unattempted, so the obligation stays open rather than being judged. A construct step still matches on its summary.
+- A run's cut is its first step, in trace order, that did not match: a mismatch, an unattempted step or a missing one. Only the cut can contradict an obligation, and only when the cut is a mismatch tested by that obligation. A step after the cut ran from a state the trace did not reach, so it is evidence for nothing: an obligation passes a run only when every step that tests it lies before the cut. An obligation that is not passed and not contradicted stays open, and its gap names the cut as the starting condition not reached.
 - A trace tests a model only when it constructs an object from the module the model's model_of names.
 
 ## Records
@@ -94,7 +95,7 @@ A FAS version that an issue returns to SCL carries the merges of the version it 
 | Record | Required contents |
 |---|---|
 | SCL → IVL | Pinned revision and scope, coverage map, approved CAS with claim IDs, exact FAS obligation IDs, versions, statements and assumptions, and gaps |
-| IVL → Duke Review | Qualified check and replay record: FAS and CAS links, captured revision and environment, checker and toolchain identity, entry point, initial state and preconditions, ordered inputs and fixtures, step and observation IDs, expected and observed results, status, output or witness, dependencies, coverage, limits and gaps |
+| IVL → Duke Review | Qualified check and replay record: FAS and CAS links, captured revision and environment, checker and toolchain identity, entry point, initial state, ordered steps and inputs with the setup steps that establish the starting conditions, fixtures, step and observation IDs, expected and observed results, status, output or witness, dependencies, coverage, limits and gaps |
 | Audit Report | Links to scope, revision, coverage map, approved CAS, qualified FAS, supported bugs and established results. Each supported bug links the affected obligation and corroborating evidence. Each cornerstone obligation shows result, evidence type, replay materials, coverage, limits, model or implementation applicability, and freshness |
 
 Every record names the digests of the records it depends on. When an input changes, historical evidence stays pinned and dependent conclusions are marked stale (claim → obligation → check → run → finding).
