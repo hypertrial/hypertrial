@@ -36,6 +36,7 @@
     "audit.progress",
     "report.view",
     "report.evidence",
+    "report.replay",
     "source.excerpt",
     "cas.history"
   ],

@@ -455,6 +455,9 @@ class FakeRunner:
     def lean_image(self):
         return LEAN_IMAGE
 
+    def trace_image_built(self, image):
+        return True
+
     def run_trace(self, repo, revision, image, check, *, timeout):
         defects = {} if self.flaky and self.trace_runs else self.defects
         self.trace_runs.append(check.id)
@@ -503,6 +506,7 @@ class FakeRunner:
             audit_lean=self.audit_lean,
             z3_image=self.z3_image,
             lean_image=self.lean_image,
+            trace_image_built=self.trace_image_built,
         )
 
 
@@ -1276,9 +1280,32 @@ def test_the_real_lean_timeout_is_accepted_by_the_checker_the_loop_calls(monkeyp
         depends=["a" * 64],
     )
 
-    fields = ivl._execute(SimpleNamespace(), ivl.DOCKER, check, LEAN_IMAGE)
+    fields = ivl.execute_check(ivl.DOCKER, SimpleNamespace(), check, LEAN_IMAGE)
 
     assert fields["status"] == "validated"
+
+
+def test_a_replay_of_a_proof_runs_its_checker_or_gaps_when_the_checker_is_missing():
+    from hypertrial.audit.records import PROOF_OUTCOMES, ProofResult, ProofStatus
+
+    check = Check.model_validate({**Z3, "depends": ["a" * 64]})
+    record = RunRecord(
+        check="a" * 64,
+        revision="1" * 40,
+        tool=TOOL_Z3,
+        outcome=PROOF_OUTCOMES[ProofStatus.VALIDATED],
+        limits=[],
+        proof=ProofResult(status=ProofStatus.VALIDATED, detail="z3 proved the negation"),
+        depends=["a" * 64],
+    )
+    audit = SimpleNamespace(repo="/unused", revision="1" * 40)
+
+    run, missing = ivl.replay(FakeRunner(), audit, record, check)
+    assert missing is None and run.proof.status is ProofStatus.VALIDATED
+
+    fake = FakeRunner(missing=("z3",))
+    assert ivl.replay(fake, audit, record, check) == (None, Z3_MISSING)
+    assert fake.z3_runs == []
 
 
 def test_a_lean_statement_that_is_literally_true_is_refused_before_any_run(repo, tmp_path):
@@ -1830,7 +1857,7 @@ def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(rep
         "tool": TOOL_Z3,
     }
 
-    run = ivl._run_record(ctx, "b" * 64, check, fields)
+    run = ivl.run_record(ctx.audit, "b" * 64, check, fields)
 
     assert ivl.STATEMENT_LIMIT in run.limits
 

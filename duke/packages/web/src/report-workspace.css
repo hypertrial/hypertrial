@@ -48,6 +48,8 @@
 .ht .rw-trace li[data-match=true] strong { color: var(--success); }
 .ht .rw-trace li div { margin: 0; background: transparent; padding: 0; border: 0; }
 .ht .rw-trace li .rw-outcomes { margin-block: .5rem; }
+.ht .rw-trace .section-head > span { display: flex; gap: .75rem; }
+.ht .rw-trace .rw-differs { color: var(--warning); font-weight: 600; }
 .rw-pair > h3 { margin-bottom: .35rem; }
 .rw-pair .rw-columns { margin-block: .8rem; }
 .rw-pair .rw-columns > div, .rw-snapshots > div { padding: 1rem; background: var(--sidebar); border-radius: var(--radius); }

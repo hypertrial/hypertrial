@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildReportView, readReplay, replaySteps, replayView, type CheckRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
+import { buildReportView, readReplay, replayDiffSteps, replaySteps, replaySummary, replayView, type CheckRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
 
 const report: ReportRecord = {
   audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], gaps: [],
@@ -111,5 +111,40 @@ describe('readReplay', () => {
   });
   it('rejects on a failure other than a missing record, so it is not shown as a gap', async () => {
     await expect(readReplay(['run1', 'unauthorized'], read)).rejects.toThrow('Unauthorized');
+  });
+});
+
+describe('replayDiffSteps', () => {
+  const check: CheckRecord = { id: 'k1', kind: 'trace', body: { steps: [
+    { op: 'construct', id: 's1', expect: { observation: 'e1', obligations: ['o1@1'], outcome: { kind: 'returns', value: null } } },
+    { op: 'call', id: 's2', expect: { observation: 'e2', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'a' } } },
+    { op: 'call', id: 's3', expect: { observation: 'e3', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'c' } } },
+  ] } };
+  const recorded: RunRecord = { check: 'k1', outcome: 'failed', unattempted: ['s3'], proof: null, observations: [
+    { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
+    { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'b' }, matched: false },
+  ] };
+  it('pairs each step with its replayed observation, and marks only the steps the replay names as different', () => {
+    const replayed: RunRecord = { ...recorded, observations: [
+      { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
+      { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'a' }, matched: true },
+    ] };
+    expect(replayDiffSteps(check, recorded, replayed, [{ step: 's2' }]).map(({ step, observed, replayed, differs }) => ({ step, observed, replayed, differs }))).toEqual([
+      { step: 's1', observed: 'Returns null', replayed: 'Returns null', differs: false },
+      { step: 's2', observed: 'Returns "b"', replayed: 'Returns "a"', differs: true },
+      { step: 's3', observed: null, replayed: null, differs: false },
+    ]);
+  });
+  it('shows a step the replay did not reach with no replayed observation, and marks it as different', () => {
+    const replayed: RunRecord = { ...recorded, observations: [{ step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true }] };
+    const [, second] = replayDiffSteps(check, recorded, replayed, [{ step: 's2' }]);
+    expect(second).toMatchObject({ step: 's2', replayed: null, differs: true });
+  });
+});
+
+describe('replaySummary', () => {
+  it('says whether the replay matched, and how many places differ', () => {
+    expect(replaySummary(0)).toBe('Replay matched the recorded run.');
+    expect(replaySummary(2)).toBe('Replay differs from the recorded run in 2 place(s).');
   });
 });
