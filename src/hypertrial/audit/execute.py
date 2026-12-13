@@ -343,6 +343,14 @@ def _sequence_problem(body: TraceBody, sequence: list[Observation]) -> str | Non
 _Z3_NO_SOLVER = "The Z3 image is not built. Build it in Settings."
 
 
+def trace_image_built(image_id: str) -> bool:
+    """Whether a trace's recorded target image is still built in the runner: one lookup, never a build."""
+    code, _, _ = docker(
+        local_context(), "image", "inspect", "--format", "{{.Id}}", image_id, timeout=20
+    )
+    return code == 0
+
+
 def z3_image() -> str:
     """The Hypertrial z3 image ID, once its tag resolves and its label names the packaged Dockerfile."""
     context = local_context()

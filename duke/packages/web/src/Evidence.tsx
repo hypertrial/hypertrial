@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import type { ReportEvidence } from '@hypertrial/contracts';
-import { getEvidence } from './api';
-import { proofLabels, replaySteps, type ReplayStep } from './report-model';
+import { getEvidence, replayEvidence } from './api';
+import { proofLabels, replayDiffSteps, replaySteps, replaySummary, type ReplayStep } from './report-model';
 import { evidenceFields, operationLabel } from './report-workspace-model';
 import { ErrorNotice } from './ui';
 
@@ -25,7 +25,7 @@ export function EvidenceView({ auditId, digest, runs, highlightFor }: EvidencePr
     <>
       {[...new Set(runs)].map((run, i) => (
         <EvidenceRun
-          key={run}
+          key={`${digest}:${run}`}
           auditId={auditId}
           digest={digest}
           run={run}
@@ -66,12 +66,13 @@ function EvidenceRun({ auditId, digest, run, highlightFor }: Omit<EvidenceProps,
           </button>
         </>
       )}
-      {open && evidence && <EvidenceDetails evidence={evidence} steps={steps} runDigest={run} />}
+      {open && evidence && <EvidenceDetails auditId={auditId} digest={digest} evidence={evidence} steps={steps} runDigest={run} />}
     </div>
   );
 }
 
-function Outcomes({ step }: { step: ReplayStep }) {
+// Replayed is set only beside a replay; null is a step the replay did not reach.
+function Outcomes({ step, replayed }: { step: ReplayStep; replayed?: string | null }) {
   return (
     <div className="rw-outcomes">
       <div>
@@ -79,26 +80,61 @@ function Outcomes({ step }: { step: ReplayStep }) {
         <code>{step.expected}</code>
       </div>
       <div>
-        <span>Observed</span>
+        <span>{replayed === undefined ? 'Observed' : 'Recorded'}</span>
         <code>{step.observed ?? 'Not reached'}</code>
       </div>
+      {replayed !== undefined && (
+        <div>
+          <span>Replayed</span>
+          <code>{replayed ?? 'Not reached'}</code>
+        </div>
+      )}
     </div>
   );
 }
 
+const proofText = (proof: { status: keyof typeof proofLabels } | null | undefined) =>
+  proof ? proofLabels[proof.status] : 'Proof result unavailable';
+
 function EvidenceDetails({
+  auditId,
+  digest,
   evidence,
   steps,
   runDigest,
 }: {
+  auditId: string;
+  digest: string;
   evidence: ReportEvidence;
   steps: ReplayStep[];
   runDigest: string;
 }) {
   const { check, run } = evidence;
   const fields = evidenceFields(evidence);
+  // A replay re-runs the recorded check on the pinned revision. Its result is shown here and not stored.
+  const replay = useMutation({ mutationFn: () => replayEvidence(auditId, digest, runDigest) });
+  const result = replay.data;
+  const compared = check.kind === 'trace' && result?.replayed ? replayDiffSteps(check, run, result.replayed, result.differences) : undefined;
   return (
     <section className="rw-record">
+      <div className="section-actions">
+        <button
+          className="button secondary"
+          aria-label={`Replay Run ${runDigest.slice(0, 10)}`}
+          disabled={replay.isPending}
+          onClick={() => replay.mutate()}
+        >
+          Replay
+        </button>
+        <span aria-live="polite">{replay.isPending && 'Replaying…'}</span>
+      </div>
+      <ErrorNotice error={replay.error} />
+      {result?.replayed && <p role="status">{replaySummary(result.differences.length)}</p>}
+      {result && !result.replayed && (
+        <p className="notice" role="status">
+          {result.missing ?? 'The replay produced no run.'}
+        </p>
+      )}
       {check.kind === 'trace' ? (
         <>
           <h4>Recorded Trace</h4>
@@ -110,26 +146,39 @@ function EvidenceDetails({
           </p>
           <p>Preconditions · {check.body.preconditions.join(', ') || 'None recorded'}</p>
           <ol className="rw-trace">
-            {steps.map((step, index) => (
-              <li key={step.step} data-match={String(step.matched)}>
-                <div className="section-head">
-                  <code>
-                    {step.step} · {operationLabel(fields.steps[index])}
-                  </code>
-                  <strong>{step.matched === false ? 'Mismatch' : step.matched ? 'Matched' : 'Unreached'}</strong>
-                </div>
-                <Outcomes step={step} />
-                <small>
-                  {step.observation} · {step.obligations.join(', ')}
-                </small>
-              </li>
-            ))}
+            {steps.map((step, index) => {
+              const diff = compared?.[index];
+              return (
+                <li key={step.step} data-match={String(step.matched)}>
+                  <div className="section-head">
+                    <code>
+                      {step.step} · {operationLabel(fields.steps[index])}
+                    </code>
+                    <span>
+                      <strong>{step.matched === false ? 'Mismatch' : step.matched ? 'Matched' : 'Unreached'}</strong>
+                      {diff?.differs && <span className="rw-differs">Differs</span>}
+                    </span>
+                  </div>
+                  <Outcomes step={step} replayed={diff?.replayed} />
+                  <small>
+                    {step.observation} · {step.obligations.join(', ')}
+                  </small>
+                </li>
+              );
+            })}
           </ol>
         </>
       ) : (
         <>
           <h4>{check.kind === 'lean' ? 'Lean Proof' : 'Z3 Proof'}</h4>
-          <p>{run.proof ? proofLabels[run.proof.status] : 'Proof result unavailable'}</p>
+          {result?.replayed ? (
+            <>
+              <p>Recorded · {proofText(run.proof)}</p>
+              <p>Replayed · {proofText(result.replayed.proof)}</p>
+            </>
+          ) : (
+            <p>{proofText(run.proof)}</p>
+          )}
           <p>{run.proof?.detail}</p>
           {fields.counterexample && (
             <>

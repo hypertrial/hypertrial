@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import colima, gitio, identity, image, image_templates, keychain, process, proof_checker
 from .agent_claude import MODELS, ClaudeAgent, claude_status
-from .audit import cas, chat, engine, execute, export, human
+from .audit import cas, chat, engine, execute, export, human, ivl
 from .audit.agents import Backend, ClaudeBackend
 from .audit.engine import AuditBusy
 from .audit.records import (
@@ -67,6 +67,7 @@ _ALLOWED = {
     "cas.history": {"auditId"},
     "report.view": {"auditId", "digest", "offset", "limit"},
     "report.evidence": {"auditId", "digest", "run"},
+    "report.replay": {"auditId", "digest", "run"},
     "source.excerpt": {"auditId", "digest", "path", "first", "last"},
     "audit.progress": {"auditId"},
     "cas.edit": {"auditId", "baseDigest", "edits"},
@@ -325,7 +326,7 @@ def _needs_recheck(store, head, audit):
 
 
 @contextmanager
-def _delete_lock(store):
+def _run_lock(store):
     """The state directory's run lock, as a refusal: a run or a human decision holds it."""
     try:
         with engine.run_lock(store):
@@ -444,9 +445,47 @@ def repo_refs(repo):
         raise ValueError("Not a readable Git repository with a commit") from exc
 
 
+def _differences(recorded, replayed):
+    """The observations whose observed value or match differ, the steps attempted in one run and not the other, and a
+    proof whose status differs (a row with no step)."""
+    before = {item.step: item for item in recorded.observations}
+    after = {item.step: item for item in replayed.observations}
+    rows = []
+    if recorded.proof is not None and replayed.proof is not None:
+        if recorded.proof.status != replayed.proof.status:
+            rows.append(
+                {
+                    "step": None,
+                    "observation": None,
+                    "recorded": recorded.proof.status.value,
+                    "replayed": replayed.proof.status.value,
+                }
+            )
+    for step in dict.fromkeys([*before, *after]):
+        old, new = before.get(step), after.get(step)
+        if old is not None and new is not None:
+            if (old.observed, old.sha256, old.matched) == (new.observed, new.sha256, new.matched):
+                continue
+        rows.append(
+            {
+                "step": step,
+                "observation": next(item.observation for item in (old, new) if item is not None),
+                "recorded": None if old is None else old.model_dump(mode="json"),
+                "replayed": None if new is None else new.model_dump(mode="json"),
+            }
+        )
+    return rows
+
+
 class Bridge:
     def __init__(
-        self, state, *, notify=None, defer_notifications=False, audit_backend=claude_audit_backend
+        self,
+        state,
+        *,
+        notify=None,
+        defer_notifications=False,
+        audit_backend=claude_audit_backend,
+        runner=ivl.DOCKER,
     ):
         self.state = Path(state)
         self.instance = secrets.token_hex(16)
@@ -458,6 +497,7 @@ class Bridge:
         self.notification_gates = {}
         self.api_key = None  # (monotonic time of the read, status) of the last Keychain read
         self.audit_backend = audit_backend  # (store, audit, spent) -> Backend; tests replace it
+        self.runner = runner  # the trusted runner report.replay calls; tests replace it
         self.audit_runs = {}  # operation ID -> _AuditRun, while an audit.run operation is live
 
     def operation_path(self, params):
@@ -881,7 +921,7 @@ class Bridge:
         state = state_directory(self.state)
         store = _open_audit(self.state, audit_id)
         # The reservation and the run lock stop a run from starting between the checks and the removal.
-        with _reserved(state), _delete_lock(store):
+        with _reserved(state), _run_lock(store):
             for receipt in self.active_operations(state):
                 if receipt.get("kind") is None:
                     raise _unreadable(receipt)
@@ -1079,7 +1119,8 @@ class Bridge:
                 raise TooLarge("A report entry exceeds the frame limit")
             count //= 2
 
-    def report_evidence(self, params):
+    def _linked_run(self, params):
+        """The run a report links, its check, and the store: a run the report does not link is refused."""
         store = _open_audit(self.state, _audit_id(params))
         report = self._workspace_report(store, _string(params, "digest", maximum=64))
         run = _string(params, "run", maximum=64)
@@ -1093,12 +1134,30 @@ class Bridge:
             raise BridgeNotFound("Run is not linked from this report")
         try:
             record = store.get(run, RunRecord)
-            return {
-                "run": record.model_dump(mode="json"),
-                "check": store.get(record.check, Check).model_dump(mode="json"),
-            }
+            check = store.get(record.check, Check)
         except (OSError, ValueError) as exc:
             raise BridgeNotFound("Evidence is unavailable") from exc
+        return store, record, check
+
+    def report_evidence(self, params):
+        _, record, check = self._linked_run(params)
+        return {"run": record.model_dump(mode="json"), "check": check.model_dump(mode="json")}
+
+    def report_replay(self, params):
+        """A fresh run of a linked run's check, beside the recorded one. Nothing is stored; missing material is a gap."""
+        store, record, check = self._linked_run(params)
+        audit = store.get(store.head().audit, Audit)
+        self.ensure_no_audit_run(state_directory(self.state))
+        # Refused while a run holds the lock; none starts until the replay ends.
+        with _run_lock(store):
+            run, missing = ivl.replay(self.runner, audit, record, check)
+        return {
+            "recorded": record.model_dump(mode="json"),
+            "check": check.model_dump(mode="json"),
+            "replayed": None if run is None else run.model_dump(mode="json"),
+            "differences": [] if run is None else _differences(record, run),
+            "missing": missing,
+        }
 
     def source_excerpt(self, params):
         store = _open_audit(self.state, _audit_id(params))
@@ -1312,6 +1371,8 @@ class Bridge:
             return self.report_view(params)
         if method == "report.evidence":
             return self.report_evidence(params)
+        if method == "report.replay":
+            return self.report_replay(params)
         if method == "source.excerpt":
             return self.source_excerpt(params)
         if method == "audit.progress":

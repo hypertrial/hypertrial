@@ -105,6 +105,17 @@ export function replaySteps(check: CheckRecord, run: RunRecord): ReplayStep[] {
   });
 }
 
+// The replay beside the recorded run: each step with the replayed observation, and whether the replay names the step in a difference.
+export type ReplayDiff = ReplayStep & { replayed: string | null; differs: boolean };
+export function replayDiffSteps(check: CheckRecord, recorded: RunRecord, replayed: RunRecord, differences: { step: string | null }[]): ReplayDiff[] {
+  const replayedSteps = new Map(replaySteps(check, replayed).map(step => [step.step, step.observed]));
+  const differing = new Set(differences.map(difference => difference.step));
+  return replaySteps(check, recorded).map(step => ({ ...step, replayed: replayedSteps.get(step.step) ?? null, differs: differing.has(step.step) }));
+}
+export function replaySummary(differences: number): string {
+  return differences === 0 ? 'Replay matched the recorded run.' : `Replay differs from the recorded run in ${differences} place(s).`;
+}
+
 // A proof run has no steps, so it is shown by its status. A run or check that is missing is a gap, in words.
 export function replayView(run: RunRecord | undefined, check: CheckRecord | undefined): ReplayView {
   if (!run) return { kind: 'gap', reason: 'The run could not be read.' };

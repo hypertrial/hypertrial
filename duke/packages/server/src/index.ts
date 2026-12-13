@@ -115,6 +115,7 @@ export function createApp(config: Config) {
  app.put('/api/v1/audits/:auditId/budget',async c=>c.json(await service.setAuditBudget(auditParam(c),await body<AuditBudget>(c,budgetWireSchema))));
  app.get('/api/v1/audits/:auditId/report-view',async c=>c.json(await service.reportView(auditParam(c),check(reportQuerySchema,c.req.query()))));
  app.get('/api/v1/audits/:auditId/evidence',async c=>c.json(await service.reportEvidence(auditParam(c),check(evidenceQuerySchema,c.req.query()))));
+ app.post('/api/v1/audits/:auditId/replay',async c=>c.json(await service.reportReplay(auditParam(c),await body<{digest:string;run:string}>(c,evidenceQuerySchema))));
  app.get('/api/v1/audits/:auditId/source',async c=>c.json(await service.sourceExcerpt(auditParam(c),check(sourceQuerySchema,c.req.query()))));
  app.get('/api/v1/audits/:auditId/cas/history',async c=>c.json(await service.casHistory(auditParam(c))));
  app.get('/api/v1/audits/:auditId/progress',async c=>c.json(await service.auditProgress(auditParam(c))));

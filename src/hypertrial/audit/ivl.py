@@ -13,6 +13,7 @@ round replays its answers and stores the same records.
 import hashlib
 import re
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from .records import (
     CONFIRMING,
     CORROBORATING,
     PROOF_OUTCOMES,
+    Audit,
     Call,
     CasVersion,
     Check,
@@ -72,6 +74,12 @@ MAX_BATCH = 4  # obligations one round proposes checks for
 UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap is recorded
 TRACE_SECONDS = 600
 PROOF_SECONDS = 120  # the Lean checker accepts 1 to 120 seconds
+# A replay is a synchronous bridge call and Duke gives a call 30 seconds. The worker adds 15 seconds to a trace's limit,
+# so 8 keeps a healthy runner under it.
+# shortcut: a check slower than this cannot be replayed and a hung Docker blocks the bridge until Docker's own limits;
+# make replay an operation with one deadline when either matters.
+REPLAY_SECONDS = 8
+IMAGE_GONE = "The runner image for this revision is no longer built: run the audit again or rebuild it in Settings"
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
 NO_MODEL_LIMIT = "the proof has no model-to-code evidence, so it is a model result"
@@ -88,6 +96,7 @@ class Runner:
     audit_lean: Callable[[ProofBody], dict]
     z3_image: Callable[[], str]
     lean_image: Callable[[], str]
+    trace_image_built: Callable[[str], bool]
 
 
 DOCKER = Runner(
@@ -98,6 +107,7 @@ DOCKER = Runner(
     audit_lean=execute.audit_lean,
     z3_image=execute.z3_image,
     lean_image=proof_checker.lean_image,
+    trace_image_built=execute.trace_image_built,
 )
 
 
@@ -867,17 +877,21 @@ def _unqualified_gaps(
             )
 
 
-def _execute(ctx: Context, runner: Runner, check: Check, image: str) -> dict:
+def execute_check(
+    runner: Runner, audit: Audit, check: Check, image: str | None, *, timeout: int | None = None
+) -> dict:
+    """The RunRecord fields of one run of a check: a trace runs in the target's image, a proof in its checker. The
+    timeout defaults to the loop's per-run limit for the check's kind."""
     if check.kind is CheckKind.TRACE:
-        return runner.run_trace(
-            Path(ctx.audit.repo), ctx.audit.revision, image, check, timeout=TRACE_SECONDS
-        )
+        seconds = TRACE_SECONDS if timeout is None else timeout
+        return runner.run_trace(Path(audit.repo), audit.revision, image, check, timeout=seconds)
+    seconds = PROOF_SECONDS if timeout is None else timeout
     if check.kind is CheckKind.Z3:
-        return runner.run_z3(check, timeout=PROOF_SECONDS)
-    return runner.run_lean(check, timeout=PROOF_SECONDS)
+        return runner.run_z3(check, timeout=seconds)
+    return runner.run_lean(check, timeout=seconds)
 
 
-def _run_record(ctx: Context, digest: str, check: Check, fields: dict) -> RunRecord:
+def run_record(audit: Audit, digest: str, check: Check, fields: dict) -> RunRecord:
     if check.kind is CheckKind.TRACE:
         return RunRecord(check=digest, depends=[digest], **fields)
     body = check.body
@@ -887,7 +901,7 @@ def _run_record(ctx: Context, digest: str, check: Check, fields: dict) -> RunRec
     limits = [PROOF_LIMIT, STATEMENT_LIMIT, *([] if body.model_of else [NO_MODEL_LIMIT])]
     return RunRecord(
         check=digest,
-        revision=ctx.audit.revision,
+        revision=audit.revision,
         image=fields["image"],
         tool=fields["tool"],
         outcome=PROOF_OUTCOMES[status],
@@ -899,6 +913,31 @@ def _run_record(ctx: Context, digest: str, check: Check, fields: dict) -> RunRec
         ),
         depends=[digest],
     )
+
+
+def replay(
+    runner: Runner, audit: Audit, record: RunRecord, check: Check
+) -> tuple[RunRecord | None, str | None]:
+    """A fresh run of a recorded check against the audit's pinned revision, as the loop runs it, or None with the plain
+    reason it cannot run. It only looks up the recorded image, never builds one, and stores nothing."""
+    try:
+        image = record.image
+        if check.kind is CheckKind.TRACE:
+            if image is None or not runner.trace_image_built(image):
+                return None, IMAGE_GONE
+        else:
+            missing = _checker_missing(runner, {check.kind})
+            if missing is not None:
+                return None, missing
+        started = time.monotonic()
+        # A z3 check may solve three times, so a proof gets half the limit.
+        seconds = REPLAY_SECONDS if check.kind is CheckKind.TRACE else REPLAY_SECONDS // 2
+        fields = execute_check(runner, audit, check, image, timeout=seconds)
+        if time.monotonic() - started >= REPLAY_SECONDS:
+            return None, f"The replay did not finish in {REPLAY_SECONDS} seconds"
+        return run_record(audit, record.check, check, fields), None
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"The runner cannot replay this check: {str(exc)[:300]}"
 
 
 def _mismatched(run: RunRecord, check: Check, ref: str) -> bool:
@@ -1040,7 +1079,9 @@ def _finding(
             (d for d in mismatched if known[d][1].kind is CheckKind.TRACE), mismatched[0]
         )
         original, check = known[primary]
-        again = _run_record(ctx, original.check, check, _execute(ctx, runner, check, image))
+        again = run_record(
+            ctx.audit, original.check, check, execute_check(runner, ctx.audit, check, image)
+        )
         reproduction = ctx.put(again)
         runs = list(dict.fromkeys([*runs, reproduction]))
         if not _reproduces(original, check, again, ref):
@@ -1170,8 +1211,8 @@ def _settle(
     except the checks this round reruns, which the gap rule judges now."""
     round_runs: list[tuple[str, RunRecord, Check]] = []
     for check_digest, check in stored:
-        fields = _execute(ctx, runner, check, image)
-        run = _run_record(ctx, check_digest, check, fields)
+        fields = execute_check(runner, ctx.audit, check, image)
+        run = run_record(ctx.audit, check_digest, check, fields)
         round_runs.append((ctx.put(run), run, check))
 
     ledger = Ledger(ctx)
