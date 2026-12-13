@@ -11,9 +11,9 @@ type Proposal = NonNullable<ChatTurn['proposedEdits']>;
 
 // Questions about the audit, answered from its own records. The model's text is shown as plain text; its links open
 // the record they name. A proposed change is offered only where the specification is editable, and applied only when the person chooses to.
-export default function AuditChat({ audit, projectId, editable }: { audit: AuditDetail; projectId: string; editable: boolean }) {
+export default function AuditChat({ audit, editable }: { audit: AuditDetail; editable: boolean }) {
   const client = useQueryClient();
-  const { refresh } = useAuditActions(audit.id, projectId);
+  const { refresh } = useAuditActions(audit.id);
   const history = useQuery({ queryKey: ['chat', audit.id], queryFn: () => getChat(audit.id) });
   const [message, setMessage] = useState('');
   const [dismissed, setDismissed] = useState<Set<number>>(new Set());

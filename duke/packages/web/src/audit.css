@@ -1,12 +1,6 @@
-/* Audit screens: the project's audit list, Start Audit, the audit page, and the specification review. Colors come from the theme variables. */
+/* Audit screens: the audit page and the specification review. Colors come from the theme tokens in styles.css. */
 .section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;margin:0 0 10px}
 .section-head h2,.section-head h3{margin:0}
-.audit-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
-.audit-row{padding:14px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
-.audit-row h3{font-size:var(--type-body);display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px}
-.audit-row h3 a{color:var(--text);font-weight:700}
-.audit-row p{color:var(--muted);font-size:var(--type-control);margin-top:4px}
-.audit-row small{color:var(--muted);font-size:var(--type-small)}
 .audit-label{color:var(--muted);font-size:var(--type-small);font-weight:600}
 .audit-section{margin:0 0 28px;min-width:0}
 .audit-section h2{margin:0 0 10px;font-size:var(--type-heading)}
@@ -20,7 +14,6 @@
 .run-log{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
 .run-log li{display:grid;grid-template-columns:7rem minmax(0,1fr);gap:12px;padding:9px 0;border-bottom:1px solid var(--line);font-size:var(--type-control)}
 .run-log time{color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--type-small)}
-.activity-title{margin-top:24px}
 .notice{margin:0 0 16px;padding:12px 14px;border-radius:6px;background:var(--soft);color:var(--text);font-size:var(--type-control)}
 .notice p+p{margin-top:6px}
 .held-list{margin:0 0 20px;padding:14px;border:1px solid var(--warning);border-radius:8px}
@@ -72,3 +65,40 @@
 .chat-links{display:flex;flex-wrap:wrap;gap:6px}
 .chat-turn .notice ul{margin:6px 0;padding-left:20px;font-size:var(--type-small)}
 .chat-form textarea{display:block;width:100%;margin-top:7px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:10px 11px;font:inherit}
+
+/* The audit header: the project and the audit as the heading, then the revision, date and status. */
+.audit-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-2)}
+.audit-title a{color:var(--muted);font-weight:600}
+.audit-title a:hover{color:var(--text);text-decoration:underline}
+.audit-header .audit-label{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3)}
+.audit-footer{margin-top:var(--space-6);padding-top:var(--space-4);border-top:1px solid var(--line)}
+.text-link{color:var(--link);font-weight:600}
+.visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+/* The stage stepper: six stages in order. The current stage is filled in the accent; a stage the audit stopped at is in the warning colour. */
+.stepper{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-3) var(--space-4);margin:var(--space-5) 0 var(--space-6);padding:0;list-style:none}
+.stage{display:flex;align-items:center;gap:var(--space-2);min-width:0;color:var(--muted);font-size:var(--type-small)}
+.stage-dot{display:inline-grid;place-items:center;flex:none;width:1.5rem;height:1.5rem;border:1px solid var(--line);border-radius:50%;background:var(--surface);font-size:var(--type-caption);font-weight:700}
+.stage-done{color:var(--text)}
+.stage-done .stage-dot{border-color:var(--success);background:var(--success-tint);color:var(--success)}
+.stage-current{color:var(--text);font-weight:600}
+.stage-current .stage-dot{border-color:var(--accent);background:var(--accent);color:var(--on-accent)}
+.stage-stopped{color:var(--warning);font-weight:600}
+.stage-stopped .stage-dot{border-color:var(--warning);background:var(--warning-tint);color:var(--warning)}
+.stepper-compact{display:flex;gap:var(--space-1);margin:var(--space-1) 0 0}
+.stepper-compact .stage-dot{width:1.125rem;height:1.125rem;font-size:.6875rem}
+
+@media (max-width:599px){.stepper{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* The running view: the one sentence first, then the spend and time bars, the rounds, Stop, and the log behind Details. */
+.run-panel{margin-top:var(--space-5)}
+.run-now{margin:0 0 var(--space-5);font-size:var(--type-heading);font-weight:600;line-height:1.4}
+.meters{display:grid;gap:var(--space-4);margin-bottom:var(--space-3)}
+.meter-head{display:flex;justify-content:space-between;gap:var(--space-3);margin-bottom:var(--space-2);font-size:var(--type-small)}
+.meter-head span:first-child{color:var(--muted);font-weight:600}
+.meter-track{height:.5rem;overflow:hidden;border-radius:var(--radius-pill);background:var(--soft);box-shadow:inset 0 0 0 1px var(--line)}
+.meter-fill{display:block;height:100%;border-radius:inherit;background:var(--info)}
+.rounds{display:block;color:var(--muted);font-size:var(--type-caption)}
+.activity{margin-top:var(--space-5);border-top:1px solid var(--line)}
+.activity>summary{padding:var(--space-3) 0;color:var(--muted);font-weight:600;cursor:pointer}
+.activity[open]>summary{color:var(--text)}

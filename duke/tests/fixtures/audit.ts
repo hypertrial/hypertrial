@@ -111,8 +111,12 @@ export class FakeAudits {
   readonly chats = new Map<string, Json[]>();
   readonly requests: { method: string; path: string; body?: Json }[] = [];
   needs: unknown[] = [];
+  // An audit's number in its project is fixed when it is created or seeded, so it survives a delete.
+  private readonly numbers = new Map<string, number>();
   private created = 0;
   private issued = 0;
+  // While set, a run stays in its preparation until releasePreparation(), so the page can show the step Duke is taking.
+  holdPreparation = false;
   // A decision token is single use and names the digest it was prepared for.
   private readonly tokens = new Map<string, { auditId: string; kind: string; digest: string; used: boolean }>();
   constructor(private readonly page: Page) {
@@ -128,6 +132,7 @@ export class FakeAudits {
   // Seeds an audit that already exists, with its specification when it has one.
   seed(audit: Json, cas?: Json) {
     this.audits.set(audit.id, audit);
+    this.numbers.set(audit.id, this.numbers.size + 1);
     if (cas) this.casViews.set(audit.id, cas);
   }
 
@@ -136,6 +141,13 @@ export class FakeAudits {
     const audit = this.audits.get(auditId)!;
     Object.assign(audit, { status, ...extra });
     audit.meter.running = null;
+  }
+
+  // Ends the preparation a run is held in, and the run starts.
+  releasePreparation() {
+    const audit = this.audits.get(auditId)!;
+    delete audit.preparing;
+    audit.meter.running = { pid: 4242, since: '2026-12-11T12:00:01+00:00' };
   }
 
   // Another edit lands after the reviewer opened a dialog: the head moves on, as the engine moves it on every edit.
@@ -154,11 +166,12 @@ export class FakeAudits {
     if (path === '/session') return reply({ csrfToken: 'test-token' });
     if (path === '/state') return reply(snapshot);
     if (path === '/system') return reply(runningSystem);
-    if (path === '/needs') return reply({ items: this.needs });
+    if (path === '/needs') return reply({ items: this.needs, dismissed: [] });
+    if (path === '/audits' && method === 'GET') return reply({ audits: this.list() });
     if (path === `/projects/${project.id}/refs`) return reply(refs);
     if (path === `/projects/${project.id}/tree`) return reply(tree);
     if (path === `/projects/${project.id}/audits`) {
-      if (method === 'GET') return reply({ audits: [...this.audits.values()].filter(audit => audit.repo === project.path) });
+      if (method === 'GET') return reply({ audits: this.list() });
       this.created += 1;
       const id = this.created === 1 ? auditId : `audit-e2e-${this.created}`;
       const prior = body?.priorAuditId ? this.audits.get(body.priorAuditId) : undefined;
@@ -167,6 +180,7 @@ export class FakeAudits {
         prior: prior ? { auditId: prior.id, revision: prior.revision, reportDigest: prior.report?.digest } : null,
       });
       this.audits.set(id, audit);
+      this.numbers.set(id, this.numbers.size + 1);
       return reply(audit, 201);
     }
     const match = /^\/audits\/([^/]+)(?:\/(.+))?$/.exec(path);
@@ -175,6 +189,13 @@ export class FakeAudits {
       const audit = this.audits.get(id);
       if (!audit) return reply({ error: 'Unknown audit' }, 404);
       if (!action && method === 'GET') return reply(audit);
+      if (!action && method === 'DELETE') {
+        // The engine refuses to delete a published audit or one that is running.
+        const live = audit.meter.running !== null || !!audit.preparing || ['drafting_cas', 'deriving_fas', 'verifying'].includes(audit.status);
+        if (live || audit.status === 'published') return reply({ error: 'This audit is running or published, so it cannot be deleted.' }, 409);
+        this.audits.delete(id);
+        return route.fulfill({ status: 204 });
+      }
       if (action === 'chat') {
         const turns = this.chats.get(id) ?? [];
         if (method === 'GET') return reply({ turns });
@@ -192,6 +213,9 @@ export class FakeAudits {
         return record ? reply(record) : reply({ error: 'Unknown record' }, 404);
       }
       if (action === 'run') {
+        // One run at a time: a run that is being prepared or is running refuses another, as the server does.
+        if (audit.preparing || audit.meter.running) return reply({ error: 'Another audit is already running. Wait for it to finish.' }, 409);
+        audit.stoppedByUser = false;
         if (audit.status === 'held') { audit.status = audit.meter.resumeFrom ?? 'drafting_cas'; audit.holdReason = null; delete audit.holdAction; }
         if (audit.status === 'interrupted') audit.status = 'drafting_cas';
         const cas = this.casViews.get(id);
@@ -200,11 +224,12 @@ export class FakeAudits {
           cas.qualification = { status: 'qualified', notes: '' };
           audit.status = 'awaiting_cas_approval';
         }
-        audit.meter.running = { pid: 4242, since: '2026-12-11T12:00:01+00:00' };
+        if (this.holdPreparation) audit.preparing = 'Starting the runner';
+        else audit.meter.running = { pid: 4242, since: '2026-12-11T12:00:01+00:00' };
         return reply({ operationId: `run-${id}` }, 202);
       }
       if (action === 'cancel') {
-        Object.assign(audit, { status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume' });
+        Object.assign(audit, { status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true });
         audit.meter.resumeFrom = 'drafting_cas';
         audit.meter.running = null;
         return reply({ ...audit, cancelRequested: true });
@@ -256,6 +281,21 @@ export class FakeAudits {
   private headDigest(audit: Json, kind: string | undefined): string | undefined {
     if (kind === 'review.complete') return audit.report?.digest;
     return this.casViews.get(audit.id)?.digest;
+  }
+
+  // The rows GET /audits and a project's audits return: exactly the list's fields, so the fake matches the server's strict schema.
+  // A published row carries its result counts.
+  private list() {
+    const noResults = { bugs: 0, established: 0, modelResults: 0, gaps: 0 };
+    return [...this.audits.values()]
+      .filter(audit => audit.repo === project.path)
+      .map(audit => ({
+        id: audit.id, repo: audit.repo, revision: audit.revision, status: audit.status, holdReason: audit.holdReason, holdAction: audit.holdAction,
+        model: audit.model, created: audit.created, spentDollars: audit.spentDollars, stoppedByUser: audit.stoppedByUser ?? false,
+        ...(audit.status === 'published' ? { counts: audit.counts ?? noResults } : {}),
+        ...(audit.preparing ? { preparing: audit.preparing } : {}),
+        projectId: project.id, number: this.numbers.get(audit.id),
+      }));
   }
 
   // Applies the edits to the specification, moves it to a new version, and asks for a check, as the engine does.

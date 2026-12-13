@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -15,7 +16,16 @@ from .agent_claude import MODELS, ClaudeAgent, claude_status
 from .audit import cas, chat, engine, execute, export, human
 from .audit.agents import Backend, ClaudeBackend
 from .audit.engine import AuditBusy
-from .audit.records import Audit, Budget, Inventory, Report, ReportState, Scope
+from .audit.records import (
+    Audit,
+    AuditStatus,
+    Budget,
+    Inventory,
+    Report,
+    ReportState,
+    ResultKind,
+    Scope,
+)
 from .audit.store import Store, list_audits
 from .canonical import decode_json, json_bytes
 from .cost import CostCap
@@ -41,6 +51,7 @@ _ALLOWED = {
     "audit.run": {"operationId", "auditId"},
     "audit.cancel": {"auditId"},
     "audit.setBudget": {"auditId", "budget"},
+    "audit.delete": {"auditId"},
     "inventory.get": {"auditId", "offset", "limit"},
     "record.get": {"auditId", "digest"},
     "cas.get": {"auditId", "digest"},
@@ -66,13 +77,17 @@ _TEMPLATES = (
 
 
 class BridgeConflict(ValueError):
-    """A runner change refused while another runner or image operation runs; `operation_id` names it."""
+    """A runner change refused while another runner or image operation runs; `operation_id` names it.
+    For an audit run, `audit_id` names the audit that holds the run."""
 
     code = "conflict"
 
-    def __init__(self, message: str, operation_id: str | None = None) -> None:
+    def __init__(
+        self, message: str, operation_id: str | None = None, audit_id: str | None = None
+    ) -> None:
         super().__init__(message)
         self.operation_id = operation_id
+        self.audit_id = audit_id
 
 
 class BridgeInternal(RuntimeError):
@@ -251,8 +266,48 @@ def _audit_summary(audit, meter):
     }
 
 
-def _store_summary(store):
-    return _audit_summary(store.get(store.head().audit, Audit), engine.read_meter(store))
+def _html_path(state, audit_id, report):
+    """The exported page of a published report, or None while it is unpublished or not exported."""
+    page = export.html_path(state, audit_id)
+    return str(page) if report.state is ReportState.PUBLISHED and page.exists() else None
+
+
+def _prior_of(store):
+    """The audit this one re-audits, or None."""
+    return store.get(store.head().audit, Audit).prior
+
+
+def _store_summary(store, state):
+    head = store.head()
+    audit = store.get(head.audit, Audit)
+    summary = {
+        **_audit_summary(audit, engine.read_meter(store)),
+        "stoppedByUser": audit.status is AuditStatus.HELD and audit.hold_reason == engine.CANCELLED,
+    }
+    if head.report is not None:
+        report = store.get(head.report, Report)
+        if report.state is ReportState.PUBLISHED:
+            counts = Counter(row.result for row in report.results)
+            summary["counts"] = {
+                "bugs": counts[ResultKind.BUG],
+                "established": counts[ResultKind.ESTABLISHED],
+                "modelResults": counts[ResultKind.MODEL_RESULT_WITH_GAP],
+                "gaps": counts[ResultKind.GAP],
+            }
+            page = _html_path(state, audit.id, report)
+            if page is not None:
+                summary["htmlPath"] = page
+    return summary
+
+
+@contextmanager
+def _delete_lock(store):
+    """The state directory's run lock, as a refusal: a run or a human decision holds it."""
+    try:
+        with engine.run_lock(store):
+            yield
+    except AuditBusy as exc:
+        raise BridgeConflict(str(exc), exc.operation_id) from exc
 
 
 def _budget(params) -> Budget:
@@ -474,6 +529,7 @@ class Bridge:
                 raise BridgeConflict(
                     f"Audit run {receipt['operationId']} is in progress; attach to it with operation.get",
                     receipt["operationId"],
+                    receipt["scope"]["auditId"],
                 )
 
     def ensure_no_runner_operation(self, state):
@@ -722,12 +778,13 @@ class Bridge:
             )
         except FileNotFoundError as exc:
             raise BridgeNotFound("Unknown prior audit") from exc
-        return _store_summary(Store.open(self.state, audit.id))
+        return _store_summary(Store.open(self.state, audit.id), state_directory(self.state))
 
     def audit_list(self):
+        state = state_directory(self.state, create=False)
         return {
             "audits": [
-                _store_summary(Store.open(self.state, audit_id))
+                _store_summary(Store.open(self.state, audit_id), state)
                 for audit_id in list_audits(self.state)
             ]
         }
@@ -742,9 +799,9 @@ class Bridge:
         if head.report is not None:
             record = store.get(head.report, Report)
             report = {"digest": head.report, "state": str(record.state)}
-            page = export.html_path(state, audit.id)
-            if record.state is ReportState.PUBLISHED and page.exists():
-                report["htmlPath"] = str(page)
+            page = _html_path(state, audit.id, record)
+            if page is not None:
+                report["htmlPath"] = page
         prior = None
         if audit.prior is not None:
             prior_store = Store.open(state, audit.prior)
@@ -780,7 +837,7 @@ class Bridge:
             raise BridgeConflict("No audit run is in progress for this audit", None)
         for run in runs:
             run.cancel()
-        return {**_store_summary(store), "cancelRequested": True}
+        return {**_store_summary(store, state_directory(self.state)), "cancelRequested": True}
 
     def audit_set_budget(self, params):
         audit_id = _audit_id(params)
@@ -792,7 +849,36 @@ class Bridge:
             engine.set_budget(store, _budget(params))
         except AuditBusy as exc:
             raise BridgeConflict(str(exc), exc.operation_id) from exc
-        return _store_summary(store)
+        return _store_summary(store, state_directory(self.state))
+
+    def audit_delete(self, params):
+        audit_id = _audit_id(params)
+        state = state_directory(self.state)
+        store = _open_audit(self.state, audit_id)
+        # The reservation and the run lock stop a run from starting between the checks and the removal.
+        with _reserved(state), _delete_lock(store):
+            for receipt in self.active_operations(state):
+                if receipt.get("kind") is None:
+                    raise _unreadable(receipt)
+                if receipt["kind"] == "audit.run" and receipt["scope"]["auditId"] == audit_id:
+                    raise BridgeConflict(
+                        f"Audit run {receipt['operationId']} is in progress; stop it before deleting the audit",
+                        receipt["operationId"],
+                    )
+            head = store.head()
+            if (
+                head.report is not None
+                and store.get(head.report, Report).state is ReportState.PUBLISHED
+            ):
+                raise BridgeConflict("A published audit cannot be deleted", None)
+            for other in list_audits(self.state):
+                if other != audit_id and _prior_of(Store.open(self.state, other)) == audit_id:
+                    raise BridgeConflict(
+                        f"This audit is the basis of another audit ({other}) and cannot be deleted",
+                        None,
+                    )
+            export.remove(state, audit_id)
+            store.delete()
 
     def audit_run(self, state, audit_id, operation_id):
         """The audit.run operation's work: run the engine with the audit's backend until the run rests."""
@@ -815,7 +901,7 @@ class Bridge:
             ).run(make_backend)
         except AuditBusy as exc:
             raise BridgeConflict(str(exc), exc.operation_id) from exc
-        return _store_summary(store)
+        return _store_summary(store, state_directory(self.state))
 
     def inventory_get(self, params):
         store = _open_audit(self.state, _audit_id(params))
@@ -890,7 +976,7 @@ class Bridge:
             _string(params, "token", maximum=256),
             _string(params, "requestId", maximum=128),
         )
-        return _store_summary(_open_audit(self.state, audit_id))
+        return _store_summary(_open_audit(self.state, audit_id), state_directory(self.state))
 
     def api_key_status(self) -> dict:
         """The key status from a Keychain read at most _API_KEY_SECONDS old; a set or clear drops it."""
@@ -939,6 +1025,8 @@ class Bridge:
             return self.audit_cancel(params)
         if method == "audit.setBudget":
             return self.audit_set_budget(params)
+        if method == "audit.delete":
+            return self.audit_delete(params)
         if method == "inventory.get":
             return self.inventory_get(params)
         if method == "record.get":
@@ -1029,6 +1117,8 @@ def serve(state, stdin=None, stdout=None):
                     error["next"] = next_action
                 if isinstance(exc, BridgeConflict):
                     error["operationId"] = exc.operation_id
+                    if exc.audit_id is not None:
+                        error["auditId"] = exc.audit_id
                 encoded = json_bytes({"id": request_id, "error": error})
             with output_lock:
                 stdout.write(encoded)

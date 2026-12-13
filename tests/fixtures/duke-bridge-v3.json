@@ -23,6 +23,7 @@
     "audit.run",
     "audit.cancel",
     "audit.setBudget",
+    "audit.delete",
     "inventory.get",
     "record.get",
     "cas.get",
@@ -420,7 +421,8 @@
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
       "spentDollars": 0,
-      "holdAction": "none"
+      "holdAction": "none",
+      "stoppedByUser": false
     },
     "auditList": {
       "audits": [
@@ -433,7 +435,8 @@
           "model": "claude-haiku-5-5",
           "created": "2026-12-11T12:00:00+00:00",
           "spentDollars": 0.42,
-          "holdAction": "resume"
+          "holdAction": "resume",
+          "stoppedByUser": false
         }
       ]
     },
@@ -503,7 +506,8 @@
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
       "spentDollars": 5,
-      "holdAction": "resume"
+      "holdAction": "resume",
+      "stoppedByUser": false
     },
     "auditRunStarted": {
       "operationId": "run-audit-1"
@@ -518,7 +522,8 @@
       "created": "2026-12-11T12:00:00+00:00",
       "spentDollars": 0.42,
       "cancelRequested": true,
-      "holdAction": "resume"
+      "holdAction": "resume",
+      "stoppedByUser": true
     },
     "inventory": {
       "revision": "1111111111111111111111111111111111111111",
@@ -677,7 +682,8 @@
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
       "spentDollars": 0,
-      "holdAction": "none"
+      "holdAction": "none",
+      "stoppedByUser": false
     },
     "casViewHeld": {
       "digest": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -773,7 +779,8 @@
       "model": "claude-haiku-5-5",
       "created": "2026-12-11T12:00:00+00:00",
       "spentDollars": 0.5,
-      "holdAction": "none"
+      "holdAction": "none",
+      "stoppedByUser": false
     },
     "chatSent": {
       "reply": "No supported bugs were found: each result holds within its coverage.",

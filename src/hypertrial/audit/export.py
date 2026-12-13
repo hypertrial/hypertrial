@@ -5,6 +5,7 @@ runs nothing: every string an agent or the repository produced is escaped before
 """
 
 import html
+import shutil
 from pathlib import Path
 
 from ..canonical import json_bytes
@@ -81,6 +82,11 @@ def page(store: Store, report: Report, digest: str) -> str:
         f"<h2>Results</h2>\n{results}\n<h2>Findings</h2>\n{finding_table}\n"
         f"<h2>Gaps</h2>\n{gap_table}\n<p>Report digest {html.escape(digest)}</p>\n</body></html>\n"
     )
+
+
+def remove(state: Path, audit_id: str) -> None:
+    """Remove the audit's exported folder, if it has one."""
+    shutil.rmtree(state / REPORTS / audit_id, ignore_errors=True)
 
 
 def write(state: Path, store: Store, audit_id: str, report: Report, digest: str) -> None:

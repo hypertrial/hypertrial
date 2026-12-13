@@ -34,7 +34,7 @@ test('Start Audit from the project page starts a run, then the specification wai
   await page.getByRole('button', { name: 'Start Audit', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
   await expect(page.getByText('Agents are drafting the specification.')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toBeVisible();
   const created = fake.requests.find(request => request.method === 'POST' && request.path === `/projects/${project.id}/audits`);
   expect(created?.body).toEqual({
     revision: head, scope: { paths: ['src'], note: '' }, model: 'claude-haiku-5-5',
@@ -71,7 +71,7 @@ test('a claim is edited, checked again, approved through both dialog steps, and 
   await expect(approval.getByText('Whole repository')).toBeVisible();
   await approval.getByRole('button', { name: 'Approve Specification', exact: true }).click();
   await expect(page.getByText('Agents are deriving obligations from the approved specification.')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toBeVisible();
   expect(fake.requests.find(request => request.path === `/audits/${auditId}/decisions`)?.body).toEqual({ kind: 'cas.approval', digest: digest('3') });
   expect(fake.requests.find(request => request.path === '/decisions/commit')?.body).toEqual({ token: expect.stringMatching(/^token-/), requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
 });
@@ -91,7 +91,7 @@ test('a budget hold says what it needs, shows the engine reason beneath, and the
   const dialog = page.getByRole('dialog', { name: 'Raise Budget', exact: true });
   await dialog.getByLabel('Dollar Budget').fill('10');
   await dialog.getByRole('button', { name: 'Save and Resume', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toBeVisible();
   const put = fake.requests.findIndex(request => request.method === 'PUT' && request.path === `/audits/${auditId}/budget`);
   const run = fake.requests.findIndex(request => request.path === `/audits/${auditId}/run`);
   expect(put).toBeGreaterThanOrEqual(0);
@@ -235,7 +235,7 @@ test('an interrupted audit says so and offers Resume Audit', async ({ page }) =>
   await page.goto(auditPath);
   await expect(page.getByText('The audit was interrupted. Resume it to continue.')).toBeVisible();
   await page.getByRole('button', { name: 'Resume Audit', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toBeVisible();
 });
 
 test('an audit held for a setting offers Open Settings and Resume Audit', async ({ page }) => {
@@ -245,7 +245,7 @@ test('an audit held for a setting offers Open Settings and Resume Audit', async 
   await page.goto(auditPath);
   await expect(page.getByRole('link', { name: 'Open Settings', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Resume Audit', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Cancel Audit', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toBeVisible();
 });
 
 test('an incomplete audit says why it stopped and offers Start New Audit', async ({ page }) => {
@@ -440,4 +440,153 @@ test('chat is not available while a run is live, and a question refused by Hyper
   await page.getByLabel('Question').fill('Is it ready?');
   await page.getByRole('button', { name: 'Ask', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: 'Another audit is running in this state directory' })).toBeVisible();
+});
+
+// A live run: Hypertrial is verifying, a discriminator is checking the obligations, and the journal has one agent call behind it.
+function runningDetail(overrides: Record<string, unknown> = {}) {
+  return detail({
+    status: 'verifying', spentDollars: 1.5,
+    meter: { spentDollars: 1.5, elapsedSeconds: 600, rounds: { scl: 2, ivl: 1 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null },
+    events: [
+      { at: '2026-12-11T12:00:00Z', kind: 'created', record: digest('4'), note: '' },
+      { at: '2026-12-11T12:00:02Z', kind: 'agent.call', record: digest('2'), note: JSON.stringify({ role: 'generator', task: 'cas.draft', cost: 0.42, status: 'succeeded' }) },
+      { at: '2026-12-11T12:00:03Z', kind: 'agent.start', record: '', note: JSON.stringify({ call: 'c2', role: 'discriminator', task: 'fas.qualify', reserve: 0.5 }) },
+    ],
+    ...overrides,
+  });
+}
+
+test('a running audit marks its stage, says what is happening, and shows its spend and time as bars', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(runningDetail());
+  await fake.install();
+  await page.goto(auditPath);
+  const stages = page.getByRole('list', { name: 'Audit stages' });
+  await expect(stages.locator('[aria-current="step"]')).toHaveText(/Verify/);
+  await expect(stages.locator('.stage-done')).toHaveCount(3);
+  await expect(page.getByText('A discriminator is checking the obligations.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: 'Spend' })).toHaveAttribute('aria-valuetext', '$1.50 of $10.00');
+  await expect(page.getByRole('progressbar', { name: 'Time' })).toHaveAttribute('aria-valuetext', '10 of 60 minutes');
+  await expect(page.getByText('Specification rounds 2 of 6 · Verification rounds 1 of 6')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Raise Budget', exact: true })).toHaveCount(0);
+});
+
+test('a held audit marks the stage it stopped at, with a warning, and offers Raise Budget', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({
+    status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent', holdAction: 'raise_budget', spentDollars: 5,
+    budget: { dollars: 5, wallClockSeconds: 3600, sclRounds: 3, ivlRounds: 5 },
+    meter: { spentDollars: 5, elapsedSeconds: 12.5, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'verifying', running: null, inventory: null },
+  }));
+  await fake.install();
+  await page.goto(auditPath);
+  const stages = page.getByRole('list', { name: 'Audit stages' });
+  await expect(stages.locator('[aria-current="step"]')).toHaveText(/Verify/);
+  await expect(stages.locator('[aria-current="step"]')).toHaveClass(/stage-stopped/);
+  await expect(page.getByRole('button', { name: 'Raise Budget', exact: true })).toBeEnabled();
+});
+
+test('the Activity Log is closed until it is opened, and each agent call shows its cost there', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(runningDetail());
+  await fake.install();
+  await page.goto(auditPath);
+  const log = page.locator('details.activity');
+  await expect(log).not.toHaveAttribute('open', '');
+  await expect(page.getByText('Generator drafted the specification ($0.42).', { exact: true })).toBeHidden();
+  await page.getByText('Activity Log', { exact: true }).click();
+  await expect(log).toHaveAttribute('open', '');
+  await expect(log.getByText('Generator drafted the specification ($0.42).', { exact: true })).toBeVisible();
+  await expect(log.getByText('Audit created.', { exact: true })).toBeVisible();
+});
+
+test('Stop Audit on the audit page stops the run; the audit then reads as Stopped, with Resume and Delete', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(runningDetail());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByRole('button', { name: 'Stop Audit', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Stopped', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Resume Audit', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Delete Audit', exact: true })).toBeVisible();
+  expect(fake.requests.some(request => request.method === 'POST' && request.path === `/audits/${auditId}/cancel`)).toBe(true);
+});
+
+test('Delete Audit on the audit page erases a stopped audit and lands on the project', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByRole('button', { name: 'Delete Audit', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete Audit?', exact: true });
+  await dialog.getByRole('button', { name: 'Delete Audit', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/p1$`));
+  await expect(page.getByText('No Audits Yet', { exact: true })).toBeVisible();
+  expect(fake.requests.filter(request => request.method === 'DELETE').map(request => request.path)).toEqual([`/audits/${auditId}`]);
+});
+
+test('while one audit runs, Start Audit and every Resume are disabled, with a note that links to the running audit', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(runningDetail());
+  fake.seed(detail({ id: 'audit-waiting-2', status: 'interrupted' }));
+  await fake.install();
+  await page.goto(`/projects/${project.id}`);
+  await expect(page.getByRole('button', { name: 'Start Audit', exact: true })).toBeDisabled();
+  await expect(page.getByText('Audit 1 of Clamp is running.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Start Audit', exact: true })).toHaveAccessibleDescription(/Audit 1 of Clamp is running/);
+  await page.goto(`/projects/${project.id}/audits/new`);
+  await expect(page.getByRole('button', { name: 'Start Audit', exact: true })).toBeDisabled();
+  await expect(page.getByText('Audit 1 of Clamp is running.')).toBeVisible();
+  await page.goto(`/projects/${project.id}/audits/audit-waiting-2`);
+  await expect(page.getByRole('button', { name: 'Resume Audit', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Resume Audit', exact: true })).toHaveAccessibleDescription(/Audit 1 of Clamp is running/);
+  await page.getByRole('link', { name: 'Open Audit 1', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/p1/audits/${auditId}$`));
+});
+
+test('a running row on the project page offers Stop, and Stop stops it', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(runningDetail());
+  await fake.install();
+  await page.goto(`/projects/${project.id}`);
+  const row = page.getByRole('listitem').filter({ hasText: `Audit 1 · ${head.slice(0, 7)}` });
+  await row.getByRole('button', { name: 'Stop', exact: true }).click();
+  await expect(row.getByText('Stopped', { exact: true })).toBeVisible();
+});
+
+test('while Duke prepares a run, the page says which step it is on and offers neither Stop nor Resume', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'interrupted', preparing: 'Starting the runner', meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }));
+  await fake.install();
+  await page.goto(auditPath);
+  await expect(page.getByText('Getting This Mac Ready: Starting the runner.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Getting Ready', { exact: true })).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Audit stages' }).locator('[aria-current="step"]')).toHaveText(/Draft Specification/);
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Resume Audit', exact: true })).toHaveCount(0);
+});
+
+test('Resume prepares the Mac first: the page names the step until the preparation ends, then the audit runs', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(detail({ status: 'interrupted', meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }));
+  fake.holdPreparation = true;
+  await fake.install();
+  await page.goto(auditPath);
+  await page.getByRole('button', { name: 'Resume Audit', exact: true }).click();
+  await expect(page.getByText('Getting This Mac Ready: Starting the runner.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toHaveCount(0);
+  fake.releasePreparation();
+  // The fake has no revision stream, so the page is reloaded to read the run that started.
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Stop Audit', exact: true })).toBeVisible();
+});
+
+test('Home shows a running audit with its stage and the sentence on what it is doing', async ({ page }) => {
+  const fake = new FakeAudits(page);
+  fake.seed(runningDetail());
+  await fake.install();
+  await page.goto('/');
+  const running = page.getByRole('region', { name: 'Running Now', exact: true });
+  await expect(running.getByText('A discriminator is checking the obligations.', { exact: true })).toBeVisible();
+  await expect(running.locator('.stepper-compact [aria-current="step"]')).toHaveText(/Verify/);
 });

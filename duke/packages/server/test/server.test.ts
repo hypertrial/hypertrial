@@ -165,15 +165,15 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('reports the bridge and runner readiness, and names a stopped runner as needing you', async () => {
+  it('reports the bridge and runner readiness, and names the Claude key as the one setup need, not the stopped runner', async () => {
     const { server, req, call } = setup();
     try {
       const { cookie, csrf } = await login(server, req);
       const state = await (await req('/api/v1/state', { headers: { cookie } })).json() as { readiness: { id: string; status: string }[] };
       expect(state.readiness.map(check => [check.id, check.status])).toEqual([['core', 'ready'], ['runner', 'missing'], ['claude', 'missing'], ['lean-image', 'missing'], ['z3-image', 'missing']]);
-      // No project exists here, and the setup items still list: a missing key or image never depends on a project.
-      const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string; action: string }[] };
-      expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:runner', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:claude', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:lean-image', action: 'Open Settings' }), expect.objectContaining({ id: 'setup:z3-image', action: 'Open Settings' })]);
+      // No project exists here. The stopped runner and the unbuilt images need nothing, since an audit starts them; the missing key is the one setup need.
+      const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string; detail: string; action: string }[] };
+      expect(needs.items).toEqual([expect.objectContaining({ id: 'setup:mac', detail: 'Claude API Key is not ready.', action: 'Open Settings' })]);
       const started = await req('/api/v1/runner/start', { method: 'POST', headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json' }, body: JSON.stringify({ recreate: false }) });
       expect(started.status).toBe(202);
       const { operationId } = await started.json() as { operationId: string };
@@ -198,14 +198,14 @@ describe('local API', () => {
     } finally { server.close(); }
   });
 
-  it('lists the setup items while the first status read is still pending, rather than listing nothing', async () => {
+  it('lists the one setup need while the first status read is still pending, rather than listing nothing', async () => {
     const { server, req, call } = setup();
     try {
       const { cookie } = await login(server, req);
       const original = call.getMockImplementation()!;
       call.mockImplementation(async (method: string, params: Record<string, unknown> = {}) => (method === 'system.status' ? new Promise<never>(() => undefined) : original(method, params)));
       const needs = await (await req('/api/v1/needs', { headers: { cookie } })).json() as { items: { id: string }[] };
-      expect(needs.items.map(item => item.id)).toEqual(['setup:runner', 'setup:claude', 'setup:lean-image', 'setup:z3-image']);
+      expect(needs.items.map(item => item.id)).toEqual(['setup:mac']);
     } finally { server.close(); }
   });
 

@@ -132,6 +132,16 @@ class Store:
         sync_directory(audits)
         return cls(final)
 
+    def delete(self) -> None:
+        """Remove the audit's directory. The caller refuses a live run and a published report first. The directory is
+        renamed out of the listing before it is removed, so an interrupted removal leaves no half-deleted audit listed."""
+        hidden = self.path.with_name(
+            f".delete-{secrets.token_hex(8)}"
+        )  # not an audit ID, so list_audits skips it
+        os.rename(self.path, hidden)
+        sync_directory(self.path.parent)
+        shutil.rmtree(hidden)
+
     @classmethod
     def open(cls, state: Path, audit_id: str) -> "Store":
         if not ID.fullmatch(audit_id):

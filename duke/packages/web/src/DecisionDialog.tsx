@@ -7,10 +7,9 @@ import { Dialog } from './ui';
 
 // Two steps: prepare the version the person reviewed, then commit that exact version with a fresh request ID. The digest is
 // captured when the dialog opens. Any refusal closes the dialog, refreshes the audit and reports that it changed.
-export default function DecisionDialog({ kind, audit, projectId, digest, close, refused }: {
+export default function DecisionDialog({ kind, audit, digest, close, refused }: {
   kind: 'cas.approval' | 'review.complete';
   audit: AuditDetail;
-  projectId: string;
   digest: string;
   close: () => void;
   refused: (message: string) => void;
@@ -18,7 +17,7 @@ export default function DecisionDialog({ kind, audit, projectId, digest, close, 
   const [reviewed] = useState(digest);
   const [prepared, setPrepared] = useState<DecisionPrepared>();
   const submitting = useRef(false);
-  const { refresh } = useAuditActions(audit.id, projectId);
+  const { refresh } = useAuditActions(audit.id);
   const subject = kind === 'cas.approval' ? 'specification' : 'report';
   const refuse = (message: string) => { close(); void refresh(); refused(message); };
   const changed = `The ${subject} changed and must be reviewed again.`;

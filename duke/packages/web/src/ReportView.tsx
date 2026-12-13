@@ -34,7 +34,7 @@ const loadReplay = (auditId: string, runs: string[]) => readReplay(runs, <T,>(di
 const outcomeLabels: Record<RunRecord['outcome'], string> = { passed: 'Passed', failed: 'Failed', error: 'Error', stopped: 'Stopped' };
 
 // The report: a draft to review, or the published one, read-only. Completing review is the one action, in two steps.
-export default function ReportView({ audit, projectId, published }: { audit: AuditDetail; projectId: string; published: boolean }) {
+export default function ReportView({ audit, published }: { audit: AuditDetail; published: boolean }) {
   const digest = audit.report?.digest;
   const report = useQuery({ queryKey: ['report', audit.id, digest], queryFn: () => loadReport(audit.id, digest!), enabled: !!digest });
   const [completing, setCompleting] = useState(false);
@@ -72,7 +72,7 @@ export default function ReportView({ audit, projectId, published }: { audit: Aud
       <p className="claim-meta">Completing review records exactly this report.</p>
       <button className="button primary" disabled={!view} onClick={() => setCompleting(true)}>Mark Review Complete</button>
     </div>}
-    {completing && <DecisionDialog kind="review.complete" audit={audit} projectId={projectId} digest={digest} close={() => setCompleting(false)} refused={setNotice}/>}
+    {completing && <DecisionDialog kind="review.complete" audit={audit} digest={digest} close={() => setCompleting(false)} refused={setNotice}/>}
   </section>;
 }
 

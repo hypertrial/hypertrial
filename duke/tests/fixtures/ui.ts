@@ -9,7 +9,7 @@ export const readiness = [
 ];
 export const snapshot = { projects: [project], readiness, settings: { theme: 'system' }, revision: 1 };
 export const emptySnapshot = { ...snapshot, projects: [] };
-export const needsEmpty = { items: [] };
+export const needsEmpty = { items: [], dismissed: [] };
 export const runningSystem = {
   core: { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) },
   runner: { state: 'running', mounts: 'mounted', resources: { cpu: 4, memory: 8, disk: 60 }, versions: { colima: '0.10.3', docker: '29.5.2', buildx: '0.36.1' }, detail: 'The runner is running.', next: 'none' },

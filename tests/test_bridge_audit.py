@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from helpers import commit, git
 
+from hypertrial.audit import engine
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.store import Store
 from hypertrial.bridge import _ALLOWED, Bridge, BridgeConflict, BridgeNotFound, _AuditRun, serve
@@ -228,6 +229,7 @@ def test_audit_run_conflicts_while_another_audit_run_is_in_progress(repo, state)
         with pytest.raises(BridgeConflict) as conflict:
             bridge.call("audit.run", {"operationId": "run-1", "auditId": audit_id})
         assert conflict.value.operation_id == "run-0"
+        assert conflict.value.audit_id == audit_id
     finally:
         owner.close()
 
@@ -395,3 +397,87 @@ def test_an_oversize_response_is_refused_as_too_large_on_the_wire(repo, state, m
     serve(state, io.BytesIO(b'{"id":1,"method":"audit.list","params":{}}\n'), output)
     error = json.loads(output.getvalue().splitlines()[-1])["error"]
     assert error["code"] == "too_large"
+
+
+def test_audit_delete_refuses_a_live_run_and_removes_the_audit_once_the_run_is_over(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    audit_id = create(bridge, root)["id"]
+    owner = running_audit_run(state, "run-0", audit_id)
+    try:
+        with pytest.raises(BridgeConflict, match="is in progress") as conflict:
+            bridge.call("audit.delete", {"auditId": audit_id})
+        assert conflict.value.operation_id == "run-0"
+        assert bridge.call("audit.get", {"auditId": audit_id})["id"] == audit_id
+    finally:
+        owner.close()
+
+    assert bridge.call("audit.delete", {"auditId": audit_id}) is None
+    assert bridge.call("audit.list", {}) == {"audits": []}
+    with pytest.raises(BridgeNotFound, match="Unknown audit"):
+        bridge.call("audit.get", {"auditId": audit_id})
+
+
+def test_a_cancelled_audit_is_stopped_by_the_user_and_can_be_deleted(repo, state):
+    root, _ = repo
+    started, release = threading.Event(), threading.Event()
+
+    def blocked(audit, spent):
+        started.set()
+        release.wait(10)
+        return FakeBackend({})
+
+    bridge = Bridge(state, audit_backend=blocked)
+    audit_id = create(bridge, root)["id"]
+    bridge.call("audit.run", {"operationId": "run-1", "auditId": audit_id})
+    assert started.wait(10)
+    with pytest.raises(BridgeConflict):
+        bridge.call("audit.delete", {"auditId": audit_id})
+
+    bridge.call("audit.cancel", {"auditId": audit_id})
+    release.set()
+    wait(bridge)
+
+    [listed] = bridge.call("audit.list", {})["audits"]
+    assert listed["status"] == "held" and listed["stoppedByUser"] is True
+    bridge.call("audit.delete", {"auditId": audit_id})
+    assert bridge.call("audit.list", {}) == {"audits": []}
+
+
+def test_audit_delete_refuses_while_the_state_run_lock_is_held(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    audit_id = create(bridge, root)["id"]
+    with engine.run_lock(Store.open(state_directory(state), audit_id)):
+        with pytest.raises(BridgeConflict, match="Another audit is running"):
+            bridge.call("audit.delete", {"auditId": audit_id})
+    assert bridge.call("audit.get", {"auditId": audit_id})["id"] == audit_id
+
+
+def test_audit_delete_removes_the_exported_folder_too(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    audit_id = create(bridge, root)["id"]
+    folder = state_directory(state) / "reports" / audit_id
+    folder.mkdir(parents=True)
+    (folder / "report.html").write_text("<h1>old</h1>")
+
+    bridge.call("audit.delete", {"auditId": audit_id})
+
+    assert not folder.exists()
+    assert bridge.call("audit.list", {}) == {"audits": []}
+
+
+def test_audit_delete_refuses_an_audit_that_is_the_basis_of_another(repo, state):
+    root, _ = repo
+    bridge = make_bridge(state)
+    prior_id = create(bridge, root)["id"]
+    later_id = create(bridge, root, priorAuditId=prior_id)["id"]
+
+    with pytest.raises(BridgeConflict, match="basis of another audit"):
+        bridge.call("audit.delete", {"auditId": prior_id})
+    assert bridge.call("audit.get", {"auditId": prior_id})["id"] == prior_id
+
+    bridge.call("audit.delete", {"auditId": later_id})
+    bridge.call("audit.delete", {"auditId": prior_id})
+    assert bridge.call("audit.list", {}) == {"audits": []}

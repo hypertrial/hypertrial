@@ -20,8 +20,8 @@ const sourceText = (claim: Claim) => claim.sources.map(source => source.lines ? 
 
 // The specification of a held or awaiting audit: its held items, claims, coverage, and the one approval action.
 // Each edit is a single request against the current version's digest, so a stale view is refused rather than merged.
-export default function CasReview({ audit, cas, projectId, editable }: { audit: AuditDetail; cas: CasView; projectId: string; editable: boolean }) {
-  const { run, refresh } = useAuditActions(audit.id, projectId);
+export default function CasReview({ audit, cas, editable }: { audit: AuditDetail; cas: CasView; editable: boolean }) {
+  const { run, refresh } = useAuditActions(audit.id);
   const [open, setOpen] = useState<Open>();
   const [notice, setNotice] = useState<string>();
   const save = useMutation({
@@ -114,7 +114,7 @@ export default function CasReview({ audit, cas, projectId, editable }: { audit: 
     </Dialog>}
     {open?.kind === 'coverage' && <CoverageDialog cas={cas} path={open.path} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
     {open?.kind === 'resolve' && <ResolveDialog question={cas.held[open.index].question} index={open.index} pending={save.isPending} error={saveProblem} close={() => setOpen(undefined)} save={edit => save.mutate(edit)}/>}
-    {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} projectId={projectId} digest={cas.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
+    {open?.kind === 'approve' && <DecisionDialog kind="cas.approval" audit={audit} digest={cas.digest} close={() => setOpen(undefined)} refused={setNotice}/>}
   </section>;
 }
 

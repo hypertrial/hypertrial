@@ -1,6 +1,6 @@
-import type { CasView } from '@hypertrial/contracts';
+import type { AuditListItem, CasView } from '@hypertrial/contracts';
 import { describe, expect, it } from 'vitest';
-import { canApprove, claimRows, coverageEdit, coverageGroups, descendantIds, editFailure, editSentence, eventSentence, isEditedSpecification, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
+import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, countsSentence, coverageEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
   id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2] }], acceptance: [], dependsOn: [], assumptions: [],
@@ -141,5 +141,119 @@ describe('editSentence', () => {
     expect(editSentence({ op: 'remove_claim', id: 'c2', mergedInto: [] })).toBe('Remove claim c2');
     expect(editSentence({ op: 'set_coverage', path: 'src/queue.py', status: 'mapped', claimIds: ['c1'] })).toBe('Set the coverage of src/queue.py to mapped');
     expect(editSentence({ op: 'resolve_held', index: 0, resolution: 'Yes.' })).toBe('Resolve held item 1: Yes.');
+  });
+});
+
+describe('audit lists', () => {
+  const audit = (overrides: Partial<Pick<AuditListItem, 'status' | 'stoppedByUser' | 'holdAction' | 'spentDollars'>> = {}) =>
+    ({ status: 'verifying', stoppedByUser: false, holdAction: 'none', spentDollars: 0, ...overrides }) as Pick<AuditListItem, 'status' | 'stoppedByUser' | 'holdAction' | 'spentDollars'>;
+
+  it('lists running audits and audits that need a person, but not a stopped or finished one', () => {
+    expect(isActiveAudit(audit({ status: 'drafting_cas' }))).toBe(true);
+    expect(isActiveAudit(audit({ status: 'awaiting_cas_approval' }))).toBe(true);
+    expect(isActiveAudit(audit({ status: 'awaiting_review' }))).toBe(true);
+    expect(isActiveAudit(audit({ status: 'interrupted' }))).toBe(true);
+    expect(isActiveAudit(audit({ status: 'held', holdAction: 'raise_budget' }))).toBe(true);
+    expect(isActiveAudit(audit({ status: 'held', holdAction: 'resume', stoppedByUser: true }))).toBe(false);
+    expect(isActiveAudit(audit({ status: 'published' }))).toBe(false);
+    expect(isActiveAudit(audit({ status: 'incomplete' }))).toBe(false);
+  });
+
+  it('colours a status by what it asks for, and reads a stopped audit as Stopped', () => {
+    expect(auditTone(audit({ status: 'verifying' }))).toBe('info');
+    expect(auditTone(audit({ status: 'published' }))).toBe('success');
+    expect(auditTone(audit({ status: 'awaiting_review' }))).toBe('attention');
+    expect(auditTone(audit({ status: 'held', stoppedByUser: true }))).toBe('quiet');
+    expect(auditStatusText(audit({ status: 'held', stoppedByUser: true }))).toBe('Stopped');
+    expect(auditStatusText(audit({ status: 'awaiting_review' }))).toBe('Awaiting Review');
+  });
+
+  it('offers Resume for an interruption, a resumable hold, or a stop, and Delete only when the audit is neither published nor running', () => {
+    expect(canResumeAudit(audit({ status: 'interrupted' }))).toBe(true);
+    expect(canResumeAudit(audit({ status: 'held', holdAction: 'resume' }))).toBe(true);
+    expect(canResumeAudit(audit({ status: 'held', holdAction: 'resume', stoppedByUser: true }))).toBe(true);
+    expect(canResumeAudit(audit({ status: 'held', holdAction: 'raise_budget' }))).toBe(false);
+    expect(canResumeAudit({ status: 'interrupted', holdAction: 'resume', stoppedByUser: false, preparing: 'Starting the runner' })).toBe(false);
+    expect(canDeleteAudit(audit({ status: 'held' }))).toBe(true);
+    expect(canDeleteAudit(audit({ status: 'verifying' }))).toBe(false);
+    expect(canDeleteAudit(audit({ status: 'published' }))).toBe(false);
+  });
+
+  it('names an audit by project, number and revision', () => {
+    expect(auditTitle('Clamp', { number: 7, revision: 'abcdef0123456789abcdef0123456789abcdef01' })).toBe('Clamp · Audit 7 · abcdef0');
+  });
+
+  it('says result counts in plain words, and adds model results only when there are some', () => {
+    expect(countsSentence({ bugs: 2, established: 9, modelResults: 0, gaps: 1 })).toBe('2 Bugs · 9 Established · 1 Gap');
+    expect(countsSentence({ bugs: 1, established: 0, modelResults: 3, gaps: 2 })).toBe('1 Bug · 0 Established · 2 Gaps · 3 Model Results');
+  });
+
+  it('totals spend across audits, with the audit count in the right form', () => {
+    expect(spendAcross([{ spentDollars: 1.25 }, { spentDollars: 2 }])).toBe('$3.25 across 2 audits');
+    expect(spendAcross([{ spentDollars: 0.5 }])).toBe('$0.50 across 1 audit');
+    expect(spendAcross([])).toBe('$0.00 across 0 audits');
+  });
+});
+
+describe('live audit', () => {
+  const row = (overrides: Partial<AuditListItem> = {}) => ({
+    id: 'audit-1', repo: '/work/clamp', revision: 'a'.repeat(40), status: 'verifying', holdReason: null, holdAction: 'none', model: 'claude-haiku-5-5',
+    created: '2026-12-11T12:00:00+00:00', spentDollars: 0, stoppedByUser: false, projectId: 'p1', number: 1, ...overrides,
+  }) as AuditListItem;
+
+  it('finds the one audit that is running or being prepared, other than the one named', () => {
+    const verifying = row({ id: 'a', status: 'verifying' });
+    const preparing = row({ id: 'b', status: 'interrupted', holdAction: 'resume', preparing: 'Starting the runner' });
+    expect(runningAuditOf([row({ id: 'c', status: 'awaiting_review' }), verifying])).toBe(verifying);
+    expect(runningAuditOf([verifying, preparing], 'a')).toBe(preparing);
+    expect(runningAuditOf([verifying], 'a')).toBeUndefined();
+    expect(isLiveAudit(preparing)).toBe(true);
+  });
+
+  it('reads a preparing audit as Getting Ready, is not deletable, and is active in the sidebar', () => {
+    const preparing = { status: 'interrupted' as const, holdAction: 'resume' as const, stoppedByUser: false, preparing: 'Starting the runner' };
+    expect(auditStatusText(preparing)).toBe('Getting Ready');
+    expect(auditTone(preparing)).toBe('info');
+    expect(canDeleteAudit(preparing)).toBe(false);
+    expect(isActiveAudit(preparing)).toBe(true);
+  });
+
+  it('marks the stage of a live audit as current, and the stages before it as done', () => {
+    const detail = (overrides: Record<string, unknown>) => ({ status: 'drafting_cas', meter: { resumeFrom: null }, events: [], preparing: undefined, ...overrides }) as unknown as Parameters<typeof auditStages>[0];
+    expect(auditStages(detail({ status: 'drafting_cas' }))).toEqual(['current', 'todo', 'todo', 'todo', 'todo', 'todo']);
+    expect(auditStages(detail({ status: 'awaiting_review' }))).toEqual(['done', 'done', 'done', 'done', 'current', 'todo']);
+    expect(auditStages(detail({ status: 'published' }))).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+  });
+
+  it('marks the stage a stopped audit stopped at, from its resume point or its latest step, and none when that is unknown', () => {
+    const detail = (overrides: Record<string, unknown>) => ({ status: 'held', meter: { resumeFrom: null }, events: [], preparing: undefined, ...overrides }) as unknown as Parameters<typeof auditStages>[0];
+    expect(auditStages(detail({ meter: { resumeFrom: 'verifying' } }))).toEqual(['done', 'done', 'done', 'stopped', 'todo', 'todo']);
+    expect(auditStages(detail({ status: 'interrupted', events: [{ kind: 'step', note: 'deriving_fas -> awaiting_review' }] }))).toEqual(['done', 'done', 'done', 'done', 'stopped', 'todo']);
+    expect(auditStages(detail({ status: 'interrupted' }))).toEqual(['todo', 'todo', 'todo', 'todo', 'todo', 'todo']);
+  });
+
+  it('marks the stage an interrupted audit stopped at by the stored status it was interrupted in', () => {
+    const detail = (resumeFrom: string) => ({ status: 'interrupted', meter: { resumeFrom }, events: [], preparing: undefined }) as unknown as Parameters<typeof auditStages>[0];
+    expect(auditStages(detail('drafting_cas'))).toEqual(['stopped', 'todo', 'todo', 'todo', 'todo', 'todo']);
+    expect(auditStages(detail('deriving_fas'))).toEqual(['done', 'done', 'stopped', 'todo', 'todo', 'todo']);
+  });
+
+  it('marks a preparing audit by where it resumes, as current rather than stopped', () => {
+    expect(auditStages({ status: 'interrupted', meter: { resumeFrom: 'drafting_cas' }, events: [], preparing: 'Starting the runner' } as unknown as Parameters<typeof auditStages>[0])).toEqual(['current', 'todo', 'todo', 'todo', 'todo', 'todo']);
+  });
+
+  it('names the agent at work from its start, until a call for the same role and task answers it', () => {
+    const start = { kind: 'agent.start', note: JSON.stringify({ call: 'a1', role: 'generator', task: 'cas.draft', reserve: 0.1 }) };
+    const answered = { kind: 'agent.call', note: JSON.stringify({ role: 'generator', task: 'cas.draft', cost: 0.02, status: 'succeeded' }) };
+    expect(currentAgent([{ kind: 'created', note: '' }, start])).toBe('A generator is drafting the specification.');
+    expect(currentAgent([start, answered])).toBeNull();
+    expect(currentAgent([start, answered, { ...start, note: JSON.stringify({ role: 'discriminator', task: 'fas.qualify' }) }])).toBe('A discriminator is checking the obligations.');
+  });
+
+  it('says what is happening now: the preparation step first, then the agent, then the status', () => {
+    const base = { status: 'drafting_cas' as const, holdAction: 'none' as const, events: [] };
+    expect(currentSentence({ ...base, preparing: 'Building the Lean image' })).toBe('Getting This Mac Ready: Building the Lean image.');
+    expect(currentSentence({ ...base, events: [{ at: '', kind: 'agent.start', record: '', note: JSON.stringify({ role: 'generator', task: 'cas.draft' }) }] })).toBe('A generator is drafting the specification.');
+    expect(currentSentence(base)).toBe('Agents are drafting the specification.');
   });
 });
